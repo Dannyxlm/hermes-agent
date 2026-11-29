@@ -35,7 +35,8 @@ def converge(warmer, limit=50):
     raise AssertionError(f'warmer did not converge: {states[-5:]}')
 
 
-def test_warmer_binds_sibling_without_moving_process_home(tmp_path, monkeypatch):
+def test_warmer_binds_sibling_without_changing_host_scope(tmp_path, monkeypatch):
+    from agent.secret_scope import is_multiplex_active
     from hermes_constants import get_hermes_home, get_process_hermes_home
     from plugins.cloudseed_mobile.dashboard import plugin_api
 
@@ -50,10 +51,12 @@ def test_warmer_binds_sibling_without_moving_process_home(tmp_path, monkeypatch)
         seen.append((profile, files_index, get_hermes_home(), get_process_hermes_home()))
 
     monkeypatch.setattr(plugin_api, 'deliverable_store', record_index)
+    multiplex_before = is_multiplex_active()
     plugin_api.warm_indexes()
 
     assert ('sibling', True, sibling, launch) in seen
     assert get_hermes_home() == launch
+    assert is_multiplex_active() is multiplex_before
 
 
 def test_version_bump_converges_without_a_files_request(home_index):

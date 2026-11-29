@@ -87,6 +87,7 @@ def warm_indexes():
         return []
     try:
         from hermes_constants import get_default_hermes_root, get_hermes_home
+        from tui_gateway.launch_profile_policy import profile_config_scope
         root = get_default_hermes_root().resolve()
         if get_hermes_home().resolve() != root:
             return indexes
@@ -100,7 +101,7 @@ def warm_indexes():
             if entry.is_symlink() or not entry.is_dir() or not (entry / 'state.db').is_file():
                 continue
             try:
-                with _config_profile_scope(name):
+                with profile_config_scope(entry):
                     indexes.append(deliverable_store(name, files_index=True))
             except Exception:
                 continue
