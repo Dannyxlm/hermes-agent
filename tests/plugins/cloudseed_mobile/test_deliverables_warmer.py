@@ -35,6 +35,27 @@ def converge(warmer, limit=50):
     raise AssertionError(f'warmer did not converge: {states[-5:]}')
 
 
+def test_warmer_binds_sibling_without_moving_process_home(tmp_path, monkeypatch):
+    from hermes_constants import get_hermes_home, get_process_hermes_home
+    from plugins.cloudseed_mobile.dashboard import plugin_api
+
+    launch = tmp_path / 'launch'
+    sibling = launch / 'profiles' / 'sibling'
+    sibling.mkdir(parents=True)
+    (sibling / 'state.db').touch()
+    monkeypatch.setenv('HERMES_HOME', str(launch))
+    seen = []
+
+    def record_index(profile, *, files_index=False):
+        seen.append((profile, files_index, get_hermes_home(), get_process_hermes_home()))
+
+    monkeypatch.setattr(plugin_api, 'deliverable_store', record_index)
+    plugin_api.warm_indexes()
+
+    assert ('sibling', True, sibling, launch) in seen
+    assert get_hermes_home() == launch
+
+
 def test_version_bump_converges_without_a_files_request(home_index):
     home, _root, grants = home_index
     index = ix.DeliverablesIndex(home, 'default', grants)

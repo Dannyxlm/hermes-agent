@@ -160,6 +160,36 @@ def build_ptb_requests(request_cls, *, fallback_ips: list[str], proxy_url: Optio
     return request(pool), request(updates)
 
 
+def instrument_polling_request(request, generation_context, observe_result, short_poll):
+    """Observe a dedicated getUpdates request without changing what the Updater consumes.
+
+    PTB's HTTPXRequest is slotted on Python 3.13+, so override do_request on an identical-layout
+    subclass instead of trying to replace the read-only instance attribute (#64482).
+    """
+    class _InstrumentedPollingRequest(type(request)):
+        __slots__ = ()
+
+        async def do_request(self, *args, **kwargs):
+            generation = generation_context.get()
+            if (request_data := kwargs.get("request_data")) is not None and short_poll(generation):
+                params = request_data.parameters
+                if params.get("timeout"):
+                    # Change only the server hold time; PTB still owns this request's offset, allowed
+                    # updates, queue, and teardown receipt. Never add a second getUpdates consumer.
+                    from telegram.request import RequestData
+                    from telegram.request._requestparameter import RequestParameter
+                    params["timeout"] = 0
+                    kwargs["request_data"] = RequestData([
+                        RequestParameter.from_input(key, value) for key, value in params.items()
+                    ])
+            result = await super().do_request(*args, **kwargs)
+            observe_result(self, generation, result)
+            return result
+
+    request.__class__ = _InstrumentedPollingRequest
+    return request
+
+
 def proxy_target_hosts(base_url: Optional[str], fallback_ips: Iterable[str] = ()) -> list[str]:
     """The hosts a Bot API request actually reaches, for the NO_PROXY check: a configured
     ``base_url`` server's ``host:port`` (a local ``telegram-bot-api`` on 127.0.0.1:8081 must

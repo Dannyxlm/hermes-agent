@@ -9,6 +9,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 from datetime import datetime
@@ -17,6 +18,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 from hermes_cli.config import load_config
+from hermes_cli.web_server_profiles import _config_profile_scope
 from plugins.cloudseed_mobile.scope import profile_id, state_dir
 from plugins.cloudseed_mobile.photo_catalog import PhotoCatalog, PhotoError, PhotoResetRequired, PhotoStorageFull
 from plugins.cloudseed_mobile.iphone_reminders import ReminderOutbox, ReminderError
@@ -36,7 +38,6 @@ def owner_config():
     # owner_* is read only from the installation root config; per-profile owner
     # settings are ignored so content profiles cannot redefine owner authority.
     # A home-only override expands root ${VAR} refs with the content profile's secrets.
-    from hermes_cli.web_server_profiles import _config_profile_scope
     with _config_profile_scope('default'):
         return load_config().get('cloudseed_mobile', {})
 
@@ -85,7 +86,6 @@ def warm_indexes():
     except ValueError:  # an unverified custom home has no Files index to warm
         return []
     try:
-        import os, re
         from hermes_constants import get_default_hermes_root, get_hermes_home
         root = get_default_hermes_root().resolve()
         if get_hermes_home().resolve() != root:
@@ -93,7 +93,6 @@ def warm_indexes():
         profiles_dir = root / 'profiles'
         if not profiles_dir.is_dir():
             return indexes
-        prev_home = os.environ.get('HERMES_HOME')
         for entry in sorted(profiles_dir.iterdir(), key=lambda x: x.name):
             name = entry.name
             if name.startswith('.') or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
@@ -101,15 +100,10 @@ def warm_indexes():
             if entry.is_symlink() or not entry.is_dir() or not (entry / 'state.db').is_file():
                 continue
             try:
-                os.environ['HERMES_HOME'] = str(entry)
-                indexes.append(deliverable_store(name, files_index=True))
+                with _config_profile_scope(name):
+                    indexes.append(deliverable_store(name, files_index=True))
             except Exception:
                 continue
-            finally:
-                if prev_home is None:
-                    os.environ.pop('HERMES_HOME', None)
-                else:
-                    os.environ['HERMES_HOME'] = prev_home
     except Exception:
         pass
     return indexes

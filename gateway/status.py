@@ -27,7 +27,10 @@ from gateway.status_inline_source import (
     inline_bootstrap_argv,
     inline_source_flag_index,
 )
-from hermes_constants import _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home
+from hermes_constants import (
+    _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home,
+    get_routing_process_hermes_home,
+)
 from hermes_cli._subprocess_compat import pid_exists_stdlib, process_start_time_stdlib
 from gateway.status_lock_dir import unusable_lock_dir, unusable_lock_dir_recovered
 from utils import atomic_json_write
@@ -775,14 +778,14 @@ def _record_argv() -> list[str]:
     return argv
 
 
-def _build_pid_record() -> dict:
+def _build_pid_record(*, home: Optional[Path] = None) -> dict:
     from process_identity import pid_namespace_id  # ``pid`` is relative to its PID namespace (#123081)
     return {
         "pid": os.getpid(), "kind": _GATEWAY_KIND, "argv": _record_argv(),
         "start_time": _get_process_start_time(os.getpid()),
         # Scoped locks are machine-global; the owner's home lets a cross-profile
         # --replace place its takeover marker where the target will read it.
-        "hermes_home": str(_canonical_hermes_home(_get_process_hermes_home())), "pidns": pid_namespace_id(),
+        "hermes_home": str(_canonical_hermes_home(home or _get_process_hermes_home())), "pidns": pid_namespace_id(),
     }
 
 
@@ -813,9 +816,10 @@ def _pid_record_belongs_to_current_profile(record: Optional[dict[str, Any]]) -> 
     return not record_home or _same_hermes_home(record_home, _get_process_hermes_home())
 
 
-def _build_runtime_status_record() -> dict[str, Any]:
+def _build_runtime_status_record(identity: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     return {
-        **_build_pid_record(), "gateway_state": "starting", "exit_reason": None,
+        **(identity if identity is not None else _build_pid_record()),
+        "gateway_state": "starting", "exit_reason": None,
         "restart_requested": False, "active_agents": 0, "platforms": {},
         "session_store": {"status": "unknown"}, "updated_at": _utc_now_iso(),
         **_get_code_identity_fields(),
@@ -1076,7 +1080,7 @@ def _coerce_session_store(session_store: Any) -> dict[str, str]:
 
 
 def _prepare_runtime_status_update(
-    *, gateway_state: Any = _UNSET, exit_reason: Any = _UNSET, restart_requested: Any = _UNSET,
+    path: Path, *, gateway_state: Any = _UNSET, exit_reason: Any = _UNSET, restart_requested: Any = _UNSET,
     active_agents: Any = _UNSET, active_work: Any = _UNSET, platform: Any = _UNSET, platform_state: Any = _UNSET,
     error_code: Any = _UNSET, error_message: Any = _UNSET, needs_attention: Any = _UNSET,
     retrying_since: Any = _UNSET, served_profiles: Any = _UNSET, session_store: Any = _UNSET,
@@ -1088,17 +1092,17 @@ def _prepare_runtime_status_update(
 ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     """Merge one update into the process-wide canonical status snapshot."""
     global _runtime_status_state_path, _runtime_status_state
-    path = _get_runtime_status_path()
     with _runtime_status_state_lock:
+        current_record = _build_pid_record(home=path.parent)
         if reload_existing or _runtime_status_state_path != path or _runtime_status_state is None:
             _runtime_status_state_path = path
             _runtime_status_state = (
-                (_read_json_file(path) if load_existing else None) or _build_runtime_status_record())
+                (_read_json_file(path) if load_existing else None) or _build_runtime_status_record(current_record))
         # The module snapshot is only ever reassigned (never mutated in place) and
         # submit() copies again, so the previous snapshot can be handed out as-is.
         previous_payload = _runtime_status_state
         payload = copy.deepcopy(previous_payload)
-        current_record = _build_pid_record()
+
         payload.setdefault("platforms", {})
         if not isinstance(payload["platforms"], dict):
             payload["platforms"] = {}
@@ -1165,7 +1169,7 @@ def write_runtime_status(
     """
     with _runtime_status_state_lock:
         path, payload, previous_payload = _prepare_runtime_status_update(
-            reload_existing=reload_existing, **fields)
+            _get_runtime_status_path(), reload_existing=reload_existing, **fields)
         writer = _get_runtime_status_writer()
         generation = writer.submit(path, payload)
     # Report the transition once it is queued (matching ``publish_runtime_status``): a
@@ -1179,9 +1183,12 @@ def publish_runtime_status(**fields: Any) -> int:
 
     Keyword ``fields`` are those of ``_prepare_runtime_status_update``.
     """
+    # Runtime producers share one lifecycle record, even if an embedding host mirrors a
+    # request's profile into HERMES_HOME. CLI writes/reads retain the selected home.
+    path = get_routing_process_hermes_home() / _RUNTIME_STATUS_FILE
     with _runtime_status_state_lock:
         path, payload, previous_payload = _prepare_runtime_status_update(
-            load_existing=False, **fields)
+            path, load_existing=False, **fields)
         generation = _get_runtime_status_writer().submit(path, payload)
     _emit_runtime_status_transition(previous_payload, payload)
     return generation
