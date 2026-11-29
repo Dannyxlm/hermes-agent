@@ -347,9 +347,8 @@ def _prune_checkpoints(
 
         pruner = Pruner(_run_git, store, str(base), _GIT_TIMEOUT, _dir_size_bytes, _REFS_PREFIX)
         try:
-            if result["deleted_orphan"] + result["deleted_stale"] or pruner.gc_pending():
-                pruner.reclaim()
-            if not pruner.enforce_size(max_total_size_mb * 1024 * 1024):
+            reclaim_due = bool(result["deleted_orphan"] or result["deleted_stale"] or pruner.gc_pending())
+            if not pruner.enforce_size(max_total_size_mb * 1024 * 1024, reclaim_due=reclaim_due):
                 result["errors"] += 1
                 logger.warning("Checkpoint store remains over its size cap; minimum history retained")
         except (PruneError, OSError) as exc:

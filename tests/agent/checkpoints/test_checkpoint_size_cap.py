@@ -74,6 +74,42 @@ def test_snapshot_over_cap_drops_one_round_and_leaves_the_gc_to_the_prune(histor
     assert (project / "small.txt").read_text(encoding="utf-8") == "4"
 
 
+def test_pending_gc_does_not_repack_an_over_cap_store_twice(history, monkeypatch):
+    from agent.checkpoints.pruning import GC_PENDING_NAME
+
+    base, project, manager = history
+    store = checkpoints._store_path(base)
+    old_revision = manager.list_checkpoints(str(project))[0]["hash"]
+    (project / "retained.bin").write_bytes(os.urandom(1_300_000))
+    manager.max_snapshots = 1
+    manager.new_turn()
+    assert manager.ensure_checkpoint(str(project), "retained")
+    before = manager.list_checkpoints(str(project))
+    assert len(before) == 1 and before[0]["reason"] == "retained"
+    assert (store / GC_PENDING_NAME).exists()
+
+    run_git = checkpoint_maintenance._run_git
+    gc_calls = 0
+
+    def count_gc(args, *rest, **kwargs):
+        nonlocal gc_calls
+        if args[0] == "gc":
+            gc_calls += 1
+        return run_git(args, *rest, **kwargs)
+
+    monkeypatch.setattr(checkpoint_maintenance, "_run_git", count_gc)
+    result = checkpoint_maintenance.prune_checkpoints(
+        retention_days=0, checkpoint_base=base, max_total_size_mb=1,
+    )
+    # The sole retained snapshot is itself over budget. Reclaim obsolete Git
+    # objects, but leave the minimum history and the over-cap warning intact.
+    assert result["errors"] == 1
+    assert not (store / GC_PENDING_NAME).exists()
+    assert not run_git(["cat-file", "-e", old_revision], store, str(project), allowed_returncodes={1, 128})[0]
+    assert manager.list_checkpoints(str(project)) == before
+    assert gc_calls == 1
+
+
 def test_reclaim_stops_before_touching_another_projects_history(history):
     base, first, manager = history
     # Real ref sorting chooses the first victim. Pick the other project so
