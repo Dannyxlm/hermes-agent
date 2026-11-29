@@ -352,6 +352,35 @@ class TestGatewayRuntimeStatus:
         assert status.read_runtime_status()["platforms"] == {}
 
 
+    def test_status_uses_pinned_home_during_legacy_home_mirror(self, tmp_path, monkeypatch):
+        import hermes_constants
+
+        launch = tmp_path / "launch"
+        sibling = launch / "profiles" / "sibling"
+        sibling.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(launch))
+        monkeypatch.setattr(hermes_constants, "_PINNED_PROCESS_HERMES_HOME", None)
+        hermes_constants.pin_process_hermes_home(launch)
+        assert status.write_runtime_status(gateway_state="running")
+        status.publish_runtime_status(platform="telegram", platform_state="connected")
+        assert status.flush_runtime_status()
+
+        # A legacy host exposes the current profile to environment-only readers.
+        with monkeypatch.context() as mirror:
+            mirror.setenv("HERMES_HOME", str(sibling))
+            status.publish_runtime_status(active_agents=1)
+            assert status.flush_runtime_status()
+        status.publish_runtime_status(platform="api_server", platform_state="connected")
+        assert status.flush_runtime_status()
+
+        record = status.read_runtime_status()
+        assert record is not None
+        assert record["gateway_state"] == "running"
+        assert record["active_agents"] == 1
+        assert record["platforms"]["telegram"]["state"] == "connected"
+        assert record["platforms"]["api_server"]["state"] == "connected"
+        assert not (sibling / "gateway_state.json").exists()
+
     def test_write_runtime_status_overwrites_stale_pid_on_restart(self, tmp_path, monkeypatch):
         """Regression: setdefault() preserved stale PID from previous process (#1631)."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))

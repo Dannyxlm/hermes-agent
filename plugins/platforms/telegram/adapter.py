@@ -208,7 +208,7 @@ from gateway.approval_actor import picker_refusal, update_prompt_refusal
 from plugins.platforms.telegram.callback_answer import TOAST_LIMIT as _TOAST_LIMIT, answer_callback, answer_or_note, refuse_tap
 from plugins.platforms.telegram.telegram_network import (
     SEED_FALLBACK_IPS, TelegramFallbackTransport, bot_api_urls, build_ptb_requests, discover_fallback_ips,
-    parse_fallback_ip_env, proxy_target_hosts, telegram_verify)
+    instrument_polling_request, parse_fallback_ip_env, proxy_target_hosts, telegram_verify)
 from plugins.platforms.telegram.telegram_outbound import is_visually_empty, resolve_notifications_mode
 from plugins.platforms.telegram.telegram_send_path_recovery import TelegramSendPathRecoveryMixin, mark_send_path_recovered
 from plugins.platforms.telegram.telegram_flood_cooldown import TelegramFloodCooldownMixin, land_persisted_state
@@ -542,6 +542,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self._polling_conflict_count = self._polling_network_error_count = self._polling_generation = 0
         self._polling_conflict_quiet_since: Optional[float] = None
         self._polling_progress_event = asyncio.Event()
+        self._cold_start_polling_generation: Optional[int] = None
         self._polling_progress_accepting = self._polling_teardown_started = False
         self._polling_error_callback_ref = None
         # Stall watchdog: generation start and last successful getUpdates (None = unknown).
@@ -1597,33 +1598,18 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             self._updates_received_total += len(result)
 
     def _instrument_polling_request(self, request):
-        """Instrument one dedicated PTB getUpdates request with progress tracking.
+        return instrument_polling_request(request, _POLLING_GENERATION_CONTEXT,
+                                          self._observe_polling_request_result, self._short_startup_poll)
 
-        PTB request classes use ``__slots__`` (no ``__dict__`` on 3.13), so re-tag the instance to a thin ``__slots__ = ()``
-        subclass overriding ``do_request`` — identical layout makes the ``__class__`` swap legal; works for test doubles too.
-
-        On Python 3.13 their instances no longer carry a ``__dict__`` (the ``AbstractAsyncContextManager``
-        MRO stopped yielding one), so ``request.do_request = wrapper`` raises ``AttributeError:
-        'HTTPXRequest' object attribute 'do_request' is read-only`` and the whole Telegram connect fails
-        (#64482). It only appeared to work on Python 3.12, where those instances still had a ``__dict__``.
-        """
-        adapter = self
-
-        class _InstrumentedPollingRequest(type(request)):
-            __slots__ = ()
-
-            async def do_request(self, *args, **kwargs):
-                generation = _POLLING_GENERATION_CONTEXT.get()
-                result = await super().do_request(*args, **kwargs)
-                adapter._observe_polling_request_result(self, generation, result)
-                return result
-
-        request.__class__ = _InstrumentedPollingRequest
-        return request
+    def _short_startup_poll(self, generation: Optional[int]) -> bool:
+        # The first successful response proves readiness on an empty queue too: it must not
+        # wait out the ordinary long-poll interval. Reconnects already verify in the background.
+        return (generation is not None and generation == self._polling_generation == self._cold_start_polling_generation
+                and self._polling_progress_accepting and not self._polling_progress_event.is_set())
 
     async def _start_polling_once(
-        self, app, *, drop_pending_updates: bool, error_callback, abandon_app_on_timeout: bool = False,
-        schedule_verifier: bool = True) -> tuple[int, asyncio.Event]:
+        self, app, *, drop_pending_updates: bool, error_callback, require_progress: bool = False,
+    ) -> tuple[int, asyncio.Event]:
         """Start one generation and verify real getUpdates progress. Returns this generation's
         ``(generation, progress_event)`` so readiness-gating callers bind to exactly it."""
         if self._teardown_started:
@@ -1631,6 +1617,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         generation, progress = self._begin_polling_generation()
         if not self._polling_progress_accepting:
             raise _PollingLifecycleAbort("Telegram polling teardown started")
+        self._cold_start_polling_generation = generation if require_progress else None
 
         def _generation_error_callback(error: Exception) -> None:
             if self._teardown_started or generation != self._polling_generation or error_callback is None:
@@ -1649,13 +1636,13 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
                 app.updater.start_polling(
                     allowed_updates=Update.ALL_TYPES, drop_pending_updates=drop_pending_updates, error_callback=_generation_error_callback),
                 timeout=_UPDATER_START_TIMEOUT,
-                on_abandon=((lambda app=app: _shutdown_abandoned_app(app)) if abandon_app_on_timeout else None))
+                on_abandon=((lambda app=app: _shutdown_abandoned_app(app)) if require_progress else None))
         finally:
             _POLLING_GENERATION_CONTEXT.reset(context_token)
         if self._teardown_started:
             self._fence_polling()
             raise _PollingLifecycleAbort("Telegram polling teardown started")
-        if schedule_verifier:
+        if not require_progress:  # The strict gate is the cold-start verifier; never start a rival.
             self._schedule_polling_progress_verifier(generation, progress)
         return generation, progress
 
@@ -1825,9 +1812,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             # start_polling() forever at bootstrap too (#59614).
             _generation, progress = await self._start_polling_once(
                 self._app, drop_pending_updates=drop_pending_updates, error_callback=effective_callback,
-                abandon_app_on_timeout=require_progress,
-                # The strict gate IS the cold-start verifier; a background one would race it.
-                schedule_verifier=not require_progress)
+                require_progress=require_progress)
             if require_progress:
                 await self._await_cold_start_readiness(progress, strict_error_event, strict_error)
                 # Readiness proven — close the gate so later errors reach background recovery.

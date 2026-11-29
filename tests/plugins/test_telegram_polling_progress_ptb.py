@@ -1,11 +1,13 @@
 """Integration coverage for polling progress against the installed PTB runtime."""
 
 import asyncio
+from urllib.parse import parse_qs
 
+import httpx
 import pytest
 pytest.importorskip("telegram", reason="python-telegram-bot not installed")
 from telegram.error import Conflict, TelegramError
-from telegram.request import BaseRequest
+from telegram.request import BaseRequest, HTTPXRequest
 
 from gateway.config import PlatformConfig
 from plugins.platforms.telegram import adapter as tg_adapter
@@ -243,6 +245,53 @@ async def test_real_base_request_valid_success_envelope_records_progress():
     assert adapter._polling_conflict_quiet_since is None
 
 
+
+
+@pytest.mark.asyncio
+async def test_cold_start_short_polls_then_long_polls_with_the_next_offset():
+    """One immediate first read, still on the real PTB updater's queue and offset path."""
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="123:fake"))
+    first_entered, release_first, next_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    polls = []
+
+    async def bot_api(request):
+        assert request.url.path.endswith("/getUpdates")
+        params = parse_qs(request.content.decode())
+        timeout = float(params["timeout"][0])
+        polls.append((timeout, int(params.get("offset", ["0"])[0])))
+        if len(polls) == 1:
+            first_entered.set()
+            await release_first.wait()
+            result = [{"update_id": 41}]
+        else:
+            next_entered.set()
+            if timeout > 0:  # PTB cancels the long poll before its stop receipt.
+                await asyncio.Event().wait()
+            result = []
+        return httpx.Response(200, json={"ok": True, "result": result})
+
+    updates = HTTPXRequest(httpx_kwargs={"transport": httpx.MockTransport(bot_api)})
+    app = (tg_adapter.Application.builder().token("123456:test-token").request(_GeneralRequest())
+           .get_updates_request(adapter._instrument_polling_request(updates)).build())
+    adapter._app = app
+    async with app:
+        startup = asyncio.create_task(adapter._start_polling_resilient(
+            drop_pending_updates=False, error_callback=None, require_progress=True))
+        try:
+            await asyncio.wait_for(first_entered.wait(), timeout=5)
+            assert not startup.done(), "readiness requires a completed getUpdates response"
+            release_first.set()
+            assert await asyncio.wait_for(startup, timeout=5)
+            await asyncio.wait_for(next_entered.wait(), timeout=5)
+            assert polls[0] == (0, 0)
+            next_timeout, next_offset = polls[1]
+            assert next_timeout > 0 and next_offset == 42
+            assert app.update_queue.get_nowait().update_id == 41
+        finally:
+            await _cancel_task(startup)
+            if app.updater.running:
+                await app.updater.stop()
+    assert polls[-1] == (0, 42)  # Stop receipt is unchanged.
 
 
 @pytest.mark.asyncio
