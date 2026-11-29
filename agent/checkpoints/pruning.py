@@ -126,13 +126,15 @@ class Pruner:
                 changed = True
         return changed
 
-    def enforce_size(self, cap_bytes: int) -> bool:
-        """Periodic prune: gc per round (the measurement only moves after a repack) until the
-        store fits. Returns whether it did; a failed Git step raises immediately."""
-        if cap_bytes <= 0 or self.dir_size(self.store) <= cap_bytes:
+    def enforce_size(self, cap_bytes: int, *, reclaim_due: bool = False) -> bool:
+        """Reclaim pending work and enforce the cap in one periodic prune pass.
+
+        Remeasure after each history rewrite; a failed Git step raises immediately.
+        """
+        if not reclaim_due and (cap_bytes <= 0 or self.dir_size(self.store) <= cap_bytes):
             return True
         self.reclaim()
-        if self.dir_size(self.store) <= cap_bytes:
+        if cap_bytes <= 0 or self.dir_size(self.store) <= cap_bytes:
             return True
         refs = self._git(["for-each-ref", "--format=%(refname)", self.refs_prefix]).splitlines()
         # Keep the existing round-robin policy, remeasure after EACH rewrite.
