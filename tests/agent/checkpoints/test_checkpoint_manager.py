@@ -812,6 +812,38 @@ class TestDirFileCount:
 
 
 class TestSnapshotScopeGuards:
+    def test_checkpoint_restores_rebuild_inputs_without_capture_of_tool_caches(self, mgr, work_dir):
+        inputs = (
+            "package.json", "pnpm-lock.yaml", "turbo.json", ".parcelrc", "src/app.js",
+            "docs/cache-notes.md", "media/original.png", "data/project.db", "src/.turbo",
+        )
+        caches = (
+            ".pnpm-store/v10/files/archive", "packages/app/.turbo/run/hash",
+            ".parcel-cache/artifact",
+        )
+        for name in (*inputs, *caches):
+            path = work_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("before", encoding="utf-8")
+
+        assert mgr.ensure_checkpoint(str(work_dir), "before edit")
+        commit = mgr.list_checkpoints(str(work_dir))[0]["hash"]
+        tree = subprocess.check_output(
+            ["git", f"--git-dir={_store_path()}", "ls-tree", "-r", "--name-only", commit],
+            text=True,
+        ).splitlines()
+        assert set(inputs).issubset(tree)
+        assert set(caches).isdisjoint(tree)
+
+        for name in (*inputs, *caches):
+            path = work_dir / name
+            path.write_text("after", encoding="utf-8")
+            mgr.record_agent_write(str(path))
+        restored = mgr.restore(str(work_dir), commit, safe=True)
+        assert restored["success"], restored
+        assert all((work_dir / name).read_text(encoding="utf-8") == "before" for name in inputs)
+        assert all((work_dir / name).read_text(encoding="utf-8") == "after" for name in caches)
+
     def test_home_ancestors_are_never_snapshotted(self, mgr, fake_home, monkeypatch):
         nested_home = fake_home / "users" / "me"
         nested_home.mkdir(parents=True)
