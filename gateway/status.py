@@ -158,8 +158,8 @@ class _RuntimeStatusWriter:
 
 
 _runtime_status_state_lock = threading.RLock()
-_runtime_status_state_path: Optional[Path] = None
-_runtime_status_state: Optional[dict[str, Any]] = None
+# One snapshot per status file: a shared slot let another home's write reset the default record.
+_runtime_status_states: dict[Path, dict[str, Any]] = {}
 
 
 def _merge_over_on_disk(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1091,16 +1091,14 @@ def _prepare_runtime_status_update(
     load_existing: bool = True, reload_existing: bool = False,
 ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     """Merge one update into the process-wide canonical status snapshot."""
-    global _runtime_status_state_path, _runtime_status_state
     with _runtime_status_state_lock:
         current_record = _build_pid_record(home=path.parent)
-        if reload_existing or _runtime_status_state_path != path or _runtime_status_state is None:
-            _runtime_status_state_path = path
-            _runtime_status_state = (
+        previous_payload = None if reload_existing else _runtime_status_states.get(path)
+        if previous_payload is None:
+            previous_payload = (
                 (_read_json_file(path) if load_existing else None) or _build_runtime_status_record(current_record))
-        # The module snapshot is only ever reassigned (never mutated in place) and
+        # A snapshot is only ever reassigned (never mutated in place) and
         # submit() copies again, so the previous snapshot can be handed out as-is.
-        previous_payload = _runtime_status_state
         payload = copy.deepcopy(previous_payload)
 
         payload.setdefault("platforms", {})
@@ -1147,7 +1145,7 @@ def _prepare_runtime_status_update(
                 updated_at=_utc_now_iso(), writer_pid=current_record["pid"],
                 writer_start_time=current_record["start_time"])
             payload["platforms"][platform] = platform_payload
-        _runtime_status_state = payload
+        _runtime_status_states[path] = payload
         return path, payload, previous_payload
 
 
@@ -1167,9 +1165,9 @@ def write_runtime_status(
     A timed-out update remains queued for the single background writer.
     Keyword ``fields`` are those of ``_prepare_runtime_status_update``.
     """
-    with _runtime_status_state_lock:
+    with _runtime_status_state_lock:  # the pinned launch home, like publish_runtime_status
         path, payload, previous_payload = _prepare_runtime_status_update(
-            _get_runtime_status_path(), reload_existing=reload_existing, **fields)
+            get_routing_process_hermes_home() / _RUNTIME_STATUS_FILE, reload_existing=reload_existing, **fields)
         writer = _get_runtime_status_writer()
         generation = writer.submit(path, payload)
     # Report the transition once it is queued (matching ``publish_runtime_status``): a
