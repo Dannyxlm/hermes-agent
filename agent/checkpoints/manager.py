@@ -97,6 +97,7 @@ _LEDGER_MAX_ENTRIES = 2000
 DEFAULT_EXCLUDES = [
     # Dependency / build output
     "node_modules/",
+    ".pnpm-store/",
     "dist/",
     "build/",
     "target/",
@@ -104,6 +105,8 @@ DEFAULT_EXCLUDES = [
     ".next/",
     ".nuxt/",
     # Caches
+    ".turbo/",
+    ".parcel-cache/",
     "__pycache__/",
     "*.pyc",
     "*.pyo",

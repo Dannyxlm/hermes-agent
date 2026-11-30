@@ -91,7 +91,7 @@ Configure in `~/.hermes/config.yaml`:
 checkpoints:
   enabled: false              # master switch (default: false — opt-in)
   max_snapshots: 20           # max checkpoints per project (enforced via ref rewrite + gc)
-  max_total_size_mb: 500      # hard cap on total store size; oldest commits dropped
+  max_total_size_mb: 500      # soft cap; keeps at least one snapshot per project
   max_file_size_mb: 10        # skip any single file larger than this
 
   # Auto-maintenance (on by default): sweep ~/.hermes/checkpoints/ in the
@@ -299,7 +299,7 @@ With a container terminal backend (`docker`, `modal`, `daytona`, `vercel_sandbox
 
 - **Git availability** — if `git` is not found on `PATH`, checkpoints are transparently disabled.
 - **Directory scope** — Hermes skips overly broad directories: root `/`, your home `$HOME`, and every directory that contains your home (such as `/home` or `/Users`). It also never snapshots its own checkpoint store, even when the project is `~/.hermes` itself.
-- **Repository size** — directories with more than 50,000 files are skipped. Excluded directories (`node_modules/`, `.venv/`, `build/`, Hermes' own browser profiles and the rest of the exclude list) do not count, so a small project with a large `node_modules` is still checkpointed.
+- **Repository size** — directories with more than 50,000 files are skipped. Excluded directories do not count. The default excludes cover `node_modules/`, `.pnpm-store/`, `.venv/`, `build/`, the `.turbo/` and `.parcel-cache/` caches, and Hermes' own browser profiles. A small project with a large dependency tree can still be checkpointed.
 - **Per-file size cap** — files larger than `max_file_size_mb` (default 10 MB) are excluded from the snapshot. Prevents accidentally swallowing datasets, model weights, or generated media.
 - **Total store size cap** — when the store exceeds `max_total_size_mb` (default 500 MB), the oldest commit per project is dropped round-robin. Each drop is reclaimed before deciding whether another is necessary. Every project keeps at least one snapshot. A failed Git operation stops pruning and is reported; maintenance never discards more history to compensate for failed reclamation.
 - **Git garbage collection runs during maintenance** — at checkpoint time, Hermes can rewrite project refs to enforce `max_snapshots` and the size cap without waiting for a repack. The `.gc-pending` marker tells a later prune to run `git gc --prune=now`. If reclamation fails, the marker remains so a later prune can retry even when no more snapshots need removing.
