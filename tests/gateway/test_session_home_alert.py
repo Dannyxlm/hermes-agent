@@ -13,6 +13,8 @@ from gateway.session_contract import SessionActor, Submission
 from tui_gateway.mobile_push import PushService, Scope
 from tui_gateway.mobile_push_provider import DeliveryResult
 
+_REAL_PUSH_SERVICE = session_home_alert.push_service
+
 
 class Sender:
     def __init__(self):
@@ -62,15 +64,21 @@ def _reply_with(home, text):
     home.runner._handle_message = handle
 
 
-async def _producer_turn(home, text):
+async def _producer_turn(home, text, *, message='[Cronjob "Box doctor"] report', **params):
     """A scheduled report delivered with deliver=bot-chat: a producer admission, then the drain."""
     from gateway.session_bot import deliver
     connection = SimpleNamespace(authority=home.authority, actor=ACTOR)
-    await deliver(connection, dict(id=uuid.uuid4().hex, profile='default', message='[Cronjob "Box doctor"] report'))
+    await deliver(connection, dict(id=uuid.uuid4().hex, profile='default', message=message, **params))
     _reply_with(home, text)
     await home.authority._drain(home.ref)
     home.service.drain_once()
     return home.sender.jobs
+
+
+# The admitted text of a heartbeat round that staged a decision (cron/scheduler_delivery.bot_chat_message).
+DECISION = ('[Cronjob "Ava heartbeat" output — scheduled job, not the user. Review it, act on anything that '
+            'needs action, and summarize for the chat.]\n\n[NEEDS YOU] Staged | ready for your decision\n'
+            'A. Gmail reply saved, unsent.')
 
 
 @pytest.mark.asyncio
@@ -199,3 +207,200 @@ async def test_all_chats_policy_receives_needs_you_without_explicit_home_lease(t
     finally:
         home.service.close()
         home.db.close()
+
+
+# ── producer-marked decisions (cron bot-chat admitted as ``attention``) ──────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_an_attention_admission_alerts_once_when_the_reply_drops_the_marker(tmp_path, monkeypatch):
+    """The 2026-11-29 00:01 miss: Home Ava summarized the decision without the marker. The producer's
+    trusted category alerts anyway, previewing the producer's own first line after the marker."""
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        jobs = await _producer_turn(home, 'The heartbeat has two replies ready for you.',
+                                    message=DECISION, notification_category='attention')
+        assert len(jobs) == 1
+        assert jobs[0]['payload']['aps']['alert']['body'] == 'Staged | ready for your decision'
+        assert jobs[0]['payload']['hermex.destination']['canonical_root_id'] == home.ref.session_id
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_attention_admission_whose_reply_keeps_the_marker_alerts_once_with_the_reply(tmp_path, monkeypatch):
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        jobs = await _producer_turn(home, '[NEEDS YOU] Two replies wait for your OK.',
+                                    message=DECISION, notification_category='attention')
+        assert len(jobs) == 1, 'one alert per turn, never one for the admission and one for the reply'
+        assert jobs[0]['payload']['aps']['alert']['body'] == 'Two replies wait for your OK.'
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_attention_admission_alerts_even_when_the_reply_is_empty(tmp_path, monkeypatch):
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        jobs = await _producer_turn(home, '', message=DECISION, notification_category='attention')
+        assert len(jobs) == 1
+        assert jobs[0]['payload']['aps']['alert']['body'] == 'Staged | ready for your decision'
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('error', 'retried', 'flag'), [
+    ('Error code: 503 overloaded', True, {'failed': True}),
+    ('Error code: 401 invalid api key', False, {'failed': True}),
+    ('partial answer that mentions the provider rate limit', None, {'partial': True}),  # error, no failed flag
+])
+async def test_a_failed_attention_turn_alerts_once_and_its_retry_never_again(tmp_path, monkeypatch, error, retried, flag):
+    """A decision reaches the phone even when Home Ava's turn fails: the delivery's first attempt
+    alerts whatever its outcome (previewing the producer's text, not the error), and the one automatic
+    retry a transient failure gets (``session_bot._maybe_retry``) never alerts a second time."""
+    from gateway.session_bot import deliver
+    from gateway.session_results import execution_result
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        connection = SimpleNamespace(authority=home.authority, actor=ACTOR)
+        params = dict(id=uuid.uuid4().hex, profile='default', message=DECISION, notification_category='attention')
+        await deliver(connection, params)
+
+        async def fail(event):
+            execution_result.get()['result'] = {'final_response': error, 'messages': [], **flag,
+                                                'completed': False, 'error': error}
+            return error
+        home.runner._handle_message = fail
+        await home.authority._drain(home.ref)
+        home.service.drain_once()
+        assert len(home.sender.jobs) == 1
+        assert home.sender.jobs[0]['payload']['aps']['alert']['body'] == 'Staged | ready for your decision'
+        await deliver(connection, params)  # cron's same-id replay: admits the one retry when eligible
+        _reply_with(home, '[NEEDS YOU] Two replies wait for your OK.')
+        await home.authority._drain(home.ref)
+        home.service.drain_once()
+        rows = home.db.admissions.list(session_id=home.ref.session_id, pending_only=False)
+        if retried is not None:
+            assert [row.outcome for row in rows] == (['failed', 'completed'] if retried else ['failed'])
+        assert len(home.sender.jobs) == 1, 'one decision, one alert'
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_unmarked_producer_keeps_the_reply_driven_alert(tmp_path, monkeypatch):
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        jobs = await _producer_turn(home, '[NEEDS YOU] Ava judged this one needs you.', message=DECISION.replace('[NEEDS YOU] ', ''))
+        assert len(jobs) == 1
+        assert jobs[0]['payload']['aps']['alert']['body'] == 'Ava judged this one needs you.'
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_marked_message_without_the_attention_category_never_alerts_on_its_text(tmp_path, monkeypatch):
+    """The gateway never infers attention from message text: a producer's [NEEDS YOU] admitted as a
+    plain result alerts only if Home Ava's own reply opens with the marker."""
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        assert await _producer_turn(home, 'Two replies are staged.', message=DECISION) == []
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_authored_delivery_can_never_be_attention(tmp_path, monkeypatch):
+    """A teammate DM (an authored relay) asking for ``attention`` is refused before admission."""
+    from gateway.session_bot import deliver
+    from persistence.core.errors import AuthorityRefusal
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        with pytest.raises(AuthorityRefusal, match='invalid_params'):
+            await deliver(SimpleNamespace(authority=home.authority, actor=ACTOR), dict(
+                id=uuid.uuid4().hex, profile='default', message='[NEEDS YOU] buzz him',
+                author={'id': 'bot:coder', 'name': 'coder', 'is_bot': True}, notification_category='attention'))
+        assert home.db.admissions.list(session_id=home.ref.session_id, pending_only=False) == []
+        await home.authority._drain(home.ref)
+        home.service.drain_once()
+        assert home.sender.jobs == []
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_attention_replay_returns_the_receipt_and_a_category_change_conflicts(tmp_path, monkeypatch):
+    from gateway.session_bot import deliver
+    from persistence.core.errors import AuthorityRefusal
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        connection = SimpleNamespace(authority=home.authority, actor=ACTOR)
+        params = dict(id='c' * 32, profile='default', message=DECISION, notification_category='attention')
+        first = await deliver(connection, params)
+        assert (await deliver(connection, params))['admission_id'] == first['admission_id']
+        for other in ('result', 'diagnostic'):
+            with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+                await deliver(connection, {**params, 'notification_category': other})
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            await deliver(connection, {k: v for k, v in params.items() if k != 'notification_category'})
+        assert len(home.db.admissions.list(session_id=home.ref.session_id, pending_only=False)) == 1
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_attention_outside_home_records_nothing(tmp_path, monkeypatch):
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        monkeypatch.setattr(session_home_alert, '_canonical_root', lambda store, sid: None)
+        assert await _producer_turn(home, 'summary', message=DECISION, notification_category='attention') == []
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_attention_in_a_compute_host_child_records_nothing(tmp_path, monkeypatch):
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        # The real push_service, resolving to this fixture's outbox: only the compute-host gate differs.
+        monkeypatch.setattr(session_home_alert, 'push_service', _REAL_PUSH_SERVICE)
+        monkeypatch.setattr('tui_gateway.mobile_push.service_for_home', lambda _home: home.service)
+        monkeypatch.setenv('HERMES_COMPUTE_HOST_CHILD', '1')
+        assert await _producer_turn(home, 'summary', message=DECISION, notification_category='attention') == []
+        monkeypatch.delenv('HERMES_COMPUTE_HOST_CHILD')
+        assert len(await _producer_turn(home, 'summary', message=DECISION, notification_category='attention')) == 1
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_broken_outbox_never_fails_an_attention_turn(tmp_path, monkeypatch):
+    home = await _home(tmp_path, monkeypatch)
+    try:
+        def broken():
+            raise OSError('disk gone')
+        monkeypatch.setattr(session_home_alert, 'push_service', broken)
+        assert await _producer_turn(home, 'summary', message=DECISION, notification_category='attention') == []
+        rows = home.db.admissions.list(session_id=home.ref.session_id, pending_only=False)
+        assert [row.outcome for row in rows] == ['completed']
+    finally:
+        home.service.close()
+        home.db.close()
+
+
+def test_the_producer_preview_is_the_text_after_the_marker():
+    assert session_home_alert.producer_needs_you_body(DECISION).startswith('Staged | ready for your decision')
+    assert session_home_alert.producer_needs_you_body('[NEEDS YOU] bare') == 'bare'
+    assert session_home_alert.producer_needs_you_body('[Cronjob "x" output]\n\nno marker') == ''

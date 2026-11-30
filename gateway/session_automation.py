@@ -380,12 +380,17 @@ def _owner(runner, event, authority):
     return entry
 
 
-def automation_notification_metadata(metadata):
-    """Validate trusted producer category; omit the default from old fingerprints."""
+def automation_notification_metadata(metadata, *, attention=False):
+    """Validate trusted producer category; omit the default from old fingerprints.
+
+    ``attention`` (a decision that alerts the phone, ``gateway/session_home_alert``) is accepted only
+    where the caller says so: an unauthored Bot Chat delivery (cron bot-chat, ``gateway/session_bot``)
+    and the restore of a row already admitted that way. Every other producer door (wakes, background
+    completions, a relayed DM) keeps refusing it."""
     category = metadata.get('notification_category', 'result')
-    if category not in ('result', 'diagnostic'):
+    if category not in (('result', 'diagnostic', 'attention') if attention else ('result', 'diagnostic')):
         raise AuthorityRefusal('invalid_params')
-    return {'notification_category': category} if category == 'diagnostic' else {}
+    return {} if category == 'result' else {'notification_category': category}
 
 
 _DISPLAY_TEXT_LIMIT = 2000
@@ -526,19 +531,21 @@ def wake_route_envelope(authority, entry, requester_user_id=None):
     return None
 
 
-def snapshot_automation(authority, adapter, event, identity):
+def snapshot_automation(authority, adapter, event, identity, *, attention=False):
     runner = authority.runner
+    # An authored turn (a teammate's DM) is never a producer's decision, whatever its caller asked.
+    attention = attention and event.metadata.get('turn_author') is None
     if (not event.internal or event.message_type != MessageType.TEXT or event.is_command()
             or not isinstance(event.text, str) or not identity
             or event.media_urls or event.prompt_response or event.source.platform == Platform.API_SERVER
             or set(event.metadata) - _AUTOMATION_METADATA):
         raise AuthorityRefusal('invalid_params')
-    notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
-                    | _tick_metadata(event.metadata))
+    notification = (automation_notification_metadata(event.metadata, attention=attention)
+                    | automation_display_metadata(event.metadata) | _tick_metadata(event.metadata))
     entry = _owner(runner, event, authority)
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
-        return snapshot_local_automation(authority, adapter, event, identity, entry)
+        return snapshot_local_automation(authority, adapter, event, identity, entry, attention=attention)
     from gateway.session_envelope import restore_native
     owner = authority.logical_owner(entry.session_id)
     envelope = wake_route_envelope(authority, entry, event.metadata.get('requester_user_id'))
@@ -614,11 +621,11 @@ def _local_automation_owner(authority, adapter, event, entry):
     return ref, live
 
 
-def snapshot_local_automation(authority, adapter, event, identity, entry):
+def snapshot_local_automation(authority, adapter, event, identity, entry, *, attention=False):
     ref, _live = _local_automation_owner(authority, adapter, event, entry)
     descriptor = {'identity': identity, 'owner': ref.session_id,
                   'route': entry.session_key, 'target': entry.session_id}
-    descriptor.update(automation_notification_metadata(event.metadata))
+    descriptor.update(automation_notification_metadata(event.metadata, attention=attention))
     descriptor.update(automation_display_metadata(event.metadata))
     descriptor.update(_tick_metadata(event.metadata))
     if 'completion_wakes_parent' in event.metadata:
@@ -674,7 +681,7 @@ def restore_local_automation(authority, ref, row):
     event = MessageEvent(text=row['payload']['text'], source=live.source, internal=True,
         message_id=descriptor['identity'], metadata={'gateway_session_key': live.route,
             'gateway_session_id': entry.session_id})
-    event.metadata.update(automation_notification_metadata(descriptor))
+    event.metadata.update(automation_notification_metadata(descriptor, attention=True))  # validated at admission
     event.metadata.update(automation_display_metadata(descriptor))
     if descriptor.get('turn_author') is not None:
         event.metadata['turn_author'] = deepcopy(descriptor['turn_author'])
@@ -683,13 +690,14 @@ def restore_local_automation(authority, ref, row):
     return event
 
 
-async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None):
+async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, attention=False):
     """``replaces``: a queued automation row of the same session this input supersedes (a liveness
     tick carrying the output of the one still waiting). Its cancellation commits in this admission's
     own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
-    batch absorbs (``QueuedFold``), given the tick admission ids it may sit behind."""
+    batch absorbs (``QueuedFold``), given the tick admission ids it may sit behind. ``attention``:
+    only the Bot Chat delivery door passes it (``automation_notification_metadata``)."""
     authority._require_admission_open()
-    payload, entry = snapshot_automation(authority, adapter, event, identity)
+    payload, entry = snapshot_automation(authority, adapter, event, identity, attention=attention)
     from gateway.session_authority import LiveSession
     sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
     ref = SessionRef(authority.profile_id, sid)

@@ -553,6 +553,14 @@ def peer_wait_admission(authority, record):
     return None, False
 
 
+def _attention_flag(event):
+    """``admit_automation``'s opt-in for an unauthored delivery's ``attention`` category (validated
+    above); omitted otherwise, so every other admission keeps its exact call."""
+    metadata = event.metadata
+    return ({'attention': True} if metadata.get('notification_category') == 'attention'
+            and metadata.get('turn_author') is None else {})
+
+
 def _retry_identity(key):
     return 'bot:' + key + ':retry'
 
@@ -616,14 +624,16 @@ async def _maybe_retry(authority, home, path, record):
     event = MessageEvent(text=record['message'], source=live.source, internal=True,
         message_id=identity, metadata={'gateway_session_key': live.route, 'gateway_session_id': entry.session_id})
     from gateway.session_automation import automation_notification_metadata
-    event.metadata.update(automation_notification_metadata(record))
+    attention = record.get('author') is None
+    event.metadata.update(automation_notification_metadata(record, attention=attention))
     if record.get('author') is not None:
         event.metadata['turn_author'] = dict(record['author'])
     record['retry'] = {'identity': identity}
     record.update(status='queued', reply='')
     await write_receipt(home, record)
     try:
-        receipt = await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, identity)
+        receipt = await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, identity,
+                                                   **_attention_flag(event))
     except AuthorityRefusal as exc:
         if exc.reason != 'queue_full':
             raise
@@ -808,7 +818,10 @@ def _delivery_params(authority, actor, params):
     if set(params) - {'id', 'profile', 'message', 'session_id', 'author', 'notification_category'}:
         raise AuthorityRefusal('invalid_params')
     from gateway.session_automation import automation_notification_metadata
-    notification = automation_notification_metadata(params)
+    # ``attention`` (the phone alerts for this turn, ``gateway/session_home_alert``) is a trusted
+    # producer's decision: cron bot-chat sets it from its job's own output. A relayed DM carries an
+    # author and never may; the cross-connection bridge refuses it before it gets here.
+    notification = automation_notification_metadata(params, attention=params.get('author') is None)
     category = notification.get('notification_category', 'result')
     try:
         key = _delivery_id(params.get('id'))
@@ -929,7 +942,7 @@ def _not_sent_record(authority, actor, home, key, message, author, category):
     record = dict(delivery_id=key, profile_home=str(home), session_id=store.lineage.tip(row.session_id),
                   principal_id=actor.subject, message=message, status='failed', refused=True, reply='',
                   error='Settled as not sent after a session-writer refusal', reason=HELD_NOT_SENT)
-    record.update(automation_notification_metadata({'notification_category': category}))
+    record.update(automation_notification_metadata({'notification_category': category}, attention=author is None))
     if author is not None:
         record['author'] = dict(author)
     return record
@@ -954,7 +967,8 @@ async def _held_by_another_writer(home, key, exc):
 async def _admit(authority, actor, home, root, key, message, ref, live, entry, author=None, legacy=None,
                  notification_category='result'):
     from gateway.session_automation import automation_notification_metadata
-    notification = automation_notification_metadata({'notification_category': notification_category})
+    notification = automation_notification_metadata({'notification_category': notification_category},
+                                                    attention=author is None)
     path = root / f'{key}.json'
     event = MessageEvent(text=message, source=live.source, internal=True,
         message_id='bot:' + key, metadata={'gateway_session_key': live.route,
@@ -977,7 +991,8 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             return None
         raise AuthorityRefusal('admission_conflict')
     try:
-        receipt = await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, 'bot:' + key)
+        receipt = await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, 'bot:' + key,
+                                                   **_attention_flag(event))
     except AuthorityRefusal as exc:
         if _admission_at(authority, ref.session_id, 'bot:' + key) is not None:
             raise  # committed after all: the pin stays the explicit unknown record
