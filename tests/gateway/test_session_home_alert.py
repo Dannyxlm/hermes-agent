@@ -254,24 +254,40 @@ async def test_an_attention_admission_alerts_even_when_the_reply_is_empty(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_a_failed_attention_turn_does_not_alert(tmp_path, monkeypatch):
-    """A failed Home turn gets the delivery's one automatic retry under the same category
-    (``session_bot._maybe_retry``), and that settled retry alerts; alerting the failure too would buzz twice."""
+@pytest.mark.parametrize(('error', 'retried', 'flag'), [
+    ('Error code: 503 overloaded', True, {'failed': True}),
+    ('Error code: 401 invalid api key', False, {'failed': True}),
+    ('partial answer that mentions the provider rate limit', None, {'partial': True}),  # error, no failed flag
+])
+async def test_a_failed_attention_turn_alerts_once_and_its_retry_never_again(tmp_path, monkeypatch, error, retried, flag):
+    """A decision reaches the phone even when Home Ava's turn fails: the delivery's first attempt
+    alerts whatever its outcome (previewing the producer's text, not the error), and the one automatic
+    retry a transient failure gets (``session_bot._maybe_retry``) never alerts a second time."""
     from gateway.session_bot import deliver
     from gateway.session_results import execution_result
     home = await _home(tmp_path, monkeypatch)
     try:
-        await deliver(SimpleNamespace(authority=home.authority, actor=ACTOR),
-                      dict(id=uuid.uuid4().hex, profile='default', message=DECISION, notification_category='attention'))
+        connection = SimpleNamespace(authority=home.authority, actor=ACTOR)
+        params = dict(id=uuid.uuid4().hex, profile='default', message=DECISION, notification_category='attention')
+        await deliver(connection, params)
 
         async def fail(event):
-            execution_result.get()['result'] = {'final_response': 'provider down', 'messages': [],
-                                                'failed': True, 'completed': False, 'error': 'provider down'}
-            return 'provider down'
+            execution_result.get()['result'] = {'final_response': error, 'messages': [], **flag,
+                                                'completed': False, 'error': error}
+            return error
         home.runner._handle_message = fail
         await home.authority._drain(home.ref)
         home.service.drain_once()
-        assert home.sender.jobs == []
+        assert len(home.sender.jobs) == 1
+        assert home.sender.jobs[0]['payload']['aps']['alert']['body'] == 'Staged | ready for your decision'
+        await deliver(connection, params)  # cron's same-id replay: admits the one retry when eligible
+        _reply_with(home, '[NEEDS YOU] Two replies wait for your OK.')
+        await home.authority._drain(home.ref)
+        home.service.drain_once()
+        rows = home.db.admissions.list(session_id=home.ref.session_id, pending_only=False)
+        if retried is not None:
+            assert [row.outcome for row in rows] == (['failed', 'completed'] if retried else ['failed'])
+        assert len(home.sender.jobs) == 1, 'one decision, one alert'
     finally:
         home.service.close()
         home.db.close()

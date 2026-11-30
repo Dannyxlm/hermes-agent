@@ -119,6 +119,32 @@ def record_needs_you(authority, ref, body) -> bool:
     return service.record(scope, run["run_id"], "needs-you", "complete", preview=preview, category="attention")
 
 
+def _bot_retry_attempt(row) -> bool:
+    """Whether the row is a Bot Chat delivery's one automatic retry (``session_bot._retry_identity``)."""
+    request_id = row.get('request_id') if isinstance(row, dict) else None
+    return isinstance(request_id, str) and request_id.startswith('bot:') and request_id.endswith(':retry')
+
+
+async def alert_for_producer_turn(authority, ref, row, response, result) -> None:
+    """The one alert a finished producer turn may record (none for a viewer's or API turn; the caller
+    filters those).
+
+    - Admitted as ``attention`` (a trusted producer's decision): alerts on the delivery's FIRST attempt
+      whatever its outcome, with or without a reply, so a decision always reaches the phone exactly
+      once. A failed attempt previews the producer's own text (its reply is an error); the delivery's
+      automatic retry (``session_bot._maybe_retry``) never alerts again.
+    - Otherwise: a settled, non-failed reply that opens with the marker alerts (the reply's judgment).
+    """
+    failed = bool(result.get('failed') or result.get('error'))  # the settlement predicate (session_results)
+    if admitted_attention(row):
+        if _bot_retry_attempt(row):
+            return
+        text = row['payload'].get('text', '') if isinstance(row.get('payload'), dict) else ''
+        await notify_if_needed(authority, ref, None if failed else response, attention_text=text)
+    elif response and not result.get('failed'):
+        await notify_if_needed(authority, ref, response)
+
+
 async def notify_if_needed(authority, ref, content, *, attention_text=None) -> None:
     """Best effort, for a producer turn's final reply: a failed projection never fails the turn.
 
