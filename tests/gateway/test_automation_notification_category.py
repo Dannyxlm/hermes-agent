@@ -244,3 +244,93 @@ async def test_refused_watch_wake_logs_the_refusal_code(tmp_path, monkeypatch, c
             'Watch notification not admitted for discord chat=42: admission_conflict']
     finally:
         authority.runner.session_store.close_all_db_handles()
+
+
+# ── ``attention``: only an unauthored Bot Chat delivery (cron bot-chat) may carry it ─────────────
+
+
+def test_live_delivery_forwards_and_echoes_attention(tmp_path, monkeypatch):
+    from tools import bot_live_delivery as live
+    calls = []
+    monkeypatch.setattr(live, 'authority_delivery', lambda home, params: calls.append(params) or {'status': 'queued'})
+    owner = dict(profile_home=str(tmp_path), session_id='bot', canonical=True,
+                 lease_id='fixture', live_session_id='bot')
+    receipt = live.deliver_to_live_owner(tmp_path, owner, 'decision', notification_category='attention')
+    assert calls[0]['notification_category'] == 'attention'
+    assert receipt['notification_category'] == 'attention'
+    with pytest.raises(ValueError):
+        live.deliver_to_live_owner(tmp_path, owner, 'decision', notification_category='loud')
+
+
+@pytest.mark.asyncio
+async def test_bot_attention_is_committed_and_restored(tmp_path, monkeypatch):
+    from gateway.session_bot import deliver
+    from gateway.session_local import create_local_session
+    from gateway.session_local_title import title_new_session
+    from gateway.session_automation import restore_local_automation
+    _runner, authority = await _authority(tmp_path, monkeypatch)
+    actor = SessionActor('test-owner', 'default', frozenset({'session:create', 'session:submit', 'session:read'}), 'fixture')
+    try:
+        ref = create_local_session(authority, actor, dict(request_id='bot', source='gui', model='fixture', toolsets=[]))
+        title_new_session(authority, ref, 'Bot Chat')
+        first = await deliver(SimpleNamespace(authority=authority, actor=actor),
+                              dict(id='a' * 32, profile='default', message='decision', notification_category='attention'))
+        row = admission_row(authority.persistence.admissions.get(admission_id=first['admission_id']))
+        assert row['payload']['local_automation_v1']['notification_category'] == 'attention'
+        assert restore_local_automation(authority, ref, row).metadata['notification_category'] == 'attention'
+    finally:
+        authority.runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_local_automation_outside_the_bot_door_cannot_be_attention(tmp_path, monkeypatch):
+    """A background completion or kanban wake into the Bot Chat goes through ``admit_automation``
+    directly: ``attention`` there is refused, so no producer but cron bot-chat can force a push."""
+    from gateway.session_local import create_local_session
+    from gateway.session_local_title import title_new_session
+    from gateway.session_detached import route_entry
+    _runner, authority = await _authority(tmp_path, monkeypatch)
+    actor = SessionActor('test-owner', 'default', frozenset({'session:create', 'session:submit', 'session:read'}), 'fixture')
+    try:
+        ref = create_local_session(authority, actor, dict(request_id='bot', source='gui', model='fixture', toolsets=[]))
+        title_new_session(authority, ref, 'Bot Chat')
+        live = authority.sessions[ref.session_id]
+        entry = route_entry(authority, live.route)
+        event = MessageEvent(text='[NEEDS YOU] buzz', source=live.source, internal=True, message_id='completion:x',
+                             metadata={'gateway_session_key': live.route, 'gateway_session_id': entry.session_id,
+                                       'notification_category': 'attention'})
+        with pytest.raises(AuthorityRefusal, match='invalid_params'):
+            await authority.admit_automation(authority.runner._adapter_for_source(live.source), event, 'completion:x')
+        assert authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False) == []
+    finally:
+        authority.runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_native_wake_cannot_be_attention(tmp_path, monkeypatch):
+    _runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-attention')
+    try:
+        event = MessageEvent(text='notice', source=source, internal=True,
+                             metadata={**metadata, 'notification_category': 'attention'})
+        with pytest.raises(AuthorityRefusal, match='invalid_params'):
+            await authority.admit_automation(adapter, event, 'kanban-wake')
+    finally:
+        authority.runner.session_store.close_all_db_handles()
+
+
+def test_the_relay_bridge_refuses_attention(tmp_path, monkeypatch):
+    """The cross-connection bridge (``bot_relay.deliver`` on the TUI gateway) carries DMs, never a
+    producer's decision: it refuses ``attention`` before dialing the authority."""
+    from tools import bot_live_delivery
+    from tui_gateway import server as srv
+    home = tmp_path / '.hermes'
+    (home / 'profiles' / 'ops').mkdir(parents=True)
+    (home / 'profiles' / 'ops' / 'config.yaml').touch()
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setattr(bot_live_delivery, 'authority_delivery', lambda *a: pytest.fail('bridge dialed the authority'))
+    monkeypatch.setattr(srv, 'current_transport', lambda: None)
+    for sender in ({}, {'from_profile': 'coder', 'from_handle': 'coder'}):
+        response = srv._methods['bot_relay.deliver'](1, {
+            'id': 'a' * 32, 'profile': 'ops', 'message': '[NEEDS YOU] buzz', 'notification_category': 'attention',
+            **sender})
+        assert response['error']['data']['reason'] == 'invalid_params'

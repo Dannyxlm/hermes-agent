@@ -733,6 +733,22 @@ def bot_chat_message(job: dict, content: str) -> str:
     )
 
 
+def bot_chat_notification_category(content, *, for_failure: bool) -> str:
+    """The admission category of one cron bot-chat delivery, decided here at the producer edge.
+
+    A failure notice is ``diagnostic`` (its reply stays muted), whatever its text says. Output whose
+    raw text opens with ``[NEEDS YOU]`` (after leading whitespace, case-insensitive: the heartbeat's
+    staged-decision marker) is ``attention``: the Home turn alerts the phone once whether or not the
+    reply repeats the marker (``gateway/session_home_alert``). Everything else is a ``result``. The
+    gateway never infers this from message text; the deferred drain derives it from the same parked
+    raw output, so a round queued while the gateway was down pushes too.
+    """
+    from gateway.session_home_alert import needs_you_body
+    if for_failure:
+        return "diagnostic"
+    return "attention" if needs_you_body(content) is not None else "result"
+
+
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                          for_failure: bool = False) -> Optional[str]:
     """Admit job output to the target profile's authority as a real inbound Bot Chat turn.
@@ -755,6 +771,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     job_id = job.get("id", "?")
     profile_label = profile or "(own)"
     message = bot_chat_message(job, content)
+    category = bot_chat_notification_category(content, for_failure=for_failure)
     try:
         source_home = get_hermes_home().resolve()
         home = (get_profile_dir(profile) if profile else source_home).resolve()
@@ -789,11 +806,12 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                 return f"{target} queued (receipt {key}): target profile not running; admitted once it is"
             if owner is None:
                 return f"bot-chat delivery to profile '{profile_label}' unverified: no canonical Bot Chat"
-            # A failure notice rides as ``diagnostic`` so the target's reply stays muted.
+            # A failure notice rides as ``diagnostic`` so the target's reply stays muted; a staged
+            # decision as ``attention`` so the phone alerts (``bot_chat_notification_category``).
             receipt = deliver_to_live_owner(home, owner, message, delivery_id=key,
-                **({"notification_category": "diagnostic"} if for_failure else {}))
+                **({"notification_category": category} if category != "result" else {}))
         if (receipt["message"] != message
-                or receipt.get("notification_category", "result") != ("diagnostic" if for_failure else "result")):
+                or receipt.get("notification_category", "result") != category):
             raise ValueError("delivery id already belongs to a different payload")
         status = receipt["status"]
         receipts = job.setdefault("_bot_chat_delivery_receipts", {})

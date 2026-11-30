@@ -303,6 +303,9 @@ def deliver_to_live_owner(
 ) -> dict[str, Any]:
     """Return durable admission immediately, without waiting for the owner.
 
+    ``notification_category``: ``result`` (default), ``diagnostic`` (a failure notice; the reply
+    stays muted) or ``attention`` (an unauthored producer's decision; the turn alerts the phone).
+
     Retry with the same id AND pinned owner/message to inspect the existing
     state. Reusing an id with a different payload is an error, never an overwrite.
     """
@@ -322,10 +325,14 @@ def _door(call: Callable[[Path, dict], dict], profile_home, owner, message, *, d
     pinned = _owner(profile_home, owner)
     if not isinstance(message, str):
         raise ValueError("message must be a string")
-    if notification_category not in ('result', 'diagnostic'):
+    # ``attention``: a producer's decision that alerts the phone (cron bot-chat only; the authority
+    # refuses it on an authored delivery). ``diagnostic`` mutes the reply. ``result`` is the default.
+    if notification_category not in ('result', 'diagnostic', 'attention'):
         raise ValueError("invalid notification category")
+    if notification_category == 'attention' and author:
+        raise ValueError("an authored delivery cannot be attention")
     home = Path(profile_home).resolve()
-    category = {"notification_category": "diagnostic"} if notification_category == "diagnostic" else {}
+    category = {} if notification_category == "result" else {"notification_category": notification_category}
     # The authority refuses a category-changing replay (admission_conflict), so the admitted
     # category is the producer's; echo it so callers can check the receipt's identity.
     return {**call(home, dict(id=_delivery_id(delivery_id if delivery_id is not None else uuid.uuid4().hex),

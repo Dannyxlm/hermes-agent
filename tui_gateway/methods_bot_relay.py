@@ -74,6 +74,10 @@ def _(rid, params: dict, _root=_relay_root) -> dict:
         profile = params.get('profile')
         if not isinstance(profile, str) or not _HANDLE_RE.fullmatch(profile):
             raise ValueError('invalid profile')
+        if params.get('notification_category') == 'attention':
+            # A relayed DM is never a producer's decision: only cron bot-chat, dialing its own
+            # profile's authority directly, may make a turn alert the phone.
+            raise ValueError('attention is not relayable')
     except ValueError:
         return _err(rid, 4090, 'invalid_params', data={'reason': 'invalid_params'})
     from tools.bot_relay import delivery_turn_author, relaying_principal_author

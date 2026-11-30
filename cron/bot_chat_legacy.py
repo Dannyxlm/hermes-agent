@@ -104,7 +104,7 @@ def _malformed(record: dict) -> str:
 
 def _dispose(path: Path, record: dict) -> bool:
     """Decide one queued record in place; False leaves it queued for a later tick."""
-    from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, bot_chat_message
+    from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, bot_chat_message, bot_chat_notification_category
     from gateway.warning_notifications import warning_notifications_enabled
     from hermes_cli.config_effective import load_user_config_effective
     from tools.bot_live_delivery import deliver_to_live_owner, find_canonical_live_owner
@@ -132,7 +132,9 @@ def _dispose(path: Path, record: dict) -> bool:
         try:
             receipt = deliver_to_live_owner(
                 home, owner, bot_chat_message(record.get("job") or {}, record["content"]),
-                delivery_id=record["id"], notification_category="diagnostic" if for_failure else "result")
+                delivery_id=record["id"],
+                # The parked raw output decides it exactly as the live lane did (same id, same category).
+                notification_category=bot_chat_notification_category(record["content"], for_failure=for_failure))
         except Exception as exc:
             # The door is idempotent per id (a replay returns the existing receipt), so the
             # record stays queued for the next tick; log loudly once, quietly after.

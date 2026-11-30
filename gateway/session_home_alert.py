@@ -3,9 +3,15 @@
 Replies to a viewer's own prompt already reach the phone through the turn's push projection
 (``tui_gateway/methods_mobile_push.py``). Turns the gateway runs for a producer (a scheduled job's
 report, a teammate's DM, a background completion) have no such projection, so the phone only sees
-them as new messages. A producer turn's final reply that opens with ``NEEDS_YOU`` is the one
-exception: it records one completed run on the Bot Chat's canonical push scope, alerting as
-*attention* every device holding that chat's alert lease, under the device's own preview choice.
+them as new messages. Two producer turns are the exception, and each records exactly one completed
+run on the Bot Chat's canonical push scope, alerting as *attention* every device holding that chat's
+alert lease, under the device's own preview choice:
+
+- a turn admitted as ``attention``: a trusted producer's decision (cron bot-chat output that opens
+  with ``NEEDS_YOU``, ``cron/scheduler_delivery.bot_chat_notification_category``). It alerts whether
+  or not the reply keeps the marker, previewing the reply when it does and the producer's own text
+  after the marker otherwise;
+- any other producer turn whose final reply opens with ``NEEDS_YOU`` (the reply's own judgment).
 """
 from __future__ import annotations
 
@@ -28,6 +34,30 @@ def needs_you_body(content) -> str | None:
     if text[:len(NEEDS_YOU)].upper() != NEEDS_YOU:
         return None
     return text[len(NEEDS_YOU):].strip()
+
+
+def producer_needs_you_body(text) -> str:
+    """The preview of an ``attention`` admission's own text: what follows its ``NEEDS_YOU`` marker.
+
+    The admitted text is cron's scrubbed wrapper (``bot_chat_message``): a one-line attribution, a
+    blank line, then the job's output, which opens with the marker. Preview only; the category, never
+    this text, decides that the turn alerts. Empty when the text carries no marker where expected."""
+    if not isinstance(text, str):
+        return ''
+    _attribution, separator, output = text.partition('\n\n')
+    body = needs_you_body(output) if separator else None
+    if body is None:
+        body = needs_you_body(text)
+    return body or ''
+
+
+def admitted_attention(row) -> bool:
+    """Whether the admission row was committed as a producer's ``attention`` decision."""
+    payload = row.get('payload') if isinstance(row, dict) else None
+    if not isinstance(payload, dict):
+        return False
+    descriptor = payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation') or {}
+    return isinstance(descriptor, dict) and descriptor.get('notification_category') == 'attention'
 
 
 def _canonical_root(store, session_id) -> str | None:
@@ -89,9 +119,14 @@ def record_needs_you(authority, ref, body) -> bool:
     return service.record(scope, run["run_id"], "needs-you", "complete", preview=preview, category="attention")
 
 
-async def notify_if_needed(authority, ref, content) -> None:
-    """Best effort, for a producer turn's final reply: a failed projection never fails the turn."""
+async def notify_if_needed(authority, ref, content, *, attention_text=None) -> None:
+    """Best effort, for a producer turn's final reply: a failed projection never fails the turn.
+
+    ``attention_text`` is the admitted text of an ``attention`` turn: it alerts even when the reply
+    lacks the marker (or is empty), and still exactly once when the reply has it too."""
     body = needs_you_body(content)
+    if body is None and attention_text is not None:
+        body = producer_needs_you_body(attention_text)
     if body is None or getattr(authority, "persistence", None) is None:
         return
     try:
