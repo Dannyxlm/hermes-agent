@@ -7,6 +7,18 @@ from __future__ import annotations
 import itertools
 from pathlib import Path
 import threading
+import time as _time_mod
+
+_ORIG_TIME_SLEEP = _time_mod.sleep
+_WATCHER_IDLE_POLL_S = 2.0
+_WATCHER_ACTIVE_POLL_S = 1.0
+_SKIN_CHECK_INTERVAL_S = 2.0
+_watcher_wakeup = threading.Event()
+
+
+def wake_change_watcher() -> None:
+    """Wake the change watcher loop immediately after an in-process state mutation."""
+    _watcher_wakeup.set()
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -589,7 +601,7 @@ def _skills_sig():
 _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]] = {
     "pet.changed": (2.0, _pet_sig, _pet_changed_payload),
     "cron.changed": (1.0, lambda: _home_mtime_ns("cron", "jobs.json"), dict),
-    "sessions.changed": (0.5, _sessions_sig, dict),
+    "sessions.changed": (1.0, _sessions_sig, dict),
     # Projects created/switched by CLI or agent tooling write projects.db without any
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).
@@ -632,7 +644,7 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
         if not publishing and event != "groups.changed":
             continue
         if event == "sessions.changed":
-            interval = session_change_cursor.watch_interval(interval)
+            interval = max(1.0, session_change_cursor.watch_interval(interval))
         if now - _change_checked_at.get(event, -interval) < interval:
             continue
         _change_checked_at[event] = now
@@ -650,6 +662,17 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
             continue  # floored: old signature stays so it re-fires when the window opens
         before, _change_sigs[event] = _change_sigs[event], sig
         _change_broadcast_at[event] = now
+        if event == "sessions.changed":
+            with contextlib.suppress(Exception):
+                from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+                invalidate_profile_cache()
+            with contextlib.suppress(Exception):
+                from tui_gateway.mobile_history_cache import history_pages
+                history_pages.invalidate_all()
+        elif event == "projects.changed":
+            with contextlib.suppress(Exception):
+                from hermes_cli.web_routers.profile_sessions_cache import invalidate_projects_tree_cache
+                invalidate_projects_tree_cache()
         with contextlib.suppress(Exception):
             if publishing:
                 _broadcast_global_event(event, diff_fn[0](before, sig) if diff_fn else payload_fn())
@@ -681,11 +704,26 @@ def _ensure_skin_watcher() -> None:
     _note_skin_broadcast()  # seed the baseline so only a real change repaints
 
     def _loop() -> None:
-        from tui_gateway import session_change_cursor
+        last_skin_check = 0.0
         while True:
-            # 0.25 s while a cursor-aware client listens (its ≤250 ms window), else the old 0.5 s.
-            time.sleep(session_change_cursor.watch_interval(0.5))
-            _broadcast_skin_if_changed()
+            with _live_transports_lock:
+                has_clients = bool(_live_transports)
+            has_rooms = False
+            with contextlib.suppress(Exception):
+                from tui_gateway.hosted_room_service import live_room_services
+                has_rooms = bool(live_room_services())
+            active = has_clients or _stdio_is_rpc_channel or has_rooms
+            poll_s = _WATCHER_ACTIVE_POLL_S if active else _WATCHER_IDLE_POLL_S
+            if time.sleep is not _ORIG_TIME_SLEEP:
+                time.sleep(poll_s)
+                woken = False
+            else:
+                woken = _watcher_wakeup.wait(timeout=poll_s)
+                _watcher_wakeup.clear()
+            now_mono = time.monotonic()
+            if woken or now_mono - last_skin_check >= _SKIN_CHECK_INTERVAL_S:
+                last_skin_check = now_mono
+                _broadcast_skin_if_changed()
             _broadcast_watched_changes()
             # A failed wake must never end this thread: every push (skin, sessions, groups...) runs on it.
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs

@@ -49334,6 +49334,18 @@
             "default": null,
             "title": "Messages Omitted"
           },
+          "has_more": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Has More"
+          },
           "hydrating": {
             "anyOf": [
               {
@@ -53046,6 +53058,30 @@
             "title": "Inline Images",
             "type": "boolean"
           },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Limit"
+          },
+          "message_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Message Limit"
+          },
           "chunked_response": {
             "default": false,
             "title": "Chunked Response",
@@ -53180,6 +53216,18 @@
             ],
             "default": null,
             "title": "Messages Omitted"
+          },
+          "has_more": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Has More"
           },
           "hydrating": {
             "anyOf": [

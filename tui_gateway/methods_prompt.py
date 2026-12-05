@@ -7,6 +7,7 @@ method_ctx.bind_module), so they reference server.py globals bare.
 import contextlib
 
 from .method_ctx import HandlerRegistry, bind_module
+from .methods_session import _invalidate_gateway_caches
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -1146,6 +1147,8 @@ def _dispatch_admitted_submit(
                     operations.restore_staged(receipts)
                 if attachment_admission is not None:
                     attachment_admission["dispatch_started"] = False
+            if "result" in isolated_response:
+                _invalidate_gateway_caches(session.get("profile_home"))
             return isolated_response
     if (err := _persist_session_row_for_submit(rid, session, text, display_kind)) is not None:
         return err
@@ -1171,6 +1174,7 @@ def _dispatch_admitted_submit(
     if attachment_admission is not None:
         attachment_admission["dispatch_started"] = True
     run_thread.start()
+    _invalidate_gateway_caches(session.get("profile_home"))
     return _ok(rid, {"status": "streaming", **survivor_fields})
 
 

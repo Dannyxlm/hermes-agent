@@ -1569,8 +1569,11 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
     # end of a tunnel: the local socket stays healthy while the laptop sleeps, so only a slow WS ping
     # notices the half-open tunnel (#101626). Its client count is tracked at the ASGI boundary so
     # the idle watchdog can retire the backend once nothing is connected.
+    from hermes_cli.web_server_lifecycle import _behind_reverse_proxy
+
     served_app = app
-    ping_interval, ping_timeout = (None, None) if _is_loopback else (
+    behind_proxy = _behind_reverse_proxy(bool(app.state.auth_required))
+    ping_interval, ping_timeout = (None, None) if (_is_loopback and not behind_proxy) else (
         _ws_ping_setting("ws_ping_interval"), _ws_ping_setting("ws_ping_timeout"))
     if ssh_isolated:
         from hermes_cli.web_server_idle_exit import (
@@ -1593,7 +1596,7 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False):
         ws_ping_timeout=ping_timeout,
         # Per-frame zlib on the loop buys nothing for a local client (build_listener_server); a peer
         # behind a tunnel (SSH-isolated backend, public gate) keeps it.
-        ws_per_message_deflate=ssh_isolated or not _is_loopback or bool(app.state.auth_required),
+        ws_per_message_deflate=False,
         ws_max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES,
         # Desktop sends a single SIGTERM and escalates to SIGKILL ~5s later;
         # uvicorn's default (None) waits on lingering ASGI tasks forever, so a

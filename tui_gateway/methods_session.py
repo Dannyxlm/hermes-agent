@@ -233,6 +233,24 @@ def _transport_tracks_read(transport) -> bool:
     return getattr(transport, "client", None) in _READ_STAMPING_CLIENTS
 
 
+def _invalidate_gateway_caches(profile_home=None) -> None:
+    try:
+        from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+        invalidate_profile_cache(profile_home)
+    except Exception:
+        pass
+    try:
+        from tui_gateway.mobile_history_cache import history_pages
+        history_pages.invalidate(profile_home)
+    except Exception:
+        pass
+    try:
+        from tui_gateway.change_watcher import wake_change_watcher
+        wake_change_watcher()
+    except Exception:
+        pass
+
+
 def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> dict:
     """``session.create``; ``copy_parent_history`` (``session.branch_stored``) reads the parent's
     transcript server-side and omits it from the reply."""
@@ -380,6 +398,7 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
     _schedule_session_cap_enforcement()  # trim detached idle sessions over the cap
     cwd = _sessions[sid]["cwd"]
     override = session_model_override or {}
+    _invalidate_gateway_caches(profile_home)
     messages = _history_to_messages(history, profile_home=profile_home)  # hidden seed rows are not on the wire; count what is (as resume does)
     return _ok(rid, {
         "session_id": sid, "stored_session_id": key, "message_count": len(messages),
@@ -559,6 +578,7 @@ class _Resume:
 
     inline_images = True  # class default so a ``__new__``-built ctx (tests) projects the full form
     omit_info = False
+    message_limit: int | None = None
     persistence = None  # the storage handle beside ``db``, released by the handler unless handed on
 
     def __init__(self, rid, params: dict, target: str) -> None:
@@ -573,8 +593,21 @@ class _Resume:
         # Desktop hydrates over REST; suppress the duplicate WS copy only when asked.
         self.omit_messages, self.eager_build = _flag(params, "omit_messages"), _flag(params, "eager_build")
         self.omit_info = _flag(params, "omit_info")
-        # inline_images=False renders image parts as "[image]" (#116511); default keeps data URIs.
-        self.inline_images = "inline_images" not in params or _flag(params, "inline_images")
+        source_param = params.get("source")
+        is_mobile_source = isinstance(source_param, str) and source_param == "mobile"
+        raw_limit = params.get("message_limit") if "message_limit" in params else params.get("limit")
+        if raw_limit is not None and isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit > 0:
+            self.message_limit = min(raw_limit, 500)
+        elif "message_limit" not in params and "limit" not in params and is_mobile_source:
+            self.message_limit = 100
+        else:
+            self.message_limit = None
+        # inline_images=False renders image parts as "[image]" (#116511); default keeps data URIs
+        # unless mobile explicitly opts in via source="mobile".
+        if "inline_images" in params:
+            self.inline_images = _flag(params, "inline_images")
+        else:
+            self.inline_images = not is_mobile_source
 
     def mint(self, prompts: bool = True) -> tuple:
         """``(runtime sid, source, cwd)`` for the live record this resume registers (+ gateway prompts on)."""
@@ -875,7 +908,8 @@ def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
     _cancel_ws_orphan_reap(sid)  # unconditionally: the fast path must never race the reap Timer
     payload = _live_session_payload(sid, session, cols=ctx.cols, touch=True, omit_messages=ctx.omit_messages,
                                     transport=current_transport() or _stdio_transport,
-                                    inline_images=ctx.inline_images, include_info=False)
+                                    inline_images=ctx.inline_images, include_info=False,
+                                    message_limit=getattr(ctx, "message_limit", None))
     payload["resumed"] = ctx.target
     if ctx.defer_history:
         payload.update(messages=[], hydrating=bool(session.get("resume_hydrating")),
@@ -894,10 +928,15 @@ def _resume_response(
     """Common resume payload; omit_messages counts ``count_source`` (client still learns the stored size)."""
     if messages is None:
         messages = ctx.messages(display)
+    msg_limit = getattr(ctx, "message_limit", None)
+    has_more = msg_limit is not None and not ctx.omit_messages and len(messages) > msg_limit
     if message_count is None:
         message_count = len(count_source) if ctx.omit_messages else len(messages)
+    if has_more:
+        messages = messages[-msg_limit:]
     payload = {"session_id": sid, "resumed": ctx.target, "message_count": message_count, "messages": messages,
                **({"messages_omitted": ctx.omit_messages} if hydrating is None else {"hydrating": hydrating}),
+               **({"has_more": True} if has_more else {}),
                "info": {**info, **_session_control_info(record)}, "inflight": None, "running": running, "session_key": ctx.target,
                "started_at": record["created_at"] if started_at is None else started_at, "status": status}
     if auto_continue is not None:
@@ -1167,6 +1206,7 @@ def _(rid, params: dict, session: dict) -> dict:
         cwd = _set_session_cwd(session, raw)
     except ValueError as e:
         return _err(rid, 4017, str(e))
+    _invalidate_gateway_caches(session.get("profile_home"))
     info = _cwd_info(session, cwd)
     _emit("session.info", params.get("session_id", ""), info)
     return _ok(rid, info)
@@ -1211,6 +1251,7 @@ def _(rid, params: dict) -> dict:
         except ValueError as e:
             return _err(rid, 4017, str(e))
         _emit("session.info", live_sid, _cwd_info(live, target_cwd, branch=branch))
+    _invalidate_gateway_caches(home)
     return _ok(rid, {"cwd": target_cwd, "branch": branch, "git_repo_root": root})
 
 
@@ -1274,6 +1315,8 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4023, "cannot delete an active session")
         except Exception as e:
             return _err(rid, 5036, f"delete failed: {e}")
+    if deleted:
+        _invalidate_gateway_caches(profile_home)
     return _ok(rid, {"deleted": target}) if deleted else _err(rid, 4007, "session not found")
 
 
@@ -1324,6 +1367,7 @@ def _(rid, params: dict, session: dict, persistence) -> dict:
             return _err(rid, 5007, str(e))
         session["pending_title"] = value if pending else None
         result = {"pending": pending, "title": value}
+        _invalidate_gateway_caches(session.get("profile_home"))
     _emit_session_info_for_session(params.get("session_id", ""), session)
     return _ok(rid, result)
 
@@ -1357,6 +1401,7 @@ def _(rid, params: dict) -> dict:
                     return _err(rid, 4001, "session not found")
                 change = persistence.sessions.set_archived(key, archived)
             emit_session_deleted(persistence.scope.profile_dir, change.archived_ids, reason="archive", primary=key)
+            _invalidate_gateway_caches(persistence.scope.profile_dir)
             return _ok(rid, {"archived": archived, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))
@@ -1389,6 +1434,7 @@ def _(rid, params: dict) -> dict:
                 if not (key := persistence.sessions.resolve_id(target)):
                     return _err(rid, 4001, "session not found")
                 persistence.sessions.set_hidden(key, hidden)
+            _invalidate_gateway_caches(persistence.scope.profile_dir)
             return _ok(rid, {"hidden": hidden, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))
@@ -2123,6 +2169,7 @@ def _(rid, params: dict, session: dict) -> dict:
                 return _err(rid, 5008, f"undo: {exc}")
     if removed:  # Ink /retry is undo + resend and says so via ``intent`` (helper: methods_tools).
         _tui_model_friction("retry" if params.get("intent") == "retry" else "undo", session)
+        _invalidate_gateway_caches(session.get("profile_home"))
     return _ok(rid, {"removed": removed, **_tools_mod("tui_gateway.checkpoints").undo_hint_fields(session, rewound, params)})
 
 
@@ -2176,6 +2223,7 @@ def _compress_live(rid, sid: str, session: dict, focus_topic: str) -> dict:
         info = _session_info(agent, session)
         _emit("session.info", sid, info)
         finalize_context_engine_compression_notification(agent, committed=True)
+        _invalidate_gateway_caches(session.get("profile_home"))
         return _ok(rid, {
             "status": "aborted" if summary["aborted"] else "compressed", "removed": removed,
             "before_messages": before_count, "after_messages": len(messages),
@@ -2193,7 +2241,10 @@ def _(rid, params: dict) -> dict:
     if err:
         return err
     if _session_uses_compute_host(session):
-        return _compress_via_compute_host(rid, params, session)
+        resp = _compress_via_compute_host(rid, params, session)
+        if isinstance(resp, dict) and "result" in resp:
+            _invalidate_gateway_caches(session.get("profile_home"))
+        return resp
     session, err = _sess(params, rid)
     if err:
         return err

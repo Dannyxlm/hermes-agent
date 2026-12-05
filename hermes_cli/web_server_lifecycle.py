@@ -572,6 +572,15 @@ def _uvicorn_console_logging() -> None:
     logging.getLogger("uvicorn").setLevel(logging.INFO)
 
 
+def _behind_reverse_proxy(auth_required: bool) -> bool:
+    raw = os.environ.get("HERMES_BEHIND_REVERSE_PROXY", "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return bool(auth_required)
+
+
 def build_listener_server(served_app, host: str, port: int, *, auth_required: bool,
                           ws_ping: Optional[tuple[float, float]] = None,
                           timeout_graceful_shutdown: Optional[float] = 3, lifespan: str = "auto"):
@@ -605,9 +614,11 @@ def build_listener_server(served_app, host: str, port: int, *, auth_required: bo
     # one frame per streamed token of every running session: under load it was the largest single
     # cost on the loop. Loopback bytes are free, so only a listener remote peers reach (a non-loopback
     # bind, or a loopback bind behind a public URL / tunnel, which engages the auth gate) compresses.
-    per_message_deflate = auth_required or host not in _LOOPBACK_HOST_VALUES
+    # Synchronous permessage-deflate zlib runs on the asyncio event loop and stalls multi-MB frames.
+    per_message_deflate = False
+    behind_proxy = _behind_reverse_proxy(auth_required)
     if ws_ping is None:
-        ws_ping = (None, None) if host in _LOOPBACK_HOST_VALUES else (
+        ws_ping = (None, None) if (host in _LOOPBACK_HOST_VALUES and not behind_proxy) else (
             _ws_ping_setting("ws_ping_interval"), _ws_ping_setting("ws_ping_timeout"))
     _uvicorn_console_logging()
     config = uvicorn.Config(

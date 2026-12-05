@@ -228,3 +228,24 @@ def test_logout_after_the_refresh_cookie_expired_ends_a_long_lived_access_token(
     _logout(client, copied)
 
     assert _cookie_request(client, copied).status_code == 401
+
+
+def test_verify_session_caches_revoked_file_until_stat_changes(monkeypatch):
+    p = _provider()
+    s = p.complete_password_login(username="admin", password="old-pw")
+    reads = []
+    real_read = basic.read_json_or_empty
+
+    def counting_read(path):
+        reads.append(path)
+        return real_read(path)
+
+    monkeypatch.setattr(basic, "read_json_or_empty", counting_read)
+    assert p.verify_session(access_token=s.access_token) is not None
+    assert len(reads) == 1
+    for _ in range(5):
+        assert p.verify_session(access_token=s.access_token) is not None
+    assert len(reads) == 1  # cached in RAM when stat key is unchanged
+
+    p.revoke_session(refresh_token=s.refresh_token)
+    assert p.verify_session(access_token=s.access_token) is None
