@@ -1125,7 +1125,8 @@ class StoreHolder:
             if self._retired_generation_capture is not None:
                 return self._retired_generation_capture
             artifact = capture_retired_wal_generation(
-                self.db_path, sidecar_identity=dict(self._db_sidecar_identity or {}), trigger=trigger,
+                self.db_path, sidecar_identity=dict(self._db_sidecar_identity or {}),
+                trigger=trigger, main_identity=self._db_file_identity,
             )
             self._retired_generation_capture = artifact
         logger.warning(
@@ -1225,12 +1226,30 @@ class StoreHolder:
         connection is retired unclosed instead. A failed capture leaves the handle open for a retry
         -- but the pin is taken FIRST on such a runtime: every production caller reaches close()
         through persistence.sqlite._registry.release_or_close, which swallows the error, so an interpreter
-        exit before the retry must not be able to checkpoint the stale frames either."""
+        exit before the retry must not be able to checkpoint the stale frames either.
+
+        When the store's parent directory has been moved or deleted (e.g. profile archive/removal),
+        there is no live store directory left to materialize or capture into; skip capture without
+        re-creating the directory and settle the descriptors cleanly."""
         self._db_wal_generation_lost = True
         retire_without_close = not self._disable_close_time_checkpoint() and self._retire_connection is not None
+        if self._retired_generation_capture is None and not self.db_path.parent.is_dir():
+            logger.warning(
+                "Skipping retired WAL generation capture for %s at close: store directory no longer "
+                "exists (moved or deleted); closing handle without checkpointing.",
+                self.db_path,
+            )
+            return retire_without_close and self.db_path.exists()
         try:
             artifact = self._capture_retired_generation("close")
         except RetiredGenerationCaptureError as exc:
+            if not self.db_path.parent.is_dir():
+                logger.warning(
+                    "Skipping retired WAL generation capture for %s at close: store directory vanished "
+                    "(%s); closing handle without checkpointing.",
+                    self.db_path, exc,
+                )
+                return retire_without_close and self.db_path.exists()
             if retire_without_close:
                 self._pin_connection(self._conn)
             logger.error(

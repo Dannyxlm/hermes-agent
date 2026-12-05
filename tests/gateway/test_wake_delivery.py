@@ -190,3 +190,91 @@ def test_persist_delegation_delivery_raises_without_db():
         ))
 
 
+
+
+def test_deliver_wake_classifies_permanent_409_permission_denied_vs_transient():
+    from aiohttp import web
+    from gateway.wake import WakeNotAccepted
+
+    async def handler_perm(request):
+        return web.json_response(
+            {"error": {"message": "permission_denied", "type": "invalid_request_error", "code": "permission_denied"}},
+            status=409,
+        )
+
+    async def handler_busy(request):
+        return web.json_response(
+            {"error": {"message": "busy", "type": "invalid_request_error", "code": "session_active_turn"}},
+            status=409,
+        )
+
+    async def run():
+        r1, p1 = await _serve(handler_perm)
+        r2, p2 = await _serve(handler_busy)
+        try:
+            with pytest.raises(WakeNotAccepted) as exc_perm:
+                await deliver_wake(ApiServerLikeAdapter(port=p1), text="watch", session_id="tui-sid")
+            assert exc_perm.value.reason == "permission_denied"
+            assert exc_perm.value.permanent is True
+
+            with pytest.raises(WakeNotAccepted) as exc_busy:
+                await deliver_wake(ApiServerLikeAdapter(port=p2), text="watch", session_id="api-sid")
+            assert exc_busy.value.reason == "session_active_turn"
+            assert exc_busy.value.permanent is False
+        finally:
+            await r1.cleanup()
+            await r2.cleanup()
+
+    asyncio.run(run())
+
+
+def test_watch_self_post_409_permission_denied_drops_without_requeue(tmp_path):
+    import queue as queue_mod
+    from aiohttp import web
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from gateway.wake import WakeNotAccepted
+
+    calls = {"n": 0}
+
+    async def handler_perm(request):
+        calls["n"] += 1
+        return web.json_response(
+            {"error": {"message": "permission_denied", "type": "invalid_request_error", "code": "permission_denied"}},
+            status=409,
+        )
+
+    async def run():
+        runner_srv, port = await _serve(handler_perm)
+        try:
+            gw = GatewayRunner(GatewayConfig())
+            adapter = ApiServerLikeAdapter(host="127.0.0.1", port=port, key="sekrit")
+            gw.adapters = {Platform.API_SERVER: adapter}
+            evt = {
+                "type": "watch_match",
+                "event_id": "evt-409-1",
+                "session_id": "proc_1",
+                "origin_session_id": "20261127_135003_ee97fa",
+                "platform": "api_server",
+                "chat_id": "20261127_135003_ee97fa",
+                "chat_type": "dm",
+                "command": "tail -f log",
+                "pattern": "ERR",
+                "output": "ERR",
+            }
+            q = queue_mod.Queue()
+            res = await gw._inject_watch_notification("[watch match]", evt)
+            assert res is None
+            assert calls["n"] == 1
+            if res is False:
+                gw._requeue_refused_watch_event(q, evt)
+            assert q.empty(), "permanent HTTP 409 permission_denied must drop without requeuing"
+
+            with pytest.raises(WakeNotAccepted) as raised:
+                await gw._inject_watch_notification("[watch match]", dict(evt), raise_not_accepted=True)
+            assert raised.value.permanent is True
+            assert raised.value.reason == "permission_denied"
+        finally:
+            await runner_srv.cleanup()
+
+    asyncio.run(run())

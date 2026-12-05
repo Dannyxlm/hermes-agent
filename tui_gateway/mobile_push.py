@@ -2,6 +2,7 @@
 
 import atexit
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -124,6 +125,8 @@ class PushService:
             return count
 
     def start(self):
+        if _background_services_disabled():
+            return
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, name="mobile-push-outbox", daemon=True)
             self._thread.start()
@@ -158,8 +161,14 @@ _services = {}
 _services_lock = threading.Lock()
 
 
+def _background_services_disabled() -> bool:
+    return os.environ.get("HERMES_DASHBOARD_NO_BACKGROUND_SERVICES", "").strip().lower() in {"1", "true", "yes", "on"}  # health: allow HX002 -- per-unit systemd flag (:9119 shares config.yaml with gateway :9120)
+
+
 def service_for_home(home):
     """Configuration is loaded once per process; restart after changing its normal config."""
+    if _background_services_disabled():
+        return None
     from hermes_cli.config import read_user_config_raw
 
     home = Path(home).resolve()

@@ -621,7 +621,7 @@ def _parse_sqlite_header(header: bytes) -> dict[str, Any]:
 
 
 def capture_retired_wal_generation(
-    db_path, *, sidecar_identity: dict[str, tuple], trigger: str,
+    db_path, *, sidecar_identity: dict[str, tuple], trigger: str, main_identity: Optional[tuple] = None,
 ) -> Path:
     """Durably capture the lost WAL generation this process still holds open; return the artifact dir.
 
@@ -646,6 +646,10 @@ def capture_retired_wal_generation(
     except OSError as exc:
         raise RetiredGenerationCaptureError(f"cannot stat the retired WAL of {db_path}: {exc}") from exc
 
+    if not db_path.parent.is_dir():
+        raise RetiredGenerationCaptureError(
+            f"parent directory of {db_path} no longer exists"
+        )
     stem = f"{db_path.name}{RETIRED_GENERATION_DIR_SUFFIX}{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{os.getpid()}"
     final = db_path.with_name(stem)
     n = 0
@@ -654,7 +658,7 @@ def capture_retired_wal_generation(
         final = db_path.with_name(f"{stem}-{n}")
     staging = final.with_name(final.name + ".partial")
     try:
-        staging.mkdir(parents=True, exist_ok=False)
+        staging.mkdir(parents=False, exist_ok=False)
         manifest: dict[str, Any] = {
             "version": RETIRED_GENERATION_MANIFEST_VERSION,
             "database": str(db_path),
@@ -679,14 +683,26 @@ def capture_retired_wal_generation(
             with contextlib.suppress(OSError):  # SQLite rebuilds the index; the WAL is what matters
                 manifest["shm"] = {"identity": list(shm_identity), **_copy_descriptor(
                     shm_fd, staging / (db_path.name + "-shm"), size=os.fstat(shm_fd).st_size)}
-        header = _pread_db_range(db_path, 0, _SQLITE_HEADER_BYTES)
-        if header is None:
-            raise RetiredGenerationCaptureError(f"cannot read the main image header of {db_path}")
-        main_size = os.stat(db_path).st_size
-        main: dict[str, Any] = {"identity": list(_stat_db_file_identity(db_path) or ()) or None,
+        main_fd = _own_descriptor_for_identity(tuple(main_identity)) if main_identity else None
+        if main_fd is not None:
+            header = os.pread(main_fd, _SQLITE_HEADER_BYTES, 0)
+            if not header or len(header) < _SQLITE_HEADER_BYTES:
+                raise RetiredGenerationCaptureError(f"cannot read the main image header of {db_path}")
+            main_size = os.fstat(main_fd).st_size
+            recorded_main_ident: Any = list(main_identity) if main_identity else None
+        else:
+            header = _pread_db_range(db_path, 0, _SQLITE_HEADER_BYTES)
+            if header is None:
+                raise RetiredGenerationCaptureError(f"cannot read the main image header of {db_path}")
+            main_size = os.stat(db_path).st_size
+            recorded_main_ident = list(_stat_db_file_identity(db_path) or ()) or None
+        main: dict[str, Any] = {"identity": recorded_main_ident,
                                 "size": main_size, "header": _parse_sqlite_header(header)}
         if main_size <= RETIRED_GENERATION_MAIN_IMAGE_MAX_BYTES:
-            main.update(mode="copied", **_copy_main_image(db_path, staging / db_path.name, size=main_size))
+            if main_fd is not None:
+                main.update(mode="copied", **_copy_descriptor(main_fd, staging / db_path.name, size=main_size))
+            else:
+                main.update(mode="copied", **_copy_main_image(db_path, staging / db_path.name, size=main_size))
         else:
             header_file = staging / (db_path.name + ".header")
             header_file.write_bytes(header)

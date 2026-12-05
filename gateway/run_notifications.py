@@ -771,34 +771,27 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 return a
         return None
 
-    async def _self_post_api_server(self, adapter, synth_text: str, raw_sid: str, evt: dict) -> bool:
-        """Deliver to a non-push (api_server) session by raw session id.
-
-        Async-delegation completions are persisted as a durable delivery row — after the parent
-        turn's event.complete the CLIENT owns the next turn on this stateless surface, so never
-        self-post them as a new role=user prompt. Other watch events wake the session via self-post.
-        """
-        from gateway.wake import deliver_wake, persist_delegation_delivery
+    async def _self_post_api_server(
+        self, adapter, synth_text: str, raw_sid: str, evt: dict,
+        *, queued: Optional[dict] = None, raise_not_accepted: bool = False,
+    ) -> Optional[bool]:
+        """Deliver to a non-push (api_server) session by raw session id; async-delegation rows persist instead of self-posting."""
+        from gateway.wake import WakeNotAccepted, deliver_wake, handle_self_post_refusal, persist_delegation_delivery
         scope = contextlib.nullcontext()
         if evt.get("type") == "async_delegation":
-            info = "Async delegation completion — persisting delivery row for api_server session %s (no wake turn)"
-            fail = "Async delegation delivery persist failed for session %s: %s"
+            info, fail = "Async delegation completion — persisting delivery row for api_server session %s (no wake turn)", "Async delegation delivery persist failed for session %s: %s"
             deliver = lambda: persist_delegation_delivery(adapter, text=synth_text, session_id=raw_sid, evt=evt)
         else:
-            info = "Watch pattern notification — waking api_server session %s via self-post"
-            fail = "Watch notification self-post wake failed for session %s: %s"
+            info, fail = "Watch pattern notification — waking api_server session %s via self-post", "Watch notification self-post wake failed for session %s: %s"
             from agent.notification_presentation import diagnostic_process_event
             try:
                 served = await asyncio.to_thread(self._served_api_server_wake_profile, evt, raw_sid)
             except LookupError as e:
                 logger.warning(fail, raw_sid, e)
-                return False
+                return handle_self_post_refusal(WakeNotAccepted(str(e), reason="not_found"), raw_sid, queued=queued, raise_not_accepted=raise_not_accepted, permanent_override=True)
             if served:
-                # The wake runs in the OWNING profile's scope, in-process (see ``deliver_wake``):
-                # the raw event carries no profile, so a completion scope was never installed.
                 from gateway.run import _async_profile_runtime_scope
-                source = SessionSource(platform=Platform.API_SERVER, chat_id=raw_sid, profile=served)
-                scope = _async_profile_runtime_scope(self._resolve_profile_home_for_source(source))
+                scope = _async_profile_runtime_scope(self._resolve_profile_home_for_source(SessionSource(platform=Platform.API_SERVER, chat_id=raw_sid, profile=served)))
             deliver = lambda: deliver_wake(adapter, text=_mark_internal_notification(synth_text), session_id=raw_sid, profile=served,
                 notification_category="diagnostic" if diagnostic_process_event(evt) else "result")
         try:
@@ -806,6 +799,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             async with scope:
                 await deliver()
             return True
+        except WakeNotAccepted as e:
+            logger.warning(fail, raw_sid, e)
+            return handle_self_post_refusal(e, raw_sid, queued=queued, raise_not_accepted=raise_not_accepted)
         except Exception as e:
             logger.warning(fail, raw_sid, e)
             return False
@@ -914,7 +910,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if raw_sid:
                 adapter = self.adapters.get(Platform.API_SERVER)
                 if adapter is not None and not adapter_supports_push(adapter):
-                    return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
+                    return await self._self_post_api_server(adapter, synth_text, raw_sid, evt, queued=queued, raise_not_accepted=raise_not_accepted)
                 logger.debug(
                     "Deferring watch notification for raw session %s: no api_server adapter to self-post through",
                     raw_sid,
@@ -937,7 +933,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # Non-push adapter (api_server): its chat_id IS the raw session id, so handle_message would
             # key the wake under a build_session_key() that never matches — self-post instead.
             raw_sid = str(evt.get("origin_session_id") or "").strip() or str(source.chat_id or "")
-            return await self._self_post_api_server(adapter, synth_text, raw_sid, evt)
+            return await self._self_post_api_server(adapter, synth_text, raw_sid, evt, queued=queued, raise_not_accepted=raise_not_accepted)
         try:
             synth_text = _mark_internal_notification(synth_text)
             metadata = _watch_notification_metadata(evt, source)

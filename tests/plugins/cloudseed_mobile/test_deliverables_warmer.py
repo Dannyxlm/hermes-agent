@@ -197,3 +197,16 @@ def test_dashboard_lifespan_starts_and_stops_the_warmer(monkeypatch):
     with TestClient(app):
         assert events == ['init', 'start']
     assert events == ['init', 'start', 'stop']
+
+
+def test_warmer_start_respects_no_background_services_env(tmp_path, monkeypatch):
+    warmer = DeliverablesWarmer(lambda: [], initial_delay=0)
+    before = [t for t in threading.enumerate() if t.name == 'cloudseed-deliverables-warmer']
+    monkeypatch.setenv('HERMES_DASHBOARD_NO_BACKGROUND_SERVICES', '1')
+    warmer.start()
+    try:
+        assert warmer._thread is None
+        after = [t for t in threading.enumerate() if t.name == 'cloudseed-deliverables-warmer']
+        assert len(after) == len(before)
+    finally:
+        warmer.stop(timeout=1.0)

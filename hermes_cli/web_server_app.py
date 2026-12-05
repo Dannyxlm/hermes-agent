@@ -81,23 +81,26 @@ async def standalone_lifespan(app: "FastAPI"):
     except Exception:
         logger.warning("TUI message injector did not install", exc_info=True)
 
+    no_bg_services = os.environ.get("HERMES_DASHBOARD_NO_BACKGROUND_SERVICES", "").strip().lower() in {"1", "true", "yes", "on"}  # health: allow HX002 -- per-unit systemd flag (:9119 shares config.yaml with gateway :9120)
     hosted_room_start_cancel = threading.Event()
+    hosted_room_start_thread: threading.Thread | None = None
 
-    def _start_hosted_rooms() -> None:
-        try:
-            _hosted_groups.start_hosted_room_service()
-        except Exception:
-            logger.exception("Hosted Group Chat recovery failed during backend startup")
-        finally:
-            if hosted_room_start_cancel.is_set():
-                _hosted_groups.stop_hosted_room_service(timeout=1.0)
+    if not no_bg_services:
+        def _start_hosted_rooms() -> None:
+            try:
+                _hosted_groups.start_hosted_room_service()
+            except Exception:
+                logger.exception("Hosted Group Chat recovery failed during backend startup")
+            finally:
+                if hosted_room_start_cancel.is_set():
+                    _hosted_groups.stop_hosted_room_service(timeout=1.0)
 
-    hosted_room_start_thread = threading.Thread(
-        target=_start_hosted_rooms,
-        daemon=True,
-        name="hosted-room-startup",
-    )
-    hosted_room_start_thread.start()
+        hosted_room_start_thread = threading.Thread(
+            target=_start_hosted_rooms,
+            daemon=True,
+            name="hosted-room-startup",
+        )
+        hosted_room_start_thread.start()
 
     # Desktop-spawned backends fire cron jobs themselves, since the app has no
     # gateway running the scheduler. Server `hermes dashboard` is unaffected —
@@ -169,8 +172,9 @@ async def standalone_lifespan(app: "FastAPI"):
         except Exception:
             logger.debug("TUI message injector clear skipped", exc_info=True)
         hosted_room_start_cancel.set()
-        _hosted_groups.stop_hosted_room_service(timeout=5.0)
-        hosted_room_start_thread.join(timeout=1.0)
+        if hosted_room_start_thread is not None:
+            _hosted_groups.stop_hosted_room_service(timeout=5.0)
+            hosted_room_start_thread.join(timeout=1.0)
         if cron_stop is not None:
             cron_stop.set()
         pty_reaper_task.cancel()

@@ -364,6 +364,8 @@ class HostedRoomService:
         return acquire_turn_lock(self.root, profile)
 
     def start(self) -> None:
+        if os.environ.get("HERMES_DASHBOARD_NO_BACKGROUND_SERVICES", "").strip().lower() in {"1", "true", "yes", "on"}:  # health: allow HX002 -- per-unit systemd flag (:9119 shares config.yaml with gateway :9120)
+            return
         self.runtime.start()
 
     def stop(self, *, timeout: float = 5.0) -> bool:
