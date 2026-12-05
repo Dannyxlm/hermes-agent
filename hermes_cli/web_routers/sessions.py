@@ -174,6 +174,28 @@ def _with_db(profile: Optional[str], fn: Callable, *, read_only: bool):
     return _with_session_maintenance(profile, run)
 
 
+def _invalidate_session_caches(profile: Optional[str] = None) -> None:
+    try:
+        home = _history_profile_home(profile)
+    except Exception:
+        home = None
+    try:
+        from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+        invalidate_profile_cache(home)
+    except Exception:
+        pass
+    try:
+        from tui_gateway.mobile_history_cache import history_pages
+        history_pages.invalidate(home)
+    except Exception:
+        pass
+    try:
+        from tui_gateway.change_watcher import wake_change_watcher
+        wake_change_watcher()
+    except Exception:
+        pass
+
+
 def _serving_profile(profile: Optional[str]) -> str:
     """The profile name rows are stamped with: the requested one, else the
     serving process's own — so default-profile rows never circulate unowned."""
@@ -668,6 +690,7 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
 
     # skipped: rows a live turn/compression still owns; the UI must keep them listed
     deleted, skipped = await asyncio.to_thread(_with_db, profile, _delete, read_only=False)
+    _invalidate_session_caches(profile)
     return {"ok": True, "deleted": deleted, "skipped_active": skipped}
 
 
@@ -685,9 +708,11 @@ async def import_sessions_endpoint(request: Request):
 
     from hermes_cli.web_server_sessions import _mutate_session_request
     anchor = body.sessions[0].get('id', '') if body.sessions else ''
-    return await _mutate_session_request(request, body.profile, anchor,
+    res = await _mutate_session_request(request, body.profile, anchor,
         request_id=body.request_id, expected_revision=body.expected_revision,
         operation='import', payload={'sessions': body.sessions})
+    _invalidate_session_caches(body.profile)
+    return res
 
 
 @manage_router.get("/api/sessions/empty/count")
@@ -721,6 +746,7 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
         return len(removed)
 
     deleted = await asyncio.to_thread(_with_db, profile, _delete_empty, read_only=False)
+    _invalidate_session_caches(profile)
     return {"ok": True, "deleted": deleted}
 
 
@@ -979,10 +1005,12 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
 async def get_session_messages(
     session_id: str, profile: Optional[str] = None, limit: Optional[int] = Query(None, ge=0),
     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
-    include_compacted: bool = Query(False), inline_images: bool = Query(True),
-    display_only: bool = Query(False)):
+    include_compacted: bool = Query(False), inline_images: Optional[bool] = Query(None),
+    display_only: bool = Query(False), source: Optional[str] = Query(None)):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
+    mobile_or_display = bool(display_only) or (isinstance(source, str) and source == "mobile")
+    effective_inline_images = inline_images if isinstance(inline_images, bool) else (not mobile_or_display)
 
     def _read(store):
         sid = _resolve_session_id(store, session_id)
@@ -993,7 +1021,7 @@ async def get_session_messages(
         # pagination anchors at the start; the default view is the latest page.
         default_page = limit is None
         latest_page = order == "latest" or (order is None and default_page)
-        _limit = 500 if default_page else min(limit, 500)
+        _limit = (100 if mobile_or_display else 500) if default_page else min(limit, 500)
         # Include compression-ancestor messages so the REST transcript
         # matches the gateway's session.resume (which uses
         # include_ancestors=True). Without this, the desktop's REST
@@ -1011,11 +1039,11 @@ async def get_session_messages(
     sid, _limit, messages = result
     projected_messages = await asyncio.to_thread(
         _project_for_display, messages, home=_history_profile_home(profile),
-        inline_images=inline_images)
+        inline_images=effective_inline_images)
     if display_only:
         from hermes_cli.web_routers.session_display import project_display_rows
         projected_messages = await asyncio.to_thread(project_display_rows, projected_messages)
-        if not inline_images:
+        if not effective_inline_images:
             # Phone display decoders do not consume these storage/replay fields, nor the reasoning
             # copies while ``reasoning`` is readable (they fall back to them only when it is blank).
             for message in projected_messages:
@@ -1130,6 +1158,7 @@ async def delete_session_endpoint(session_id: str, request: Request, profile: Op
     sessions_dir = _session_files_dir(profile)
     for sid in result.get('deleted_ids') or ():
         await asyncio.to_thread(remove_session_files, sessions_dir, str(sid))
+    _invalidate_session_caches(profile)
     return result
 
 
@@ -1183,6 +1212,7 @@ async def backfill_session_owner_profiles(body: SessionOwnerBackfill, request: R
                     read_only=False)
 
     if stamped:
+        _invalidate_session_caches(body.profile)
         _log.info(
             "owner-backfill: stamped %d legacy NULL-profile session row(s) with profile %r",
             stamped, stamp)
@@ -1215,9 +1245,11 @@ async def rename_session_endpoint(session_id: str, body: SessionRename, request:
         await asyncio.to_thread(_with_db, body.profile, _check_read_family, read_only=True)
     payload = {key: getattr(body, key) for key in ('title', 'archived', 'hidden', 'pinned', 'unread', 'read_through_row_id')
                if getattr(body, key) is not None}
-    return await _mutate_session_request(request, body.profile, session_id,
+    res = await _mutate_session_request(request, body.profile, session_id,
         request_id=body.request_id, expected_revision=body.expected_revision,
         expected_generation=body.expected_generation, operation='sidebar', payload=payload)
+    _invalidate_session_caches(body.profile)
+    return res
 
 
 def _compact_json(obj) -> str:
@@ -1269,4 +1301,6 @@ async def prune_sessions_endpoint(body: SessionPrune):
     body = body.model_copy(update={
         "profile": destructive_profile(body.profile, "POST /api/sessions/prune")})
     from hermes_cli.web_server_sessions import _with_session_maintenance
-    return await asyncio.to_thread(_with_session_maintenance, body.profile, _prune_sessions, body)
+    res = await asyncio.to_thread(_with_session_maintenance, body.profile, _prune_sessions, body)
+    _invalidate_session_caches(body.profile)
+    return res

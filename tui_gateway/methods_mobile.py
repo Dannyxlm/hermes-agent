@@ -230,30 +230,69 @@ def _mobile_history_page(db, tip_id, chain, params):
 
     slots = ",".join("?" for _ in chain)
     # Stored identities avoid reading every content blob. Mobile historically keys
-    # assistant tool calls by their payload (not stable call IDs), so preserve that
-    # distinction instead of silently changing its existing page/cursor contract.
-    computed = "mobile_display_identity(role, content, timestamp, tool_call_id, tool_calls, tool_name, display_kind, display_metadata)"
+    # assistant tool calls by their payload (not stable call IDs); compute missing/tool-call
+    # identities in Python batch after SQLite returns rows (zero SQLite UDF / per-row GIL).
     page_key = (tip_id, tuple(chain), before, limit)
     with db._read_ctx() as conn:
         token, rows = history_pages.lookup(db, conn, page_key)
         if rows is None:
             columns = {row[1] for row in conn.execute('PRAGMA table_info(messages)')}
-            partition = computed
             if 'display_identity' in columns:
-                partition = f"CASE WHEN role = 'assistant' AND tool_calls IS NOT NULL THEN {computed} ELSE COALESCE(display_identity, {computed}) END"
-            conn.create_function("mobile_display_identity", 8, identity_key, deterministic=True)
-            rows = conn.execute(f"""
-                WITH identities AS (
-                    SELECT id, active, {partition} AS identity
-                    FROM messages WHERE session_id IN ({slots}) AND (active = 1 OR compacted = 1)
-                ), page AS (
-                    SELECT COALESCE(MAX(CASE WHEN active = 1 THEN id END), MAX(id)) AS id,
-                        MIN(id) AS logical_id FROM identities GROUP BY identity
-                    HAVING logical_id < ? ORDER BY logical_id DESC LIMIT ?
-                ) SELECT chosen.*, page.logical_id FROM page
-                  JOIN messages chosen ON chosen.id = page.id
-                  ORDER BY page.logical_id DESC
-            """, (*chain, before, limit + 1)).fetchall()
+                need_compute = "(display_identity IS NULL OR (role = 'assistant' AND tool_calls IS NOT NULL))"
+                candidates = conn.execute(f"""
+                    SELECT id, active,
+                           CASE WHEN role = 'assistant' AND tool_calls IS NOT NULL THEN NULL ELSE display_identity END,
+                           CASE WHEN {need_compute} THEN role ELSE NULL END,
+                           CASE WHEN {need_compute} THEN content ELSE NULL END,
+                           CASE WHEN {need_compute} THEN timestamp ELSE NULL END,
+                           CASE WHEN {need_compute} THEN tool_call_id ELSE NULL END,
+                           CASE WHEN {need_compute} THEN tool_calls ELSE NULL END,
+                           CASE WHEN {need_compute} THEN tool_name ELSE NULL END,
+                           CASE WHEN {need_compute} THEN display_kind ELSE NULL END,
+                           CASE WHEN {need_compute} THEN display_metadata ELSE NULL END
+                    FROM messages
+                    WHERE session_id IN ({slots}) AND (active = 1 OR compacted = 1)
+                    ORDER BY id ASC
+                """, (*chain,)).fetchall()
+            else:
+                candidates = conn.execute(f"""
+                    SELECT id, active, NULL, role, content, timestamp, tool_call_id,
+                           tool_calls, tool_name, display_kind, display_metadata
+                    FROM messages
+                    WHERE session_id IN ({slots}) AND (active = 1 OR compacted = 1)
+                    ORDER BY id ASC
+                """, (*chain,)).fetchall()
+
+            groups: dict[object, list[int | None]] = {}
+            for row_id, active, stored_ident, role, content, timestamp, call_id, calls, tool_name, kind, metadata in candidates:
+                ident = stored_ident if stored_ident is not None else identity_key(
+                    role, content, timestamp, call_id, calls, tool_name, kind, metadata)
+                grp = groups.get(ident)
+                if grp is None:
+                    groups[ident] = [row_id, row_id if active == 1 else None, row_id]
+                else:
+                    if row_id < grp[0]:
+                        grp[0] = row_id
+                    if active == 1 and (grp[1] is None or row_id > grp[1]):
+                        grp[1] = row_id
+                    if row_id > grp[2]:
+                        grp[2] = row_id
+
+            selected_pairs = sorted(
+                ((grp[1] if grp[1] is not None else grp[2], grp[0])
+                 for grp in groups.values() if grp[0] < before),
+                key=lambda pair: pair[1], reverse=True)[:limit + 1]
+            if not selected_pairs:
+                rows = []
+            else:
+                values_sql = ",".join("(?,?)" for _ in selected_pairs)
+                flat_params = [val for pair in selected_pairs for val in pair]
+                rows = conn.execute(f"""
+                    WITH page(id, logical_id) AS (VALUES {values_sql})
+                    SELECT chosen.*, page.logical_id FROM page
+                    JOIN messages chosen ON chosen.id = page.id
+                    ORDER BY page.logical_id DESC
+                """, flat_params).fetchall()
             history_pages.publish(token, page_key, rows)
     has_more = len(rows) > limit
     selected = list(reversed(rows[:limit]))
@@ -386,6 +425,12 @@ def _(rid, params):
     if text.lstrip().startswith("/"):
         return _err(rid, 4403, "slash commands are unavailable in mobile Bot Chat")
     _profile, _home, sid, session, *_rest = _mobile_scope(params)
+    with contextlib.suppress(Exception):
+        from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+        invalidate_profile_cache(_home)
+    with contextlib.suppress(Exception):
+        from tui_gateway.mobile_history_cache import history_pages
+        history_pages.invalidate(_home)
     response = _methods["prompt.submit"](rid, {"session_id": sid, "text": text, "queued": True,
         "_mobile_expected_record": session, "_mobile_scope_params": params,
         **({key: params[key] for key in ("image_paths", "attachment_operation_ids")

@@ -21,6 +21,7 @@ import logging
 import os
 import secrets
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -153,6 +154,9 @@ class BasicAuthProvider(NonInteractiveMixin, DashboardAuthProvider):
         self._ttl = max(60, int(ttl_seconds))
         self._revoked_path = get_hermes_home() / _REVOKED_PATH
         self._revoked: dict[str, int] = {}
+        self._revoked_lock = threading.Lock()
+        self._revoked_stat_key: Optional[tuple[int, int, int, int]] = None
+        self._revoked_loaded = False
 
     # ---- password login ----------------------------------------------------
 
@@ -193,35 +197,52 @@ class BasicAuthProvider(NonInteractiveMixin, DashboardAuthProvider):
 
     # ---- internals ---------------------------------------------------------
 
+    def _stat_revoked_file(self) -> Optional[tuple[int, int, int, int]]:
+        try:
+            st = self._revoked_path.stat()
+        except OSError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
+
     def _revoke(self, payload: Optional[dict]) -> None:
         if payload is None or not payload.get("sid"):
             return
         now = int(time.time())
-        self._load_revoked()
-        # Any token of this login was minted before now, so none outlives now + its longest TTL
-        # (``session_ttl_seconds`` may exceed the refresh TTL).
-        self._revoked = {sid: exp for sid, exp in self._revoked.items() if exp > now}
-        self._revoked[str(payload["sid"])] = now + max(self._ttl, _REFRESH_TTL_SECONDS)
-        try:
-            atomic_json_write(self._revoked_path, self._revoked, mode=0o600)
-        except OSError as exc:
-            logger.warning("dashboard-auth-basic: could not persist the revoked session (%s); "
-                           "it stays revoked until this process exits", exc)
+        with self._revoked_lock:
+            stored = read_json_or_empty(self._revoked_path)
+            self._revoked.update({str(k): v for k, v in stored.items() if isinstance(v, int)})
+            # Any token of this login was minted before now, so none outlives now + its longest TTL
+            # (``session_ttl_seconds`` may exceed the refresh TTL).
+            self._revoked = {sid: exp for sid, exp in self._revoked.items() if exp > now}
+            self._revoked[str(payload["sid"])] = now + max(self._ttl, _REFRESH_TTL_SECONDS)
+            try:
+                atomic_json_write(self._revoked_path, self._revoked, mode=0o600)
+                self._revoked_stat_key = self._stat_revoked_file()
+                self._revoked_loaded = True
+            except OSError as exc:
+                logger.warning("dashboard-auth-basic: could not persist the revoked session (%s); "
+                               "it stays revoked until this process exits", exc)
 
-    def _load_revoked(self) -> None:
-        """Merge the revocation file (another process sharing the secret, or this one before a
-        restart, may have written it). Read every time: a replacement can keep the old mtime on a
-        coarse-timestamp filesystem, and skipping it would also let this process's next write drop
-        that revocation. The file only holds unexpired logouts, so the read is small."""
-        stored = read_json_or_empty(self._revoked_path)
-        self._revoked.update({str(k): v for k, v in stored.items() if isinstance(v, int)})
+    def _load_revoked(self, *, force: bool = False) -> None:
+        """Merge the revocation file when its stat key (inode, mtime_ns, size, ctime_ns) moves.
+        Atomic writes allocate a new inode even when coarse-timestamp filesystems preserve mtime,
+        avoiding open()+json.loads() on every HTTP request."""
+        stat_key = self._stat_revoked_file()
+        with self._revoked_lock:
+            if not force and self._revoked_loaded and stat_key == self._revoked_stat_key:
+                return
+            stored = read_json_or_empty(self._revoked_path)
+            self._revoked.update({str(k): v for k, v in stored.items() if isinstance(v, int)})
+            self._revoked_stat_key = stat_key
+            self._revoked_loaded = True
 
     def _is_revoked(self, payload: dict) -> bool:
         sid = payload.get("sid")
         if not sid:
             return True
         self._load_revoked()
-        return self._revoked.get(str(sid), 0) > int(time.time())
+        with self._revoked_lock:
+            return self._revoked.get(str(sid), 0) > int(time.time())
 
     def _mint_session(self, user_id: str, sid: str = "") -> Session:
         # ``jti`` gives every session its own tokens, even two minted in one second: a listener that

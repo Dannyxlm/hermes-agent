@@ -160,7 +160,7 @@ def test_start_server_enables_ws_ping_for_half_open_detection(monkeypatch):
     assert captured["ws_ping_interval"] and captured["ws_ping_interval"] > 0
     assert captured["ws_ping_timeout"] and captured["ws_ping_timeout"] > 0
     assert captured["ws_ping_timeout"] >= captured["ws_ping_interval"]
-    assert captured.get("ws_per_message_deflate", True) is True  # a remote peer keeps compression (uvicorn default)
+    assert captured["ws_per_message_deflate"] is False  # sync zlib disabled to avoid event-loop stalls
 
 
 @pytest.mark.platforms("windows")
@@ -385,17 +385,27 @@ def test_shutdown_returns_when_lingering_task_never_completes(monkeypatch):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("host, auth_required, deflate", [
-    ("127.0.0.1", False, False),  # local gateway session listener: no compression
-    ("0.0.0.0", True, True),      # LAN bind keeps it
-    ("127.0.0.1", True, True),    # loopback behind a public URL / tunnel: remote clients keep it
+@pytest.mark.parametrize("host, auth_required", [
+    ("127.0.0.1", False),
+    ("0.0.0.0", True),
+    ("127.0.0.1", True),
 ])
-def test_gateway_listener_compresses_only_for_remote_peers(host, auth_required, deflate):
-    """``build_listener_server`` (the gateway's session WebSocket) compresses frames only when the
-    client is remote. uvicorn runs permessage-deflate on the event loop for every frame, and the
-    gateway sends one frame per streamed token of every running session."""
+def test_gateway_listener_disables_permessage_deflate_and_pings_behind_proxy(host, auth_required, monkeypatch):
+    """``build_listener_server`` disables sync permessage-deflate everywhere and keeps ws_ping
+    enabled when behind a reverse proxy (auth_required or HERMES_BEHIND_REVERSE_PROXY=1) even on
+    loopback."""
     from hermes_cli.web_server_lifecycle import build_listener_server
 
+    monkeypatch.delenv("HERMES_BEHIND_REVERSE_PROXY", raising=False)
     config, _server = build_listener_server(lambda scope, receive, send: None, host, 0,
                                             auth_required=auth_required)
-    assert config.ws_per_message_deflate is deflate
+    assert config.ws_per_message_deflate is False
+    if host == "127.0.0.1" and not auth_required:
+        assert config.ws_ping_interval is None
+        monkeypatch.setenv("HERMES_BEHIND_REVERSE_PROXY", "1")
+        proxied, _ = build_listener_server(lambda scope, receive, send: None, host, 0, auth_required=False)
+        assert proxied.ws_ping_interval and proxied.ws_ping_interval > 0
+        assert proxied.ws_ping_timeout >= proxied.ws_ping_interval
+    else:
+        assert config.ws_ping_interval and config.ws_ping_interval > 0
+        assert config.ws_ping_timeout >= config.ws_ping_interval

@@ -98,15 +98,18 @@ def test_repeated_pages_skip_lineage_work_but_commits_refresh_every_byte(tmp_pat
         assert _page(tmp_path, limit=2, before_row_id=cursor) == oldest
         assert len(visits) == decoded  # Fresh handles still avoid re-decoding the lineage.
 
-        # The writer is distinct from the cache's strictly read-only version watcher.
+        # Explicit invalidation refreshes cached pages after mutations without PRAGMA data_version.
         writer._conn.execute("UPDATE messages SET content='edited middle' WHERE timestamp=20")
+        history_cache.invalidate(tmp_path)
         assert _page(tmp_path, limit=2, before_row_id=cursor)["messages"][-1]["text"] == "edited middle"
         writer._conn.execute("DELETE FROM messages WHERE timestamp=20")
+        history_cache.invalidate(tmp_path)
         assert [m["text"] for m in _page(tmp_path, limit=2, before_row_id=cursor)["messages"]] == [text.strip()]
 
         # A newer compaction generation wins without moving the logical cursor.
         writer._conn.execute("UPDATE messages SET active=0, compacted=1 WHERE timestamp=10")
         writer.append_message("root", "user", text, timestamp=10)
+        history_cache.invalidate(tmp_path)
         compacted = _page(tmp_path, limit=1)
         assert compacted["before_row_id"] == cursor
         assert compacted["messages"][0]["text"] == "latest"
@@ -117,9 +120,11 @@ def test_repeated_pages_skip_lineage_work_but_commits_refresh_every_byte(tmp_pat
 
         writer.create_session("tip", "desktop", parent_session_id="root")
         writer.append_message("tip", "tool", "complete tool output", tool_call_id="tool-1", tool_name="terminal")
+        history_cache.invalidate(tmp_path)
         lineage = _page(tmp_path, tip="tip", chain=["root", "tip"], limit=100)
         assert [m["text"] for m in lineage["messages"]] == [text.strip(), "latest", "complete tool output"]
         writer.append_message("tip", "assistant", "new terminal response")
+        history_cache.invalidate(tmp_path)
         assert _page(tmp_path, tip="tip", chain=["root", "tip"], limit=100)["messages"][-1]["text"] == "new terminal response"
         assert [m["text"] for m in _page(tmp_path, limit=100)["messages"]] == [text.strip(), "latest"]
         other_home = tmp_path / "other-profile"
@@ -128,9 +133,8 @@ def test_repeated_pages_skip_lineage_work_but_commits_refresh_every_byte(tmp_pat
             other.append_message("root", "user", "same ID on another profile")
         assert _page(other_home)["messages"][0]["text"] == "same ID on another profile"
         assert [m["text"] for m in _page(tmp_path, limit=100)["messages"]] == [text.strip(), "latest"]
-        watcher = next(iter(history_cache._databases.values())).db
-        with pytest.raises(sqlite3.OperationalError, match="readonly"):
-            watcher._conn.execute("UPDATE messages SET content='forbidden'")
+        entry = next(iter(history_cache._databases.values()))
+        assert not hasattr(entry, "db")  # No persistent StoreHolder handles retained in cache.
 
 
 def test_cache_never_publishes_racing_uncommitted_or_replaced_data(tmp_path, monkeypatch, history_cache):
@@ -141,6 +145,7 @@ def test_cache_never_publishes_racing_uncommitted_or_replaced_data(tmp_path, mon
         publish = history_cache.publish
         def commit_before_publication(token, key, rows):
             writer._conn.execute("UPDATE messages SET content='committed during read'")
+            history_cache.invalidate(path)
             publish(token, key, rows)
         monkeypatch.setattr(history_cache, "publish", commit_before_publication)
         assert _page(tmp_path)["messages"][0]["text"] == "old committed text"
@@ -178,6 +183,7 @@ def test_cache_never_publishes_racing_uncommitted_or_replaced_data(tmp_path, mon
     huge = "full content " * (2 * 1024 * 1024 // 13)
     with SessionDB(db_path=path) as writer:
         writer._conn.execute("UPDATE messages SET content=?", (huge,))
+    history_cache.invalidate(path)
     assert _page(tmp_path)["messages"][0]["text"] == huge.strip()
     assert _page(tmp_path)["messages"][0]["text"] == huge.strip()
 
@@ -199,7 +205,7 @@ def test_old_reader_cannot_populate_replacement_database_cache(tmp_path, history
         assert _page(tmp_path)["messages"][0]["text"] == "replacement file"
 
 
-@pytest.mark.parametrize("replace_during", ["reader", "watcher"])
+@pytest.mark.parametrize("replace_during", ["reader"])
 def test_replacement_during_handle_open_closes_mismatched_reader(tmp_path, monkeypatch, history_cache, replace_during):
     path = tmp_path / "state.db"
     replacement = tmp_path / "replacement.db"

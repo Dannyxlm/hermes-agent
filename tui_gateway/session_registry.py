@@ -808,7 +808,7 @@ def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> 
 def _live_session_payload(
     sid: str, session: dict, *, cols: int | None = None, touch: bool = False,
     transport: Transport | None = None, omit_messages: bool = False, inline_images: bool = True,
-    include_info: bool = True) -> dict:
+    include_info: bool = True, message_limit: int | None = None) -> dict:
     with session["history_lock"]:
         if cols is not None:
             session["cols"] = cols
@@ -830,11 +830,14 @@ def _live_session_payload(
             history = _live_visible_history(session, db, in_memory_history)
     # message_count follows _resume_response: the stored size when messages are omitted, else the wire count
     # (a hidden seed row is in ``history`` but never on the wire).
-    messages = ([] if omit_messages else
-                _history_to_messages(history, profile_home=session.get("profile_home"), image_urls=inline_images))
+    all_messages = ([] if omit_messages else
+                    _history_to_messages(history, profile_home=session.get("profile_home"), image_urls=inline_images))
+    total_count = len(history) if omit_messages else len(all_messages)
+    has_more = message_limit is not None and not omit_messages and len(all_messages) > message_limit
+    messages = all_messages[-message_limit:] if has_more else all_messages
     payload = {
         "info": _fallback_session_info(session) if include_info else {},
-        "message_count": len(history) if omit_messages else len(messages),
+        "message_count": total_count,
         "messages": messages,
         "messages_omitted": omit_messages, "running": running, "turn_started_at": turn_started_at,
         "session_id": sid, "session_key": _session_lookup_key(session, fallback=sid),
@@ -847,6 +850,8 @@ def _live_session_payload(
                        ("pending_connection", _pending_connection_request_payload(sid))):
         if value:
             payload[key] = value
+    if has_more:
+        payload["has_more"] = True
     return _attach_todo_state(payload, session)
 
 

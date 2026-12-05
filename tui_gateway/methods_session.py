@@ -233,6 +233,24 @@ def _transport_tracks_read(transport) -> bool:
     return getattr(transport, "client", None) in _READ_STAMPING_CLIENTS
 
 
+def _invalidate_gateway_caches(profile_home=None) -> None:
+    try:
+        from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+        invalidate_profile_cache(profile_home)
+    except Exception:
+        pass
+    try:
+        from tui_gateway.mobile_history_cache import history_pages
+        history_pages.invalidate(profile_home)
+    except Exception:
+        pass
+    try:
+        from tui_gateway.change_watcher import wake_change_watcher
+        wake_change_watcher()
+    except Exception:
+        pass
+
+
 def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> dict:
     """``session.create``; ``copy_parent_history`` (``session.branch_stored``) reads the parent's
     transcript server-side and omits it from the reply."""
@@ -380,6 +398,7 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
     _schedule_session_cap_enforcement()  # trim detached idle sessions over the cap
     cwd = _sessions[sid]["cwd"]
     override = session_model_override or {}
+    _invalidate_gateway_caches(profile_home)
     messages = _history_to_messages(history, profile_home=profile_home)  # hidden seed rows are not on the wire; count what is (as resume does)
     return _ok(rid, {
         "session_id": sid, "stored_session_id": key, "message_count": len(messages),
@@ -559,6 +578,7 @@ class _Resume:
 
     inline_images = True  # class default so a ``__new__``-built ctx (tests) projects the full form
     omit_info = False
+    message_limit: int | None = None
     persistence = None  # the storage handle beside ``db``, released by the handler unless handed on
 
     def __init__(self, rid, params: dict, target: str) -> None:
@@ -573,8 +593,21 @@ class _Resume:
         # Desktop hydrates over REST; suppress the duplicate WS copy only when asked.
         self.omit_messages, self.eager_build = _flag(params, "omit_messages"), _flag(params, "eager_build")
         self.omit_info = _flag(params, "omit_info")
-        # inline_images=False renders image parts as "[image]" (#116511); default keeps data URIs.
-        self.inline_images = "inline_images" not in params or _flag(params, "inline_images")
+        source_param = params.get("source")
+        is_mobile_source = isinstance(source_param, str) and source_param == "mobile"
+        raw_limit = params.get("message_limit") if "message_limit" in params else params.get("limit")
+        if raw_limit is not None and isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit > 0:
+            self.message_limit = min(raw_limit, 500)
+        elif "message_limit" not in params and "limit" not in params and is_mobile_source:
+            self.message_limit = 100
+        else:
+            self.message_limit = None
+        # inline_images=False renders image parts as "[image]" (#116511); default keeps data URIs
+        # unless mobile explicitly opts in via source="mobile".
+        if "inline_images" in params:
+            self.inline_images = _flag(params, "inline_images")
+        else:
+            self.inline_images = not is_mobile_source
 
     def mint(self, prompts: bool = True) -> tuple:
         """``(runtime sid, source, cwd)`` for the live record this resume registers (+ gateway prompts on)."""
@@ -875,7 +908,8 @@ def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
     _cancel_ws_orphan_reap(sid)  # unconditionally: the fast path must never race the reap Timer
     payload = _live_session_payload(sid, session, cols=ctx.cols, touch=True, omit_messages=ctx.omit_messages,
                                     transport=current_transport() or _stdio_transport,
-                                    inline_images=ctx.inline_images, include_info=False)
+                                    inline_images=ctx.inline_images, include_info=False,
+                                    message_limit=getattr(ctx, "message_limit", None))
     payload["resumed"] = ctx.target
     if ctx.defer_history:
         payload.update(messages=[], hydrating=bool(session.get("resume_hydrating")),
@@ -894,10 +928,16 @@ def _resume_response(
     """Common resume payload; omit_messages counts ``count_source`` (client still learns the stored size)."""
     if messages is None:
         messages = ctx.messages(display)
+    msg_limit = getattr(ctx, "message_limit", None)
+    total_count = len(count_source) if ctx.omit_messages else len(messages)
+    has_more = msg_limit is not None and not ctx.omit_messages and len(messages) > msg_limit
+    if has_more:
+        messages = messages[-msg_limit:]
     if message_count is None:
-        message_count = len(count_source) if ctx.omit_messages else len(messages)
+        message_count = total_count
     payload = {"session_id": sid, "resumed": ctx.target, "message_count": message_count, "messages": messages,
                **({"messages_omitted": ctx.omit_messages} if hydrating is None else {"hydrating": hydrating}),
+               **({"has_more": True} if has_more else {}),
                "info": {**info, **_session_control_info(record)}, "inflight": None, "running": running, "session_key": ctx.target,
                "started_at": record["created_at"] if started_at is None else started_at, "status": status}
     if auto_continue is not None:
@@ -1167,6 +1207,7 @@ def _(rid, params: dict, session: dict) -> dict:
         cwd = _set_session_cwd(session, raw)
     except ValueError as e:
         return _err(rid, 4017, str(e))
+    _invalidate_gateway_caches(session.get("profile_home"))
     info = _cwd_info(session, cwd)
     _emit("session.info", params.get("session_id", ""), info)
     return _ok(rid, info)
