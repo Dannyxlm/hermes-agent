@@ -10,6 +10,7 @@ change or a version bump.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from typing import Callable, Iterable, Optional
 
@@ -38,6 +39,8 @@ class DeliverablesWarmer:
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
+        if os.environ.get("HERMES_DASHBOARD_NO_BACKGROUND_SERVICES", "").strip().lower() in {"1", "true", "yes", "on"}:  # health: allow HX002 -- per-unit systemd flag (:9119 shares config.yaml with gateway :9120)
+            return
         if self._thread is not None:
             return
         self._thread = threading.Thread(target=self._run, name="cloudseed-deliverables-warmer", daemon=True)

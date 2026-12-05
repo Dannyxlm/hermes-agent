@@ -12,6 +12,7 @@ on transient errors) so callers can rewind cursors / retry instead of silently l
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any, Optional
 
@@ -45,6 +46,8 @@ def adapter_supports_push(adapter: Any) -> bool:
 # (``runtime_draining`` during a restart's after-turn wait or a parked profile, ``queue_full``,
 # ``session_busy``, ``stale_epoch``, ...) clears on its own: back off, never give the notice up.
 PERMANENT_REFUSAL_REASONS = frozenset({'not_found', 'invalid_params'})
+PERMANENT_SELF_POST_ERROR_CODES = frozenset({'permission_denied', 'not_found', 'invalid_params', 'session_deleted'})
+PERMANENT_SELF_POST_HTTP_STATUSES = frozenset({400, 404, 410})
 
 
 class WakeNotAccepted(RuntimeError):
@@ -129,6 +132,50 @@ def _local_receipt(source: Any, display_text: str) -> dict:
         return {}
     from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND
     return {"display_kind": INTERNAL_NOTIFICATION_DISPLAY_KIND, "display_text": receipt}
+
+
+def _parse_http_error_code(body: str) -> Optional[str]:
+    try:
+        parsed = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    err = parsed.get("error")
+    if isinstance(err, dict):
+        code = err.get("code") or err.get("type")
+        if isinstance(code, str) and code.strip():
+            return code.strip().lower()
+    code = parsed.get("code")
+    if isinstance(code, str) and code.strip():
+        return code.strip().lower()
+    return None
+
+
+def _is_permanent_self_post_refusal(status: int, code: Optional[str]) -> bool:
+    if status in PERMANENT_SELF_POST_HTTP_STATUSES:
+        return True
+    if status in (403, 409) and code in PERMANENT_SELF_POST_ERROR_CODES:
+        return True
+    return False
+
+
+
+def handle_self_post_refusal(
+    exc: WakeNotAccepted, raw_sid: str, *, queued: Optional[dict] = None,
+    raise_not_accepted: bool = False, permanent_override: bool = False,
+) -> Optional[bool]:
+    if permanent_override:
+        exc.permanent = True
+    if raise_not_accepted:
+        raise exc
+    if exc.permanent:
+        if exc.reason in {"permission_denied", "session_deleted"}:
+            logger.warning("Dropping watch notification for session %s: permanent refusal (%s)", raw_sid, exc.reason)
+            return None
+        if queued is not None:
+            queued["_refusal_permanent"] = True
+    return False
 
 
 async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source: Any = None,
@@ -259,8 +306,14 @@ async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str
             raise RuntimeError(
                 f"wake self-post for served profile {profile!r} requires in-process session "
                 "delivery; refusing to self-post as the default profile")
-        await in_process(session_id=session_id, text=text, profile=str(profile),
-                         notification_category=notification_category)
+        from persistence.core.errors import AuthorityRefusal
+        try:
+            await in_process(session_id=session_id, text=text, profile=str(profile),
+                             notification_category=notification_category)
+        except AuthorityRefusal as exc:
+            err = WakeNotAccepted(str(exc), reason=exc.reason)
+            err.permanent = exc.reason in PERMANENT_SELF_POST_ERROR_CODES
+            raise err from exc
         return
     import aiohttp
     host = str(getattr(adapter, "_host", "") or "127.0.0.1")
@@ -297,9 +350,13 @@ async def _self_post_chat_completion(adapter: Any, *, text: str, session_id: str
                         continue
                     if resp.status >= 400:  # non-transient (auth/validation): fail immediately
                         body = (await resp.text())[:300]
-                        raise RuntimeError(
-                            f"wake self-post failed for session {session_id}: HTTP {resp.status}: {body}"
+                        code = _parse_http_error_code(body)
+                        err = WakeNotAccepted(
+                            f"wake self-post failed for session {session_id}: HTTP {resp.status}: {body}",
+                            reason=code,
                         )
+                        err.permanent = _is_permanent_self_post_refusal(resp.status, code)
+                        raise err
                     await resp.read()
                     logger.info("wake self-post delivered for session %s (attempt %d)", session_id, attempt + 1)
                     return

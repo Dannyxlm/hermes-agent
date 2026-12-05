@@ -308,3 +308,65 @@ def test_retired_rows_recoverable_after_process_exit(tmp_path):
 @pytest.mark.platforms("macos")
 def test_retired_rows_recoverable_after_process_exit_with_renamed_sidecars(tmp_path):
     _assert_retired_rows_recoverable_after_exit(tmp_path, rename=True)
+
+
+@not_windows
+def test_close_settles_cleanly_when_profile_dir_moved_or_deleted(tmp_path, force_wal):
+    """Moving/archiving or deleting a profile directory while StoreHolder is open must not
+    re-create the directory or leak writer/read-pool/header-probe FDs via RetiredGenerationCaptureError."""
+    from persistence.sqlite import _registry
+    from persistence.sqlite._state import dbfile
+
+    prof = tmp_path / "profiles" / "eval-moved"
+    arch = tmp_path / "profile-archive" / "eval-moved"
+    prof.mkdir(parents=True)
+    arch.parent.mkdir(parents=True)
+    db_path = prof / "state.db"
+    from persistence.sqlite.conversation._store.sessions import create_session
+    db = _registry.acquire(db_path)
+    require_wal(db)
+    create_session(db, "gw-moved", "cli")
+    _wal_only_sentinel(db, "gw-moved")
+    # Populate a pooled read connection and a cached header probe fd (matches production gateway).
+    assert db._read_one("SELECT COUNT(*) FROM sessions")[0] >= 0
+    assert dbfile._pread_db_header(db_path, 16) == b"SQLite format 3\x00"
+
+    shutil.move(str(prof), str(arch))
+    assert not prof.exists()
+
+    closed = _registry.close_all_under(prof)
+    assert closed == 1
+    assert db._conn is None
+    assert not prof.exists(), "capture_retired_wal_generation must not re-create deleted/moved profile dir"
+
+    leaked = []
+    for name in os.listdir(FD_DIRECTORY):
+        try:
+            target = os.readlink(f"{FD_DIRECTORY}/{name}")
+        except OSError:
+            continue
+        if str(arch / "state.db") in target or str(prof / "state.db") in target:
+            leaked.append((name, target))
+    assert leaked == []
+
+
+@not_windows
+def test_capture_succeeds_from_own_fd_when_main_file_unlinked_in_existing_dir(tmp_path, force_wal):
+    """When state.db itself is unlinked inside an existing parent directory, capture uses the
+    process's own main-file fd instead of failing on pathname stat."""
+    path = tmp_path / "state.db"
+    db = make_db(path, "gw-0", "seed")
+    require_wal(db)
+    sentinel = _wal_only_sentinel(db, "gw-0")
+    lose_sidecars(path, rename=False)
+    os.unlink(path)
+
+    db.close()
+
+    artifact = db._retired_generation_capture
+    assert artifact is not None and db._conn is None
+    recovered = _recover(artifact, "state.db", tmp_path / "recovered")
+    try:
+        assert _count(recovered, sentinel) == 1
+    finally:
+        recovered.close()

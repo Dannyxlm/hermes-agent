@@ -39,9 +39,9 @@ _STEP_LABELS = {
 
 
 def _mobile_push_service():
-    from tui_gateway.mobile_push import service_for_home
-    if os.environ.get("HERMES_COMPUTE_HOST_CHILD") == "1":
-        return None  # the supervisor projects the relayed events once
+    from tui_gateway.mobile_push import _background_services_disabled, service_for_home
+    if os.environ.get("HERMES_COMPUTE_HOST_CHILD") == "1" or _background_services_disabled():
+        return None  # supervisor or gateway (:9120) owns mobile-push-outbox
     return service_for_home(_hermes_home)
 
 
