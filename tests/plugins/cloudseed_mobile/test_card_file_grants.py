@@ -61,7 +61,8 @@ def test_the_reported_gallery_loads_every_tile_through_the_route_the_phone_uses(
         assert response.status_code == 200, (path.name, response.text)
         assert response.content == path.read_bytes()
         assert response.headers['content-type'] == 'image/jpeg'
-        assert response.headers['cache-control'] == 'no-store'
+        assert response.headers['cache-control'] == 'private, max-age=0, must-revalidate'
+        assert 'etag' in response.headers
 
 
 def test_compose_hero_compose_image_link_image_and_document_share_the_grant(cards):

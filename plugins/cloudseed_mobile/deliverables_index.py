@@ -84,7 +84,18 @@ class DeliverablesIndex:
             self.lock=_LOCKS.setdefault(str(self.path),threading.Lock())
 
     @contextlib.contextmanager
-    def connection(self, *, uri=False):
+    def connection(self, *, uri=False, read_only=False, allow_temp=False):
+        if read_only:
+            if self.path.is_symlink() or not self.path.is_file():
+                raise FileNotFoundError(str(self.path))
+            db=sqlite3.connect(read_only_db_uri(self.path),timeout=1,uri=True)
+            try:
+                if not allow_temp:
+                    db.execute('PRAGMA query_only=1')
+                yield db
+            finally:
+                db.close()
+            return
         self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
         db=sqlite3.connect(self.path,timeout=1,uri=uri)
         try:
@@ -102,6 +113,7 @@ class DeliverablesIndex:
                     search TEXT, data TEXT, inline_content TEXT,
                     PRIMARY KEY(sid,id));
                 CREATE INDEX IF NOT EXISTS entries_page ON entries(generation,sort_time,id);
+                CREATE INDEX IF NOT EXISTS entries_gen_id_kind ON entries(generation,id,kind);
                 CREATE INDEX IF NOT EXISTS entries_artifact ON entries(generation,json_extract(data,'$.artifact_key'))
                     WHERE kind='inline_content';
                 CREATE TABLE IF NOT EXISTS staged(sid TEXT,id TEXT,data TEXT,inline_content TEXT,
@@ -266,18 +278,23 @@ class DeliverablesIndex:
                            occurrence['action'],occurrence.get('provenance'),int(row.get('occurrences_partial',False))))
         cache.executemany('INSERT INTO prepared_occurrences VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',values)
 
-    def _messages(self,source,columns,sid,after):
+    def _messages(self,source,columns,sid,after,*,deadline=None,cancel=None):
         available=[c for c in ('id','session_id','role','tool_call_id','tool_name','timestamp','active','message_uid','display_kind') if c in columns]
         available += [f'substr({c},1,{MAX_STRING+1}) AS {c}' for c in ('content','tool_calls','display_metadata') if c in columns]
         selection=','.join(available)
-        messages=[]; size=0
+        messages=[]; size=0; has_more=False
         # One oversized message still advances the keyset. It cannot hide all later messages.
-        for row in source.execute('SELECT '+selection+' FROM messages WHERE session_id=? AND id>? ORDER BY id LIMIT ?', (sid,after,MAX_MESSAGES)):
+        for row in source.execute('SELECT '+selection+' FROM messages WHERE session_id=? AND id>? ORDER BY id LIMIT ?', (sid,after,MAX_MESSAGES+1)):
+            if len(messages)>=MAX_MESSAGES:
+                has_more=True; break
+            if messages and ((deadline is not None and time.monotonic()>deadline) or (cancel and cancel.is_set())):
+                has_more=True; break
             msg=dict(row)
             message_size=sum(len(v) for v in msg.values() if isinstance(v,str))
-            if messages and size+message_size>MAX_SEGMENT_BYTES: break
+            if messages and size+message_size>MAX_SEGMENT_BYTES:
+                has_more=True; break
             messages.append(msg); size+=message_size
-        if not messages: return [],after
+        if not messages: return [],after,False
         last=messages[-1]['id']
         # A call/result pair may straddle a work unit; resolve its outcome from the
         # same read snapshot instead of publishing an incorrect pending mutation.
@@ -292,7 +309,7 @@ class DeliverablesIndex:
             batch=missing[offset:offset+500]
             rows=source.execute('SELECT '+selection+' FROM messages WHERE session_id=? AND tool_call_id IN ('+','.join('?' for _ in batch)+') AND role=? ORDER BY id',(sid,*batch,'tool'))
             messages.extend(dict(row) for row in rows)
-        return messages,last
+        return messages,last,has_more
 
     def _project_segment(self,session,messages,root,status):
         rows=project(self.profile,{**session,'lineage_root':root},messages,self.workspaces,
@@ -329,7 +346,7 @@ class DeliverablesIndex:
 
     def _finish_scan(self,meta):
         meta['source_signature']=meta.pop('scan_signature')
-        if self.files_index and not meta.get('index_revision'):
+        if not meta.get('index_revision'):
             meta['index_revision']=digest([meta['generation'],'published'])
 
     def refresh(self,max_sessions=20,cancel=None):
@@ -365,9 +382,12 @@ class DeliverablesIndex:
                     self._save(cache,meta,previous); return
                 meta['generation']=meta.get('generation') or digest([grant_signature,2])
                 try:
-                    source=sqlite3.connect(read_only_db_uri(self.home/'state.db'),uri=True,timeout=0.25)
+                    deadline=time.monotonic()+REFRESH_SECONDS
+                    hard_deadline=deadline+5.0
+                    units=0
+                    source=sqlite3.connect(read_only_db_uri(self.home/'state.db'),uri=True,timeout=1.0)
                     source.row_factory=sqlite3.Row
-                    source.set_progress_handler(lambda: int(time.monotonic()>deadline or bool(cancel and cancel.is_set())),1000)
+                    source.set_progress_handler(lambda: int(bool(cancel and cancel.is_set()) or time.monotonic()>(deadline if units>0 else hard_deadline)),1000)
                     source.execute('BEGIN')
                     session_columns={r[1] for r in source.execute('PRAGMA table_info(sessions)')}
                     selected_columns=['rowid AS scan_rowid']+[c for c in ('id','cwd','source','parent_session_id','end_reason','archived','hidden','git_metadata_generation','rewind_count') if c in session_columns]
@@ -392,18 +412,44 @@ class DeliverablesIndex:
                         cache.execute('DELETE FROM prepared_occurrences')
                         meta.pop('scan_session',None); meta.pop('scan_after',None)
                     columns={r[1] for r in source.execute('PRAGMA table_info(messages)')}
-                    units=0; lineage_nodes={}
+                    lineage_nodes={}
+                    def _same_scan_session(prev,cur):
+                        if not isinstance(prev,dict): return False
+                        keys=('id','cwd','parent_session_id','end_reason','archived','hidden','source','delegate_child')
+                        return all(prev.get(k)==cur.get(k) for k in keys)
                     for session in sessions[:budget]:
-                        if time.monotonic()>deadline or (cancel and cancel.is_set()): break
-                        sid=session['id']; units+=1
-                        if meta.get('scan_session')!=session:
+                        if (units>0 and time.monotonic()>deadline) or (cancel and cancel.is_set()): break
+                        sid=session['id']
+                        if session.get('archived') or session.get('hidden'):
+                            has_segment=cache.execute('SELECT 1 FROM segments WHERE sid=? LIMIT 1',(sid,)).fetchone() is not None
+                            if not has_segment:
+                                if (meta.get('scan_session') or {}).get('id')==sid:
+                                    cache.execute('DELETE FROM staged WHERE sid=?',(sid,))
+                                    cache.execute('DELETE FROM publication WHERE sid=?',(sid,))
+                                    cache.execute('DELETE FROM prepared_entries WHERE sid=?',(sid,))
+                                    cache.execute('DELETE FROM prepared_occurrences WHERE sid=?',(sid,))
+                                if self._remember_session(cache,session,meta['scan_epoch']):
+                                    meta['index_revision']=digest([meta.get('index_revision'),sid,time.time_ns()])
+                                meta['scan_coverage']={}
+                                if self._publish_coverage(cache,session,meta):
+                                    meta['index_revision']=digest([meta.get('index_revision'),sid,time.time_ns()])
+                                meta.update(scan_before=session['scan_rowid'],indexed_sessions=meta['indexed_sessions']+1)
+                                meta.pop('scan_session',None); meta.pop('scan_after',None)
+                                units+=1
+                                continue
+                        if not _same_scan_session(meta.get('scan_session'),session):
                             cache.execute('DELETE FROM staged')
                             cache.execute('DELETE FROM publication'); cache.execute('DELETE FROM prepared_entries')
                             cache.execute('DELETE FROM prepared_occurrences')
                             meta.update(scan_session=session,scan_after=-1,scan_coverage={})
+                        elif meta.get('scan_session')!=session:
+                            meta['scan_session']=session
                         if self._remember_session(cache,session,meta['scan_epoch']):
                             meta['index_revision']=digest([meta.get('index_revision'),sid,time.time_ns()])
-                        messages,last=([],meta['scan_after']) if session.get('archived') or session.get('hidden') else self._messages(source,columns,sid,meta['scan_after'])
+                        if session.get('archived') or session.get('hidden'):
+                            messages,last,more=[],meta['scan_after'],False
+                        else:
+                            messages,last,more=self._messages(source,columns,sid,meta['scan_after'],deadline=deadline if units>0 else hard_deadline,cancel=cancel)
                         status={}
                         # Outside the projection guard: a source read error must abort
                         # this refresh, never publish the session as empty.
@@ -419,7 +465,7 @@ class DeliverablesIndex:
                         self._stage_coverage(meta,status)
                         meta['incomplete_links']=meta.get('incomplete_links',False) or status.get('links_partial',False)
                         meta['links_partial']=meta['incomplete_links']
-                        more=bool(messages) and source.execute('SELECT 1 FROM messages WHERE session_id=? AND id>? LIMIT 1',(sid,last)).fetchone()
+                        units+=1
                         if more: break
                         published=self._publish(cache,sid,meta['generation'],deadline,cancel)
                         if published is None: break
@@ -465,11 +511,27 @@ class DeliverablesIndex:
             if source: source.close()
             self.lock.release()
 
+    @staticmethod
+    def _is_missing_schema_error(exc):
+        msg=str(exc).lower()
+        return 'no such table' in msg or 'file is not a database' in msg or 'not a database' in msg
+
     def snapshot(self, connection=None):
-        with (self.connection() if connection is None else contextlib.nullcontext(connection)) as db:
-            meta=self._meta(db)
-            legacy=db.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
-            publication=db.execute('SELECT sid,after_id FROM publication ORDER BY sid LIMIT 1').fetchone()
+        meta={}; legacy=False; publication=None
+        if connection is not None:
+            meta=self._meta(connection)
+            legacy=connection.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
+            publication=connection.execute('SELECT sid,after_id FROM publication ORDER BY sid LIMIT 1').fetchone()
+        else:
+            try:
+                with self.connection(read_only=True) as db:
+                    meta=self._meta(db)
+                    legacy=db.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
+                    publication=db.execute('SELECT sid,after_id FROM publication ORDER BY sid LIMIT 1').fetchone()
+            except FileNotFoundError:
+                pass
+            except sqlite3.DatabaseError as exc:
+                if not self._is_missing_schema_error(exc): raise
         source_available=(self.home/'state.db').is_file() and not (self.home/'state.db').is_symlink()
         grants_current=meta.get('grant_signature')==digest(self.workspaces)
         source_current=meta.get('source_signature')==source_signature(self.home,ignore_empty_wal=self.files_index)
@@ -539,9 +601,15 @@ class DeliverablesIndex:
             raise HTTPException(400,'Invalid artifact key')
         meta=self.snapshot()
         deadline=time.monotonic()+REFRESH_SECONDS
-        with self.connection() as db:
-            db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
-            ordered=self._artifacts(db,meta.get('generation'),[artifact_key]).get(artifact_key,[])
+        ordered=[]
+        try:
+            with self.connection(read_only=True) as db:
+                db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
+                ordered=self._artifacts(db,meta.get('generation'),[artifact_key]).get(artifact_key,[])
+        except FileNotFoundError:
+            ordered=[]
+        except sqlite3.DatabaseError as exc:
+            if not self._is_missing_schema_error(exc): raise
         kept=ordered[-MAX_ARTIFACT_VERSIONS:]
         items=[{'id':v['id'],'version_index':v['index'],'version_hash':v['version_hash'],'observed_at':v['first'][0] or None,
                 'stored_session_id':v['sid'],'message_id':v['first'][3],'byte_size':v['byte_size']} for v in kept]
@@ -557,7 +625,7 @@ class DeliverablesIndex:
         after=query_cursor(cursor,meta.get('generation'),scope)
         deadline=time.monotonic()+REFRESH_SECONDS
         try:
-            with self.connection() as db:
+            with self.connection(read_only=True) as db:
                 db.set_progress_handler(lambda:int(time.monotonic()>deadline),1000)
                 lineage=self._lineage(db,session_id) if session_id else None
                 clauses=["generation=?", "kind IN ('file','remote_media','inline_content')"]; params=[meta.get('generation')]
@@ -615,17 +683,30 @@ class DeliverablesIndex:
                         row['version_index']=next((v['index'] for v in versions if v['version_hash']==row.get('version_hash')),None)
                     row.pop('artifact_first_seen',None)
                     items.append(row)
-        except sqlite3.OperationalError as exc:
-            if 'interrupt' not in str(exc): raise
-            items=[]; fetched=[]; meta.update(partial=True,refresh_status='query_budget_exceeded')
+        except FileNotFoundError:
+            items=[]; fetched=[]; meta.setdefault('partial',True)
             last=None; more=False
+        except sqlite3.DatabaseError as exc:
+            if 'interrupt' in str(exc):
+                items=[]; fetched=[]; meta.update(partial=True,refresh_status='query_budget_exceeded')
+                last=None; more=False
+            elif self._is_missing_schema_error(exc):
+                items=[]; fetched=[]; meta.setdefault('partial',True)
+                last=None; more=False
+            else: raise
         next_cursor=base64.urlsafe_b64encode(json.dumps({'scope':scope,'after':[last[0],last[1]]}).encode()).decode() if more and last else None
         return {'items':items,'next_cursor':next_cursor,'coverage':{'indexed_sessions':meta.get('indexed_sessions',0),'total_sessions':meta.get('total_sessions'),'session_cap':None,'refresh_pending':meta['refresh_pending'],'refresh_progress':meta['refresh_progress']},'index_revision':meta.get('index_revision'),'updated_at':meta.get('updated_at'),'partial':meta.get('partial',True),'refresh_status':meta.get('refresh_status','cold')}
 
     def file_target(self,rid,reveal=False):
         meta=self.snapshot()
-        with self.connection() as db:
-            result=db.execute('SELECT data FROM entries WHERE generation=? AND id=? AND kind=? LIMIT 1',(meta.get('generation'),rid,'file')).fetchone()
+        result=None
+        try:
+            with self.connection(read_only=True) as db:
+                result=db.execute('SELECT data FROM entries WHERE generation=? AND id=? AND kind=? LIMIT 1',(meta.get('generation'),rid,'file')).fetchone()
+        except FileNotFoundError:
+            result=None
+        except sqlite3.DatabaseError as exc:
+            if not self._is_missing_schema_error(exc): raise
         if not result: raise HTTPException(404,'File deliverable not found')
         row=json.loads(result[0])
         if row.get('private') and not reveal: raise HTTPException(403,'Explicit private reveal required')
@@ -637,8 +718,14 @@ class DeliverablesIndex:
 
     def content(self,rid,reveal=False):
         meta=self.snapshot()
-        with self.connection() as db:
-            result=db.execute('SELECT data,inline_content FROM entries WHERE generation=? AND id=? AND kind=? AND (private=0 OR ?) LIMIT 1',(meta.get('generation'),rid,'inline_content',int(reveal))).fetchone()
+        result=None
+        try:
+            with self.connection(read_only=True) as db:
+                result=db.execute('SELECT data,inline_content FROM entries WHERE generation=? AND id=? AND kind=? AND (private=0 OR ?) LIMIT 1',(meta.get('generation'),rid,'inline_content',int(reveal))).fetchone()
+        except FileNotFoundError:
+            result=None
+        except sqlite3.DatabaseError as exc:
+            if not self._is_missing_schema_error(exc): raise
         if result:
             row=json.loads(result[0])
             return {'id':rid,'profile':self.profile,'content':result[1],'version_hash':row['version_hash'],'display_type':row['display_type'],'not_saved_to_workspace':True}
