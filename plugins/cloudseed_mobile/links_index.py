@@ -31,7 +31,7 @@ _WORKSPACE_COUNTS_CACHE: OrderedDict = OrderedDict()
 
 
 def _source_db_fingerprint(index):
-    """Fast stat fingerprint of state.db (+ WAL) so session archive/delete invalidates cache immediately."""
+    """Fast stat fingerprint of state.db (+ WAL); kept for compatibility."""
     parts_fp = []
     source_path = getattr(index, 'source_path', None)
     if source_path is None:
@@ -45,6 +45,19 @@ def _source_db_fingerprint(index):
         except OSError:
             parts_fp.append(None)
     return tuple(parts_fp)
+
+
+def _config_fingerprint(home):
+    """Fast stat fingerprint of config.yaml and projects.db (no state.db-wal churn)."""
+    home_path = Path(home)
+    stats = []
+    for name in ('config.yaml', 'projects.db'):
+        try:
+            st = (home_path / name).stat()
+            stats.append((st.st_ino, st.st_mtime_ns, st.st_size))
+        except OSError:
+            stats.append(None)
+    return tuple(stats)
 
 
 def _cache_get(store: OrderedDict, key):
@@ -355,29 +368,43 @@ def _item(index, raw, occurrence, link):
 def workspace_counts(index):
     """Optional folder counts never turn a working workspace browser into an error."""
     counts = {w['id']: None for w in index.workspaces}
-    with index.connection(uri=True) as db:
-        db.execute('BEGIN')
-        meta = index.snapshot(db)
-        if not (meta.get('generation') and meta.get('source_signature') and meta.get('scan_version') == index.scan_version):
+    try:
+        conn_ctx = index.connection(read_only=True, allow_temp=True)
+    except TypeError:
+        conn_ctx = index.connection(uri=True)
+    try:
+        with conn_ctx as db:
+            db.execute('BEGIN')
+            meta = index.snapshot(db)
+            if not (meta.get('generation') and meta.get('source_signature') and meta.get('scan_version') == index.scan_version):
+                return counts
+            cache_key = (
+                str(index.home), index.profile, meta.get('index_revision'), meta.get('generation'),
+                meta.get('grant_signature'), digest(index.workspaces), _config_fingerprint(index.home),
+                bool(meta.get('refresh_pending')),
+            )
+            cached = _cache_get(_WORKSPACE_COUNTS_CACHE, cache_key)
+            if cached is not None:
+                return cached
+            params = dict(session_id=None, workspace_id=None, q='', author='all')
+            clauses, values = _admission(db, index, params)
+            deadline = time.monotonic() + 0.75
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
+            _materialize(db, clauses, [meta['generation'], *values])
+            rows = list(db.execute('SELECT workspace_id,count(DISTINCT id) FROM evidence GROUP BY workspace_id'))
+            counts = {w['id']: 0 for w in index.workspaces}
+            for wid, count in rows:
+                if wid in counts:
+                    counts[wid] = count
+            if not meta.get('refresh_pending'):
+                _cache_put(_WORKSPACE_COUNTS_CACHE, cache_key, counts, _WORKSPACE_COUNTS_CACHE_MAX)
+    except FileNotFoundError:
+        return counts
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if 'no such table' in msg or 'file is not a database' in msg or 'not a database' in msg:
             return counts
-        cache_key = (
-            str(index.home), index.profile, meta.get('index_revision'), meta.get('generation'),
-            digest(index.workspaces), _source_db_fingerprint(index),
-        )
-        cached = _cache_get(_WORKSPACE_COUNTS_CACHE, cache_key)
-        if cached is not None:
-            return cached
-        params = dict(session_id=None, workspace_id=None, q='', author='all')
-        clauses, values = _admission(db, index, params)
-        deadline = time.monotonic() + 0.75
-        db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
-        _materialize(db, clauses, [meta['generation'], *values])
-        rows = list(db.execute('SELECT workspace_id,count(DISTINCT id) FROM evidence GROUP BY workspace_id'))
-        counts = {w['id']: 0 for w in index.workspaces}
-        for wid, count in rows:
-            if wid in counts:
-                counts[wid] = count
-        _cache_put(_WORKSPACE_COUNTS_CACHE, cache_key, counts, _WORKSPACE_COUNTS_CACHE_MAX)
+        raise
     return counts
 
 
@@ -463,48 +490,102 @@ def _file_metadata(db, index, items, generation):
             row['version_index'] = next((v['index'] for v in versions if v['version_hash'] == row.get('version_hash')), None)
 
 
+def _cold_query_index(index, principal, params, links, children, directory_revision, directory_partial):
+    meta = index.snapshot()
+    revision, snapshot = _snapshot(index, principal, meta)
+    if params['snapshot_id'] is not None and params['snapshot_id'] != snapshot:
+        raise HTTPException(409, 'Stale index snapshot')
+    source = index.home / 'state.db'
+    if not source.is_file() or source.is_symlink():
+        raise HTTPException(503, 'Session store unavailable')
+    sid = params['session_id']
+    if sid is not None:
+        sconn = sqlite3.connect(read_only_db_uri(source), uri=True, timeout=0.25)
+        try:
+            columns = {r[1] for r in sconn.execute('PRAGMA table_info(sessions)')}
+            clauses = ['coalesce(' + col + ',0)=0' for col in ('archived', 'hidden') if col in columns]
+            where = (' AND ' + ' AND '.join(clauses)) if clauses else ''
+            if sconn.execute('SELECT id FROM sessions WHERE id=?' + where, (sid,)).fetchone() is None:
+                raise HTTPException(400, 'Unknown explicit session')
+        finally:
+            sconn.close()
+    wid = params['workspace_id']
+    if wid is not None and wid not in {w['id'] for w in index.workspaces}:
+        raise HTTPException(403, 'Workspace denied')
+    scope = digest([principal, snapshot, links, params['session_id'], params['workspace_id'], params['q'],
+                    params['author'], params.get('category'), params.get('include_workspace'),
+                    params.get('directory_path'), directory_revision])
+    after = _decode_cursor(params['cursor'], scope)
+    candidates = []
+    if not links and children and params['author'] == 'all':
+        category = params.get('category', 'all')
+        for row in children:
+            if category != 'all' and (row['is_directory'] or media(row['display_name'], row.get('display_type')) != (category == 'media')):
+                continue
+            if after is None or (1, 0, row['id']) > tuple(after):
+                candidates.append((1, 0, row['id'], row))
+    candidates.sort(key=lambda r: r[:3])
+    page = candidates[:params['limit']]
+    items = [r[3] for r in page]
+    cursor = base64.urlsafe_b64encode(json.dumps({'scope': scope, 'after': page[-1][:3]}).encode()).decode() if len(candidates) > len(page) and page else None
+    totals = {'media': None, 'files': None, 'links': None, 'messages': None}
+    return {'schema_version': 1, 'profile': index.profile, 'snapshot_id': snapshot, 'index_revision': revision,
+              'items': items, 'next_cursor': cursor, 'totals': totals,
+              'coverage': {'complete': False, 'refresh_pending': meta['refresh_pending'], 'updated_at': meta.get('updated_at')}}
+
+
 def query_index(index, principal, params, *, links=False):
     children, directory_revision, directory_partial = workspace_children(index, params)
-    with index.connection(uri=True) as db:
-        db.execute('BEGIN')
-        meta = index.snapshot(db)
-        revision, snapshot = _snapshot(index, principal, meta)
-        if params['snapshot_id'] is not None and params['snapshot_id'] != snapshot:
-            raise HTTPException(409, 'Stale index snapshot')
-        clauses, values = _admission(db, index, params)
-        scope = digest([principal, snapshot, links, params['session_id'], params['workspace_id'], params['q'],
-                        params['author'], params.get('category'), params.get('include_workspace'),
-                        params.get('directory_path'), directory_revision])
-        after = _decode_cursor(params['cursor'], scope)
-        deadline = time.monotonic() + 0.75
-        db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
-        cache_key = (
-            scope,
-            params['cursor'],
-            params['limit'],
-            bool(directory_partial),
-            bool(meta['refresh_pending']),
-            meta.get('updated_at'),
-            _source_db_fingerprint(index),
-        )
-        cached = _cache_get(_QUERY_CACHE, cache_key)
-        if cached is not None:
-            return cached
-        args = [meta.get('generation'), *values]
-        _materialize(db, clauses, args)
-        totals, complete = _totals(db, index, params, meta)
-        candidates = _page_candidates(db, index, params, links, after)
-        if not links:
-            _append_children(db, candidates, children, params, after)
-        candidates.sort(key=lambda r: r[:3])
-        page = candidates[:params['limit']]
-        items = [r[3] for r in page]
-        if not links:
-            _file_metadata(db, index, items, meta.get('generation'))
-        cursor = base64.urlsafe_b64encode(json.dumps({'scope': scope, 'after': page[-1][:3]}).encode()).decode() if len(candidates) > len(page) and page else None
+    try:
+        with index.connection(read_only=True, allow_temp=True) as db:
+            db.execute('BEGIN')
+            meta = index.snapshot(db)
+            revision, snapshot = _snapshot(index, principal, meta)
+            if params['snapshot_id'] is not None and params['snapshot_id'] != snapshot:
+                raise HTTPException(409, 'Stale index snapshot')
+            clauses, values = _admission(db, index, params)
+            scope = digest([principal, snapshot, links, params['session_id'], params['workspace_id'], params['q'],
+                            params['author'], params.get('category'), params.get('include_workspace'),
+                            params.get('directory_path'), directory_revision])
+            after = _decode_cursor(params['cursor'], scope)
+            deadline = time.monotonic() + 0.75
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
+            cache_key = (
+                scope,
+                params['cursor'],
+                params['limit'],
+                bool(directory_partial),
+                bool(meta['refresh_pending']),
+                meta.get('index_revision'),
+                meta.get('grant_signature'),
+                _config_fingerprint(index.home),
+            )
+            cached = _cache_get(_QUERY_CACHE, cache_key)
+            if cached is not None:
+                return cached
+            args = [meta.get('generation'), *values]
+            _materialize(db, clauses, args)
+            totals, complete = _totals(db, index, params, meta)
+            candidates = _page_candidates(db, index, params, links, after)
+            if not links:
+                _append_children(db, candidates, children, params, after)
+            candidates.sort(key=lambda r: r[:3])
+            page = candidates[:params['limit']]
+            items = [r[3] for r in page]
+            if not links:
+                _file_metadata(db, index, items, meta.get('generation'))
+            cursor = base64.urlsafe_b64encode(json.dumps({'scope': scope, 'after': page[-1][:3]}).encode()).decode() if len(candidates) > len(page) and page else None
 
-        result = {'schema_version': 1, 'profile': index.profile, 'snapshot_id': snapshot, 'index_revision': revision,
-                  'items': items, 'next_cursor': cursor, 'totals': totals,
-                  'coverage': {'complete': complete and not directory_partial, 'refresh_pending': meta['refresh_pending'], 'updated_at': meta.get('updated_at')}}
-        _cache_put(_QUERY_CACHE, cache_key, result, _QUERY_CACHE_MAX)
-        return result
+            result = {'schema_version': 1, 'profile': index.profile, 'snapshot_id': snapshot, 'index_revision': revision,
+                      'items': items, 'next_cursor': cursor, 'totals': totals,
+                      'coverage': {'complete': complete and not directory_partial, 'refresh_pending': meta['refresh_pending'], 'updated_at': meta.get('updated_at')}}
+            if not meta.get('refresh_pending'):
+                _cache_put(_QUERY_CACHE, cache_key, result, _QUERY_CACHE_MAX)
+            return result
+    except FileNotFoundError:
+        return _cold_query_index(index, principal, params, links, children, directory_revision, directory_partial)
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if 'no such table' in msg or 'file is not a database' in msg or 'not a database' in msg:
+            return _cold_query_index(index, principal, params, links, children, directory_revision, directory_partial)
+        raise

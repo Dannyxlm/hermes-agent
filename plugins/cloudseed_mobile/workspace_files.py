@@ -4,6 +4,8 @@ Never hand a pathname to FileResponse: a checked path can be replaced before
 Starlette opens it. Retain the checked descriptor through streaming instead.
 """
 import base64
+from collections import OrderedDict
+import copy
 import hashlib
 import json
 import mimetypes
@@ -12,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import threading
 import time
 from urllib.parse import unquote
 
@@ -91,13 +94,60 @@ def safe_root(path):
         return False
 
 
+_WORKSPACES_CACHE_MAX = 64
+_WORKSPACES_CACHE_TTL_S = 2.0
+_WORKSPACES_CACHE_LOCK = threading.Lock()
+_WORKSPACES_CACHE: OrderedDict = OrderedDict()
+
+
+def _stat_key(path: Path):
+    try:
+        st = os.lstat(path)
+        return (stat.S_ISDIR(st.st_mode), stat.S_ISLNK(st.st_mode), st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def invalidate_workspaces_cache(profile=None, home=None):
+    target_home = str(Path(home).absolute()) if home is not None else None
+    with _WORKSPACES_CACHE_LOCK:
+        if profile is None and target_home is None:
+            _WORKSPACES_CACHE.clear()
+            return
+        for k in [key for key in _WORKSPACES_CACHE
+                  if (target_home is None or key[0] == target_home)
+                  and (profile is None or key[1] == profile)]:
+            _WORKSPACES_CACHE.pop(k, None)
+
+
 def workspaces(profile, include_generation=False):
     check_profile(profile)
     home = get_hermes_home()
-    cfg = load_config()
-    roots = {}
     path = home/'projects.db'
     if path.is_symlink(): raise HTTPException(403,'Profile store symlink denied')
+    home_abs = str(home.absolute())
+    cache_key = (
+        home_abs,
+        profile,
+        bool(include_generation),
+        _stat_key(path),
+        _stat_key(home/'projects.db-wal'),
+        _stat_key(home/'config.yaml'),
+        _stat_key(home/'cache/generated/images'),
+    )
+    now = time.monotonic()
+    with _WORKSPACES_CACHE_LOCK:
+        cached = _WORKSPACES_CACHE.get(cache_key)
+        if cached is not None:
+            payload, cached_at, parent_dir, parent_stat = cached
+            if (now - cached_at < _WORKSPACES_CACHE_TTL_S
+                    and (parent_dir is None or _stat_key(Path(parent_dir)) == parent_stat)):
+                _WORKSPACES_CACHE.move_to_end(cache_key)
+                return copy.deepcopy(payload)
+            _WORKSPACES_CACHE.pop(cache_key, None)
+
+    cfg = load_config()
+    roots = {}
     if path.is_file():
         db = sqlite3.connect(read_only_db_uri(path),uri=True,timeout=0.25)
         try:
@@ -106,8 +156,8 @@ def workspaces(profile, include_generation=False):
         finally:
             db.close()
     if include_generation:
-        for path in cfg.get('cloudseed_mobile',{}).get('generation_roots',[])[:100]:
-            roots[path]=Path(path).name
+        for gpath in cfg.get('cloudseed_mobile',{}).get('generation_roots',[])[:100]:
+            roots[gpath]=Path(gpath).name
     raw=read_raw_config_readonly()
     raw_cwd=raw.get('default_cwd') or raw.get('terminal',{}).get('cwd')
     cwd=(cfg.get('default_cwd') or cfg.get('terminal',{}).get('cwd')) if raw_cwd and raw_cwd not in {'.','auto','cwd'} else None
@@ -133,9 +183,9 @@ def workspaces(profile, include_generation=False):
         except (OSError,HTTPException):
             pass
     items=[]
-    for path,name in roots.items():
-        if not safe_root(path): continue
-        root = Path(path).absolute()
+    for rpath,name in roots.items():
+        if not safe_root(rpath): continue
+        root = Path(rpath).absolute()
         quick={}
         fd=open_absolute_directory(root)
         try:
@@ -144,9 +194,16 @@ def workspaces(profile, include_generation=False):
                     child=open_beneath(root,rel,True,directory=True); os.close(child); quick[key]=True
                 except (OSError,HTTPException): quick[key]=False
         finally: os.close(fd)
-        items.append({'id':digest([str(home.absolute()),profile,str(root)]),'name':name,'root_path':str(root),'quick_folders':quick})
+        items.append({'id':digest([home_abs,profile,str(root)]),'name':name,'root_path':str(root),'quick_folders':quick})
     items.extend(generated_workspace(home,profile))
-    return {'items':sorted(items,key=lambda x:(x['name'],x['id'])),'partial':len(roots)>=1000}
+    result = {'items':sorted(items,key=lambda x:(x['name'],x['id'])),'partial':len(roots)>=1000}
+    parent_stat = _stat_key(Path(parent)) if parent else None
+    with _WORKSPACES_CACHE_LOCK:
+        _WORKSPACES_CACHE[cache_key] = (copy.deepcopy(result), time.monotonic(), parent, parent_stat)
+        _WORKSPACES_CACHE.move_to_end(cache_key)
+        while len(_WORKSPACES_CACHE) > _WORKSPACES_CACHE_MAX:
+            _WORKSPACES_CACHE.popitem(last=False)
+    return result
 
 
 def generated_workspace(home,profile):
@@ -257,14 +314,30 @@ def media_open(profile,path):
     raise HTTPException(403,'Path outside profile media roots')
 
 
-def transport(profile,wid,path,reveal=False,range_header=None,head=False,stream=False,generation=False,media=False):
+def _etag_matches(if_none_match, etag):
+    if not if_none_match:
+        return False
+    for raw_tag in if_none_match.split(','):
+        tag = raw_tag.strip()
+        if tag == '*' or tag == etag or (tag.startswith('W/') and tag[2:] == etag):
+            return True
+    return False
+
+
+def transport(profile,wid,path,reveal=False,range_header=None,head=False,stream=False,generation=False,media=False,if_none_match=None):
     fd=media_open(profile,path) if media else file_open(profile,wid,path,reveal,generation)
-    size=os.fstat(fd).st_size
+    st=os.fstat(fd)
+    size=st.st_size
     mime=mimetypes.guess_type(path)[0] or 'application/octet-stream'
     if stream and not mime.startswith(('audio/','video/')):
         os.close(fd); raise HTTPException(415,'Audio or video required')
+    etag='"' + hashlib.sha256(f'{st.st_dev}|{st.st_ino}|{st.st_mtime_ns}|{st.st_size}'.encode()).hexdigest()[:32] + '"'
+    cache_control='private, max-age=0, must-revalidate'
+    headers={'Accept-Ranges':'bytes','X-Content-Type-Options':'nosniff','Cache-Control':cache_control,'ETag':etag}
+    if not range_header and _etag_matches(if_none_match, etag):
+        os.close(fd)
+        return Response(status_code=304,headers={'ETag':etag,'Cache-Control':cache_control,'X-Content-Type-Options':'nosniff'})
     start,end,status=0,size-1,200
-    headers={'Accept-Ranges':'bytes','X-Content-Type-Options':'nosniff','Cache-Control':'no-store'}
     if range_header:
         match=re.fullmatch(r'bytes=(\d*)-(\d*)',range_header)
         try:

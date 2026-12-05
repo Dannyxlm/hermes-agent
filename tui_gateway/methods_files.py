@@ -12,6 +12,7 @@ import threading
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from persistence.sqlite._state.holders import read_only_db_uri
 from plugins.cloudseed_mobile.dashboard.plugin_api import deliverable_store, owner_config
 from plugins.cloudseed_mobile.links_index import query_index
 from .contracts.files import FilesIndexParams, IndexParams
@@ -21,10 +22,55 @@ _PROFILE_NAME_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 _ALL_PROFILES_CACHE_MAX = 64
 _ALL_PROFILES_CACHE_LOCK = threading.Lock()
 _ALL_PROFILES_CACHE: OrderedDict = OrderedDict()
+_INDEX_META_STAT_CACHE: dict[str, tuple[tuple, tuple]] = {}
+_REFRESH_GUARD = threading.Lock()
+_REFRESH_INFLIGHT: set[str] = set()
+_REFRESH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _stat_tuple(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _read_index_meta_keys(index_path: Path):
+    """Read (index_revision, grant_signature) from files-index.sqlite3 ?mode=ro, stat-cached."""
+    db_stat = (_stat_tuple(index_path), _stat_tuple(Path(str(index_path) + '-wal')))
+    if db_stat[0] is None:
+        return (None, None)
+    key = str(index_path)
+    with _ALL_PROFILES_CACHE_LOCK:
+        cached = _INDEX_META_STAT_CACHE.get(key)
+        if cached is not None and cached[0] == db_stat:
+            return cached[1]
+    rev, grant = None, None
+    if not index_path.is_symlink() and index_path.is_file():
+        try:
+            conn = sqlite3.connect(read_only_db_uri(index_path), timeout=0.25, uri=True)
+            try:
+                conn.execute('PRAGMA query_only=1')
+                meta = {k: json.loads(v) for k, v in conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN ('index_revision', 'grant_signature')"
+                )}
+                rev = meta.get('index_revision')
+                grant = meta.get('grant_signature')
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error, ValueError):
+            rev, grant = None, None
+    val = (rev, grant)
+    with _ALL_PROFILES_CACHE_LOCK:
+        if len(_INDEX_META_STAT_CACHE) > 128:
+            _INDEX_META_STAT_CACHE.clear()
+        _INDEX_META_STAT_CACHE[key] = (db_stat, val)
+    return val
 
 
 def _all_profiles_fingerprint(server, profile_names):
-    """Fast stat fingerprint across every profile's index/state/config files (~0.3ms total)."""
+    """Key all-profiles cache on index_revision + grant_signature + config/projects mtime (no state.db-wal churn)."""
     rows = []
     for p_name in profile_names:
         try:
@@ -32,21 +78,22 @@ def _all_profiles_fingerprint(server, profile_names):
         except server.ProfileUnavailableError:
             rows.append((p_name, None))
             continue
-        p_stats = []
-        for rel in (
-            'state.db',
-            'state.db-wal',
-            'config.yaml',
-            'plugin_data/cloudseed_mobile/files-index.sqlite3',
-            'plugin_data/cloudseed_mobile/files-index.sqlite3-wal',
-        ):
-            try:
-                st = (home / rel).stat()
-                p_stats.append((st.st_ino, st.st_mtime_ns, st.st_size))
-            except OSError:
-                p_stats.append(None)
-        rows.append((p_name, str(home), tuple(p_stats)))
+        cfg_stat = _stat_tuple(home / 'config.yaml')
+        proj_stat = _stat_tuple(home / 'projects.db')
+        rev, grant = _read_index_meta_keys(home / 'plugin_data/cloudseed_mobile/files-index.sqlite3')
+        rows.append((p_name, str(home), cfg_stat, proj_stat, rev, grant))
     return tuple(rows)
+
+
+def _all_profiles_source_stats(server, profile_names):
+    stats = {}
+    for p_name in profile_names:
+        try:
+            home = Path(server._profile_home(p_name) or server._hermes_home)
+        except server.ProfileUnavailableError:
+            continue
+        stats[p_name] = (str(home), _stat_tuple(home / 'state.db'), _stat_tuple(home / 'state.db-wal'))
+    return stats
 
 
 def _principal(server):
@@ -61,9 +108,36 @@ def _principal(server):
     return hashlib.sha256(json.dumps(['cloudseed-mobile-owner-v1', identity['provider'], identity['user_id']], separators=(',', ':')).encode()).hexdigest()
 
 
+def _profile_refresh_key(home) -> str:
+    return str(Path(home).resolve())
+
+
 def _refresh(server, home, index):
-    with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
-        index.refresh()
+    key = _profile_refresh_key(home)
+    with _REFRESH_GUARD:
+        lock = _REFRESH_LOCKS.setdefault(key, threading.Lock())
+    try:
+        with lock:
+            with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
+                index.refresh()
+    finally:
+        with _REFRESH_GUARD:
+            _REFRESH_INFLIGHT.discard(key)
+
+
+def _schedule_refresh(server, home, index):
+    key = _profile_refresh_key(home)
+    with _REFRESH_GUARD:
+        if key in _REFRESH_INFLIGHT:
+            return False
+        _REFRESH_INFLIGHT.add(key)
+    try:
+        server._pool.submit(_refresh, server, home, index)
+        return True
+    except Exception:
+        with _REFRESH_GUARD:
+            _REFRESH_INFLIGHT.discard(key)
+        raise
 
 
 def _all_profile_names(server, base_profile):
@@ -136,16 +210,31 @@ def _rpc_all_profiles(server, links, principal, params):
         limit,
         fp,
     )
+    cached_ap = None
+    stale_profiles = []
+    current_source_stats = _all_profiles_source_stats(server, profile_names)
     with _ALL_PROFILES_CACHE_LOCK:
-        cached_ap = _ALL_PROFILES_CACHE.get(ap_cache_key)
-        if cached_ap is not None:
+        entry = _ALL_PROFILES_CACHE.get(ap_cache_key)
+        if entry is not None:
+            cached_payload, cached_source_stats = entry
             _ALL_PROFILES_CACHE.move_to_end(ap_cache_key)
-            cached_ap = copy.deepcopy(cached_ap)
+            for p_name, cur_stat in current_source_stats.items():
+                if cached_source_stats.get(p_name) != cur_stat:
+                    stale_profiles.append((p_name, cur_stat[0]))
+            if stale_profiles:
+                _ALL_PROFILES_CACHE[ap_cache_key] = (cached_payload, current_source_stats)
+            cached_ap = copy.deepcopy(cached_payload)
     if cached_ap is not None:
         if params.get('snapshot_id') and params['snapshot_id'] != cached_ap['snapshot_id']:
             raise HTTPException(409, 'Snapshot stale')
         if cursor_obj and cursor_obj['s'] != cached_ap['snapshot_id']:
             raise HTTPException(409, 'Cursor snapshot stale')
+        for p_name, home_str in stale_profiles:
+            try:
+                with server._session_profile_runtime_scope({'profile_home': home_str}, hydrate_secrets=False):
+                    _schedule_refresh(server, home_str, deliverable_store(p_name, files_index=True))
+            except (PermissionError, server.ProfileUnavailableError, HTTPException, OSError, sqlite3.Error, ValueError):
+                pass
         return cached_ap
     per_profile_limit = min(200, offset + limit + 1)
     revisions = []
@@ -176,7 +265,7 @@ def _rpc_all_profiles(server, links, principal, params):
                 index = deliverable_store(p_name, files_index=True)
                 res = query_index(index, principal, sub_params, links=links)
                 if res['coverage']['refresh_pending']:
-                    server._pool.submit(_refresh, server, home, index)
+                    _schedule_refresh(server, home, index)
         except (PermissionError, server.ProfileUnavailableError, HTTPException, OSError, sqlite3.Error, ValueError):
             complete = False
             continue
@@ -229,7 +318,7 @@ def _rpc_all_profiles(server, links, principal, params):
     }
     if not refresh_pending:
         with _ALL_PROFILES_CACHE_LOCK:
-            _ALL_PROFILES_CACHE[ap_cache_key] = copy.deepcopy(result)
+            _ALL_PROFILES_CACHE[ap_cache_key] = (copy.deepcopy(result), current_source_stats)
             _ALL_PROFILES_CACHE.move_to_end(ap_cache_key)
             while len(_ALL_PROFILES_CACHE) > _ALL_PROFILES_CACHE_MAX:
                 _ALL_PROFILES_CACHE.popitem(last=False)
@@ -250,7 +339,7 @@ def _rpc(server, links, rid, body):
             index = deliverable_store(profile, files_index=True)
             result = query_index(index, principal, params, links=links)
             if result['coverage']['refresh_pending']:
-                server._pool.submit(_refresh, server, home, index)
+                _schedule_refresh(server, home, index)
         return server._ok(rid, result)
     except (PermissionError, server.ProfileUnavailableError):
         return server._err(rid, 4403, 'Files owner scope denied')

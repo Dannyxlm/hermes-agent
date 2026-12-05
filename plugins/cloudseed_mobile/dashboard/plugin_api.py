@@ -295,15 +295,15 @@ def deliverable_versions(profile: str, artifact_key: str):
 
 def indexed_read(profile, operation, *args):
     try:
-        result = getattr(deliverable_store(profile), operation)(*args)
+        result = getattr(deliverable_store(profile, files_index=True), operation)(*args)
         if operation != 'versions' or result['version_count']:
             return result
     except HTTPException as exc:
         if exc.status_code != 404:
             raise
-        return getattr(deliverable_store(profile, files_index=True), operation)(*args)
-    modern = deliverable_store(profile, files_index=True).versions(*args)
-    return modern if modern['version_count'] else result
+        return getattr(deliverable_store(profile), operation)(*args)
+    legacy = getattr(deliverable_store(profile), operation)(*args)
+    return legacy if legacy['version_count'] else result
 
 
 @router.get('/workspaces')
@@ -349,11 +349,12 @@ def workspace_read(profile: str, workspace_id: str | None = None, path: str | No
 @router.api_route('/workspace-files/download', methods=['GET', 'HEAD'])
 def workspace_download(request: Request, profile: str, workspace_id: str | None = None, path: str | None = None, id: str | None = None, reveal: bool = False, media_path: str | None = None):
     def run():
+        if_none_match = request.headers.get('if-none-match')
         if media_path is not None:
             if any(value is not None for value in (workspace_id,path,id)): raise HTTPException(400,'Choose media path or workspace file')
-            return files.transport(profile,None,media_path,media=True,range_header=request.headers.get('range'),head=request.method=='HEAD')
+            return files.transport(profile,None,media_path,media=True,range_header=request.headers.get('range'),head=request.method=='HEAD',if_none_match=if_none_match)
         wid, rel = workspace_target(profile, workspace_id, path, id, reveal)
-        return files.transport(profile, wid, rel, reveal, range_header=request.headers.get('range'),head=request.method=='HEAD',generation=bool(id))
+        return files.transport(profile, wid, rel, reveal, range_header=request.headers.get('range'),head=request.method=='HEAD',generation=bool(id),if_none_match=if_none_match)
     return guarded(run)
 
 
