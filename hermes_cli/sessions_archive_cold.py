@@ -182,24 +182,42 @@ def create_verified_backup(db_path: Path, backup_path: Path, *, overwrite: bool 
 def select_exportable_sessions(
     conn: sqlite3.Connection,
     sources: Sequence[str] = _DEFAULT_SOURCES,
+    *,
+    include_other_older_than_days: float | None = None,
 ) -> list[str]:
-    """Select ``archived=1`` sessions in *sources* that are safe to move to cold archive.
+    """Select ``archived=1`` sessions in *sources* (plus optionally other ``archived=1`` sessions
+    older than *include_other_older_than_days* days) that are safe to move to cold archive.
 
     Excludes any session that:
-    - has an unarchived (``archived=0``) child or ancestor in its parent chain,
+    - has a retained (``archived=0`` or non-candidate) child or ancestor in its parent chain,
     - has unresolved (non-terminal) ``session_admissions`` or ``worker_executions``,
     - has unfinished ``work_launches`` (``finished_at IS NULL``), or
     - has pending ``async_delegations``.
     """
     clean_sources = tuple(dict.fromkeys(s.strip() for s in sources if s.strip()))
-    if not clean_sources:
+    if not clean_sources and include_other_older_than_days is None:
         return []
-    marks = _placeholders(len(clean_sources))
+    where_parts: list[str] = ["COALESCE(archived, 0) <> 0"]
+    params: list[Any] = []
+    if include_other_older_than_days is None:
+        marks = _placeholders(len(clean_sources))
+        where_parts.append(f"source IN ({marks})")
+        params.extend(clean_sources)
+    else:
+        cutoff = time.time() - max(0.0, float(include_other_older_than_days)) * 86400.0
+        if clean_sources:
+            marks = _placeholders(len(clean_sources))
+            where_parts.append(f"(source IN ({marks}) OR COALESCE(ended_at, started_at, 0) < ?)")
+            params.extend(clean_sources)
+            params.append(cutoff)
+        else:
+            where_parts.append("COALESCE(ended_at, started_at, 0) < ?")
+            params.append(cutoff)
     candidates = {
         row[0]
         for row in conn.execute(
-            f"SELECT id FROM sessions WHERE COALESCE(archived, 0) <> 0 AND source IN ({marks})",
-            clean_sources,
+            f"SELECT id FROM sessions WHERE {' AND '.join(where_parts)}",
+            params,
         ).fetchall()
     }
     if not candidates:
@@ -238,23 +256,20 @@ def select_exportable_sessions(
                 if sid:
                     blocked.add(sid)
 
-    # Exclude any candidate that is an ancestor of an unarchived (archived=0) or blocked session.
-    retained_children = {
-        row[0]
-        for row in conn.execute(
-            "SELECT parent_session_id FROM sessions "
-            "WHERE parent_session_id IS NOT NULL AND COALESCE(archived, 0) = 0"
-        ).fetchall()
-    }
-    blocked.update(retained_children)
-
-    # Propagate blocks upward along parent_session_id among candidates.
+    # Propagate blocks upward along parent_session_id among candidates, protecting ancestors
+    # of any retained (archived=0 or non-candidate archived=1) or blocked session.
     parent_map = {
         row[0]: row[1]
         for row in conn.execute(
             "SELECT id, parent_session_id FROM sessions WHERE parent_session_id IS NOT NULL"
         ).fetchall()
     }
+    retained_children = {
+        parent_id
+        for child_id, parent_id in parent_map.items()
+        if child_id not in candidates
+    }
+    blocked.update(retained_children)
     frontier = list(blocked)
     while frontier:
         cur = frontier.pop()
@@ -605,6 +620,7 @@ def export_and_compact_cold_archive(
     archive_out: Path | None = None,
     backup_out: Path | None = None,
     sources: Sequence[str] = _DEFAULT_SOURCES,
+    include_other_older_than_days: float | None = None,
     ttl_days: float = RETRY_HORIZON_S / 86400.0,
     dry_run: bool = False,
     offline: bool = False,
@@ -622,7 +638,9 @@ def export_and_compact_cold_archive(
         ro = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=10.0)
         try:
             ro.execute("PRAGMA query_only = 1")
-            export_ids = select_exportable_sessions(ro, sources=sources)
+            export_ids = select_exportable_sessions(
+                ro, sources=sources, include_other_older_than_days=include_other_older_than_days,
+            )
             exp_msgs = sum(
                 ro.execute(
                     f"SELECT COUNT(*) FROM messages WHERE session_id IN ({_placeholders(len(c))})", c,
@@ -668,7 +686,9 @@ def export_and_compact_cold_archive(
     ro = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=10.0)
     try:
         ro.execute("PRAGMA query_only = 1")
-        export_ids = select_exportable_sessions(ro, sources=sources)
+        export_ids = select_exportable_sessions(
+                ro, sources=sources, include_other_older_than_days=include_other_older_than_days,
+            )
         exported_counts = _export_to_cold_archive(
             ro,
             archive_out,
@@ -759,14 +779,15 @@ def export_and_compact_cold_archive(
                 if wl_del:
                     conn.executemany("DELETE FROM work_launches WHERE launch_id = ?", wl_del)
 
-            if _table_exists(conn, "system_prompts"):
-                conn.execute(
-                    "DELETE FROM system_prompts WHERE NOT EXISTS "
-                    "(SELECT 1 FROM sessions WHERE system_prompt_hash = system_prompts.hash)"
-                )
             conn.commit()
 
         conn.execute("BEGIN IMMEDIATE")
+        deleted_system_prompts = 0
+        if _table_exists(conn, "system_prompts"):
+            deleted_system_prompts = conn.execute(
+                "DELETE FROM system_prompts WHERE NOT EXISTS "
+                "(SELECT 1 FROM sessions WHERE system_prompt_hash = system_prompts.hash)"
+            ).rowcount or 0
         ttl_stats = prune_expired_state_meta(conn, older_than=float(ttl_days) * 86400.0)
         deduped_reasoning = _dedup_existing_reasoning(conn)
         conn.commit()
@@ -814,6 +835,7 @@ def export_and_compact_cold_archive(
         "exported_counts": exported_counts,
         "deleted_sessions": deleted_sessions,
         "deleted_messages": deleted_messages,
+        "deleted_system_prompts": deleted_system_prompts,
         "ttl_pruned": ttl_stats,
         "deduped_reasoning_rows": deduped_reasoning,
         "fts": fts_stats,
@@ -828,6 +850,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--archive-out", type=Path, help="Output cold-archive SQLite path")
     parser.add_argument("--backup-out", type=Path, help="Pre-maintenance backup SQLite path")
     parser.add_argument("--sources", default=",".join(_DEFAULT_SOURCES), help="Comma-separated archived sources to export")
+    parser.add_argument(
+        "--include-other-older-than-days",
+        type=float,
+        default=None,
+        help="Also export archived=1 sessions from any other source older than N days",
+    )
     parser.add_argument("--ttl-days", type=float, default=RETRY_HORIZON_S / 86400.0, help="TTL days for state_meta pruning")
     parser.add_argument("--dry-run", action="store_true", help="Read-only projection without mutating any DB")
     parser.add_argument("--offline", "--allow-offline", dest="offline", action="store_true", help="Confirm writers are stopped for offline compaction")
@@ -842,6 +870,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         archive_out=args.archive_out,
         backup_out=args.backup_out,
         sources=sources,
+        include_other_older_than_days=args.include_other_older_than_days,
         ttl_days=args.ttl_days,
         dry_run=args.dry_run,
         offline=args.offline,

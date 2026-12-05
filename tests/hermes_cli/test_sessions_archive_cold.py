@@ -282,3 +282,88 @@ def test_cold_archive_refuses_active_holder_and_accepts_allow_offline(tmp_path):
     rc = cold_main(["--db", str(db_path), "--archive-out", str(archive_out), "--allow-offline", "--skip-backup"])
     assert rc == 0
     assert archive_out.exists()
+
+
+def test_cold_archive_include_other_older_than_days_and_system_prompts(tmp_path):
+    db_path = tmp_path / "state.db"
+    db = StoreHolder(db_path=db_path)
+    now = time.time()
+    try:
+        db._conn.executemany(
+            "INSERT INTO system_prompts(hash, prompt) VALUES (?, ?)",
+            [
+                ("h-live", "live prompt"),
+                ("h-old", "old prompt"),
+                ("h-orphan", "orphan prompt"),
+            ],
+        )
+        create_session(db, "tg-ancestor", source="telegram")
+        append_message(db, "tg-ancestor", "user", "ancestor msg")
+        end_session(db, "tg-ancestor", "done")
+        set_session_archived(db, "tg-ancestor", True)
+        db._conn.execute(
+            "UPDATE sessions SET started_at = ?, ended_at = ?, system_prompt_hash = ? WHERE id = ?",
+            (now - 40 * 86400, now - 30 * 86400, "h-old", "tg-ancestor"),
+        )
+
+        create_session(db, "tg-ancestor-kept", source="telegram")
+        append_message(db, "tg-ancestor-kept", "user", "must stay for recent child")
+        end_session(db, "tg-ancestor-kept", "done")
+        set_session_archived(db, "tg-ancestor-kept", True)
+        db._conn.execute(
+            "UPDATE sessions SET started_at = ?, ended_at = ? WHERE id = ?",
+            (now - 40 * 86400, now - 30 * 86400, "tg-ancestor-kept"),
+        )
+
+        create_session(db, "tg-recent-child", source="telegram", parent_session_id="tg-ancestor-kept")
+        append_message(db, "tg-recent-child", "user", "recent archived msg")
+        end_session(db, "tg-recent-child", "done")
+        set_session_archived(db, "tg-recent-child", True)
+        db._conn.execute(
+            "UPDATE sessions SET started_at = ?, ended_at = ?, parent_session_id = ?, system_prompt_hash = ? WHERE id = ?",
+            (now - 3 * 86400, now - 2 * 86400, "tg-ancestor-kept", "h-live", "tg-recent-child"),
+        )
+
+        create_session(db, "cli-unarch-old", source="cli")
+        append_message(db, "cli-unarch-old", "user", "unarchived old")
+        db._conn.execute(
+            "UPDATE sessions SET started_at = ?, system_prompt_hash = ? WHERE id = ?",
+            (now - 60 * 86400, "h-live", "cli-unarch-old"),
+        )
+
+        create_session(db, "cron-recent", source="cron")
+        append_message(db, "cron-recent", "user", "cron recent")
+        end_session(db, "cron-recent", "done")
+        set_session_archived(db, "cron-recent", True)
+        db._conn.commit()
+    finally:
+        db.close()
+
+    dry_default = export_and_compact_cold_archive(db_path, dry_run=True)
+    assert dry_default["exportable_sessions"] == 1
+
+    archive_out = tmp_path / "cold-14d.sqlite3"
+    rc = cold_main([
+        "--db", str(db_path),
+        "--archive-out", str(archive_out),
+        "--include-other-older-than-days", "14",
+        "--offline",
+        "--skip-backup",
+    ])
+    assert rc == 0
+
+    arch = sqlite3.connect(str(archive_out))
+    try:
+        assert {r[0] for r in arch.execute("SELECT id FROM sessions").fetchall()} == {"cron-recent", "tg-ancestor"}
+        assert {r[0] for r in arch.execute("SELECT hash FROM system_prompts").fetchall()} == {"h-old"}
+    finally:
+        arch.close()
+
+    live = sqlite3.connect(str(db_path))
+    try:
+        assert {r[0] for r in live.execute("SELECT id FROM sessions").fetchall()} == {
+            "tg-recent-child", "tg-ancestor-kept", "cli-unarch-old",
+        }
+        assert {r[0] for r in live.execute("SELECT hash FROM system_prompts").fetchall()} == {"h-live"}
+    finally:
+        live.close()
