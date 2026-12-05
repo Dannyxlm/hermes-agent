@@ -71,7 +71,8 @@ def _ephemeral_child_sql(alias: str = "s") -> str:
 # executescript(SCHEMA_SQL) + _reconcile_columns() every writable open already runs (additive,
 # idempotent). The bump only records that the declared shape changed; a new table or column needs no bump.
 # v33: data-only — re-tag delegate subagent rows that lost ``_delegate_from`` (see _run_data_migrations).
-SCHEMA_VERSION = 33
+# v34: exclude archived sessions (COALESCE(archived, 0) = 0) from messages_fts_trigram + sync triggers on sessions.
+SCHEMA_VERSION = 34
 
 # FTS storage-layout version, tracked INDEPENDENTLY of SCHEMA_VERSION in the
 # state_meta key ``fts_storage_version``. The main schema version advances
@@ -533,6 +534,10 @@ BEGIN
         SELECT execution_id FROM worker_executions WHERE session_id = old.id AND status = 'terminal'
     );
     DELETE FROM worker_executions WHERE session_id = old.id AND status = 'terminal';
+    DELETE FROM state_meta WHERE key IN (
+        SELECT 'gateway.admission.result.v1.' || admission_id
+        FROM session_admissions WHERE target_session_id = old.id AND status = 'terminal'
+    );
     DELETE FROM session_admissions WHERE target_session_id = old.id AND status = 'terminal';
 END;
 DROP TRIGGER IF EXISTS messages_transcript_revision_update;
@@ -807,17 +812,24 @@ END;
 # ``parent_session_id`` but NOT the marker, so they stay trigram-indexed.
 FTS_TRIGRAM_EXCLUDED_SOURCES = ("cron", "subagent")
 
-def fts_trigram_session_sql(alias: str = "") -> str:
-    """Predicate over a ``sessions`` row selecting sessions whose rows belong in
-    the trigram index; ``alias`` qualifies every column for joins. Shared by the
-    view, the sync triggers, and the deferred-backfill INSERT ... SELECTs so they
-    can never disagree about the index boundary."""
+def fts_trigram_source_sql(alias: str = "") -> str:
+    """Predicate over a ``sessions`` row selecting non-excluded session sources
+    (neither cron/subagent nor delegate children); ``alias`` qualifies every column."""
     q = f"{alias}." if alias else ""
     return (
         f"{q}source NOT IN ("
         + ", ".join(f"'{src}'" for src in FTS_TRIGRAM_EXCLUDED_SOURCES)
         + f") AND {_sql_json_extract(q + 'model_config', '$._delegate_from')} IS NULL"
     )
+
+
+def fts_trigram_session_sql(alias: str = "") -> str:
+    """Predicate over a ``sessions`` row selecting sessions whose rows belong in
+    the trigram index; ``alias`` qualifies every column for joins. Shared by the
+    view, the sync triggers, and the deferred-backfill INSERT ... SELECTs so they
+    can never disagree about the index boundary."""
+    q = f"{alias}." if alias else ""
+    return f"{fts_trigram_source_sql(alias)} AND COALESCE({q}archived, 0) = 0"
 
 
 FTS_TRIGRAM_SESSION_SQL = fts_trigram_session_sql()
@@ -884,6 +896,40 @@ BEGIN
     WHERE new.role <> 'tool'
       AND EXISTS (SELECT 1 FROM sessions
                   WHERE id = new.session_id AND {FTS_TRIGRAM_SESSION_SQL});
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_trigram_archive
+AFTER UPDATE OF archived ON sessions
+WHEN COALESCE(old.archived, 0) = 0
+   AND COALESCE(new.archived, 0) <> 0
+   AND {fts_trigram_source_sql('old')}
+BEGIN
+    INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name)
+    SELECT 'delete', m.id, m.content, m.tool_name
+    FROM messages AS m
+    WHERE m.session_id = old.id
+      AND m.role <> 'tool'
+      AND (m.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+                            WHERE key = 'fts_rebuild_high_water'), -1)
+        OR m.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+                             WHERE key = 'fts_rebuild_progress'), -1));
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_trigram_unarchive
+AFTER UPDATE OF archived ON sessions
+WHEN COALESCE(old.archived, 0) <> 0
+   AND COALESCE(new.archived, 0) = 0
+   AND {fts_trigram_source_sql('new')}
+BEGIN
+    INSERT INTO messages_fts_trigram(rowid, content, tool_name)
+    SELECT m.id, m.content, m.tool_name
+    FROM messages AS m
+    WHERE m.session_id = new.id
+      AND m.role <> 'tool'
+      AND (m.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+                            WHERE key = 'fts_rebuild_high_water'), -1)
+        OR m.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
+                             WHERE key = 'fts_rebuild_progress'), -1));
 END;
 """
 

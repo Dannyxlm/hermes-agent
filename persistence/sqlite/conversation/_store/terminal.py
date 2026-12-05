@@ -49,7 +49,10 @@ def load_result(text):
     # Decodes in place: safe only because each call parses its own copy. A cache in front of this
     # must hand out copies, never the decoded dict itself.
     result = json.loads(text)
-    if not isinstance(result, dict) or not isinstance(envelope := result.get(_STORED), dict):
+    if not isinstance(result, dict):
+        return result
+    result.pop('_settled_at', None)
+    if not isinstance(envelope := result.get(_STORED), dict):
         return result
     if envelope.keys() == {'v', 'raw'} and type(envelope['v']) is int and envelope['v'] == 1:
         result[_STORED] = envelope['raw']

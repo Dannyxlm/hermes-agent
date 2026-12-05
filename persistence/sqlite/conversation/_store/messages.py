@@ -29,7 +29,8 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
-    _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
+    _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len,
+    REASONING_DEDUP_META_KEY, dedup_reasoning_fields, logger, restore_reasoning_fields,
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
@@ -194,27 +195,39 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
     encoded_content = _encode_content(msg.get("content"))
     encoded_tool_calls = json.dumps(tool_calls) if tool_calls else None
     encoded_tool_name = _scrub_surrogates(msg.get("tool_name"))
-    display_metadata = msg.get("display_metadata")
-    if msg.get(DATA_USE) and isinstance(display_metadata, (dict, type(None))):
+    raw_meta = msg.get("display_metadata")
+    if isinstance(raw_meta, str):
+        decoded_meta = _decode_display_metadata(raw_meta)
+        if decoded_meta is not None:
+            raw_meta = decoded_meta
+    if msg.get(DATA_USE) and isinstance(raw_meta, (dict, type(None))):
         # Writers that copy a fixed field list (/branch) carry the key, not display_metadata.
-        display_metadata = {**(display_metadata or {}), DATA_USE: list(msg[DATA_USE])}
-    display_metadata = _encode_display_metadata(display_metadata)
+        raw_meta = {**(raw_meta or {}), DATA_USE: list(msg[DATA_USE])}
+    reasoning_val = _scrub_surrogates(_reasoning("reasoning"))
+    reasoning_content_val = _scrub_surrogates(_reasoning("reasoning_content"))
+    if keep_reasoning:
+        reasoning_val, reasoning_content_val, dedup_meta = dedup_reasoning_fields(
+            reasoning_val, reasoning_content_val, raw_meta if isinstance(raw_meta, dict) else None,
+        )
+        encoded_meta = _encode_display_metadata(dedup_meta if dedup_meta is not None else (raw_meta if isinstance(raw_meta, str) else None))
+    else:
+        encoded_meta = _encode_display_metadata(raw_meta)
     identity_row = {
         "role": role, "content": encoded_content, "timestamp": message_timestamp,
         "tool_call_id": msg.get("tool_call_id"), "tool_calls": encoded_tool_calls,
         "tool_name": encoded_tool_name, "display_kind": msg.get("display_kind"),
-        "display_metadata": display_metadata,
+        "display_metadata": encoded_meta,
     }
     return (session_id, role, encoded_content, msg.get("tool_call_id"),
         encoded_tool_calls, encoded_tool_name,
         msg.get("effect_disposition"), message_timestamp, msg.get("token_count"), msg.get("finish_reason"),
-        _scrub_surrogates(_reasoning("reasoning")), _scrub_surrogates(_reasoning("reasoning_content")),
+        reasoning_val, reasoning_content_val,
         *(_reasoning_json_text(_reasoning(k))
           for k in ("reasoning_details", "codex_reasoning_items", "codex_message_items")),
         msg.get("platform_message_id") or msg.get("message_id"),
         1 if msg.get("observed") else 0, 1 if msg.get("_compressed_summary") else 0, 1,
         _str_or_none(msg.get("api_content")), _str_or_none(msg.get("display_kind")),
-        display_metadata, _display_identity(_display_dedupe_key(holder, identity_row)),
+        encoded_meta, _display_identity(_display_dedupe_key(holder, identity_row)),
         message_uid_or_none(msg), _absorbed_uids_json(msg),
         _tool_call_uids_json(msg), _tool_call_uid_or_none(msg))
 
@@ -284,14 +297,19 @@ def _decoded_repair_row(holder: StoreHolder, row) -> dict[str, Any]:
         msg["api_content"] = row["api_content"]
     if row["display_kind"] is not None:
         msg["display_kind"] = row["display_kind"]
-    if row["display_metadata"] is not None:
-        metadata = _decode_display_metadata(row["display_metadata"])
-        if metadata is not None:
-            msg["display_metadata"] = metadata
+    metadata = _decode_display_metadata(row["display_metadata"]) if row["display_metadata"] is not None else None
+    r_val, rc_val, metadata = restore_reasoning_fields(
+        row["reasoning"] if row["role"] == "assistant" else None,
+        row["reasoning_content"] if row["role"] == "assistant" else None,
+        metadata,
+    )
+    if metadata is not None:
+        msg["display_metadata"] = metadata
     if row["role"] == "assistant":
-        for column in ("reasoning", "reasoning_content"):
-            if row[column] is not None:
-                msg[column] = row[column]
+        if r_val is not None:
+            msg["reasoning"] = r_val
+        if rc_val is not None:
+            msg["reasoning_content"] = rc_val
         for column in ("reasoning_details", "codex_reasoning_items", "codex_message_items"):
             if row[column]:
                 msg[column] = _json_or(
@@ -430,13 +448,17 @@ def set_latest_matching_message_display_kind(holder: StoreHolder, session_id: st
     if not session_id or not content or not display_kind:
         return False
     def _do(conn):
-        row = conn.execute("SELECT id FROM messages WHERE session_id = ? AND role = ? "
+        row = conn.execute("SELECT id, display_metadata FROM messages WHERE session_id = ? AND role = ? "
             "AND content = ? AND active = 1 ORDER BY id DESC LIMIT 1",
             (session_id, role, _encode_content(content))).fetchone()
         if row is None:
             return False
+        existing_meta = _decode_display_metadata(row[1]) if row[1] is not None else None
+        meta_to_write = dict(display_metadata) if isinstance(display_metadata, dict) else display_metadata
+        if isinstance(existing_meta, dict) and existing_meta.get(REASONING_DEDUP_META_KEY):
+            meta_to_write = {**(meta_to_write if isinstance(meta_to_write, dict) else {}), REASONING_DEDUP_META_KEY: existing_meta[REASONING_DEDUP_META_KEY]}
         conn.execute("UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ?",
-            (_scrub_surrogates(display_kind), _encode_display_metadata(display_metadata), row[0]))
+            (_scrub_surrogates(display_kind), _encode_display_metadata(meta_to_write), row[0]))
         return True
     return holder._execute_write(_do)
 
@@ -1309,7 +1331,16 @@ def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary
         msg["tool_calls"] = _json_or(
             msg["tool_calls"], [], f"Failed to deserialize tool_calls in {warn_context}, falling back to []")
     if msg.get("display_metadata") is not None:
-        msg["display_metadata"] = _decode_display_metadata(msg["display_metadata"])
+        decoded_meta = _decode_display_metadata(msg["display_metadata"])
+        r_val, rc_val, cleaned_meta = restore_reasoning_fields(
+            msg.get("reasoning"), msg.get("reasoning_content"), decoded_meta,
+        )
+        msg["display_metadata"] = cleaned_meta
+        if msg.get("role") == "assistant":
+            if r_val is not None:
+                msg["reasoning"] = r_val
+            if rc_val is not None:
+                msg["reasoning_content"] = rc_val
     # A `SELECT *` picks up every column, including any BLOB added to the schema later; the
     # JSON encoder that serves these dicts over HTTP fails outright on raw bytes. Drop them
     # here, once, rather than needing a new named pop for each future binary column. Known
@@ -1640,8 +1671,14 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         # (ACP, gateway, CLI, TUI, compression adoption), never opt-in like ``_row_id``.
         _restore_identity_columns(row, msg)
         msg.update((col, row[col]) for col in ("api_content", "display_kind") if row[col])
-        if row["display_metadata"] and (decoded := _decode_display_metadata(row["display_metadata"])) is not None:
-            msg["display_metadata"] = decoded
+        decoded_meta = _decode_display_metadata(row["display_metadata"]) if row["display_metadata"] else None
+        r_val, rc_val, cleaned_meta = restore_reasoning_fields(
+            row["reasoning"] if row["role"] == "assistant" else None,
+            row["reasoning_content"] if row["role"] == "assistant" else None,
+            decoded_meta,
+        )
+        if cleaned_meta is not None:
+            msg["display_metadata"] = cleaned_meta
             lift_data_use(msg)
         if include_summary_markers and row["_compressed_summary"]:
             msg["_compressed_summary"] = True
@@ -1655,9 +1692,12 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         if row["observed"]:
             msg["observed"] = True
         if row["role"] == "assistant":
-            msg.update((col, row[col]) for col in ("finish_reason", "reasoning") if row[col])
-            if row["reasoning_content"] is not None:
-                msg["reasoning_content"] = row["reasoning_content"]
+            if row["finish_reason"]:
+                msg["finish_reason"] = row["finish_reason"]
+            if r_val:
+                msg["reasoning"] = r_val
+            if rc_val is not None:
+                msg["reasoning_content"] = rc_val
             msg.update(
                 (col, _json_or(row[col], None, f"Failed to deserialize {col}, falling back to None"))
                 for col in ("reasoning_details", "codex_reasoning_items", "codex_message_items") if row[col])
