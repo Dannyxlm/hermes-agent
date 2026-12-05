@@ -225,3 +225,28 @@ def test_session_resume_compatibility_safe_pagination():
     assert capped_live["message_count"] == 12
     assert len(capped_live["messages"]) == 4
     assert capped_live["has_more"] is True
+
+
+def test_deferred_omit_messages_resume_does_not_require_count_source():
+    from tui_gateway import server
+    import threading
+
+    mobile_ctx = server._Resume(
+        "r-def",
+        {"session_id": "s1", "source": "mobile", "omit_messages": True, "defer_history": True},
+        "s1",
+    )
+    record = {"session_key": "s1", "created_at": 1000.0, "history_lock": threading.Lock(), "history": []}
+    resp = server._resume_response(
+        mobile_ctx, "rt-def", record, info={}, messages=[], message_count=42, status="resuming", hydrating=True,
+    )
+    assert resp["result"]["message_count"] == 42
+    assert resp["result"]["messages"] == []
+    assert resp["result"]["hydrating"] is True
+    assert "has_more" not in resp["result"]
+
+
+def test_methods_prompt_binds_invalidate_gateway_caches_directly():
+    from tui_gateway import methods_prompt
+
+    assert callable(methods_prompt._invalidate_gateway_caches)

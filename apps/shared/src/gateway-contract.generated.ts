@@ -3161,6 +3161,8 @@ export interface SessionResumeParams {
   eager_build?: boolean
   close_on_disconnect?: boolean
   inline_images?: boolean
+  limit?: number | null
+  message_limit?: number | null
   chunked_response?: boolean
 }
 export type SessionResumeWireResult = SessionResumeResult | ResponseTransferResult
@@ -3174,6 +3176,7 @@ export interface SessionResumeResult {
   resumed?: string | null
   session_key?: string | null
   messages_omitted?: boolean | null
+  has_more?: boolean | null
   hydrating?: boolean | null
   running?: boolean | null
   turn_started_at?: number | null
@@ -3307,6 +3310,7 @@ export interface SessionActivateResult {
   resumed?: string | null
   session_key?: string | null
   messages_omitted?: boolean | null
+  has_more?: boolean | null
   hydrating?: boolean | null
   running?: boolean | null
   turn_started_at?: number | null

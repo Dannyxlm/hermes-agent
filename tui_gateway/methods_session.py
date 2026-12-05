@@ -929,12 +929,11 @@ def _resume_response(
     if messages is None:
         messages = ctx.messages(display)
     msg_limit = getattr(ctx, "message_limit", None)
-    total_count = len(count_source) if ctx.omit_messages else len(messages)
     has_more = msg_limit is not None and not ctx.omit_messages and len(messages) > msg_limit
+    if message_count is None:
+        message_count = len(count_source) if ctx.omit_messages else len(messages)
     if has_more:
         messages = messages[-msg_limit:]
-    if message_count is None:
-        message_count = total_count
     payload = {"session_id": sid, "resumed": ctx.target, "message_count": message_count, "messages": messages,
                **({"messages_omitted": ctx.omit_messages} if hydrating is None else {"hydrating": hydrating}),
                **({"has_more": True} if has_more else {}),
@@ -1252,6 +1251,7 @@ def _(rid, params: dict) -> dict:
         except ValueError as e:
             return _err(rid, 4017, str(e))
         _emit("session.info", live_sid, _cwd_info(live, target_cwd, branch=branch))
+    _invalidate_gateway_caches(home)
     return _ok(rid, {"cwd": target_cwd, "branch": branch, "git_repo_root": root})
 
 
@@ -1315,6 +1315,8 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 4023, "cannot delete an active session")
         except Exception as e:
             return _err(rid, 5036, f"delete failed: {e}")
+    if deleted:
+        _invalidate_gateway_caches(profile_home)
     return _ok(rid, {"deleted": target}) if deleted else _err(rid, 4007, "session not found")
 
 
@@ -1365,6 +1367,7 @@ def _(rid, params: dict, session: dict, persistence) -> dict:
             return _err(rid, 5007, str(e))
         session["pending_title"] = value if pending else None
         result = {"pending": pending, "title": value}
+        _invalidate_gateway_caches(session.get("profile_home"))
     _emit_session_info_for_session(params.get("session_id", ""), session)
     return _ok(rid, result)
 
@@ -1398,6 +1401,7 @@ def _(rid, params: dict) -> dict:
                     return _err(rid, 4001, "session not found")
                 change = persistence.sessions.set_archived(key, archived)
             emit_session_deleted(persistence.scope.profile_dir, change.archived_ids, reason="archive", primary=key)
+            _invalidate_gateway_caches(persistence.scope.profile_dir)
             return _ok(rid, {"archived": archived, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))
@@ -1430,6 +1434,7 @@ def _(rid, params: dict) -> dict:
                 if not (key := persistence.sessions.resolve_id(target)):
                     return _err(rid, 4001, "session not found")
                 persistence.sessions.set_hidden(key, hidden)
+            _invalidate_gateway_caches(persistence.scope.profile_dir)
             return _ok(rid, {"hidden": hidden, "session_key": key})
         except Exception as e:
             return _err(rid, 5007, str(e))
@@ -2164,6 +2169,7 @@ def _(rid, params: dict, session: dict) -> dict:
                 return _err(rid, 5008, f"undo: {exc}")
     if removed:  # Ink /retry is undo + resend and says so via ``intent`` (helper: methods_tools).
         _tui_model_friction("retry" if params.get("intent") == "retry" else "undo", session)
+        _invalidate_gateway_caches(session.get("profile_home"))
     return _ok(rid, {"removed": removed, **_tools_mod("tui_gateway.checkpoints").undo_hint_fields(session, rewound, params)})
 
 
@@ -2217,6 +2223,7 @@ def _compress_live(rid, sid: str, session: dict, focus_topic: str) -> dict:
         info = _session_info(agent, session)
         _emit("session.info", sid, info)
         finalize_context_engine_compression_notification(agent, committed=True)
+        _invalidate_gateway_caches(session.get("profile_home"))
         return _ok(rid, {
             "status": "aborted" if summary["aborted"] else "compressed", "removed": removed,
             "before_messages": before_count, "after_messages": len(messages),
@@ -2234,7 +2241,10 @@ def _(rid, params: dict) -> dict:
     if err:
         return err
     if _session_uses_compute_host(session):
-        return _compress_via_compute_host(rid, params, session)
+        resp = _compress_via_compute_host(rid, params, session)
+        if isinstance(resp, dict) and "result" in resp:
+            _invalidate_gateway_caches(session.get("profile_home"))
+        return resp
     session, err = _sess(params, rid)
     if err:
         return err

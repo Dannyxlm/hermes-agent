@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -285,7 +286,6 @@ def _corrupt_profile_stores(targets) -> dict[str, str]:
 # enough to coalesce the desktop's reconnect/focus/change poll bursts into one scan.
 _SIDEBAR_CACHE_TTL_SECONDS = 5.0
 _PROJECTS_TREE_STALE_SECONDS = 30.0
-_SIDEBAR_PROFILE_CACHE_TTL_SECONDS = 30.0
 _SIDEBAR_CACHE_MAX_ENTRIES = 32
 _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES = 256
 _SIDEBAR_PROFILE_CACHE = OrderedDict()
@@ -341,7 +341,7 @@ def _sidebar_profile_cache_get(key):
 def _sidebar_profile_cache_put(key, value):
     db_path, fingerprint = key[:2]
     snapshot = copy.deepcopy(value)
-    expires_at = time.monotonic() + _SIDEBAR_PROFILE_CACHE_TTL_SECONDS
+    expires_at = time.monotonic() + _PROJECTS_TREE_STALE_SECONDS
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         # A changed DB identity or revision obsoletes older parameter variants for that profile.
         for existing in [k for k in _SIDEBAR_PROFILE_CACHE
@@ -460,7 +460,7 @@ def _projects_tree_swr_cache(func):
     signature = inspect.signature(func)
     cache = OrderedDict()
     cache_lock = threading.Lock()
-    refresh_locks: dict[tuple, threading.Lock] = {}
+    refresh_locks: weakref.WeakValueDictionary[tuple, threading.Lock] = weakref.WeakValueDictionary()
     revalidating: set[tuple] = set()
     miss = object()
 

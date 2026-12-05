@@ -137,6 +137,7 @@ class LiveSessionSnapshot(Result):
     resumed: str | None = None
     session_key: str | None = None
     messages_omitted: bool | None = None
+    has_more: bool | None = None
     hydrating: bool | None = None
     running: bool | None = None
     turn_started_at: float | None = None
@@ -248,6 +249,8 @@ class SessionResumeParams(SessionParams):
     # False: render image parts as "[image]" instead of their data URIs — a remote client reads a
     # transcript in kilobytes instead of re-transmitting every stored attachment (#116511).
     inline_images: bool = True
+    limit: int | None = None
+    message_limit: int | None = None
     chunked_response: bool = False
 
 

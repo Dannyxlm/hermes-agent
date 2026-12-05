@@ -227,8 +227,8 @@ class BasicAuthProvider(NonInteractiveMixin, DashboardAuthProvider):
         """Merge the revocation file when its stat key (inode, mtime_ns, size, ctime_ns) moves.
         Atomic writes allocate a new inode even when coarse-timestamp filesystems preserve mtime,
         avoiding open()+json.loads() on every HTTP request."""
-        stat_key = self._stat_revoked_file()
         with self._revoked_lock:
+            stat_key = self._stat_revoked_file()
             if not force and self._revoked_loaded and stat_key == self._revoked_stat_key:
                 return
             stored = read_json_or_empty(self._revoked_path)
