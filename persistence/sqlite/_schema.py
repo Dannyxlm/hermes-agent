@@ -115,6 +115,8 @@ _READ_PROBE_STATEMENTS: Optional[tuple] = None
 # measured only against the DDL that can create it.
 _FTS_TRIGRAM_TRIGGERS = tuple(n for n in _FTS_TRIGGERS if "_trigram_" in n)
 _FTS_BASE_TRIGGERS = tuple(n for n in _FTS_TRIGGERS if n not in _FTS_TRIGRAM_TRIGGERS)
+# Session-level triggers installed only by external-content FTS_TRIGRAM_SQL (absent in legacy inline FTS).
+_FTS_SESSION_TRIGRAM_TRIGGERS = ("sessions_fts_trigram_archive", "sessions_fts_trigram_unarchive")
 
 # (base DDL, trigram DDL) keyed by "legacy inline layout?" — v23 external-content vs pre-v23 inline.
 _FTS_DDL = {False: (FTS_SQL, FTS_TRIGRAM_SQL), True: (LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL)}
@@ -466,7 +468,7 @@ def _migrate_misaligned_fts_source(holder: StoreHolder, cursor: sqlite3.Cursor, 
                 elif trigram is None:
                     # No usable tokenizer here: detach the index so the first open that has one rebuilds it
                     # through the missing-trigger repair in _init_fts.
-                    for name in _FTS_TRIGRAM_TRIGGERS:
+                    for name in (*_FTS_TRIGRAM_TRIGGERS, *_FTS_SESSION_TRIGRAM_TRIGGERS):
                         cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
         cursor.execute(_CLEAR_REBUILD_MARKERS_SQL)
         cursor.execute(_DROP_RETIRED_TOOL_HIGH_WATER_SQL)
@@ -505,7 +507,7 @@ def _migrate_trigram_cron_exclusion(holder: StoreHolder, cursor: sqlite3.Cursor)
         # Absent: the normal ensure path creates/backfills it. None: this runtime cannot
         # safely inspect an existing one, so leave the version behind for retry.
         return trigram_exists is False
-    for name in _FTS_TRIGRAM_TRIGGERS:
+    for name in (*_FTS_TRIGRAM_TRIGGERS, *_FTS_SESSION_TRIGRAM_TRIGGERS):
         cursor.execute(f"DROP TRIGGER IF EXISTS {name}")
     cursor.execute("DROP VIEW IF EXISTS messages_fts_trigram_src")
     if not _ensure_fts_schema(holder, cursor, "messages_fts_trigram", FTS_TRIGRAM_SQL):
@@ -735,7 +737,9 @@ def _recover_stale_fts_locked(holder: StoreHolder, cursor: sqlite3.Cursor, *, le
     else:
         include_trigram = trigram_present or (not legacy and _trigram_tokenizer_available(holder, cursor))
 
-    drop_sql = "".join(f"DROP TRIGGER IF EXISTS {trigger};" for trigger in _FTS_TRIGGERS)
+    drop_sql = "".join(
+        f"DROP TRIGGER IF EXISTS {trigger};" for trigger in (*_FTS_TRIGGERS, *_FTS_SESSION_TRIGRAM_TRIGGERS)
+    )
     if include_trigram:
         drop_sql += "DROP TABLE IF EXISTS messages_fts_trigram;"
     drop_sql += "DROP VIEW IF EXISTS messages_fts_trigram_src;DROP TABLE IF EXISTS messages_fts;"
@@ -1269,9 +1273,10 @@ def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_ve
             )
     _advance_message_uid_backfill(holder, cursor)
     fts_migrations_complete = True
-    if current_version < 30 and fts5_available:
+    if current_version < 34 and fts5_available:
         # v29: cron sessions leave the trigram substring index (they stay in the word index);
-        # v30: delegate-child transcripts too (FTS_TRIGRAM_EXCLUDED_SOURCES + _delegate_from).
+        # v30: delegate-child transcripts too (FTS_TRIGRAM_EXCLUDED_SOURCES + _delegate_from);
+        # v34: archived sessions (COALESCE(archived, 0) = 0) + sessions archive/unarchive sync triggers.
         # Rebuild once so rows indexed by older view/trigger definitions do not linger.
         fts_migrations_complete = _migrate_trigram_cron_exclusion(holder, cursor)
 
@@ -1439,7 +1444,9 @@ def _init_fts(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
             _fts_triggers_missing(cursor, _FTS_BASE_TRIGGERS) or "messages_fts" in orphan_repaired
         )
         trigram_triggers_missing = (
-            _fts_triggers_missing(cursor, _FTS_TRIGRAM_TRIGGERS) or "messages_fts_trigram" in orphan_repaired
+            _fts_triggers_missing(cursor, _FTS_TRIGRAM_TRIGGERS)
+            or (not legacy_fts and _fts_triggers_missing(cursor, _FTS_SESSION_TRIGRAM_TRIGGERS))
+            or "messages_fts_trigram" in orphan_repaired
         )
 
         def ensure_and_rebuild() -> None:
@@ -1609,7 +1616,7 @@ def _warn_fts5_unavailable(holder: StoreHolder, exc: sqlite3.OperationalError) -
 
 
 def _drop_fts_triggers(cursor: sqlite3.Cursor) -> None:
-    for trigger in _FTS_TRIGGERS:
+    for trigger in (*_FTS_TRIGGERS, *_FTS_SESSION_TRIGRAM_TRIGGERS):
         try:
             cursor.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         except sqlite3.OperationalError:

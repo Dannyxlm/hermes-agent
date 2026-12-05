@@ -15,7 +15,8 @@ from storage_errors import is_fts_scoped_corruption_error, is_malformed_db_error
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema import _enter_fts_fail_open, _mark_fts_detached, _present_fts_tables
 from persistence.sqlite._schema_ddl import (
-    FTS_STALE_KEY, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_EXCLUDED_SOURCES, fts_trigram_session_sql,
+    FTS_STALE_KEY, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_EXCLUDED_SOURCES,
+    fts_trigram_session_sql, fts_trigram_source_sql,
 )
 from persistence.sqlite.conversation._store.messages import _decode_content, _row_to_message_dict, get_messages_around
 from persistence.sqlite.conversation._store.sessions import list_sessions_rich
@@ -767,6 +768,15 @@ def _search_messages_impl(
         fb_query = _quote_fts_tokens(query.strip('"').strip())
         if holder._trigram_available and _trigram_eligible_tokens(query):
             matches = _match_rows(holder, "messages_fts_trigram", fb_query, fail_open="Trigram", **route) or matches
+            if len(matches) < limit and not wants_unindexed_rows and not holder._fts_stale:
+                archived_offset = 0
+                if not matches and offset > 0:
+                    archived_offset = max(0, offset - _trigram_match_count(holder, fb_query, route))
+                archived_hits = _search_archived_trigram_like(
+                    holder, query.strip('"').strip(), route, limit=limit - len(matches), offset=archived_offset,
+                )
+                seen_ids = {m["id"] for m in matches}
+                matches.extend(m for m in archived_hits if m["id"] not in seen_ids)
 
     # OR-relaxed retry: the implicit AND between terms means a paraphrased multi-word query
     # misses a stored sentence that lacks even ONE word ("when does Sarah like her standup
@@ -788,16 +798,77 @@ def _search_messages_impl(
     return _finalize_search_matches(holder, matches, result_fields=result_fields)
 
 
+def _trigram_match_count(holder: StoreHolder, match_query: str, route: dict[str, Any]) -> int:
+    where = ["messages_fts_trigram MATCH ?"]
+    params: list = [match_query]
+    filters = {k: route[k] for k in ("include_inactive", "source_filter", "exclude_sources", "role_filter",
+                                     "after_ts", "before_ts")}
+    _search_filter_clauses(where, params, **filters)
+    sql = (
+        "SELECT COUNT(*) FROM messages_fts_trigram "
+        "JOIN messages m ON m.id = messages_fts_trigram.rowid "
+        "JOIN sessions s ON s.id = m.session_id "
+        f"WHERE {' AND '.join(where)}"
+    )
+    try:
+        row = holder._read_one(sql, params)
+        return int(row[0]) if row else 0
+    except sqlite3.DatabaseError:
+        return 0
+
+
+def _search_archived_trigram_like(
+    holder: StoreHolder, raw_query: str, route: dict[str, Any], *, limit: int, offset: int,
+) -> list[dict[str, Any]]:
+    """LIKE fallback scoped strictly to archived non-excluded sessions when
+    ``messages_fts_trigram`` excludes ``archived <> 0`` rows."""
+    raw_query = raw_query.strip()
+    if limit <= 0 or not raw_query:
+        return []
+    non_op_tokens = _non_operator_tokens(raw_query)
+    if not non_op_tokens:
+        return []
+    like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
+    like_where = [
+        f"({' OR '.join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))})",
+        "COALESCE(s.archived, 0) <> 0",
+        fts_trigram_source_sql("s"),
+        "m.role <> 'tool'",
+    ]
+    filters = {k: route[k] for k in ("include_inactive", "source_filter", "exclude_sources", "role_filter",
+                                     "after_ts", "before_ts")}
+    _search_filter_clauses(like_where, like_params, **filters)
+    return _like_rows(
+        holder,
+        like_where,
+        [non_op_tokens[0], *like_params, limit, offset],
+        order_by="ORDER BY m.timestamp DESC",
+        limit_sql="LIMIT ? OFFSET ?",
+    )
+
+
 def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, route: dict[str, Any]) -> list[dict[str, Any]]:
     """CJK routing: the unicode61 table splits CJK into single characters (false positives,
     missed phrases). Trigram serves >=3 CJK chars per token unless the query wants rows it
-    excludes (role='tool', cron/subagent sources); everything else is a LIKE substring scan
-    with one clause per non-operator token so "广西 OR 桂林 OR 漓江" matches each term."""
+    excludes (role='tool', cron/subagent sources); archived non-excluded sessions fall back
+    to LIKE when trigram yields fewer than ``limit`` hits; everything else is a LIKE substring
+    scan with one clause per non-operator token so "广西 OR 桂林 OR 漓江" matches each term."""
     raw_query = _strip_cjk_wildcards(query).strip('"').strip()
     match_query = _quote_fts_tokens(raw_query)
     if _trigram_route_ok(holder, raw_query) and not wants_unindexed_rows:
         matches = _match_rows(holder, "messages_fts_trigram", match_query, fail_open="Trigram", **route)
         if matches is not None:
+            limit = int(route["limit"])
+            offset = int(route["offset"])
+            if len(matches) < limit and not holder._fts_stale:
+                archived_offset = 0
+                if not matches and offset > 0:
+                    archived_offset = max(0, offset - _trigram_match_count(holder, match_query, route))
+                archived_hits = _search_archived_trigram_like(
+                    holder, raw_query, route, limit=limit - len(matches), offset=archived_offset,
+                )
+                seen_ids = {m["id"] for m in matches}
+                matches.extend(m for m in archived_hits if m["id"] not in seen_ids)
             return matches
     non_op_tokens = _non_operator_tokens(raw_query) or [raw_query]
     like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]

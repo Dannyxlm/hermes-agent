@@ -2,6 +2,8 @@
 
 
 from __future__ import annotations
+
+import json
 import hashlib
 import sqlite3
 from typing import Any, Callable, Mapping
@@ -11,7 +13,7 @@ from session_rules.turns import (
 from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
 from persistence.sqlite.conversation._store.identity import _fill_missing_tool_call_uids, _restore_row_identity
 from persistence.sqlite.conversation._store.messages import _loaded_view_content
-from persistence.sqlite.conversation._store.messages_sql import _MESSAGE_WRITE_COLUMNS
+from persistence.sqlite.conversation._store.messages_sql import REASONING_DEDUP_META_KEY, _MESSAGE_WRITE_COLUMNS
 from persistence.sqlite.conversation._store.rules import CANONICAL_ROW, DB_ROW_SNAPSHOT, RESTORED_FROM_STORE
 
 
@@ -298,14 +300,44 @@ def _rewrite_row(
     # the typed-ask stamp names the content it was taken from, so new content whose live dict no longer carries it
     # (a fold dropped it) removes it, or a reload would read the old ask for the merged row.
     assignments = ", ".join(f"{column} = ?" for column in _OWNED_COLUMNS)
-    ask = f"'$.{TYPED_ASK}'"
-    stamp_outlived_content = (f"json_valid(display_metadata) AND json_extract(display_metadata, {ask}) IS NOT NULL "
-                              f"AND content IS NOT ? AND json_extract(COALESCE(?, '{{}}'), {ask}) IS NULL")
+    cur_row = conn.execute(
+        "SELECT content, display_metadata FROM messages WHERE id = ? AND session_id = ?",
+        (int(target_row["id"]), session_id),
+    ).fetchone()
+    raw_cur_meta = cur_row["display_metadata"] if cur_row is not None else target_row["display_metadata"]
+    cur_content = cur_row["content"] if cur_row is not None else target_row["content"]
+    cur_meta: Any = None
+    if isinstance(raw_cur_meta, str) and raw_cur_meta:
+        try:
+            parsed = json.loads(raw_cur_meta)
+            if isinstance(parsed, dict):
+                cur_meta = parsed
+        except (TypeError, ValueError):
+            cur_meta = None
+    ser_meta: Any = None
+    if isinstance(serialized["display_metadata"], str) and serialized["display_metadata"]:
+        try:
+            parsed_ser = json.loads(serialized["display_metadata"])
+            if isinstance(parsed_ser, dict):
+                ser_meta = parsed_ser
+        except (TypeError, ValueError):
+            ser_meta = None
+    if isinstance(cur_meta, dict):
+        next_meta = dict(cur_meta)
+        if TYPED_ASK in next_meta and cur_content != serialized["content"] and not (isinstance(ser_meta, dict) and TYPED_ASK in ser_meta):
+            next_meta.pop(TYPED_ASK, None)
+        if isinstance(ser_meta, dict) and REASONING_DEDUP_META_KEY in ser_meta:
+            next_meta[REASONING_DEDUP_META_KEY] = ser_meta[REASONING_DEDUP_META_KEY]
+        else:
+            next_meta.pop(REASONING_DEDUP_META_KEY, None)
+        encoded_meta = json.dumps(next_meta) if next_meta else None
+    elif isinstance(ser_meta, dict) and REASONING_DEDUP_META_KEY in ser_meta:
+        encoded_meta = json.dumps({REASONING_DEDUP_META_KEY: ser_meta[REASONING_DEDUP_META_KEY]})
+    else:
+        encoded_meta = raw_cur_meta
     conn.execute(
-        f"UPDATE messages SET {assignments}, display_metadata = CASE WHEN {stamp_outlived_content} "
-        f"THEN json_remove(display_metadata, {ask}) ELSE display_metadata END WHERE id = ? AND session_id = ?",
-        [*(serialized[column] for column in _OWNED_COLUMNS), serialized["content"], serialized["display_metadata"],
-         int(target_row["id"]), session_id],
+        f"UPDATE messages SET {assignments}, display_metadata = ? WHERE id = ? AND session_id = ?",
+        [*(serialized[column] for column in _OWNED_COLUMNS), encoded_meta, int(target_row["id"]), session_id],
     )
     _restore_display_index(conn, session_id, target_row, serialized, old_identity, old_peer_ids)
 

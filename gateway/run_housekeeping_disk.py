@@ -50,12 +50,61 @@ def housekeeping_media_caches() -> None:
         _housekeeping_chore(f"{cache_name} cache cleanup", _one)
 
 
+_STATE_META_TTL_PRUNE_INTERVAL_S = 6 * 3600
+_LAST_STATE_META_TTL_PRUNE: dict[str, float] = {}
+
+
+def housekeeping_state_meta_ttl_prune() -> None:
+    """Rate-limited TTL pruning of orphaned/expired ``gateway.admission.result.v1.*`` and
+    ``gateway.local_policy.v1:*`` rows across currently open writable stores."""
+    import time
+    from persistence_assembly import live_stores
+    from persistence.sqlite.housekeeping._retirement import prune_expired_state_meta
+
+    now = time.time()
+    with live_stores() as stores:
+        for store in stores:
+            holder = getattr(store, "holder", lambda: None)()
+            if holder is None or getattr(holder, "read_only", True):
+                continue
+            db_key = str(getattr(holder, "db_path", ""))
+            last_mem = _LAST_STATE_META_TTL_PRUNE.get(db_key, 0.0)
+            if now - last_mem < _STATE_META_TTL_PRUNE_INTERVAL_S:
+                continue
+            try:
+                raw_last = store.state_meta.get("last_state_meta_ttl_prune")
+                last_db = float(raw_last) if raw_last else 0.0
+            except (TypeError, ValueError):
+                last_db = 0.0
+            if last_db and now - last_db < _STATE_META_TTL_PRUNE_INTERVAL_S:
+                _LAST_STATE_META_TTL_PRUNE[db_key] = last_db
+                continue
+
+            def _prune(conn):
+                stats = prune_expired_state_meta(conn)
+                conn.execute(
+                    "INSERT INTO state_meta(key, value) VALUES('last_state_meta_ttl_prune', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(now),),
+                )
+                return stats
+
+            stats = holder._execute_write(_prune)
+            _LAST_STATE_META_TTL_PRUNE[db_key] = now
+            if stats["admission_results_deleted"] or stats["local_policies_deleted"]:
+                logger.info(
+                    "state_meta TTL prune (%s): deleted %d admission result(s), %d local policy row(s)",
+                    db_key, stats["admission_results_deleted"], stats["local_policies_deleted"],
+                )
+
+
 def housekeeping_disk_tick(runner, loop) -> None:
-    """Every-tick disk chores: the low-disk prompt, then the due scratch prune of each served home."""
+    """Every-tick disk chores: the low-disk prompt, scratch prune, and rate-limited state_meta TTL prune."""
     from gateway.run import _housekeeping_chore
 
     _housekeeping_chore("Auto-prune low-disk prompt", maybe_post_auto_prune_prompt, runner, loop)
     _housekeeping_chore("Scratch prune tick", housekeeping_scratch_prune, runner)
+    _housekeeping_chore("state_meta TTL prune", housekeeping_state_meta_ttl_prune)
 
 
 def housekeeping_scratch_prune(runner) -> None:

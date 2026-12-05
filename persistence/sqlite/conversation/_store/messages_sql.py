@@ -133,3 +133,45 @@ def _stale_holder(row, now: float) -> bool:
     """A lock/lease row whose holder is expired or a provably dead local process."""
     from process_identity import holder_process_is_dead
     return float(row["expires_at"]) <= now or holder_process_is_dead(row["holder"])
+
+REASONING_DEDUP_META_KEY = "_r_dedup"
+
+
+def dedup_reasoning_fields(
+    reasoning: str | None,
+    reasoning_content: str | None,
+    display_metadata: dict[str, Any] | None,
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """Deduplicate identical non-empty ``reasoning`` and ``reasoning_content`` on storage.
+
+    Keeps the text in ``reasoning_content`` (so even legacy readers preserve strict
+    thinking-provider replay), sets ``reasoning = None``, and marks ``_r_dedup: 1`` in
+    ``display_metadata``. Preserves ``reasoning_content == ""`` (DeepSeek/Kimi sentinel)
+    and ``reasoning != reasoning_content`` (including ``reasoning_content is None``) verbatim.
+    """
+    meta = dict(display_metadata) if isinstance(display_metadata, dict) else None
+    if isinstance(reasoning, str) and reasoning != "" and reasoning_content == reasoning:
+        if meta is None:
+            meta = {}
+        meta[REASONING_DEDUP_META_KEY] = 1
+        return None, reasoning_content, meta
+    if meta is not None and REASONING_DEDUP_META_KEY in meta:
+        meta.pop(REASONING_DEDUP_META_KEY, None)
+        if not meta:
+            meta = None
+    return reasoning, reasoning_content, meta
+
+
+def restore_reasoning_fields(
+    reasoning: str | None,
+    reasoning_content: str | None,
+    display_metadata: dict[str, Any] | None,
+) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """Inverse of :func:`dedup_reasoning_fields` on read."""
+    if not isinstance(display_metadata, dict) or REASONING_DEDUP_META_KEY not in display_metadata:
+        return reasoning, reasoning_content, display_metadata
+    deduped = bool(display_metadata.get(REASONING_DEDUP_META_KEY))
+    meta = {k: v for k, v in display_metadata.items() if k != REASONING_DEDUP_META_KEY} or None
+    if deduped and reasoning is None and isinstance(reasoning_content, str) and reasoning_content != "":
+        reasoning = reasoning_content
+    return reasoning, reasoning_content, meta

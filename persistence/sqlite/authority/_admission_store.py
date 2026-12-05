@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import heapq
 import json
+import time
 import uuid
 
 from persistence.authority.vocabulary import (
@@ -253,7 +254,10 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
                                  display_metadata=boundary.display_metadata)
         if result is not None:
             from ._runtime import RESULT_PREFIX
-            encoded = _json(encode_result(compact_result(result, user_message=json.loads(row['payload_json']).get('text'))))
+            encoded_obj = encode_result(compact_result(result, user_message=json.loads(row['payload_json']).get('text')))
+            if isinstance(encoded_obj, dict) and '_settled_at' not in encoded_obj:
+                encoded_obj = {**encoded_obj, '_settled_at': time.time()}
+            encoded = _json(encoded_obj)
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                          (RESULT_PREFIX + admission_id, encoded))
@@ -440,10 +444,13 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
             outcome, stored = _captured
             if outcome not in ('completed', 'interrupted', 'failed'):
                 raise AuthorityRefusal('invalid_params')
+            encoded_obj = encode_result(compact_result(
+                stored, user_message=json.loads(row['payload_json']).get('text')))
+            if isinstance(encoded_obj, dict) and '_settled_at' not in encoded_obj:
+                encoded_obj = {**encoded_obj, '_settled_at': time.time()}
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                         (RESULT_PREFIX + admission_id, _json(encode_result(compact_result(
-                             stored, user_message=json.loads(row['payload_json']).get('text'))))))
+                         (RESULT_PREFIX + admission_id, _json(encoded_obj)))
         # ``notice`` says the turn was interrupted: never beside a captured result this resolution commits.
         close_discarded_turn(holder, conn, row, None if (
             _captured is not None and row['owner_epoch'] == epoch) else notice)
