@@ -113,7 +113,7 @@ def _apply_async_support(proc_session, result_data, notify_on_complete, watch_pa
         return notify_on_complete, watch_patterns
     from gateway.session_context import async_delivery_supported, get_session_env
     from gateway.session_display import current_submission_id
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     from tools.thread_state import REQUEST_PREFIX
 
     # A hosted agent's process is invisible outside its scope, and a tool-sent thread turn
@@ -174,7 +174,7 @@ def spawn_background_process(
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
     """
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.terminal_tool import (
         _redact_terminal_error_text, _resolve_command_cwd, _resolve_notification_flag_conflict,
     )
@@ -196,7 +196,7 @@ def spawn_background_process(
         if persist_on_release:
             result_data["persist_on_release"] = True
         if effective_cwd:
-            from tools.environments.local import _msys_to_windows_path
+            from terminal_backends.local import _msys_to_windows_path
             from tools.terminal_tool_result import _cwd_fallback_note
             # spawn_local resolves a dead cwd itself; spawn_via_env records where the sandbox fell back.
             used = getattr(proc_session, "cwd", None)
@@ -278,12 +278,12 @@ def yield_to_background_handler(
     if env_type != "local":
         return None
 
-    def _handler(proc, output_so_far: str) -> dict:
-        from tools.process_registry import process_registry
+    def _handler(proc, output_so_far: str, held_back: str) -> dict:
+        from terminal_backends.process_registry import process_registry
         session = process_registry.adopt_local(
             proc, command=command, cwd=cwd, task_id=effective_task_id,
             owner_task_id=task_id or effective_task_id, session_key=session_key,
-            output_so_far=output_so_far)
+            output_so_far=output_so_far + held_back)
         _stamp_routing_if_gateway(process_registry, session, session_key)
         logger.info("foreground command yielded to background as %s (pid %s)", session.id, session.pid)
         return {

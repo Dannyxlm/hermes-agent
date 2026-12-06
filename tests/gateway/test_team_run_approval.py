@@ -7,7 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from tests.gateway.test_api_server_runs import _create_runs_app
 
 from tools import approval
-from tools.approval_gateway_wait import _ApprovalEntry
+from approval.gateway_wait import _ApprovalEntry
 
 pytest_plugins = ["tests.gateway.test_api_server_runs"]
 

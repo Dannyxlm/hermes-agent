@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
 
 
 class ProcessLaunchMixin:
@@ -11,8 +11,8 @@ class ProcessLaunchMixin:
     def _spawn_env(env_vars: dict) -> dict:
         """Sanitized terminal child env with task-local attribution, also used by PTY launches."""
         from agent.session_client_env import toolchain_environ
-        from tools.process_registry import _terminal_env, _sanitize_subprocess_env
-        from tools.environments.local import _stamp_terminal_launcher
+        from terminal_backends.process_registry import _terminal_env, _sanitize_subprocess_env
+        from terminal_backends.local import _stamp_terminal_launcher
         env = _terminal_env(_sanitize_subprocess_env(toolchain_environ(), env_vars))
         _stamp_terminal_launcher(env)
         env["PYTHONUNBUFFERED"] = "1"

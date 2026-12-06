@@ -501,13 +501,13 @@ def test_hung_hosted_request_answers_504_and_the_host_serves_the_next(daemon, mo
     async def scenario():
         async with _asgi_client() as client:
             try:
-                before = await client.get(whoami, **selected)
-                # Exercise a hung request, not a cold interpreter's startup time.
-                monkeypatch.setattr(web_server_plugin_profiles, "HOSTED_REQUEST_TIMEOUT_SECS", 1.0)
-                try:
-                    hung = await asyncio.wait_for(client.get(hang, **selected), 20)
-                except TimeoutError:
-                    hung = None
+                before = await client.get(whoami, **selected)  # starts the host: the real deadline
+                with monkeypatch.context() as short:  # only the hung request gets the 1 s one
+                    short.setattr(web_server_plugin_profiles, "HOSTED_REQUEST_TIMEOUT_SECS", 1.0)
+                    try:
+                        hung = await asyncio.wait_for(client.get(hang, **selected), 20)
+                    except TimeoutError:
+                        hung = None
                 after = await client.get(whoami, **selected)
             finally:
                 _shutdown_hosts()  # also frees a request still parked on the host

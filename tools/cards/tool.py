@@ -131,7 +131,7 @@ def cards_enabled() -> bool:
 
 def _call_ids() -> tuple[str, str]:
     """(turn id, tool call id) the dispatcher bound around this call."""
-    from tools.approval_context import _approval_tool_call_id, _approval_turn_id
+    from approval.context import _approval_tool_call_id, _approval_turn_id
     return _approval_turn_id.get() or "", _approval_tool_call_id.get() or ""
 
 

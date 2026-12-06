@@ -6,7 +6,7 @@ import uuid
 def new_process_session(command, task_id, owner_task_id, session_key, cwd, **extra):
     from gateway.session_context import get_session_env
     from tools.activity_provenance import worker_provenance
-    from tools.process_registry import ProcessSession, _is_wsl_launcher_command
+    from terminal_backends.process_registry import ProcessSession, _is_wsl_launcher_command
 
     # Gateway routing keys are not SessionDB identities. Capture the scoped durable
     # id while it exists; an exact registered delegate can supply its root instead.
@@ -29,7 +29,7 @@ def new_process_session(command, task_id, owner_task_id, session_key, cwd, **ext
 
 
 def process_activity_snapshot() -> list[dict]:
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     with process_registry._lock:
         processes = list(process_registry._running.values())

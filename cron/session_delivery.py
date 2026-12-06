@@ -254,7 +254,7 @@ def deliver_to_session(job: dict, content: str, session_id: str, *,
     from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, _redact_cron_payload
     from gateway.warning_notifications import warning_notifications_enabled
     from hermes_cli.config_effective import load_user_config_effective
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
 
     home = get_hermes_home().resolve()
     try:

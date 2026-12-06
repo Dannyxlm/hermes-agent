@@ -11,8 +11,8 @@ client = mobile_fixture.client
 
 @pytest.fixture
 def workers(monkeypatch):
-    from tools import delegate_tool_registry as delegates
-    from tools.process_registry import process_registry
+    from agent.subagents import registry as delegates
+    from terminal_backends.process_registry import process_registry
     monkeypatch.setattr(delegates, '_active_subagents', {})
     monkeypatch.setattr(process_registry, '_running', {})
     monkeypatch.setattr(process_registry, '_finished', {})
