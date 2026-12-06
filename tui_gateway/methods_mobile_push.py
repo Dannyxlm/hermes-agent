@@ -471,12 +471,21 @@ def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attentio
     done, total = session.get("_mobile_push_plan") or (0, 0)
     if attention and attention["primary"]["category"] == "HERMEX_SECURE_INPUT_V1":
         return AlertPreview(attention=attention)
+    step_label = session.get("_mobile_push_step") or ""
+    alert_cat = (
+        "approval"
+        if attention and attention["primary"].get("method") == "approval"
+        else ""
+    )
     return AlertPreview(title=session.get("_mobile_push_title") or push_scope.profile, reply=reply, ask=ask,
-                        step=session.get("_mobile_push_step") or "", agents=session.get("_mobile_push_agents") or 0,
+                        step=step_label, agents=session.get("_mobile_push_agents") or 0,
                         plan_done=done, plan_total=total, attention=attention,
                         tool=session.get("_mobile_push_tool") or "",
                         step_id=session.get("_mobile_push_step_id") or "",
-                        step_started_at=session.get("_mobile_push_step_started_at") or 0)
+                        step_started_at=session.get("_mobile_push_step_started_at") or 0,
+                        stage_label=step_label,
+                        alert_category=alert_cat,
+                        alert_summary=ask if alert_cat else "")
 
 
 def _mobile_push_capture(obj):

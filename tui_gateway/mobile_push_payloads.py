@@ -34,6 +34,22 @@ GENERIC_ALERT_BODIES = {
     "waitingForClarification": "Has a question for you.",
 }
 CLOSED_LINES = {"superseded": "Ended", "orphaned": "Interrupted"}
+BLOCKING_ALERT_CATEGORIES = frozenset({"watchdog", "approval"})
+GENERIC_UNIFIED_INBOX_ALERTS = {
+    "WATCHDOG_FIX": {"title": "Ava · Watchdog", "body": "A system check needs your attention."},
+    "DRAFT_APPROVE": {"title": "Ava · Approval", "body": "A draft is waiting for your approval."},
+    "DRAFT_APPROVE_MONEY": {"title": "Ava · Review Required", "body": "A payment-related item requires review in Ava."},
+    "CRON_DIGEST": {"title": "Ava · Scheduled", "body": "A scheduled summary is ready."},
+}
+_LIVE_ACTIVITY_SECRET_PATTERNS = (
+    (re.compile(r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----.*?-----END [A-Z0-9 ]+PRIVATE KEY-----", re.DOTALL), "[redacted]"),
+    (re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), "[redacted]"),
+    (re.compile(r"\b(?:sk|pk)_(?:live|test|ant|proj)?[A-Za-z0-9_-]{12,}\b"), "[redacted]"),
+    (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"), "[redacted]"),
+    (re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|private[_-]?key)\s*[:=]\s*['\"]?[^\s'\",;]{4,}['\"]?"), r"\1=[redacted]"),
+    (re.compile(r"([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@"), r"\1[redacted]@"),
+    (re.compile(r"(?i)([?&](?:token|key|api_key|apikey|secret|sig|signature|access_token|password)=)[^&\s]+"), r"\1[redacted]"),
+)
 
 
 @dataclass(frozen=True)
@@ -64,11 +80,21 @@ def agent_name(profile):
     return ident.capitalize() if ident else "Ava"
 
 
+def scrub_sensitive_text(value):
+    """Strip credentials, tokens, and URL secrets before display formatting."""
+    if not isinstance(value, str) or not value:
+        return ""
+    cleaned = value[:8192]
+    for pattern, replacement in _LIVE_ACTIVITY_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
+
+
 def preview_text(value, limit):
     """A bounded display excerpt, never serialized objects or hidden control text."""
     if not isinstance(value, str):
         return ""
-    value = value[:8192]
+    value = scrub_sensitive_text(value[:8192])
     value = re.sub(r"```.*?(?:```|$)", " ", value, flags=re.DOTALL)
     value = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", value)
     value = re.sub(r"(?m)^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+)", "", value)
@@ -108,6 +134,9 @@ class AlertPreview:
     tool: str = ""
     step_id: str = ""
     step_started_at: float = 0
+    stage_label: str = ""
+    alert_category: str = ""
+    alert_summary: str = ""
 
     def alert(self, status):
         alert = generic_alert(status)
@@ -141,6 +170,11 @@ class AlertPreview:
 
 def generic_alert(status):
     return {"title": GENERIC_TITLE, "body": GENERIC_ALERT_BODIES[status]}
+
+
+def generic_unified_inbox_alert(category):
+    base = GENERIC_UNIFIED_INBOX_ALERTS.get(category or "")
+    return dict(base) if base is not None else {"title": "Ava · Inbox", "body": "You have a new item in Inbox."}
 
 
 def generic_activity_line(status, profile):
@@ -241,6 +275,15 @@ def content_state(run, scope, *, preview=None, previews=False):
         content["agentCount"] = agents
     if (total := _count(preview.plan_total)):
         content["plan"] = {"completed": min(_count(preview.plan_done), total), "total": total}
+    is_secure = bool(
+        preview.attention
+        and status in ATTENTION
+        and preview.attention["primary"]["category"] == "HERMEX_SECURE_INPUT_V1"
+    )
+    if not final and not is_secure:
+        raw_alert_cat = preview.alert_category.strip().lower() if isinstance(preview.alert_category, str) else ""
+        if raw_alert_cat in BLOCKING_ALERT_CATEGORIES:
+            content["alertCategory"] = raw_alert_cat
     if previews:
         if title := preview_text(preview.title, 80):
             content["sessionTitle"] = title
@@ -248,13 +291,23 @@ def content_state(run, scope, *, preview=None, previews=False):
             content["currentActivity"] = ask
         elif not final and (step := preview_text(preview.step, 40)):
             content["currentActivity"] = step
+        if not final and not is_secure:
+            if stage := preview_text(preview.stage_label or preview.step, 64):
+                content["stageLabel"] = stage
+            if "alertCategory" in content:
+                summary_src = preview.alert_summary or (preview.ask if content["alertCategory"] == "approval" else "")
+                if summary := preview_text(summary_src, 64):
+                    content["alertSummary"] = summary
         if status == "complete":
             content["responseExcerpt"] = first_line(preview.reply, 140)
     if preview.attention and status in ATTENTION:
         content["pendingCount"] = preview.attention["count"]
         content["pendingInput"] = preview.attention["primary"]
         content["nearestExpiresAt"] = preview.attention["nearest_expires_at"]
-        if preview.attention["primary"]["category"] == "HERMEX_SECURE_INPUT_V1":
+        if is_secure:
+            content.pop("stageLabel", None)
+            content.pop("alertCategory", None)
+            content.pop("alertSummary", None)
             content.update(sessionTitle=GENERIC_TITLE, currentActivity=generic_activity_line(status, scope.profile),
                            responseExcerpt="", previewsEnabled=False)
     if status == "failed":
@@ -274,6 +327,8 @@ def redact_content_state(content, profile):
         return
     status = content.get("status")
     content.update(sessionTitle=GENERIC_TITLE, responseExcerpt="", previewsEnabled=False)
+    content.pop("stageLabel", None)
+    content.pop("alertSummary", None)
     if status in LABELS and content.get("currentActivity") not in CLOSED_LINES.values():
         content["currentActivity"] = generic_activity_line(status, profile)
 
