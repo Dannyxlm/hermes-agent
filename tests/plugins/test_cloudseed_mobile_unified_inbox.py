@@ -1,0 +1,817 @@
+"""Tests for the CloudSeed Mobile Unified Inbox backend, watchdogs, draft holds, and cron bridge."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+from cron.inbox import INBOX_MARKER
+from plugins.cloudseed_mobile import unified_inbox as ui
+from plugins.cloudseed_mobile.dashboard import plugin_api as api
+
+P = "/api/plugins/cloudseed_mobile"
+
+
+class FakeClock:
+    def __init__(self, start: float = 1_700_000_000.0):
+        self.now = float(start)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += float(seconds)
+        return self.now
+
+
+def _seed_state_db(path: Path, rows: list[dict]) -> Path:
+    """Create a minimal v0.23.6-compatible state.db with sessions rows."""
+    db = sqlite3.connect(path)
+    try:
+        db.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL DEFAULT 'cron',
+                title TEXT,
+                model_config TEXT,
+                started_at REAL NOT NULL,
+                ended_at REAL,
+                end_reason TEXT,
+                last_activity_at REAL,
+                last_read_at REAL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                hidden INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+        for row in rows:
+            db.execute(
+                """
+                INSERT INTO sessions (
+                    id, source, title, model_config, started_at, ended_at,
+                    end_reason, last_activity_at, last_read_at, archived, hidden
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["id"],
+                    row.get("source", "cron"),
+                    row.get("title"),
+                    json.dumps(row["model_config"]) if row.get("model_config") is not None else None,
+                    row.get("started_at", 1_700_000_000.0),
+                    row.get("ended_at"),
+                    row.get("end_reason"),
+                    row.get("last_activity_at"),
+                    row.get("last_read_at"),
+                    int(row.get("archived", 0)),
+                    int(row.get("hidden", 0)),
+                ),
+            )
+        db.commit()
+    finally:
+        db.close()
+    return path
+
+
+@pytest.fixture
+def store_and_clock(tmp_path):
+    clock = FakeClock()
+    sent: list[dict] = []
+    store = ui.UnifiedInboxStore(
+        tmp_path / "unified-inbox" / "inbox.sqlite3",
+        clock=clock,
+        dispatch_callback=sent.append,
+        use_timers=False,
+    )
+    yield store, clock, sent
+    store.close()
+
+
+@pytest.fixture
+def api_client(monkeypatch, tmp_path):
+    home = tmp_path / "hermes-home"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    import hermes_constants
+
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: home)
+    monkeypatch.setattr(api, "owner_config", lambda: {"owner_user_id": "owner", "owner_provider": "basic"})
+
+    clock = FakeClock()
+    sent: list[dict] = []
+    store = ui.UnifiedInboxStore(
+        home / "webui" / "unified-inbox" / "inbox.sqlite3",
+        clock=clock,
+        dispatch_callback=sent.append,
+        use_timers=False,
+    )
+    monkeypatch.setattr(api, "unified_inbox_store", lambda: store)
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def session(request, call_next):
+        if request.headers.get("authorization") == "Bearer fixture":
+            request.state.session = SimpleNamespace(user_id="owner", provider="basic")
+        return await call_next(request)
+
+    from hermes_cli.web_server_dashboard import _plugin_route_secret_scope
+
+    app.include_router(
+        api.router,
+        prefix=P,
+        dependencies=[Depends(_plugin_route_secret_scope)],
+    )
+    with TestClient(app) as client:
+        client.headers["Authorization"] = "Bearer fixture"
+        yield client, home, store, clock, sent
+    store.close()
+
+
+# ── 1. Watchdog Healthy / Degraded / Self-Resolve / Push Retraction ────────
+
+
+def test_watchdog_healthy_is_silent_and_updates_proof_of_life(store_and_clock):
+    store, clock, _ = store_and_clock
+
+    res = store.report_watchdog_check(
+        "default",
+        "disk_usage",
+        True,
+        title="Root disk usage",
+        metric_value=42.0,
+        metric_threshold=90.0,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "healthy"
+    assert res["item"] is None
+    assert res["retract_push_ids"] == []
+    assert res["last_healthy_at"] == clock.now
+
+    summary = res["systems_summary"]
+    assert summary["healthy_count"] == 1
+    assert summary["total_count"] == 1
+    assert summary["all_healthy"] is True
+    assert summary["last_checked_at"] == clock.now
+    assert summary["last_healthy_at"] == clock.now
+    assert summary["self_healing_count"] == 0
+
+    listing = store.list_items("default")
+    assert listing["items"] == []
+    assert listing["unread_count"] == 0
+    assert listing["systems_summary"]["all_healthy"] is True
+
+
+def test_watchdog_degraded_deduplicates_and_tiers_blocking_conditions(store_and_clock):
+    store, clock, _ = store_and_clock
+
+    # Non-blocking minor alert -> active tier in Systems folder.
+    r1 = store.report_watchdog_check(
+        "default",
+        "sync_latency",
+        False,
+        title="Sync latency elevated",
+        subtitle="p95 at 2.4s",
+        metric_value=2.4,
+        metric_threshold=2.0,
+        fix_label="Inspect sync",
+        fix_action="watchdog:inspect_sync",
+    )
+    assert r1["status"] == "degraded"
+    item1 = r1["item"]
+    assert item1["id"] == "watchdog:sync_latency"
+    assert item1["kind"] == "fix"
+    assert item1["source"] == "watchdog"
+    assert item1["folder_key"] == "systems"
+    assert item1["folder_name"] == "Systems"
+    assert item1["tier"] == "active"
+    assert item1["watchdog"]["status"] == "degraded"
+    assert item1["watchdog"]["check_id"] == "sync_latency"
+    assert item1["watchdog"]["fix_label"] == "Inspect sync"
+    assert item1["watchdog"]["fix_action"] == "watchdog:inspect_sync"
+
+    # Disk >= 90% -> blocking -> time_sensitive.
+    clock.advance(10)
+    r_disk = store.report_watchdog_check(
+        "default",
+        "disk_root",
+        False,
+        title="Disk space critical",
+        metric_value=93.5,
+        metric_threshold=90,
+        fix_label="Clean caches",
+        fix_action="system:clean_caches",
+    )
+    assert r_disk["item"]["tier"] == "time_sensitive"
+    assert r_disk["item"]["watchdog"]["metric_value"] == 93.5
+    assert r_disk["item"]["watchdog"]["metric_threshold"] == 90
+
+    # Auth expired -> blocking -> time_sensitive.
+    clock.advance(10)
+    r_auth = store.report_watchdog_check(
+        "default",
+        "google_oauth",
+        False,
+        title="Google OAuth token expired",
+        fix_label="Reconnect Google",
+        fix_action="oauth:reconnect:google",
+    )
+    assert r_auth["item"]["tier"] == "time_sensitive"
+
+    # Repeated backup failure: 1st fail = active, 2nd consecutive fail = deduplicated + time_sensitive.
+    clock.advance(10)
+    b1 = store.report_watchdog_check("default", "nightly_backup", False, title="Nightly backup failed")
+    assert b1["item"]["tier"] == "active"
+    created_at = b1["item"]["created_at"]
+
+    clock.advance(30)
+    b2 = store.report_watchdog_check("default", "nightly_backup", False, title="Nightly backup failed again")
+    assert b2["item"]["id"] == "watchdog:nightly_backup"
+    assert b2["item"]["created_at"] == created_at
+    assert b2["item"]["tier"] == "time_sensitive"
+    assert b2["item"]["watchdog"]["consecutive_failures"] == 2
+
+    listing = store.list_items("default")
+    ids = [it["id"] for it in listing["items"]]
+    assert ids.count("watchdog:nightly_backup") == 1
+    assert len(ids) == 4
+    assert listing["systems_summary"]["healthy_count"] == 0
+    assert listing["systems_summary"]["total_count"] == 4
+    assert listing["systems_summary"]["all_healthy"] is False
+
+
+def test_watchdog_self_resolve_closes_item_and_emits_push_retraction(store_and_clock):
+    store, clock, _ = store_and_clock
+
+    degraded = store.report_watchdog_check(
+        "default",
+        "disk_root",
+        False,
+        title="Disk usage at 92%",
+        metric_value=92,
+        metric_threshold=90,
+        push_id="push-disk-inc-1",
+    )
+    assert degraded["item"]["done"] is False
+    assert degraded["item"]["watchdog"]["status"] == "degraded"
+    assert degraded["systems_summary"]["all_healthy"] is False
+
+    clock.advance(120)
+    resolved = store.report_watchdog_check(
+        "default",
+        "disk_root",
+        True,
+        title="Disk usage healthy",
+        metric_value=61,
+        metric_threshold=90,
+    )
+    assert resolved["status"] == "resolved"
+    assert resolved["retract_push_ids"] == ["push-disk-inc-1"]
+    assert resolved["last_healthy_at"] == clock.now
+    assert resolved["item"]["done"] is True
+    assert resolved["item"]["unread"] is False
+    assert resolved["item"]["watchdog"]["status"] == "resolved"
+    assert resolved["systems_summary"]["healthy_count"] == 1
+    assert resolved["systems_summary"]["total_count"] == 1
+    assert resolved["systems_summary"]["all_healthy"] is True
+    assert resolved["systems_summary"]["self_healing_count"] == 1
+
+    # Active inbox hides resolved item; push retraction ID is visible in envelope.
+    listing = store.list_items("default")
+    assert listing["items"] == []
+    assert "push-disk-inc-1" in listing["retract_push_ids"]
+
+    # Another healthy heartbeat stays silent and emits no duplicate retraction.
+    clock.advance(60)
+    quiet = store.report_watchdog_check("default", "disk_root", True, metric_value=60)
+    assert quiet["status"] == "healthy"
+    assert quiet["item"] is None
+    assert quiet["retract_push_ids"] == []
+
+
+# ── 2. Watchdog-of-Watchdogs (2h Staleness Alert) ──────────────────────────
+
+
+def test_watchdog_of_watchdogs_alerts_after_2h_silence_and_auto_resolves(store_and_clock):
+    store, clock, _ = store_and_clock
+
+    store.report_watchdog_check("default", "disk_root", True)
+    store.report_watchdog_check("default", "backup_job", True)
+
+    # Just under 2 hours: still fresh, no alert.
+    clock.advance(7199)
+    fresh = store.check_watchdog_liveness("default", max_silence_seconds=7200)
+    assert fresh["stale_check_ids"] == []
+    assert fresh["alert_item"] is None
+    assert fresh["systems_summary"]["all_healthy"] is True
+
+    # Cross 2 hours: silence triggers synthetic watchdog_liveness fix item.
+    clock.advance(2)
+    stale = store.check_watchdog_liveness("default", max_silence_seconds=7200)
+    assert stale["stale_check_ids"] == ["backup_job", "disk_root"]
+    alert = stale["alert_item"]
+    assert alert is not None
+    assert alert["id"] == "watchdog:watchdog_liveness"
+    assert alert["kind"] == "fix"
+    assert alert["folder_key"] == "systems"
+    assert alert["title"] == "Watchdogs haven't reported in 2h"
+    assert alert["tier"] == "time_sensitive"
+    assert alert["watchdog"]["check_id"] == "watchdog_liveness"
+    assert alert["watchdog"]["status"] == "degraded"
+    assert stale["systems_summary"]["all_healthy"] is False
+
+    # Polling list_items also surfaces the liveness alert.
+    listing = store.list_items("default")
+    assert [it["id"] for it in listing["items"]] == ["watchdog:watchdog_liveness"]
+    assert listing["systems_summary"]["all_healthy"] is False
+
+    # Once all registered watchdogs report again, liveness auto-resolves and retracts its push.
+    clock.advance(30)
+    store.report_watchdog_check("default", "disk_root", True)
+    recovery = store.report_watchdog_check("default", "backup_job", True)
+    assert len(recovery["retract_push_ids"]) == 1
+    assert recovery["retract_push_ids"][0].startswith("watchdog:default:watchdog_liveness:")
+    assert recovery["systems_summary"]["all_healthy"] is True
+    assert store.list_items("default")["items"] == []
+
+
+# ── 3. Saige / Draft Approval 5s Hold + Auto-Done + Undo ───────────────────
+
+
+def test_saige_draft_approve_hold_and_undo_cancels_dispatch(store_and_clock):
+    store, clock, sent = store_and_clock
+
+    draft = store.create_approval_item(
+        "default",
+        item_id="approve:saige-1",
+        recipient="alex@example.com",
+        channel="email",
+        draft_text="Hi Alex, following up on Thursday's proposal.",
+        context_summary="Follow-up requested after Tuesday call",
+        send_action="gmail:send_draft:d-123",
+    )
+    assert draft["kind"] == "approve"
+    assert draft["source"] == "saige"
+    assert draft["done"] is False
+    assert draft["approval"]["state"] == "pending"
+    assert draft["approval"]["hold_seconds"] == 5.0
+
+    # Approve: enters 5s holding state, marks done=True immediately, does NOT send yet.
+    approved = store.approve_item("default", "approve:saige-1")
+    assert approved["ok"] is True
+    assert approved["hold_seconds"] == 5.0
+    assert approved["hold_until"] == clock.now + 5.0
+    token = approved["undo_token"]
+    assert isinstance(token, str) and len(token) >= 16
+    assert approved["item"]["done"] is True
+    assert approved["item"]["unread"] is False
+    assert approved["item"]["approval"]["state"] == "holding"
+    assert approved["item"]["approval"]["undo_token"] == token
+    assert sent == []
+
+    # Wrong undo token is rejected.
+    with pytest.raises(ui.UnifiedInboxConflict):
+        store.undo_approve("default", "approve:saige-1", "wrong-token")
+
+    # Undo within the 5s hold window (at +3s): cancels send and restores pending + done=False.
+    clock.advance(3.0)
+    undone = store.undo_approve("default", "approve:saige-1", token)
+    assert undone["undone"] is True
+    assert undone["item"]["done"] is False
+    assert undone["item"]["unread"] is True
+    assert undone["item"]["approval"]["state"] == "pending"
+    assert "undo_token" not in undone["item"]["approval"]
+
+    # Advancing well past the original hold window never triggers dispatch.
+    clock.advance(20.0)
+    assert store.flush_due_holds("default") == []
+    assert sent == []
+
+    # Re-approve and let the 5s hold expire -> dispatches exactly once and locks out undo.
+    reapproved = store.approve_item("default", "approve:saige-1")
+    new_token = reapproved["undo_token"]
+    clock.advance(4.9)
+    assert store.flush_due_holds("default") == []
+    assert sent == []
+
+    clock.advance(0.2)
+    dispatched = store.flush_due_holds("default")
+    assert len(dispatched) == 1
+    assert dispatched[0]["approval"]["state"] == "sent"
+    assert dispatched[0]["done"] is True
+    assert len(sent) == 1
+    assert sent[0]["id"] == "approve:saige-1"
+
+    # Flushing again is idempotent (no double-send); undo after send is refused.
+    assert store.flush_due_holds("default") == []
+    assert len(sent) == 1
+    with pytest.raises(ui.UnifiedInboxConflict):
+        store.undo_approve("default", "approve:saige-1", new_token)
+
+
+def test_real_timer_hold_dispatches_and_cancels_on_undo(tmp_path):
+    fired = threading.Event()
+    dispatched: list[dict] = []
+
+    def on_send(item: dict) -> None:
+        dispatched.append(item)
+        fired.set()
+
+    store = ui.UnifiedInboxStore(
+        tmp_path / "timers.sqlite3",
+        clock=time.time,
+        dispatch_callback=on_send,
+        use_timers=True,
+    )
+    try:
+        store.create_approval_item(
+            "default",
+            item_id="approve:cancel-me",
+            recipient="sam@example.com",
+            channel="sms",
+            draft_text="On my way",
+            context_summary="ETA text",
+            send_action="sms:send:1",
+            hold_seconds=0.25,
+        )
+        res = store.approve_item("default", "approve:cancel-me")
+        store.undo_approve("default", "approve:cancel-me", res["undo_token"])
+        time.sleep(0.35)
+        assert dispatched == []
+
+        store.create_approval_item(
+            "default",
+            item_id="approve:send-me",
+            recipient="sam@example.com",
+            channel="sms",
+            draft_text="Confirmed",
+            context_summary="Confirm meeting",
+            send_action="sms:send:2",
+            hold_seconds=0.05,
+        )
+        store.approve_item("default", "approve:send-me")
+        assert fired.wait(timeout=2.0) is True
+        assert [d["id"] for d in dispatched] == ["approve:send-me"]
+    finally:
+        store.close()
+
+
+def test_dismiss_and_bulk_done_never_dispatch_approval_drafts(store_and_clock):
+    store, clock, sent = store_and_clock
+
+    store.create_approval_item(
+        "default",
+        item_id="approve:d1",
+        recipient="a@example.com",
+        channel="email",
+        draft_text="Draft 1",
+        context_summary="Ctx 1",
+        send_action="gmail:send:1",
+    )
+    store.create_approval_item(
+        "default",
+        item_id="approve:d2",
+        recipient="b@example.com",
+        channel="email",
+        draft_text="Draft 2",
+        context_summary="Ctx 2",
+        send_action="gmail:send:2",
+    )
+    store.upsert_item(
+        "default",
+        item_id="reply:r1",
+        kind="reply",
+        source="teammate",
+        title="Matisse finished deck",
+        subtitle="Ready for review",
+    )
+
+    # Dismiss pending draft -> dismissed, never sent.
+    d_res = store.dismiss_item("default", "approve:d1")
+    assert d_res["item"]["done"] is True
+    assert d_res["item"]["approval"]["state"] == "dismissed"
+
+    # Put d2 into holding, then bulk_done(d2, r1) -> cancels hold, marks dismissed, NEVER sends!
+    store.approve_item("default", "approve:d2")
+    bulk = store.bulk_done("default", ["approve:d2", "reply:r1"])
+    assert set(bulk["updated_ids"]) == {"approve:d2", "reply:r1"}
+    by_id = {it["id"]: it for it in bulk["items"]}
+    assert by_id["approve:d2"]["done"] is True
+    assert by_id["approve:d2"]["approval"]["state"] == "dismissed"
+    assert by_id["reply:r1"]["done"] is True
+
+    clock.advance(60.0)
+    assert store.flush_due_holds("default") == []
+    assert sent == []
+
+
+# ── 4. Bridge Hermes v0.23.6 Cron Inbox (state.db Read-Only) ──────────────
+
+
+def test_cron_inbox_projection_is_readonly_and_maps_to_scheduled(store_and_clock, tmp_path):
+    store, clock, _ = store_and_clock
+
+    state_db = _seed_state_db(
+        tmp_path / "state.db",
+        [
+            {
+                "id": "sess-cron-finished",
+                "title": "Morning Brief",
+                "model_config": {
+                    INBOX_MARKER: {
+                        "job_id": "job-brief",
+                        "job_name": "Morning Brief",
+                        "delivered_at": clock.now - 30.0,
+                        "preview": "3 meetings today, inbox zero achieved.",
+                    }
+                },
+                "started_at": clock.now - 60.0,
+                "ended_at": clock.now - 30.0,
+                "end_reason": "cron_complete",
+                "last_read_at": 0.0,
+            },
+            {
+                # Compressed root must be skipped (continuation child holds live item).
+                "id": "sess-cron-compressed-root",
+                "model_config": {
+                    INBOX_MARKER: {
+                        "job_id": "job-brief",
+                        "job_name": "Stale Root",
+                        "delivered_at": clock.now - 500.0,
+                        "preview": "Should not appear",
+                    }
+                },
+                "started_at": clock.now - 600.0,
+                "ended_at": clock.now - 500.0,
+                "end_reason": "compression",
+                "last_read_at": 0.0,
+            },
+            {
+                # Still running cron session -> can_continue_in_place=False.
+                "id": "sess-cron-running",
+                "model_config": {
+                    INBOX_MARKER: {
+                        "job_id": "job-sync",
+                        "job_name": "Hourly Sync",
+                        "delivered_at": clock.now - 5.0,
+                        "preview": "Running...",
+                    }
+                },
+                "started_at": clock.now - 10.0,
+                "ended_at": None,
+                "last_read_at": 0.0,
+            },
+            {
+                # Normal non-cron chat -> must NOT be projected.
+                "id": "sess-regular-chat",
+                "source": "gui",
+                "title": "Regular chat",
+                "model_config": {"theme": "dark"},
+                "started_at": clock.now - 20.0,
+                "ended_at": clock.now - 10.0,
+                "last_read_at": 0.0,
+            },
+        ],
+    )
+    # Lock down state.db read-only at OS level to prove zero writes happen.
+    before_bytes = state_db.read_bytes()
+    state_db.chmod(0o444)
+    try:
+        listing = store.list_items("default", state_db_path=state_db)
+        by_id = {it["id"]: it for it in listing["items"]}
+        assert set(by_id) == {"cron:sess-cron-finished", "cron:sess-cron-running"}
+
+        finished = by_id["cron:sess-cron-finished"]
+        assert finished["kind"] == "scheduled"
+        assert finished["source"] == "cron"
+        assert finished["folder_key"] == "scheduled"
+        assert finished["folder_name"] == "Scheduled"
+        assert finished["title"] == "Morning Brief"
+        assert finished["subtitle"] == "3 meetings today, inbox zero achieved."
+        assert finished["unread"] is True
+        assert finished["done"] is False
+        assert finished["scheduled"]["session_id"] == "sess-cron-finished"
+        assert finished["scheduled"]["job_id"] == "job-brief"
+        assert finished["scheduled"]["job_name"] == "Morning Brief"
+        assert finished["scheduled"]["result_summary"] == "3 meetings today, inbox zero achieved."
+        assert finished["scheduled"]["can_continue_in_place"] is True
+        assert isinstance(finished["scheduled"]["quick_replies"], list) and finished["scheduled"]["quick_replies"]
+
+        running = by_id["cron:sess-cron-running"]
+        assert running["scheduled"]["can_continue_in_place"] is False
+
+        # Snooze & Done overlays work without touching read-only state.db.
+        store.snooze_item("default", "cron:sess-cron-finished", snooze_seconds=3600)
+        assert "cron:sess-cron-finished" not in {
+            it["id"] for it in store.list_items("default", state_db_path=state_db)["items"]
+        }
+        clock.advance(3601)
+        assert "cron:sess-cron-finished" in {
+            it["id"] for it in store.list_items("default", state_db_path=state_db)["items"]
+        }
+
+        store.bulk_done("default", ["cron:sess-cron-finished"])
+        assert "cron:sess-cron-finished" not in {
+            it["id"] for it in store.list_items("default", state_db_path=state_db)["items"]
+        }
+        assert state_db.read_bytes() == before_bytes
+    finally:
+        state_db.chmod(0o644)
+
+
+# ── 5. REST API End-to-End (Auth, Profile Fencing, Routes) ─────────────────
+
+
+def test_rest_api_full_lifecycle_and_fences(api_client):
+    client, home, store, clock, sent = api_client
+
+    # Seed a v0.23.6 cron_inbox session in the mounted profile's state.db.
+    _seed_state_db(
+        home / "state.db",
+        [
+            {
+                "id": "cron-rest-1",
+                "model_config": {
+                    INBOX_MARKER: {
+                        "job_id": "job-digest",
+                        "job_name": "Daily Digest",
+                        "delivered_at": clock.now - 10.0,
+                        "preview": "All metrics green.",
+                    }
+                },
+                "started_at": clock.now - 20.0,
+                "ended_at": clock.now - 10.0,
+                "last_read_at": 0.0,
+            }
+        ],
+    )
+
+    # 1. Owner auth fence (401 without session).
+    unauth = client.get(f"{P}/unified-inbox", headers={"Authorization": ""})
+    assert unauth.status_code == 401
+
+    # 2. Profile fences: unknown query profile -> 404 from dashboard secret scope; body profile mismatch -> 403.
+    unknown_profile = client.get(f"{P}/unified-inbox", params={"profile": "other"})
+    assert unknown_profile.status_code == 404
+    wrong_body_profile = client.post(
+        f"{P}/unified-inbox/done",
+        json={"profile": "other", "item_id": "cron:cron-rest-1"},
+    )
+    assert wrong_body_profile.status_code == 403
+
+    # 3. Create Saige draft approval via POST /unified-inbox/items.
+    created = client.post(
+        f"{P}/unified-inbox/items",
+        json={
+            "id": "approve:rest-1",
+            "kind": "approve",
+            "source": "saige",
+            "title": "Reply to Jordan",
+            "subtitle": "Confirm Q3 timeline",
+            "approval": {
+                "recipient": "jordan@example.com",
+                "channel": "email",
+                "draft_text": "Q3 timeline looks good!",
+                "context_summary": "Jordan asked for confirmation",
+                "hold_seconds": 5,
+                "send_action": "gmail:send:rest-1",
+            },
+        },
+    )
+    assert created.status_code == 200
+    assert created.headers["cache-control"] == "private, no-store"
+
+    # 4. Report degraded watchdog via POST /unified-inbox/watchdog/report.
+    wd_bad = client.post(
+        f"{P}/unified-inbox/watchdog/report",
+        json={
+            "check_id": "disk_root",
+            "ok": False,
+            "title": "Disk at 94%",
+            "metric_value": 94,
+            "metric_threshold": 90,
+            "fix_label": "Free space",
+            "fix_action": "system:prune",
+            "push_id": "push-rest-disk-1",
+        },
+    )
+    assert wd_bad.status_code == 200
+    assert wd_bad.json()["item"]["tier"] == "time_sensitive"
+    assert wd_bad.json()["systems_summary"]["all_healthy"] is False
+
+    # 5. GET /unified-inbox returns watchdog (time_sensitive first), approval, and cron scheduled item.
+    listed = client.get(f"{P}/unified-inbox")
+    assert listed.status_code == 200
+    assert listed.headers["cache-control"] == "private, no-store"
+    body = listed.json()
+    assert body["protocol_version"] == 1
+    assert body["feature_versions"] == {"unified_inbox": 1}
+    assert [it["id"] for it in body["items"]] == [
+        "watchdog:disk_root",
+        "approve:rest-1",
+        "cron:cron-rest-1",
+    ]
+
+    # 6. Approve -> 5s hold -> Undo via REST.
+    app_res = client.post(f"{P}/unified-inbox/approve", json={"item_id": "approve:rest-1"})
+    assert app_res.status_code == 200
+    undo_token = app_res.json()["undo_token"]
+    assert app_res.json()["item"]["done"] is True
+    assert app_res.json()["item"]["approval"]["state"] == "holding"
+
+    clock.advance(2.0)
+    undo_res = client.post(
+        f"{P}/unified-inbox/undo",
+        json={"item_id": "approve:rest-1", "undo_token": undo_token},
+    )
+    assert undo_res.status_code == 200
+    assert undo_res.json()["undone"] is True
+    assert undo_res.json()["item"]["done"] is False
+    assert undo_res.json()["item"]["approval"]["state"] == "pending"
+
+    # 7. Snooze via REST hides item until expiry.
+    snooze_res = client.post(
+        f"{P}/unified-inbox/snooze",
+        json={"item_id": "approve:rest-1", "snooze_seconds": 600},
+    )
+    assert snooze_res.status_code == 200
+    assert "approve:rest-1" not in [it["id"] for it in client.get(f"{P}/unified-inbox").json()["items"]]
+    assert "approve:rest-1" in [
+        it["id"] for it in client.get(f"{P}/unified-inbox", params={"include_snoozed": "true"}).json()["items"]
+    ]
+
+    # 8. Bulk Done via REST clears draft + cron item WITHOUT sending the draft.
+    done_res = client.post(
+        f"{P}/unified-inbox/done",
+        json={"item_ids": ["approve:rest-1", "cron:cron-rest-1"]},
+    )
+    assert done_res.status_code == 200
+    clock.advance(700)
+    assert store.flush_due_holds("default") == []
+    assert sent == []
+
+    # 9. Watchdog self-resolves via REST and emits push retraction ID.
+    wd_ok = client.post(
+        f"{P}/unified-inbox/watchdog/report",
+        json={"check_id": "disk_root", "ok": True, "metric_value": 55},
+    )
+    assert wd_ok.status_code == 200
+    assert wd_ok.json()["status"] == "resolved"
+    assert wd_ok.json()["retract_push_ids"] == ["push-rest-disk-1"]
+    assert wd_ok.json()["systems_summary"]["all_healthy"] is True
+
+    # 10. 2h silence triggers liveness check via REST.
+    clock.advance(7205)
+    live = client.post(f"{P}/unified-inbox/watchdog/liveness", json={})
+    assert live.status_code == 200
+    assert live.json()["alert_item"]["title"] == "Watchdogs haven't reported in 2h"
+def test_rest_api_error_codes_and_module_helpers(api_client):
+    client, _home, store, clock, sent = api_client
+
+    # 404 on unknown item.
+    assert client.post(f"{P}/unified-inbox/approve", json={"item_id": "approve:missing"}).status_code == 404
+    assert client.post(f"{P}/unified-inbox/dismiss", json={"item_id": "approve:missing"}).status_code == 404
+
+    # Module-level helper functions work cleanly with explicit store/profile.
+    wd = ui.report_watchdog_check("helper_check", True, profile="default", store=store)
+    assert wd["systems_summary"]["healthy_count"] == 1
+    assert ui.check_watchdog_liveness(7200, profile="default", store=store)["alert_item"] is None
+
+    store.create_approval_item(
+        "default",
+        item_id="approve:helper-1",
+        recipient="ops@example.com",
+        channel="email",
+        draft_text="Ship it",
+        context_summary="Release approval",
+        send_action="gmail:send:helper-1",
+    )
+    hold = ui.approve_item("approve:helper-1", profile="default", store=store)
+    assert hold["item"]["approval"]["state"] == "holding"
+
+    # Bad undo token via REST -> 409 conflict.
+    bad_undo = client.post(
+        f"{P}/unified-inbox/undo",
+        json={"item_id": "approve:helper-1", "undo_token": "not-valid"},
+    )
+    assert bad_undo.status_code == 409
+
+    # Module-level undo restores pending.
+    undone = ui.undo_approve("approve:helper-1", hold["undo_token"], profile="default", store=store)
+    assert undone["item"]["approval"]["state"] == "pending"
+    assert undone["item"]["done"] is False
+
+    # Dismiss via REST never dispatches.
+    dis = client.post(f"{P}/unified-inbox/dismiss", json={"item_id": "approve:helper-1"})
+    assert dis.status_code == 200
+    assert dis.json()["item"]["approval"]["state"] == "dismissed"
+    clock.advance(30.0)
+    assert store.flush_due_holds("default") == []
+    assert sent == []

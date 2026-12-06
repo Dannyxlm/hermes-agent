@@ -29,6 +29,7 @@ from plugins.cloudseed_mobile import workspace_files as files
 from plugins.cloudseed_mobile import flight_recorder as recorder
 from plugins.cloudseed_mobile import human_input_adapter as human_input
 from plugins.cloudseed_mobile.deliverables_warmer import DeliverablesWarmer
+from plugins.cloudseed_mobile import unified_inbox
 
 MAX_BODY = 1024 * 1024
 CLIENT_CLOSED_REQUEST = 499
@@ -119,6 +120,7 @@ async def lifespan(_app):
         yield
     finally:
         warmer.stop()
+        unified_inbox.close_cached_stores()
 
 
 router = APIRouter(dependencies=[Depends(owner)], lifespan=lifespan)
@@ -516,3 +518,173 @@ def flight_recorder_delete(body: dict = Depends(payload)):
             raise recorder.FlightRecorderError('unknown key')
         return flight_recorder_store().delete_install(recorder.canonical_uuid(body.get('install_id')))
     return guarded(run)
+# Unified Inbox: typed approvals/watchdogs/cron-inbox projection, owner-private.
+def unified_inbox_store():
+    return unified_inbox.default_store()
+
+
+def unified_inbox_profile(requested=None):
+    mounted = profile_id()
+    if requested is not None and requested != mounted:
+        raise HTTPException(403, 'Profile not found')
+    return mounted
+
+
+def unified_guarded(fn):
+    headers = {'Cache-Control': 'private, no-store'}
+
+    def run():
+        try:
+            return JSONResponse(fn(), headers=headers)
+        except unified_inbox.UnifiedInboxNotFound as exc:
+            return JSONResponse({'error': str(exc), 'code': 'not_found'}, status_code=404, headers=headers)
+        except unified_inbox.UnifiedInboxConflict as exc:
+            return JSONResponse({'error': str(exc), 'code': 'conflict'}, status_code=409, headers=headers)
+        except unified_inbox.UnifiedInboxError as exc:
+            return JSONResponse({'error': str(exc), 'code': 'invalid_request'}, status_code=400, headers=headers)
+
+    return guarded(run)
+
+
+@router.get('/unified-inbox')
+def unified_inbox_list(
+    profile: str | None = None,
+    folder: str | None = None,
+    kind: str | None = None,
+    include_done: bool = False,
+    include_snoozed: bool = False,
+    limit: int = unified_inbox.DEFAULT_LIST_LIMIT,
+):
+    return unified_guarded(
+        lambda: unified_inbox_store().list_items(
+            unified_inbox_profile(profile),
+            folder_key=folder,
+            kind=kind,
+            include_done=include_done,
+            include_snoozed=include_snoozed,
+            limit=limit,
+        )
+    )
+
+
+@router.post('/unified-inbox/items')
+def unified_inbox_upsert_item(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        item = unified_inbox_store().upsert_item(
+            profile,
+            item_id=body.get('id'),
+            kind=body.get('kind'),
+            source=body.get('source'),
+            title=body.get('title'),
+            subtitle=body.get('subtitle', ''),
+            folder_key=body.get('folder_key'),
+            folder_name=body.get('folder_name'),
+            tier=body.get('tier', 'active'),
+            unread=body.get('unread', True),
+            done=body.get('done', False),
+            snoozed_until=body.get('snoozed_until'),
+            approval=body.get('approval'),
+            watchdog=body.get('watchdog'),
+            scheduled=body.get('scheduled'),
+        )
+        return {'ok': True, 'item': item}
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/approve')
+def unified_inbox_approve(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        return unified_inbox_store().approve_item(
+            profile,
+            body.get('item_id'),
+            hold_seconds=body.get('hold_seconds'),
+        )
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/undo')
+def unified_inbox_undo(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        return unified_inbox_store().undo_approve(
+            profile,
+            body.get('item_id'),
+            body.get('undo_token'),
+        )
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/done')
+def unified_inbox_done(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        if 'item_ids' in body:
+            ids = body.get('item_ids')
+        elif 'item_id' in body:
+            ids = [body.get('item_id')]
+        else:
+            raise unified_inbox.UnifiedInboxError('item_id or item_ids required')
+        return unified_inbox_store().bulk_done(profile, ids)
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/dismiss')
+def unified_inbox_dismiss(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        return unified_inbox_store().dismiss_item(profile, body.get('item_id'))
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/snooze')
+def unified_inbox_snooze(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        return unified_inbox_store().snooze_item(
+            profile,
+            body.get('item_id'),
+            snoozed_until=body.get('snoozed_until'),
+            snooze_seconds=body.get('snooze_seconds'),
+        )
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/watchdog/report')
+def unified_inbox_watchdog_report(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        return unified_inbox_store().report_watchdog_check(
+            profile,
+            body.get('check_id'),
+            body.get('ok'),
+            title=body.get('title'),
+            subtitle=body.get('subtitle', ''),
+            blocking=body.get('blocking'),
+            tier=body.get('tier'),
+            metric_value=body.get('metric_value'),
+            metric_threshold=body.get('metric_threshold'),
+            fix_label=body.get('fix_label', 'Inspect'),
+            fix_action=body.get('fix_action', ''),
+            self_healing_count=body.get('self_healing_count'),
+            push_id=body.get('push_id'),
+        )
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/watchdog/liveness')
+def unified_inbox_watchdog_liveness(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        max_silence = body.get('max_silence_seconds', unified_inbox.DEFAULT_MAX_SILENCE_SECONDS)
+        return unified_inbox_store().check_watchdog_liveness(profile, max_silence_seconds=max_silence)
+
+    return unified_guarded(run)
