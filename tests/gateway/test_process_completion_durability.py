@@ -56,11 +56,11 @@ async def test_recovered_result_is_delivered_once_through_existing_fifo(gateway)
     sid = gateway.launch.session_id
     await gateway.settled(gateway.primary, sid, 1)
     [row] = gateway.rows(gateway.primary, sid)
-    assert row['principal_id'].startswith('automation:')
-    assert row['outcome'] == 'completed'
+    assert row.principal_id.startswith('automation:')
+    assert row.outcome == 'completed'
     assert len(gateway.turns) == 1
     assert 'verified final output' in gateway.turns[0].text
-    assert state(gateway.primary, event)['admission_id'] == row['admission_id']
+    assert state(gateway.primary, event)['admission_id'] == row.admission_id
     assert state(gateway.primary, event)['status'] == 'admitted'
     assert recover(gateway.primary).empty()
 
@@ -116,7 +116,7 @@ async def test_busy_target_queues_behind_human_and_runs_once(gateway):
     event = finish(gateway)
     await gateway.runner._drain_watch_notifications(recover(authority))
     rows = gateway.rows(authority, sid)
-    assert [row['status'] for row in rows] == ['started', 'queued']
+    assert [row.status for row in rows] == ['started', 'queued']
     assert state(authority, event)['status'] == 'admitted'
     gateway.gate.set()
     await gateway.settled(authority, sid, 2)
@@ -126,8 +126,11 @@ async def test_busy_target_queues_behind_human_and_runs_once(gateway):
 
 @pytest.mark.asyncio
 async def test_permanently_gone_is_terminal_not_replayed(gateway):
+    from gateway.session_ingress_media import native_inputs_root
+
     event = finish(gateway)
-    assert gateway.primary.db.delete_session(event['parent_session_id'])
+    assert gateway.primary.persistence.sessions.delete(
+        event['parent_session_id'], media_root=str(native_inputs_root()))
     await gateway.runner._drain_watch_notifications(recover(gateway.primary))
     assert state(gateway.primary, event)['reason'] == 'target_gone'
     assert state(gateway.primary, event)['status'] == 'terminal'
