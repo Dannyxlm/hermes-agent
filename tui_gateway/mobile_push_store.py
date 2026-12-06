@@ -16,7 +16,7 @@ from .mobile_push_devices import migrate_device_keys
 
 from .mobile_push_payloads import (
     ATTENTION, LABELS, TERMINAL, AlertPreview, Scope, activity_payload, alert_payload, generic_alert,
-    redact_content_state, redact_start, start_payload)
+    generic_unified_inbox_alert, redact_content_state, redact_start, start_payload)
 
 _KINDS = frozenset({"alert", "activity", "widget", "activity_start"})
 # A duplicate message.start (pre-announced continuations emit two) reuses the open run.
@@ -751,6 +751,7 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             # unclaimed alerts; an APNs send already in flight cannot be recalled.
             db.execute("""DELETE FROM outbox WHERE state='pending' AND lease_until<=?
                 AND json_extract(payload, '$."hermex.destination".surface') IS NOT 'connection'
+                AND json_extract(payload, '$."hermex.unified_inbox"') IS NULL
                 AND subscription_id IN (SELECT s.id FROM subscriptions s JOIN mobile_presence p
                   ON p.principal=s.principal AND p.installation_id=s.installation_id
                   AND p.connection_id=s.connection_id AND p.scope=s.scope
@@ -776,9 +777,14 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                 self._claim_completion_alert(db, job, now)
             # A preference change also governs alerts that were queued earlier.
             if job["kind"] == "alert" and not job["preview_enabled"]:
-                alert = job["payload"]["aps"]["alert"]
-                public = {"subtitle": alert["subtitle"]} if "subtitle" in alert else {}
-                job["payload"]["aps"]["alert"] = {**generic_alert(job["payload"]["hermex.status"]), **public}
+                if job["payload"].get("hermex.unified_inbox"):
+                    job["payload"]["aps"]["alert"] = generic_unified_inbox_alert(
+                        job["payload"]["aps"].get("category")
+                    )
+                else:
+                    alert = job["payload"]["aps"]["alert"]
+                    public = {"subtitle": alert["subtitle"]} if "subtitle" in alert else {}
+                    job["payload"]["aps"]["alert"] = {**generic_alert(job["payload"]["hermex.status"]), **public}
             if job["kind"] in {"activity", "activity_start"} and not self._device_previews(db, job):
                 redact = redact_start if job["kind"] == "activity_start" else (
                     lambda aps, profile: redact_content_state(aps["content-state"], profile))

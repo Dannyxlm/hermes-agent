@@ -27,6 +27,10 @@ from cron.inbox import INBOX_MARKER
 from hermes_constants import get_default_hermes_root, get_hermes_home
 from persistence.sqlite._state.holders import read_only_db_uri
 from plugins.cloudseed_mobile.scope import profile_id, state_dir
+from plugins.cloudseed_mobile.unified_inbox_push import (
+    DEDUP_LEDGER_SCHEMA,
+    UnifiedInboxPushEmitter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +40,7 @@ FEATURE_VERSIONS = {"unified_inbox": 1}
 
 VALID_KINDS = frozenset({"approve", "fix", "scheduled", "reply"})
 VALID_SOURCES = frozenset({"saige", "watchdog", "cron", "heartbeat", "teammate"})
-VALID_TIERS = frozenset({"time_sensitive", "active", "passive"})
+VALID_TIERS = frozenset({"time_sensitive", "active", "passive", "silent"})
 VALID_APPROVAL_STATES = frozenset({"pending", "holding", "approved", "sent", "undone", "dismissed"})
 VALID_WATCHDOG_STATUSES = frozenset({"degraded", "resolved"})
 
@@ -63,7 +67,7 @@ DEFAULT_FOLDERS = {
 }
 DEFAULT_QUICK_REPLIES = ("Looks good", "Dig deeper", "Re-run")
 
-_TIER_ORDER = {"time_sensitive": 0, "active": 1, "passive": 2}
+_TIER_ORDER = {"time_sensitive": 0, "active": 1, "passive": 2, "silent": 3}
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ID_MAX_LEN = 256
 _TEXT_MAX_LEN = 16_000
@@ -224,6 +228,7 @@ class UnifiedInboxStore:
         clock: Callable[[], float] = time.time,
         dispatch_callback: Callable[[dict[str, Any]], Any] | None = None,
         use_timers: bool | None = None,
+        push_emitter: Any = None,
     ):
         self.path = Path(path)
         self.clock = clock
@@ -232,11 +237,17 @@ class UnifiedInboxStore:
         self._use_timers = (clock is time.time) if use_timers is None else bool(use_timers)
         self._timers_lock = threading.Lock()
         self._hold_timers: dict[tuple[str, str], threading.Timer] = {}
+        self._push_emitter = (
+            push_emitter
+            if push_emitter is not None
+            else UnifiedInboxPushEmitter(inbox_db_path=self.path, clock=self.clock)
+        )
 
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.connection() as db:
             db.executescript(
-                """
+                DEDUP_LEDGER_SCHEMA
+                + """
                 CREATE TABLE IF NOT EXISTS inbox_items (
                     profile TEXT NOT NULL,
                     id TEXT NOT NULL,
@@ -337,6 +348,41 @@ class UnifiedInboxStore:
 
     def set_dispatch_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
         self._dispatch_callback = callback
+
+    def set_push_emitter(self, emitter: Any) -> None:
+        self._push_emitter = emitter
+
+    def _emit_item_push(self, profile: str, item: dict[str, Any]) -> None:
+        emitter = self._push_emitter
+        if emitter is None:
+            return
+        try:
+            emitter.emit_item(profile, item)
+        except Exception:  # health: allow BLE001 -- live push emission must never break UnifiedInboxStore
+            logger.debug("Unified inbox item push skipped for %s", profile, exc_info=True)
+
+    def _emit_retraction_push(
+        self,
+        profile: str,
+        *,
+        item_id: str,
+        watchdog_id: str | None = None,
+        retract_push_ids: list[str] | tuple[str, ...] = (),
+        reason: str = "resolved",
+    ) -> None:
+        emitter = self._push_emitter
+        if emitter is None:
+            return
+        try:
+            emitter.emit_retraction(
+                profile,
+                item_id=item_id,
+                watchdog_id=watchdog_id,
+                retract_push_ids=retract_push_ids,
+                reason=reason,
+            )
+        except Exception:  # health: allow BLE001 -- retraction push must never break UnifiedInboxStore
+            logger.debug("Unified inbox retraction push skipped for %s", profile, exc_info=True)
 
     def close(self) -> None:
         with self._timers_lock:
@@ -534,6 +580,10 @@ class UnifiedInboxStore:
                 ).strip()
                 if cleaned_option:
                     approval_payload["option_label"] = cleaned_option
+            if approval.get("involves_money") is not None:
+                approval_payload["involves_money"] = bool(approval.get("involves_money"))
+            if approval.get("payment") is not None:
+                approval_payload["payment"] = approval.get("payment")
             payload_wrap["approval"] = approval_payload
             approval_state = state
 
@@ -607,6 +657,11 @@ class UnifiedInboxStore:
             summary = self._compute_systems_summary(db, profile) if "watchdog" in payload_wrap else None
             item = self._row_to_item(row, summary=summary, now=now)
         _notify_inbox_change(profile)
+        if not item["done"] and (
+            (kind == "approve" and approval_state == "pending")
+            or kind in {"fix", "scheduled"}
+        ):
+            self._emit_item_push(profile, item)
         return item
 
     def create_approval_item(
@@ -626,6 +681,8 @@ class UnifiedInboxStore:
         tier: str = "active",
         hold_seconds: float = DEFAULT_HOLD_SECONDS,
         review_url: str | None = None,
+        involves_money: bool | None = None,
+        payment: Any = None,
         item_id: str | None = None,
     ) -> dict[str, Any]:
         approval_data: dict[str, Any] = {
@@ -639,6 +696,10 @@ class UnifiedInboxStore:
         }
         if review_url is not None:
             approval_data["review_url"] = review_url
+        if involves_money is not None:
+            approval_data["involves_money"] = bool(involves_money)
+        if payment is not None:
+            approval_data["payment"] = payment
         return self.upsert_item(
             profile,
             item_id=item_id,
@@ -700,6 +761,7 @@ class UnifiedInboxStore:
         now = float(self.clock())
         item_id = f"{WATCHDOG_ITEM_PREFIX}{check_id}"
         retract_push_ids: list[str] = []
+        liveness_retracted: list[str] = []
         result_item: dict[str, Any] | None = None
         status_label = "healthy"
 
@@ -950,11 +1012,31 @@ class UnifiedInboxStore:
                         (profile, now, DEFAULT_MAX_SILENCE_SECONDS),
                     ).fetchone()
                     if stale_exists is None:
-                        retract_push_ids.extend(self._resolve_liveness_in_tx(db, profile, now))
+                        liveness_retracted = self._resolve_liveness_in_tx(db, profile, now)
+                        retract_push_ids.extend(liveness_retracted)
                         summary = self._compute_systems_summary(db, profile)
 
         if result_item is not None or retract_push_ids:
             _notify_inbox_change(profile)
+        if status_label == "degraded" and result_item is not None:
+            self._emit_item_push(profile, result_item)
+        check_retracted = [pid for pid in retract_push_ids if pid not in liveness_retracted]
+        if check_retracted:
+            self._emit_retraction_push(
+                profile,
+                item_id=item_id,
+                watchdog_id=check_id,
+                retract_push_ids=check_retracted,
+                reason="resolved",
+            )
+        if liveness_retracted:
+            self._emit_retraction_push(
+                profile,
+                item_id=f"{WATCHDOG_ITEM_PREFIX}{WATCHDOG_LIVENESS_CHECK_ID}",
+                watchdog_id=WATCHDOG_LIVENESS_CHECK_ID,
+                retract_push_ids=liveness_retracted,
+                reason="resolved",
+            )
         return {
             "ok": True,
             "check_id": check_id,
@@ -1053,6 +1135,13 @@ class UnifiedInboxStore:
         if result is not None:
             if result["retract_push_ids"]:
                 _notify_inbox_change(profile)
+                self._emit_retraction_push(
+                    profile,
+                    item_id=f"{WATCHDOG_ITEM_PREFIX}{WATCHDOG_LIVENESS_CHECK_ID}",
+                    watchdog_id=WATCHDOG_LIVENESS_CHECK_ID,
+                    retract_push_ids=result["retract_push_ids"],
+                    reason="resolved",
+                )
             return result
 
         # Synthesize/update the watchdog_liveness fix item outside the prior transaction.
@@ -1445,6 +1534,15 @@ class UnifiedInboxStore:
         with self.connection() as db:
             item, retracted = self._clear_item_in_tx(db, profile, item_id, now, reason="dismissed")
         _notify_inbox_change(profile)
+        if retracted:
+            wd_id = item_id[len(WATCHDOG_ITEM_PREFIX):] if item_id.startswith(WATCHDOG_ITEM_PREFIX) else None
+            self._emit_retraction_push(
+                profile,
+                item_id=item_id,
+                watchdog_id=wd_id,
+                retract_push_ids=retracted,
+                reason="dismissed",
+            )
         return {"ok": True, "item_id": item_id, "item": item, "retract_push_ids": retracted}
 
     def bulk_done(self, profile: str, item_ids: list[str] | tuple[str, ...]) -> dict[str, Any]:
@@ -1461,14 +1559,26 @@ class UnifiedInboxStore:
         updated_ids: list[str] = []
         items: list[dict[str, Any]] = []
         retracted: list[str] = []
+        retracted_by_item: list[tuple[str, list[str]]] = []
         with self.connection() as db:
             for item_id in cleaned:
                 item, item_retracted = self._clear_item_in_tx(db, profile, item_id, now, reason="done")
                 updated_ids.append(item_id)
                 if item is not None:
                     items.append(item)
-                retracted.extend(item_retracted)
+                if item_retracted:
+                    retracted.extend(item_retracted)
+                    retracted_by_item.append((item_id, item_retracted))
         _notify_inbox_change(profile)
+        for rec_item_id, rec_ids in retracted_by_item:
+            wd_id = rec_item_id[len(WATCHDOG_ITEM_PREFIX):] if rec_item_id.startswith(WATCHDOG_ITEM_PREFIX) else None
+            self._emit_retraction_push(
+                profile,
+                item_id=rec_item_id,
+                watchdog_id=wd_id,
+                retract_push_ids=rec_ids,
+                reason="done",
+            )
         return {
             "ok": True,
             "updated_ids": updated_ids,

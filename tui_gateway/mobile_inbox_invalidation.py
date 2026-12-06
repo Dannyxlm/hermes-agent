@@ -212,7 +212,11 @@ def _new_reply(db_path: str, ids: list) -> bool:
 
 
 def _enqueue(db, sub, now) -> None:
-    db.execute("DELETE FROM outbox WHERE subscription_id=? AND state='pending' AND lease_until<=?", (sub["id"], now))
+    db.execute(
+        "DELETE FROM outbox WHERE subscription_id=? AND state='pending' AND lease_until<=? "
+        "AND json_extract(payload, '$.\"hermex.unified_inbox\"') IS NULL",
+        (sub["id"], now),
+    )
     payload = {"aps": {"content-available": 1}, "hermex.inbox": {"version": 1, "scope": sub["scope_token"]}}
     db.execute("""INSERT OR IGNORE INTO outbox
         (job_id, subscription_id, event_id, run_id, payload, urgent, collapse_id, expires_at, next_attempt, category)
