@@ -60,7 +60,7 @@ def _lineages(home, ids):
 
 def _agent_snapshot():
     from tools.activity_provenance import incomplete_subagent_scopes
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock
     # Read admission fences first: async admission precedes call-fence removal.
     incomplete = incomplete_subagent_scopes()
     fields = ('subagent_id', 'status', 'started_at', 'owner_profile_home', 'owner_conversation_id')

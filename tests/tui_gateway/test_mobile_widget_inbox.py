@@ -42,10 +42,12 @@ def test_full_inbox_pages_read_markers_and_scoped_rotation(push_service, mobile_
             sid = f"chat-{n}"
             db.create_session(sid, "desktop")
             db.append_message(sid, "assistant", f"fixture {n}")
-        db._conn.execute("UPDATE sessions SET last_read_at=0 WHERE id LIKE 'chat-%'")
-        db._conn.execute("UPDATE sessions SET hidden=1 WHERE id='chat-0'")
-        db._conn.execute("UPDATE sessions SET archived=1 WHERE id='chat-1'")
-        db._conn.commit()
+    import sqlite3 as _sq
+    with _sq.connect(path) as _c:
+        _c.execute("UPDATE sessions SET last_read_at=0 WHERE id LIKE 'chat-%'")
+        _c.execute("UPDATE sessions SET hidden=1 WHERE id='chat-0'")
+        _c.execute("UPDATE sessions SET archived=1 WHERE id='chat-1'")
+        _c.commit()
     params, receipt = register(peer)
     assert receipt['profile'] == 'ops'
     first = inbox_snapshot(push_service.store, params['read_token'])
@@ -56,9 +58,9 @@ def test_full_inbox_pages_read_markers_and_scoped_rotation(push_service, mobile_
     assert second['next_cursor'] is None
     assert all(r['reply']['unread'] for r in rows if r['session_id'].startswith('chat-'))
     assert not any(r['session_id'] in {'chat-0', 'chat-1', 'root'} for r in rows)
-    with SessionDB(db_path=path) as db:
-        db._conn.execute("UPDATE sessions SET last_read_at=9999999999 WHERE id='chat-124'")
-        db._conn.commit()
+    with _sq.connect(path) as _c:
+        _c.execute("UPDATE sessions SET last_read_at=9999999999 WHERE id='chat-124'")
+        _c.commit()
     retained = inbox_snapshot(push_service.store, params['read_token'], first['next_cursor'])
     assert retained['revision'] == first['revision']
     assert retained['items'] == second['items']
