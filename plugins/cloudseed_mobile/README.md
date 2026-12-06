@@ -629,3 +629,39 @@ transaction and SQL copy so readers never see a partially replaced session.
 Its atomic database commit still scales with the completed session size; no
 Python materialization of the whole session is required. Additional cache tables
 leave the deployed three-column `segments` contract intact for rollback.
+
+## Unified Inbox (additive v1)
+
+Owner-scoped unified projection across Saige draft approvals, watchdog health checks,
+and Hermes v0.23.6 `cron_inbox` sessions (`plugins/cloudseed_mobile/unified_inbox.py`).
+All responses set `Cache-Control: private, no-store` and leave legacy inbox routes
+untouched for older clients.
+
+- **Zero shadow stores**: `cron_inbox`-marked sessions are projected strictly read-only
+  from the owning profile's `state.db` (`PRAGMA query_only=ON`) as `kind="scheduled"`,
+  `source="cron"`, `can_continue_in_place=true` (when finished). Only lightweight
+  triage overlays (`done`, `snoozed_until`, `unread`) live in
+  `state_dir() / "unified-inbox/inbox.sqlite3"`.
+- **Watchdog silence & liveness**: healthy checks (`ok=true`) create no inbox item,
+  update `last_healthy_at`, and auto-resolve any prior degraded item while recording
+  push-retraction IDs (`retract_push_ids`). Degraded checks (`ok=false`) deduplicate
+  into `Systems` (`folder_key="systems"`, `kind="fix"`), promoting blocking incidents
+  (auth expired, disk >= 90%, repeated backup failure) to `tier="time_sensitive"`.
+  `check_watchdog_liveness(max_silence_seconds=7200)` synthesizes
+  `check_id="watchdog_liveness"` if registered watchdogs go silent for > 2 hours.
+- **Draft approval 5s send-hold**: `approve_item` enters `state="holding"` for
+  `hold_seconds=5`, marks `done=true`, and returns `undo_token` + `hold_until`.
+  `undo_approve` within the hold window cancels dispatch and restores `state="pending"`,
+  `done=false`. `dismiss_item` and `bulk_done` never dispatch approval drafts.
+
+### Routes (`/api/plugins/cloudseed_mobile/unified-inbox*`)
+
+- `GET /unified-inbox` — versioned projection (`items`, `unread_count`, `systems_summary`, `retract_push_ids`); query filters: `profile`, `folder`, `kind`, `include_done`, `include_snoozed`, `limit`.
+- `POST /unified-inbox/items` — upsert a typed item (`approve`, `fix`, `scheduled`, `reply`).
+- `POST /unified-inbox/approve` — enter 5s send-hold and mark done (`item_id`, optional `hold_seconds`).
+- `POST /unified-inbox/undo` — cancel an active send-hold (`item_id`, `undo_token`).
+- `POST /unified-inbox/done` — mark single (`item_id`) or bulk (`item_ids`) done without sending drafts.
+- `POST /unified-inbox/dismiss` — dismiss a single item without sending drafts (`item_id`).
+- `POST /unified-inbox/snooze` — snooze an item (`item_id`, `snoozed_until` or `snooze_seconds`).
+- `POST /unified-inbox/watchdog/report` — report watchdog check health (`check_id`, `ok`, optional metrics/fix action/tier).
+- `POST /unified-inbox/watchdog/liveness` — run watchdog-of-watchdogs staleness check (`max_silence_seconds`).
