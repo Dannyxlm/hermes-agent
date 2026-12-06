@@ -31,7 +31,7 @@ def result_path(session_id):
 
 
 def completion_event(session, *, durable=False):
-    from tools.process_registry import _completion_output, _redact_process_result
+    from terminal_backends.process_registry import _completion_output, _redact_process_result
     from tools.process_launches import fields
     event = {
         'type': 'completion', 'session_id': session.id, 'session_key': session.session_key,
@@ -192,7 +192,7 @@ def mark_completion_consumed(registry, session):
         event = {'type': 'completion', 'session_id': session.id, 'started_at': session.started_at,
                  'parent_session_id': session.parent_session_id, 'session_key': session.session_key}
         if not settle_notification(event, 'terminal', reason='consumed', expected_status='pending'):
-            from tools.process_registry_results import completed_result_record, save_completed_record
+            from terminal_backends.process_registry_results import completed_result_record, save_completed_record
             save_completed_record(completed_result_record(session))
     except (OSError, ValueError, RuntimeError):
         # The output read succeeded. Keep volatile consumption, but do not claim that
@@ -202,7 +202,7 @@ def mark_completion_consumed(registry, session):
 
 def restore_process_completions(target_queue):
     """Offer pending obligations and unknown receipt reconciliations, never old ambiguous history."""
-    from tools.process_registry_results import _result_paths
+    from terminal_backends.process_registry_results import _result_paths
     with target_queue.mutex:
         offered = {(event.get("_process_result_home"), "completion", event.get("session_id"),
                     event.get("started_at")) for event in target_queue.queue

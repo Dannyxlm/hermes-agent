@@ -181,7 +181,7 @@ def _preferred_text(parts: list[tuple[str, str]]) -> str:
 
 
 def _run_cli(argv: list[str]) -> str:
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
 
     # The CLI reads the SERVED profile's mailbox: one process serves many profiles, and os.environ holds the
     # launch profile's. Raises (no spawn) when no profile scope is bound under multiplexing.

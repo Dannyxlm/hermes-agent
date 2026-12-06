@@ -14,7 +14,7 @@ import pytest
 from gateway.session_context import clear_session_vars, set_session_vars
 from hermes_state import SessionDB
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon, rpc, websocket
-from tools.environments.local import _make_run_env
+from terminal_backends.local import _make_run_env
 
 ROOT = Path(__file__).resolve().parents[2]
 

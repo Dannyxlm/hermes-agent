@@ -6,7 +6,7 @@ import pytest
 
 from gateway.session_authorities import owner_scope
 from tests.gateway import test_local_producer_admission as producer_tests
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 from tools.process_registry_delivery import notification_state, restore_process_completions, settle_notification
 
 

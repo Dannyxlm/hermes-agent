@@ -41,7 +41,7 @@ def _connections(connection):
 
 
 def _pending(live, generation):
-    from tools.approval import list_gateway_approvals
+    from approval.gate import list_gateway_approvals
     for prompt_id, (route, prompt) in tuple(live.controls.pending.items()):
         if generation is None or prompt["execution_generation"] != generation:
             continue

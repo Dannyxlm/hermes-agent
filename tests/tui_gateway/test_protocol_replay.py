@@ -8,8 +8,8 @@ pytest_plugins = ["tests.tui_gateway.test_protocol"]
 
 def test_live_session_payload_replays_pending_approval(server, monkeypatch):
     """A reattached client receives the approval that was emitted while detached."""
-    from tools import approval
-    from tools import approval_gateway_wait
+    from approval import gate as approval
+    from approval import gateway_wait as approval_gateway_wait
 
     session = {
         "agent": types.SimpleNamespace(),

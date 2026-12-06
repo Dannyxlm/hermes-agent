@@ -18,7 +18,7 @@ def delivery_key(source: Path, producer: dict, target: Path) -> str:
 
 
 def _terminal_mailbox(home: Path, key: str) -> dict | None:
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
 
     receipt = read_delivery_result(home, key)
     if (not receipt or receipt.get("delivery_id", receipt.get("id")) != key

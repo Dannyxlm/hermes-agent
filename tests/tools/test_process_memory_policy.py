@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from tools import process_registry as pr
+from terminal_backends import process_registry as pr
 
 
 @pytest.mark.platforms("linux")

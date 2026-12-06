@@ -10,7 +10,7 @@ _delegate_calls = {}
 
 
 def worker_provenance(session_id: str, parent_task_id: str | None = None) -> dict[str, str]:
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock
 
     home = str(get_hermes_home().resolve())
     conversation = session_id if isinstance(session_id, str) else ''

@@ -63,8 +63,8 @@ async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
         return True
     if state['status'] == 'unknown':
         return False
-    from tools.process_registry import process_registry
-    from tools.process_registry_notifications import should_surface_notification
+    from terminal_backends.process_registry import process_registry
+    from agent.completion_notices.rendering import should_surface_notification
     if (not should_surface_notification(event)
             or process_registry.is_completion_consumed(event['session_id'])):
         settle_notification(event, 'terminal', reason='suppressed_or_consumed')
@@ -93,7 +93,7 @@ async def drain_recovered_process_completions(runner, target_queue):
         (events if event.get('_process_completion_recovery') else keep).append(event)
     for event in keep:
         target_queue.put(event)
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification
     retry = []
     for index, event in enumerate(events):
         if event.get('_process_next_retry_at', 0) > time.monotonic():

@@ -23,6 +23,7 @@ from tests.fixtures.storage_holder import (
     browse_budgets,
     browse_integrity_scan,
     forget_slow_scans,
+    omit_session_list_revision,
     raw_holder,
     schema_version,
 )
@@ -43,6 +44,7 @@ def _pre_merge_store(path, *, version=31):
         conn.execute("DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard")
         for trigger in TRIGGERS:
             conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        omit_session_list_revision(conn)
         for table in reversed(_ADDED_TABLES):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_local_created_started")
@@ -220,6 +222,10 @@ def _drop_session_column(path, column):
         for trigger in TRIGGERS:
             conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+        omit_session_list_revision(conn)
+        for (trg,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE '%trigram%'").fetchall():
+            conn.execute(f"DROP TRIGGER IF EXISTS {trg}")
+        conn.execute("DROP VIEW IF EXISTS messages_fts_trigram_src")
         conn.execute(f"ALTER TABLE sessions DROP COLUMN {column}")
         conn.commit()
 
@@ -294,6 +300,7 @@ def _lagging_store_with_history(home, rows=400):
         for trigger in TRIGGERS:
             conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
+        omit_session_list_revision(conn)
         conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

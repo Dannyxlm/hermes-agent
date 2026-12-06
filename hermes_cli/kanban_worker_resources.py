@@ -9,7 +9,7 @@ log = logging.getLogger(__name__)
 
 
 def worker_scope_argv(task, command, resources=None):
-    from tools.process_registry import restart_safe_gateway_child_argv
+    from terminal_backends.process_registry import restart_safe_gateway_child_argv
 
     resources = resources or resolve_worker_resources(task)
     dispatch = restart_safe_gateway_child_argv(
@@ -32,7 +32,7 @@ def spawn_with_resources(conn, spawn_fn, task, workspace, board):
 
 
 def _scope_command(unit: str, *args: str) -> str:
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
 
     try:
         result = subprocess.run(
