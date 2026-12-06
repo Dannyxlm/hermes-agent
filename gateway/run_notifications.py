@@ -636,7 +636,18 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 self.session_store._ensure_loaded()
                 entry = self.session_store._entries.get(session_key)
                 if entry and getattr(entry, "origin", None):
-                    return self._restored_source(entry)
+                    source = self._restored_source(entry)
+                    if source is not None and source.platform == Platform.LOCAL:
+                        from gateway.session_authorities import active_authority
+                        authority = active_authority(self)
+                        live = authority.sessions.get(source.chat_id) if authority else None
+                        # A routing reload deserializes a copy of the origin; the local adapter
+                        # requires the registered object. Never substitute a different route or
+                        # identity, and leave the pinned-session admission check in place.
+                        if (live is not None and live.route == session_key and live.source is not None
+                                and live.source.to_dict() == source.to_dict()):
+                            return live.source
+                    return source
             except Exception as exc:
                 logger.debug("Synthetic process-event session-store lookup failed for %s: %s", session_key, exc)
             from gateway.session_detached import detached_live_source
