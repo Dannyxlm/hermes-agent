@@ -12,7 +12,7 @@ def launch_writer():
     if isinstance(store, RuntimeSessionStore):
         yield WorkerLaunchWriter(store)
     elif is_worker_process():
-        from tools.async_delegation_worker import worker_ledger
+        from agent.subagents.worker_ledger import worker_ledger
         yield WorkerLaunchWriter(worker_ledger().store)
     elif isinstance(store, SessionDB):
         yield store

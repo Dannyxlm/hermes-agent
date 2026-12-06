@@ -465,7 +465,7 @@ def _toolset_ceiling(caller: Caller, profile: str):
     if profile != caller.profile or caller.toolsets is None:
         return None
     from hermes_cli.tools_config import _get_platform_tools
-    from toolsets import CLIENT_SURFACE_TOOLSETS
+    from tools.toolsets import CLIENT_SURFACE_TOOLSETS
     if set(_get_platform_tools(_config(), "cli")) <= caller.toolsets | {"threads"}:
         return None
     # A client adds its own surface toolsets (desktop_ui, ...) to its sessions; create refuses them elsewhere.
@@ -829,7 +829,7 @@ def _wait(caller: Caller, args: dict) -> dict:
 
 def _wait_ended(caller: Caller, deadline: float) -> str:
     """Why an unsettled wait ends now, or "" to keep polling."""
-    from tools.interrupt import consume_yield, is_interrupted
+    from tools.context import consume_yield, is_interrupted
     if is_interrupted():
         return "Interrupted: the wait ended, and the threads keep working."
     if consume_yield(threading.current_thread().ident):

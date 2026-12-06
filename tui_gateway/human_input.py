@@ -13,7 +13,7 @@ APPROVAL_RESPONSE_FIELDS = ('scoped_approval_response', 'request_epoch', 'reques
 
 def approval_response_metadata(params: dict, choice: str) -> tuple[bool, dict]:
     """Enhanced selectors are all-or-nothing; authentication is receipt metadata only."""
-    from tools.approval import normalize_approval_auth
+    from approval.gate import normalize_approval_auth
     enhanced = any(params.get(key) is not None for key in APPROVAL_RESPONSE_FIELDS)
     if not enhanced:
         return False, {}
@@ -44,7 +44,7 @@ def approval_envelope_supported(params: dict) -> bool:
 
 
 def validate_team_approval(pending: dict, choice: str, *, enhanced: bool, metadata: dict) -> None:
-    from tools.approval_gateway_wait import _consent_kind
+    from approval.gateway_wait import _consent_kind
     if choice not in ('once', 'deny') or choice not in (pending.get('choices') or []):
         raise PermissionError('Approval choice is not offered to Team')
     if enhanced and not approval_envelope_supported(pending):

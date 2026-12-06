@@ -65,12 +65,10 @@ def _scope(server, body, principal):
             if body['canonical_root_id'] or not listed_chat(home, destination.session_id):
                 raise PermissionError('Not an ordinary Chat')
         else:
-            from hermes_state import SessionDB
-            from .methods_mobile import _mobile_canonical_identity
             if body['stored_session_id'] or not body['canonical_root_id']:
                 raise PermissionError('Canonical Bot scope required')
-            with SessionDB(db_path=Path(home) / 'state.db', read_only=True) as db:
-                _, tip_row, _ = _mobile_canonical_identity(db, body['canonical_root_id'])
+            with server._mobile_read_db(Path(home)) as db:
+                _, tip_row, _ = server._mobile_canonical_identity(db, body['canonical_root_id'])
             tip = tip_row['id']
         if session.get('session_key') != tip:
             raise PermissionError('Runtime generation changed')

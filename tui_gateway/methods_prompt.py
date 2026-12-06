@@ -1665,7 +1665,7 @@ def _(rid, params: dict) -> dict:
 
 def _mobile_approval_respond(rid, session, request_id, choice, *, params=None, expected_sid=None):
     """Exact runtime/queue association; no stale, oldest, bulk or reusable fallback."""
-    from tools.approval import list_gateway_approvals, resolve_gateway_approval
+    from approval.gate import list_gateway_approvals, resolve_gateway_approval
     from tui_gateway import server_requests
     from tui_gateway.human_input import approval_response_metadata, validate_team_approval
     from pathlib import Path

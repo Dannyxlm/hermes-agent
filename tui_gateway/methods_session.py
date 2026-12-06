@@ -795,7 +795,7 @@ def _resume_materialize_minted(ctx: _Resume) -> None:
 def _mobile_resume_identity(persistence, root_id):
     """Keep mobile resume's exact, unambiguous Bot Chat registry check on the same profile store."""
     from persistence.sqlite._backend import SQLiteStore
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
 
     store = persistence._bound_store()
     if not isinstance(store, SQLiteStore):

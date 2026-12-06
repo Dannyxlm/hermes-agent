@@ -120,14 +120,11 @@ def _authority_rpc(home, method, params):
 def find_session_owner(profile_home: Path | str, session_id: str) -> dict[str, Any] | None:
     """Find an exact conversation's current writer, following only its compression lineage."""
     from hermes_cli.active_sessions import active_session_registry_snapshot
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence_reader
 
     home = Path(profile_home).resolve()
-    db = SessionDB(db_path=home / "state.db", read_only=True)
-    try:
-        tip = db.get_compression_tip(session_id)
-    finally:
-        db.close()
+    with open_persistence_reader(home) as store:
+        tip = store.lineage.tip(session_id)
     for entry in active_session_registry_snapshot(registry_home=home):
         if entry["session_id"] == tip:
             return {**entry, "profile_home": str(home)}

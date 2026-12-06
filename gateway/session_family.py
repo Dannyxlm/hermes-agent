@@ -97,7 +97,7 @@ def _resident_sessions(connections):
 def _live_signals(connections, profiles, residents):
     import sys
     stop_parents, process_owners, session_signals = [], [], {}
-    registry = sys.modules.get("tools.delegate_tool_registry")
+    registry = sys.modules.get("agent.subagents.registry")
     for profile, connection in connections.items():
         if profile not in profiles:
             continue

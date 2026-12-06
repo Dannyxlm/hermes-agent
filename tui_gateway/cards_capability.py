@@ -48,7 +48,7 @@ def _plus_cards(selection: list[str] | None) -> list[str]:
     if selection is not None and ("cards" in selection or not selection):  # [] is an explicit zero-tool state
         return selection
     if selection is None:
-        from toolsets import TOOLSET_SESSION_PLATFORMS, get_all_toolsets
+        from tools.toolsets import TOOLSET_SESSION_PLATFORMS, get_all_toolsets
         selection = [name for name in get_all_toolsets() if name not in TOOLSET_SESSION_PLATFORMS]
     return [*selection, "cards"]
 

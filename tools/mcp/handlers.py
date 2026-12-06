@@ -75,7 +75,7 @@ def _tool_is_read_only(server_name: str, tool_name: str) -> bool:
 def _calling_meta_exclude(server_name: str) -> frozenset[str]:
     """The calling profile's ``meta_exclude`` for *server_name*, recorded by its last discovery pass
     (an adopter of a shared connection keeps its own list, as it keeps its own trust tier)."""
-    from tools.mcp_tool_scope import _server_key
+    from tools.mcp.scope import _server_key
     return _core._server_meta_exclude.get(_server_key(server_name), frozenset())
 
 

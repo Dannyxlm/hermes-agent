@@ -56,7 +56,7 @@ class ProcessCheckpointMixin:
                 if extra_entries:
                     tracked_ids = {item.get("session_id") for item in entries}
                     entries.extend(item for item in extra_entries if item.get("session_id") not in tracked_ids)
-                from tools.process_registry_results import failed_result_checkpoint
+                from terminal_backends.process_registry_results import failed_result_checkpoint
                 entries.extend(failed_result_checkpoint(s) for s in self._finished.values()
                                if s._result_persistence_error)
                 known = {*self._running, *self._finished,
@@ -111,7 +111,7 @@ class ProcessCheckpointMixin:
         unresolved_scope_entries: list[dict[str, Any]] = []
         for entry in entries:
             if 'completed_result' in entry:
-                from tools.process_registry_results import save_completed_record, _RESULT_FIELDS
+                from terminal_backends.process_registry_results import save_completed_record, _RESULT_FIELDS
                 try:
                     record = entry['completed_result']
                     save_completed_record(record)
