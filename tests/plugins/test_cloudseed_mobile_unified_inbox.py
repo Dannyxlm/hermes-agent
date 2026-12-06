@@ -815,3 +815,404 @@ def test_rest_api_error_codes_and_module_helpers(api_client):
     clock.advance(30.0)
     assert store.flush_due_holds("default") == []
     assert sent == []
+
+
+# ── 6. Interactivity (/reply, /fix) + Honest Approval State + Undo Timer ───
+
+
+def test_reply_cron_and_native_items_and_validation(api_client):
+    client, home, store, clock, _sent = api_client
+
+    state_db = _seed_state_db(
+        home / "state.db",
+        [
+            {
+                "id": "cron-reply-1",
+                "title": "Morning Digest",
+                "model_config": {
+                    INBOX_MARKER: {
+                        "job_id": "job-digest",
+                        "job_name": "Morning Digest",
+                        "delivered_at": clock.now - 10.0,
+                        "preview": "Everything green.",
+                    }
+                },
+                "started_at": clock.now - 20.0,
+                "ended_at": clock.now - 10.0,
+                "last_read_at": 0.0,
+            }
+        ],
+    )
+    before_bytes = state_db.read_bytes()
+    state_db.chmod(0o444)
+    try:
+        # Cron Inbox reply marks read + done in cron_overlays without touching read-only state.db.
+        cron_res = client.post(
+            f"{P}/unified-inbox/reply",
+            json={"item_id": "cron:cron-reply-1", "text": "Looks good, thanks!"},
+        )
+        assert cron_res.status_code == 200
+        body = cron_res.json()
+        assert body["ok"] is True
+        assert body["item_id"] == "cron:cron-reply-1"
+        assert body["session_id"] == "cron-reply-1"
+        assert body["text"] == "Looks good, thanks!"
+        assert body["state"] == "replied"
+        assert body["item"]["done"] is True
+        assert body["item"]["unread"] is False
+        assert body["item"]["reply"]["text"] == "Looks good, thanks!"
+        assert body["item"]["reply"]["state"] == "replied"
+        assert state_db.read_bytes() == before_bytes
+
+        # Item is hidden from default active list and visible with include_done=True.
+        assert "cron:cron-reply-1" not in [it["id"] for it in client.get(f"{P}/unified-inbox").json()["items"]]
+        done_items = {
+            it["id"]: it
+            for it in client.get(f"{P}/unified-inbox", params={"include_done": "true"}).json()["items"]
+        }
+        assert done_items["cron:cron-reply-1"]["reply"]["text"] == "Looks good, thanks!"
+    finally:
+        state_db.chmod(0o644)
+
+    # Native item reply marks read & done and persists reply metadata (including session_id when present).
+    store.upsert_item(
+        "default",
+        item_id="reply:native-1",
+        kind="reply",
+        source="teammate",
+        title="Matisse sent a mockup",
+        subtitle="Check hero spacing",
+        scheduled={"session_id": "sess-matisse-42"},
+    )
+    native_res = client.post(
+        f"{P}/unified-inbox/reply",
+        json={"item_id": "reply:native-1", "text": "  Ship it!  "},
+    )
+    assert native_res.status_code == 200
+    nbody = native_res.json()
+    assert nbody["ok"] is True
+    assert nbody["item_id"] == "reply:native-1"
+    assert nbody["session_id"] == "sess-matisse-42"
+    assert nbody["text"] == "Ship it!"
+    assert nbody["state"] == "replied"
+    assert nbody["item"]["done"] is True
+    assert nbody["item"]["unread"] is False
+    assert nbody["item"]["reply"]["text"] == "Ship it!"
+
+    # Validation: empty / whitespace text -> 400, >4000 chars -> 400, missing item -> 404.
+    assert client.post(f"{P}/unified-inbox/reply", json={"item_id": "reply:native-1", "text": ""}).status_code == 400
+    assert client.post(f"{P}/unified-inbox/reply", json={"item_id": "reply:native-1", "text": "   "}).status_code == 400
+    assert (
+        client.post(f"{P}/unified-inbox/reply", json={"item_id": "reply:native-1", "text": "x" * 4001}).status_code
+        == 400
+    )
+    assert (
+        client.post(f"{P}/unified-inbox/reply", json={"item_id": "reply:does-not-exist", "text": "hi"}).status_code
+        == 404
+    )
+    assert (
+        client.post(f"{P}/unified-inbox/reply", json={"item_id": "cron:does-not-exist", "text": "hi"}).status_code
+        == 404
+    )
+
+
+def test_fix_endpoint_rerun_honest_resolution_and_handoffs(api_client, monkeypatch, tmp_path):
+    client, _home, store, _clock, _sent = api_client
+
+    store.report_watchdog_check(
+        "default",
+        "dbrain-read-path",
+        False,
+        title="Dbrain memory unreachable",
+        subtitle="timeout",
+        blocking=True,
+        fix_label="Re-run",
+        fix_action="rerun",
+    )
+    store.report_watchdog_check(
+        "default",
+        "auth-claude-safety",
+        False,
+        title="Claude login needs sign-in",
+        blocking=True,
+        fix_label="Sign in",
+        fix_action="sign_in",
+    )
+
+    # 1. Non-rerun actions return honest open_thread handoff and resolved=False.
+    for action in ("sign_in", "free_up", "open_thread", "custom_action"):
+        res = client.post(
+            f"{P}/unified-inbox/fix",
+            json={"item_id": "watchdog:auth-claude-safety", "action": action},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["ok"] is True
+        assert body["item_id"] == "watchdog:auth-claude-safety"
+        assert body["action"] == action
+        assert body["resolved"] is False
+        assert body["handoff"] == "open_thread"
+        assert body["systems_summary"]["all_healthy"] is False
+
+    # 2. Rerun when collector does NOT resolve the check -> NEVER fakes resolved=True!
+    still_broken_script = tmp_path / "collector_still_broken.py"
+    still_broken_script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+    monkeypatch.setattr(ui, "WATCHDOG_COLLECTOR_PATH", still_broken_script)
+
+    still_res = client.post(
+        f"{P}/unified-inbox/fix",
+        json={"item_id": "watchdog:dbrain-read-path", "action": "rerun"},
+    )
+    assert still_res.status_code == 200
+    sbody = still_res.json()
+    assert sbody["ok"] is True
+    assert sbody["action"] == "rerun"
+    assert sbody["collector_ran"] is True
+    assert sbody["resolved"] is False
+    assert sbody["systems_summary"]["all_healthy"] is False
+
+    # 3. Rerun when collector is missing -> does not crash, NEVER fakes resolved=True.
+    monkeypatch.setattr(ui, "WATCHDOG_COLLECTOR_PATH", tmp_path / "missing_collector.py")
+    missing_res = client.post(
+        f"{P}/unified-inbox/fix",
+        json={"item_id": "watchdog:dbrain-read-path", "action": "rerun"},
+    )
+    assert missing_res.status_code == 200
+    assert missing_res.json()["collector_ran"] is False
+    assert missing_res.json()["resolved"] is False
+
+    # 4. Rerun when collector actually resolves the check -> reports resolved=True honestly.
+    repo_root = Path(__file__).resolve().parents[2]
+    resolving_script = tmp_path / "collector_resolves.py"
+    resolving_script.write_text(
+        f"import sys\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        f"from plugins.cloudseed_mobile.unified_inbox import UnifiedInboxStore\n"
+        f"s = UnifiedInboxStore({str(store.path)!r}, use_timers=False)\n"
+        f"s.report_watchdog_check('default', 'dbrain-read-path', True)\n"
+        f"s.close()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ui, "WATCHDOG_COLLECTOR_PATH", resolving_script)
+
+    ok_res = client.post(
+        f"{P}/unified-inbox/fix",
+        json={"item_id": "watchdog:dbrain-read-path", "action": "rerun"},
+    )
+    assert ok_res.status_code == 200
+    obody = ok_res.json()
+    assert obody["ok"] is True
+    assert obody["collector_ran"] is True
+    assert obody["resolved"] is True
+    assert obody["systems_summary"]["healthy_count"] == 1
+    assert obody["systems_summary"]["total_count"] == 2
+
+    # 5. Missing item -> 404.
+    assert client.post(f"{P}/unified-inbox/fix", json={"item_id": "watchdog:missing", "action": "rerun"}).status_code == 404
+
+
+def test_approve_edited_draft_option_label_review_url_and_honest_states(api_client, tmp_path):
+    client, _home, store, clock, sent = api_client
+
+    # Create approval item with review_url via REST upsert -> review_url must be preserved.
+    created = client.post(
+        f"{P}/unified-inbox/items",
+        json={
+            "id": "approve:saige-kajabi-1",
+            "kind": "approve",
+            "source": "saige",
+            "title": "Saige draft · Kajabi",
+            "subtitle": "Community Q&A",
+            "approval": {
+                "recipient": "Reseller Mastermind",
+                "channel": "Kajabi",
+                "draft_text": "Original draft reply",
+                "context_summary": "Member asked about sourcing",
+                "hold_seconds": 5,
+                "send_action": {"type": "kajabi_publish_draft", "staged_id": "st-9"},
+                "review_url": "https://admin.kajabi.com/communities/1/posts/99",
+            },
+        },
+    )
+    assert created.status_code == 200
+    assert created.json()["item"]["approval"]["review_url"] == "https://admin.kajabi.com/communities/1/posts/99"
+
+    # Approve with edited_draft and option_label -> persisted before hold AND delivered to dispatch callback.
+    app_res = client.post(
+        f"{P}/unified-inbox/approve",
+        json={
+            "item_id": "approve:saige-kajabi-1",
+            "edited_draft": "Edited warmer reply for the member!",
+            "option_label": "Warm & direct",
+        },
+    )
+    assert app_res.status_code == 200
+    app_payload = app_res.json()["item"]["approval"]
+    assert app_payload["state"] == "holding"
+    assert app_payload["edited_draft"] == "Edited warmer reply for the member!"
+    assert app_payload["option_label"] == "Warm & direct"
+    assert app_payload["review_url"] == "https://admin.kajabi.com/communities/1/posts/99"
+
+    # With a succeeding dispatch callback -> transitions honestly to "sent".
+    clock.advance(6.0)
+    finalized = store.flush_due_holds("default")
+    assert len(finalized) == 1
+    assert finalized[0]["approval"]["state"] == "sent"
+    assert finalized[0]["approval"]["edited_draft"] == "Edited warmer reply for the member!"
+    assert finalized[0]["approval"]["option_label"] == "Warm & direct"
+    assert finalized[0]["approval"]["review_url"] == "https://admin.kajabi.com/communities/1/posts/99"
+    assert len(sent) == 1
+    assert sent[0]["approval"]["edited_draft"] == "Edited warmer reply for the member!"
+    assert sent[0]["approval"]["option_label"] == "Warm & direct"
+
+    # Without a dispatch callback -> transitions honestly to "approved" (NEVER falsely "sent"!).
+    no_cb_clock = FakeClock()
+    no_cb_store = ui.UnifiedInboxStore(
+        tmp_path / "no-cb.sqlite3",
+        clock=no_cb_clock,
+        dispatch_callback=None,
+        use_timers=False,
+    )
+    try:
+        no_cb_store.create_approval_item(
+            "default",
+            item_id="approve:no-cb-1",
+            recipient="Kajabi Community",
+            channel="Kajabi",
+            draft_text="Draft awaiting manual publish",
+            context_summary="No dispatcher wired",
+            send_action={"type": "kajabi_publish_draft", "staged_id": "st-10"},
+            review_url="https://admin.kajabi.com/communities/1/posts/100",
+        )
+        no_cb_store.approve_item(
+            "default",
+            "approve:no-cb-1",
+            edited_draft="Polished draft",
+            option_label="Concise",
+        )
+        no_cb_clock.advance(6.0)
+        done_no_cb = no_cb_store.flush_due_holds("default")
+        assert len(done_no_cb) == 1
+        assert done_no_cb[0]["approval"]["state"] == "approved"
+        assert done_no_cb[0]["approval"]["edited_draft"] == "Polished draft"
+        assert done_no_cb[0]["approval"]["option_label"] == "Concise"
+        assert done_no_cb[0]["approval"]["review_url"] == "https://admin.kajabi.com/communities/1/posts/100"
+        assert no_cb_store.get_item("default", "approve:no-cb-1")["approval"]["state"] == "approved"
+
+        # Re-approving an already-approved item is rejected with conflict.
+        with pytest.raises(ui.UnifiedInboxConflict):
+            no_cb_store.approve_item("default", "approve:no-cb-1")
+    finally:
+        no_cb_store.close()
+
+    # With a failing dispatch callback -> stays honestly "approved" (NEVER "sent") and records dispatch_error.
+    fail_clock = FakeClock()
+
+    def failing_dispatch(_item):
+        raise RuntimeError("kajabi 502")
+
+    fail_store = ui.UnifiedInboxStore(
+        tmp_path / "fail-cb.sqlite3",
+        clock=fail_clock,
+        dispatch_callback=failing_dispatch,
+        use_timers=False,
+    )
+    try:
+        fail_store.create_approval_item(
+            "default",
+            item_id="approve:fail-cb-1",
+            recipient="Kajabi Community",
+            channel="Kajabi",
+            draft_text="Draft that fails dispatch",
+            context_summary="Simulated outage",
+            send_action="kajabi:publish:1",
+            hold_seconds=0,
+        )
+        res = fail_store.approve_item("default", "approve:fail-cb-1")
+        assert res["item"]["approval"]["state"] == "approved"
+        assert res["item"]["approval"]["dispatch_error"] == "RuntimeError"
+        assert fail_store.flush_due_holds("default") == []
+    finally:
+        fail_store.close()
+
+
+def test_undo_wrong_or_expired_token_preserves_active_timer(tmp_path):
+    # Part A: Wrong undo token with real timer must NOT cancel timer or strand item in holding.
+    fired = threading.Event()
+    dispatched: list[dict] = []
+
+    def on_send(item: dict) -> None:
+        dispatched.append(item)
+        fired.set()
+
+    store = ui.UnifiedInboxStore(
+        tmp_path / "undo-wrong-token.sqlite3",
+        clock=time.time,
+        dispatch_callback=on_send,
+        use_timers=True,
+    )
+    try:
+        store.create_approval_item(
+            "default",
+            item_id="approve:timer-safe",
+            recipient="sam@example.com",
+            channel="email",
+            draft_text="Confirming slot",
+            context_summary="Calendar hold",
+            send_action="gmail:send:timer-safe",
+            hold_seconds=0.2,
+        )
+        store.approve_item("default", "approve:timer-safe")
+        assert ("default", "approve:timer-safe") in store._hold_timers
+
+        with pytest.raises(ui.UnifiedInboxConflict):
+            store.undo_approve("default", "approve:timer-safe", "wrong-token-attempt")
+
+        # Active timer must still be registered and fire cleanly to finalize the hold.
+        assert ("default", "approve:timer-safe") in store._hold_timers
+        assert fired.wait(timeout=2.0) is True
+        assert [d["id"] for d in dispatched] == ["approve:timer-safe"]
+        deadline = time.monotonic() + 2.0
+        state = None
+        while time.monotonic() < deadline:
+            state = store.get_item("default", "approve:timer-safe")["approval"]["state"]
+            if state == "sent":
+                break
+            time.sleep(0.01)
+        assert state == "sent"
+    finally:
+        store.close()
+
+    # Part B: Expired undo window must NOT cancel timer before failing validation.
+    fake_clock = FakeClock()
+    exp_store = ui.UnifiedInboxStore(
+        tmp_path / "undo-expired-token.sqlite3",
+        clock=fake_clock,
+        dispatch_callback=None,
+        use_timers=True,
+    )
+    try:
+        exp_store.create_approval_item(
+            "default",
+            item_id="approve:expired-undo",
+            recipient="sam@example.com",
+            channel="email",
+            draft_text="Expiring hold",
+            context_summary="Test expired undo",
+            send_action="gmail:send:expired",
+            hold_seconds=60.0,
+        )
+        hold = exp_store.approve_item("default", "approve:expired-undo")
+        assert ("default", "approve:expired-undo") in exp_store._hold_timers
+
+        fake_clock.advance(61.0)
+        with pytest.raises(ui.UnifiedInboxConflict, match="expired"):
+            exp_store.undo_approve("default", "approve:expired-undo", hold["undo_token"])
+
+        # Timer was NOT cancelled by the rejected expired undo, and hold can still finalize cleanly.
+        assert ("default", "approve:expired-undo") in exp_store._hold_timers
+        finalized = exp_store.flush_due_holds("default")
+        assert len(finalized) == 1
+        assert finalized[0]["approval"]["state"] == "approved"
+    finally:
+        exp_store.close()

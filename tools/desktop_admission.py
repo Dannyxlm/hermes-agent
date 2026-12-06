@@ -56,8 +56,8 @@ def assert_agent_admitted(endpoint: str) -> int | None:
 
 
 def task_endpoint(task_id: str) -> str:
-    from tools.browser_session import session_for_task
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.session import session_for_task
+    from browser.supervisor import SUPERVISOR_REGISTRY
 
     from tools.browser_vault_signin import bound_supervisor
     supervisor = bound_supervisor(task_id) or SUPERVISOR_REGISTRY.get(task_id)

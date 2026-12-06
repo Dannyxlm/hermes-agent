@@ -14,6 +14,7 @@ import math
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -36,7 +37,7 @@ FEATURE_VERSIONS = {"unified_inbox": 1}
 VALID_KINDS = frozenset({"approve", "fix", "scheduled", "reply"})
 VALID_SOURCES = frozenset({"saige", "watchdog", "cron", "heartbeat", "teammate"})
 VALID_TIERS = frozenset({"time_sensitive", "active", "passive"})
-VALID_APPROVAL_STATES = frozenset({"pending", "holding", "sent", "undone", "dismissed"})
+VALID_APPROVAL_STATES = frozenset({"pending", "holding", "approved", "sent", "undone", "dismissed"})
 VALID_WATCHDOG_STATUSES = frozenset({"degraded", "resolved"})
 
 DEFAULT_HOLD_SECONDS = 5.0
@@ -44,6 +45,9 @@ MAX_HOLD_SECONDS = 300.0
 DEFAULT_MAX_SILENCE_SECONDS = 7200.0
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 500
+MAX_REPLY_TEXT_LEN = 4000
+WATCHDOG_COLLECTOR_PATH = Path("/home/ubuntu/.hermes/scripts/unified_inbox_watchdog_collector.py")
+DEFAULT_WATCHDOG_COLLECTOR_TIMEOUT = 25.0
 CRON_ITEM_PREFIX = "cron:"
 WATCHDOG_ITEM_PREFIX = "watchdog:"
 WATCHDOG_LIVENESS_CHECK_ID = "watchdog_liveness"
@@ -301,10 +305,17 @@ class UnifiedInboxStore:
                     unread INTEGER,
                     snoozed_until REAL,
                     updated_at REAL NOT NULL,
+                    reply_text TEXT,
+                    replied_at REAL,
                     PRIMARY KEY (profile, session_id)
                 );
                 """
             )
+            overlay_cols = {r["name"] for r in db.execute("PRAGMA table_info(cron_overlays)").fetchall()}
+            if "reply_text" not in overlay_cols:
+                db.execute("ALTER TABLE cron_overlays ADD COLUMN reply_text TEXT")
+            if "replied_at" not in overlay_cols:
+                db.execute("ALTER TABLE cron_overlays ADD COLUMN replied_at REAL")
         try:
             self.path.chmod(0o600)
         except OSError:
@@ -401,6 +412,8 @@ class UnifiedInboxStore:
             else:
                 approval.pop("undo_token", None)
                 approval.pop("hold_until", None)
+            if row["dispatch_error"]:
+                approval["dispatch_error"] = row["dispatch_error"]
             item["approval"] = approval
         if "watchdog" in payload_wrap and isinstance(payload_wrap["watchdog"], dict):
             watchdog = dict(payload_wrap["watchdog"])
@@ -410,6 +423,8 @@ class UnifiedInboxStore:
             item["watchdog"] = watchdog
         if "scheduled" in payload_wrap and isinstance(payload_wrap["scheduled"], dict):
             item["scheduled"] = dict(payload_wrap["scheduled"])
+        if "reply" in payload_wrap and isinstance(payload_wrap["reply"], dict):
+            item["reply"] = dict(payload_wrap["reply"])
         return item
 
     def _compute_systems_summary(self, db: sqlite3.Connection, profile: str) -> dict[str, Any]:
@@ -492,7 +507,7 @@ class UnifiedInboxStore:
             send_action = approval.get("send_action")
             if send_action is None or (isinstance(send_action, str) and not send_action.strip()):
                 raise UnifiedInboxError("approval.send_action required")
-            payload_wrap["approval"] = {
+            approval_payload: dict[str, Any] = {
                 "recipient": _validate_text(approval.get("recipient"), "recipient", allow_empty=False, max_len=500),
                 "channel": _validate_text(approval.get("channel"), "channel", allow_empty=False, max_len=128),
                 "draft_text": _validate_text(approval.get("draft_text"), "draft_text", allow_empty=False),
@@ -501,6 +516,25 @@ class UnifiedInboxStore:
                 "send_action": send_action,
                 "state": state,
             }
+            if approval.get("review_url") is not None:
+                cleaned_review_url = _validate_text(
+                    approval.get("review_url"), "review_url", allow_empty=True, max_len=2048
+                ).strip()
+                if cleaned_review_url:
+                    approval_payload["review_url"] = cleaned_review_url
+            if approval.get("edited_draft") is not None:
+                cleaned_edited = _validate_text(
+                    approval.get("edited_draft"), "edited_draft", allow_empty=True
+                ).strip()
+                if cleaned_edited:
+                    approval_payload["edited_draft"] = cleaned_edited
+            if approval.get("option_label") is not None:
+                cleaned_option = _validate_text(
+                    approval.get("option_label"), "option_label", allow_empty=True, max_len=200
+                ).strip()
+                if cleaned_option:
+                    approval_payload["option_label"] = cleaned_option
+            payload_wrap["approval"] = approval_payload
             approval_state = state
 
         if watchdog is not None:
@@ -591,8 +625,20 @@ class UnifiedInboxStore:
         folder_name: str = "Approvals",
         tier: str = "active",
         hold_seconds: float = DEFAULT_HOLD_SECONDS,
+        review_url: str | None = None,
         item_id: str | None = None,
     ) -> dict[str, Any]:
+        approval_data: dict[str, Any] = {
+            "recipient": recipient,
+            "channel": channel,
+            "draft_text": draft_text,
+            "context_summary": context_summary,
+            "hold_seconds": hold_seconds,
+            "send_action": send_action,
+            "state": "pending",
+        }
+        if review_url is not None:
+            approval_data["review_url"] = review_url
         return self.upsert_item(
             profile,
             item_id=item_id,
@@ -603,15 +649,7 @@ class UnifiedInboxStore:
             title=title or f"Send {channel} to {recipient}",
             subtitle=subtitle if subtitle is not None else context_summary,
             tier=tier,
-            approval={
-                "recipient": recipient,
-                "channel": channel,
-                "draft_text": draft_text,
-                "context_summary": context_summary,
-                "hold_seconds": hold_seconds,
-                "send_action": send_action,
-                "state": "pending",
-            },
+            approval=approval_data,
         )
 
     # ── Watchdog State + Auto-Resolution + Watchdog-of-Watchdogs ───────────
@@ -1054,6 +1092,8 @@ class UnifiedInboxStore:
         item_id: str,
         *,
         hold_seconds: float | None = None,
+        edited_draft: str | None = None,
+        option_label: str | None = None,
     ) -> dict[str, Any]:
         """Approve a draft: enter 5s send-hold, mark done=True, and return undo_token."""
         profile = _validate_profile(profile)
@@ -1062,6 +1102,18 @@ class UnifiedInboxStore:
             hold_seconds = _finite_number(hold_seconds, "hold_seconds")
             if hold_seconds < 0 or hold_seconds > MAX_HOLD_SECONDS:
                 raise UnifiedInboxError("hold_seconds out of bounds")
+
+        cleaned_edited_draft: str | None = None
+        if edited_draft is not None:
+            cleaned = _validate_text(edited_draft, "edited_draft", allow_empty=True).strip()
+            if cleaned:
+                cleaned_edited_draft = cleaned
+
+        cleaned_option_label: str | None = None
+        if option_label is not None:
+            cleaned_opt = _validate_text(option_label, "option_label", allow_empty=True, max_len=200).strip()
+            if cleaned_opt:
+                cleaned_option_label = cleaned_opt
 
         now = float(self.clock())
         with self.connection() as db:
@@ -1080,6 +1132,8 @@ class UnifiedInboxStore:
                 raise UnifiedInboxConflict("Approval is already in send-hold")
             if state == "sent":
                 raise UnifiedInboxConflict("Approval has already been sent")
+            if state == "approved":
+                raise UnifiedInboxConflict("Approval has already been approved")
             if state == "dismissed":
                 raise UnifiedInboxConflict("Approval was dismissed")
             if state not in ("pending", "undone"):
@@ -1090,6 +1144,10 @@ class UnifiedInboxStore:
             )
             undo_token = secrets.token_urlsafe(24)
             hold_until = now + effective_hold
+            if cleaned_edited_draft is not None:
+                approval["edited_draft"] = cleaned_edited_draft
+            if cleaned_option_label is not None:
+                approval["option_label"] = cleaned_option_label
             approval["hold_seconds"] = effective_hold
             approval["state"] = "holding"
             payload["approval"] = approval
@@ -1132,7 +1190,6 @@ class UnifiedInboxStore:
             raise UnifiedInboxError("undo_token required")
 
         now = float(self.clock())
-        self._cancel_timer(profile, item_id)
         with self.connection() as db:
             row = db.execute(
                 "SELECT * FROM inbox_items WHERE profile=? AND id=?",
@@ -1174,6 +1231,9 @@ class UnifiedInboxStore:
             ).fetchone()
             item = self._row_to_item(updated, now=now)
 
+        # Cancel hold timer only after undo has been validated and committed so a wrong or
+        # expired undo attempt never strands an active hold item.
+        self._cancel_timer(profile, item_id)
         _notify_inbox_change(profile)
         return {"ok": True, "undone": True, "state": "pending", "item": item}
 
@@ -1200,19 +1260,23 @@ class UnifiedInboxStore:
                 return None
             payload = _json_loads(row["payload_json"]) or {}
             approval = dict(payload.get("approval") or {})
-            approval["state"] = "sent"
+            # Transition atomically to "approved" first; only promote to "sent" if a real
+            # dispatch callback is registered and succeeds.
+            approval["state"] = "approved"
             approval.pop("undo_token", None)
             approval.pop("hold_until", None)
             payload["approval"] = approval
-            db.execute(
+            cur = db.execute(
                 """
                 UPDATE inbox_items
                 SET done=1, unread=0, updated_at=?, payload_json=?,
-                    approval_state='sent', undo_token=NULL, hold_until=NULL
+                    approval_state='approved', undo_token=NULL, hold_until=NULL, dispatch_error=NULL
                 WHERE profile=? AND id=? AND approval_state='holding'
                 """,
                 (now, _json_dumps(payload), profile, item_id),
             )
+            if cur.rowcount != 1:
+                return None
             updated = db.execute(
                 "SELECT * FROM inbox_items WHERE profile=? AND id=?",
                 (profile, item_id),
@@ -1230,6 +1294,38 @@ class UnifiedInboxStore:
                         "UPDATE inbox_items SET dispatch_error=? WHERE profile=? AND id=?",
                         (type(exc).__name__, profile, item_id),
                     )
+                    updated = db.execute(
+                        "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                        (profile, item_id),
+                    ).fetchone()
+                    if updated is not None:
+                        claimed_item = self._row_to_item(updated, now=float(self.clock()))
+            else:
+                sent_at = float(self.clock())
+                with self.connection() as db:
+                    row2 = db.execute(
+                        "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                        (profile, item_id),
+                    ).fetchone()
+                    if row2 is not None and row2["approval_state"] == "approved":
+                        payload2 = _json_loads(row2["payload_json"]) or {}
+                        approval2 = dict(payload2.get("approval") or {})
+                        approval2["state"] = "sent"
+                        payload2["approval"] = approval2
+                        db.execute(
+                            """
+                            UPDATE inbox_items
+                            SET updated_at=?, payload_json=?, approval_state='sent', dispatch_error=NULL
+                            WHERE profile=? AND id=? AND approval_state='approved'
+                            """,
+                            (sent_at, _json_dumps(payload2), profile, item_id),
+                        )
+                        updated2 = db.execute(
+                            "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                            (profile, item_id),
+                        ).fetchone()
+                        if updated2 is not None:
+                            claimed_item = self._row_to_item(updated2, now=sent_at)
         if claimed_item is not None:
             _notify_inbox_change(profile)
         return claimed_item
@@ -1299,7 +1395,7 @@ class UnifiedInboxStore:
         if row["kind"] == "approve":
             # Strictly clear without sending; cancel any in-flight hold if present.
             approval = dict(payload.get("approval") or {})
-            if approval_state != "sent":
+            if approval_state not in ("sent", "approved"):
                 approval["state"] = "dismissed"
                 approval.pop("undo_token", None)
                 approval.pop("hold_until", None)
@@ -1477,6 +1573,251 @@ class UnifiedInboxStore:
         _notify_inbox_change(profile)
         return {"ok": True, "item_id": item_id, "unread": not read, "item": item}
 
+    def reply_item(
+        self,
+        profile: str,
+        item_id: str,
+        text: str,
+        *,
+        state_db_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Record a reply on a Cron Inbox or native item and mark it read & done.
+
+        Never writes to the owning profile's ``state.db`` (read-only safety) and never
+        requires an active gateway socket.
+        """
+        profile = _validate_profile(profile)
+        item_id = _validate_id(item_id, "item_id")
+        if not isinstance(text, str) or "\x00" in text:
+            raise UnifiedInboxError("Invalid reply text")
+        cleaned_text = text.strip()
+        if not cleaned_text:
+            raise UnifiedInboxError("Reply text required")
+        if len(cleaned_text) > MAX_REPLY_TEXT_LEN:
+            raise UnifiedInboxError(f"Reply text exceeds {MAX_REPLY_TEXT_LEN} characters")
+
+        now = float(self.clock())
+        if item_id.startswith(CRON_ITEM_PREFIX):
+            session_id = item_id[len(CRON_ITEM_PREFIX):]
+            if not session_id:
+                raise UnifiedInboxNotFound("Cron session item not found")
+            existing_cron = next(
+                (it for it in self.project_cron_inbox(profile, state_db_path=state_db_path) if it["id"] == item_id),
+                None,
+            )
+            if existing_cron is None:
+                raise UnifiedInboxNotFound(f"Inbox item not found: {item_id}")
+            with self.connection() as db:
+                db.execute(
+                    """
+                    INSERT INTO cron_overlays(
+                        profile, session_id, done, unread, snoozed_until, updated_at, reply_text, replied_at
+                    )
+                    VALUES (?, ?, 1, 0, NULL, ?, ?, ?)
+                    ON CONFLICT(profile, session_id) DO UPDATE SET
+                        done=1,
+                        unread=0,
+                        snoozed_until=NULL,
+                        updated_at=excluded.updated_at,
+                        reply_text=excluded.reply_text,
+                        replied_at=excluded.replied_at
+                    """,
+                    (profile, session_id, now, cleaned_text, now),
+                )
+            item = self.get_item(profile, item_id, state_db_path=state_db_path)
+            _notify_inbox_change(profile)
+            return {
+                "ok": True,
+                "item_id": item_id,
+                "session_id": session_id,
+                "text": cleaned_text,
+                "state": "replied",
+                "item": item,
+            }
+
+        session_id: str | None = None
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                (profile, item_id),
+            ).fetchone()
+            if row is None:
+                raise UnifiedInboxNotFound(f"Inbox item not found: {item_id}")
+            payload = _json_loads(row["payload_json"])
+            if not isinstance(payload, dict):
+                payload = {}
+            scheduled = payload.get("scheduled")
+            if isinstance(scheduled, dict) and isinstance(scheduled.get("session_id"), str) and scheduled["session_id"].strip():
+                session_id = scheduled["session_id"].strip()
+            elif isinstance(payload.get("session_id"), str) and payload["session_id"].strip():
+                session_id = payload["session_id"].strip()
+
+            reply_entry: dict[str, Any] = {
+                "text": cleaned_text,
+                "replied_at": now,
+                "state": "replied",
+            }
+            if session_id:
+                reply_entry["session_id"] = session_id
+            replies = payload.get("replies")
+            history = list(replies) if isinstance(replies, list) else []
+            history.append(reply_entry)
+            payload["reply"] = reply_entry
+            payload["replies"] = history[-20:]
+
+            db.execute(
+                """
+                UPDATE inbox_items
+                SET done=1, unread=0, snoozed_until=NULL, updated_at=?, payload_json=?
+                WHERE profile=? AND id=?
+                """,
+                (now, _json_dumps(payload), profile, item_id),
+            )
+            updated = db.execute(
+                "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                (profile, item_id),
+            ).fetchone()
+            summary = self._compute_systems_summary(db, profile) if row["source"] == "watchdog" else None
+            item = self._row_to_item(updated, summary=summary, now=now)
+
+        _notify_inbox_change(profile)
+        result: dict[str, Any] = {
+            "ok": True,
+            "item_id": item_id,
+            "text": cleaned_text,
+            "state": "replied",
+            "item": item,
+        }
+        if session_id:
+            result["session_id"] = session_id
+        return result
+
+    def fix_item(
+        self,
+        profile: str,
+        item_id: str,
+        action: str | None = None,
+        *,
+        collector_script: Path | str | None = None,
+        collector_timeout: float = DEFAULT_WATCHDOG_COLLECTOR_TIMEOUT,
+    ) -> dict[str, Any]:
+        """Execute a safe fix action or return an honest handoff for a watchdog/fix item.
+
+        For ``rerun`` on a known watchdog item, runs the watchdog collector script if present
+        (with a bounded timeout) and re-reads actual watchdog status without ever faking
+        resolution. For ``sign_in``, ``free_up``, ``open_thread``, or custom actions, returns
+        ``resolved=False`` with ``handoff="open_thread"``.
+        """
+        profile = _validate_profile(profile)
+        item_id = _validate_id(item_id, "item_id")
+        now = float(self.clock())
+
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                (profile, item_id),
+            ).fetchone()
+            if row is None:
+                raise UnifiedInboxNotFound(f"Inbox item not found: {item_id}")
+            payload = _json_loads(row["payload_json"])
+            if not isinstance(payload, dict):
+                payload = {}
+            watchdog_payload = payload.get("watchdog") if isinstance(payload.get("watchdog"), dict) else None
+            check_id: str | None = None
+            if watchdog_payload and isinstance(watchdog_payload.get("check_id"), str) and watchdog_payload["check_id"].strip():
+                check_id = watchdog_payload["check_id"].strip()
+            elif item_id.startswith(WATCHDOG_ITEM_PREFIX):
+                candidate = item_id[len(WATCHDOG_ITEM_PREFIX):].strip()
+                if candidate:
+                    check_id = candidate
+
+            if action is not None:
+                effective_action = _validate_text(action, "action", allow_empty=False, max_len=200)
+            elif watchdog_payload and isinstance(watchdog_payload.get("fix_action"), str) and watchdog_payload["fix_action"].strip():
+                effective_action = _validate_text(watchdog_payload["fix_action"], "action", allow_empty=False, max_len=200)
+            else:
+                raise UnifiedInboxError("action required")
+
+            wd_row = (
+                db.execute(
+                    "SELECT * FROM watchdog_checks WHERE profile=? AND check_id=?",
+                    (profile, check_id),
+                ).fetchone()
+                if check_id is not None
+                else None
+            )
+            is_known_watchdog = bool(wd_row is not None or watchdog_payload is not None or row["source"] == "watchdog")
+            summary = self._compute_systems_summary(db, profile)
+            current_item = self._row_to_item(row, summary=summary if is_known_watchdog else None, now=now)
+
+        if effective_action == "rerun" and is_known_watchdog:
+            script_path = Path(collector_script) if collector_script is not None else WATCHDOG_COLLECTOR_PATH
+            collector_ran = False
+            if script_path.is_file():
+                try:
+                    subprocess.run(
+                        [sys.executable, str(script_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=collector_timeout,
+                        check=False,
+                    )
+                    collector_ran = True
+                except (subprocess.TimeoutExpired, OSError) as exc:
+                    logger.warning("Watchdog collector rerun failed for %s/%s: %s", profile, item_id, type(exc).__name__)
+
+            after_now = float(self.clock())
+            with self.connection() as db:
+                updated_summary = self._compute_systems_summary(db, profile)
+                updated_wd = (
+                    db.execute(
+                        "SELECT ok FROM watchdog_checks WHERE profile=? AND check_id=?",
+                        (profile, check_id),
+                    ).fetchone()
+                    if check_id is not None
+                    else None
+                )
+                updated_row = db.execute(
+                    "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                    (profile, item_id),
+                ).fetchone()
+                updated_item = (
+                    self._row_to_item(updated_row, summary=updated_summary, now=after_now)
+                    if updated_row is not None
+                    else None
+                )
+
+            if updated_wd is not None:
+                resolved = bool(updated_wd["ok"])
+            elif updated_item is not None:
+                wd_after = updated_item.get("watchdog") if isinstance(updated_item.get("watchdog"), dict) else {}
+                resolved = bool(updated_item["done"] or wd_after.get("status") == "resolved")
+            else:
+                resolved = False
+
+            if collector_ran:
+                _notify_inbox_change(profile)
+
+            return {
+                "ok": True,
+                "item_id": item_id,
+                "action": effective_action,
+                "resolved": resolved,
+                "collector_ran": collector_ran,
+                "systems_summary": updated_summary,
+                "item": updated_item,
+            }
+
+        return {
+            "ok": True,
+            "item_id": item_id,
+            "action": effective_action,
+            "resolved": False,
+            "handoff": "open_thread",
+            "systems_summary": summary,
+            "item": current_item,
+        }
+
     def get_item(self, profile: str, item_id: str, *, state_db_path: Path | str | None = None) -> dict[str, Any] | None:
         profile = _validate_profile(profile)
         item_id = _validate_id(item_id, "item_id")
@@ -1548,7 +1889,8 @@ class UnifiedInboxStore:
         overlays: dict[str, sqlite3.Row] = {}
         with self.connection() as inbox_db:
             for ov in inbox_db.execute(
-                "SELECT session_id, done, unread, snoozed_until, updated_at FROM cron_overlays WHERE profile=?",
+                "SELECT session_id, done, unread, snoozed_until, updated_at, reply_text, replied_at "
+                "FROM cron_overlays WHERE profile=?",
                 (profile,),
             ).fetchall():
                 overlays[ov["session_id"]] = ov
@@ -1619,6 +1961,7 @@ class UnifiedInboxStore:
             updated_at = max(delivered_at, started_at, ended_at or 0.0)
 
             ov = overlays.get(session_id)
+            reply_info: dict[str, Any] | None = None
             if ov is not None:
                 if ov["done"] is not None:
                     done = bool(ov["done"])
@@ -1627,6 +1970,13 @@ class UnifiedInboxStore:
                 if ov["snoozed_until"] is not None and float(ov["snoozed_until"]) > now:
                     snoozed_until = float(ov["snoozed_until"])
                 updated_at = max(updated_at, float(ov["updated_at"]))
+                if ov["reply_text"]:
+                    reply_info = {
+                        "text": ov["reply_text"],
+                        "replied_at": float(ov["replied_at"]) if ov["replied_at"] is not None else float(ov["updated_at"]),
+                        "state": "replied",
+                        "session_id": session_id,
+                    }
 
             raw_replies = marker.get("quick_replies")
             if isinstance(raw_replies, list) and all(isinstance(r, str) and r.strip() for r in raw_replies):
@@ -1634,32 +1984,33 @@ class UnifiedInboxStore:
             else:
                 quick_replies = list(DEFAULT_QUICK_REPLIES)
 
-            items.append(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "id": f"{CRON_ITEM_PREFIX}{session_id}",
-                    "kind": "scheduled",
-                    "source": "cron",
-                    "folder_key": "scheduled",
-                    "folder_name": "Scheduled",
-                    "title": job_name,
-                    "subtitle": preview,
-                    "tier": "active",
-                    "created_at": started_at or delivered_at,
-                    "updated_at": updated_at,
-                    "unread": unread,
-                    "done": done,
-                    "snoozed_until": snoozed_until,
-                    "scheduled": {
-                        "session_id": session_id,
-                        "job_id": job_id,
-                        "job_name": job_name,
-                        "result_summary": preview,
-                        "quick_replies": quick_replies,
-                        "can_continue_in_place": not running,
-                    },
-                }
-            )
+            projected_item: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "id": f"{CRON_ITEM_PREFIX}{session_id}",
+                "kind": "scheduled",
+                "source": "cron",
+                "folder_key": "scheduled",
+                "folder_name": "Scheduled",
+                "title": job_name,
+                "subtitle": preview,
+                "tier": "active",
+                "created_at": started_at or delivered_at,
+                "updated_at": updated_at,
+                "unread": unread,
+                "done": done,
+                "snoozed_until": snoozed_until,
+                "scheduled": {
+                    "session_id": session_id,
+                    "job_id": job_id,
+                    "job_name": job_name,
+                    "result_summary": preview,
+                    "quick_replies": quick_replies,
+                    "can_continue_in_place": not running,
+                },
+            }
+            if reply_info is not None:
+                projected_item["reply"] = reply_info
+            items.append(projected_item)
         return items
 
     # ── Unified Inbox Projection ───────────────────────────────────────────
@@ -1802,9 +2153,48 @@ def approve_item(
     profile: str | None = None,
     store: UnifiedInboxStore | None = None,
     hold_seconds: float | None = None,
+    edited_draft: str | None = None,
+    option_label: str | None = None,
 ) -> dict[str, Any]:
     s, p = _resolve_store_and_profile(store, profile)
-    return s.approve_item(p, item_id, hold_seconds=hold_seconds)
+    return s.approve_item(
+        p,
+        item_id,
+        hold_seconds=hold_seconds,
+        edited_draft=edited_draft,
+        option_label=option_label,
+    )
+
+
+def reply_item(
+    item_id: str,
+    text: str,
+    *,
+    profile: str | None = None,
+    store: UnifiedInboxStore | None = None,
+    state_db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    s, p = _resolve_store_and_profile(store, profile)
+    return s.reply_item(p, item_id, text, state_db_path=state_db_path)
+
+
+def fix_item(
+    item_id: str,
+    action: str | None = None,
+    *,
+    profile: str | None = None,
+    store: UnifiedInboxStore | None = None,
+    collector_script: Path | str | None = None,
+    collector_timeout: float = DEFAULT_WATCHDOG_COLLECTOR_TIMEOUT,
+) -> dict[str, Any]:
+    s, p = _resolve_store_and_profile(store, profile)
+    return s.fix_item(
+        p,
+        item_id,
+        action,
+        collector_script=collector_script,
+        collector_timeout=collector_timeout,
+    )
 
 
 def undo_approve(

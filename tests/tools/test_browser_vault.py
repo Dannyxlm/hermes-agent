@@ -1637,7 +1637,7 @@ class TestBrowserVaultTools:
                  patch.object(browser_vault_tool, "_focus_bound_origin", return_value=None), \
                  patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
                  patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret), \
-                 patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+                 patch("approval.prompt.request_elicitation_consent", side_effect=consent):
                 return browser_vault_tool.browser_vault_fill("op:crd")
 
         try:

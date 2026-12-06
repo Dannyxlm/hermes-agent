@@ -486,7 +486,7 @@ def _focus_bound_origin(task_id: str, origins: str | tuple[str, ...], kind: str)
 def _focus_driven_tab(task_id: str) -> None:
     """Point the supervisor at the tab the agent last drove (no-op when none is known), so a refusal names the
     page the agent is actually on rather than whichever tab the supervisor happened to attach to first."""
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     if SUPERVISOR_REGISTRY.driven_tab(task_id)[1]:
         _focus_bound_origin(task_id, "", "")
 
