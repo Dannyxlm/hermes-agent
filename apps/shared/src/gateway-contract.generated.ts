@@ -7051,7 +7051,7 @@ export interface CanonicalPendingAdmission {
   steering?: boolean | null
   client?: CanonicalClientLabel | null
   automation?: boolean | null
-  display_kind?: 'hidden' | null
+  display_kind?: 'hidden' | 'internal_notification' | null
 }
 export interface CanonicalPendingPrompt {
   kind: 'approval' | 'clarify'

@@ -601,6 +601,8 @@ def unified_inbox_approve(body: dict = Depends(payload)):
             profile,
             body.get('item_id'),
             hold_seconds=body.get('hold_seconds'),
+            edited_draft=body.get('edited_draft'),
+            option_label=body.get('option_label'),
         )
 
     return unified_guarded(run)
@@ -652,6 +654,32 @@ def unified_inbox_snooze(body: dict = Depends(payload)):
             body.get('item_id'),
             snoozed_until=body.get('snoozed_until'),
             snooze_seconds=body.get('snooze_seconds'),
+        )
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/reply')
+def unified_inbox_reply(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        return unified_inbox_store().reply_item(
+            profile,
+            body.get('item_id'),
+            body.get('text'),
+        )
+
+    return unified_guarded(run)
+
+
+@router.post('/unified-inbox/fix')
+def unified_inbox_fix(body: dict = Depends(payload)):
+    def run():
+        profile = unified_inbox_profile(body.get('profile'))
+        return unified_inbox_store().fix_item(
+            profile,
+            body.get('item_id'),
+            body.get('action'),
         )
 
     return unified_guarded(run)

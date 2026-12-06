@@ -111,8 +111,9 @@ class CanonicalPendingAdmission(AdmissionStatus):
     # owner that predates them.
     client: CanonicalClientLabel | None = None
     automation: bool | None = None
-    #: ``hidden``: model-facing text (a widget intent, a goal control) no client shows as a user bubble.
-    display_kind: Literal['hidden'] | None = None
+    #: ``hidden``: model-facing text (a widget intent, a goal control) no client shows as a user bubble;
+    #: ``internal_notification``: server-internal pending thread wake.
+    display_kind: Literal['hidden', 'internal_notification'] | None = None
 
 
 class CanonicalPendingPrompt(Result):
