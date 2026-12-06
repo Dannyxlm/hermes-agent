@@ -422,6 +422,43 @@ async def test_a_served_profiles_bot_chat_takes_every_dm_with_no_client_attached
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('profile', ['primary', 'secondary'])
+@pytest.mark.parametrize('matches_owner', [True, False], ids=['same-owner', 'foreign-origin'])
+async def test_watch_match_uses_the_registered_local_source_after_a_routing_reload(gateway, profile, matches_owner):
+    from gateway.session_authorities import owner_scope
+
+    authority = getattr(gateway, profile)
+    sid = gateway.create(authority, gateway.connect(authority), 'watch-reload', 'tui').session_id
+    store = gateway.runner.session_store
+    live = authority.sessions[sid]
+    # A reload deserializes the persisted route while the local authority still owns the
+    # original source object. Keep the real receipt, route, and adapter admission checks.
+    with owner_scope(authority), store._lock:
+        store._save()
+        store._routing_db_loaded = False
+        store._routing_fallback_baseline = store._entries_as_dicts()
+        store._reconcile_recovered_routing_locked()
+        assert store._routing_db_loaded
+        restored = store._entries[live.route].origin
+    assert restored is not live.source and restored.to_dict() == live.source.to_dict()
+    if not matches_owner:
+        restored.user_id = 'uid:9999'
+
+    match = gateway.process_event(authority, sid, 'watch_match', event_id='match-reload', pattern='READY')
+    pending = await gateway.drain(match)
+    if not matches_owner:
+        assert pending == [match]
+        assert not gateway.rows(authority, sid)
+        assert not gateway.turns
+        return
+    assert pending == [], 'a valid local notice must not be refused and requeued'
+    await gateway.settled(authority, sid, 1)
+    [row] = gateway.rows(authority, sid)
+    assert row.payload['local_automation_v1']['owner'] == sid
+    assert not gateway.turns  # no viewer: retain a note, not a new turn
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('origin', ['created', 'legacy'])
 async def test_a_served_profiles_desktop_session_admits_its_own_process_notices(gateway, origin):
     secondary = gateway.secondary
