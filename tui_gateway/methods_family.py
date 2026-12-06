@@ -36,7 +36,7 @@ def _family_live(profiles, unavailable):
     with _sessions_lock:
         sessions = tuple(_sessions.items())
     stoppable_helpers, process_keys = set(), set()
-    registry = sys.modules.get("tools.delegate_tool_registry")
+    registry = sys.modules.get("agent.subagents.registry")
     for runtime_id, session in sessions:
         try:
             transport, owner = _current_session_steer_authority(runtime_id)

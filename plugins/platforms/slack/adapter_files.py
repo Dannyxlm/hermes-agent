@@ -37,7 +37,7 @@ async def _download_slack_file_bytes(
     ``is_safe_url`` AND the Slack-CDN allowlist (token exfiltration); redirects are
     re-validated; an HTML body (sign-in page) is rejected so bogus bytes are never cached."""
     import httpx
-    from tools.url_safety import (
+    from utils.url_safety import (
         create_ssrf_safe_async_client, is_safe_url, redirect_target_from_response,
     )
     if not is_safe_url(url):

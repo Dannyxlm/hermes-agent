@@ -230,7 +230,7 @@ def peak_volume_db(audio: Path, ffmpeg: str) -> Optional[float]:
 
 
 def default_transcriber(audio_path: str) -> dict:
-    from tools.transcription_tools import transcribe_audio
+    from speech.transcription.transcriber import transcribe_audio
     return transcribe_audio(audio_path, source="video_evidence")
 
 

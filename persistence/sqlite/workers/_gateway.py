@@ -263,7 +263,7 @@ def _complete(holder, conn, session_id, payload, *, execution_id):
     _number(event.get('completed_at'))
     if row['state'] != 'running':
         raise AuthorityRefusal('admission_conflict')
-    from tools.async_delegation import merge_completion_children
+    from agent.subagents.background import merge_completion_children
     event, result = dict(event), dict(payload['result'])
     merge_completion_children(event, result, json.loads(row['task_json'] or '{}'),
                               json.loads(row['result_json'] or '{}'))

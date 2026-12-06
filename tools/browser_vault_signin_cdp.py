@@ -12,7 +12,7 @@ DESKTOP_CDP = 'http://127.0.0.1:9225'
 
 
 def published_target(task_id: str, origin: str) -> str:
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     from agent.vault_store import normalize_origin
 
     captured = SUPERVISOR_REGISTRY.capture(task_id)
@@ -53,7 +53,7 @@ class SigninPage:
 
 @contextmanager
 def signin_page(target_id: str, origin: str):
-    from tools.browser_session_cdp import resolve_cdp_override
+    from browser.session_cdp import resolve_cdp_override
     from websockets.sync.client import connect
     from agent.proxy_bypass import loopback_connect_kwargs
     from agent.vault_store import normalize_origin

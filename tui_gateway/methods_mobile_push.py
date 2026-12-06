@@ -447,7 +447,7 @@ def _mobile_push_step(payload):
 def _mobile_push_agent_count(session):
     """Delegated agents this chat is waiting on, from the in-process registry (counts only)."""
     try:
-        from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+        from agent.subagents.registry import _active_subagents, _active_subagents_lock
         home = str(Path(session.get("profile_home") or _hermes_home).resolve())
         owners = {session.get("session_key"), getattr(session.get("agent"), "session_id", None)} - {None, ""}
         with _active_subagents_lock:

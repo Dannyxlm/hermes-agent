@@ -55,5 +55,5 @@ def recording(env: dict, task_id: Optional[str]) -> Iterator[None]:
         with contextlib.suppress(OSError):
             os.unlink(path)
         if url and target_id:
-            from tools.browser_supervisor import SUPERVISOR_REGISTRY
+            from browser.supervisor import SUPERVISOR_REGISTRY
             SUPERVISOR_REGISTRY.note_page(task_id or "default", url, target_id)

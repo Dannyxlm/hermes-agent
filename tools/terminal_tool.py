@@ -412,7 +412,7 @@ def register_container_alias(
         _container_aliases[child_task_id] = str(parent_task_id or "default")
     if inherit_shell_state:
         with _quiet("Child environment seed failed"):
-            from tools.approval import get_current_session_key
+            from approval.gate import get_current_session_key
             from tools.terminal_tool_session_env import capture_session_environment, seed_session_environment
 
             session_key = get_current_session_key(default="") or (parent_task_id or "")

@@ -94,6 +94,7 @@ MOVES: dict[str, str] = {
     "tools.mcp_tool_common": "tools.mcp.common",
     "tools.mcp_tool_config": "tools.mcp.config",
     "tools.mcp_tool_handlers": "tools.mcp.handlers",
+    "tools.mcp_tool_lifecycle": "tools.mcp.lifecycle",
     "tools.mcp_tool_schema": "tools.mcp.schema",
     "tools.mcp_tool_scope": "tools.mcp.scope",
     "tools.send_message_targets": "gateway.outbound.targets",

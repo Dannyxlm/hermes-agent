@@ -6,7 +6,7 @@ import sys
 def resident_signals(homes, *, can_stop_helper=lambda agent: False, can_stop_process=lambda process: False):
     by_home = {str(Path(home).resolve()): profile for profile, home in homes.items()}
     signals = {}
-    module = sys.modules.get("tools.delegate_tool_registry")
+    module = sys.modules.get("agent.subagents.registry")
     if module is not None:
         with module._active_subagents_lock:
             records = [dict(r) for r in module._active_subagents.values()]
@@ -18,7 +18,7 @@ def resident_signals(homes, *, can_stop_helper=lambda agent: False, can_stop_pro
             if profile and sid:
                 signals[(profile, sid)] = {"running": record.get("status") in {"running", "queued", "starting"},
                                            "can_stop": can_stop_helper(agent), "backend_ref": record.get("subagent_id")}
-    module = sys.modules.get("tools.process_registry")
+    module = sys.modules.get("terminal_backends.process_registry")
     if module is not None:
         registry = module.process_registry
         with registry._lock:

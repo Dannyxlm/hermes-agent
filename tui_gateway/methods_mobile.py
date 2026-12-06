@@ -320,7 +320,7 @@ def _mobile_history_page(db, tip_id, chain, params):
 
 
 def _mobile_approvals(session, requests=()):
-    from tools.approval import list_gateway_approvals
+    from approval.gate import list_gateway_approvals
     from tui_gateway import server_requests
     local = {req["id"]: req for sid, record in list(_sessions.items()) if record is session
              for req in server_requests.open_requests(sid) if req["method"] == "approval"}

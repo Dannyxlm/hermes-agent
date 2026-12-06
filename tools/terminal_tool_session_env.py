@@ -54,7 +54,7 @@ def _local_snapshot(env, key: str) -> str:
 @contextmanager
 def session_environment(env, key: str):
     """Bind a snapshot for local terminal execution only; remote backends unchanged."""
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     if not isinstance(env, LocalEnvironment) or not env._snapshot_ready:
         yield
@@ -96,7 +96,7 @@ def _read_seed(path: str, handoff) -> _SnapshotSeed:
 def capture_session_environment(task_id, session_key="") -> _SnapshotSeed | None:
     """Read the parent's last atomic publication, without creating an environment."""
     from tools import terminal_tool as tt
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     with tt._env_lock:
         env = tt._active_environments.get(tt._resolve_container_task_id(task_id))

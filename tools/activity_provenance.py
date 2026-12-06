@@ -48,7 +48,7 @@ def incomplete_subagent_scopes():
     a legacy record without that Context cannot certify any profile empty. The
     existing async registry owns cancellation/failure cleanup.
     """
-    from tools.async_delegation import _records, _records_lock, _LIVE_STATES
+    from agent.subagents.background import _records, _records_lock, _LIVE_STATES
 
     with _delegate_calls_lock:
         owners = [dict(owner) for owner in _delegate_calls.values()]

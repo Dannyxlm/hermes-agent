@@ -12,7 +12,7 @@ import json
 import re
 from typing import Any
 
-from tools.mcp_tool_common import _sanitize_error
+from tools.mcp.common import _sanitize_error
 
 GENERIC_ERROR = "MCP tool returned an error"
 _CODE = re.compile(r"[a-z][a-z_]{0,79}\Z")

@@ -542,7 +542,7 @@ _real_profile_scope_lock = threading.RLock()
 def _real_profile_scope() -> tuple[Optional[dict], Optional[str]]:
     from hermes_cli.browser_connect import (
         _resolve_source_profile, detect_default_chromium, real_profile_copy_dir, real_profile_data_dir)
-    from tools.browser_session_real_profile import _unsupported_reason
+    from browser.session_real_profile import _unsupported_reason
     import hashlib
 
     browser = detect_default_chromium()
@@ -564,10 +564,10 @@ def _real_profile_scope() -> tuple[Optional[dict], Optional[str]]:
 
 def _revoke_real_profile_for_current_home(*, delete_snapshots: bool = True) -> None:
     """Forget only this home's copy-browser, cached sessions, supervisors and harness daemons."""
-    from tools import browser_session as bs
-    from tools.browser_session_lifecycle import cleanup_single_session
-    from tools.browser_session_real_profile import _consent_revoked, terminate_real_profile_browser
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser import session as bs
+    from browser.session_lifecycle import cleanup_single_session
+    from browser.session_real_profile import _consent_revoked, terminate_real_profile_browser
+    from browser.supervisor import SUPERVISOR_REGISTRY
 
     home = hermes_home_key()
     with _real_profile_scope_lock:
@@ -593,8 +593,8 @@ def _revoke_real_profile_for_current_home(*, delete_snapshots: bool = True) -> N
 
 def _check_real_profile_scope() -> Optional[str]:
     """Reconcile consent/source identity before a cached session or supervisor can be reused."""
-    from tools.browser_launcher import get_browser
-    from tools.browser_session_real_profile import real_profile_key
+    from browser.launcher import get_browser
+    from browser.session_real_profile import real_profile_key
 
     with _real_profile_scope_lock:
         if not _real_profile_consented():
@@ -1128,7 +1128,7 @@ def _reconnect_desktop_harness(cmd, env, task_id, epoch):
     if epoch is None:
         return
     from tools.desktop_admission import DesktopInputDenied, assert_agent_admitted
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
 
     key = (_served_profile_tag(), env.get("BU_NAME", "default"))
     with _driven_daemons_lock:
@@ -1193,8 +1193,8 @@ def _take_real_profile_note(route_key: str) -> dict:
 def _remember_real_profile_task(env, task_id):
     """Attribute a task only when its resolved endpoint is the running real-profile browser."""
     if _has_cdp_env(env) and hermes_home_key() in _real_profile_scopes:
-        from tools.browser_launcher import get_browser
-        from tools.browser_session_real_profile import real_profile_key
+        from browser.launcher import get_browser
+        from browser.session_real_profile import real_profile_key
         running = get_browser(real_profile_key())
         if running is not None and (env.get("BU_CDP_WS") or env.get("BU_CDP_URL")) == running.cdp_url:
             _real_profile_task_homes[task_id or "default"] = hermes_home_key()

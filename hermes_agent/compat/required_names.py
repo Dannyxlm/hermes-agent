@@ -201,7 +201,11 @@ REQUIRED_NAMES: dict[str, str] = {
     # A TUI, CLI or ACP process that outlives the update imports this lazily on the first turn of each agent
     # it builds, when it restores the session's saved tool list.
     "tools.mcp_tool_agent": "module",  # v0.21.6..v0.23.5: agent/conversation_loop.py:772@v0.23.5
+    "tools.mcp_tool": "module",  # CloudSeed managed Kajabi bridge (kajabi_official.py)
+    "tools.mcp_tool_config": "module",  # CloudSeed managed Kajabi bridge (kajabi_official.py)
     "tools.mcp_tool_discovery": "module",  # v0.21.6..v0.23.5: acp_adapter/server.py:477@v0.23.5
+    "tools.mcp_tool_lifecycle": "module",  # CloudSeed managed Kajabi bridge (kajabi_official.py)
+    "tools.mcp_tool_schema": "module",  # CloudSeed managed Kajabi bridge (kajabi_official.py)
     # A process that outlives the update imports this lazily on its next skill_view or V4A patch call. On
     # v0.21.6..v0.23.1 utils is one file, so this file cannot reach utils.path_safety there.
     "tools.path_security": "module",  # v0.21.6..v0.23.5: tools/skills_tool.py:107@v0.23.5
