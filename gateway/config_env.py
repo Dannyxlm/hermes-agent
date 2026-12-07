@@ -113,7 +113,7 @@ def _enable_from_env(
         # mirrors those two at /p/<profile>/ (#100397). The credential still lands in ``extra`` for it.
         # Every other inbound-port platform IS enabled for a secondary: it runs in shared-listener mode.
         platform_config.enabled = True
-    elif warn:
+    elif warn and not is_truthy_value(extra.get("silence_env_warning")):
         _warn_explicit_disable_beats_env(platform)
     return platform_config
 

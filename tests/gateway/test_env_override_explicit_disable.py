@@ -163,3 +163,19 @@ def test_no_warning_when_disabled_and_no_env_credentials(tmp_path, monkeypatch, 
 
     assert config.platforms[Platform.MATTERMOST].enabled is False
     assert not [r for r in caplog.records if "explicitly disabled" in r.getMessage()]
+
+
+@pytest.mark.usefixtures("_fresh_warn_dedup")
+def test_silence_env_warning_suppresses_explicit_disable_warning(tmp_path, monkeypatch, caplog):
+    """platforms.<x>.silence_env_warning: true keeps the platform disabled silently even with env creds."""
+    hermes_home = _isolate(monkeypatch, tmp_path, CRED_ENV["sms"])
+    (hermes_home / "config.yaml").write_text(
+        "platforms:\n  sms:\n    enabled: false\n    silence_env_warning: true\n",
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="gateway.config"):
+        config = load_gateway_config()
+
+    assert config.platforms[Platform.SMS].enabled is False
+    assert not [r for r in caplog.records if "explicitly disabled" in r.getMessage()]
