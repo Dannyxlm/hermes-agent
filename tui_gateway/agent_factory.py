@@ -520,11 +520,15 @@ def _tool_lifecycle_required_for_ui(name: str) -> bool:
     `isFileEditTool` in apps/desktop/src/lib/tool-render-class.ts must stay in
     sync with `_TOOL_LIFECYCLE_UI_TOOLS`): clarify / connection cards are
     consent surfaces, image_generate / manage_catalog / delegate_task draw the
-    thing the user asked for, and file edits are the diff the user reviews.
+    thing the user asked for, file edits are the diff the user reviews, and
+    DannyOS task/focus MCP tools back inline interactive task pills on mobile.
     The start and complete guards both consult this set, so a card's
     `tool.complete` can never arrive without its `tool.start`.
     """
-    return name in _TOOL_LIFECYCLE_UI_TOOLS
+    if name in _TOOL_LIFECYCLE_UI_TOOLS:
+        return True
+    lower = name.lower()
+    return "dannyos" in lower and ("task" in lower or "focus" in lower) and "lanes" not in lower
 
 def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _RuntimeFallbackResolution:
     """Resolve the primary runtime or one complete provider/model fallback. Provider-only fallback entries

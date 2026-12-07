@@ -613,10 +613,26 @@ def unified_inbox_approve(body: dict = Depends(payload)):
 def unified_inbox_undo(body: dict = Depends(payload)):
     def run():
         profile = unified_inbox_profile(body.get('profile'))
+        action = str(body.get('action') or '').strip().lower()
+        undo_token = body.get('undo_token') or body.get('action_id')
+        if action == 'approve' or (undo_token and action not in ('done', 'snooze')):
+            return unified_inbox_store().undo_approve(
+                profile,
+                body.get('item_id'),
+                undo_token,
+            )
+        if action == 'snooze':
+            item_id = body.get('item_id')
+            if not item_id and isinstance(body.get('item_ids'), list) and body['item_ids']:
+                item_id = body['item_ids'][0]
+            return unified_inbox_store().undo_snooze(profile, item_id)
+        if action == 'done' or 'item_ids' in body:
+            ids = body.get('item_ids') if 'item_ids' in body else ([body.get('item_id')] if body.get('item_id') else [])
+            return unified_inbox_store().undo_done(profile, ids)
         return unified_inbox_store().undo_approve(
             profile,
             body.get('item_id'),
-            body.get('undo_token'),
+            undo_token,
         )
 
     return unified_guarded(run)
@@ -725,11 +741,14 @@ def dannyos_tasks_patch(body: dict = Depends(payload)):
 
     def run():
         try:
-            result = dannyos_bridge.patch_task(
-                body.get('task_id'),
-                status=body.get('status'),
-                due_date=body.get('due_date'),
-            )
+            kwargs: dict = {}
+            if 'status' in body:
+                kwargs['status'] = body['status']
+            if 'due_date' in body:
+                kwargs['due_date'] = body['due_date']
+            if 'expected_updated_at' in body:
+                kwargs['expected_updated_at'] = body['expected_updated_at']
+            result = dannyos_bridge.patch_task(body.get('task_id'), **kwargs)
             return JSONResponse(result, headers=headers)
         except dannyos_bridge.DannyOSBridgeError as exc:
             return JSONResponse(

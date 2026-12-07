@@ -54,8 +54,10 @@ MAX_REPLY_TEXT_LEN = 4000
 WATCHDOG_COLLECTOR_PATH = Path("/home/ubuntu/.hermes/scripts/unified_inbox_watchdog_collector.py")
 DEFAULT_WATCHDOG_COLLECTOR_TIMEOUT = 25.0
 DEFAULT_CRON_CACHE_TTL_SECONDS = 3.0
+DEFAULT_CRON_FALLBACK_MAX_AGE_SECONDS = 60.0
 DEFAULT_STATE_DB_TIMEOUT_SECONDS = 1.5
-DEFAULT_PUSH_EXECUTOR_WORKERS = 2
+# Single worker preserves strict FIFO ordering so a retraction push can never overtake its alert.
+DEFAULT_PUSH_EXECUTOR_WORKERS = 1
 MAX_CRON_CACHE_ENTRIES = 64
 CRON_ITEM_PREFIX = "cron:"
 WATCHDOG_ITEM_PREFIX = "watchdog:"
@@ -219,7 +221,7 @@ def _format_silence_title(max_silence_seconds: float) -> str:
     if max_silence_seconds >= 3600 and max_silence_seconds % 3600 == 0:
         hours = int(max_silence_seconds // 3600)
         return f"Watchdogs haven't reported in {hours}h"
-    minutes = max(1, int(round(max_silence_seconds / 60.0)))
+    minutes = max(1, round(max_silence_seconds / 60.0))
     return f"Watchdogs haven't reported in {minutes}m"
 
 
@@ -252,8 +254,8 @@ class UnifiedInboxStore:
         self._push_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._closed = False
         self._cron_cache_lock = threading.Lock()
-        self._cron_cache: dict[tuple[str, str, int, int, int], tuple[float, list[dict[str, Any]]]] = {}
-        self._cron_last_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._cron_cache: dict[tuple[str, str, int, int, int, int, int], tuple[float, list[dict[str, Any]]]] = {}
+        self._cron_last_rows: dict[tuple[str, str, int], tuple[float, list[dict[str, Any]]]] = {}
 
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         init_db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
@@ -375,8 +377,15 @@ class UnifiedInboxStore:
         try:
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA busy_timeout=3000")
+            # Single deferred read transaction prevents torn reads across queries without taking a write lock.
+            db.execute("BEGIN DEFERRED")
             yield db
         finally:
+            if db.in_transaction:
+                try:
+                    db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             db.close()
 
     def set_dispatch_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
@@ -1717,6 +1726,114 @@ class UnifiedInboxStore:
             "retract_push_ids": retracted,
         }
 
+    def undo_done(self, profile: str, item_ids: list[str] | tuple[str, ...]) -> dict[str, Any]:
+        """Restore items previously marked done/dismissed (never mutating sent/holding approvals)."""
+        profile = _validate_profile(profile)
+        if not isinstance(item_ids, (list, tuple)) or not item_ids:
+            raise UnifiedInboxError("item_ids must be a non-empty list")
+        if len(item_ids) > MAX_LIST_LIMIT:
+            raise UnifiedInboxError("Too many item_ids")
+        cleaned = list(dict.fromkeys(_validate_id(i, "item_id") for i in item_ids))
+        now = float(self.clock())
+        restored_ids: list[str] = []
+        items: list[dict[str, Any]] = []
+        with self.connection() as db:
+            for item_id in cleaned:
+                if item_id.startswith(CRON_ITEM_PREFIX):
+                    session_id = item_id[len(CRON_ITEM_PREFIX):]
+                    if not session_id:
+                        raise UnifiedInboxNotFound("Cron session item not found")
+                    db.execute(
+                        """
+                        INSERT INTO cron_overlays(profile, session_id, done, unread, snoozed_until, updated_at)
+                        VALUES (?, ?, 0, 1, NULL, ?)
+                        ON CONFLICT(profile, session_id) DO UPDATE SET
+                            done=0, snoozed_until=NULL, updated_at=excluded.updated_at
+                        """,
+                        (profile, session_id, now),
+                    )
+                    restored_ids.append(item_id)
+                    continue
+
+                row = db.execute(
+                    "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                    (profile, item_id),
+                ).fetchone()
+                if row is None:
+                    raise UnifiedInboxNotFound("Inbox item not found")
+                if row["kind"] == "approve" and row["approval_state"] in ("holding", "approved", "sent"):
+                    raise UnifiedInboxConflict("Cannot undo done on an already approved item")
+
+                if row["kind"] == "approve":
+                    payload = _json_loads(row["payload_json"]) or {}
+                    approval = dict(payload.get("approval") or {})
+                    approval["state"] = "pending"
+                    payload["approval"] = approval
+                    db.execute(
+                        """
+                        UPDATE inbox_items
+                        SET done=0, unread=1, snoozed_until=NULL, updated_at=?,
+                            payload_json=?, approval_state='pending'
+                        WHERE profile=? AND id=?
+                        """,
+                        (now, _json_dumps(payload), profile, item_id),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE inbox_items SET done=0, snoozed_until=NULL, updated_at=? WHERE profile=? AND id=?",
+                        (now, profile, item_id),
+                    )
+                updated = db.execute(
+                    "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                    (profile, item_id),
+                ).fetchone()
+                restored_ids.append(item_id)
+                if updated is not None:
+                    summary = self._compute_systems_summary(db, profile) if updated["source"] == "watchdog" else None
+                    items.append(self._row_to_item(updated, summary=summary, now=now))
+        _notify_inbox_change(profile)
+        return {"ok": True, "undone": True, "restored_ids": restored_ids, "items": items}
+
+    def undo_snooze(self, profile: str, item_id: str) -> dict[str, Any]:
+        """Clear an active snooze on an inbox or cron item."""
+        profile = _validate_profile(profile)
+        item_id = _validate_id(item_id, "item_id")
+        now = float(self.clock())
+        with self.connection() as db:
+            if item_id.startswith(CRON_ITEM_PREFIX):
+                session_id = item_id[len(CRON_ITEM_PREFIX):]
+                if not session_id:
+                    raise UnifiedInboxNotFound("Cron session item not found")
+                db.execute(
+                    """
+                    INSERT INTO cron_overlays(profile, session_id, done, unread, snoozed_until, updated_at)
+                    VALUES (?, ?, 0, NULL, NULL, ?)
+                    ON CONFLICT(profile, session_id) DO UPDATE SET
+                        snoozed_until=NULL, updated_at=excluded.updated_at
+                    """,
+                    (profile, session_id, now),
+                )
+                item = None
+            else:
+                row = db.execute(
+                    "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                    (profile, item_id),
+                ).fetchone()
+                if row is None:
+                    raise UnifiedInboxNotFound("Inbox item not found")
+                db.execute(
+                    "UPDATE inbox_items SET snoozed_until=NULL, updated_at=? WHERE profile=? AND id=?",
+                    (now, profile, item_id),
+                )
+                updated = db.execute(
+                    "SELECT * FROM inbox_items WHERE profile=? AND id=?",
+                    (profile, item_id),
+                ).fetchone()
+                summary = self._compute_systems_summary(db, profile) if updated["source"] == "watchdog" else None
+                item = self._row_to_item(updated, summary=summary, now=now)
+        _notify_inbox_change(profile)
+        return {"ok": True, "undone": True, "item_id": item_id, "item": item}
+
     def snooze_item(
         self,
         profile: str,
@@ -2129,7 +2246,7 @@ class UnifiedInboxStore:
         bounded = max(1, min(int(limit), MAX_LIST_LIMIT))
         resolved_db_path = db_path.resolve()
         resolved_key = str(resolved_db_path)
-        fallback_key = (profile, resolved_key)
+        fallback_key = (profile, resolved_key, bounded)
 
         overlays: dict[str, sqlite3.Row] = {}
         with self.read_connection() as inbox_db:
@@ -2142,16 +2259,22 @@ class UnifiedInboxStore:
 
         # Lightweight TTL cache in production mode (bypass when state_db_path is explicitly passed
         # or timers are disabled so unit tests stay 100% deterministic). Overlays are still applied
-        # fresh above on every call.
+        # fresh above on every call. Include the WAL file stat so WAL commits invalidate immediately.
         use_ttl_cache = bool(self._use_timers and state_db_path is None)
-        cache_key: tuple[str, str, int, int, int] | None = None
+        cache_key: tuple[str, str, int, int, int, int, int] | None = None
         rows: list[dict[str, Any]] | None = None
         if use_ttl_cache:
             try:
                 st = resolved_db_path.stat()
-                cache_key = (profile, resolved_key, st.st_mtime_ns, st.st_size, bounded)
             except OSError:
                 return []
+            wal_path = Path(f"{resolved_key}-wal")
+            try:
+                wal_st = wal_path.stat()
+                wal_mtime_ns, wal_size = wal_st.st_mtime_ns, wal_st.st_size
+            except OSError:
+                wal_mtime_ns, wal_size = 0, 0
+            cache_key = (profile, resolved_key, st.st_mtime_ns, st.st_size, wal_mtime_ns, wal_size, bounded)
             mono_now = time.monotonic()
             with self._cron_cache_lock:
                 cached = self._cron_cache.get(cache_key)
@@ -2160,12 +2283,13 @@ class UnifiedInboxStore:
 
         if rows is None:
             # Open state.db strictly read-only with bounded busy timeout; never migrate or acquire write locks.
-            conn = sqlite3.connect(
-                read_only_db_uri(db_path),
-                uri=True,
-                timeout=DEFAULT_STATE_DB_TIMEOUT_SECONDS,
-            )
+            conn: sqlite3.Connection | None = None
             try:
+                conn = sqlite3.connect(
+                    read_only_db_uri(db_path),
+                    uri=True,
+                    timeout=DEFAULT_STATE_DB_TIMEOUT_SECONDS,
+                )
                 conn.execute("PRAGMA busy_timeout=1500")
                 conn.execute("PRAGMA query_only=ON")
                 conn.row_factory = sqlite3.Row
@@ -2201,20 +2325,29 @@ class UnifiedInboxStore:
                     profile,
                     exc,
                 )
+                mono_now = time.monotonic()
                 with self._cron_cache_lock:
-                    rows = list(self._cron_last_rows.get(fallback_key, ()))[:bounded]
+                    fb = self._cron_last_rows.get(fallback_key)
+                    if fb is not None and (mono_now - fb[0]) <= DEFAULT_CRON_FALLBACK_MAX_AGE_SECONDS:
+                        rows = list(fb[1])
+                    else:
+                        rows = []
             except sqlite3.Error:
                 logger.warning("Read-only cron inbox projection unavailable for %s", profile, exc_info=True)
                 return []
             else:
+                mono_now = time.monotonic()
                 with self._cron_cache_lock:
-                    self._cron_last_rows[fallback_key] = rows
+                    if len(self._cron_last_rows) >= MAX_CRON_CACHE_ENTRIES:
+                        self._cron_last_rows.clear()
+                    self._cron_last_rows[fallback_key] = (mono_now, rows)
                     if cache_key is not None:
                         if len(self._cron_cache) >= MAX_CRON_CACHE_ENTRIES:
                             self._cron_cache.clear()
-                        self._cron_cache[cache_key] = (time.monotonic(), rows)
+                        self._cron_cache[cache_key] = (mono_now, rows)
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
 
         items: list[dict[str, Any]] = []
         for row in rows:
