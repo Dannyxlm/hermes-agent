@@ -30,6 +30,7 @@ from plugins.cloudseed_mobile import flight_recorder as recorder
 from plugins.cloudseed_mobile import human_input_adapter as human_input
 from plugins.cloudseed_mobile.deliverables_warmer import DeliverablesWarmer
 from plugins.cloudseed_mobile import unified_inbox
+from plugins.cloudseed_mobile import dannyos_bridge
 
 MAX_BODY = 1024 * 1024
 CLIENT_CLOSED_REQUEST = 499
@@ -716,3 +717,25 @@ def unified_inbox_watchdog_liveness(body: dict = Depends(payload)):
         return unified_inbox_store().check_watchdog_liveness(profile, max_silence_seconds=max_silence)
 
     return unified_guarded(run)
+
+
+@router.post('/dannyos/tasks/patch')
+def dannyos_tasks_patch(body: dict = Depends(payload)):
+    headers = {'Cache-Control': 'private, no-store'}
+
+    def run():
+        try:
+            result = dannyos_bridge.patch_task(
+                body.get('task_id'),
+                status=body.get('status'),
+                due_date=body.get('due_date'),
+            )
+            return JSONResponse(result, headers=headers)
+        except dannyos_bridge.DannyOSBridgeError as exc:
+            return JSONResponse(
+                {'error': str(exc), 'code': exc.code},
+                status_code=exc.status_code,
+                headers=headers,
+            )
+
+    return guarded(run)
