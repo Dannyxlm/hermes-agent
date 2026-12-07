@@ -18,6 +18,33 @@ def peer(monkeypatch, call):
     monkeypatch.setattr(gateway_client, 'connect_gateway', connected)
 
 
+@pytest.mark.parametrize('removed', [True, False], ids=['removed-after-scan', 'unreadable'])
+def test_recovery_distinguishes_a_vanished_journal_from_a_read_failure(monkeypatch, caplog, removed):
+    from pathlib import Path
+
+    journal = scheduler_authority.journal_path('example-job', 'example-fire')
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text('{}', encoding='utf-8')
+    read_text = Path.read_text
+
+    def read_after_scan(path, *args, **kwargs):
+        if path == journal:
+            if not removed:
+                raise PermissionError('unreadable journal fixture')
+            path.unlink()
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', read_after_scan)
+    peer(monkeypatch, lambda *_: pytest.fail('unread journal must not reach the gateway'))
+    scheduler_authority.reconcile_pending()
+
+    warnings = [record for record in caplog.records if record.name == scheduler_authority.__name__]
+    assert journal.exists() is (not removed)
+    assert len(warnings) == (0 if removed else 1)
+    if not removed:
+        assert isinstance(warnings[0].exc_info[1], PermissionError)
+
+
 def test_recovered_receipt_finishes_foreign_execution_and_is_idempotent(tmp_path, monkeypatch):
     with jobs.use_cron_store(tmp_path / 'cron'):
         job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
