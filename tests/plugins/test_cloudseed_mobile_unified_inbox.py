@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -1216,3 +1217,238 @@ def test_undo_wrong_or_expired_token_preserves_active_timer(tmp_path):
         assert finalized[0]["approval"]["state"] == "approved"
     finally:
         exp_store.close()
+
+
+def test_read_only_list_items_does_not_contend_with_write_lock(tmp_path):
+    """WAL mode + read_connection() let GET /unified-inbox succeed with zero write locks."""
+    clock = FakeClock()
+    db_path = tmp_path / "wal-readonly.sqlite3"
+    store = ui.UnifiedInboxStore(db_path, clock=clock, use_timers=False)
+    try:
+        # Verify WAL mode is active on inbox.sqlite3.
+        with store.read_connection() as rdb:
+            mode = rdb.execute("PRAGMA journal_mode").fetchone()[0]
+            assert str(mode).lower() == "wal"
+
+        store.report_watchdog_check("default", "box-health", True, title="Box healthy")
+        store.create_approval_item(
+            "default",
+            item_id="approve:wal-read",
+            recipient="alex@example.com",
+            channel="email",
+            draft_text="Hello",
+            context_summary="Test read concurrency",
+            send_action="gmail:send:wal-read",
+        )
+
+        # Hold an exclusive write lock on a separate connection.
+        writer = sqlite3.connect(db_path, timeout=5, isolation_level=None)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            t0 = time.perf_counter()
+            assert store.flush_due_holds("default") == []
+            liveness = store.check_watchdog_liveness("default")
+            assert liveness["ok"] is True
+            assert liveness["stale_check_ids"] == []
+            listing = store.list_items("default", state_db_path=tmp_path / "missing-state.db")
+            summary = store.systems_summary("default")
+            item = store.get_item("default", "approve:wal-read")
+            elapsed = time.perf_counter() - t0
+
+            assert listing["ok"] is True
+            assert [it["id"] for it in listing["items"]] == ["approve:wal-read"]
+            assert summary["healthy_count"] == 1
+            assert item is not None and item["id"] == "approve:wal-read"
+            # Must not wait for the 3s/5s busy timeout because zero write locks are acquired.
+            assert elapsed < 1.0
+        finally:
+            writer.rollback()
+            writer.close()
+    finally:
+        store.close()
+
+
+def test_project_cron_inbox_busy_fails_open_with_cached_fallback(tmp_path, monkeypatch, caplog):
+    """If state.db raises OperationalError (locked/busy), return last cached cron items or []."""
+    clock = FakeClock()
+    store = ui.UnifiedInboxStore(tmp_path / "cron-busy.sqlite3", clock=clock, use_timers=False)
+    state_db = tmp_path / "state.db"
+    _seed_state_db(
+        state_db,
+        [
+            {
+                "id": "sess-busy-1",
+                "title": "Morning brief",
+                "model_config": {
+                    ui.INBOX_MARKER: {
+                        "job_id": "job-1",
+                        "job_name": "Morning Brief",
+                        "preview": "All clear",
+                        "delivered_at": clock.now - 10,
+                    }
+                },
+                "started_at": clock.now - 20,
+                "ended_at": clock.now - 10,
+                "last_read_at": 0.0,
+            }
+        ],
+    )
+    try:
+        # Warm cache with a healthy projection.
+        warm = store.project_cron_inbox("default", state_db_path=state_db)
+        assert [it["id"] for it in warm] == ["cron:sess-busy-1"]
+
+        # Simulate state.db locked/busy OperationalError.
+        real_connect = ui.sqlite3.connect
+
+        class _BusyConn:
+            def execute(self, *args, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            def close(self):
+                pass
+
+        def _busy_connect(target, *args, **kwargs):
+            if "state.db" in str(target):
+                return _BusyConn()
+            return real_connect(target, *args, **kwargs)
+
+        monkeypatch.setattr(ui.sqlite3, "connect", _busy_connect)
+        with caplog.at_level(logging.WARNING, logger="plugins.cloudseed_mobile.unified_inbox"):
+            fallback = store.project_cron_inbox("default", state_db_path=state_db)
+        assert [it["id"] for it in fallback] == ["cron:sess-busy-1"]
+        assert any("busy/unavailable" in r.getMessage() for r in caplog.records)
+
+        # Cold store with no prior cache fails open to [].
+        cold_store = ui.UnifiedInboxStore(tmp_path / "cron-busy-cold.sqlite3", clock=clock, use_timers=False)
+        try:
+            assert cold_store.project_cron_inbox("default", state_db_path=state_db) == []
+        finally:
+            cold_store.close()
+    finally:
+        store.close()
+
+
+def test_project_cron_inbox_ttl_cache_and_fresh_overlays(tmp_path, monkeypatch):
+    """Production TTL cache avoids repeated state.db reads while still applying fresh overlays."""
+    state_db = tmp_path / "state.db"
+    now = time.time()
+    _seed_state_db(
+        state_db,
+        [
+            {
+                "id": "sess-ttl-1",
+                "title": "Hourly check",
+                "model_config": {
+                    ui.INBOX_MARKER: {
+                        "job_id": "job-ttl",
+                        "job_name": "Hourly Check",
+                        "preview": "Green",
+                        "delivered_at": now - 5,
+                    }
+                },
+                "started_at": now - 10,
+                "ended_at": now - 5,
+                "last_read_at": 0.0,
+            }
+        ],
+    )
+    monkeypatch.setattr(ui, "_profile_state_db_path", lambda _profile: state_db)
+
+    connect_count = 0
+    real_connect = ui.sqlite3.connect
+
+    def _counting_connect(target, *args, **kwargs):
+        nonlocal connect_count
+        if "state.db" in str(target):
+            connect_count += 1
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(ui.sqlite3, "connect", _counting_connect)
+
+    store = ui.UnifiedInboxStore(tmp_path / "cron-ttl.sqlite3", use_timers=True)
+    try:
+        first = store.project_cron_inbox("default")
+        assert len(first) == 1
+        assert first[0]["done"] is False
+        assert connect_count == 1
+
+        # Second call within TTL hits cache (no state.db connect).
+        second = store.project_cron_inbox("default")
+        assert len(second) == 1
+        assert connect_count == 1
+
+        # Marking cron item done updates cron_overlays immediately even during TTL hit.
+        store.dismiss_item("default", "cron:sess-ttl-1")
+        third = store.project_cron_inbox("default")
+        assert len(third) == 1
+        assert third[0]["done"] is True
+        assert connect_count == 1
+
+        # Explicitly passing state_db_path bypasses the TTL cache.
+        store.project_cron_inbox("default", state_db_path=state_db)
+        assert connect_count == 2
+    finally:
+        store.close()
+
+
+def test_async_push_dispatch_non_blocking_vs_sync_for_tests(tmp_path, monkeypatch):
+    """Production mode dispatches default push emitter off the HTTP thread; test mode stays sync."""
+    # Part A: Production mode (use_timers=True + default UnifiedInboxPushEmitter) is async/non-blocking.
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    retract_finished = threading.Event()
+
+    prod_store = ui.UnifiedInboxStore(tmp_path / "async-push.sqlite3", use_timers=True)
+    try:
+        def _slow_emit_item(profile, item, **_kwargs):
+            started.set()
+            release.wait(timeout=5.0)
+            finished.set()
+
+        def _slow_emit_retraction(profile, **_kwargs):
+            retract_finished.set()
+
+        monkeypatch.setattr(prod_store._push_emitter, "emit_item", _slow_emit_item)
+        monkeypatch.setattr(prod_store._push_emitter, "emit_retraction", _slow_emit_retraction)
+
+        t0 = time.perf_counter()
+        prod_store.report_watchdog_check("default", "disk-space", False, title="Disk full")
+        elapsed = time.perf_counter() - t0
+
+        # Mutation must return immediately without waiting for _slow_emit_item.
+        assert elapsed < 0.5
+        assert started.wait(timeout=2.0) is True
+        assert finished.is_set() is False
+        release.set()
+        assert finished.wait(timeout=2.0) is True
+
+        # Resolving triggers async retraction push too.
+        prod_store.report_watchdog_check("default", "disk-space", True, title="Disk ok")
+        assert retract_finished.wait(timeout=2.0) is True
+    finally:
+        prod_store.close()
+
+    # Part B: Custom push_emitter or use_timers=False executes synchronously.
+    calls: list[str] = []
+
+    class _SyncEmitter:
+        def emit_item(self, profile, item):
+            calls.append(f"item:{item['id']}")
+
+        def emit_retraction(self, profile, **kwargs):
+            calls.append(f"retract:{kwargs['item_id']}")
+
+    sync_store = ui.UnifiedInboxStore(
+        tmp_path / "sync-push.sqlite3",
+        use_timers=True,
+        push_emitter=_SyncEmitter(),
+    )
+    try:
+        sync_store.report_watchdog_check("default", "sync-check", False, title="Broken")
+        assert calls == ["item:watchdog:sync-check"]
+        sync_store.report_watchdog_check("default", "sync-check", True, title="Fixed")
+        assert calls == ["item:watchdog:sync-check", "retract:watchdog:sync-check"]
+    finally:
+        sync_store.close()

@@ -768,6 +768,7 @@ class UnifiedInboxPushEmitter:
             if self._inbox_db_path is not None and self._inbox_db_path.is_file():
                 conn = sqlite3.connect(self._inbox_db_path, timeout=2)
                 try:
+                    conn.execute("PRAGMA busy_timeout=2000")
                     with conn:
                         conn.execute(
                             "DELETE FROM push_dedup_ledger WHERE profile=? AND item_id=? AND state=?",

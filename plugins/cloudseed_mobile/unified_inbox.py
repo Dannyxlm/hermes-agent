@@ -7,6 +7,7 @@ and lightweight triage overlays live in the root-scoped plugin SQLite store part
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hmac
 import json
 import logging
@@ -52,6 +53,10 @@ MAX_LIST_LIMIT = 500
 MAX_REPLY_TEXT_LEN = 4000
 WATCHDOG_COLLECTOR_PATH = Path("/home/ubuntu/.hermes/scripts/unified_inbox_watchdog_collector.py")
 DEFAULT_WATCHDOG_COLLECTOR_TIMEOUT = 25.0
+DEFAULT_CRON_CACHE_TTL_SECONDS = 3.0
+DEFAULT_STATE_DB_TIMEOUT_SECONDS = 1.5
+DEFAULT_PUSH_EXECUTOR_WORKERS = 2
+MAX_CRON_CACHE_ENTRIES = 64
 CRON_ITEM_PREFIX = "cron:"
 WATCHDOG_ITEM_PREFIX = "watchdog:"
 WATCHDOG_LIVENESS_CHECK_ID = "watchdog_liveness"
@@ -237,13 +242,27 @@ class UnifiedInboxStore:
         self._use_timers = (clock is time.time) if use_timers is None else bool(use_timers)
         self._timers_lock = threading.Lock()
         self._hold_timers: dict[tuple[str, str], threading.Timer] = {}
+        self._uses_default_push_emitter = push_emitter is None
         self._push_emitter = (
             push_emitter
             if push_emitter is not None
             else UnifiedInboxPushEmitter(inbox_db_path=self.path, clock=self.clock)
         )
+        self._push_executor_lock = threading.Lock()
+        self._push_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._closed = False
+        self._cron_cache_lock = threading.Lock()
+        self._cron_cache: dict[tuple[str, str, int, int, int], tuple[float, list[dict[str, Any]]]] = {}
+        self._cron_last_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        init_db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        try:
+            init_db.execute("PRAGMA busy_timeout=5000")
+            init_db.execute("PRAGMA journal_mode=WAL")
+            init_db.execute("PRAGMA synchronous=NORMAL")
+        finally:
+            init_db.close()
         with self.connection() as db:
             db.executescript(
                 DEDUP_LEDGER_SCHEMA
@@ -337,12 +356,26 @@ class UnifiedInboxStore:
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.execute("BEGIN IMMEDIATE")
             yield db
             db.commit()
         except BaseException:
-            db.rollback()
+            if db.in_transaction:
+                db.rollback()
             raise
+        finally:
+            db.close()
+
+    @contextmanager
+    def read_connection(self):
+        db = sqlite3.connect(self.path, timeout=3, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA busy_timeout=3000")
+            yield db
         finally:
             db.close()
 
@@ -351,15 +384,69 @@ class UnifiedInboxStore:
 
     def set_push_emitter(self, emitter: Any) -> None:
         self._push_emitter = emitter
+        self._uses_default_push_emitter = False
+
+    def _should_async_push(self) -> bool:
+        return bool(
+            self._use_timers
+            and self._uses_default_push_emitter
+            and isinstance(self._push_emitter, UnifiedInboxPushEmitter)
+        )
+
+    def _get_push_executor(self) -> concurrent.futures.ThreadPoolExecutor | None:
+        with self._push_executor_lock:
+            if self._closed:
+                return None
+            if self._push_executor is None:
+                self._push_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=DEFAULT_PUSH_EXECUTOR_WORKERS,
+                    thread_name_prefix="unified-inbox-push",
+                )
+            return self._push_executor
+
+    @staticmethod
+    def _run_item_push(emitter: Any, profile: str, item: dict[str, Any]) -> None:
+        try:
+            emitter.emit_item(profile, item)
+        except Exception:  # health: allow BLE001 -- live push emission must never break UnifiedInboxStore
+            logger.debug("Unified inbox item push skipped for %s", profile, exc_info=True)
+
+    @staticmethod
+    def _run_retraction_push(
+        emitter: Any,
+        profile: str,
+        *,
+        item_id: str,
+        watchdog_id: str | None = None,
+        retract_push_ids: tuple[str, ...] = (),
+        reason: str = "resolved",
+    ) -> None:
+        try:
+            emitter.emit_retraction(
+                profile,
+                item_id=item_id,
+                watchdog_id=watchdog_id,
+                retract_push_ids=retract_push_ids,
+                reason=reason,
+            )
+        except Exception:  # health: allow BLE001 -- retraction push must never break UnifiedInboxStore
+            logger.debug("Unified inbox retraction push skipped for %s", profile, exc_info=True)
 
     def _emit_item_push(self, profile: str, item: dict[str, Any]) -> None:
         emitter = self._push_emitter
         if emitter is None:
             return
-        try:
-            emitter.emit_item(profile, item)
-        except Exception:  # health: allow BLE001 -- live push emission must never break UnifiedInboxStore
-            logger.debug("Unified inbox item push skipped for %s", profile, exc_info=True)
+        if self._should_async_push():
+            executor = self._get_push_executor()
+            if executor is None:
+                return
+            try:
+                executor.submit(self._run_item_push, emitter, profile, dict(item))
+                return
+            except RuntimeError:
+                logger.debug("Unified inbox item push executor closed for %s", profile)
+                return
+        self._run_item_push(emitter, profile, item)
 
     def _emit_retraction_push(
         self,
@@ -373,16 +460,33 @@ class UnifiedInboxStore:
         emitter = self._push_emitter
         if emitter is None:
             return
-        try:
-            emitter.emit_retraction(
-                profile,
-                item_id=item_id,
-                watchdog_id=watchdog_id,
-                retract_push_ids=retract_push_ids,
-                reason=reason,
-            )
-        except Exception:  # health: allow BLE001 -- retraction push must never break UnifiedInboxStore
-            logger.debug("Unified inbox retraction push skipped for %s", profile, exc_info=True)
+        ids_tuple = tuple(retract_push_ids)
+        if self._should_async_push():
+            executor = self._get_push_executor()
+            if executor is None:
+                return
+            try:
+                executor.submit(
+                    self._run_retraction_push,
+                    emitter,
+                    profile,
+                    item_id=item_id,
+                    watchdog_id=watchdog_id,
+                    retract_push_ids=ids_tuple,
+                    reason=reason,
+                )
+                return
+            except RuntimeError:
+                logger.debug("Unified inbox retraction push executor closed for %s", profile)
+                return
+        self._run_retraction_push(
+            emitter,
+            profile,
+            item_id=item_id,
+            watchdog_id=watchdog_id,
+            retract_push_ids=ids_tuple,
+            reason=reason,
+        )
 
     def close(self) -> None:
         with self._timers_lock:
@@ -390,6 +494,12 @@ class UnifiedInboxStore:
             self._hold_timers.clear()
         for timer in timers:
             timer.cancel()
+        with self._push_executor_lock:
+            self._closed = True
+            executor = self._push_executor
+            self._push_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=False)
 
     def _cancel_timer(self, profile: str, item_id: str) -> None:
         with self._timers_lock:
@@ -500,7 +610,7 @@ class UnifiedInboxStore:
 
     def systems_summary(self, profile: str) -> dict[str, Any]:
         profile = _validate_profile(profile)
-        with self.connection() as db:
+        with self.read_connection() as db:
             return self._compute_systems_summary(db, profile)
 
     # ── Native item creation / upsert ──────────────────────────────────────
@@ -1101,7 +1211,8 @@ class UnifiedInboxStore:
             raise UnifiedInboxError("max_silence_seconds must be positive")
         now = float(self.clock())
 
-        with self.connection() as db:
+        needs_liveness_resolve = False
+        with self.read_connection() as db:
             registered = db.execute(
                 "SELECT check_id, last_checked_at FROM watchdog_checks "
                 "WHERE profile=? AND synthetic=0 ORDER BY check_id ASC",
@@ -1119,6 +1230,27 @@ class UnifiedInboxStore:
             stale = [r for r in registered if (now - float(r["last_checked_at"])) > max_silence]
             stale_ids = [r["check_id"] for r in stale]
             if not stale:
+                liveness_row = db.execute(
+                    "SELECT ok FROM watchdog_checks WHERE profile=? AND check_id=?",
+                    (profile, WATCHDOG_LIVENESS_CHECK_ID),
+                ).fetchone()
+                if liveness_row is None or liveness_row["ok"]:
+                    summary = self._compute_systems_summary(db, profile)
+                    return {
+                        "ok": True,
+                        "stale_check_ids": [],
+                        "alert_item": None,
+                        "retract_push_ids": [],
+                        "systems_summary": summary,
+                    }
+                needs_liveness_resolve = True
+                result = None
+            else:
+                oldest_silence = max(now - float(r["last_checked_at"]) for r in stale)
+                result = None
+
+        if needs_liveness_resolve:
+            with self.connection() as db:
                 retracted = self._resolve_liveness_in_tx(db, profile, now)
                 summary = self._compute_systems_summary(db, profile)
                 result = {
@@ -1128,9 +1260,6 @@ class UnifiedInboxStore:
                     "retract_push_ids": retracted,
                     "systems_summary": summary,
                 }
-            else:
-                oldest_silence = max(now - float(r["last_checked_at"]) for r in stale)
-                result = None
 
         if result is not None:
             if result["retract_push_ids"]:
@@ -1424,7 +1553,7 @@ class UnifiedInboxStore:
         if profile is not None:
             profile = _validate_profile(profile)
         now = float(self.clock())
-        with self.connection() as db:
+        with self.read_connection() as db:
             if profile is not None:
                 due = db.execute(
                     "SELECT profile, id, undo_token FROM inbox_items "
@@ -1437,6 +1566,8 @@ class UnifiedInboxStore:
                     "WHERE approval_state='holding' AND hold_until <= ?",
                     (now,),
                 ).fetchall()
+        if not due:
+            return []
         finalized: list[dict[str, Any]] = []
         for row in due:
             item = self._finalize_single_hold(row["profile"], row["id"], expected_token=row["undo_token"])
@@ -1822,7 +1953,7 @@ class UnifiedInboxStore:
         item_id = _validate_id(item_id, "item_id")
         now = float(self.clock())
 
-        with self.connection() as db:
+        with self.read_connection() as db:
             row = db.execute(
                 "SELECT * FROM inbox_items WHERE profile=? AND id=?",
                 (profile, item_id),
@@ -1877,7 +2008,7 @@ class UnifiedInboxStore:
                     logger.warning("Watchdog collector rerun failed for %s/%s: %s", profile, item_id, type(exc).__name__)
 
             after_now = float(self.clock())
-            with self.connection() as db:
+            with self.read_connection() as db:
                 updated_summary = self._compute_systems_summary(db, profile)
                 updated_wd = (
                     db.execute(
@@ -1936,7 +2067,7 @@ class UnifiedInboxStore:
         if item_id.startswith(CRON_ITEM_PREFIX):
             projected = self.project_cron_inbox(profile, state_db_path=state_db_path)
             return next((it for it in projected if it["id"] == item_id), None)
-        with self.connection() as db:
+        with self.read_connection() as db:
             row = db.execute(
                 "SELECT * FROM inbox_items WHERE profile=? AND id=?",
                 (profile, item_id),
@@ -1955,7 +2086,7 @@ class UnifiedInboxStore:
     ) -> list[dict[str, Any]]:
         profile = _validate_profile(profile)
         bounded = max(1, min(int(limit), MAX_LIST_LIMIT))
-        with self.connection() as db:
+        with self.read_connection() as db:
             if since is not None:
                 rows = db.execute(
                     "SELECT push_id, item_id, check_id, reason, created_at FROM push_retractions "
@@ -1996,8 +2127,12 @@ class UnifiedInboxStore:
 
         now = float(self.clock())
         bounded = max(1, min(int(limit), MAX_LIST_LIMIT))
+        resolved_db_path = db_path.resolve()
+        resolved_key = str(resolved_db_path)
+        fallback_key = (profile, resolved_key)
+
         overlays: dict[str, sqlite3.Row] = {}
-        with self.connection() as inbox_db:
+        with self.read_connection() as inbox_db:
             for ov in inbox_db.execute(
                 "SELECT session_id, done, unread, snoozed_until, updated_at, reply_text, replied_at "
                 "FROM cron_overlays WHERE profile=?",
@@ -2005,42 +2140,81 @@ class UnifiedInboxStore:
             ).fetchall():
                 overlays[ov["session_id"]] = ov
 
-        # Open state.db strictly read-only; never migrate or acquire write locks.
-        conn = sqlite3.connect(read_only_db_uri(db_path), uri=True, timeout=1)
-        try:
-            conn.execute("PRAGMA query_only=ON")
-            conn.row_factory = sqlite3.Row
-            cols = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
-            if "id" not in cols or "model_config" not in cols:
+        # Lightweight TTL cache in production mode (bypass when state_db_path is explicitly passed
+        # or timers are disabled so unit tests stay 100% deterministic). Overlays are still applied
+        # fresh above on every call.
+        use_ttl_cache = bool(self._use_timers and state_db_path is None)
+        cache_key: tuple[str, str, int, int, int] | None = None
+        rows: list[dict[str, Any]] | None = None
+        if use_ttl_cache:
+            try:
+                st = resolved_db_path.stat()
+                cache_key = (profile, resolved_key, st.st_mtime_ns, st.st_size, bounded)
+            except OSError:
                 return []
+            mono_now = time.monotonic()
+            with self._cron_cache_lock:
+                cached = self._cron_cache.get(cache_key)
+                if cached is not None and (mono_now - cached[0]) <= DEFAULT_CRON_CACHE_TTL_SECONDS:
+                    rows = cached[1]
 
-            def col_or(name: str, fallback: str) -> str:
-                return name if name in cols else f"{fallback} AS {name}"
-
-            where_parts = [
-                f"json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$.{INBOX_MARKER}') IS NOT NULL"
-            ]
-            if "end_reason" in cols:
-                where_parts.append("COALESCE(end_reason, '') != 'compression'")
-            if "hidden" in cols:
-                where_parts.append("COALESCE(hidden, 0) = 0")
-
-            order_col = "started_at DESC" if "started_at" in cols else "rowid DESC"
-            sql = (
-                "SELECT "
-                f"id, {col_or('title', 'NULL')}, model_config, "
-                f"{col_or('started_at', '0.0')}, {col_or('ended_at', 'NULL')}, "
-                f"{col_or('last_activity_at', 'NULL')}, {col_or('last_read_at', 'NULL')}, "
-                f"{col_or('archived', '0')} "
-                f"FROM sessions WHERE {' AND '.join(where_parts)} "
-                f"ORDER BY {order_col} LIMIT ?"
+        if rows is None:
+            # Open state.db strictly read-only with bounded busy timeout; never migrate or acquire write locks.
+            conn = sqlite3.connect(
+                read_only_db_uri(db_path),
+                uri=True,
+                timeout=DEFAULT_STATE_DB_TIMEOUT_SECONDS,
             )
-            rows = conn.execute(sql, (bounded,)).fetchall()
-        except sqlite3.Error:
-            logger.warning("Read-only cron inbox projection unavailable for %s", profile, exc_info=True)
-            return []
-        finally:
-            conn.close()
+            try:
+                conn.execute("PRAGMA busy_timeout=1500")
+                conn.execute("PRAGMA query_only=ON")
+                conn.row_factory = sqlite3.Row
+                cols = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+                if "id" not in cols or "model_config" not in cols:
+                    return []
+
+                def col_or(name: str, fallback: str) -> str:
+                    return name if name in cols else f"{fallback} AS {name}"
+
+                where_parts = [
+                    f"json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$.{INBOX_MARKER}') IS NOT NULL"
+                ]
+                if "end_reason" in cols:
+                    where_parts.append("COALESCE(end_reason, '') != 'compression'")
+                if "hidden" in cols:
+                    where_parts.append("COALESCE(hidden, 0) = 0")
+
+                order_col = "started_at DESC" if "started_at" in cols else "rowid DESC"
+                sql = (
+                    "SELECT "
+                    f"id, {col_or('title', 'NULL')}, model_config, "
+                    f"{col_or('started_at', '0.0')}, {col_or('ended_at', 'NULL')}, "
+                    f"{col_or('last_activity_at', 'NULL')}, {col_or('last_read_at', 'NULL')}, "
+                    f"{col_or('archived', '0')} "
+                    f"FROM sessions WHERE {' AND '.join(where_parts)} "
+                    f"ORDER BY {order_col} LIMIT ?"
+                )
+                rows = [dict(r) for r in conn.execute(sql, (bounded,)).fetchall()]
+            except sqlite3.OperationalError as exc:
+                logger.warning(
+                    "Read-only cron inbox projection busy/unavailable for %s (%s); returning cached fallback",
+                    profile,
+                    exc,
+                )
+                with self._cron_cache_lock:
+                    rows = list(self._cron_last_rows.get(fallback_key, ()))[:bounded]
+            except sqlite3.Error:
+                logger.warning("Read-only cron inbox projection unavailable for %s", profile, exc_info=True)
+                return []
+            else:
+                with self._cron_cache_lock:
+                    self._cron_last_rows[fallback_key] = rows
+                    if cache_key is not None:
+                        if len(self._cron_cache) >= MAX_CRON_CACHE_ENTRIES:
+                            self._cron_cache.clear()
+                        self._cron_cache[cache_key] = (time.monotonic(), rows)
+            finally:
+                conn.close()
 
         items: list[dict[str, Any]] = []
         for row in rows:
@@ -2149,7 +2323,7 @@ class UnifiedInboxStore:
             self.check_watchdog_liveness(profile, max_silence_seconds=max_silence_seconds)
 
         now = float(self.clock())
-        with self.connection() as db:
+        with self.read_connection() as db:
             summary = self._compute_systems_summary(db, profile)
             rows = db.execute(
                 "SELECT * FROM inbox_items WHERE profile=? ORDER BY updated_at DESC",
