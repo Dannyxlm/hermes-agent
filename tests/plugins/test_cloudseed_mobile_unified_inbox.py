@@ -1452,3 +1452,77 @@ def test_async_push_dispatch_non_blocking_vs_sync_for_tests(tmp_path, monkeypatc
         assert calls == ["item:watchdog:sync-check", "retract:watchdog:sync-check"]
     finally:
         sync_store.close()
+
+
+def test_rest_undo_supports_bulk_done_and_snooze_without_resurrecting_sent_approvals(api_client):
+    client, _home, store, _clock, _sent = api_client
+
+    store.create_approval_item(
+        "default",
+        item_id="approve:undo-done-1",
+        recipient="mara@example.com",
+        channel="email",
+        draft_text="Hi Mara, sending the deck.",
+        context_summary="Draft reply",
+        send_action="kajabi:reply:1",
+    )
+    store.upsert_item(
+        "default",
+        item_id="reply:undo-done-2",
+        kind="reply",
+        source="teammate",
+        title="Orchard review ready",
+    )
+
+    # Bulk done marks both done without sending draft.
+    done_res = client.post(
+        f"{P}/unified-inbox/done",
+        json={"item_ids": ["approve:undo-done-1", "reply:undo-done-2"]},
+    )
+    assert done_res.status_code == 200
+    assert [it["id"] for it in client.get(f"{P}/unified-inbox").json()["items"]] == []
+
+    # Undo bulk done restores both to active pending state.
+    undo_res = client.post(
+        f"{P}/unified-inbox/undo",
+        json={"action": "done", "item_ids": ["approve:undo-done-1", "reply:undo-done-2"]},
+    )
+    assert undo_res.status_code == 200
+    assert set(undo_res.json()["restored_ids"]) == {"approve:undo-done-1", "reply:undo-done-2"}
+    active = {it["id"]: it for it in client.get(f"{P}/unified-inbox").json()["items"]}
+    assert set(active.keys()) == {"approve:undo-done-1", "reply:undo-done-2"}
+    assert active["approve:undo-done-1"]["approval"]["state"] == "pending"
+
+    # Snooze then undo snooze restores immediately.
+    snz = client.post(
+        f"{P}/unified-inbox/snooze",
+        json={"item_id": "reply:undo-done-2", "snooze_seconds": 3600},
+    )
+    assert snz.status_code == 200
+    assert "reply:undo-done-2" not in [it["id"] for it in client.get(f"{P}/unified-inbox").json()["items"]]
+
+    undo_snz = client.post(
+        f"{P}/unified-inbox/undo",
+        json={"action": "snooze", "item_id": "reply:undo-done-2"},
+    )
+    assert undo_snz.status_code == 200
+    assert "reply:undo-done-2" in [it["id"] for it in client.get(f"{P}/unified-inbox").json()["items"]]
+
+    # An approved/holding item MUST reject undo_done (only undo_approve with token is allowed).
+    client.post(f"{P}/unified-inbox/approve", json={"item_id": "approve:undo-done-1", "hold_seconds": 10})
+    bad = client.post(
+        f"{P}/unified-inbox/undo",
+        json={"action": "done", "item_ids": ["approve:undo-done-1"]},
+    )
+    assert bad.status_code == 409
+
+
+def test_push_executor_uses_single_worker_fifo_and_dannyos_ui_lifecycle():
+    assert ui.DEFAULT_PUSH_EXECUTOR_WORKERS == 1
+    from tui_gateway.agent_factory import _tool_lifecycle_required_for_ui
+
+    assert _tool_lifecycle_required_for_ui("mcp__dannyos__tasks_find") is True
+    assert _tool_lifecycle_required_for_ui("mcp__dannyos__focus_get") is True
+    assert _tool_lifecycle_required_for_ui("mcp_dannyos_task_update") is True
+    assert _tool_lifecycle_required_for_ui("mcp__dannyos__lanes_list") is False
+    assert _tool_lifecycle_required_for_ui("terminal") is False
