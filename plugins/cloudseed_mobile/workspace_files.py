@@ -24,8 +24,8 @@ from hermes_cli.config import load_config, read_raw_config_readonly
 from hermes_constants import get_hermes_home, get_default_hermes_root
 from persistence.sqlite._state.holders import read_only_db_uri
 from plugins.cloudseed_mobile.image_probe import (
-    ImageHeaderInfo, avg_color_from_bytes, compute_avg_color, get_cached_meta,
-    info_from_dict, info_to_dict, is_raster_image_path, meta_headers,
+    ImageHeaderInfo, MAX_PROBE_READ_BYTES, avg_color_from_bytes, compute_avg_color,
+    get_cached_meta, info_from_dict, info_to_dict, is_raster_image_path, meta_headers,
     probe_fd, probe_fd_dimensions, remember_meta,
 )
 from plugins.cloudseed_mobile.scope import profile_id
@@ -491,7 +491,7 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
                     info = ImageHeaderInfo(
                         width=header_info.width, height=header_info.height,
                         has_alpha=header_info.has_alpha, frame_count=header_info.frame_count,
-                        avg_color=avg,
+                        avg_color=avg, frames_probed=True,
                     )
                     _write_thumb_meta(meta_path, info)
             if info is not None:
@@ -515,11 +515,18 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
             with Image.open(io.BytesIO(src_bytes)) as opened:
                 if opened.width * opened.height > THUMB_MAX_PIXELS:
                     raise HTTPException(413, 'Image dimensions exceed thumbnail limit')
-                frame_count = max(1, int(getattr(opened, 'n_frames', 1) or 1))
+                skip_gif_walk = opened.format == 'GIF' and len(src_bytes) > MAX_PROBE_READ_BYTES
+                if skip_gif_walk:
+                    frame_count = None
+                else:
+                    try:
+                        frame_count = max(1, int(getattr(opened, 'n_frames', 1) or 1))
+                    except (OSError, ValueError, EOFError):
+                        frame_count = None
                 has_alpha = ('A' in opened.getbands()) or ('transparency' in opened.info)
                 im = ImageOps.exif_transpose(opened)
                 orig_w, orig_h = int(im.width), int(im.height)
-                if getattr(opened, 'is_animated', False) or frame_count > 1:
+                if skip_gif_walk or (frame_count is not None and frame_count > 1):
                     if im is opened:
                         im.seek(0)
                     im = im.convert('RGBA')
@@ -542,7 +549,7 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
                 if orig_w > 0 and orig_h > 0:
                     info = ImageHeaderInfo(
                         width=orig_w, height=orig_h, has_alpha=has_alpha,
-                        frame_count=frame_count, avg_color=avg_color,
+                        frame_count=frame_count, avg_color=avg_color, frames_probed=True,
                     )
         except HTTPException:
             raise

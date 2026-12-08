@@ -16,6 +16,7 @@ RASTER_IMAGE_EXTS = frozenset({
     '.heic', '.heif', '.ico', '.avif',
 })
 _EXIF_SAFE_FORMATS = frozenset({'JPEG', 'TIFF', 'WEBP', 'HEIF', 'AVIF'})
+MAX_PROBE_READ_BYTES = 8 * 1024 * 1024
 _CACHE_MAX = 4096
 _MISS = object()
 _CACHE_LOCK = threading.Lock()
@@ -27,19 +28,23 @@ class ImageHeaderInfo:
     width: int
     height: int
     has_alpha: bool
-    frame_count: int
+    frame_count: int | None = None
     avg_color: str | None = None
+    frames_probed: bool = False
 
 
 class _PreadStream:
     """Read-only seekable file-like view over an open fd using ``os.pread``.
 
-    Never modifies the descriptor's seek offset and never closes ``fd``.
+    Never modifies the descriptor's seek offset, never closes ``fd``, and raises
+    ``OSError`` once cumulative bytes read exceed ``max_bytes``.
     """
 
-    def __init__(self, fd: int, size: int):
+    def __init__(self, fd: int, size: int, *, max_bytes: int = MAX_PROBE_READ_BYTES):
         self._fd = fd
         self._size = max(0, int(size))
+        self._max_bytes = max(0, int(max_bytes))
+        self._bytes_read = 0
         self._pos = 0
 
     def readable(self) -> bool:
@@ -71,13 +76,20 @@ class _PreadStream:
     def read(self, n: int | None = -1) -> bytes:
         if self._pos >= self._size:
             return b''
+        remaining_budget = self._max_bytes - self._bytes_read
+        if remaining_budget <= 0:
+            raise OSError('image probe read budget exceeded')
         if n is None or n < 0:
             count = self._size - self._pos
         else:
             count = min(int(n), self._size - self._pos)
         if count <= 0:
             return b''
-        data = os.pread(self._fd, count, self._pos)
+        to_read = min(count, remaining_budget + 1)
+        data = os.pread(self._fd, to_read, self._pos)
+        self._bytes_read += len(data)
+        if self._bytes_read > self._max_bytes:
+            raise OSError('image probe read budget exceeded')
         self._pos += len(data)
         return data
 
@@ -110,12 +122,14 @@ def remember_meta(st: os.stat_result, info: ImageHeaderInfo | None) -> None:
     key = stat_cache_key(st)
     with _CACHE_LOCK:
         existing = _META_CACHE.get(key)
-        # Preserve an already-known avg_color if a later header-only probe writes avg_color=None.
-        if (info is not None and info.avg_color is None
-                and isinstance(existing, ImageHeaderInfo) and existing.avg_color is not None):
+        # Preserve already-known avg_color and frame probe result if a less-complete probe writes later.
+        if info is not None and isinstance(existing, ImageHeaderInfo):
+            avg_color = info.avg_color if info.avg_color is not None else existing.avg_color
+            frames_probed = info.frames_probed or existing.frames_probed
+            frame_count = info.frame_count if info.frames_probed else existing.frame_count
             info = ImageHeaderInfo(
                 width=info.width, height=info.height, has_alpha=info.has_alpha,
-                frame_count=info.frame_count, avg_color=existing.avg_color,
+                frame_count=frame_count, avg_color=avg_color, frames_probed=frames_probed,
             )
         _META_CACHE[key] = info
         _META_CACHE.move_to_end(key)
@@ -143,20 +157,32 @@ def _orientation_from_header(im) -> int | None:
     return None
 
 
-def probe_image_header(im) -> ImageHeaderInfo | None:
-    """Extract oriented pixel size, alpha flag, and frame count from an already-opened Pillow image."""
+def probe_image_header(im, *, include_frames: bool = True) -> ImageHeaderInfo | None:
+    """Extract oriented pixel size, alpha flag, and (optionally) frame count from a Pillow image."""
     w, h = int(im.size[0]), int(im.size[1])
     if w <= 0 or h <= 0:
         return None
     if _orientation_from_header(im) in (5, 6, 7, 8):
         w, h = h, w
     has_alpha = ('A' in im.getbands()) or ('transparency' in getattr(im, 'info', {}))
-    frame_count = max(1, int(getattr(im, 'n_frames', 1) or 1))
-    return ImageHeaderInfo(width=w, height=h, has_alpha=has_alpha, frame_count=frame_count)
+    frame_count: int | None = None
+    if include_frames:
+        try:
+            frame_count = max(1, int(getattr(im, 'n_frames', 1) or 1))
+        except (OSError, ValueError, EOFError):
+            frame_count = None
+    return ImageHeaderInfo(
+        width=w, height=h, has_alpha=has_alpha, frame_count=frame_count, frames_probed=include_frames,
+    )
 
 
-def probe_fd(fd: int, st: os.stat_result | None = None) -> ImageHeaderInfo | None:
-    """Header-only image metadata probe on an open descriptor, cached by stat identity."""
+def probe_fd(fd: int, st: os.stat_result | None = None, *, include_frames: bool = True) -> ImageHeaderInfo | None:
+    """Header-only image metadata probe on an open descriptor, cached by stat identity.
+
+    Listings and indexes pass ``include_frames=False`` (via :func:`probe_fd_dimensions`)
+    so multi-frame GIFs never walk the file; header routes pass ``include_frames=True``
+    under the 8 MiB cumulative read budget and omit ``X-Image-Frame-Count`` if it trips.
+    """
     if st is None:
         try:
             st = os.fstat(fd)
@@ -165,22 +191,24 @@ def probe_fd(fd: int, st: os.stat_result | None = None) -> ImageHeaderInfo | Non
     if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
         return None
     cached = get_cached_meta(st)
-    if cached is not _MISS:
+    if cached is None:
+        return None
+    if isinstance(cached, ImageHeaderInfo) and (not include_frames or cached.frames_probed):
         return cached
     info: ImageHeaderInfo | None = None
     try:
         from PIL import Image
 
-        with Image.open(_PreadStream(fd, st.st_size)) as im:
-            info = probe_image_header(im)
+        with Image.open(_PreadStream(fd, st.st_size, max_bytes=MAX_PROBE_READ_BYTES)) as im:
+            info = probe_image_header(im, include_frames=include_frames)
     except Exception:
         info = None
     remember_meta(st, info)
-    return info
+    return get_cached_meta(st) if info is not None else None
 
 
 def probe_fd_dimensions(fd: int, st: os.stat_result | None = None) -> tuple[int, int] | None:
-    info = probe_fd(fd, st)
+    info = probe_fd(fd, st, include_frames=False)
     return (info.width, info.height) if info is not None else None
 
 
@@ -211,8 +239,9 @@ def meta_headers(info: ImageHeaderInfo | None) -> dict[str, str]:
         'X-Image-Width': str(info.width),
         'X-Image-Height': str(info.height),
         'X-Image-Has-Alpha': 'true' if info.has_alpha else 'false',
-        'X-Image-Frame-Count': str(info.frame_count),
     }
+    if info.frame_count is not None:
+        headers['X-Image-Frame-Count'] = str(info.frame_count)
     if info.avg_color:
         headers['X-Image-Avg-Color'] = info.avg_color
     return headers
@@ -223,8 +252,9 @@ def info_to_dict(info: ImageHeaderInfo) -> dict:
         'width': info.width,
         'height': info.height,
         'has_alpha': info.has_alpha,
-        'frame_count': info.frame_count,
     }
+    if info.frame_count is not None:
+        data['frame_count'] = info.frame_count
     if info.avg_color:
         data['avg_color'] = info.avg_color
     return data
@@ -236,9 +266,13 @@ def info_from_dict(data) -> ImageHeaderInfo | None:
     w, h = data.get('width'), data.get('height')
     has_alpha, frame_count = data.get('has_alpha'), data.get('frame_count')
     avg_color = data.get('avg_color')
-    if (type(w) is not int or w <= 0 or type(h) is not int or h <= 0
-            or type(has_alpha) is not bool or type(frame_count) is not int or frame_count < 1):
+    if type(w) is not int or w <= 0 or type(h) is not int or h <= 0 or type(has_alpha) is not bool:
         return None
+    if frame_count is not None and (type(frame_count) is not int or frame_count < 1):
+        frame_count = None
     if avg_color is not None and (not isinstance(avg_color, str) or len(avg_color) != 7 or not avg_color.startswith('#')):
         avg_color = None
-    return ImageHeaderInfo(width=w, height=h, has_alpha=has_alpha, frame_count=frame_count, avg_color=avg_color)
+    return ImageHeaderInfo(
+        width=w, height=h, has_alpha=has_alpha, frame_count=frame_count,
+        avg_color=avg_color, frames_probed=True,
+    )

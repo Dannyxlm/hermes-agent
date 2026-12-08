@@ -19,6 +19,7 @@ RASTER_IMAGE_EXTS = frozenset({
     ".heic", ".heif", ".ico", ".avif",
 })
 _EXIF_SAFE_FORMATS = frozenset({"JPEG", "TIFF", "WEBP", "HEIF", "AVIF"})
+MAX_PROBE_READ_BYTES = 8 * 1024 * 1024
 _CACHE_MAX = 4096
 _MAX_TEXT_LINE_CHARS = 4400
 _MAX_PATHS_PER_MESSAGE = 32
@@ -39,11 +40,13 @@ _REF_TAG_RE = re.compile(
 
 
 class _PreadStream:
-    """Read-only seekable view over an open fd via ``os.pread``."""
+    """Read-only seekable view over an open fd via ``os.pread`` with a cumulative read cap."""
 
-    def __init__(self, fd: int, size: int):
+    def __init__(self, fd: int, size: int, *, max_bytes: int = MAX_PROBE_READ_BYTES):
         self._fd = fd
         self._size = max(0, int(size))
+        self._max_bytes = max(0, int(max_bytes))
+        self._bytes_read = 0
         self._pos = 0
 
     def readable(self) -> bool:
@@ -75,10 +78,17 @@ class _PreadStream:
     def read(self, n: int | None = -1) -> bytes:
         if self._pos >= self._size:
             return b""
+        remaining_budget = self._max_bytes - self._bytes_read
+        if remaining_budget <= 0:
+            raise OSError("image probe read budget exceeded")
         count = (self._size - self._pos) if (n is None or n < 0) else min(int(n), self._size - self._pos)
         if count <= 0:
             return b""
-        data = os.pread(self._fd, count, self._pos)
+        to_read = min(count, remaining_budget + 1)
+        data = os.pread(self._fd, to_read, self._pos)
+        self._bytes_read += len(data)
+        if self._bytes_read > self._max_bytes:
+            raise OSError("image probe read budget exceeded")
         self._pos += len(data)
         return data
 
@@ -115,7 +125,7 @@ def _read_oriented_size_from_fd(fd: int, size: int) -> tuple[int, int] | None:
     try:
         from PIL import Image
 
-        with Image.open(_PreadStream(fd, size)) as im:
+        with Image.open(_PreadStream(fd, size, max_bytes=MAX_PROBE_READ_BYTES)) as im:
             w, h = int(im.size[0]), int(im.size[1])
             if w <= 0 or h <= 0:
                 return None
