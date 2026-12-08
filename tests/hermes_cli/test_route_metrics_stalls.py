@@ -1,5 +1,4 @@
 """Item 6: attributable stalls — per-route/method queue vs handler timing, 60s flush, and 750ms loop lag warnings."""
-import asyncio
 import json
 import logging
 from types import SimpleNamespace
@@ -136,13 +135,13 @@ def test_event_loop_lag_monitor_warns_at_750ms_and_records_bounded_metric(caplog
 
     with caplog.at_level("WARNING", logger="test.event_loop_lag"):
         # Normal tick (100ms drift < 750ms): no warning, no lag metric
-        delay, cb, args, _ = scheduled.pop(0)
+        _delay, cb, args, _ = scheduled.pop(0)
         now[0] = args[0] + 0.10
         cb(*args)
         assert not caplog.records
 
         # Stalled tick (900ms drift >= 750ms, well below old 5s threshold): warning + metric
-        delay, cb, args, _ = scheduled.pop(0)
+        _delay, cb, args, _ = scheduled.pop(0)
         now[0] = args[0] + 0.90
         cb(*args)
         assert len(caplog.records) == 1

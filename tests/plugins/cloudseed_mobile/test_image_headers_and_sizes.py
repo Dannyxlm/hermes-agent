@@ -1,8 +1,6 @@
 """Item 4: thumbnail width cap 1440, image response headers (without decoding originals on download),
 and pixel dimensions on deliverables / files index / workspace listings."""
 import io
-import os
-import sqlite3
 from pathlib import Path
 
 from PIL import Image

@@ -240,7 +240,7 @@ def rpc_dispatch_metrics(method, registered_methods, *, arrived_at=None):
 
 
 class _HTTPObservation:
-    __slots__ = ("started", "handler_started", "handler_finished")
+    __slots__ = ("handler_finished", "handler_started", "started")
 
     def __init__(self, started: float):
         self.started = started
