@@ -1,6 +1,7 @@
 """Item 4: pixel width & height on attachments, MEDIA:, card images, and history projections."""
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -178,8 +179,10 @@ def test_display_and_history_projections_emit_cached_image_dimensions(tmp_path, 
     projected_cached = _project_for_display(raw_messages, home=tmp_path, inline_images=False)
     assert projected_cached[1]["image_dimensions"][str(media_img)] == {"width": 1024, "height": 768}
 
-    # WS history projection also carries image_dimensions & card image sizes (and stays cached!)
-    ws_msgs = gw_server._history_to_messages(raw_messages, profile_home=tmp_path, image_urls=False)
+    # Opt-in WS history projection carries image_dimensions & card image sizes (and stays cached!)
+    ws_msgs = gw_server._history_to_messages(
+        raw_messages, profile_home=tmp_path, image_urls=False, image_dimensions=True,
+    )
     user_msg = next(m for m in ws_msgs if m["role"] == "user")
     asst_msg = next(m for m in ws_msgs if m["role"] == "assistant")
     tool_msg = next(m for m in ws_msgs if m["role"] == "tool")
@@ -195,3 +198,50 @@ def test_display_and_history_projections_emit_cached_image_dimensions(tmp_path, 
     os.utime(media_img, ns=(media_img.stat().st_atime_ns, media_img.stat().st_mtime_ns + 1_000_000_000))
     projected_updated = _project_for_display(raw_messages, home=tmp_path, inline_images=False)
     assert projected_updated[1]["image_dimensions"][str(media_img)] == {"width": 200, "height": 150}
+
+
+def test_p1_1_extract_text_image_paths_skips_long_line_and_caps_paths(tmp_path):
+    from utils.image_probe import _extract_text_image_paths
+
+    # Fable's exact quadratic-regex repro: 2,000 MEDIA:/... tags without image ext on one ~38 KB line.
+    long_line = " ".join(f"MEDIA:/tmp/noext_{i:04d}" for i in range(2000))
+    assert len(long_line) > 4400
+    t0 = time.perf_counter()
+    found = _extract_text_image_paths(long_line)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert found == []
+    assert elapsed_ms < 50.0, f"2,000-tag line took {elapsed_ms:.1f}ms (budget < 50ms)"
+
+    # Cap at 32 paths per message across short lines.
+    many_lines = "\n".join(f"MEDIA:/tmp/img_{i}.png" for i in range(50))
+    capped = _extract_text_image_paths(many_lines)
+    assert len(capped) == 32
+
+
+def test_p1_2_default_history_and_display_projection_do_not_probe(tmp_path, monkeypatch):
+    from gateway.session_controls import display_projection
+    from tui_gateway import server as gw_server
+    from utils import image_probe
+
+    img = _make_png(tmp_path / "pic.png", size=(300, 200))
+    raw_messages = [
+        {"id": 1, "role": "assistant", "content": f"MEDIA:{img}", "timestamp": 1700000001},
+    ]
+
+    def _forbid_probe(*args, **kwargs):
+        raise AssertionError("default projection must not probe image dimensions")
+
+    monkeypatch.setattr(image_probe, "probe_image_dimensions", _forbid_probe)
+
+    default_ws = gw_server._history_to_messages(raw_messages, profile_home=tmp_path, image_urls=False)
+    assert len(default_ws) == 1
+    assert "image_dimensions" not in default_ws[0]
+
+    default_dp = display_projection(raw_messages, str(tmp_path), image_urls=False)
+    assert len(default_dp) == 1
+    assert "image_dimensions" not in default_dp[0]
+
+    # Opt-in display_projection(image_dimensions=True) DOES enrich (used by off-loop stored reads).
+    monkeypatch.undo()
+    opt_in_dp = display_projection(raw_messages, str(tmp_path), image_urls=False, image_dimensions=True)
+    assert opt_in_dp[0]["image_dimensions"] == {str(img): {"width": 300, "height": 200}}

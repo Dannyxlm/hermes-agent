@@ -294,7 +294,9 @@ def _remember_tool_call_args(tool_calls: list, tool_call_args: dict) -> None:
             tool_call_args[tc_id] = (fn["name"], args)
 
 
-def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: bool = True) -> list[dict]:
+def _history_to_messages(
+    history: list[dict], *, profile_home=None, image_urls: bool = True, image_dimensions: bool = False,
+) -> list[dict]:
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
@@ -370,11 +372,11 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         if m.get("display_metadata"):
             msg["display_metadata"] = m["display_metadata"]
         messages.append(msg)
+    projected = project_history_commentary(messages, home=profile_home)
+    if not image_dimensions:
+        return projected
     from utils.image_probe import enrich_messages_image_dimensions
-    return enrich_messages_image_dimensions(
-        project_history_commentary(messages, home=profile_home),
-        home=profile_home,
-    )
+    return enrich_messages_image_dimensions(projected, home=profile_home)
 
 
 def _coerce_seed_history(value: Any) -> list[dict]:

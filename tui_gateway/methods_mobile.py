@@ -296,20 +296,29 @@ def _mobile_history_page(db, tip_id, chain, params):
             history_pages.publish(token, page_key, rows)
     has_more = len(rows) > limit
     selected = list(reversed(rows[:limit]))
+    profile_home = getattr(getattr(db, "db_path", None), "parent", None)
     messages = []
     for row in selected:
         history = _rows_to_conversation(db, [row], session_id=tip_id, include_ancestors=False,
                                            repair_alternation=False, include_row_ids=True)
-        projected = _history_to_messages(history)
+        projected = _history_to_messages(history, profile_home=profile_home, image_dimensions=True)
         tool_calls = history[0].get("tool_calls") if history else None
         if not projected and row["role"] == "assistant" and tool_calls and row["display_kind"] != "hidden":
-            projected = [{"role": "assistant", "text": ""}]
+            from utils.image_probe import enrich_message_image_dimensions
+            projected = [enrich_message_image_dimensions(
+                {"role": "assistant", "text": "", "tool_calls": tool_calls}, home=profile_home,
+            )]
         # Existing compact tool cards omit the result. Mobile history retains its full text too.
         for ordinal, message in enumerate(projected):
             message["row_id"] = row["id"]
             message["message_id"] = f"{row['id']}:{ordinal}"
-            if tool_calls:
+            if tool_calls and "tool_calls" not in message:
                 message["tool_calls"] = tool_calls
+                if "image_dimensions" not in message:
+                    from utils.image_probe import enrich_message_image_dimensions
+                    enriched = enrich_message_image_dimensions(message, home=profile_home)
+                    if "image_dimensions" in enriched:
+                        message["image_dimensions"] = enriched["image_dimensions"]
             if message.get("role") == "tool":
                 message["text"] = _coerce_message_text(_decode_content(row["content"]))
                 message["timestamp"] = row["timestamp"]

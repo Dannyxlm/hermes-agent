@@ -20,6 +20,8 @@ RASTER_IMAGE_EXTS = frozenset({
 })
 _EXIF_SAFE_FORMATS = frozenset({"JPEG", "TIFF", "WEBP", "HEIF", "AVIF"})
 _CACHE_MAX = 4096
+_MAX_TEXT_LINE_CHARS = 4400
+_MAX_PATHS_PER_MESSAGE = 32
 _MISS = object()
 _CACHE_LOCK = threading.Lock()
 _DIM_CACHE: OrderedDict = OrderedDict()
@@ -306,21 +308,28 @@ def _clean_token(raw: str) -> str:
 def _extract_text_image_paths(text: Any) -> list[str]:
     if not isinstance(text, str) or not text:
         return []
-    has_media = "MEDIA:" in text or "media:" in text
-    has_ref = "@image:" in text or "@file:" in text
-    if not has_media and not has_ref:
-        return []
     found: list[str] = []
-    if has_media:
-        for match in _MEDIA_TAG_RE.finditer(text):
-            cleaned = _clean_token(match.group("path"))
-            if is_raster_image_path(cleaned) and cleaned.startswith("/"):
-                found.append(cleaned)
-    if has_ref:
-        for match in _REF_TAG_RE.finditer(text):
-            cleaned = _clean_token(match.group("path"))
-            if is_raster_image_path(cleaned) and cleaned.startswith("/"):
-                found.append(cleaned)
+    for line in text.splitlines():
+        if len(line) > _MAX_TEXT_LINE_CHARS:
+            continue
+        has_media = "MEDIA:" in line or "media:" in line
+        has_ref = "@image:" in line or "@file:" in line
+        if not has_media and not has_ref:
+            continue
+        if has_media:
+            for match in _MEDIA_TAG_RE.finditer(line):
+                cleaned = _clean_token(match.group("path"))
+                if is_raster_image_path(cleaned) and cleaned.startswith("/"):
+                    found.append(cleaned)
+                    if len(found) >= _MAX_PATHS_PER_MESSAGE:
+                        return found
+        if has_ref:
+            for match in _REF_TAG_RE.finditer(line):
+                cleaned = _clean_token(match.group("path"))
+                if is_raster_image_path(cleaned) and cleaned.startswith("/"):
+                    found.append(cleaned)
+                    if len(found) >= _MAX_PATHS_PER_MESSAGE:
+                        return found
     return found
 
 
@@ -429,19 +438,30 @@ def enrich_message_image_dimensions(
             _enrich_attachment_list(parsed_dm["attachments"], dims_out, home=home, probe_cache=probe_cache)
 
     # 2. Text references (MEDIA:, @image:, @file:) across content/display_content/text
+    text_probed = 0
     for field in ("content", "display_content", "text"):
+        if text_probed >= _MAX_PATHS_PER_MESSAGE:
+            break
         val = message.get(field)
         if isinstance(val, str):
             for path in _extract_text_image_paths(val):
+                if text_probed >= _MAX_PATHS_PER_MESSAGE:
+                    break
                 if path not in dims_out:
+                    text_probed += 1
                     dims = _probe_cached(path, home=home, probe_cache=probe_cache)
                     if dims is not None:
                         dims_out[path] = {"width": dims[0], "height": dims[1]}
         elif isinstance(val, list):
             for part in val:
+                if text_probed >= _MAX_PATHS_PER_MESSAGE:
+                    break
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
                     for path in _extract_text_image_paths(part["text"]):
+                        if text_probed >= _MAX_PATHS_PER_MESSAGE:
+                            break
                         if path not in dims_out:
+                            text_probed += 1
                             dims = _probe_cached(path, home=home, probe_cache=probe_cache)
                             if dims is not None:
                                 dims_out[path] = {"width": dims[0], "height": dims[1]}
