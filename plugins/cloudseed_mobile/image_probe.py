@@ -118,7 +118,7 @@ def get_cached_meta(st: os.stat_result):
         return value
 
 
-def remember_meta(st: os.stat_result, info: ImageHeaderInfo | None) -> None:
+def remember_meta(st: os.stat_result, info: ImageHeaderInfo | None) -> ImageHeaderInfo | None:
     key = stat_cache_key(st)
     with _CACHE_LOCK:
         existing = _META_CACHE.get(key)
@@ -135,6 +135,7 @@ def remember_meta(st: os.stat_result, info: ImageHeaderInfo | None) -> None:
         _META_CACHE.move_to_end(key)
         while len(_META_CACHE) > _CACHE_MAX:
             _META_CACHE.popitem(last=False)
+    return info
 
 
 def _orientation_from_header(im) -> int | None:
@@ -203,8 +204,7 @@ def probe_fd(fd: int, st: os.stat_result | None = None, *, include_frames: bool 
             info = probe_image_header(im, include_frames=include_frames)
     except Exception:
         info = None
-    remember_meta(st, info)
-    return get_cached_meta(st) if info is not None else None
+    return remember_meta(st, info)
 
 
 def probe_fd_dimensions(fd: int, st: os.stat_result | None = None) -> tuple[int, int] | None:

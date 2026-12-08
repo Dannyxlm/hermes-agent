@@ -328,3 +328,44 @@ def test_p3_thumb_cache_prune_does_not_count_meta_sidecars_toward_file_limit(tmp
     files._prune_thumb_cache(cache_dir)
     assert len(list(bucket.glob("*.webp"))) == 4
     assert len(list(bucket.glob("*.meta.json"))) == 4
+
+
+def test_p3_4_remember_meta_returns_merged_info_and_probe_fd_never_returns_miss(tmp_path, monkeypatch):
+    from plugins.cloudseed_mobile import image_probe as plugin_probe
+
+    img_path = tmp_path / "sample.png"
+    Image.new("RGB", (120, 80), (10, 20, 30)).save(img_path, format="PNG")
+    st = os.stat(img_path)
+
+    # Pre-seed avg_color, then remember_meta without avg_color returns merged info.
+    with_color = plugin_probe.ImageHeaderInfo(
+        width=120, height=80, has_alpha=False, frame_count=1, avg_color="#0a141e", frames_probed=True,
+    )
+    assert plugin_probe.remember_meta(st, with_color) == with_color
+
+    header_only = plugin_probe.ImageHeaderInfo(
+        width=120, height=80, has_alpha=False, frame_count=None, avg_color=None, frames_probed=False,
+    )
+    merged = plugin_probe.remember_meta(st, header_only)
+    assert isinstance(merged, plugin_probe.ImageHeaderInfo)
+    assert merged.avg_color == "#0a141e"
+    assert merged.frame_count == 1
+    assert merged.frames_probed is True
+
+    # Evicting the cache immediately after remember_meta must NOT cause probe_fd to return _MISS.
+    plugin_probe._META_CACHE.clear()
+    orig_remember = plugin_probe.remember_meta
+
+    def _remember_then_evict(stat_res, info):
+        result = orig_remember(stat_res, info)
+        plugin_probe._META_CACHE.clear()
+        return result
+
+    monkeypatch.setattr(plugin_probe, "remember_meta", _remember_then_evict)
+    fd = os.open(img_path, os.O_RDONLY)
+    try:
+        probed = plugin_probe.probe_fd(fd, st)
+    finally:
+        os.close(fd)
+    assert isinstance(probed, plugin_probe.ImageHeaderInfo)
+    assert (probed.width, probed.height) == (120, 80)
