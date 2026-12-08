@@ -4,6 +4,7 @@
 
 import contextlib
 import copy
+import errno
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
@@ -263,14 +264,17 @@ def _jobs_lock_file() -> Path:
 
 
 def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
-    """Acquire before the deadline. Return False on contention timeout, None without a
-    backend, and propagate backend errors so callers can choose their fallback."""
+    """Poll LOCK_NB to bound contention; return False on timeout or None without a backend.
+    Propagate other errors so callers can choose their fallback."""
     if fcntl is not None:
         def _try_flock() -> bool:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return True
-            except BlockingIOError:
+            except OSError as exc:
+                # Some filesystems use EACCES for contention, as for the tick lock.
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise
                 return False
 
         return poll_until(_try_flock, timeout, 0.1)
@@ -298,9 +302,8 @@ def _jobs_lock():
     """Serialize a load_jobs→modify→save_jobs critical section: in-process RLock (parallel tick
     threads) plus a cross-process flock on ``<cron dir>/.jobs.lock`` (gateway vs. CLI writes —
     otherwise a `cron pause` could be clobbered and keep firing). Nested calls in one thread
-    reuse the held lock. Without a flock backend, or on flock timeout (logged loudly), it
-    degrades to in-process-only locking: a briefly torn cross-process write beats a dead
-    scheduler."""
+    reuse the held lock. If flock is unavailable, errors, or times out, fall back to the
+    in-process lock so the scheduler can continue."""
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
         _jobs_lock_state.depth = depth + 1

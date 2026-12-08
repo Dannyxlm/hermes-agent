@@ -138,7 +138,7 @@ def test_jobs_lock_reports_backend_error_instead_of_contention(monkeypatch, capl
         raise OSError(errno.EIO, "synthetic lock I/O failure")
 
     monkeypatch.setattr(jobs.fcntl, "flock", fail_flock)
-    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 2)
 
     with caplog.at_level(logging.WARNING, logger="cron.jobs"):
         with jobs._jobs_lock():
@@ -148,3 +148,45 @@ def test_jobs_lock_reports_backend_error_instead_of_contention(monkeypatch, capl
     assert "synthetic lock I/O failure" in caplog.text
     assert "another process is holding" not in caplog.text
     assert attempts == [jobs.fcntl.LOCK_EX | jobs.fcntl.LOCK_NB]
+
+
+@pytest.mark.skipif(jobs.fcntl is None, reason="POSIX fcntl/flock required")
+def test_jobs_lock_retries_eacces_contention(monkeypatch):
+    real_flock = jobs.fcntl.flock
+    attempts = 0
+
+    def contend_once(fd, operation):
+        nonlocal attempts
+        if operation == jobs.fcntl.LOCK_EX | jobs.fcntl.LOCK_NB:
+            attempts += 1
+            if attempts == 1:
+                raise OSError(errno.EACCES, "synthetic filesystem lock contention")
+        return real_flock(fd, operation)
+
+    monkeypatch.setattr(jobs.fcntl, "flock", contend_once)
+    with jobs._jobs_lock():
+        assert attempts == 2  # Retry the lock, rather than entering without it.
+
+
+@pytest.mark.skipif(jobs.fcntl is None, reason="POSIX fcntl/flock required")
+def test_fire_claim_fence_refuses_when_backend_fails(monkeypatch, caplog):
+    job_id = jobs.create_job(prompt="x", schedule="every 5m")["id"]
+    claim = jobs.claim_job_for_fire(job_id, return_job=True)
+    assert isinstance(claim, dict)
+    owner = claim["fire_claim"]["by"]
+    attempts = []
+
+    def fail_flock(fd, operation):
+        attempts.append(operation)
+        raise OSError(errno.EIO, "synthetic lock I/O failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs.fcntl, "flock", fail_flock)
+        patch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 2)
+        with jobs.fire_claim_fence(job_id, expected_owner=owner) as owns_claim:
+            assert owns_claim is False
+
+    assert attempts == [jobs.fcntl.LOCK_EX | jobs.fcntl.LOCK_NB]
+    assert "Cron fire fence unavailable" in caplog.text
+    with jobs.fire_claim_fence(job_id, expected_owner=owner) as owns_claim:
+        assert owns_claim is True
