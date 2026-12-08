@@ -296,20 +296,30 @@ def _mobile_history_page(db, tip_id, chain, params):
             history_pages.publish(token, page_key, rows)
     has_more = len(rows) > limit
     selected = list(reversed(rows[:limit]))
+    profile_home = getattr(getattr(db, "db_path", None), "parent", None)
     messages = []
     for row in selected:
         history = _rows_to_conversation(db, [row], session_id=tip_id, include_ancestors=False,
                                            repair_alternation=False, include_row_ids=True)
-        projected = _history_to_messages(history)
+        projected = _history_to_messages(history, profile_home=profile_home, image_dimensions=True)
         tool_calls = history[0].get("tool_calls") if history else None
         if not projected and row["role"] == "assistant" and tool_calls and row["display_kind"] != "hidden":
-            projected = [{"role": "assistant", "text": ""}]
+            from utils.image_probe import enrich_message_image_dimensions
+            projected = [enrich_message_image_dimensions(
+                {"role": "assistant", "text": "", "tool_calls": tool_calls}, home=profile_home,
+            )]
         # Existing compact tool cards omit the result. Mobile history retains its full text too.
         for ordinal, message in enumerate(projected):
             message["row_id"] = row["id"]
             message["message_id"] = f"{row['id']}:{ordinal}"
-            if tool_calls:
+            if tool_calls and "tool_calls" not in message:
                 message["tool_calls"] = tool_calls
+                from utils.image_probe import enrich_message_image_dimensions
+                card_dims = enrich_message_image_dimensions(
+                    {"tool_calls": tool_calls}, home=profile_home,
+                ).get("image_dimensions")
+                if card_dims:
+                    message["image_dimensions"] = {**message.get("image_dimensions", {}), **card_dims}
             if message.get("role") == "tool":
                 message["text"] = _coerce_message_text(_decode_content(row["content"]))
                 message["timestamp"] = row["timestamp"]
@@ -478,5 +488,8 @@ def _(rid, params):
 
 
 def register(server):
+    prior = getattr(server, "_MOBILE_METHODS", ())
     bind_module(globals(), server, skip=("_",))
+    if prior:
+        server._MOBILE_METHODS += tuple(name for name in prior if name not in server._MOBILE_METHODS)
     server._LONG_HANDLERS = server._LONG_HANDLERS | {"mobile.bots", "mobile.open", "mobile.snapshot"}

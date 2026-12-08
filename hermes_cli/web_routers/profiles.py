@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException, Query
 
+from gateway.session_policy import SURFACE_GROUPS
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli.web_deps import late
 from hermes_cli.config import get_process_hermes_home
@@ -556,6 +557,40 @@ def _csv_list(value: Optional[str]) -> list[str]:
     return [s.strip() for s in (value or "").split(",") if s.strip()]
 
 
+def _has_created_source_column(store) -> bool:
+    sessions_repo = getattr(store, "sessions", None)
+    if sessions_repo is not None and hasattr(sessions_repo, "records_created_surface"):
+        return bool(sessions_repo.records_created_surface())
+    holder = _listing_holder(store)
+    return any(row[1] == "created_source" for row in holder._read_all("PRAGMA table_info(sessions)"))
+
+
+def _expand_surface_sources(
+    store, *, source: str | None, sources: list[str] | None,
+) -> tuple[str | None, list[str] | None, list[str] | None]:
+    """When a caller explicitly asks for ``'local'`` alongside other sources, narrow
+    ``source='local'`` rows by ``created_source`` using ``SURFACE_GROUPS`` plus the
+    other requested labels so CLI/ACP/unknown local rows stay out while non-group
+    labels (like ``'mobile'``) keep their local rows. Requests without ``'local'``
+    (shipped Ava 3.21) stay byte-identical."""
+    requested = [source] if source else list(sources or ())
+    if not requested:
+        return source, sources, None
+    wanted = set(requested)
+    if "local" not in wanted:
+        return source, sources, None
+    other = wanted - {"local"}
+    if not other or not _has_created_source_column(store):
+        return source, sources, None
+    created: set[str] = set(other)
+    live = set(wanted)
+    for name, group in SURFACE_GROUPS.items():
+        if name in wanted:
+            live |= group
+            created |= group
+    return None, sorted(live), sorted(created)
+
+
 @sessions_router.get("/api/profiles/sessions")
 @profile_sessions_response_cache("sessions")
 def get_profiles_sessions(
@@ -604,8 +639,13 @@ def get_profiles_sessions(
             include_subagents, exclude = subagent_listing_scope(
                 home, source=filters["source"], sources=filters["sources"],
                 exclude_sources=filters["exclude_sources"])
-            scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents,
+            exp_source, exp_sources, local_created = _expand_surface_sources(
+                store, source=filters["source"], sources=filters["sources"])
+            scoped = {**filters, "source": exp_source, "sources": exp_sources,
+                      "exclude_sources": exclude, "include_subagents": include_subagents,
                       "exclude_threads": True}
+            if local_created:
+                scoped["local_created_sources"] = local_created
             rows = _profile_listing_rows(store,
                 limit=per_profile, offset=0, order_by_last_active=order == "recent",
                 # Same SQL-level blob skip as /api/sessions.

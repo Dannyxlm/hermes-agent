@@ -39,10 +39,12 @@ def _handle_admitted_request(req: dict) -> dict | None:
             code, message = contract.params_error or (4000, problem)
             return _err(rid, code, message)
     from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.route_metrics import rpc_handler_timing
 
     token = _current_rpc_method.set(method)
     try:
-        response = fn(rid, params)
+        with rpc_handler_timing():
+            response = fn(rid, params)
     except ProfileUnavailableError as exc:
         return _err(rid, 4064, str(exc))
     except SessionNotOwned as exc:  # an off-turn transcript writer lost its idle-released chat: nothing written

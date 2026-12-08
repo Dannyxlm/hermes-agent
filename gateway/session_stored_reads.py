@@ -388,7 +388,8 @@ def read_page(store, target, order, after, limit, *, profile_home, inline_images
             entries = _entries(rows, handoffs, items[:taken])
             shown = [row for kind, row in entries if kind == ROW_KIND_MESSAGE]
             return project_entries(entries, lambda marked: display_projection(
-                _call_context(store, shown, segments) + marked, profile_home, image_urls=inline_images))
+                _call_context(store, shown, segments) + marked, profile_home,
+                image_urls=inline_images, image_dimensions=True))
         projected, taken = _fit(project, roles, latest, _take(roles, latest, limit))
         through = max([through, *(rows[index]['_row_id'] for index, _ in items[:taken]
                                   if isinstance(rows[index].get('_row_id'), int))])

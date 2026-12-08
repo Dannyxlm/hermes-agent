@@ -11,7 +11,7 @@ _DISPLAY_FIELDS = frozenset({
     "tool_calls", "tool_call_id", "tool_name", "tool_use_id", "name",
     "display_kind", "display_content", "display_metadata", "tool_call_labels",
     "reasoning", "reasoning_content", "display_reasoning", "reasoning_details",
-    "attachments", "source", "_source", "_ts", "_turnTps", "token_count",
+    "attachments", "image_dimensions", "source", "_source", "_ts", "_turnTps", "token_count",
     "finish_reason", "effect_disposition", "platform_message_id", "message_id",
     "observed", "active", "compacted", "_compressed_summary",
     "context", "args", "args_text", "labels", "summary", "preview", "result",

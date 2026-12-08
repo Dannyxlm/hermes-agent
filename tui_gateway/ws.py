@@ -22,7 +22,9 @@ from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import ClientPresence
 from tui_gateway.event_replay import replay_epoch
 from tui_gateway.transport import serialize_frame
-from hermes_cli.route_metrics import client_label, rpc_dispatch_metrics
+from hermes_cli.route_metrics import (
+    client_label, rpc_arrival_time, rpc_dispatch_metrics, rpc_handler_reset, rpc_handler_timing,
+)
 
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
 from tui_gateway import ws_read_lane
@@ -413,7 +415,8 @@ async def _dispatch_request(authority_connection: Any, req: Any, req_method: Any
     with serving_local_desktop(getattr(transport, "desktop_local", False)):
         if authority_connection is None:
             return await blocking(server.dispatch, req, transport, **legacy)
-        resp = await authority_connection.dispatch(req)
+        with rpc_handler_timing():
+            resp = await authority_connection.dispatch(req)
         actor = authority_connection.actor
         if (_is_unknown_method(resp) and req_method in server._methods
                 and legacy_fallback_allowed(actor, req_method)):
@@ -421,6 +424,7 @@ async def _dispatch_request(authority_connection: Any, req: Any, req_method: Any
             # registers (pet, wake word, connectors) keeps its legacy handler. A legacy
             # session writer keeps the authority's -32601 (ws_legacy_fallback), as does a
             # method neither side knows, which the client's capability fallbacks key on.
+            rpc_handler_reset()
             resp = await blocking(dispatch_legacy, server, req, transport, actor, **legacy)
         return resp
 
@@ -514,15 +518,18 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         client_gone.set()
         held_dropped.update(key for key, started in held_waiting.items() if not started.is_set())
 
+    arrived_at_by_req: dict[int, float] = {}
+
     async def _dispatch_one(req: Any, *, read: bool = False) -> None:
         """Dispatch one request and write its inline reply."""
         nonlocal dispatch_crashes
         req_id = req.get("id") if isinstance(req, dict) else None
         req_method = req.get("method") if isinstance(req, dict) else None
+        arrived_at = arrived_at_by_req.pop(id(req), None)
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
-        with rpc_dispatch_metrics(req_method, server._methods):
+        with rpc_dispatch_metrics(req_method, server._methods, arrived_at=arrived_at):
             try:
                 resp = await _dispatch_request(authority_connection, req, req_method, transport, read=read)
             # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
@@ -560,7 +567,8 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             del held_waiting[key]  # dispatching from here on: a later disconnect lets these frames finish
             frames = held[key]
             if key in held_dropped:
-                for _ in frames:
+                for dropped in frames:
+                    arrived_at_by_req.pop(id(dropped), None)
                     held_room.release()
                 frames.clear()
             while frames:
@@ -728,10 +736,12 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 await _reply({"jsonrpc": "2.0", "result": {"ok": True}, "id": req_id}, "send_failed_after_heartbeat",
                              "ws heartbeat reply send failed peer=%s id=%s", peer, req_id)
                 continue
+            arrived_at_by_req[id(req)] = rpc_arrival_time()
             await _queue_request(req)
     except _SendFailed:
         pass
     finally:
+        arrived_at_by_req.clear()
         _client_left()
         # handle_ws always runs in a task: its own cancellation is a server shutdown.
         shutting_down = asyncio.current_task().cancelling() > 0  # type: ignore[union-attr]

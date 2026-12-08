@@ -23,13 +23,18 @@ from fastapi.responses import Response, StreamingResponse
 from hermes_cli.config import load_config, read_raw_config_readonly
 from hermes_constants import get_hermes_home, get_default_hermes_root
 from persistence.sqlite._state.holders import read_only_db_uri
+from plugins.cloudseed_mobile.image_probe import (
+    ImageHeaderInfo, MAX_PROBE_READ_BYTES, avg_color_from_bytes, compute_avg_color,
+    get_cached_meta, info_from_dict, info_to_dict, is_raster_image_path, meta_headers,
+    probe_fd, probe_fd_dimensions, remember_meta,
+)
 from plugins.cloudseed_mobile.scope import profile_id
 
 PREVIEW_BYTES = 512 * 1024
 THUMB_MAX_SOURCE_BYTES = 32 * 1024 * 1024
 THUMB_MAX_PIXELS = 100_000_000
 THUMB_MIN_WIDTH = 64
-THUMB_MAX_WIDTH = 960
+THUMB_MAX_WIDTH = 1440
 THUMB_CACHE_MAX_BYTES = 200 * 1024 * 1024
 THUMB_CACHE_MAX_FILES = 3000
 MAX_ENTRIES = 5000
@@ -334,9 +339,14 @@ def transport(profile,wid,path,reveal=False,range_header=None,head=False,stream=
     etag='"' + hashlib.sha256(f'{st.st_dev}|{st.st_ino}|{st.st_mtime_ns}|{st.st_size}'.encode()).hexdigest()[:32] + '"'
     cache_control='private, max-age=0, must-revalidate'
     headers={'Accept-Ranges':'bytes','X-Content-Type-Options':'nosniff','Cache-Control':cache_control,'ETag':etag}
+    is_raster = (not stream) and is_raster_image_path(path, mime)
     if not range_header and _etag_matches(if_none_match, etag):
+        cached_info = get_cached_meta(st) if is_raster else None
+        extra_304 = meta_headers(cached_info) if isinstance(cached_info, ImageHeaderInfo) else {}
         os.close(fd)
-        return Response(status_code=304,headers={'ETag':etag,'Cache-Control':cache_control,'X-Content-Type-Options':'nosniff'})
+        return Response(status_code=304,headers={'ETag':etag,'Cache-Control':cache_control,'X-Content-Type-Options':'nosniff',**extra_304})
+    if is_raster:
+        headers.update(meta_headers(probe_fd(fd, st)))
     start,end,status=0,size-1,200
     if range_header:
         match=re.fullmatch(r'bytes=(\d*)-(\d*)',range_header)
@@ -378,9 +388,13 @@ def _prune_thumb_cache(cache_dir: Path) -> None:
     """Best-effort LRU trim when the disk thumbnail cache exceeds its soft budget."""
     try:
         entries = []
+        sidecars = []
         total = 0
         for p in cache_dir.rglob('*'):
             if not p.is_file() or p.name.endswith('.tmp'):
+                continue
+            if p.name.endswith('.meta.json'):
+                sidecars.append(p)
                 continue
             try:
                 st = p.stat()
@@ -388,21 +402,50 @@ def _prune_thumb_cache(cache_dir: Path) -> None:
                 continue
             total += st.st_size
             entries.append((st.st_mtime, st.st_size, p))
-        if len(entries) <= THUMB_CACHE_MAX_FILES and total <= THUMB_CACHE_MAX_BYTES:
-            return
-        entries.sort(key=lambda item: item[0])
-        target_bytes = int(THUMB_CACHE_MAX_BYTES * 0.75)
-        target_files = int(THUMB_CACHE_MAX_FILES * 0.75)
-        count = len(entries)
-        for _mtime, sz, p in entries:
-            if count <= target_files and total <= target_bytes:
-                break
-            try:
-                p.unlink(missing_ok=True)
-                total -= sz
-                count -= 1
-            except OSError:
-                pass
+        if len(entries) > THUMB_CACHE_MAX_FILES or total > THUMB_CACHE_MAX_BYTES:
+            entries.sort(key=lambda item: item[0])
+            target_bytes = int(THUMB_CACHE_MAX_BYTES * 0.75)
+            target_files = int(THUMB_CACHE_MAX_FILES * 0.75)
+            count = len(entries)
+            for _mtime, sz, p in entries:
+                if count <= target_files and total <= target_bytes:
+                    break
+                try:
+                    p.unlink(missing_ok=True)
+                    total -= sz
+                    count -= 1
+                    if p.suffix in ('.webp', '.jpg'):
+                        p.with_suffix('.meta.json').unlink(missing_ok=True)
+                except OSError:
+                    pass
+        for meta in sidecars:
+            stem = meta.name[:-len('.meta.json')]
+            if not ((meta.parent / f'{stem}.webp').exists() or (meta.parent / f'{stem}.jpg').exists()):
+                try:
+                    meta.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _read_thumb_meta(meta_path: Path) -> ImageHeaderInfo | None:
+    try:
+        return info_from_dict(json.loads(meta_path.read_text(encoding='utf-8')))
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _write_thumb_meta(meta_path: Path, info: ImageHeaderInfo) -> None:
+    tmp_path = meta_path.parent / f'.{meta_path.name}.{os.getpid()}.{time.time_ns()}.tmp'
+    try:
+        tmp_fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(tmp_fd, 'wb') as handle:
+                handle.write(json.dumps(info_to_dict(info), separators=(',', ':')).encode('utf-8'))
+            os.replace(tmp_path, meta_path)
+        except OSError:
+            tmp_path.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -428,19 +471,42 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
             'Cache-Control': 'private, max-age=86400',
             'X-Content-Type-Options': 'nosniff',
         }
-        if if_none_match and etag in {tag.strip() for tag in if_none_match.split(',')}:
-            return Response(status_code=304, headers={**base_headers, 'X-Thumb-Cache': 'not-modified'})
-
         cache_dir = _thumb_cache_dir()
         bucket = cache_dir / key_hex[:2]
         webp_path = bucket / f'{key_hex}.webp'
         jpg_path = bucket / f'{key_hex}.jpg'
+        meta_path = bucket / f'{key_hex}.meta.json'
+        if if_none_match and etag in {tag.strip() for tag in if_none_match.split(',')}:
+            cached_info = get_cached_meta(st)
+            if not isinstance(cached_info, ImageHeaderInfo):
+                cached_info = _read_thumb_meta(meta_path)
+            return Response(
+                status_code=304,
+                headers={**base_headers, 'X-Thumb-Cache': 'not-modified', **meta_headers(cached_info)},
+            )
+
         for cached_path, media_type in ((webp_path, 'image/webp'), (jpg_path, 'image/jpeg')):
             try:
                 data = cached_path.read_bytes()
             except OSError:
                 continue
-            headers = {**base_headers, 'Content-Length': str(len(data)), 'X-Thumb-Cache': 'hit'}
+            cached_info = get_cached_meta(st)
+            info = cached_info if isinstance(cached_info, ImageHeaderInfo) and cached_info.avg_color else None
+            if info is None:
+                info = _read_thumb_meta(meta_path)
+            if info is None:
+                header_info = probe_fd(fd, st)
+                if header_info is not None:
+                    avg = avg_color_from_bytes(data)
+                    info = ImageHeaderInfo(
+                        width=header_info.width, height=header_info.height,
+                        has_alpha=header_info.has_alpha, frame_count=header_info.frame_count,
+                        avg_color=avg, frames_probed=True,
+                    )
+                    _write_thumb_meta(meta_path, info)
+            if info is not None:
+                remember_meta(st, info)
+            headers = {**base_headers, 'Content-Length': str(len(data)), 'X-Thumb-Cache': 'hit', **meta_headers(info)}
             if head:
                 return Response(status_code=200, headers=headers, media_type=media_type)
             return Response(content=data, status_code=200, headers=headers, media_type=media_type)
@@ -450,6 +516,7 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
         Image.MAX_IMAGE_PIXELS = THUMB_MAX_PIXELS
         raw = os.fdopen(fd, 'rb')
         fd = -1
+        info: ImageHeaderInfo | None = None
         try:
             with raw:
                 src_bytes = raw.read(THUMB_MAX_SOURCE_BYTES + 1)
@@ -458,28 +525,49 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
             with Image.open(io.BytesIO(src_bytes)) as opened:
                 if opened.width * opened.height > THUMB_MAX_PIXELS:
                     raise HTTPException(413, 'Image dimensions exceed thumbnail limit')
+                skip_gif_walk = opened.format == 'GIF' and len(src_bytes) > MAX_PROBE_READ_BYTES
+                if skip_gif_walk:
+                    frame_count = None
+                else:
+                    try:
+                        frame_count = max(1, int(getattr(opened, 'n_frames', 1) or 1))
+                    except (OSError, ValueError, EOFError):
+                        frame_count = None
+                has_alpha = ('A' in opened.getbands()) or ('transparency' in opened.info)
                 im = ImageOps.exif_transpose(opened)
-                if getattr(im, 'is_animated', False):
-                    im.seek(0)
+                orig_w, orig_h = int(im.width), int(im.height)
+                if skip_gif_walk or (frame_count is not None and frame_count > 1):
+                    if im is opened:
+                        im.seek(0)
                     im = im.convert('RGBA')
                 im.thumbnail((clamped_w, clamped_w), Image.Resampling.LANCZOS)
                 out = io.BytesIO()
                 try:
                     if im.mode not in ('RGB', 'RGBA'):
                         im = im.convert('RGBA' if 'A' in im.getbands() else 'RGB')
+                    avg_color = compute_avg_color(im)
                     im.save(out, format='WEBP', quality=80, method=4)
                     media_type, target_path = 'image/webp', webp_path
                 except Exception:
                     out = io.BytesIO()
                     if im.mode != 'RGB':
                         im = im.convert('RGB')
+                    avg_color = compute_avg_color(im)
                     im.save(out, format='JPEG', quality=82, optimize=True)
                     media_type, target_path = 'image/jpeg', jpg_path
                 data = out.getvalue()
+                if orig_w > 0 and orig_h > 0:
+                    info = ImageHeaderInfo(
+                        width=orig_w, height=orig_h, has_alpha=has_alpha,
+                        frame_count=frame_count, avg_color=avg_color, frames_probed=True,
+                    )
         except HTTPException:
             raise
         except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as exc:
             raise HTTPException(415, 'Unsupported image for thumbnail') from exc
+
+        if info is not None:
+            remember_meta(st, info)
 
         try:
             bucket.mkdir(parents=True, exist_ok=True)
@@ -494,12 +582,14 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+            if info is not None:
+                _write_thumb_meta(meta_path, info)
             if int(key_hex[:2], 16) < 4:
                 _prune_thumb_cache(cache_dir)
         except OSError:
             pass
 
-        headers = {**base_headers, 'Content-Length': str(len(data)), 'X-Thumb-Cache': 'miss'}
+        headers = {**base_headers, 'Content-Length': str(len(data)), 'X-Thumb-Cache': 'miss', **meta_headers(info)}
         if head:
             return Response(status_code=200, headers=headers, media_type=media_type)
         return Response(content=data, status_code=200, headers=headers, media_type=media_type)
@@ -557,4 +647,17 @@ def listing(profile,wid,path='',q='',cursor=None,limit=50,reveal=False):
     remaining=[i for i in items if i['path']>last]
     page=remaining[:limit]
     next_cursor=base64.urlsafe_b64encode(json.dumps({'scope':scope,'last':page[-1]['path']}).encode()).decode() if len(remaining)>limit else None
+    for entry in page:
+        if entry['isDirectory'] or not is_raster_image_path(entry['path'], entry.get('mime')):
+            continue
+        try:
+            item_fd = open_beneath(root, entry['path'], reveal)
+        except (OSError, HTTPException):
+            continue
+        try:
+            dims = probe_fd_dimensions(item_fd)
+        finally:
+            os.close(item_fd)
+        if dims is not None:
+            entry['width'], entry['height'] = dims
     return {'items':page,'next_cursor':next_cursor,'partial':partial,'workspace_id':wid,'path':path}

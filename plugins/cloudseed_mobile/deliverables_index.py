@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from persistence.sqlite._state.holders import read_only_db_uri
 from plugins.cloudseed_mobile.deliverables import delegate_child, earliest, project, decode, MAX_STRING, is_image
+from plugins.cloudseed_mobile.image_probe import probe_fd_dimensions
 from plugins.cloudseed_mobile.workspace_files import digest, open_beneath
 
 LOG=logging.getLogger(__name__)
@@ -569,7 +570,13 @@ class DeliverablesIndex:
             fd=open_beneath(root,relative,reveal=True)
         except (OSError,HTTPException):
             return False
-        os.close(fd)
+        try:
+            if row.get('width') is None and is_image(row.get('display_name'), row.get('display_type')):
+                dims = probe_fd_dimensions(fd)
+                if dims is not None:
+                    row['width'], row['height'] = dims
+        finally:
+            os.close(fd)
         return True
 
     def _artifacts(self,db,generation,keys):
@@ -682,6 +689,9 @@ class DeliverablesIndex:
                         row['version_count']=len(versions)
                         row['version_index']=next((v['index'] for v in versions if v['version_hash']==row.get('version_hash')),None)
                     row.pop('artifact_first_seen',None)
+                    if (not validates and row.get('kind')=='file' and row.get('width') is None
+                            and is_image(row.get('display_name'), row.get('display_type'))):
+                        self._exists(row)
                     items.append(row)
         except FileNotFoundError:
             items=[]; fetched=[]; meta.setdefault('partial',True)

@@ -9,6 +9,8 @@ from bisect import bisect_left
 from contextlib import contextmanager
 from contextvars import ContextVar
 import asyncio
+import functools
+import inspect
 import json
 import logging
 import math
@@ -71,19 +73,31 @@ class RouteMetrics:
         self._lock = threading.Lock()
         self._rows = {}
 
-    def record(self, label, duration_ms, output_bytes):
+    def record(self, label, duration_ms, output_bytes, *, queue_ms=None, handler_ms=None):
         with self._lock:
             # Reserve the last slot for overflow, so the cap includes `other`.
             if label not in self._rows and len(self._rows) >= self.max_labels - 1:
                 label = _OTHER
             row = self._rows.get(label)
             if row is None:
-                row = [0, 0, [0] * (len(_DURATION_MS) + 1), [0] * (len(_BYTES) + 1)]
+                row = [
+                    0, 0,
+                    [0] * (len(_DURATION_MS) + 1),
+                    [0] * (len(_BYTES) + 1),
+                    0, [0] * (len(_DURATION_MS) + 1),
+                    0, [0] * (len(_DURATION_MS) + 1),
+                ]
                 self._rows[label] = row
             row[0] += 1
             row[1] += output_bytes
             row[2][bisect_left(_DURATION_MS, duration_ms)] += 1
             row[3][bisect_left(_BYTES, output_bytes)] += 1
+            if queue_ms is not None:
+                row[4] += 1
+                row[5][bisect_left(_DURATION_MS, max(0.0, queue_ms))] += 1
+            if handler_ms is not None:
+                row[6] += 1
+                row[7][bisect_left(_DURATION_MS, max(0.0, handler_ms))] += 1
 
     def emit_summary(self):
         with self._lock:
@@ -91,21 +105,35 @@ class RouteMetrics:
         if not rows:
             return
         summary = []
-        for label, (count, byte_total, durations, sizes) in sorted(rows.items()):
-            summary.append({"label": label, "count": count, "bytes_total": byte_total,
-                            "p50_ms": _percentile(durations, _DURATION_MS, count, .50),
-                            "p95_ms": _percentile(durations, _DURATION_MS, count, .95),
-                            "p99_ms": _percentile(durations, _DURATION_MS, count, .99),
-                            "p50_bytes": _percentile(sizes, _BYTES, count, .50),
-                            "p95_bytes": _percentile(sizes, _BYTES, count, .95)})
+        for label, (count, byte_total, durations, sizes, q_count, q_hist, h_count, h_hist) in sorted(rows.items()):
+            entry = {"label": label, "count": count, "bytes_total": byte_total,
+                     "p50_ms": _percentile(durations, _DURATION_MS, count, .50),
+                     "p95_ms": _percentile(durations, _DURATION_MS, count, .95),
+                     "p99_ms": _percentile(durations, _DURATION_MS, count, .99),
+                     "p50_bytes": _percentile(sizes, _BYTES, count, .50),
+                     "p95_bytes": _percentile(sizes, _BYTES, count, .95)}
+            if q_count:
+                entry["queue_p50_ms"] = _percentile(q_hist, _DURATION_MS, q_count, .50)
+                entry["queue_p95_ms"] = _percentile(q_hist, _DURATION_MS, q_count, .95)
+                entry["queue_p99_ms"] = _percentile(q_hist, _DURATION_MS, q_count, .99)
+            if h_count:
+                entry["handler_p50_ms"] = _percentile(h_hist, _DURATION_MS, h_count, .50)
+                entry["handler_p95_ms"] = _percentile(h_hist, _DURATION_MS, h_count, .95)
+                entry["handler_p99_ms"] = _percentile(h_hist, _DURATION_MS, h_count, .99)
+            summary.append(entry)
         _LOG.info("route_metrics %s", json.dumps(summary, separators=(",", ":")))
 
 
 METRICS = RouteMetrics()
 # Scope key a middleware sets to the fixed path template of an endpoint it serves itself.
 MIDDLEWARE_ROUTE_KEY = "hermes.route_metrics.template"
-_SUMMARY_INTERVAL_S = 180.0
+_SUMMARY_INTERVAL_S = 60.0
+EVENT_LOOP_LAG_INTERVAL_S = 0.5
+EVENT_LOOP_LAG_WARN_S = 0.75
+EVENT_LOOP_STALL_WARN_S = 5.0
+EVENT_LOOP_LAG_LOG_WINDOW_S = 10.0
 _RPC: ContextVar[_RPCObservation | None] = ContextVar("route_metrics_rpc", default=None)
+_HTTP: ContextVar[_HTTPObservation | None] = ContextVar("route_metrics_http", default=None)
 _CONNECTION: ContextVar[tuple[RouteMetrics, tuple[str, str]] | None] = ContextVar("route_metrics_connection", default=None)
 _ENVELOPE_KEY = re.compile(r'\s*[,\{]\s*"(jsonrpc|id|method|result|error)"\s*:\s*')
 _DECODER = json.JSONDecoder()
@@ -132,11 +160,25 @@ def _response_status(text):
 
 
 class _RPCObservation:
-    def __init__(self, metrics, method, client):
+    def __init__(self, metrics, method, client, *, arrived_at=None):
         self.metrics = metrics
         self.label = ("rpc", method, *client)
-        self.started = time.perf_counter()
+        self.started = arrived_at if arrived_at is not None else time.perf_counter()
+        self.handler_started = None
+        self.handler_finished = None
         self.finished = False
+
+    def mark_handler_start(self):
+        if self.handler_started is None:
+            self.handler_started = time.perf_counter()
+
+    def mark_handler_end(self):
+        if self.handler_started is not None:
+            self.handler_finished = time.perf_counter()
+
+    def reset_handler_timing(self):
+        self.handler_started = None
+        self.handler_finished = None
 
     def sent(self, text):
         if self.finished:
@@ -144,13 +186,43 @@ class _RPCObservation:
         status = _response_status(text)
         if status is not None:
             self.finished = True
+            now = time.perf_counter()
+            queue_ms = None
+            handler_ms = None
+            if self.handler_started is not None:
+                queue_ms = max(0.0, (self.handler_started - self.started) * 1000.0)
+                handler_ms = max(0.0, ((self.handler_finished if self.handler_finished is not None else now) - self.handler_started) * 1000.0)
             self.metrics.record((*self.label, status),
-                                (time.perf_counter() - self.started) * 1000,
-                                len(text) if text.isascii() else len(text.encode("utf-8")))
+                                max(0.0, (now - self.started) * 1000.0),
+                                len(text) if text.isascii() else len(text.encode("utf-8")),
+                                queue_ms=queue_ms, handler_ms=handler_ms)
+
+
+def rpc_arrival_time() -> float:
+    return time.perf_counter()
 
 
 @contextmanager
-def rpc_dispatch_metrics(method, registered_methods):
+def rpc_handler_timing():
+    obs = _RPC.get()
+    if obs is None:
+        yield
+        return
+    obs.mark_handler_start()
+    try:
+        yield
+    finally:
+        obs.mark_handler_end()
+
+
+def rpc_handler_reset() -> None:
+    obs = _RPC.get()
+    if obs is not None:
+        obs.reset_handler_timing()
+
+
+@contextmanager
+def rpc_dispatch_metrics(method, registered_methods, *, arrived_at=None):
     """Context propagates through to_thread and the existing pool's copy_context.
 
     No transport proxy or ID map: both would interfere with transport ownership.
@@ -162,11 +234,132 @@ def rpc_dispatch_metrics(method, registered_methods):
         return
     metrics, client = connection
     label = method if isinstance(method, str) and method in registered_methods else "unknown_method"
-    token = _RPC.set(_RPCObservation(metrics, label, client))
+    token = _RPC.set(_RPCObservation(metrics, label, client, arrived_at=arrived_at))
     try:
         yield
     finally:
         _RPC.reset(token)
+
+
+class _HTTPObservation:
+    __slots__ = ("handler_finished", "handler_started", "started")
+
+    def __init__(self, started: float):
+        self.started = started
+        self.handler_started: float | None = None
+        self.handler_finished: float | None = None
+
+    def enter_handler(self) -> None:
+        if self.handler_started is None:
+            self.handler_started = time.perf_counter()
+
+    def exit_handler(self) -> None:
+        if self.handler_started is not None:
+            self.handler_finished = time.perf_counter()
+
+
+def _wrap_endpoint_call(call):
+    if getattr(call, "_hermes_route_timed", False):
+        return call
+    if inspect.iscoroutinefunction(call):
+        @functools.wraps(call)
+        async def _timed_async(*args, **kwargs):
+            obs = _HTTP.get()
+            if obs is None:
+                return await call(*args, **kwargs)
+            obs.enter_handler()
+            try:
+                return await call(*args, **kwargs)
+            finally:
+                obs.exit_handler()
+        _timed_async._hermes_route_timed = True
+        return _timed_async
+
+    @functools.wraps(call)
+    def _timed_sync(*args, **kwargs):
+        obs = _HTTP.get()
+        if obs is None:
+            return call(*args, **kwargs)
+        obs.enter_handler()
+        try:
+            return call(*args, **kwargs)
+        finally:
+            obs.exit_handler()
+    _timed_sync._hermes_route_timed = True
+    return _timed_sync
+
+
+def _instrument_route_list(routes) -> None:
+    for route in routes:
+        dependant = getattr(route, "dependant", None)
+        call = getattr(dependant, "call", None)
+        if callable(call) and not getattr(call, "_hermes_route_timed", False):
+            dependant.call = _wrap_endpoint_call(call)
+        sub_routes = getattr(route, "routes", None)
+        if sub_routes:
+            _instrument_route_list(sub_routes)
+
+
+def install_event_loop_lag_monitor(
+    loop,
+    *,
+    interval_s: float = EVENT_LOOP_LAG_INTERVAL_S,
+    warn_threshold_s: float = EVENT_LOOP_LAG_WARN_S,
+    stall_threshold_s: float = EVENT_LOOP_STALL_WARN_S,
+    log_window_s: float = EVENT_LOOP_LAG_LOG_WINDOW_S,
+    logger: logging.Logger = _LOG,
+    metrics: RouteMetrics = METRICS,
+):
+    """Schedule a cheap ``call_later`` monitor that warns and records bounded lag metrics.
+
+    Always reschedules before logging so a logger failure cannot terminate the monitor.
+    Preserves the legacy ``event loop stalled`` message (matched by ``scripts/iso-certify.py``)
+    strictly at ``stall_threshold_s`` (5.0 s), and emits a distinct rate-limited
+    ``event loop lag`` warning (at most once per ``log_window_s`` with an event count)
+    at ``warn_threshold_s`` (0.75 s).
+    """
+    cancelled = False
+    handle = None
+    last_lag_log_at: float | None = None
+    suppressed_count = 0
+    window_max_drift = 0.0
+
+    def _tick(expected: float) -> None:
+        nonlocal handle, last_lag_log_at, suppressed_count, window_max_drift
+        if cancelled:
+            return
+        now = loop.time()
+        drift = now - expected
+        # Reschedule before any logging or metric work so an exception never ends the chain.
+        handle = loop.call_later(interval_s, _tick, now + interval_s)
+        if drift < warn_threshold_s:
+            return
+        metrics.record(("loop", "event_loop_lag", "server", "internal", "warn"), drift * 1000.0, 0)
+        if drift >= stall_threshold_s:
+            logger.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
+            return
+        suppressed_count += 1
+        window_max_drift = max(window_max_drift, drift)
+        if last_lag_log_at is None or (now - last_lag_log_at) >= log_window_s:
+            count = suppressed_count
+            max_drift = window_max_drift
+            last_lag_log_at = now
+            suppressed_count = 0
+            window_max_drift = 0.0
+            logger.warning(
+                "event loop lag %.2fs (threshold %.2fs; %d events in last %.0fs, max %.2fs)",
+                drift, warn_threshold_s, count, log_window_s, max_drift,
+            )
+
+    handle = loop.call_later(interval_s, _tick, loop.time() + interval_s)
+
+    def _cancel() -> None:
+        nonlocal cancelled
+        cancelled = True
+        if handle is not None:
+            handle.cancel()
+
+    return _cancel
 
 
 class RouteMetricsMiddleware:
@@ -175,6 +368,32 @@ class RouteMetricsMiddleware:
     def __init__(self, app, metrics=METRICS):
         self.app = app
         self.metrics = metrics
+        self._instrumented_count = -1
+        self._instrumentation_disabled = False
+
+    def _ensure_routes_instrumented(self) -> None:
+        if self._instrumentation_disabled:
+            return
+        try:
+            cur = self.app
+            for _ in range(32):
+                routes = getattr(cur, "routes", None)
+                if routes is not None:
+                    count = len(routes)
+                    if count != self._instrumented_count:
+                        _instrument_route_list(routes)
+                        self._instrumented_count = count
+                    return
+                nxt = getattr(cur, "app", None)
+                if nxt is None or nxt is cur:
+                    return
+                cur = nxt
+        except Exception:  # health: allow BLE001 -- fail-open middleware boundary: never 500 requests if FastAPI internals change
+            self._instrumentation_disabled = True
+            _LOG.warning(
+                "route_metrics per-route handler timing disabled after instrumentation error; requests continue untimed",
+                exc_info=True,
+            )
 
     async def _report_periodically(self):
         while True:
@@ -187,6 +406,7 @@ class RouteMetricsMiddleware:
         async def lifespan_send(message):
             nonlocal reporter
             if message["type"] == "lifespan.startup.complete":
+                self._ensure_routes_instrumented()
                 reporter = asyncio.create_task(self._report_periodically())
             await send(message)
 
@@ -218,7 +438,10 @@ class RouteMetricsMiddleware:
                 _CONNECTION.reset(token)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        self._ensure_routes_instrumented()
         started = time.perf_counter()
+        obs = _HTTPObservation(started)
+        http_token = _HTTP.set(obs)
         client = client_label(scope.get("headers", ()))
         status, size = 500, 0
 
@@ -233,10 +456,18 @@ class RouteMetricsMiddleware:
         try:
             await self.app(scope, receive, measured_send)
         finally:
+            _HTTP.reset(http_token)
+            now = time.perf_counter()
             route = scope.get("route")
             # Middleware-served endpoints (no router match) name their fixed template.
             template = getattr(route, "path", None) or scope.get(MIDDLEWARE_ROUTE_KEY)
             if template is None:
                 template = "rejected" if status in (400, 401, 403, 413) else "unmatched"
             label = ("http", template, *client, f"{status // 100}xx")
-            self.metrics.record(label, (time.perf_counter() - started) * 1000, size)
+            queue_ms = None
+            handler_ms = None
+            if obs.handler_started is not None:
+                queue_ms = max(0.0, (obs.handler_started - obs.started) * 1000.0)
+                handler_ms = max(0.0, ((obs.handler_finished if obs.handler_finished is not None else now) - obs.handler_started) * 1000.0)
+            self.metrics.record(label, max(0.0, (now - started) * 1000.0), size,
+                                queue_ms=queue_ms, handler_ms=handler_ms)

@@ -34,7 +34,18 @@ def _carry_card(part, payload):
     except ValueError:  # tool.start precedes validation: a NaN card is refused, never carried
         return
     if fits:
-        part["card"] = copy.deepcopy(card)
+        copied = copy.deepcopy(card)
+        from utils.image_probe import enrich_card_image_dimensions, strip_card_image_dimensions
+        enrich_card_image_dimensions(copied)
+        try:
+            if len(card_bytes(copied)) <= MAX_CARD_BYTES:
+                part["card"] = copied
+                return
+        except ValueError:
+            pass
+        fallback = copy.deepcopy(card)
+        strip_card_image_dimensions(fallback)
+        part["card"] = fallback
 
 
 def _rich_event(session, stream, event, payload):

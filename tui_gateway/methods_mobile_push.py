@@ -466,7 +466,7 @@ def _mobile_push_plan(session):
     return sum(1 for state in states if state == "completed"), len(states)
 
 
-def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attention=None):
+def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attention=None, reply_row_id=None):
     from tui_gateway.mobile_push_payloads import AlertPreview
     done, total = session.get("_mobile_push_plan") or (0, 0)
     if attention and attention["primary"]["category"] == "HERMEX_SECURE_INPUT_V1":
@@ -485,7 +485,8 @@ def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attentio
                         step_started_at=session.get("_mobile_push_step_started_at") or 0,
                         stage_label=step_label,
                         alert_category=alert_cat,
-                        alert_summary=ask if alert_cat else "")
+                        alert_summary=ask if alert_cat else "",
+                        reply_row_id=reply_row_id)
 
 
 def _mobile_push_capture(obj):
@@ -604,10 +605,17 @@ def _mobile_push_capture_ordered(obj):
                            _mobile_push_step_id="", _mobile_push_step_started_at=0)
         if event in {"tool.start", "tool.complete"}:
             session["_mobile_push_agents"] = _mobile_push_agent_count(session)
+        persisted_turn = payload.get("persisted_turn") if isinstance(payload.get("persisted_turn"), dict) else None
+        raw_reply_row_id = (
+            persisted_turn.get("final_assistant_row_id")
+            if status == "complete" and persisted_turn
+            else None
+        )
+        reply_row_id = raw_reply_row_id if type(raw_reply_row_id) is int and raw_reply_row_id > 0 else None
         preview = _mobile_push_presentation(
             session, push_scope, reply=payload.get("text", "") if status == "complete" else "",
             ask=input_preview(session, params.get("session_id"), attention),
-            attention=attention)
+            attention=attention, reply_row_id=reply_row_id)
         signature = preview.to_json()
         if status == current and signature == session.get("_mobile_push_sig"):
             return
