@@ -311,3 +311,20 @@ def test_p2_4_hostile_files_return_none_without_raising(tmp_path):
         assert plugin_dims is None or plugin_dims == (60000, 60000)
     finally:
         os.close(fd)
+
+
+def test_p3_thumb_cache_prune_does_not_count_meta_sidecars_toward_file_limit(tmp_path, monkeypatch):
+    from plugins.cloudseed_mobile import workspace_files as files
+
+    cache_dir = tmp_path / "thumbs"
+    bucket = cache_dir / "ab"
+    bucket.mkdir(parents=True)
+    # 4 thumbnails + 4 .meta.json sidecars = 8 files total, but only 4 thumbnails <= cap of 4.
+    for i in range(4):
+        (bucket / f"k{i}.webp").write_bytes(b"img")
+        (bucket / f"k{i}.meta.json").write_text('{"width":1,"height":1,"has_alpha":false}', encoding="utf-8")
+
+    monkeypatch.setattr(files, "THUMB_CACHE_MAX_FILES", 4)
+    files._prune_thumb_cache(cache_dir)
+    assert len(list(bucket.glob("*.webp"))) == 4
+    assert len(list(bucket.glob("*.meta.json"))) == 4

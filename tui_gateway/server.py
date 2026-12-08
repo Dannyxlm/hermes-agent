@@ -807,14 +807,9 @@ def _status_update(sid: str, kind: str, text: str | None = None):
 def _image_meta(path: Path) -> dict:
     meta = {"name": path.name}
     with contextlib.suppress(Exception):
-        from utils.image_probe import probe_image_dimensions
-
-        dims = probe_image_dimensions(path, check_safety=False)
-        if dims is None:
-            from PIL import Image
-            with Image.open(path) as img:
-                dims = (int(img.size[0]), int(img.size[1]))
-        width, height = dims
+        from PIL import Image
+        with Image.open(path) as img:
+            width, height = (int(v) for v in img.size)
         # Rough attachment-display token estimate: 512px tiles at ~85 tokens/tile (cross-provider hint).
         tiles = max(1, (width + 511) // 512) * max(1, (height + 511) // 512) if width > 0 and height > 0 else 0
         meta.update(width=width, height=height, token_estimate=tiles * 85)

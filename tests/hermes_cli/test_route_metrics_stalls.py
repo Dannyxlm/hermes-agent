@@ -129,10 +129,12 @@ def test_ws_rpc_records_separate_queue_wait_and_handler_time_content_free(monkey
     assert fast_row["handler_p50_ms"] == 25 and fast_row["handler_p99_ms"] == 25
 
 
-def test_event_loop_lag_monitor_warns_at_750ms_and_records_bounded_metric(caplog):
+def test_event_loop_lag_monitor_warns_distinctly_rate_limits_and_reschedules_first(caplog):
     from hermes_cli import route_metrics
 
     assert route_metrics.EVENT_LOOP_LAG_WARN_S == 0.75
+    assert route_metrics.EVENT_LOOP_STALL_WARN_S == 5.0
+    assert route_metrics.EVENT_LOOP_LAG_LOG_WINDOW_S == 10.0
     metrics = route_metrics.RouteMetrics()
     scheduled = []
     now = [100.0]
@@ -158,22 +160,69 @@ def test_event_loop_lag_monitor_warns_at_750ms_and_records_bounded_metric(caplog
         now[0] = args[0] + 0.10
         cb(*args)
         assert not caplog.records
+        assert len(scheduled) == 1
 
-        # Stalled tick (900ms drift >= 750ms, well below old 5s threshold): warning + metric
+        # 900ms drift (>= 750ms, < 5s): distinct 'event loop lag' message (does NOT match iso-certify 'event loop stalled')
         _delay, cb, args, _ = scheduled.pop(0)
         now[0] = args[0] + 0.90
         cb(*args)
         assert len(caplog.records) == 1
-        assert "event loop stalled" in caplog.records[0].message
+        assert "event loop lag" in caplog.records[0].message
+        assert "event loop stalled" not in caplog.records[0].message
+
+        # Two more lag events within 10s window are rate-limited (no extra WARNING), but counted for next log
+        for drift in (1.10, 1.40):
+            _delay, cb, args, _ = scheduled.pop(0)
+            now[0] = args[0] + drift
+            cb(*args)
+        assert len(caplog.records) == 1
+
+        # Advance > 10s via normal ticks, then trigger one more 0.85s lag event -> logs once with count (3 events)
+        for _ in range(21):
+            _delay, cb, args, _ = scheduled.pop(0)
+            now[0] = args[0]
+            cb(*args)
+        assert len(caplog.records) == 1
+        _delay, cb, args, _ = scheduled.pop(0)
+        now[0] = args[0] + 0.85
+        cb(*args)
+        assert len(caplog.records) == 2
+        assert "3 events" in caplog.records[1].message
+        assert "event loop stalled" not in caplog.records[1].message
+
+        # >= 5.0s stall keeps legacy 'event loop stalled' wording for iso-certify.py
+        _delay, cb, args, _ = scheduled.pop(0)
+        now[0] = args[0] + 5.5
+        cb(*args)
+        assert len(caplog.records) == 3
+        assert "event loop stalled" in caplog.records[2].message
 
     cancel()
+
+    # Reschedule must happen BEFORE logging so a logging failure never ends the chain.
+    scheduled.clear()
+    now[0] = 300.0
+
+    class FailingLogger:
+        def warning(self, *args, **kwargs):
+            raise RuntimeError("log handler failed")
+
+    cancel2 = route_metrics.install_event_loop_lag_monitor(loop, logger=FailingLogger(), metrics=metrics)
+    _delay, cb, args, _ = scheduled.pop(0)
+    now[0] = args[0] + 1.0
+    try:
+        cb(*args)
+    except RuntimeError:
+        pass
+    assert len(scheduled) == 1, "monitor must reschedule before logging"
+    cancel2()
+
     with caplog.at_level("INFO", logger="hermes_cli.web_server.route_metrics"):
         metrics.emit_summary()
     line = [r.message for r in caplog.records if r.name == "hermes_cli.web_server.route_metrics"][-1]
     rows = json.loads(line.split("route_metrics ", 1)[1])
     assert rows[0]["label"] == ["loop", "event_loop_lag", "server", "internal", "warn"]
-    assert rows[0]["count"] == 1
-    assert rows[0]["p95_ms"] == 1000
+    assert rows[0]["count"] == 6
 
 
 def test_p2_2_route_instrumentation_fails_open_warns_once_and_never_retries(monkeypatch, caplog):

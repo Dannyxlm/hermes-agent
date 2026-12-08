@@ -27,13 +27,13 @@ def _make_rotated_jpg(path: Path, size=(400, 200), orientation=6):
     return path
 
 
-def test_image_meta_respects_exif_orientation(tmp_path):
+def test_p3_image_meta_preserves_existing_raw_dimensions_for_desktop_and_321(tmp_path):
     from tui_gateway.server import _image_meta
 
     jpg = _make_rotated_jpg(tmp_path / "portrait.jpg", size=(400, 200), orientation=6)
     meta = _image_meta(jpg)
-    assert meta["width"] == 200
-    assert meta["height"] == 400
+    assert meta["width"] == 400
+    assert meta["height"] == 200
 
 
 def test_p2_3_card_normalize_and_receipt_untouched_and_probes_overwrite_or_drop_spoofed_dims(tmp_path):

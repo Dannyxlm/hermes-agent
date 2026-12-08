@@ -388,9 +388,13 @@ def _prune_thumb_cache(cache_dir: Path) -> None:
     """Best-effort LRU trim when the disk thumbnail cache exceeds its soft budget."""
     try:
         entries = []
+        sidecars = []
         total = 0
         for p in cache_dir.rglob('*'):
             if not p.is_file() or p.name.endswith('.tmp'):
+                continue
+            if p.name.endswith('.meta.json'):
+                sidecars.append(p)
                 continue
             try:
                 st = p.stat()
@@ -398,23 +402,29 @@ def _prune_thumb_cache(cache_dir: Path) -> None:
                 continue
             total += st.st_size
             entries.append((st.st_mtime, st.st_size, p))
-        if len(entries) <= THUMB_CACHE_MAX_FILES and total <= THUMB_CACHE_MAX_BYTES:
-            return
-        entries.sort(key=lambda item: item[0])
-        target_bytes = int(THUMB_CACHE_MAX_BYTES * 0.75)
-        target_files = int(THUMB_CACHE_MAX_FILES * 0.75)
-        count = len(entries)
-        for _mtime, sz, p in entries:
-            if count <= target_files and total <= target_bytes:
-                break
-            try:
-                p.unlink(missing_ok=True)
-                total -= sz
-                count -= 1
-                if p.suffix in ('.webp', '.jpg'):
-                    p.with_suffix('.meta.json').unlink(missing_ok=True)
-            except OSError:
-                pass
+        if len(entries) > THUMB_CACHE_MAX_FILES or total > THUMB_CACHE_MAX_BYTES:
+            entries.sort(key=lambda item: item[0])
+            target_bytes = int(THUMB_CACHE_MAX_BYTES * 0.75)
+            target_files = int(THUMB_CACHE_MAX_FILES * 0.75)
+            count = len(entries)
+            for _mtime, sz, p in entries:
+                if count <= target_files and total <= target_bytes:
+                    break
+                try:
+                    p.unlink(missing_ok=True)
+                    total -= sz
+                    count -= 1
+                    if p.suffix in ('.webp', '.jpg'):
+                        p.with_suffix('.meta.json').unlink(missing_ok=True)
+                except OSError:
+                    pass
+        for meta in sidecars:
+            stem = meta.name[:-len('.meta.json')]
+            if not ((meta.parent / f'{stem}.webp').exists() or (meta.parent / f'{stem}.jpg').exists()):
+                try:
+                    meta.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except OSError:
         pass
 

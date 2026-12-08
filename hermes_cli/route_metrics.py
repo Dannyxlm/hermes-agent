@@ -130,6 +130,8 @@ MIDDLEWARE_ROUTE_KEY = "hermes.route_metrics.template"
 _SUMMARY_INTERVAL_S = 60.0
 EVENT_LOOP_LAG_INTERVAL_S = 0.5
 EVENT_LOOP_LAG_WARN_S = 0.75
+EVENT_LOOP_STALL_WARN_S = 5.0
+EVENT_LOOP_LAG_LOG_WINDOW_S = 10.0
 _RPC: ContextVar[_RPCObservation | None] = ContextVar("route_metrics_rpc", default=None)
 _HTTP: ContextVar[_HTTPObservation | None] = ContextVar("route_metrics_http", default=None)
 _CONNECTION: ContextVar[tuple[RouteMetrics, tuple[str, str]] | None] = ContextVar("route_metrics_connection", default=None)
@@ -303,26 +305,51 @@ def install_event_loop_lag_monitor(
     *,
     interval_s: float = EVENT_LOOP_LAG_INTERVAL_S,
     warn_threshold_s: float = EVENT_LOOP_LAG_WARN_S,
+    stall_threshold_s: float = EVENT_LOOP_STALL_WARN_S,
+    log_window_s: float = EVENT_LOOP_LAG_LOG_WINDOW_S,
     logger: logging.Logger = _LOG,
     metrics: RouteMetrics = METRICS,
 ):
-    """Schedule a cheap ``call_later`` monitor that warns and records a bounded metric on loop stalls."""
+    """Schedule a cheap ``call_later`` monitor that warns and records bounded lag metrics.
+
+    Always reschedules before logging so a logger failure cannot terminate the monitor.
+    Preserves the legacy ``event loop stalled`` message (matched by ``scripts/iso-certify.py``)
+    strictly at ``stall_threshold_s`` (5.0 s), and emits a distinct rate-limited
+    ``event loop lag`` warning (at most once per ``log_window_s`` with an event count)
+    at ``warn_threshold_s`` (0.75 s).
+    """
     cancelled = False
     handle = None
+    last_lag_log_at: float | None = None
+    suppressed_count = 0
+    window_max_drift = 0.0
 
     def _tick(expected: float) -> None:
-        nonlocal handle
+        nonlocal handle, last_lag_log_at, suppressed_count, window_max_drift
         if cancelled:
             return
         now = loop.time()
         drift = now - expected
-        if drift >= warn_threshold_s:
-            logger.warning(
-                "event loop stalled %.2fs (threshold %.2fs; GIL or sync loop work suspected)",
-                drift, warn_threshold_s,
-            )
-            metrics.record(("loop", "event_loop_lag", "server", "internal", "warn"), drift * 1000.0, 0)
+        # Reschedule before any logging or metric work so an exception never ends the chain.
         handle = loop.call_later(interval_s, _tick, now + interval_s)
+        if drift < warn_threshold_s:
+            return
+        metrics.record(("loop", "event_loop_lag", "server", "internal", "warn"), drift * 1000.0, 0)
+        if drift >= stall_threshold_s:
+            logger.warning("event loop stalled %.1fs (GIL pressure suspected)", drift)
+            return
+        suppressed_count += 1
+        window_max_drift = max(window_max_drift, drift)
+        if last_lag_log_at is None or (now - last_lag_log_at) >= log_window_s:
+            count = suppressed_count
+            max_drift = window_max_drift
+            last_lag_log_at = now
+            suppressed_count = 0
+            window_max_drift = 0.0
+            logger.warning(
+                "event loop lag %.2fs (threshold %.2fs; %d events in last %.0fs, max %.2fs)",
+                drift, warn_threshold_s, count, log_window_s, max_drift,
+            )
 
     handle = loop.call_later(interval_s, _tick, loop.time() + interval_s)
 
