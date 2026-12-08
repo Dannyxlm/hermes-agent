@@ -1,0 +1,158 @@
+"""Item 6: attributable stalls — per-route/method queue vs handler timing, 60s flush, and 750ms loop lag warnings."""
+import asyncio
+import json
+import logging
+from types import SimpleNamespace
+
+from fastapi import FastAPI, WebSocket
+from fastapi.testclient import TestClient
+
+
+def test_route_metrics_flushes_every_minute():
+    from hermes_cli import route_metrics
+
+    assert route_metrics._SUMMARY_INTERVAL_S == 60.0
+
+
+def test_http_route_records_separate_queue_and_handler_timings_content_free(monkeypatch, caplog):
+    from hermes_cli import route_metrics
+    from hermes_cli.route_metrics import RouteMetrics, RouteMetricsMiddleware
+
+    clock = [500.0]
+    monkeypatch.setattr(route_metrics, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+
+    metrics = RouteMetrics()
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def simulate_queue_delay(request, call_next):
+        clock[0] += 0.300  # 300ms before handler enters (middleware + queue wait)
+        return await call_next(request)
+
+    # Outer middleware so its arrival timestamp precedes inner middleware + threadpool wait.
+    app.add_middleware(RouteMetricsMiddleware, metrics=metrics)
+
+    @app.get("/api/sessions")
+    def list_sessions():
+        clock[0] += 0.040  # 40ms inside handler
+        return {"sessions": []}
+
+    with TestClient(app) as client:
+        resp = client.get("/api/sessions?secret_query=PRIVATE_SENTINEL", headers={"User-Agent": "HermesMobile/20261208"})
+        assert resp.status_code == 200
+
+    with caplog.at_level("INFO", logger="hermes_cli.web_server.route_metrics"):
+        metrics.emit_summary()
+
+    line = [r.message for r in caplog.records if r.name == "hermes_cli.web_server.route_metrics"][-1]
+    assert "PRIVATE_SENTINEL" not in line
+    rows = json.loads(line.split("route_metrics ", 1)[1])
+    row = next(r for r in rows if r["label"] == ["http", "/api/sessions", "phone", "20261208", "2xx"])
+    assert row["count"] == 1
+    assert row["queue_p50_ms"] == 500 and row["queue_p95_ms"] == 500 and row["queue_p99_ms"] == 500
+    assert row["handler_p50_ms"] == 50 and row["handler_p95_ms"] == 50 and row["handler_p99_ms"] == 50
+    assert row["p95_ms"] == 500
+
+
+def test_ws_rpc_records_separate_queue_wait_and_handler_time_content_free(monkeypatch, caplog):
+    from hermes_cli import route_metrics
+    from hermes_cli.route_metrics import RouteMetrics, RouteMetricsMiddleware
+    from tui_gateway import server, ws
+
+    clock = [200.0]
+    monkeypatch.setattr(route_metrics, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+
+    metrics = RouteMetrics()
+    app = FastAPI()
+    app.add_middleware(RouteMetricsMiddleware, metrics=metrics)
+
+    # First RPC occupies the serial lane so the second waits in the WS queue.
+    def slow_blocker(rid, params):
+        clock[0] += 0.600  # 600ms executing on serial lane (second request waits behind this)
+        return server._ok(rid, {"done": True})
+
+    def fast_queued(rid, params):
+        clock[0] += 0.015  # 15ms executing after dequeue
+        return server._ok(rid, {"ok": True})
+
+    monkeypatch.setitem(server._methods, "stall.block", slow_blocker)
+    monkeypatch.setitem(server._methods, "stall.fast", fast_queued)
+    for name in (
+        "_ensure_skin_watcher", "_ensure_lease_watcher",
+        "_start_backend_heartbeat_refresher", "_schedule_startup_orphan_sweep",
+    ):
+        monkeypatch.setattr(server, name, lambda: None)
+    monkeypatch.setattr(ws, "_note_dashboard_client_activity", lambda **kw: None)
+
+    @app.websocket("/api/ws")
+    async def endpoint(socket: WebSocket):
+        await ws.handle_ws(socket)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/ws", headers={"User-Agent": "HermesMobile/20261208"}) as socket:
+            assert socket.receive_json()["method"] == "event"
+            socket.send_json({"jsonrpc": "2.0", "id": "SECRET_ID_1", "method": "stall.block", "params": {"body": "SECRET_BODY"}})
+            socket.send_json({"jsonrpc": "2.0", "id": "SECRET_ID_2", "method": "stall.fast", "params": {"body": "SECRET_BODY"}})
+            r1 = socket.receive_json()
+            r2 = socket.receive_json()
+            assert r1["id"] == "SECRET_ID_1" and r2["id"] == "SECRET_ID_2"
+
+    with caplog.at_level("INFO", logger="hermes_cli.web_server.route_metrics"):
+        metrics.emit_summary()
+    line = [r.message for r in caplog.records if r.name == "hermes_cli.web_server.route_metrics"][-1]
+    assert "SECRET_" not in line
+    rows = {tuple(r["label"]): r for r in json.loads(line.split("route_metrics ", 1)[1])}
+    block_row = rows[("rpc", "stall.block", "phone", "20261208", "success")]
+    fast_row = rows[("rpc", "stall.fast", "phone", "20261208", "success")]
+    assert block_row["handler_p95_ms"] == 1000
+    assert fast_row["handler_p95_ms"] == 25
+    # fast_row waited in queue while slow_blocker ran on the serial lane (or at least recorded queue_* keys)
+    assert "queue_p50_ms" in fast_row and "queue_p95_ms" in fast_row and "queue_p99_ms" in fast_row
+    assert "handler_p50_ms" in fast_row and "handler_p99_ms" in fast_row
+
+
+def test_event_loop_lag_monitor_warns_at_750ms_and_records_bounded_metric(caplog):
+    from hermes_cli import route_metrics
+
+    assert route_metrics.EVENT_LOOP_LAG_WARN_S == 0.75
+    metrics = route_metrics.RouteMetrics()
+    scheduled = []
+    now = [100.0]
+
+    class FakeLoop:
+        def time(self):
+            return now[0]
+
+        def call_later(self, delay, callback, *args):
+            handle = SimpleNamespace(cancelled=False)
+            handle.cancel = lambda: setattr(handle, "cancelled", True)
+            scheduled.append((delay, callback, args, handle))
+            return handle
+
+    loop = FakeLoop()
+    log = logging.getLogger("test.event_loop_lag")
+    cancel = route_metrics.install_event_loop_lag_monitor(loop, logger=log, metrics=metrics)
+    assert len(scheduled) == 1
+
+    with caplog.at_level("WARNING", logger="test.event_loop_lag"):
+        # Normal tick (100ms drift < 750ms): no warning, no lag metric
+        delay, cb, args, _ = scheduled.pop(0)
+        now[0] = args[0] + 0.10
+        cb(*args)
+        assert not caplog.records
+
+        # Stalled tick (900ms drift >= 750ms, well below old 5s threshold): warning + metric
+        delay, cb, args, _ = scheduled.pop(0)
+        now[0] = args[0] + 0.90
+        cb(*args)
+        assert len(caplog.records) == 1
+        assert "event loop stalled" in caplog.records[0].message
+
+    cancel()
+    with caplog.at_level("INFO", logger="hermes_cli.web_server.route_metrics"):
+        metrics.emit_summary()
+    line = [r.message for r in caplog.records if r.name == "hermes_cli.web_server.route_metrics"][-1]
+    rows = json.loads(line.split("route_metrics ", 1)[1])
+    assert rows[0]["label"] == ["loop", "event_loop_lag", "server", "internal", "warn"]
+    assert rows[0]["count"] == 1
+    assert rows[0]["p95_ms"] == 1000
