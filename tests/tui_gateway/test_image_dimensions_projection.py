@@ -273,6 +273,25 @@ def test_p1_1_extract_text_image_paths_skips_long_line_and_caps_paths(tmp_path):
     capped = _extract_text_image_paths(many_lines)
     assert len(capped) == 32
 
+    # P3-3: 25 lines of ~4,399 chars (~110 KB) of non-image MEDIA: tags must stay under 50 ms
+    # because every regex match counts toward _MAX_TAGS_EXAMINED (64), not just image paths.
+    near_cap_line = " ".join(f"MEDIA:/tmp/noext_{i:04d}" for i in range(200))
+    assert 4300 <= len(near_cap_line) <= 4400
+    multi_line_110kb = "\n".join(near_cap_line for _ in range(25))
+    t1 = time.perf_counter()
+    found_multi = _extract_text_image_paths(multi_line_110kb)
+    elapsed_multi_ms = (time.perf_counter() - t1) * 1000.0
+    assert found_multi == []
+    assert elapsed_multi_ms < 50.0, f"25-line (110 KB) non-image tags took {elapsed_multi_ms:.1f}ms (budget < 50ms)"
+
+    # Budget is shared across both MEDIA: and @image:/@file: regexes.
+    mixed_non_images = "\n".join(
+        [f"MEDIA:/tmp/noext_{i}" for i in range(40)]
+        + [f"@file:/tmp/noext_{i}.txt" for i in range(30)]
+        + ["MEDIA:/tmp/after_cap.png"]
+    )
+    assert _extract_text_image_paths(mixed_non_images) == []
+
 
 def test_p1_2_default_history_and_display_projection_do_not_probe(tmp_path, monkeypatch):
     from gateway.session_controls import display_projection

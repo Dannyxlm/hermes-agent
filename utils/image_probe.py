@@ -23,6 +23,7 @@ MAX_PROBE_READ_BYTES = 8 * 1024 * 1024
 _CACHE_MAX = 4096
 _MAX_TEXT_LINE_CHARS = 4400
 _MAX_PATHS_PER_MESSAGE = 32
+_MAX_TAGS_EXAMINED = 64
 _MISS = object()
 _CACHE_LOCK = threading.Lock()
 _DIM_CACHE: OrderedDict = OrderedDict()
@@ -337,6 +338,7 @@ def _extract_text_image_paths(text: Any) -> list[str]:
     if not isinstance(text, str) or not text:
         return []
     found: list[str] = []
+    examined = 0
     for line in text.splitlines():
         if len(line) > _MAX_TEXT_LINE_CHARS:
             continue
@@ -346,18 +348,24 @@ def _extract_text_image_paths(text: Any) -> list[str]:
             continue
         if has_media:
             for match in _MEDIA_TAG_RE.finditer(line):
+                examined += 1
                 cleaned = _clean_token(match.group("path"))
                 if is_raster_image_path(cleaned) and cleaned.startswith("/"):
                     found.append(cleaned)
                     if len(found) >= _MAX_PATHS_PER_MESSAGE:
                         return found
+                if examined >= _MAX_TAGS_EXAMINED:
+                    return found
         if has_ref:
             for match in _REF_TAG_RE.finditer(line):
+                examined += 1
                 cleaned = _clean_token(match.group("path"))
                 if is_raster_image_path(cleaned) and cleaned.startswith("/"):
                     found.append(cleaned)
                     if len(found) >= _MAX_PATHS_PER_MESSAGE:
                         return found
+                if examined >= _MAX_TAGS_EXAMINED:
+                    return found
     return found
 
 
