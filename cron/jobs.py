@@ -263,16 +263,14 @@ def _jobs_lock_file() -> Path:
 
 
 def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
-    """Bounded exclusive lock: True when acquired, False on timeout, None when no backend exists. A
-    blocking flock(LOCK_EX) taken under the in-process lock would let a wedged sibling freeze
-    EVERY cron function forever, so poll LOCK_NB against a deadline; the caller picks the
-    degraded mode."""
+    """Acquire before the deadline. Return False on contention timeout, None without a
+    backend, and propagate backend errors so callers can choose their fallback."""
     if fcntl is not None:
         def _try_flock() -> bool:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return True
-            except OSError:
+            except BlockingIOError:
                 return False
 
         return poll_until(_try_flock, timeout, 0.1)
@@ -328,20 +326,22 @@ def _jobs_lock():
                 ensure_dirs()
                 lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8-sig")
                 lock_fd.seek(0)
-                if _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS) is False:
+                acquired = _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS)
+                if acquired is False:
                     logger.error(
                         "Timed out after %.0fs waiting for the cron "
                         "jobs lock (%s) — another process is holding "
                         "it. Proceeding with in-process locking only "
                         "so the scheduler stays alive (#60703).",
                         _JOBS_LOCK_TIMEOUT_SECONDS, _jobs_lock_file())
-                    with contextlib.suppress(OSError):
-                        lock_fd.close()
-                    lock_fd = None
             except OSError as e:
-                # A locking failure must never take down cron writes — in-process lock still held.
+                acquired = False
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only", e)
+            if not acquired and lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    lock_fd.close()
+                lock_fd = None
             try:
                 yield
             finally:

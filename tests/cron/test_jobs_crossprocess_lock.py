@@ -13,6 +13,8 @@ lock. This test proves the lock actually excludes a *separate process*, which an
 in-process ``threading.Lock`` cannot do.
 """
 
+import errno
+import logging
 import os
 import subprocess
 import sys
@@ -125,3 +127,24 @@ def test_jobs_lock_excludes_another_process(tmp_path, monkeypatch):
     # Once the child has released, the lock is freely acquirable again.
     with jobs._jobs_lock():
         pass
+
+
+@pytest.mark.skipif(jobs.fcntl is None, reason="POSIX fcntl/flock required")
+def test_jobs_lock_reports_backend_error_instead_of_contention(monkeypatch, caplog):
+    attempts = []
+
+    def fail_flock(fd, operation):
+        attempts.append(operation)
+        raise OSError(errno.EIO, "synthetic lock I/O failure")
+
+    monkeypatch.setattr(jobs.fcntl, "flock", fail_flock)
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0)
+
+    with caplog.at_level(logging.WARNING, logger="cron.jobs"):
+        with jobs._jobs_lock():
+            pass  # This store intentionally falls back to process-local locking.
+
+    assert "jobs.json cross-process lock unavailable" in caplog.text
+    assert "synthetic lock I/O failure" in caplog.text
+    assert "another process is holding" not in caplog.text
+    assert attempts == [jobs.fcntl.LOCK_EX | jobs.fcntl.LOCK_NB]
