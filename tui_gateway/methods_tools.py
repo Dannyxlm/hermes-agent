@@ -19,7 +19,7 @@ _profile_scoped = _registry.profile_scoped
 # ─── Shared helpers ──────────────────────────────────────────────────────────
 def _profile_scoped_rpc(
     fail_code: int, *, required=(), catch_resolve: bool = True, prefix: str = "",
-    scoped: bool = True, live_session: bool = False,
+    scoped: bool = True, live_session: bool = False, wait_agent: bool = True,
 ):
     """Wrap a handler body with the optional ``profile`` runtime scope. Order: ``required``
     params (4063 ``<key> required``) → ``live_session`` resolution via ``_sess`` (waits for the
@@ -43,7 +43,7 @@ def _profile_scoped_rpc(
                     return _err(rid, 4063, f"{key} required")
             args = (rid, params)
             if live_session:
-                session, err = _sess(params, rid)
+                session, err = (_sess if wait_agent else _sess_nowait)(params, rid)
                 if err:
                     return err
                 args = (rid, params, session)
@@ -75,15 +75,15 @@ def _profile_scoped_rpc(
     return deco
 
 
-def _guarded(fail_code: int, prefix: str = "", *, live_session: bool = False):
+def _guarded(fail_code: int, prefix: str = "", *, live_session: bool = False, wait_agent: bool = True):
     """Body exceptions → ``_err(rid, fail_code, prefix + str(e))``; no profile scope. ``live_session``
     resolves the session first and calls ``body(rid, params, session)``."""
-    return _profile_scoped_rpc(fail_code, prefix=prefix, scoped=False, live_session=live_session)
+    return _profile_scoped_rpc(fail_code, prefix=prefix, scoped=False, live_session=live_session, wait_agent=wait_agent)
 
 
-def _rpc(name: str, fail_code: int, prefix: str = "", *, live_session: bool = False):
+def _rpc(name: str, fail_code: int, prefix: str = "", *, live_session: bool = False, wait_agent: bool = True):
     """``@method(name)`` + ``_guarded``."""
-    return lambda body: method(name)(_guarded(fail_code, prefix, live_session=live_session)(body))
+    return lambda body: method(name)(_guarded(fail_code, prefix, live_session=live_session, wait_agent=wait_agent)(body))
 
 
 def _scoped_rpc(name: str, fail_code: int = 5024, **kw):
@@ -280,7 +280,7 @@ for _name, (_code, _build) in _SIMPLE_RPCS.items():
     # Look the builder up at call time: bind_module rebinds the table's lambdas onto server globals.
     _rpc(_name, _code)(lambda rid, params, _n=_name: _ok(rid, _SIMPLE_RPCS[_n][1](params)))
 del _name, _code, _build
-_rpc("process.list", 5010, live_session=True)(
+_rpc("process.list", 5010, live_session=True, wait_agent=False)(
     lambda rid, params, session: _ok(rid, {"processes": _session_processes(session)}))
 
 
