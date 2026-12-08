@@ -4,6 +4,7 @@
 
 import contextlib
 import copy
+import errno
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 import json
@@ -263,16 +264,17 @@ def _jobs_lock_file() -> Path:
 
 
 def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
-    """Bounded exclusive lock: True when acquired, False on timeout, None when no backend exists. A
-    blocking flock(LOCK_EX) taken under the in-process lock would let a wedged sibling freeze
-    EVERY cron function forever, so poll LOCK_NB against a deadline; the caller picks the
-    degraded mode."""
+    """Poll LOCK_NB to bound contention; return False on timeout or None without a backend.
+    Propagate other errors so callers can choose their fallback."""
     if fcntl is not None:
         def _try_flock() -> bool:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return True
-            except OSError:
+            except OSError as exc:
+                # Some filesystems use EACCES for contention, as for the tick lock.
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise
                 return False
 
         return poll_until(_try_flock, timeout, 0.1)
@@ -300,9 +302,8 @@ def _jobs_lock():
     """Serialize a load_jobs→modify→save_jobs critical section: in-process RLock (parallel tick
     threads) plus a cross-process flock on ``<cron dir>/.jobs.lock`` (gateway vs. CLI writes —
     otherwise a `cron pause` could be clobbered and keep firing). Nested calls in one thread
-    reuse the held lock. Without a flock backend, or on flock timeout (logged loudly), it
-    degrades to in-process-only locking: a briefly torn cross-process write beats a dead
-    scheduler."""
+    reuse the held lock. If flock is unavailable, errors, or times out, fall back to the
+    in-process lock so the scheduler can continue."""
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
         _jobs_lock_state.depth = depth + 1
@@ -328,20 +329,22 @@ def _jobs_lock():
                 ensure_dirs()
                 lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8-sig")
                 lock_fd.seek(0)
-                if _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS) is False:
+                acquired = _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS)
+                if acquired is False:
                     logger.error(
                         "Timed out after %.0fs waiting for the cron "
                         "jobs lock (%s) — another process is holding "
                         "it. Proceeding with in-process locking only "
                         "so the scheduler stays alive (#60703).",
                         _JOBS_LOCK_TIMEOUT_SECONDS, _jobs_lock_file())
-                    with contextlib.suppress(OSError):
-                        lock_fd.close()
-                    lock_fd = None
             except OSError as e:
-                # A locking failure must never take down cron writes — in-process lock still held.
+                acquired = False
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only", e)
+            if not acquired and lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    lock_fd.close()
+                lock_fd = None
             try:
                 yield
             finally:
