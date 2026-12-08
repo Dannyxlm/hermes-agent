@@ -232,24 +232,45 @@ def _card_image_holders(card: dict) -> list[dict]:
     return holders
 
 
+def strip_card_image_dimensions(card: dict) -> bool:
+    """Remove any model-supplied ``width``/``height`` from card image dicts in-place."""
+    if not isinstance(card, dict):
+        return False
+    changed = False
+    for holder in _card_image_holders(card):
+        if "width" in holder or "height" in holder:
+            holder.pop("width", None)
+            holder.pop("height", None)
+            changed = True
+    return changed
+
+
 def enrich_card_image_dimensions(
     card: dict,
     *,
     home: Path | None = None,
     probe_cache: dict[str, tuple[int, int] | None] | None = None,
 ) -> bool:
-    """Add optional integer ``width`` and ``height`` onto gallery/compose card image dicts in-place."""
+    """Probe and overwrite ``width``/``height`` on gallery/compose card image dicts in-place.
+
+    Never trusts model-supplied numbers: overwrites with the probed size, or drops
+    ``width``/``height`` when the probe returns nothing.
+    """
     if not isinstance(card, dict):
         return False
     changed = False
     for holder in _card_image_holders(card):
-        if _has_valid_dims(holder):
-            continue
         file_path = holder["file"]
         dims = _probe_cached(file_path, home=home, probe_cache=probe_cache)
         if dims is not None:
-            holder["width"], holder["height"] = dims
-            changed = True
+            if holder.get("width") != dims[0] or holder.get("height") != dims[1]:
+                holder["width"], holder["height"] = dims
+                changed = True
+        else:
+            if "width" in holder or "height" in holder:
+                holder.pop("width", None)
+                holder.pop("height", None)
+                changed = True
     return changed
 
 
@@ -259,18 +280,15 @@ def collect_card_image_dimensions(
     home: Path | None = None,
     probe_cache: dict[str, tuple[int, int] | None] | None = None,
 ) -> dict[str, dict[str, int]]:
-    """Return ``{file_path: {"width": w, "height": h}}`` for all raster images referenced by a card."""
+    """Return ``{file_path: {"width": w, "height": h}}`` by always probing card raster images."""
     if not isinstance(card, dict):
         return {}
     out: dict[str, dict[str, int]] = {}
     for holder in _card_image_holders(card):
         file_path = holder["file"]
-        if _has_valid_dims(holder):
-            out[file_path] = {"width": holder["width"], "height": holder["height"]}
-        else:
-            dims = _probe_cached(file_path, home=home, probe_cache=probe_cache)
-            if dims is not None:
-                out[file_path] = {"width": dims[0], "height": dims[1]}
+        dims = _probe_cached(file_path, home=home, probe_cache=probe_cache)
+        if dims is not None:
+            out[file_path] = {"width": dims[0], "height": dims[1]}
     if card.get("kind") == "link":
         data = card.get("data")
         link_img = data.get("image") if isinstance(data, dict) else None

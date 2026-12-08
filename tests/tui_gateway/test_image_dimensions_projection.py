@@ -36,29 +36,27 @@ def test_image_meta_respects_exif_orientation(tmp_path):
     assert meta["height"] == 400
 
 
-def test_show_card_normalizes_and_receipts_image_dimensions(tmp_path):
+def test_p2_3_card_normalize_and_receipt_untouched_and_probes_overwrite_or_drop_spoofed_dims(tmp_path):
     (get_hermes_home() / "config.yaml").write_text("cards:\n  enabled: true\n", encoding="utf-8")
     invalidate_check_fn_cache()
     try:
         pic1 = _make_png(tmp_path / "one.png", size=(640, 480))
         pic2 = _make_rotated_jpg(tmp_path / "two.jpg", size=(800, 400), orientation=6)
         link_img = _make_png(tmp_path / "preview.png", size=(1200, 630))
+        missing = tmp_path / "missing.png"
 
         from tools.cards.normalize import normalize_card
-        from tools.cards.validate import unknown_field_warnings, validate_card
+        from tui_gateway.session_stream_cut import _carry_card
+        from utils.image_probe import collect_card_image_dimensions, enrich_card_image_dimensions
 
+        # Core normalize_card must NOT rewrite show_card arguments with dimensions.
         gallery = {
             "kind": "gallery",
             "title": "Photos",
             "data": {"images": [{"file": str(pic1)}, {"file": str(pic2), "caption": "rotated"}]},
         }
-        norm_gallery = normalize_card(gallery)
-        assert norm_gallery["data"]["images"][0]["width"] == 640
-        assert norm_gallery["data"]["images"][0]["height"] == 480
-        assert norm_gallery["data"]["images"][1]["width"] == 400
-        assert norm_gallery["data"]["images"][1]["height"] == 800
-        assert validate_card(norm_gallery) == []
-        assert unknown_field_warnings(norm_gallery) == []
+        assert normalize_card(gallery) is gallery
+        assert "width" not in gallery["data"]["images"][0]
 
         compose = {
             "kind": "compose",
@@ -69,13 +67,10 @@ def test_show_card_normalizes_and_receipts_image_dimensions(tmp_path):
                 "blocks": [{"type": "image", "file": str(pic2)}],
             },
         }
-        norm_compose = normalize_card(compose)
-        assert norm_compose["data"]["hero"]["width"] == 640
-        assert norm_compose["data"]["hero"]["height"] == 480
-        assert norm_compose["data"]["blocks"][0]["width"] == 400
-        assert norm_compose["data"]["blocks"][0]["height"] == 800
-        assert validate_card(norm_compose) == []
+        assert normalize_card(compose) is compose
+        assert "width" not in compose["data"]["hero"]
 
+        # Core show_card receipt must NOT include image_dimensions.
         link_card = {
             "kind": "link",
             "title": "Article",
@@ -87,7 +82,49 @@ def test_show_card_normalizes_and_receipts_image_dimensions(tmp_path):
             )
         )
         assert receipt["ok"] is True
-        assert receipt["image_dimensions"] == {str(link_img): {"width": 1200, "height": 630}}
+        assert "image_dimensions" not in receipt
+
+        # Model-supplied spoofed dimensions are ALWAYS overwritten by probed dims, or dropped if unprobeable.
+        spoofed_gallery = {
+            "kind": "gallery",
+            "title": "Spoofed",
+            "data": {
+                "images": [
+                    {"file": str(pic1), "width": 9999, "height": 1},
+                    {"file": str(missing), "width": 7777, "height": 2},
+                ]
+            },
+        }
+        collected = collect_card_image_dimensions(spoofed_gallery)
+        assert collected == {str(pic1): {"width": 640, "height": 480}}
+
+        changed = enrich_card_image_dimensions(spoofed_gallery)
+        assert changed is True
+        assert spoofed_gallery["data"]["images"][0]["width"] == 640
+        assert spoofed_gallery["data"]["images"][0]["height"] == 480
+        assert "width" not in spoofed_gallery["data"]["images"][1]
+        assert "height" not in spoofed_gallery["data"]["images"][1]
+
+        # _carry_card overwrites spoofed dims and drops unprobeable spoofed dims too.
+        part = {"kind": "tool", "tool_id": "t-spoof", "name": "show_card", "status": "running"}
+        _carry_card(
+            part,
+            {
+                "args": {
+                    "kind": "compose",
+                    "title": "Spoofed live",
+                    "alt": "Spoofed",
+                    "data": {
+                        "hero": {"type": "image", "file": str(pic2), "width": 12, "height": 34},
+                        "blocks": [{"type": "image", "file": str(missing), "width": 56, "height": 78}],
+                    },
+                }
+            },
+        )
+        assert part["card"]["data"]["hero"]["width"] == 400
+        assert part["card"]["data"]["hero"]["height"] == 800
+        assert "width" not in part["card"]["data"]["blocks"][0]
+        assert "height" not in part["card"]["data"]["blocks"][0]
     finally:
         invalidate_check_fn_cache()
 

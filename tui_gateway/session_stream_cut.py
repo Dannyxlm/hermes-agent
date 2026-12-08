@@ -35,7 +35,7 @@ def _carry_card(part, payload):
         return
     if fits:
         copied = copy.deepcopy(card)
-        from utils.image_probe import enrich_card_image_dimensions
+        from utils.image_probe import enrich_card_image_dimensions, strip_card_image_dimensions
         if enrich_card_image_dimensions(copied):
             try:
                 if len(card_bytes(copied)) <= MAX_CARD_BYTES:
@@ -43,7 +43,9 @@ def _carry_card(part, payload):
                     return
             except ValueError:
                 pass
-        part["card"] = copy.deepcopy(card)
+        fallback = copy.deepcopy(card)
+        strip_card_image_dimensions(fallback)
+        part["card"] = fallback
 
 
 def _rich_event(session, stream, event, payload):
