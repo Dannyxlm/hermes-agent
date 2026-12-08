@@ -86,5 +86,14 @@ _hermex_rpc("skills.changes.get", _hermex_change)
 _hermex_rpc("skills.changes.decide", _hermex_decide)
 
 
+_HERMEX_LIVE_MOBILE_METHODS = (
+    "skills.changes.list", "skills.changes.get", "skills.changes.decide",
+)
+
+
 def register(server):
     bind_module(globals(), server)
+    existing = getattr(server, "_MOBILE_METHODS", ())
+    server._MOBILE_METHODS = existing + tuple(
+        name for name in _HERMEX_LIVE_MOBILE_METHODS if name not in existing
+    )

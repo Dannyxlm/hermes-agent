@@ -34,3 +34,6 @@ def _call(server, name, rid, params):
 def register(server):
     for name in ("team.activity", "cron.summary"):
         server.register_method(name, lambda rid, params, method=name: _call(server, method, rid, params))
+    existing = getattr(server, "_MOBILE_METHODS", ())
+    if "team.activity" not in existing:
+        server._MOBILE_METHODS = existing + ("team.activity",)

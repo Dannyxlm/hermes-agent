@@ -478,5 +478,8 @@ def _(rid, params):
 
 
 def register(server):
+    prior = getattr(server, "_MOBILE_METHODS", ())
     bind_module(globals(), server, skip=("_",))
+    if prior:
+        server._MOBILE_METHODS += tuple(name for name in prior if name not in server._MOBILE_METHODS)
     server._LONG_HANDLERS = server._LONG_HANDLERS | {"mobile.bots", "mobile.open", "mobile.snapshot"}

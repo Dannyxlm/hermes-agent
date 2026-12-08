@@ -503,3 +503,14 @@ def test_mobile_open_registers_answer_support_only_after_valid_attachment(mobile
     assert server_requests.answers_requests(peer)
     server_requests.forget(peer)
     assert not server_requests.answers_requests(peer)
+
+
+def test_capabilities_advertises_registered_skill_changes_and_team_activity(mobile_home, peer):
+    """L3-10: mobile.capabilities must advertise skills.changes.* and team.activity that the server registers."""
+    caps = rpc("mobile.capabilities")["result"]
+    methods = caps["methods"]
+    expected = {"skills.changes.list", "skills.changes.get", "skills.changes.decide", "team.activity"}
+    assert expected <= set(methods), f"missing from mobile.capabilities.methods: {sorted(expected - set(methods))}"
+    assert len(methods) == len(set(methods)), "duplicate method names in mobile.capabilities.methods"
+    for name in expected:
+        assert name in server._methods, f"advertised method {name!r} is not registered"
