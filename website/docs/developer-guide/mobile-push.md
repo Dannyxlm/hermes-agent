@@ -65,8 +65,17 @@ authorize a profile. Unsupported/disabled configuration returns error 4405.
 created at `message.start`, before the transport delivery path, and survives restart.
 
 Native alerts carry `hermex.destination = {version: 1, surface: "native",
-installation_id, connection_id, profile, canonical_root_id, run_id}`. Taps must
+installation_id, connection_id, profile, canonical_root_id, run_id}` (or
+`session_id` for `native_session`/`chats`). Taps must
 validate the installed connection and authenticate before reopening that exact root.
+On completed chat reply alerts (`hermex.status == "complete"`, non-`connection`
+surfaces), the server also includes `aps["content-available"] = 1` (keeping
+`apns-push-type: alert`, `alert`, `sound`, `mutable-content`, `category`, and
+`thread-id` unchanged) and, when the persisted assistant row ID is known from
+`message.complete.persisted_turn.final_assistant_row_id`, an optional positive
+integer `hermex.destination.reply_row_id` so the phone can pre-warm the latest
+reply tail before tap. No message text is added when `preview_enabled` is false;
+attention alerts, Live Activity updates, and Unified Inbox pushes are unchanged.
 An approval alert only opens the app; the existing approval RPC remains authority.
 The top-level `event_id` is a stable SHA-256 digest of the persisted canonical event
 identity. Use it for device-side duplicate suppression across retries/restarts.

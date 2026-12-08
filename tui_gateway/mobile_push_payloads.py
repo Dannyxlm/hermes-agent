@@ -137,6 +137,7 @@ class AlertPreview:
     stage_label: str = ""
     alert_category: str = ""
     alert_summary: str = ""
+    reply_row_id: int | None = None
 
     def alert(self, status):
         alert = generic_alert(status)
@@ -228,7 +229,13 @@ def alert_payload(subscription, run, scope, preview=None):
         alert["subtitle"] = "Done · " + completion_summary(run, preview)
     # thread-id is the opaque scope digest, so one chat stacks as one thread without naming it.
     aps = {"alert": alert, "sound": "default", "mutable-content": 1, "thread-id": scope.key}
-    payload = {"aps": aps, "hermex.destination": destination(subscription, scope, run["run_id"]),
+    dest = destination(subscription, scope, run["run_id"])
+    if run["status"] == "complete" and scope.surface != "connection":
+        aps["content-available"] = 1
+        reply_row_id = preview.reply_row_id if preview is not None else None
+        if type(reply_row_id) is int and reply_row_id > 0:
+            dest["reply_row_id"] = reply_row_id
+    payload = {"aps": aps, "hermex.destination": dest,
                "hermex.status": run["status"], "hermex.run_started_at": run["started_at"],
                "hermex.updated_at": run["updated_at"]}
     if preview and preview.attention and run["status"] in ATTENTION:
