@@ -314,11 +314,12 @@ def _mobile_history_page(db, tip_id, chain, params):
             message["message_id"] = f"{row['id']}:{ordinal}"
             if tool_calls and "tool_calls" not in message:
                 message["tool_calls"] = tool_calls
-                if "image_dimensions" not in message:
-                    from utils.image_probe import enrich_message_image_dimensions
-                    enriched = enrich_message_image_dimensions(message, home=profile_home)
-                    if "image_dimensions" in enriched:
-                        message["image_dimensions"] = enriched["image_dimensions"]
+                from utils.image_probe import enrich_message_image_dimensions
+                card_dims = enrich_message_image_dimensions(
+                    {"tool_calls": tool_calls}, home=profile_home,
+                ).get("image_dimensions")
+                if card_dims:
+                    message["image_dimensions"] = {**message.get("image_dimensions", {}), **card_dims}
             if message.get("role") == "tool":
                 message["text"] = _coerce_message_text(_decode_content(row["content"]))
                 message["timestamp"] = row["timestamp"]
