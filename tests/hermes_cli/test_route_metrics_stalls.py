@@ -1,6 +1,7 @@
 """Item 6: attributable stalls — per-route/method queue vs handler timing, 60s flush, and 750ms loop lag warnings."""
 import json
 import logging
+import threading
 from types import SimpleNamespace
 
 from fastapi import FastAPI, WebSocket
@@ -65,9 +66,26 @@ def test_ws_rpc_records_separate_queue_wait_and_handler_time_content_free(monkey
     app = FastAPI()
     app.add_middleware(RouteMetricsMiddleware, metrics=metrics)
 
-    # First RPC occupies the serial lane so the second waits in the WS queue.
+    # First RPC holds the serial lane until the second frame has arrived in the WS queue.
+    block_entered = threading.Event()
+    release_block = threading.Event()
+    orig_arrival = route_metrics.rpc_arrival_time
+    arrival_count = [0]
+
+    def _tracked_arrival():
+        arrival_count[0] += 1
+        t = orig_arrival()
+        if arrival_count[0] == 2:
+            # Second frame arrived while slow_blocker is mid-handler: advance clock and release.
+            clock[0] += 0.600
+            release_block.set()
+        return t
+
+    monkeypatch.setattr(ws, "rpc_arrival_time", _tracked_arrival)
+
     def slow_blocker(rid, params):
-        clock[0] += 0.600  # 600ms executing on serial lane (second request waits behind this)
+        block_entered.set()
+        release_block.wait(timeout=2.0)
         return server._ok(rid, {"done": True})
 
     def fast_queued(rid, params):
@@ -91,6 +109,7 @@ def test_ws_rpc_records_separate_queue_wait_and_handler_time_content_free(monkey
         with client.websocket_connect("/api/ws", headers={"User-Agent": "HermesMobile/20261208"}) as socket:
             assert socket.receive_json()["method"] == "event"
             socket.send_json({"jsonrpc": "2.0", "id": "SECRET_ID_1", "method": "stall.block", "params": {"body": "SECRET_BODY"}})
+            assert block_entered.wait(timeout=2.0)
             socket.send_json({"jsonrpc": "2.0", "id": "SECRET_ID_2", "method": "stall.fast", "params": {"body": "SECRET_BODY"}})
             r1 = socket.receive_json()
             r2 = socket.receive_json()
@@ -104,10 +123,10 @@ def test_ws_rpc_records_separate_queue_wait_and_handler_time_content_free(monkey
     block_row = rows[("rpc", "stall.block", "phone", "20261208", "success")]
     fast_row = rows[("rpc", "stall.fast", "phone", "20261208", "success")]
     assert block_row["handler_p95_ms"] == 1000
+    assert fast_row["queue_p95_ms"] == 1000
     assert fast_row["handler_p95_ms"] == 25
-    # fast_row waited in queue while slow_blocker ran on the serial lane (or at least recorded queue_* keys)
-    assert "queue_p50_ms" in fast_row and "queue_p95_ms" in fast_row and "queue_p99_ms" in fast_row
-    assert "handler_p50_ms" in fast_row and "handler_p99_ms" in fast_row
+    assert fast_row["queue_p50_ms"] == 1000 and fast_row["queue_p99_ms"] == 1000
+    assert fast_row["handler_p50_ms"] == 25 and fast_row["handler_p99_ms"] == 25
 
 
 def test_event_loop_lag_monitor_warns_at_750ms_and_records_bounded_metric(caplog):
@@ -155,3 +174,41 @@ def test_event_loop_lag_monitor_warns_at_750ms_and_records_bounded_metric(caplog
     assert rows[0]["label"] == ["loop", "event_loop_lag", "server", "internal", "warn"]
     assert rows[0]["count"] == 1
     assert rows[0]["p95_ms"] == 1000
+
+
+def test_p2_2_route_instrumentation_fails_open_warns_once_and_never_retries(monkeypatch, caplog):
+    from hermes_cli import route_metrics
+    from hermes_cli.route_metrics import RouteMetrics, RouteMetricsMiddleware
+
+    calls = [0]
+
+    def _broken_instrument(_routes):
+        calls[0] += 1
+        raise RuntimeError("fastapi internals changed")
+
+    monkeypatch.setattr(route_metrics, "_instrument_route_list", _broken_instrument)
+
+    metrics = RouteMetrics()
+    app = FastAPI()
+    app.add_middleware(RouteMetricsMiddleware, metrics=metrics)
+
+    @app.get("/api/ping")
+    def ping():
+        return {"ok": True}
+
+    with caplog.at_level("WARNING", logger="hermes_cli.web_server.route_metrics"):
+        with TestClient(app) as client:
+            assert client.get("/api/ping", headers={"User-Agent": "HermesMobile/20261208"}).status_code == 200
+            assert client.get("/api/ping", headers={"User-Agent": "HermesMobile/20261208"}).status_code == 200
+
+    assert calls[0] == 1, "must not retry instrumentation after failing once"
+    warnings = [r for r in caplog.records if r.name == "hermes_cli.web_server.route_metrics" and r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+
+    with caplog.at_level("INFO", logger="hermes_cli.web_server.route_metrics"):
+        metrics.emit_summary()
+    info_lines = [r.message for r in caplog.records if r.name == "hermes_cli.web_server.route_metrics" and r.levelno == logging.INFO]
+    rows = json.loads(info_lines[-1].split("route_metrics ", 1)[1])
+    row = next(r for r in rows if r["label"] == ["http", "/api/ping", "phone", "20261208", "2xx"])
+    assert row["count"] == 2
+    assert "queue_p50_ms" not in row and "handler_p50_ms" not in row

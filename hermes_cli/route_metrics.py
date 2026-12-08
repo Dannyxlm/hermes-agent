@@ -342,21 +342,31 @@ class RouteMetricsMiddleware:
         self.app = app
         self.metrics = metrics
         self._instrumented_count = -1
+        self._instrumentation_disabled = False
 
     def _ensure_routes_instrumented(self) -> None:
-        cur = self.app
-        for _ in range(32):
-            routes = getattr(cur, "routes", None)
-            if routes is not None:
-                count = len(routes)
-                if count != self._instrumented_count:
-                    _instrument_route_list(routes)
-                    self._instrumented_count = count
-                return
-            nxt = getattr(cur, "app", None)
-            if nxt is None or nxt is cur:
-                return
-            cur = nxt
+        if self._instrumentation_disabled:
+            return
+        try:
+            cur = self.app
+            for _ in range(32):
+                routes = getattr(cur, "routes", None)
+                if routes is not None:
+                    count = len(routes)
+                    if count != self._instrumented_count:
+                        _instrument_route_list(routes)
+                        self._instrumented_count = count
+                    return
+                nxt = getattr(cur, "app", None)
+                if nxt is None or nxt is cur:
+                    return
+                cur = nxt
+        except Exception:  # health: allow BLE001 -- fail-open middleware boundary: never 500 requests if FastAPI internals change
+            self._instrumentation_disabled = True
+            _LOG.warning(
+                "route_metrics per-route handler timing disabled after instrumentation error; requests continue untimed",
+                exc_info=True,
+            )
 
     async def _report_periodically(self):
         while True:
