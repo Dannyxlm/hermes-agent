@@ -148,6 +148,25 @@ def test_stream_carry_card_enriches_card_image_dimensions(tmp_path):
     assert part["card"]["data"]["images"][0]["height"] == 300
 
 
+def test_p3_2_carry_card_keeps_sizes_that_already_match_probe(tmp_path):
+    from tui_gateway.session_stream_cut import _carry_card
+
+    pic = _make_png(tmp_path / "exact.png", size=(300, 200))
+    part = {"kind": "tool", "tool_id": "t-exact", "name": "show_card", "status": "running"}
+    _carry_card(
+        part,
+        {
+            "args": {
+                "kind": "gallery",
+                "title": "Exact",
+                "data": {"images": [{"file": str(pic), "width": 300, "height": 200}]},
+            }
+        },
+    )
+    assert part["card"]["data"]["images"][0]["width"] == 300
+    assert part["card"]["data"]["images"][0]["height"] == 200
+
+
 def test_display_and_history_projections_emit_cached_image_dimensions(tmp_path, monkeypatch):
     from hermes_cli.web_routers.session_display import project_display_rows
     from hermes_cli.web_routers.sessions import _project_for_display
