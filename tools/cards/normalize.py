@@ -117,11 +117,30 @@ def _deeper_than(value: Any, limit: int) -> bool:
 
 
 def normalize_card(card: Any) -> Any:
-    """*card* with those numbers written as text, or *card* itself (the same object) when none are.
+    """*card* with those numbers written as text and safe local card-image pixel dimensions
+    populated, or *card* itself (the same object) when nothing changes.
     A card the validator refuses for nesting is left as sent, for that refusal."""
     kind = card.get("kind") if isinstance(card, dict) else None
-    writer = _WRITERS.get(kind) if isinstance(kind, str) else None
-    if writer is None or not isinstance(card.get("data"), dict) or _deeper_than(card, MAX_DEPTH):
+    if not isinstance(kind, str) or not isinstance(card.get("data"), dict) or _deeper_than(card, MAX_DEPTH):
+        return card
+    writer = _WRITERS.get(kind)
+    has_images = kind in ("gallery", "compose")
+    if writer is None and not has_images:
         return card
     data = copy.deepcopy(card["data"])
-    return {**card, "data": data} if writer(data) else card
+    changed = writer(data) if writer is not None else False
+    updated = {**card, "data": data}
+    if has_images:
+        from tools.cards.validate import MAX_CARD_BYTES, card_bytes
+        from utils.image_probe import enrich_card_image_dimensions
+
+        candidate = copy.deepcopy(updated)
+        if enrich_card_image_dimensions(candidate):
+            try:
+                fits = len(card_bytes(candidate)) <= MAX_CARD_BYTES
+            except ValueError:
+                fits = False
+            if fits:
+                updated = candidate
+                changed = True
+    return updated if changed else card

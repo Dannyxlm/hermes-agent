@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 import re
 from urllib.parse import urlsplit
 from fastapi import HTTPException
+from plugins.cloudseed_mobile.image_probe import probe_fd_dimensions
 from plugins.cloudseed_mobile.workspace_files import digest, open_beneath, parts, workspace_aliases
 from plugins.cloudseed_mobile.artifact_detect import artifact_slug, detect_artifact, display_name as artifact_display_name, fences
 
@@ -198,6 +199,7 @@ def project(profile,session,messages,workspaces,status=None,reference_limit=MAX_
     roots={w['id']:w['root_path'] for w in workspaces}
     generated_ids={w['id'] for w in workspaces if w.get('generated')}
     availability={}
+    dimensions={}
     subagent=delegate_child(session)
     message_order={id(m):i for i,m in enumerate(messages)}
     # A compressed continuation keeps its chat's artifacts (KTD10); the index
@@ -235,8 +237,17 @@ def project(profile,session,messages,workspaces,status=None,reference_limit=MAX_
                     fd=open_beneath(roots[loc['workspace_id']],loc['relative_path'],reveal=True)
                 except (OSError,HTTPException): availability[rid]='unavailable'
                 else:
-                    os.close(fd); availability[rid]='available'
+                    try:
+                        if is_image(loc['display_name'], row['display_type']):
+                            dims = probe_fd_dimensions(fd)
+                            if dims is not None:
+                                dimensions[rid] = dims
+                    finally:
+                        os.close(fd)
+                    availability[rid]='available'
             row['availability']=availability[rid]
+            if rid in dimensions:
+                row['width'], row['height'] = dimensions[rid]
         existing=rows.get(rid)
         rank=(action in {'created','edited','delivered'},time is not None,time or 0,message_order.get(id(message),0))
         if existing:

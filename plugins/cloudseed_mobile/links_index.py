@@ -19,6 +19,7 @@ from fastapi import HTTPException
 
 from persistence.sqlite._state.holders import read_only_db_uri
 from plugins.cloudseed_mobile.deliverables import MAX_REFERENCES, MAX_STRING, decode, delegate_child, is_image, strings, visible
+from plugins.cloudseed_mobile.image_probe import probe_fd_dimensions
 from plugins.cloudseed_mobile.workspace_files import digest, open_beneath, parts
 
 # SQLite callbacks acquire Python's GIL, including while a projection owns it.
@@ -343,7 +344,13 @@ def file_mention(index, row):
         fd = open_beneath(workspace['root_path'], row['relative_path'])
     except (OSError, HTTPException):
         return None
-    os.close(fd)
+    try:
+        if row.get('width') is None and is_image(row.get('display_name'), row.get('display_type')):
+            dims = probe_fd_dimensions(fd)
+            if dims is not None:
+                row['width'], row['height'] = dims
+    finally:
+        os.close(fd)
     return mention('file', str(Path(workspace['root_path']) / row['relative_path']))
 
 
@@ -490,6 +497,28 @@ def _file_metadata(db, index, items, generation):
             row['version_index'] = next((v['index'] for v in versions if v['version_hash'] == row.get('version_hash')), None)
 
 
+def _backfill_page_image_dimensions(index, items):
+    roots = {w['id']: w['root_path'] for w in index.workspaces}
+    for row in items:
+        if (row.get('kind') != 'file' or row.get('is_directory') or row.get('width') is not None
+                or not is_image(row.get('display_name'), row.get('display_type'))):
+            continue
+        root = roots.get(row.get('workspace_id'))
+        rel = row.get('relative_path')
+        if not root or not isinstance(rel, str) or not rel:
+            continue
+        try:
+            fd = open_beneath(root, rel)
+        except (OSError, HTTPException):
+            continue
+        try:
+            dims = probe_fd_dimensions(fd)
+        finally:
+            os.close(fd)
+        if dims is not None:
+            row['width'], row['height'] = dims
+
+
 def _cold_query_index(index, principal, params, links, children, directory_revision, directory_partial):
     meta = index.snapshot()
     revision, snapshot = _snapshot(index, principal, meta)
@@ -527,6 +556,8 @@ def _cold_query_index(index, principal, params, links, children, directory_revis
     candidates.sort(key=lambda r: r[:3])
     page = candidates[:params['limit']]
     items = [r[3] for r in page]
+    if not links:
+        _backfill_page_image_dimensions(index, items)
     cursor = base64.urlsafe_b64encode(json.dumps({'scope': scope, 'after': page[-1][:3]}).encode()).decode() if len(candidates) > len(page) and page else None
     totals = {'media': None, 'files': None, 'links': None, 'messages': None}
     return {'schema_version': 1, 'profile': index.profile, 'snapshot_id': snapshot, 'index_revision': revision,
@@ -574,6 +605,7 @@ def query_index(index, principal, params, *, links=False):
             items = [r[3] for r in page]
             if not links:
                 _file_metadata(db, index, items, meta.get('generation'))
+                _backfill_page_image_dimensions(index, items)
             cursor = base64.urlsafe_b64encode(json.dumps({'scope': scope, 'after': page[-1][:3]}).encode()).decode() if len(candidates) > len(page) and page else None
 
             result = {'schema_version': 1, 'profile': index.profile, 'snapshot_id': snapshot, 'index_revision': revision,

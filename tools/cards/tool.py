@@ -181,9 +181,14 @@ def show_card(card: Any, *, session_id: Optional[str] = None) -> str:
     # Accepted means drawable: the app fetches these files through the profile's media route, which serves a file
     # outside Hermes's media roots only when an accepted card granted it (tools/cards/file_grants.py).
     from tools.cards.file_grants import grant_card_files
+    from utils.image_probe import collect_card_image_dimensions
     grant_card_files(card)
-    return json.dumps({"ok": True, "card_id": _card_id(card, session_id or "", tool_call_id), "alt": card_alt(card),
-                       "warnings": unknown_field_warnings(card)}, ensure_ascii=False)
+    receipt = {"ok": True, "card_id": _card_id(card, session_id or "", tool_call_id), "alt": card_alt(card),
+               "warnings": unknown_field_warnings(card)}
+    image_dimensions = collect_card_image_dimensions(card)
+    if image_dimensions:
+        receipt["image_dimensions"] = image_dimensions
+    return json.dumps(receipt, ensure_ascii=False)
 
 
 registry.register(

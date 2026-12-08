@@ -1,0 +1,177 @@
+"""Item 4: thumbnail width cap 1440, image response headers (without decoding originals on download),
+and pixel dimensions on deliverables / files index / workspace listings."""
+import io
+import os
+import sqlite3
+from pathlib import Path
+
+from PIL import Image
+
+from tests.plugins.test_cloudseed_mobile import P, client as _client
+from tests.plugins.cloudseed_mobile.test_workspace_files import setup_root
+
+client = _client
+
+
+def _save_jpeg_with_exif_orientation(path: Path, size=(200, 100), orientation=6, color=(20, 120, 220)):
+    img = Image.new("RGB", size, color)
+    exif = img.getexif()
+    exif[274] = orientation  # 90° CW -> displayed 100x200
+    img.save(path, format="JPEG", exif=exif)
+
+
+def _save_rgba_png(path: Path, size=(320, 180), color=(240, 40, 80, 160)):
+    Image.new("RGBA", size, color).save(path, format="PNG")
+
+
+def _save_animated_gif(path: Path, size=(120, 80), frames=3):
+    imgs = [Image.new("RGB", size, (i * 70, 50, 180)) for i in range(frames)]
+    imgs[0].save(path, format="GIF", save_all=True, append_images=imgs[1:], duration=80, loop=0)
+
+
+def test_thumb_max_width_raised_to_1440(client):
+    from plugins.cloudseed_mobile import workspace_files as files
+
+    assert files.THUMB_MAX_WIDTH == 1440
+    c, home = client
+    root, wid = setup_root(c, home)
+    Image.new("RGB", (2400, 1200), (40, 100, 180)).save(root / "outputs/wide.png", format="PNG")
+    resp = c.get(
+        P + "/workspace-files/thumbnail",
+        params={"profile": "default", "workspace_id": wid, "path": "outputs/wide.png", "w": 1440},
+    )
+    assert resp.status_code == 200
+    with Image.open(io.BytesIO(resp.content)) as thumb:
+        assert thumb.size == (1440, 720)
+
+
+def test_thumbnail_headers_on_miss_and_hit_for_exif_alpha_and_animated(client):
+    c, home = client
+    root, wid = setup_root(c, home)
+    _save_jpeg_with_exif_orientation(root / "outputs/rotated.jpg", size=(200, 100), orientation=6, color=(10, 100, 200))
+    _save_rgba_png(root / "outputs/alpha.png", size=(320, 180), color=(250, 20, 40, 200))
+    _save_animated_gif(root / "outputs/anim.gif", size=(120, 80), frames=3)
+
+    # EXIF-rotated JPEG: 200x100 stored, 100x200 oriented
+    for expected_cache in ("miss", "hit"):
+        r = c.get(
+            P + "/workspace-files/thumbnail",
+            params={"profile": "default", "workspace_id": wid, "path": "outputs/rotated.jpg", "w": 480},
+        )
+        assert r.status_code == 200
+        assert r.headers["x-thumb-cache"] == expected_cache
+        assert r.headers["x-image-width"] == "100"
+        assert r.headers["x-image-height"] == "200"
+        assert r.headers["x-image-has-alpha"] == "false"
+        assert r.headers["x-image-frame-count"] == "1"
+        avg = r.headers["x-image-avg-color"]
+        assert avg.startswith("#") and len(avg) == 7
+
+    # RGBA PNG
+    r = c.get(
+        P + "/workspace-files/thumbnail",
+        params={"profile": "default", "workspace_id": wid, "path": "outputs/alpha.png", "w": 240},
+    )
+    assert r.status_code == 200
+    assert r.headers["x-image-width"] == "320"
+    assert r.headers["x-image-height"] == "180"
+    assert r.headers["x-image-has-alpha"] == "true"
+    assert r.headers["x-image-frame-count"] == "1"
+    assert r.headers["x-image-avg-color"].startswith("#") and len(r.headers["x-image-avg-color"]) == 7
+
+    # Animated GIF
+    r = c.get(
+        P + "/workspace-files/thumbnail",
+        params={"profile": "default", "workspace_id": wid, "path": "outputs/anim.gif", "w": 240},
+    )
+    assert r.status_code == 200
+    assert r.headers["x-image-width"] == "120"
+    assert r.headers["x-image-height"] == "80"
+    assert r.headers["x-image-frame-count"] == "3"
+    assert r.headers["x-image-avg-color"].startswith("#") and len(r.headers["x-image-avg-color"]) == 7
+
+
+def test_download_headers_never_decode_original_pixels(client, monkeypatch):
+    c, home = client
+    root, wid = setup_root(c, home)
+    _save_rgba_png(root / "outputs/orig.png", size=(640, 360), color=(30, 60, 90, 255))
+    _save_jpeg_with_exif_orientation(root / "outputs/portrait.jpg", size=(400, 200), orientation=6)
+
+    def _forbid_decode(self):
+        raise AssertionError(f"download route decoded pixels for {self.format} {self.size}")
+
+    monkeypatch.setattr(Image.Image, "load", _forbid_decode)
+
+    r_png = c.get(
+        P + "/workspace-files/download",
+        params={"profile": "default", "workspace_id": wid, "path": "outputs/orig.png"},
+    )
+    assert r_png.status_code == 200
+    assert r_png.headers["x-image-width"] == "640"
+    assert r_png.headers["x-image-height"] == "360"
+    assert r_png.headers["x-image-has-alpha"] == "true"
+    assert r_png.headers["x-image-frame-count"] == "1"
+    # Avg color is NOT computed by decoding the original on download when not cached
+    assert "x-image-avg-color" not in r_png.headers
+
+    r_jpg = c.head(
+        P + "/workspace-files/download",
+        params={"profile": "default", "workspace_id": wid, "path": "outputs/portrait.jpg"},
+    )
+    assert r_jpg.status_code == 200
+    assert r_jpg.headers["x-image-width"] == "200"
+    assert r_jpg.headers["x-image-height"] == "400"
+    assert r_jpg.headers["x-image-has-alpha"] == "false"
+    assert r_jpg.headers["x-image-frame-count"] == "1"
+
+
+def test_download_reuses_cached_avg_color_after_thumbnail(client, monkeypatch):
+    c, home = client
+    root, wid = setup_root(c, home)
+    _save_rgba_png(root / "outputs/cached.png", size=(200, 100), color=(16, 128, 240, 255))
+
+    r_thumb = c.get(
+        P + "/workspace-files/thumbnail",
+        params={"profile": "default", "workspace_id": wid, "path": "outputs/cached.png", "w": 160},
+    )
+    assert r_thumb.status_code == 200
+    expected_avg = r_thumb.headers["x-image-avg-color"]
+
+    monkeypatch.setattr(Image.Image, "load", lambda self: (_ for _ in ()).throw(AssertionError("decoded")))
+    r_dl = c.get(
+        P + "/workspace-files/download",
+        params={"profile": "default", "workspace_id": wid, "path": "outputs/cached.png"},
+    )
+    assert r_dl.status_code == 200
+    assert r_dl.headers["x-image-avg-color"] == expected_avg
+    assert r_dl.headers["x-image-width"] == "200"
+    assert r_dl.headers["x-image-height"] == "100"
+
+
+def test_deliverables_and_listing_include_image_dimensions(client):
+    c, home = client
+    root, wid = setup_root(c, home)
+    img_path = root / "outputs/chart.png"
+    _save_rgba_png(img_path, size=(800, 450))
+    (root / "outputs/notes.txt").write_text("plain text")
+
+    # Workspace listing carries width/height on images only
+    listing = c.get(P + "/workspace-files", params={"profile": "default", "workspace_id": wid, "path": "outputs"}).json()
+    by_name = {item["name"]: item for item in listing["items"]}
+    assert by_name["chart.png"]["width"] == 800
+    assert by_name["chart.png"]["height"] == 450
+    assert "width" not in by_name["notes.txt"]
+
+    # Deliverables projection carries width/height on MEDIA: image file rows
+    from plugins.cloudseed_mobile import deliverables, workspace_files as files
+
+    ws_items = files.workspaces("default")["items"]
+    rows = deliverables.project(
+        "default",
+        {"id": "s1", "title": "Test", "cwd": str(root)},
+        [{"id": 1, "role": "assistant", "content": f"MEDIA:{img_path}\n", "timestamp": 1700000000}],
+        ws_items,
+    )
+    assert len(rows) == 1
+    assert rows[0]["width"] == 800
+    assert rows[0]["height"] == 450

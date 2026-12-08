@@ -1,0 +1,197 @@
+"""Item 4: pixel width & height on attachments, MEDIA:, card images, and history projections."""
+import json
+import os
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+import model_tools
+from hermes_constants import get_hermes_home
+from tools.registry import invalidate_check_fn_cache
+
+
+def _make_png(path: Path, size=(320, 200), color=(30, 90, 150)):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, color).save(path, format="PNG")
+    return path
+
+
+def _make_rotated_jpg(path: Path, size=(400, 200), orientation=6):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", size, (100, 120, 140))
+    exif = img.getexif()
+    exif[274] = orientation  # displayed 200x400
+    img.save(path, format="JPEG", exif=exif)
+    return path
+
+
+def test_image_meta_respects_exif_orientation(tmp_path):
+    from tui_gateway.server import _image_meta
+
+    jpg = _make_rotated_jpg(tmp_path / "portrait.jpg", size=(400, 200), orientation=6)
+    meta = _image_meta(jpg)
+    assert meta["width"] == 200
+    assert meta["height"] == 400
+
+
+def test_show_card_normalizes_and_receipts_image_dimensions(tmp_path):
+    (get_hermes_home() / "config.yaml").write_text("cards:\n  enabled: true\n", encoding="utf-8")
+    invalidate_check_fn_cache()
+    try:
+        pic1 = _make_png(tmp_path / "one.png", size=(640, 480))
+        pic2 = _make_rotated_jpg(tmp_path / "two.jpg", size=(800, 400), orientation=6)
+        link_img = _make_png(tmp_path / "preview.png", size=(1200, 630))
+
+        from tools.cards.normalize import normalize_card
+        from tools.cards.validate import unknown_field_warnings, validate_card
+
+        gallery = {
+            "kind": "gallery",
+            "title": "Photos",
+            "data": {"images": [{"file": str(pic1)}, {"file": str(pic2), "caption": "rotated"}]},
+        }
+        norm_gallery = normalize_card(gallery)
+        assert norm_gallery["data"]["images"][0]["width"] == 640
+        assert norm_gallery["data"]["images"][0]["height"] == 480
+        assert norm_gallery["data"]["images"][1]["width"] == 400
+        assert norm_gallery["data"]["images"][1]["height"] == 800
+        assert validate_card(norm_gallery) == []
+        assert unknown_field_warnings(norm_gallery) == []
+
+        compose = {
+            "kind": "compose",
+            "title": "Hero",
+            "alt": "Hero image with inline block",
+            "data": {
+                "hero": {"type": "image", "file": str(pic1)},
+                "blocks": [{"type": "image", "file": str(pic2)}],
+            },
+        }
+        norm_compose = normalize_card(compose)
+        assert norm_compose["data"]["hero"]["width"] == 640
+        assert norm_compose["data"]["hero"]["height"] == 480
+        assert norm_compose["data"]["blocks"][0]["width"] == 400
+        assert norm_compose["data"]["blocks"][0]["height"] == 800
+        assert validate_card(norm_compose) == []
+
+        link_card = {
+            "kind": "link",
+            "title": "Article",
+            "data": {"url": "https://example.com/post", "image": str(link_img)},
+        }
+        receipt = json.loads(
+            model_tools.handle_function_call(
+                "show_card", link_card, "t1", tool_call_id="c-link", session_id="s-1", turn_id="turn-dim"
+            )
+        )
+        assert receipt["ok"] is True
+        assert receipt["image_dimensions"] == {str(link_img): {"width": 1200, "height": 630}}
+    finally:
+        invalidate_check_fn_cache()
+
+
+def test_stream_carry_card_enriches_card_image_dimensions(tmp_path):
+    from tui_gateway.session_stream_cut import _carry_card
+
+    pic = _make_png(tmp_path / "hero.png", size=(500, 300))
+    part = {"kind": "tool", "tool_id": "t1", "name": "show_card", "status": "running"}
+    _carry_card(
+        part,
+        {
+            "args": {
+                "kind": "gallery",
+                "title": "Live",
+                "data": {"images": [{"file": str(pic)}]},
+            }
+        },
+    )
+    assert part["card"]["data"]["images"][0]["width"] == 500
+    assert part["card"]["data"]["images"][0]["height"] == 300
+
+
+def test_display_and_history_projections_emit_cached_image_dimensions(tmp_path, monkeypatch):
+    from hermes_cli.web_routers.session_display import project_display_rows
+    from hermes_cli.web_routers.sessions import _project_for_display
+    from tui_gateway import server as gw_server
+
+    media_img = _make_png(tmp_path / "delivered.png", size=(1024, 768))
+    attach_img = _make_png(tmp_path / "attached.png", size=(600, 400))
+    card_img = _make_png(tmp_path / "card.png", size=(512, 256))
+    secret_env = tmp_path / ".env"
+    secret_env.write_text("SECRET=1\n")
+
+    raw_messages = [
+        {
+            "id": 1,
+            "role": "user",
+            "content": f"look at @image:{attach_img}",
+            "display_metadata": {"attachments": [{"path": str(attach_img), "name": "attached.png"}]},
+            "timestamp": 1700000001,
+        },
+        {
+            "id": 2,
+            "role": "assistant",
+            "content": f"Here is the render.\nMEDIA:{media_img}\nMEDIA:{secret_env}",
+            "tool_calls": [
+                {
+                    "id": "tc-card",
+                    "type": "function",
+                    "function": {
+                        "name": "show_card",
+                        "arguments": json.dumps(
+                            {"kind": "gallery", "title": "G", "data": {"images": [{"file": str(card_img)}]}}
+                        ),
+                    },
+                }
+            ],
+            "timestamp": 1700000002,
+        },
+        {
+            "id": 3,
+            "role": "tool",
+            "tool_call_id": "tc-card",
+            "tool_name": "show_card",
+            "content": json.dumps({"ok": True, "card_id": "tc-card", "alt": "G"}),
+            "timestamp": 1700000003,
+        },
+    ]
+
+    projected = _project_for_display(raw_messages, home=tmp_path, inline_images=False)
+    displayed = project_display_rows(projected)
+    assert displayed[0]["display_metadata"]["attachments"][0]["width"] == 600
+    assert displayed[0]["display_metadata"]["attachments"][0]["height"] == 400
+    assert displayed[0]["image_dimensions"] == {str(attach_img): {"width": 600, "height": 400}}
+    assert displayed[1]["image_dimensions"][str(media_img)] == {"width": 1024, "height": 768}
+    assert displayed[1]["image_dimensions"][str(card_img)] == {"width": 512, "height": 256}
+    assert str(secret_env) not in displayed[1]["image_dimensions"]
+
+    # Second read with unchanged files hits stat cache: must NOT open any image file
+    orig_open = os.open
+
+    def _forbid_image_open(path, *args, **kwargs):
+        if str(path) in {str(media_img), str(attach_img), str(card_img)}:
+            raise AssertionError(f"cache miss re-opened {path}")
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _forbid_image_open)
+    projected_cached = _project_for_display(raw_messages, home=tmp_path, inline_images=False)
+    assert projected_cached[1]["image_dimensions"][str(media_img)] == {"width": 1024, "height": 768}
+
+    # WS history projection also carries image_dimensions & card image sizes (and stays cached!)
+    ws_msgs = gw_server._history_to_messages(raw_messages, profile_home=tmp_path, image_urls=False)
+    user_msg = next(m for m in ws_msgs if m["role"] == "user")
+    asst_msg = next(m for m in ws_msgs if m["role"] == "assistant")
+    tool_msg = next(m for m in ws_msgs if m["role"] == "tool")
+    assert user_msg["display_metadata"]["attachments"][0]["width"] == 600
+    assert user_msg["image_dimensions"] == {str(attach_img): {"width": 600, "height": 400}}
+    assert asst_msg["image_dimensions"][str(media_img)] == {"width": 1024, "height": 768}
+    assert tool_msg["args"]["data"]["images"][0]["width"] == 512
+    assert tool_msg["args"]["data"]["images"][0]["height"] == 256
+
+    # Modifying the image file invalidates the cache on next read
+    monkeypatch.undo()
+    _make_png(media_img, size=(200, 150))
+    os.utime(media_img, ns=(media_img.stat().st_atime_ns, media_img.stat().st_mtime_ns + 1_000_000_000))
+    projected_updated = _project_for_display(raw_messages, home=tmp_path, inline_images=False)
+    assert projected_updated[1]["image_dimensions"][str(media_img)] == {"width": 200, "height": 150}
