@@ -1,4 +1,4 @@
-"""L3-02: /api/profiles/sessions expands surface groups to matching local rows without leaking CLI/ACP."""
+"""L3-02 + P2-1: /api/profiles/sessions keeps 3.21 byte-identical and gates local rows by created_source when local is requested."""
 
 import sqlite3
 
@@ -38,13 +38,15 @@ def teammate_profiles(tmp_path, monkeypatch):
         ("s-desktop", "desktop", "desktop", 1700000100),
         ("s-gui", "gui", "desktop", 1700000110),
         ("s-tui", "tui", "tui", 1700000120),
+        ("s-mobile", "mobile", "mobile", 1700000125),
         ("s-local-desktop", "local", "desktop", 1700000130),
         ("s-local-gui", "local", "gui", 1700000140),
         ("s-local-tui", "local", "tui", 1700000150),
+        ("s-local-mobile", "local", "mobile", 1700000155),
         ("s-local-cli", "local", "cli", 1700000160),
         ("s-local-acp", "local", "acp", 1700000170),
         ("s-local-unknown", "local", "unknown", 1700000180),
-        ("s-web", "web", None, 1700000190),
+        ("s-webui", "webui", None, 1700000190),
         ("s-cron", "cron", None, 1700000200),
         ("s-ava-thread", "ava-thread", None, 1700000210),
     ]
@@ -60,27 +62,36 @@ def teammate_profiles(tmp_path, monkeypatch):
     profiles._sidebar_profile_cache_clear()
 
 
-@pytest.mark.parametrize(
-    "query_sources",
-    [
-        "desktop,tui,web",
-        "desktop,tui,local,gui,web",
-    ],
-)
-def test_profiles_sessions_expands_surface_groups_and_excludes_cli_acp_local(teammate_profiles, query_sources):
+def test_321_source_list_without_local_is_unchanged(teammate_profiles):
+    """Shipped Ava 3.21 asks for desktop,webui,mobile,tui (no 'local') with limit=20 and drops local client-side;
+    the server must not inject local rows into that page."""
     client, _ = teammate_profiles
-    resp = client.get(f"/api/profiles/sessions?profile=matisse&sources={query_sources}&limit=50")
+    resp = client.get("/api/profiles/sessions?profile=matisse&sources=desktop,webui,mobile,tui&limit=20")
     assert resp.status_code == 200
     data = resp.json()
     ids = {row["id"] for row in data["sessions"]}
-    assert ids == {"s-desktop", "s-gui", "s-tui", "s-local-desktop", "s-local-gui", "s-local-tui", "s-web"}
+    assert ids == {"s-desktop", "s-tui", "s-mobile", "s-webui"}
     assert data["total"] == len(ids)
     assert data["profile_totals"] == {"matisse": len(ids)}
 
 
-def test_profiles_sessions_single_source_desktop_expands_to_gui_and_local_desktop(teammate_profiles):
+def test_322_source_list_with_local_keeps_mobile_local_and_excludes_cli_acp(teammate_profiles):
     client, _ = teammate_profiles
-    resp = client.get("/api/profiles/sessions?profile=matisse&source=desktop&limit=50")
+    resp = client.get("/api/profiles/sessions?profile=matisse&sources=desktop,webui,mobile,tui,local,gui&limit=50")
+    assert resp.status_code == 200
+    data = resp.json()
+    ids = {row["id"] for row in data["sessions"]}
+    assert ids == {
+        "s-desktop", "s-gui", "s-tui", "s-mobile", "s-webui",
+        "s-local-desktop", "s-local-gui", "s-local-tui", "s-local-mobile",
+    }
+    assert data["total"] == len(ids)
+    assert data["profile_totals"] == {"matisse": len(ids)}
+
+
+def test_desktop_with_local_expands_gui_and_local_desktop_gui(teammate_profiles):
+    client, _ = teammate_profiles
+    resp = client.get("/api/profiles/sessions?profile=matisse&sources=desktop,local&limit=50")
     assert resp.status_code == 200
     data = resp.json()
     ids = {row["id"] for row in data["sessions"]}
@@ -88,27 +99,42 @@ def test_profiles_sessions_single_source_desktop_expands_to_gui_and_local_deskto
     assert data["total"] == len(ids)
 
 
-def test_profiles_sessions_explicit_local_only_keeps_raw_filter(teammate_profiles):
+def test_single_source_desktop_without_local_keeps_raw_filter(teammate_profiles):
+    client, _ = teammate_profiles
+    resp = client.get("/api/profiles/sessions?profile=matisse&source=desktop&limit=50")
+    assert resp.status_code == 200
+    ids = {row["id"] for row in resp.json()["sessions"]}
+    assert ids == {"s-desktop"}
+
+
+def test_explicit_local_only_keeps_raw_filter(teammate_profiles):
     client, _ = teammate_profiles
     resp = client.get("/api/profiles/sessions?profile=matisse&source=local&limit=50")
     assert resp.status_code == 200
     ids = {row["id"] for row in resp.json()["sessions"]}
-    assert ids == {"s-local-desktop", "s-local-gui", "s-local-tui", "s-local-cli", "s-local-acp", "s-local-unknown"}
+    assert ids == {
+        "s-local-desktop", "s-local-gui", "s-local-tui", "s-local-mobile",
+        "s-local-cli", "s-local-acp", "s-local-unknown",
+    }
 
 
-def test_profiles_sessions_explicit_ava_thread_still_passes_through(teammate_profiles):
+def test_explicit_ava_thread_with_local_passes_through(teammate_profiles):
     client, _ = teammate_profiles
-    resp = client.get("/api/profiles/sessions?profile=matisse&sources=desktop,ava-thread&limit=50")
+    resp = client.get("/api/profiles/sessions?profile=matisse&sources=desktop,local,ava-thread&limit=50")
     assert resp.status_code == 200
     ids = {row["id"] for row in resp.json()["sessions"]}
     assert ids == {"s-desktop", "s-gui", "s-local-desktop", "s-local-gui", "s-ava-thread"}
 
 
-def test_profiles_sessions_without_created_source_falls_back_to_raw_filter(teammate_profiles, monkeypatch):
+def test_without_created_source_falls_back_to_raw_filter(teammate_profiles, monkeypatch):
     client, _ = teammate_profiles
     monkeypatch.setattr(profiles, "_has_created_source_column", lambda _store: False)
     profiles._sidebar_profile_cache_clear()
-    resp = client.get("/api/profiles/sessions?profile=matisse&sources=desktop,tui&limit=20")
+    resp = client.get("/api/profiles/sessions?profile=matisse&sources=desktop,tui,local&limit=50")
     assert resp.status_code == 200
     ids = {row["id"] for row in resp.json()["sessions"]}
-    assert ids == {"s-desktop", "s-tui"}
+    assert ids == {
+        "s-desktop", "s-tui",
+        "s-local-desktop", "s-local-gui", "s-local-tui", "s-local-mobile",
+        "s-local-cli", "s-local-acp", "s-local-unknown",
+    }

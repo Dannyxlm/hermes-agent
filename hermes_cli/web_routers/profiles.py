@@ -568,22 +568,27 @@ def _has_created_source_column(store) -> bool:
 def _expand_surface_sources(
     store, *, source: str | None, sources: list[str] | None,
 ) -> tuple[str | None, list[str] | None, list[str] | None]:
-    """Expand surface-group source filters like ``SurfaceLabelReader._expand`` so
-    requests for desktop/tui match ``source='local'`` rows created by those surfaces
-    without letting CLI/ACP local rows into teammate lists."""
+    """When a caller explicitly asks for ``'local'`` alongside other sources, narrow
+    ``source='local'`` rows by ``created_source`` using ``SURFACE_GROUPS`` plus the
+    other requested labels so CLI/ACP/unknown local rows stay out while non-group
+    labels (like ``'mobile'``) keep their local rows. Requests without ``'local'``
+    (shipped Ava 3.21) stay byte-identical."""
     requested = [source] if source else list(sources or ())
     if not requested:
         return source, sources, None
     wanted = set(requested)
-    created: set[str] = set()
+    if "local" not in wanted:
+        return source, sources, None
+    other = wanted - {"local"}
+    if not other or not _has_created_source_column(store):
+        return source, sources, None
+    created: set[str] = set(other)
     live = set(wanted)
     for name, group in SURFACE_GROUPS.items():
         if name in wanted:
             live |= group
             created |= group
-    if not created or not _has_created_source_column(store):
-        return source, sources, None
-    return None, sorted(live | {"local"}), sorted(created)
+    return None, sorted(live), sorted(created)
 
 
 @sessions_router.get("/api/profiles/sessions")
