@@ -199,6 +199,7 @@ def _read_env_key_from_file(env_path: Path, key: str) -> str:
         if env_path.is_symlink() or not env_path.is_file() or env_path.stat().st_size > 65536:
             return ""
         prefix = key + "="
+        found = ""
         for line in env_path.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("#") or not stripped.startswith(prefix):
@@ -206,21 +207,23 @@ def _read_env_key_from_file(env_path: Path, key: str) -> str:
             value = stripped[len(prefix):].strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
-            return value.strip()
-    except OSError:
+            cleaned = value.strip()
+            if cleaned:
+                found = cleaned
+        return found
+    except (OSError, UnicodeError):
         return ""
-    return ""
 
 
 def _resolve_location_write_token(explicit: str | None = None) -> str:
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()
+    env_path = Path(os.environ.get("DANNYOS_SERVICE_ENV_PATH") or str(DEFAULT_DANNYOS_ENV_PATH))
+    # Match DannyOS precedence: DANNYOS_CURRENT_LOCATION_TOKEN outranks legacy CURRENT_LOCATION_WRITE_TOKEN.
     for key in ("DANNYOS_CURRENT_LOCATION_TOKEN", "CURRENT_LOCATION_WRITE_TOKEN"):
         val = (os.environ.get(key) or "").strip()
         if val:
             return val
-    env_path = Path(os.environ.get("DANNYOS_SERVICE_ENV_PATH") or str(DEFAULT_DANNYOS_ENV_PATH))
-    for key in ("DANNYOS_CURRENT_LOCATION_TOKEN", "CURRENT_LOCATION_WRITE_TOKEN"):
         val = _read_env_key_from_file(env_path, key)
         if val:
             return val
@@ -240,7 +243,10 @@ def _finite_number(value: Any, *, field: str, lo: float | None = None, hi: float
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DannyOSBridgeError(f"{field} must be a number", code="invalid_location", status_code=400)
-    num = float(value)
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise DannyOSBridgeError(f"{field} out of range", code="invalid_location", status_code=400) from None
     if not math.isfinite(num):
         raise DannyOSBridgeError(f"{field} must be finite", code="invalid_location", status_code=400)
     if lo is not None and num < lo:
@@ -251,12 +257,25 @@ def _finite_number(value: Any, *, field: str, lo: float | None = None, hi: float
 
 
 def _clean_opt_text(value: Any, max_len: int = 120) -> str | None:
-    if value is None:
-        return None
-    if not isinstance(value, str):
+    if value is None or not isinstance(value, str):
         return None
     cleaned = " ".join(value.split()).strip()
     return cleaned[:max_len] if cleaned else None
+
+
+def _coarse_display_from_address(addr: Any) -> str | None:
+    if not isinstance(addr, dict):
+        return None
+    parts = [
+        cleaned
+        for cleaned in (_clean_opt_text(addr.get("city"), 64), _clean_opt_text(addr.get("region"), 64))
+        if cleaned
+    ]
+    if not parts:
+        country = _clean_opt_text(addr.get("country"), 64)
+        if country:
+            parts = [country]
+    return _clean_opt_text(", ".join(parts), 120) if parts else None
 
 
 def update_location(
@@ -278,14 +297,14 @@ def update_location(
         "longitude": round(lon, 7),
         "source": _clean_opt_text(body.get("source"), 60) or "ava_ios",
     }
-    for num_field, lo, hi in (
-        ("accuracy_m", 0.0, 100000.0),
-        ("altitude_m", -1000.0, 20000.0),
-        ("speed_mps", -1.0, 500.0),
-        ("heading_deg", -1.0, 360.0),
+    for num_field, lo, hi, drop_negative_sentinel in (
+        ("accuracy_m", 0.0, 100000.0, False),
+        ("altitude_m", -1000.0, 20000.0, False),
+        ("speed_mps", -1.0, 500.0, True),
+        ("heading_deg", -1.0, 360.0, True),
     ):
         val = _finite_number(body.get(num_field), field=num_field, lo=lo, hi=hi, required=False)
-        if val is not None and val >= 0.0:
+        if val is not None and (not drop_negative_sentinel or val >= 0.0):
             forward[num_field] = val
     for text_field, max_len in (
         ("captured_at", 48),
@@ -331,9 +350,11 @@ def update_location(
             exc.close()
         if exc.code in (401, 403):
             raise DannyOSBridgeError("DannyOS rejected location write credential", code="upstream_auth", status_code=502) from None
-        if 400 <= exc.code < 500:
+        if exc.code in (400, 422):
             msg = err_body.get("error") if isinstance(err_body, dict) and isinstance(err_body.get("error"), str) else f"DannyOS rejected location ({exc.code})"
             raise DannyOSBridgeError(msg, code="invalid_location", status_code=400) from None
+        if exc.code == 503:
+            raise DannyOSBridgeError("DannyOS location endpoint is not configured", code="location_unconfigured", status_code=503) from None
         raise DannyOSBridgeError("DannyOS returned an upstream error", code="upstream_error", status_code=502) from None
     except (URLError, TimeoutError, OSError, http.client.HTTPException):
         raise DannyOSBridgeError("DannyOS is temporarily unavailable", code="unavailable", status_code=502) from None
@@ -343,22 +364,22 @@ def update_location(
     if not isinstance(parsed, dict) or parsed.get("success") is not True or not isinstance(parsed.get("data"), dict):
         raise DannyOSBridgeError("DannyOS returned an unexpected location response", code="invalid_response", status_code=502)
     data = parsed["data"]
-    addr = data.get("address") if isinstance(data.get("address"), dict) else {}
-    parts = [p for p in (addr.get("city"), addr.get("region")) if isinstance(p, str) and p.strip()]
-    if not parts and isinstance(addr.get("country"), str) and addr["country"].strip():
-        parts = [addr["country"].strip()]
     return {
         "ok": True,
-        "updated_at": data.get("updated_at"),
-        "captured_at": data.get("captured_at"),
-        "source": data.get("source"),
-        "coarse_display": ", ".join(parts) if parts else None,
+        "updated_at": _clean_opt_text(data.get("updated_at"), 64),
+        "captured_at": _clean_opt_text(data.get("captured_at"), 64),
+        "source": _clean_opt_text(data.get("source"), 64),
+        "coarse_display": _coarse_display_from_address(data.get("address")),
     }
 
 
 def location_status(*, data_root: Path | None = None) -> dict[str, Any]:
     """Read privacy-safe coarse status of the latest stored location (no coordinates returned)."""
-    root_dir = data_root or Path(os.environ.get("DANNYOS_DATA_ROOT") or str(DEFAULT_DANNYOS_DATA_ROOT))
+    root_dir = data_root or Path(
+        os.environ.get("DANNYOS_DATA_ROOT")
+        or os.environ.get("CLOUDSEED_DASHBOARD_DATA_DIR")
+        or str(DEFAULT_DANNYOS_DATA_ROOT)
+    )
     path = root_dir / "current-location.json"
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 200_000:
@@ -366,17 +387,20 @@ def location_status(*, data_root: Path | None = None) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return {"ok": True, "has_location": False}
-        addr = data.get("address") if isinstance(data.get("address"), dict) else {}
-        parts = [p for p in (addr.get("city"), addr.get("region")) if isinstance(p, str) and p.strip()]
-        if not parts and isinstance(addr.get("country"), str) and addr["country"].strip():
-            parts = [addr["country"].strip()]
+        updated_at = _clean_opt_text(data.get("updated_at"), 64)
+        captured_at = _clean_opt_text(data.get("captured_at"), 64)
+        source = _clean_opt_text(data.get("source"), 64)
+        coarse_display = _coarse_display_from_address(data.get("address"))
+        has_coords = isinstance(data.get("coordinates"), dict) and data["coordinates"].get("latitude") is not None
+        if not (updated_at or coarse_display or has_coords):
+            return {"ok": True, "has_location": False}
         return {
             "ok": True,
             "has_location": True,
-            "updated_at": data.get("updated_at"),
-            "captured_at": data.get("captured_at"),
-            "source": data.get("source"),
-            "coarse_display": ", ".join(parts) if parts else None,
+            "updated_at": updated_at,
+            "captured_at": captured_at,
+            "source": source,
+            "coarse_display": coarse_display,
         }
-    except (OSError, ValueError, TypeError):
+    except (OSError, UnicodeError, ValueError, TypeError):
         return {"ok": True, "has_location": False}
