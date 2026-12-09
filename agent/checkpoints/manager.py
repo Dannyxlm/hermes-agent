@@ -901,8 +901,8 @@ class CheckpointManager:
     max_snapshots : int
         Keep at most this many checkpoints per directory.
     max_total_size_mb : int
-        Hard ceiling on total store size.  Oldest checkpoints per project
-        are dropped when the store exceeds this after a commit.
+        Soft target for the shared store after maintenance. Oldest checkpoints
+        are dropped, but each project keeps its latest checkpoint.
     max_file_size_mb : int
         Skip adding any single file larger than this to a checkpoint.
         (Implemented via pre-stage pathspec excludes + a post-stage size check.)
@@ -1856,7 +1856,7 @@ class CheckpointManager:
         No further size round runs until that prune has reclaimed the last one."""
         from agent.checkpoints.pruning import Pruner, PruneError
 
-        pruner = Pruner(_run_git, store, working_dir, _GIT_TIMEOUT, _dir_size_bytes, _REFS_PREFIX)
+        pruner = Pruner(_run_git, store, working_dir, _dir_size_bytes, _REFS_PREFIX)
         try:
             pruner.trim(ref, self.max_snapshots)
             if pruner.drop_one_round(self.max_total_size_mb * 1024 * 1024):

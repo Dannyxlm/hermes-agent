@@ -39,6 +39,28 @@ def test_maintenance_size_cap_retains_every_snapshot_after_the_only_large_one(hi
     assert (project / "small.txt").read_text(encoding="utf-8") == "4"
 
 
+def test_maintenance_can_enforce_the_cap_when_gc_outlasts_snapshot_command_budget(history, monkeypatch):
+    base, project, manager = history
+    run_git = checkpoint_maintenance._run_git
+
+    def slow_repack(args, *rest, **kwargs):
+        # Simulate a slow repack without making the test wait minutes. All Git
+        # effects, including compaction and the size measurement, are real.
+        if args[0] == "gc" and kwargs.get("timeout", 0) <= 180:
+            return False, "", "simulated slow repack exceeded the Git timeout"
+        return run_git(args, *rest, **kwargs)
+
+    monkeypatch.setattr(checkpoint_maintenance, "_run_git", slow_repack)
+    result = checkpoint_maintenance.prune_checkpoints(
+        retention_days=0, checkpoint_base=base, max_total_size_mb=1,
+    )
+    assert result["errors"] == 0
+    assert checkpoint_maintenance.store_status(base)["store_size_bytes"] <= 1024 * 1024
+    assert [row["reason"] for row in manager.list_checkpoints(str(project))] == [
+        f"small-{i}" for i in reversed(range(5))
+    ]
+
+
 def test_snapshot_over_cap_drops_one_round_and_leaves_the_gc_to_the_prune(history):
     """A checkpoint never waits on ``git gc``: over the cap it rewrites the ref once and marks
     the store gc-pending; the periodic prune reclaims the objects and clears the marker."""

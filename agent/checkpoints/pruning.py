@@ -13,6 +13,9 @@ class PruneError(RuntimeError):
 
 
 GC_PENDING_NAME = ".gc-pending"
+# Repacking a multi-GiB store can take minutes. The snapshot command timeout
+# is for turn-path Git calls, not for periodic/manual maintenance.
+_GC_TIMEOUT_SECONDS = 15 * 60
 
 
 def store_lock_path(base: Path) -> Path:
@@ -41,7 +44,6 @@ class Pruner:
     run_git: Callable
     store: Path
     cwd: str
-    timeout: int
     dir_size: Callable[[Path], int]
     refs_prefix: str
 
@@ -58,7 +60,7 @@ class Pruner:
         # Preserve the retry even if there are no more refs to prune next time.
         self._mark_gc_pending()
         self._git(["reflog", "expire", "--expire=now", "--all"])
-        self._git(["gc", "--prune=now", "--quiet"], timeout=self.timeout * 3)
+        self._git(["gc", "--prune=now", "--quiet"], timeout=_GC_TIMEOUT_SECONDS)
         # Bare stores must remain usable when gc packs all refs.
         for name in ("refs/heads", "branches"):
             (self.store / name).mkdir(parents=True, exist_ok=True)

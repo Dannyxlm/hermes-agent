@@ -13,16 +13,31 @@ from __future__ import annotations
 import contextlib
 import logging
 from pathlib import Path
+from threading import Thread
 
 logger = logging.getLogger(__name__)
 
 
 def housekeeping_checkpoint_prune() -> None:
-    """Checkpoint store retention + size cap on a live timer; ``auto_prune_from_config`` gates on
-    ``checkpoints.auto_prune`` and the 24h ``.last_prune`` marker. Off the startup path because its
-    ``git gc`` can block for tens of seconds on a large store."""
+    """Apply the configured checkpoint retention, gated by its persisted cadence."""
     from agent.checkpoints.maintenance import auto_prune_from_config
     auto_prune_from_config()
+
+
+class CheckpointPruneTick:
+    """One worker at a time, without holding up the heartbeat or other chores."""
+
+    def __init__(self) -> None:
+        self._worker: Thread | None = None
+
+    def __call__(self) -> None:
+        # The gateway's single housekeeping loop owns this instance.
+        if self._worker is not None and self._worker.is_alive():
+            return
+        from agent.memory_provider import spawn_context_thread
+
+        self._worker = spawn_context_thread(housekeeping_checkpoint_prune, name="checkpoint-prune")
+        self._worker.start()
 
 
 def housekeeping_media_caches() -> None:
