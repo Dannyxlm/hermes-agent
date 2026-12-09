@@ -61,9 +61,48 @@ def test_maintenance_can_enforce_the_cap_when_gc_outlasts_snapshot_command_budge
     ]
 
 
-def test_snapshot_over_cap_drops_one_round_and_leaves_the_gc_to_the_prune(history):
-    """A checkpoint never waits on ``git gc``: over the cap it rewrites the ref once and marks
-    the store gc-pending; the periodic prune reclaims the objects and clears the marker."""
+def test_prune_preserves_earlier_restore_points_when_latest_snapshot_alone_exceeds_cap(history):
+    base, project, manager = history
+    (project / "retained.bin").write_bytes(os.urandom(1_300_000))
+    manager.new_turn()
+    assert manager.ensure_checkpoint(str(project), "oversized-latest")
+    before = manager.list_checkpoints(str(project))
+
+    result = checkpoint_maintenance.prune_checkpoints(
+        retention_days=0, checkpoint_base=base, max_total_size_mb=1,
+    )
+
+    assert result["errors"] == 1  # The soft size target is not attainable.
+    assert manager.list_checkpoints(str(project)) == before
+    assert checkpoint_maintenance.store_status(base)["store_size_bytes"] > 1024 * 1024
+
+
+def test_maintenance_does_not_drop_history_when_repack_budget_can_no_longer_fit(history, monkeypatch):
+    from agent.checkpoints import pruning
+
+    base, project, manager = history
+    before = manager.list_checkpoints(str(project))
+    run_git = checkpoint_maintenance._run_git
+    elapsed = 0
+
+    def slow_first_repack(args, *rest, **kwargs):
+        nonlocal elapsed
+        result = run_git(args, *rest, **kwargs)
+        if args[0] == "gc":
+            elapsed += 800
+        return result
+
+    monkeypatch.setattr(pruning, "monotonic", lambda: elapsed, raising=False)
+    monkeypatch.setattr(checkpoint_maintenance, "_run_git", slow_first_repack)
+    result = checkpoint_maintenance.prune_checkpoints(
+        retention_days=0, checkpoint_base=base, max_total_size_mb=1,
+    )
+    assert result["errors"] == 1
+    assert manager.list_checkpoints(str(project)) == before
+
+
+def test_snapshot_over_cap_defers_size_trimming_until_the_prune(history):
+    """Over-cap takes schedule maintenance; only it judges which revisions to trim."""
     from agent.checkpoints.pruning import GC_PENDING_NAME
 
     base, project, manager = history
@@ -84,15 +123,15 @@ def test_snapshot_over_cap_drops_one_round_and_leaves_the_gc_to_the_prune(histor
         assert manager.ensure_checkpoint(str(project), "newest")
     assert gc_calls == []
     assert (store / GC_PENDING_NAME).exists()
-    assert [row["reason"] for row in manager.list_checkpoints(str(project))] == \
-        ["newest"] + [f"small-{i}" for i in reversed(range(5))]
-    # Objects are still in the pack until the prune runs.
+    kept = ["newest"] + [f"small-{i}" for i in reversed(range(5))]
+    assert [row["reason"] for row in manager.list_checkpoints(str(project))] == kept + ["large-oldest"]
     assert checkpoints._dir_size_bytes(store) > 1024 * 1024
 
     result = checkpoint_maintenance.prune_checkpoints(retention_days=0, checkpoint_base=base, max_total_size_mb=1)
     assert result["errors"] == 0
     assert not (store / GC_PENDING_NAME).exists()
     assert checkpoints._dir_size_bytes(store) <= 1024 * 1024
+    assert [row["reason"] for row in manager.list_checkpoints(str(project))] == kept
     assert (project / "small.txt").read_text(encoding="utf-8") == "4"
 
 
@@ -132,10 +171,8 @@ def test_pending_gc_does_not_repack_an_over_cap_store_twice(history, monkeypatch
     assert gc_calls == 1
 
 
-def test_takes_drop_no_second_round_before_the_prune_reclaims_the_first(history):
-    """The objects of a deferred drop stay on disk, so every later take would still measure the
-    store over the cap: judged on that, each take dropped another round until every project held
-    a single snapshot, whatever ``max_snapshots`` said (#138039)."""
+def test_multiple_takes_keep_history_until_size_maintenance(history):
+    """Stale on-disk sizes must not cause repeated pruning on the take path."""
     base, project, manager = history
     store = checkpoints._store_path(base)
     manager.max_total_size_mb = 1
@@ -144,7 +181,7 @@ def test_takes_drop_no_second_round_before_the_prune_reclaims_the_first(history)
         manager.new_turn()
         assert manager.ensure_checkpoint(str(project), name)
     kept = ["latest", "newer", "newest"] + [f"small-{i}" for i in reversed(range(5))]
-    assert [row["reason"] for row in manager.list_checkpoints(str(project))] == kept
+    assert [row["reason"] for row in manager.list_checkpoints(str(project))] == kept + ["large-oldest"]
 
     result = checkpoint_maintenance.prune_checkpoints(retention_days=0, checkpoint_base=base, max_total_size_mb=1)
     assert result["errors"] == 0

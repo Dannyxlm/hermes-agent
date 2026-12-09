@@ -442,10 +442,11 @@ def _run_git(
     args: list[str],
     store: Path,
     working_dir: str,
-    timeout: int = _GIT_TIMEOUT,
+    timeout: float = _GIT_TIMEOUT,
     allowed_returncodes: Optional[set[int]] = None,
     index_file: Optional[Path] = None,
     extra_env: Optional[dict[str, str]] = None,
+    input_text: Optional[str] = None,
 ) -> tuple[bool, str, str]:
     """Run a git command against the shared store.  Returns (ok, stdout, stderr).
 
@@ -482,7 +483,8 @@ def _run_git(
             timeout=timeout,
             env=env,
             cwd=str(normalized_working_dir),
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if input_text is None else None,
+            input=os.fsencode(input_text) if input_text is not None and "-z" in args else input_text,
             # Checkpoints fire several bare git calls per turn from the
             # console-less desktop/gateway backend; suppress the per-call
             # conhost flash on Windows (no-op on POSIX).
@@ -499,7 +501,7 @@ def _run_git(
             )
         return ok, stdout, stderr
     except subprocess.TimeoutExpired:
-        msg = f"git timed out after {timeout}s: {' '.join(cmd)}"
+        msg = f"git timed out after {timeout:g}s: {' '.join(cmd)}"
         logger.error(msg, exc_info=True)
         return False, "", msg
     except FileNotFoundError as exc:
@@ -1851,18 +1853,15 @@ class CheckpointManager:
         return True
 
     def _prune(self, store: Path, working_dir: str, ref: str) -> None:
-        """Checkpoint-take path: snapshot-count budget plus one size round, gc deferred to the
-        periodic prune — a repack here held the tool call for the whole gc on a large store.
-        No further size round runs until that prune has reclaimed the last one."""
+        """Enforce the snapshot count; defer size trimming and GC to maintenance."""
         from agent.checkpoints.pruning import Pruner, PruneError
 
         pruner = Pruner(_run_git, store, working_dir, _dir_size_bytes, _REFS_PREFIX)
         try:
             pruner.trim(ref, self.max_snapshots)
-            if pruner.drop_one_round(self.max_total_size_mb * 1024 * 1024):
-                logger.warning("Checkpoint store exceeded checkpoints.max_total_size_mb (%d MB): dropped "
-                               "the oldest snapshot of every project; the next prune reclaims the space",
-                               self.max_total_size_mb)
+            if pruner.mark_gc_if_over_size(self.max_total_size_mb * 1024 * 1024):
+                logger.warning("Checkpoint store exceeded checkpoints.max_total_size_mb (%d MB); "
+                               "size trimming deferred to checkpoint maintenance", self.max_total_size_mb)
         except (PruneError, OSError) as exc:
             logger.warning("Checkpoint pruning stopped: %s", exc)
 

@@ -160,9 +160,10 @@ def prune_checkpoints(
     currently-orphaned project, e.g. for ``--force`` or unattended callers
     that never show a preview.
 
-    Additionally, if ``max_total_size_mb > 0`` and the store exceeds that
-    after orphan/stale pruning, the oldest commit per remaining project is
-    dropped until the store is under the cap.
+    After orphan/stale pruning, maintenance reclaims unreachable objects. If
+    ``max_total_size_mb > 0``, it then trims older snapshots toward that target,
+    unless the latest snapshots already exceed it on disk or the repack budget
+    is exhausted.
 
     Legacy-archive dirs (``legacy-*``) older than ``retention_days`` are
     also deleted.
