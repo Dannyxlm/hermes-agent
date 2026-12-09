@@ -758,3 +758,27 @@ def dannyos_tasks_patch(body: dict = Depends(payload)):
             )
 
     return guarded(run)
+
+
+@router.post('/dannyos/location/update')
+def dannyos_location_update(body: dict = Depends(payload)):
+    headers = {'Cache-Control': 'private, no-store'}
+
+    def run():
+        try:
+            result = dannyos_bridge.update_location(body)
+            return JSONResponse(result, headers=headers)
+        except dannyos_bridge.DannyOSBridgeError as exc:
+            return JSONResponse(
+                {'error': str(exc), 'code': exc.code},
+                status_code=exc.status_code,
+                headers=headers,
+            )
+
+    return guarded(run)
+
+
+@router.get('/dannyos/location/status')
+def dannyos_location_status():
+    headers = {'Cache-Control': 'private, no-store'}
+    return guarded(lambda: JSONResponse(dannyos_bridge.location_status(), headers=headers))
