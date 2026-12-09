@@ -5,27 +5,47 @@ delayed the control socket, adapters and the code_sha stamp, so the first restar
 ``hermes update`` one) looked hung and failed fleet verification.
 """
 
+from threading import Event
+
 import gateway.run as gateway_run
 
 
-class _OneTickStopEvent:
-    def __init__(self):
-        self.waited = False
+class _TwoTickStopEvent(Event):
+    def __init__(self, started):
+        super().__init__()
+        self.ticks = 0
+        self.started = started
 
     def is_set(self):
-        return self.waited
+        return self.ticks == 2
 
     def wait(self, timeout=None):
-        self.waited = True
+        assert self.started.wait(5)
+        self.ticks += 1
         return True
 
 
-def test_gateway_housekeeping_runs_the_checkpoint_prune(monkeypatch):
+def test_gateway_heartbeat_advances_while_one_checkpoint_prune_is_in_flight(monkeypatch):
     import agent.checkpoints.maintenance as cm
 
-    calls = []
-    monkeypatch.setattr(cm, "auto_prune_from_config", lambda: calls.append(True) or {"skipped": False})
+    started, release, done = Event(), Event(), Event()
+    completed, calls, heartbeats = [], [], []
 
-    gateway_run._start_gateway_housekeeping(_OneTickStopEvent(), interval=0)
+    def slow_prune():
+        calls.append(True)
+        started.set()
+        completed.append(release.wait(5))
+        done.set()
+        return {"skipped": False}
 
-    assert calls == [True]
+    monkeypatch.setattr(cm, "auto_prune_from_config", slow_prune)
+    monkeypatch.setattr(gateway_run, "_write_runtime_status_quiet", lambda: heartbeats.append(True))
+    try:
+        gateway_run._start_gateway_housekeeping(_TwoTickStopEvent(started), interval=0)
+        assert heartbeats == [True, True]
+        assert not done.is_set(), "the gateway waited for GC before advancing housekeeping"
+        assert calls == [True]
+    finally:
+        release.set()
+        assert done.wait(5)
+    assert completed == [True]

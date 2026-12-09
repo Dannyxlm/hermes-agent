@@ -9,7 +9,7 @@ from typing import Dict, Optional
 from hermes_cli.gitlock import clear_stale_tmp_packs
 from utils import rmtree_readonly
 from agent.checkpoints.manager import (
-    _GIT_TIMEOUT, _LEGACY_PREFIX, _PRUNE_MARKER_NAME, _REFS_PREFIX, _STORE_DIRNAME,
+    _LEGACY_PREFIX, _PRUNE_MARKER_NAME, _REFS_PREFIX, _STORE_DIRNAME,
     _dir_size_bytes, _index_path, _list_projects, _pre_v2_shadow_repos,
     _project_meta_path, _ref_name, _resolve_checkpoint_base, _run_git, _store_has_head,
     _store_path,
@@ -160,9 +160,10 @@ def prune_checkpoints(
     currently-orphaned project, e.g. for ``--force`` or unattended callers
     that never show a preview.
 
-    Additionally, if ``max_total_size_mb > 0`` and the store exceeds that
-    after orphan/stale pruning, the oldest commit per remaining project is
-    dropped until the store is under the cap.
+    After orphan/stale pruning, maintenance reclaims unreachable objects. If
+    ``max_total_size_mb > 0``, it then trims older snapshots toward that target,
+    unless the latest snapshots already exceed it on disk or the repack budget
+    is exhausted.
 
     Legacy-archive dirs (``legacy-*``) older than ``retention_days`` are
     also deleted.
@@ -344,7 +345,7 @@ def _prune_checkpoints(
 
         from agent.checkpoints.pruning import Pruner, PruneError
 
-        pruner = Pruner(_run_git, store, str(base), _GIT_TIMEOUT, _dir_size_bytes, _REFS_PREFIX)
+        pruner = Pruner(_run_git, store, str(base), _dir_size_bytes, _REFS_PREFIX)
         try:
             reclaim_due = bool(result["deleted_orphan"] or result["deleted_stale"] or pruner.gc_pending())
             if not pruner.enforce_size(max_total_size_mb * 1024 * 1024, reclaim_due=reclaim_due):

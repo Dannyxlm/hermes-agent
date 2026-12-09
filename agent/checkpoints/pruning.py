@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import Path
+from time import monotonic
 from typing import Callable
 
 
@@ -13,6 +14,9 @@ class PruneError(RuntimeError):
 
 
 GC_PENDING_NAME = ".gc-pending"
+# Repacking a multi-GiB store can take minutes. The snapshot command timeout
+# is for turn-path Git calls, not for periodic/manual maintenance.
+_GC_TIMEOUT_SECONDS = 15 * 60
 
 
 def store_lock_path(base: Path) -> Path:
@@ -41,7 +45,6 @@ class Pruner:
     run_git: Callable
     store: Path
     cwd: str
-    timeout: int
     dir_size: Callable[[Path], int]
     refs_prefix: str
 
@@ -51,14 +54,16 @@ class Pruner:
             raise PruneError(f"checkpoint {args[0]} failed: {error}")
         return output
 
-    def reclaim(self) -> None:
-        """Full ``git gc`` — tens of seconds on a GB store, so only the periodic prune calls it.
-        A ref rewrite that ran without it leaves a marker so the next prune reclaims."""
+    def reclaim(self, deadline: float) -> None:
+        """Run full Git GC within the maintenance pass's shared repack budget."""
         # Retention can already have removed the ref that triggered this run.
         # Preserve the retry even if there are no more refs to prune next time.
         self._mark_gc_pending()
         self._git(["reflog", "expire", "--expire=now", "--all"])
-        self._git(["gc", "--prune=now", "--quiet"], timeout=self.timeout * 3)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise PruneError("checkpoint repack budget exhausted; retry at the next prune")
+        self._git(["gc", "--prune=now", "--quiet"], timeout=remaining)
         # Bare stores must remain usable when gc packs all refs.
         for name in ("refs/heads", "branches"):
             (self.store / name).mkdir(parents=True, exist_ok=True)
@@ -82,7 +87,7 @@ class Pruner:
             raise PruneError(f"checkpoint ref has no readable history: {ref}")
         return commits
 
-    def _rewrite(self, ref: str, original: list[str], keep: list[str], *, gc: bool) -> None:
+    def _rewrite(self, ref: str, original: list[str], keep: list[str]) -> None:
         parent = None
         for sha in keep:
             metadata = self._git(["log", "-1", "--format=%T%x00%aI%x00%cI%x00%B", sha])  # whole body: keeps the take-time line
@@ -100,54 +105,67 @@ class Pruner:
             raise PruneError("cannot remove a project's last snapshot")
         # Never overwrite a snapshot published since we read this history.
         self._git(["update-ref", ref, parent, original[-1]])
-        if gc:
-            self.reclaim()
-        else:
-            self._mark_gc_pending()
+        self._mark_gc_pending()
 
     def trim(self, ref: str, keep_count: int) -> None:
         """Snapshot-count budget on the checkpoint-take path: rewrites the ref, defers the gc."""
         commits = self._commits(ref)
         keep_count = max(1, keep_count)
         if len(commits) > keep_count:
-            self._rewrite(ref, commits, commits[-keep_count:], gc=False)
+            self._rewrite(ref, commits, commits[-keep_count:])
 
-    def drop_one_round(self, cap_bytes: int) -> bool:
-        """Over the cap on the take path: drop the oldest snapshot of every project once and
-        defer the gc. A rewrite's objects stay on disk until that gc, so while one is pending
-        the size cannot have moved and another round is judged on a stale number: dropping
-        anyway flattened every project to one snapshot within a few takes (#138039). The
-        periodic prune reclaims first and then enforces the cap on the compacted store."""
+    def mark_gc_if_over_size(self, cap_bytes: int) -> bool:
+        """Schedule maintenance without judging what to drop on an uncompacted store."""
         if cap_bytes <= 0 or self.gc_pending() or self.dir_size(self.store) <= cap_bytes:
             return False
-        changed = False
-        for ref in self._git(["for-each-ref", "--format=%(refname)", self.refs_prefix]).splitlines():
-            commits = self._commits(ref)
-            if len(commits) > 1:
-                self._rewrite(ref, commits, commits[1:], gc=False)
-                changed = True
-        return changed
+        self._mark_gc_pending()
+        return True
+
+    def _tip_disk_usage(self, trees: list[str]) -> int:
+        # Starting from trees, not commits, excludes history. A single walk
+        # deduplicates shared objects across projects at their current packed size.
+        if not trees:
+            return 0
+        size = self._git(["rev-list", "--objects", "--disk-usage", "--stdin"], input_text="\n".join(trees) + "\n")
+        try:
+            return int(size)
+        except ValueError as exc:
+            raise PruneError("Git returned an unreadable checkpoint tip size") from exc
 
     def enforce_size(self, cap_bytes: int, *, reclaim_due: bool = False) -> bool:
-        """Reclaim pending work and enforce the cap in one periodic prune pass.
-
-        Remeasure after each history rewrite; a failed Git step raises immediately.
-        """
+        """Reclaim first, then trim toward a feasible size target within one repack budget."""
         if not reclaim_due and (cap_bytes <= 0 or self.dir_size(self.store) <= cap_bytes):
             return True
-        self.reclaim()
+        started = monotonic()
+        deadline = started + _GC_TIMEOUT_SECONDS
+        self.reclaim(deadline)
+        last_repack_seconds = monotonic() - started
         if cap_bytes <= 0 or self.dir_size(self.store) <= cap_bytes:
             return True
-        refs = self._git(["for-each-ref", "--format=%(refname)", self.refs_prefix]).splitlines()
-        # Keep the existing round-robin policy, remeasure after EACH rewrite.
-        # Twenty rounds bound maintenance when many large histories remain.
+        tips = self._git(["for-each-ref", "--format=%(refname) %(tree)", self.refs_prefix]).splitlines()
+        refs, trees = [], []
+        for tip in tips:
+            ref, _, tree = tip.partition(" ")
+            if not tree:
+                raise PruneError("checkpoint ref has no readable tip tree")
+            refs.append(ref)
+            trees.append(tree)
+        if self._tip_disk_usage(trees) > cap_bytes:
+            raise PruneError("latest checkpoint trees alone exceed the size target at current pack sizes; older history retained")
+        # Remeasure after each drop to avoid discarding another project's
+        # history needlessly. A slow pass must release the lock before trying again.
         for _ in range(20):
             changed = False
             for ref in refs:
                 commits = self._commits(ref)
                 if len(commits) <= 1:
                     continue
-                self._rewrite(ref, commits, commits[1:], gc=True)
+                if deadline - monotonic() <= last_repack_seconds:
+                    raise PruneError("not enough time for another checkpoint repack; retry at the next prune")
+                self._rewrite(ref, commits, commits[1:])
+                repack_started = monotonic()
+                self.reclaim(deadline)
+                last_repack_seconds = monotonic() - repack_started
                 changed = True
                 if self.dir_size(self.store) <= cap_bytes:
                     return True
