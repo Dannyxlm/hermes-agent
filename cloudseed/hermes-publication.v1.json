@@ -19,7 +19,6 @@
       "external-memory-provider",
       "managed-claude-credentials",
       "public-dashboard-hardening",
-      "telegram-approval-cockpit",
       "runtime-review-hardening",
       "hermex-shared-state",
       "hermex-hosted-rooms",
@@ -27,7 +26,8 @@
       "cloudseed-mobile-plugin"
     ],
     "retired": [
-      "bundled-plugin-batch"
+      "bundled-plugin-batch",
+      "telegram-approval-cockpit"
     ]
   }
 }
