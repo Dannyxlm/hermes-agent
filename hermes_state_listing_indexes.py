@@ -4,10 +4,6 @@ import sqlite3
 
 
 LISTING_INDEX_SQL = (
-    """CREATE INDEX IF NOT EXISTS idx_state_meta_local_lineage
-    ON state_meta(key)
-    WHERE key GLOB 'gateway.local_policy.v1:*' AND json_valid(value)
-      AND json_array_length(value, '$.lineage') > 1""",
     """CREATE INDEX IF NOT EXISTS idx_sessions_listing_scope
     ON sessions(archived, source, hidden, message_count, parent_session_id, model_config,
                 session_key, created_source, cwd, id, started_at, last_activity_at)""",

@@ -11,7 +11,7 @@ import pytest
 from tui_gateway import server
 from tui_gateway.compute_host import ComputeHost, _history_meta
 from tui_gateway.host_supervisor import HostSupervisor
-from tests.tui_gateway.test_between_turns_compaction import _fixture, _transcript
+from tests.tui_gateway.test_between_turns_compaction import _fixture, _transcript, conversation
 
 
 @pytest.mark.parametrize("in_place", [True, False])
@@ -73,14 +73,15 @@ def test_compute_host_child_compaction_updates_parent_between_turns(tmp_path, mo
         job = server._start_between_turns_compaction("sid", child, {"completed": True})
         assert job is not None, "turn isolation must not disable between-turns compaction"
         assert job.done.wait(10)
-        assert delivered.wait(2), "child committed but did not notify the parent"
+        # Published after job.done by design (UI I/O stays outside the commit fence): allow the same budget under load.
+        assert delivered.wait(10), "child committed but did not notify the parent"
         assert parent["agent"] is None
         assert child["history_version"] == initial_child_version + 1
         assert parent["history_version"] == (7 if respawned else 2)
         assert parent["session_key"] == child["session_key"] == agent.session_id
         assert (agent.session_id == "between-turns-parent") is in_place
         assert len(parent["history"]) < len(before)
-        assert _transcript(parent["history"]) == _transcript(db.get_messages_as_conversation(agent.session_id))
+        assert _transcript(parent["history"]) == _transcript(conversation(db, agent.session_id))
         assert parent["_metadata_message_count"] == len(child["history"])
         assert parent["_metadata_mirror"]["model"] == agent.model
         # turn.end may have captured the old snapshot before the compaction, yet

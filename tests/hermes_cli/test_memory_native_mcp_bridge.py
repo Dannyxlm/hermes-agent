@@ -6,7 +6,7 @@ import pytest
 
 from hermes_cli.plugins import PluginContext
 from plugins.memory import _ProviderCollector
-from tools.mcp_tool_handlers import _render_call_tool_result
+from tools.mcp.handlers import _render_call_tool_result
 
 
 def test_collector_forwards_native_calls_without_swallowing_denials():
@@ -55,7 +55,7 @@ def test_isolated_memory_provider_uses_parent_native_grants_and_state(tmp_path, 
     import hermes_yaml as yaml
     from hermes_cli import plugins as plugins_mod
     from plugins.memory import load_memory_provider
-    from tools import mcp_tool_handlers
+    from tools.mcp import handlers as mcp_tool_handlers
 
     home = tmp_path / "home"
     provider_dir = home / "plugins" / "nativeprobe"
@@ -101,8 +101,8 @@ def register(ctx): ctx.register_memory_provider(Probe(ctx))
 
 def test_ambient_native_call_skips_an_occupied_rpc_slot(monkeypatch):
     import asyncio
-    from tools import mcp_tool_handlers as handlers
-    from tools import mcp_tool
+    from tools.mcp import handlers
+    from tools.mcp.policy import RetrySafety
 
     async def exercise():
         lock = asyncio.Lock()
@@ -111,7 +111,7 @@ def test_ambient_native_call_skips_an_occupied_rpc_slot(monkeypatch):
         monkeypatch.setattr(handlers, "_trust_gate_check", lambda *a: None)
         monkeypatch.setattr(handlers, "_check_circuit_breaker", lambda *a: None)
         monkeypatch.setattr(handlers, "_acquire_call_server", lambda *a: (server, None))
-        monkeypatch.setattr(handlers, "_tool_is_read_only", lambda *a: True)
+        monkeypatch.setattr(handlers, "classify_retry_safety", lambda *a: RetrySafety.SAFE_READ_ONLY)
         async def native(*a, **kw):
             pytest.fail("busy ambient call reached native transport")
         monkeypatch.setattr(handlers, "_call_tool_racing_stdio_death", native)

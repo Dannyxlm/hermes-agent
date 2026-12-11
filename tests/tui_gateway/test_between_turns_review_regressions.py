@@ -6,19 +6,23 @@ from types import SimpleNamespace
 import pytest
 
 from tui_gateway import server
-from tests.tui_gateway.test_between_turns_compaction import _fixture
+from persistence.conversation.sessions import NewSession
+from tests.tui_gateway.test_between_turns_compaction import _fixture, replace_transcript
 
 
 def _block_commit(db, monkeypatch):
+    """Hold the compaction's store commit (``commit_compaction``, the store handle's ``messages.compact``)."""
+    from agent import conversation_compression_archive as archive
+
     entered, release = threading.Event(), threading.Event()
-    original = db.archive_and_compact
+    original = archive.commit_compaction
 
     def blocked(*args, **kwargs):
         entered.set()
         assert release.wait(10)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(db, "archive_and_compact", blocked)
+    monkeypatch.setattr(archive, "commit_compaction", blocked)
     return entered, release
 
 
@@ -214,8 +218,8 @@ def test_speculative_pool_cap_survives_detached_worker(tmp_path, monkeypatch):
     other_path.mkdir()
     other_db, other_agent, other, _ = _fixture(other_path, monkeypatch)
     other_key = "other-between-turns-parent"
-    other_db.create_session(other_key, source="cli")
-    other_db.replace_messages(other_key, other["history"])
+    other_db.sessions.create(NewSession(other_key, source="cli"))
+    replace_transcript(other_db, other_key, other["history"])
     other_agent.session_id = other["session_key"] = other_key
     second = None
     try:

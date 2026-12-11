@@ -29,7 +29,7 @@ export function cloudOwnsUpdates(target: UpdateTarget, connection: HermesConnect
  * The target a generic "Update Hermes" command acts on: the connected backend
  * in remote mode, unless Hermes Cloud owns it — then this machine's own app.
  */
-export function updateTargetFor(connection: HermesConnection | null): UpdateTarget {
+export function updateTargetFor(connection: HermesConnection | null): Exclude<UpdateTarget, 'client-upstream'> {
   return connection?.mode === 'remote' && !cloudOwnsUpdates('backend', connection) ? 'backend' : 'client'
 }
 

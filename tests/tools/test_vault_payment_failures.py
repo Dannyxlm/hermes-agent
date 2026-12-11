@@ -94,7 +94,7 @@ def test_unreadable_limit_config_is_unknown(caplog):
 @pytest.mark.parametrize("error_type", [TypeError, ValueError, OverflowError, AttributeError])
 def test_bad_timeout_uses_finite_default_without_approving(error_type):
     human = _Human("cancel")
-    with patch("tools.approval_context._get_approval_timeout", side_effect=error_type("synthetic-timeout")):
+    with patch("approval.context._get_approval_timeout", side_effect=error_type("synthetic-timeout")):
         raw, writes, backend = _run(human)
     assert json.loads(raw)["error_type"] == "payment_expired"
     assert human.calls[0]["extra"]["timeout_seconds"] == 300.0

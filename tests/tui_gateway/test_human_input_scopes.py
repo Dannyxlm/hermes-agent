@@ -138,7 +138,7 @@ def test_real_approval_producer_through_rest_receipt(host, monkeypatch, hosted):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from plugins.cloudseed_mobile.dashboard import plugin_api as api
-    from tools import approval, approval_gateway_wait as wait
+    from approval import gate as approval, gateway_wait as wait
     from tui_gateway import server as gateway
     from tui_gateway import methods_human_input as loaded_hi
     server, _home = host

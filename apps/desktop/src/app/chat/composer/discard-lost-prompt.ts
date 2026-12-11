@@ -1,5 +1,5 @@
 import type { GatewayRequest } from '@/app/session/hooks/use-prompt-actions/utils'
-import { getQueuedPrompts } from '@/store/composer-queue'
+import { getQueuedPrompts, ownerHoldsQueueOf, unparkQueuedPrompts } from '@/store/composer-queue'
 import type { QueuedPromptEntry } from '@/store/composer-queue'
 import { observedUnknownMatches, reconcileBlockingUnknown, retireObservedUnknown } from '@/store/pending-submissions'
 import { captureSessionControlScope, sessionControlKey, sessionControlOwnerKey, type SessionControlScope } from '@/store/session-control-scope'
@@ -78,6 +78,32 @@ export function interruptForwardedPrompt(
   return requestForOwnedSession(queueSessionKey, request, 'session.interrupt', {
     session_id: sessionId ?? queueSessionKey, admission_id: admissionId, execution_generation: executionGeneration
   })
+}
+
+/** Release the queued rows a Stop held on the owner (`session.interrupt` `hold_queue`): the FIFO
+ *  runs again. Its pending fanout repaints every window's panel as not paused. */
+export async function resumeHeldQueue(
+  sessionId: string | null | undefined,
+  queueSessionKey: string,
+  request: GatewayRequest
+): Promise<unknown> {
+  return requestForOwnedSession(queueSessionKey, request, 'prompt.resume_queue', {
+    session_id: sessionId ?? queueSessionKey
+  })
+}
+
+/** Resume a parked queue. An owner that holds the queue (a Stop's `hold_queue`) releases it first:
+ *  until it has, the panel stays parked, so a refused release leaves Resume there to retry. */
+export async function resumeParkedQueue(
+  sessionId: string | null | undefined,
+  queueSessionKey: string,
+  request: GatewayRequest | undefined
+): Promise<void> {
+  if (request && ownerHoldsQueueOf(queueSessionKey)) {
+    await resumeHeldQueue(sessionId, queueSessionKey, request)
+  }
+
+  unparkQueuedPrompts(queueSessionKey)
 }
 
 /** Withdraw a server-queued admission. The authority settles every waiter and its pending fanout

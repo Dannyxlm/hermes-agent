@@ -8,8 +8,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
-
-POLICY_PREFIX = 'gateway.local_policy.v1:'
+from persistence.sqlite._schema_ddl import (
+    LOCAL_LINEAGE_LEN_EXPR, LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_policy_target_expr,
+)
 
 
 API_BINDING_PREFIX = 'gateway.api.binding.v1.'
@@ -52,10 +53,14 @@ def retire_local_receipts(conn, session_ids):
     targets = set(session_ids)
     if not targets:
         return
-    # Prefix scans (GLOB uses the key index), not one LIKE per id: a prune retires thousands.
-    gone = [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
-                                               (POLICY_PREFIX + '*',))
-            if _policy_target(value) in targets]
+    # Covering partial index scan (idx_state_meta_local_policy_target) avoids reading
+    # tens-of-KB receipt blobs into Python and calling json.loads() on every row.
+    target_expr = local_policy_target_expr('value')
+    gone = [key for (key,) in conn.execute(
+        f"SELECT key FROM state_meta WHERE key GLOB {LOCAL_POLICY_GLOB_LITERAL} "
+        f"AND {target_expr} IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(targets)),),
+    )]
     gone += [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
                                                 (API_DECLARED_PREFIX + '*',)) if value in targets]
     gone += [API_BINDING_PREFIX + sid for sid in targets]
@@ -131,21 +136,26 @@ def _receipt_file_version(conn):
 
 def _lineage_receipts(conn):
     """``[(owner, lineage)]`` for every receipt holding more than one segment."""
-    indexed = conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
-                           "AND name='idx_state_meta_local_lineage'").fetchone() is not None
-    version = _receipt_file_version(conn) if not indexed else None
+    index = conn.execute("SELECT sql FROM sqlite_master WHERE type='index' "
+                         "AND name='idx_state_meta_local_lineage'").fetchone()
+    version = _receipt_file_version(conn)
     if version is not None:
         with _RECEIPT_CACHE_LOCK:
             cached = _LINEAGE_RECEIPTS.get(version)
             if cached is not None:
                 _LINEAGE_RECEIPTS.move_to_end(version)
                 return [(owner, list(lineage)) for owner, lineage in cached]
-    # A literal predicate lets SQLite prove partial-index membership. Stores without
-    # the optional offline accelerator keep the exact scan, including writable stores.
-    index = ' INDEXED BY idx_state_meta_local_lineage' if indexed else ''
-    rows = conn.execute(
-        f"SELECT value FROM state_meta{index} WHERE key GLOB 'gateway.local_policy.v1:*' "
-        "AND json_valid(value) AND json_array_length(value, '$.lineage') > 1 ORDER BY key")
+    if index is not None and ' WHERE ' in (index[0] or '').upper():
+        # The offline accelerator (``hermes_state_listing_indexes``) is a partial index under the same
+        # name: its literal predicate lets SQLite prove membership.
+        rows = conn.execute(
+            "SELECT value FROM state_meta INDEXED BY idx_state_meta_local_lineage "
+            "WHERE key GLOB 'gateway.local_policy.v1:*' "
+            "AND json_valid(value) AND json_array_length(value, '$.lineage') > 1 ORDER BY key")
+    else:
+        # Same rows as the predicate above, phrased as the declared expression index
+        # (idx_state_meta_local_lineage, LOCAL_LINEAGE_INDEX_SQL) so it is an index seek where it exists.
+        rows = conn.execute(f"SELECT value FROM state_meta WHERE {LOCAL_LINEAGE_LEN_EXPR} > 1")
     receipts = []
     for (raw,) in rows:
         receipt = json.loads(raw)

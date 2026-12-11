@@ -5,7 +5,8 @@ from collections import OrderedDict
 import pytest
 from fastapi.testclient import TestClient
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB  # raw SQL needs the holder's _conn (retired on hermes_state.SessionDB)
+from persistence.sqlite.conversation._store import sessions as session_store  # the widget page's list read
 from tests.tui_gateway.test_methods_mobile import mobile_home as mobile_home, peer as peer  # noqa: PLC0414 - pytest fixtures
 from tests.tui_gateway.test_methods_mobile_push import push_service as push_service  # noqa: PLC0414 - pytest fixture
 from tests.tui_gateway.test_mobile_widget_inbox import register
@@ -59,14 +60,14 @@ def test_unrelated_chat_append_preserves_cursor_and_revision(inbox_reader):
 
 def test_unrelated_commit_between_list_and_replies_is_not_a_conflict(inbox_reader, monkeypatch):
     path, read, _, _ = inbox_reader
-    original = SessionDB.list_sessions_rich
+    original = session_store.list_sessions_rich
 
     def concurrent_reply(db, *args, **kwargs):
         with SessionDB(db_path=path) as writer:
             writer.append_message("unrelated", "assistant", "concurrent reply")
         return original(db, *args, **kwargs)
 
-    monkeypatch.setattr(SessionDB, "list_sessions_rich", concurrent_reply)
+    monkeypatch.setattr(session_store, "list_sessions_rich", concurrent_reply)
     response = read()
     assert response.status_code == 200, response.text
     chats = [item for item in response.json()["items"] if item["session_id"].startswith("chat-")]
@@ -79,19 +80,19 @@ def test_page_keeps_one_sqlite_cut_when_visible_reply_changes(inbox_reader, monk
     before = read().json()
     # Exercise an actual cold projection read, not the unchanged-page cache hit.
     monkeypatch.setattr(mobile_widget_inbox, "_PROJECTIONS", OrderedDict(), raising=False)
-    original = SessionDB.list_sessions_rich
+    original = session_store.list_sessions_rich
 
     def concurrent_reply(db, *args, **kwargs):
         with SessionDB(db_path=path) as writer:
             writer.append_message("chat-104", "assistant", "new visible reply", timestamp=1000)
         return original(db, *args, **kwargs)
 
-    monkeypatch.setattr(SessionDB, "list_sessions_rich", concurrent_reply)
+    monkeypatch.setattr(session_store, "list_sessions_rich", concurrent_reply)
     response = read()
     assert response.status_code == 200, response.text
     assert response.json()["items"] == before["items"]
     assert response.json()["revision"] == before["revision"]
-    monkeypatch.setattr(SessionDB, "list_sessions_rich", original)
+    monkeypatch.setattr(session_store, "list_sessions_rich", original)
     assert read().json()["revision"] != before["revision"]
 
 

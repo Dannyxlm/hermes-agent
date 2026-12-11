@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 import asyncio
+import contextvars
 import logging
 import os
 import threading
@@ -83,18 +84,21 @@ async def standalone_lifespan(app: "FastAPI"):
 
     no_bg_services = os.environ.get("HERMES_DASHBOARD_NO_BACKGROUND_SERVICES", "").strip().lower() in {"1", "true", "yes", "on"}  # health: allow HX002 -- per-unit systemd flag (:9119 shares config.yaml with gateway :9120)
     hosted_room_start_cancel = threading.Event()
+
+    def _start_hosted_rooms() -> None:
+        try:
+            _hosted_groups.start_hosted_room_service()
+        except Exception:
+            logger.exception("Hosted Group Chat recovery failed during backend startup")
+        finally:
+            if hosted_room_start_cancel.is_set():
+                _hosted_groups.stop_hosted_room_service(timeout=1.0)
+
+    # dashboard.sessions=gateway: rooms ride the relayed socket to the gateway, which runs its own service.
+    from hermes_cli.web_server_session_relay import hosted_rooms_on_gateway
+
     hosted_room_start_thread: threading.Thread | None = None
-
-    if not no_bg_services:
-        def _start_hosted_rooms() -> None:
-            try:
-                _hosted_groups.start_hosted_room_service()
-            except Exception:
-                logger.exception("Hosted Group Chat recovery failed during backend startup")
-            finally:
-                if hosted_room_start_cancel.is_set():
-                    _hosted_groups.stop_hosted_room_service(timeout=1.0)
-
+    if not no_bg_services and not hosted_rooms_on_gateway(app):
         hosted_room_start_thread = threading.Thread(
             target=_start_hosted_rooms,
             daemon=True,
@@ -164,15 +168,22 @@ async def standalone_lifespan(app: "FastAPI"):
 
     start_background_bootstrap()
 
+    # dashboard.sessions=gateway (the default): /api/ws sockets are piped to the gateway.
+    from hermes_cli.web_server_session_relay import start_session_relay
+
+    session_relay = start_session_relay(app)
+
     try:
         yield
     finally:
+        if session_relay is not None:
+            await session_relay.stop()  # releases the gateway; one it auto-started idle-exits on its own
         try:
             tui_gateway.server.clear_tui_message_injector()
         except Exception:
             logger.debug("TUI message injector clear skipped", exc_info=True)
-        hosted_room_start_cancel.set()
         if hosted_room_start_thread is not None:
+            hosted_room_start_cancel.set()
             _hosted_groups.stop_hosted_room_service(timeout=5.0)
             hosted_room_start_thread.join(timeout=1.0)
         if cron_stop is not None:
@@ -201,6 +212,17 @@ async def standalone_lifespan(app: "FastAPI"):
             _terminate_desktop_managed_gateway()
 
 
+def _list_cloud_machines_at_boot() -> None:
+    """List the install's Hermes Cloud machines once, so an existing Nous sign-in saves them with no
+    Machines page open. Signed out, it makes no portal call. Never raises: the gateway serves on."""
+    from hermes_cli.cloud_agents import machines
+
+    try:
+        machines.list_in_background()  # binds the default profile's scope itself (the login is global)
+    except Exception:
+        logger.warning("Hermes Cloud machines were not listed at boot", exc_info=True)
+
+
 @asynccontextmanager
 async def http_lifespan(app: FastAPI):
     """The gateway already owns schema, rooms, scheduler and model services."""
@@ -219,6 +241,9 @@ async def http_lifespan(app: FastAPI):
         asyncio.create_task(run_reaper(PTY_REGISTRY), name="gateway-api-pty-reaper"),
         asyncio.create_task(_dashboard_selftest_loop(), name="gateway-api-selftest"),
     ]
+    # Off the loop: resolving the Nous login may refresh it over the network.
+    threading.Thread(target=contextvars.copy_context().run, args=(_list_cloud_machines_at_boot,),
+                     name="cloud-list-at-boot", daemon=True).start()
     try:
         async with AsyncExitStack() as surface:
             if policy(app.state).host_terminal:

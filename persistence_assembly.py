@@ -37,6 +37,7 @@ __all__ = [
     "profile_scope",
     "storage_health",
     "store_exists",
+    "store_home_key",
     "store_location",
     "store_owner_name",
     "transcript_write_patience_s",
@@ -151,46 +152,30 @@ def store_owner_name(profile_dir: Path) -> Optional[str]:
     return None
 
 
-_FOREIGN_PROVIDER_LOCK = threading.Lock()
-_FOREIGN_PROVIDER_CACHE_MAX = 256
-_FOREIGN_PROVIDER_CACHE: dict[str, tuple[tuple[int, int, int, int, int], str]] = {}
-
-
 def _provider_for_home(home: Path) -> str:
     """The configured ``persistence.provider`` for ``home``: the process config for the current home, the target's own
     ``config.yaml`` for another one. An absent section or file means ``sqlite``."""
     from hermes_constants import get_hermes_home, hermes_home_key
 
     section: Any = None
-    target_key = hermes_home_key(home)
-    cache_key: str | None = None
-    file_sig: tuple[int, int, int, int, int] | None = None
-    if target_key == hermes_home_key(get_hermes_home()):
+    if hermes_home_key(home) == hermes_home_key(get_hermes_home()):
         from hermes_cli.config import load_config_readonly
 
         section = load_config_readonly().get("persistence")
     else:
         config_path = home / "config.yaml"
-        try:
-            st = config_path.stat()
-        except OSError:
-            st = None
-        if st is not None:
-            cache_key = target_key
-            file_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-            with _FOREIGN_PROVIDER_LOCK:
-                cached = _FOREIGN_PROVIDER_CACHE.get(cache_key)
-                if cached is not None and cached[0] == file_sig:
-                    return cached[1]
-            from utils import fast_safe_load
+        # No ``exists()`` pre-check: the read already raises ``FileNotFoundError`` into the ``except`` below,
+        # which means the default provider — one stat instead of two per call on a ~590/min path.
+        from utils import load_yaml_file_readonly
 
-            try:
-                with open(config_path, encoding="utf-8") as fh:
-                    loaded = fast_safe_load(fh)
-            except Exception:  # health: allow BLE001 -- an unreadable foreign config means the default provider
-                loaded = None
-            if isinstance(loaded, dict):
-                section = loaded.get("persistence")
+        try:
+            # mtime-cached: the change watcher calls this several times a second across every served home,
+            # and an unchanged profile must not re-parse its YAML each time (#159451).
+            loaded = load_yaml_file_readonly(config_path)
+        except Exception:  # health: allow BLE001 -- an unreadable or missing foreign config means the default
+            loaded = None
+        if isinstance(loaded, dict):
+            section = loaded.get("persistence")
     provider = "sqlite"
     if isinstance(section, dict) and section.get("provider"):
         provider = str(section["provider"])
@@ -198,12 +183,8 @@ def _provider_for_home(home: Path) -> str:
         raise ValueError(
             f"unknown persistence provider {provider!r} for {home} (known: {', '.join(_KNOWN_PROVIDERS)})"
         )
-    if cache_key is not None and file_sig is not None:
-        with _FOREIGN_PROVIDER_LOCK:
-            if len(_FOREIGN_PROVIDER_CACHE) >= _FOREIGN_PROVIDER_CACHE_MAX and cache_key not in _FOREIGN_PROVIDER_CACHE:
-                _FOREIGN_PROVIDER_CACHE.pop(next(iter(_FOREIGN_PROVIDER_CACHE)))
-            _FOREIGN_PROVIDER_CACHE[cache_key] = (file_sig, provider)
     return provider
+
 
 def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = False,
               read_patience_s: Optional[float] = None, check_drift: bool = False) -> Any:
@@ -329,6 +310,18 @@ def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepai
     has no physical admin capability."""
     return _admin_door(_provider_for_home(scope.profile_dir), {scope.hermes_home_key: _state_db(scope)}, read_only,
                        lambda backend: backend.open_profile_repair(scope, read_only=read_only))
+
+
+def store_home_key(store: Any) -> Optional[str]:
+    """Which profile's store *store* (a Persistence handle or SessionDB) writes, or None."""
+    if isinstance(store, Persistence):
+        return store.scope.hermes_home_key
+    path = getattr(store, "db_path", None)
+    if path is None:
+        return None
+    from hermes_constants import hermes_home_key
+
+    return hermes_home_key(Path(path).parent)
 
 
 def store_location(scope: ProfileScope) -> Optional[Path]:

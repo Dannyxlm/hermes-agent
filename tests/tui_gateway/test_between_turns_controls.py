@@ -7,7 +7,7 @@ import pytest
 
 from tui_gateway import server
 from tests.tui_gateway.test_auto_continue import _patch_local_interrupt
-from tests.tui_gateway.test_between_turns_compaction import _fixture
+from tests.tui_gateway.test_between_turns_compaction import _fixture, conversation
 
 
 @pytest.mark.parametrize("control", ["steer", "redirect", "interrupt"])
@@ -50,7 +50,7 @@ def test_input_control_preempts_existing_job(tmp_path, monkeypatch, control):
         release.set()
         assert job.done.wait(5)
         assert session["history"] == before
-        assert db.get_messages_as_conversation(agent.session_id) == before
+        assert conversation(db, agent.session_id) == before
     finally:
         release.set()
         job.done.wait(5)

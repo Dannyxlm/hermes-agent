@@ -110,8 +110,16 @@ def test_trailing_flag_is_durable_across_a_worker_restart(push):
 
 
 def test_projection_changes_qualify_without_a_reply(push):
+    import sqlite3
     service, now, _ids, _lease, db_path = push
-    _write(db_path, lambda db: db.set_session_archived("same", True))  # Done
+    def _archive(_db):
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("UPDATE sessions SET archived = 1 WHERE id = 'same'")
+            conn.commit()
+        finally:
+            conn.close()
+    _write(db_path, _archive)  # Done
     assert _pass(service, now, 1.0) == 1
     _write(db_path, lambda db: db.set_session_title("same", "Renamed"))
     assert _pass(service, now, hints.MIN_INTERVAL_S) == 2

@@ -14,7 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.conversation.messages import NewMessage
+from persistence.conversation.sessions import NewSession
+from persistence.sqlite._holder import StoreHolder
+from persistence_assembly import open_persistence, profile_scope
 from tests.tui_gateway.test_session_resume_materializes_minted_key import MINTED_KEY, real_db as real_db  # noqa: PLC0414 - imported pytest fixture
 from tui_gateway import server
 from tui_gateway.inbox_summaries import page_replies
@@ -40,7 +43,7 @@ def connection(loop, user_agent):
 
 @pytest.fixture
 def gateway_db(monkeypatch, tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     monkeypatch.setattr(server, "_get_db", lambda: db)
     monkeypatch.setattr(server, "_resolve_model", lambda: "test-model")
     monkeypatch.setattr(server, "_schedule_agent_build", lambda *a, **k: None)
@@ -65,17 +68,23 @@ def new_chat_first_prompt(transport):
     return key
 
 
-def inbox_unread_after_reply(db, key):
+def session_row(store, key):
+    record = store.sessions.get(key)
+    return None if record is None else record.as_session_row()
+
+
+def inbox_unread_after_reply(store, key):
     """What the Inbox projection says once the first reply lands (the user already left the chat)."""
-    db.append_message(key, "assistant", "the answer", finish_reason="stop")
-    row = db.get_session(key)
-    return page_replies(db, [{"id": key, "last_read_at": row["last_read_at"]}])[key]["unread"]
+    store.messages.append(key, NewMessage("assistant", "the answer", finish_reason="stop"))
+    row = session_row(store, key)
+    with StoreHolder(store.scope.profile_dir / "state.db", read_only=True) as holder:
+        return page_replies(holder, [{"id": key, "last_read_at": row["last_read_at"]}])[key]["unread"]
 
 
 @pytest.mark.parametrize("user_agent", [PHONE, DESKTOP])
 def test_chat_created_by_phone_or_desktop_reaches_the_inbox(gateway_db, loop, user_agent):
     key = new_chat_first_prompt(connection(loop, user_agent))
-    row = gateway_db.get_session(key)
+    row = session_row(gateway_db, key)
     assert row["source"] == "tui"  # the phone's chats are indistinguishable from terminal ones by source
     assert row["last_read_at"] == 0.0
     assert inbox_unread_after_reply(gateway_db, key) is True
@@ -85,7 +94,7 @@ def test_chat_created_by_phone_or_desktop_reaches_the_inbox(gateway_db, loop, us
 def test_chat_created_by_other_clients_stays_untracked(gateway_db, loop, user_agent):
     transport = connection(loop, user_agent) if user_agent else SimpleNamespace(write=lambda frame: True)
     key = new_chat_first_prompt(transport)
-    assert gateway_db.get_session(key)["last_read_at"] is None
+    assert session_row(gateway_db, key)["last_read_at"] is None
     assert inbox_unread_after_reply(gateway_db, key) is False
 
 
@@ -100,13 +109,13 @@ def test_first_prompt_never_moves_an_existing_watermark(gateway_db, loop):
     try:
         session = server._sessions[sid]
         assert server._persist_session_row_for_submit("rid", session, "one", None) is None
-        gateway_db.set_session_read(key, True)
-        stamped = gateway_db.get_session(key)["last_read_at"]
+        gateway_db.sessions.set_read(key, True)
+        stamped = session_row(gateway_db, key)["last_read_at"]
         assert stamped > 0
         assert server._persist_session_row_for_submit("rid", session, "two", None) is None
     finally:
         server._sessions.pop(sid, None)
-    assert gateway_db.get_session(key)["last_read_at"] == stamped
+    assert session_row(gateway_db, key)["last_read_at"] == stamped
 
 
 def test_minted_key_materialized_on_resume_by_the_phone_is_tracked(real_db, loop):
@@ -116,16 +125,16 @@ def test_minted_key_materialized_on_resume_by_the_phone_is_tracked(real_db, loop
     finally:
         reset_transport(token)
     assert "error" not in resp, resp
-    assert real_db.get_session(MINTED_KEY)["last_read_at"] == 0.0
+    assert session_row(real_db, MINTED_KEY)["last_read_at"] == 0.0
 
 
 @pytest.mark.parametrize("user_agent", [PHONE, DESKTOP])
 def test_resuming_an_existing_untracked_chat_leaves_it_untracked(real_db, loop, user_agent):
-    real_db.create_session(MINTED_KEY, source="tui", model="test-model")
+    real_db.sessions.create(NewSession(MINTED_KEY, source="tui", model="test-model"))
     token = bind_transport(connection(loop, user_agent))
     try:
         resp = server.handle_request({"id": "1", "method": "session.resume", "params": {"session_id": MINTED_KEY}})
     finally:
         reset_transport(token)
     assert "error" not in resp, resp
-    assert real_db.get_session(MINTED_KEY)["last_read_at"] is None
+    assert session_row(real_db, MINTED_KEY)["last_read_at"] is None

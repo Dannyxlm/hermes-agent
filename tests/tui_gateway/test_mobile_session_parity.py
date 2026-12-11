@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB  # raw SQL needs the holder's _conn (retired on hermes_state.SessionDB)
 from tests.tui_gateway.test_methods_mobile import mobile_home, peer, rpc, open_bot
 from tests.tui_gateway.test_methods_mobile_push import push_service
 from tui_gateway import server, event_replay

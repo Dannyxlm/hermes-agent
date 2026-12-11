@@ -2,7 +2,12 @@
 
 Anthropic answers a spent account window with 429 + a ``Retry-After`` of minutes, and not always with the
 unified plan-window headers. The retry-once-then-rotate ladder sat that wait out (capped at 600 s) on the
-spent credential while a second pooled account stood idle; a short wait still gets its one retry first.
+spent credential while a second pooled account stood idle.
+
+CloudSeed overlay: the pool spends one zero-wait lap on the first 429 whenever another key can serve the
+model now (``agent_runtime_rate_limit.recover_rate_limit``; documented in credential-pools.md), so a short
+wait rotates too. The reset still sizes the bench: a long one keeps the spent key out until it lifts. A
+sole credential keeps its one retry.
 
 Real ``anthropic`` errors, the real ``extract_api_error_context`` the turn loop feeds the pool, a real
 ``CredentialPool``.
@@ -17,7 +22,9 @@ import pytest
 
 from agent.agent_runtime_helpers import extract_api_error_context, recover_with_credential_pool
 from agent.credential_pool import CredentialPool, PooledCredential
+from agent.credential_pool_model_cooldowns import model_cooldown_until
 from agent.error_classifier import classify_api_error
+from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S
 from agent.turn_recovery import recover_after_classification
 from agent.turn_retry_state import TurnRetryState
 
@@ -64,7 +71,7 @@ class _Agent:
         return lambda *args, **kwargs: None
 
 
-@pytest.mark.parametrize("error, rotates_now", [
+@pytest.mark.parametrize("error, long_reset", [
     (_429(retry_after=524), True),
     (_429(top_level_retry_after=168), True),  # a body-level retry_after beside the nested error object
     (_429(message="Rate limit reached. Resets in 3 minutes."), True),
@@ -74,17 +81,23 @@ class _Agent:
     (_429(retry_after=5, top_level_retry_after=168), False),  # over a body retry_after too
     (_429(), False),
 ])
-def test_first_429_rotates_only_when_the_provider_reset_outlasts_a_live_wait(error, rotates_now):
+def test_first_429_rotates_to_an_idle_sibling_and_a_long_reset_keeps_the_key_out(error, long_reset):
     agent = _Agent(CredentialPool(provider="anthropic", entries=[_entry("acct1", 0), _entry("acct2", 1)]))
     classified = classify_api_error(error, provider=agent.provider, model=agent.model)
+    context = extract_api_error_context(error)
 
     retry_now, rotated = recover_after_classification(
         agent, error, classified, TurnRetryState(), status_code=429,
-        error_context=extract_api_error_context(error), messages=[], api_messages=[],
+        error_context=context, messages=[], api_messages=[],
     )
 
-    assert (bool(retry_now and rotated), agent._credential_pool_entry_id) == (
-        (True, "acct2") if rotates_now else (False, "acct1"))
+    assert (bool(retry_now and rotated), agent._credential_pool_entry_id) == (True, "acct2")
+    # The reset the turn loop would have waited out is the one that sizes the spent key's bench.
+    assert (context["reset_at"] - time.time() > LIVE_RETRY_WAIT_CAP_S if long_reset
+            else context.get("reset_at", 0) - time.time() <= LIVE_RETRY_WAIT_CAP_S)
+    spent = next(e for e in agent._credential_pool.entries() if e.id == "acct1")
+    if long_reset:
+        assert model_cooldown_until(spent, agent.model) >= context["reset_at"] - 1
 
 
 def test_a_sole_credential_stays_selectable_after_a_long_retry_after():

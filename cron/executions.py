@@ -286,8 +286,9 @@ def create_execution(
         job = None
         with optional_launch("cron.execution.snapshot"):
             job = get_job(job_id)
+    assert record is not None
     _emit_execution_state(record, launch_create=True, launcher=launcher, job=job)
-    return record  # type: ignore[return-value]
+    return record
 
 
 def set_execution_occurrence(execution_id: str, instant: Optional[str]) -> None:

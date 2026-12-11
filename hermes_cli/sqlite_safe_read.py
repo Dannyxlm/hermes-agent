@@ -17,7 +17,7 @@ import sys
 import threading
 from collections import deque
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +230,8 @@ def connect_tracked(
                 _track_key(resolved, -1)  # the release object can never fire: take the count back
                 raise
             release.armed = True
-            conn._hermes_tracked_path = resolved
+            tracked: Any = conn
+            tracked._hermes_tracked_path = resolved
             return conn
         except Exception:
             try:

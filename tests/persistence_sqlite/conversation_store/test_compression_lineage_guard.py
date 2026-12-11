@@ -11,6 +11,7 @@ from persistence.sqlite.conversation._store import compression
 from persistence.sqlite.conversation._store.compression import (
     find_live_compression_child,
     get_compression_lineage,
+    get_compression_tip,
     publish_compression_child,
     reopen_orphaned_compression_session,
 )
@@ -28,8 +29,8 @@ def db(store):
     return store.holder()
 
 
-def _compression_parent(db: StoreHolder, session_id: str = "parent") -> None:
-    create_session(db, session_id, source="webui")
+def _compression_parent(db: StoreHolder, session_id: str = "parent", *, source: str = "webui") -> None:
+    create_session(db, session_id, source=source)
     append_message(db, session_id, "user", "before split")
     end_session(db, session_id, "compression")
 
@@ -156,11 +157,12 @@ def test_compression_lineage_includes_continuation_with_foreign_markers(
     db: StoreHolder, marker: str,
 ) -> None:
     """Lineage walk uses the same parent-bound marker rule as orphan recovery."""
-    _compression_parent(db, "delegate-session-3")
+    src = "subagent" if marker == "_delegate_from" else "cli"
+    _compression_parent(db, "delegate-session-3", source=src)
     create_session(
         db,
         "inherited-tip",
-        source="subagent",
+        source=src,
         parent_session_id="delegate-session-3",
         model_config={marker: "some-original-parent"},
     )
@@ -173,6 +175,38 @@ def test_compression_lineage_includes_continuation_with_foreign_markers(
         "delegate-session-3",
         "inherited-tip",
     ]
+
+
+def test_compression_lineage_never_walks_into_subagent_chain_with_foreign_marker(
+    db: StoreHolder,
+) -> None:
+    """A chat's compression lineage must stay on the chat chain even when a subagent
+    under a compressed segment carries a foreign ``_delegate_from`` naming an ancestor."""
+    _compression_parent(db, "chat-root", source="cli")
+    create_session(db, "chat-mid", source="cli", parent_session_id="chat-root")
+    end_session(db, "chat-mid", "compression")
+    create_session(db, "chat-tip", source="cli", parent_session_id="chat-mid")
+
+    create_session(
+        db,
+        "sub-1",
+        source="subagent",
+        parent_session_id="chat-mid",
+        model_config={"_delegate_from": "chat-root"},
+    )
+    end_session(db, "sub-1", "compression")
+    create_session(
+        db,
+        "sub-2",
+        source="subagent",
+        parent_session_id="sub-1",
+        model_config={"_delegate_from": "chat-root"},
+    )
+
+    assert get_compression_tip(db, "chat-root") == "chat-tip"
+    assert get_compression_lineage(db, "chat-root") == ["chat-root", "chat-mid", "chat-tip"]
+    assert get_compression_lineage(db, "chat-mid") == ["chat-root", "chat-mid", "chat-tip"]
+    assert get_compression_lineage(db, "chat-tip") == ["chat-root", "chat-mid", "chat-tip"]
 
 
 def test_reopen_orphaned_compression_session_fails_closed_with_active_lease(

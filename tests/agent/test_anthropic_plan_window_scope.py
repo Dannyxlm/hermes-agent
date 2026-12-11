@@ -5,7 +5,9 @@ Anthropic names the window that refused a subscription request in its unified ra
 every model until the window's unified reset. Any rejected window, a family claim
 (``seven_day_opus``) included, rotates on its first 429 instead of retrying the spent seat after up to
 ``RETRY_AFTER_CAP_S``; a family claim and a 429 without the headers (API-key per-model limits) keep the
-per-model cooldown of #111769, and the headerless 429 keeps its one retry.
+per-model cooldown of #111769. CloudSeed overlay: the headerless 429 also rotates at once while an idle
+sibling can serve the model (the pool's zero-wait lap, ``agent_runtime_rate_limit``); a sole credential
+keeps its one retry.
 
 Real ``agent.credential_pool`` against a temp auth store; the 429 is a real ``anthropic`` error.
 """
@@ -95,7 +97,7 @@ def test_spent_plan_window_bench_scope_follows_the_claim(pool, claim, account_wi
         assert abs(_bench_end(pool) - reset) < 5  # benched until the window resets, not one hour
 
 
-@pytest.mark.parametrize("claim, rotates_now", [("seven_day", True), ("seven_day_opus", True), (None, False)])
+@pytest.mark.parametrize("claim, rotates_now", [("seven_day", True), ("seven_day_opus", True), (None, True)])
 def test_first_spent_window_429_rotates_instead_of_waiting(pool, claim, rotates_now):
     from agent.agent_runtime_helpers import extract_api_error_context, recover_with_credential_pool
 
@@ -110,7 +112,8 @@ def test_first_spent_window_429_rotates_instead_of_waiting(pool, claim, rotates_
         agent, status_code=429, has_retried_429=False, error_context=context,
     )
 
-    # A rejected plan window (account or family) stays shut until its reset; a plain per-minute 429 keeps its one retry.
+    # A rejected plan window (account or family) stays shut until its reset; a plain per-minute 429 takes the
+    # pool's zero-wait lap to the idle seat (CloudSeed overlay) instead of retrying the throttled one.
     assert (recovered, has_retried_429) == ((True, False) if rotates_now else (False, True))
     if rotates_now:
         assert agent._swap_credential.call_args[0][0].id == "spare"

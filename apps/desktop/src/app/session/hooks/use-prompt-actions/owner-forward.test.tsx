@@ -108,7 +108,7 @@ describe('usePromptActions gateway-owner queue (#140385)', () => {
     )
 
     expect(await handle!.submitText('continue here')).toBe(false)
-    const bubble = (latest?.messages as { errorSurface?: Record<string, unknown> }[]).at(-1)
+    const bubble = (latest?.messages as { errorSurface?: Record<string, unknown> }[] | undefined)?.at(-1)
     expect(bubble?.errorSurface).toEqual({ layer: 'gateway', code: 'SESSION_OWNER_BUSY', retryable: true })
   })
 
@@ -139,7 +139,7 @@ describe('usePromptActions gateway-owner queue (#140385)', () => {
     )
 
     expect(await handle!.submitText('continue here')).toBe(false)
-    const bubble = (latest?.messages as { errorSurface?: ErrorSurface }[]).at(-1)
+    const bubble = (latest?.messages as { errorSurface?: ErrorSurface }[] | undefined)?.at(-1)
     expect(bubble?.errorSurface).toEqual({ layer: 'gateway', code: 'SESSION_OWNER_UNCONFIRMED', retryable: false })
     expect(errorCardOffers(bubble?.errorSurface, 'retry')).toBe(false)
   })
@@ -162,7 +162,7 @@ describe('usePromptActions gateway-owner queue (#140385)', () => {
     let handle: HarnessHandle | null = null
     await actRender(<Harness onReady={h => { handle = h }} onSeedState={next => { latest = next }} refreshSessions={async () => undefined} requestGateway={requestGateway} />)
     expect(await handle!.submitText('my question')).toBe(false)
-    const bubble = (latest?.messages as { errorSurface?: ErrorSurface }[]).at(-1)
+    const bubble = (latest?.messages as { errorSurface?: ErrorSurface }[] | undefined)?.at(-1)
     expect(bubble?.errorSurface).toEqual({ layer: 'gateway', code, retryable: false })
     expect(errorCardOffers(bubble?.errorSurface, 'retry')).toBe(false)
     expect(errorCardActions(bubble?.errorSurface).primary).toBe(action)
@@ -192,7 +192,7 @@ describe('usePromptActions gateway-owner queue (#140385)', () => {
     expect(getQueuedPrompts('rt-abc123')).toMatchObject([{
       id: 'other-viewer', text: '', serverStatus: 'unknown', serverExecutionGeneration: 11, serverControls: ['resolve_unknown']
     }])
-    const error = (latest?.messages as { errorSurface?: ErrorSurface }[]).at(-1)
+    const error = (latest?.messages as { errorSurface?: ErrorSurface }[] | undefined)?.at(-1)
     expect(errorCardOffers(error?.errorSurface, 'retry')).toBe(false)
     expect(errorCardActions(error?.errorSurface).primary).not.toBe('new-session')
     const sendQueuedNow = vi.fn()

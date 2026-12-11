@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 from tui_gateway import server
 from tests.tui_gateway.test_auto_continue import turn_env, marker_home, _session
-from tests.tui_gateway.test_between_turns_compaction import _fixture, _transcript
+from persistence.conversation.messages import NewMessage
+from tests.tui_gateway.test_between_turns_compaction import _fixture, _transcript, conversation, replace_transcript
 
 _REAL_THREAD = threading.Thread
 
@@ -46,7 +47,7 @@ def test_trigger_runs_only_after_delivery_and_settlement(turn_env, marker_home, 
         assert "message.complete" in events
         assert events.index("memory.sync_turn") < events.index("message.complete")
         assert events.index("background_review") < events.index("message.complete")
-        assert any(m.get("content") == "done" for m in db.get_messages_as_conversation(agent.session_id))
+        assert any(m.get("content") == "done" for m in conversation(db, agent.session_id))
         events.append("between_turns")
 
     monkeypatch.setattr(server, "_start_between_turns_compaction", schedule)
@@ -78,11 +79,11 @@ def test_real_compressor_commits_then_latch_prevents_second_attempt(tmp_path, mo
     db, agent, session, _ = _fixture(tmp_path, monkeypatch)
     messages = [{"role": role, "content": f"{i} " + "x" * 10000}
                 for i in range(12) for role in ("user", "assistant")]
-    db.replace_messages(agent.session_id, messages)
-    session["history"] = db.get_messages_as_conversation(agent.session_id)
+    replace_transcript(db, agent.session_id, messages)
+    session["history"] = conversation(db, agent.session_id)
     cc = ContextCompressor(model="test/model", quiet_mode=True, config_context_length=1_000_000,
                            threshold_tokens_cap=500_000, protect_first_n=1, protect_last_n=2)
-    cc.bind_session_state(session_db=db, session_id=agent.session_id)
+    cc.bind_session_state(session_db=db, session_id=agent.session_id, persistence=db)
     monkeypatch.setattr(ContextCompressor, "_generate_summary", lambda self, *a, **kw: "Earlier work is complete.")
     agent.context_compressor = cc
     try:
@@ -91,7 +92,7 @@ def test_real_compressor_commits_then_latch_prevents_second_attempt(tmp_path, mo
         assert job.done.wait(10)
         assert session["history_version"] == 2
         assert len(session["history"]) < len(messages)
-        assert _transcript(session["history"]) == _transcript(db.get_messages_as_conversation(agent.session_id))
+        assert _transcript(session["history"]) == _transcript(conversation(db, agent.session_id))
         assert agent.context_compressor.awaiting_real_usage_after_compression is True
         assert server._start_between_turns_compaction("sid", session, {"completed": True}) is None
     finally:
@@ -126,10 +127,10 @@ def test_arriving_prompt_runs_real_tui_turn_once_while_engine_still_blocked(
     def run(prompt, **kwargs):
         calls.append(prompt)
         # The real agent normally persists these before the gateway absorbs its result.
-        db.append_message(agent.session_id, "user", "next")
-        db.append_message(agent.session_id, "assistant", "answer")
+        db.messages.append(agent.session_id, NewMessage("user", "next"))
+        db.messages.append(agent.session_id, NewMessage("assistant", "answer"))
         return {"completed": True, "final_response": "answer",
-                "messages": db.get_messages_as_conversation(agent.session_id)}
+                "messages": conversation(db, agent.session_id)}
     agent.run_conversation = run
     job = server._start_between_turns_compaction("sid", session, {"completed": True})
     try:
@@ -144,7 +145,7 @@ def test_arriving_prompt_runs_real_tui_turn_once_while_engine_still_blocked(
         assert calls == ["next"]
         assert not job.done.is_set()
         assert sum(m.get("content") == "next" for m in session["history"]) == 1
-        assert len(db.get_messages_as_conversation(agent.session_id)) == len(before) + 2
+        assert len(conversation(db, agent.session_id)) == len(before) + 2
         release.set()
         assert job.done.wait(5)
         assert agent.context_compressor is original

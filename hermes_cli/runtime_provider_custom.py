@@ -111,6 +111,8 @@ def main_endpoint_probe_selection(model_cfg: Any, base_url: str) -> Optional[str
     """
     if not isinstance(model_cfg, dict) or not _is_model_base_url(model_cfg, base_url):
         return None
+    if _clean(model_cfg.get("provider")).lower() == "azure-foundry" and _clean(model_cfg.get("auth_mode")).lower() == "entra_id":
+        return ""
     from hermes_cli.config_backend import ConfigBackendUnavailable
     try:
         return _main_endpoint_probe_key(_rp(), model_cfg, base_url)
@@ -962,8 +964,10 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
         model=target_model or custom_provider.get("model"),
     )
     if pool_result:
-        # The pool doesn't know the custom_providers fields — propagate them here too.
+        # The pool doesn't know the custom_providers fields — propagate them here too, and the route's
+        # name as the non-pool result carries it: the client binds this entry's headers by it.
         _apply_custom_provider_extras(custom_provider, target_model, pool_result)
+        pool_result.setdefault("requested_provider", requested_provider)
         return pool_result
     # An explicit --api-key wins as the one-off recovery escape hatch. ``key_cmd`` credentials are
     # minted per request (short-lived bearers would go stale mid-session); both wire clients accept a

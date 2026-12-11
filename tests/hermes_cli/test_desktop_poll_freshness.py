@@ -1,6 +1,7 @@
 """Desktop polls reuse definitions, not observations of clock or process liveness."""
 import json
 import os
+import sqlite3
 import time
 from pathlib import Path
 
@@ -13,6 +14,15 @@ from fastapi.testclient import TestClient
 from tests.hermes_cli import test_web_server_cron_profiles as profile_fixtures
 
 isolated_profiles = profile_fixtures.isolated_profiles
+
+
+def _exec_sql(db_path: Path, sql: str, params=()):
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 @pytest.fixture
@@ -28,28 +38,29 @@ def activity_store(tmp_path, monkeypatch):
     monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", home / "state.db")
     real_ns = time.time_ns
     monkeypatch.setattr(time, "time_ns", lambda: real_ns() + 10_000_000_000)
-    db = SessionDB(db_path=home / "state.db")
+    db_path = home / "state.db"
+    db = SessionDB(db_path=db_path)
     clock = [1794000000.0]
     monkeypatch.setattr(status.time, "time", lambda: clock[0])
     db.create_session("active", source="cli")
-    db._write_sql("UPDATE sessions SET started_at=?,last_activity_at=? WHERE id='active'", (clock[0], clock[0]))
-    yield db, clock
+    _exec_sql(db_path, "UPDATE sessions SET started_at=?,last_activity_at=? WHERE id='active'", (clock[0], clock[0]))
+    yield db, db_path, clock
     db.close()
 
 
 def test_status_reuses_selection_but_expires_activity_without_writes(activity_store, monkeypatch):
+    from hermes_cli import web_server_sessions
     from hermes_cli.web_routers import status
-    from hermes_state import SessionDB
 
-    _db, clock = activity_store
+    _db, _db_path, clock = activity_store
     calls = []
-    original = SessionDB.list_sessions_rich
+    original = web_server_sessions._session_rows
 
-    def counted(self, *args, **kwargs):
+    def counted(*args, **kwargs):
         calls.append(1)
-        return original(self, *args, **kwargs)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(SessionDB, "list_sessions_rich", counted)
+    monkeypatch.setattr(web_server_sessions, "_session_rows", counted)
     assert status._count_status_active_sessions() == 1
     before = len(calls)
     assert status._count_status_active_sessions() == 1
@@ -65,30 +76,33 @@ def test_status_next_call_matches_rich_selection_after_mutation(activity_store, 
     from hermes_cli.web_routers import status
     from hermes_state import SessionDB
 
-    db, clock = activity_store
+    db, db_path, clock = activity_store
     assert status._count_status_active_sessions() == 1
     if mutation in {"end", "archive", "hide"}:
         statement = {"end": "ended_at=1", "archive": "archived=1", "hide": "hidden=1"}[mutation]
-        db._write_sql(f"UPDATE sessions SET {statement} WHERE id='active'")
+        _exec_sql(db_path, f"UPDATE sessions SET {statement} WHERE id='active'")
     elif mutation == "message":
         clock[0] += 301
-        db._write_sql("INSERT INTO messages(session_id,role,content,timestamp) VALUES (?,?,?,?)",
-                      ("active", "user", "fixture", clock[0]))
+        _exec_sql(db_path, "INSERT INTO messages(session_id,role,content,timestamp) VALUES (?,?,?,?)",
+                  ("active", "user", "fixture", clock[0]))
     elif mutation == "receipt":
         db.create_session("reset", source="cli")
-        db._write_sql("UPDATE sessions SET started_at=?,last_activity_at=? WHERE id='reset'", (clock[0], clock[0]))
-        db._write_sql("UPDATE sessions SET end_reason='session_reset' WHERE id='active'")
-        db._write_sql("INSERT INTO state_meta(key,value) VALUES (?,?)", (
+        _exec_sql(db_path, "UPDATE sessions SET started_at=?,last_activity_at=? WHERE id='reset'", (clock[0], clock[0]))
+        _exec_sql(db_path, "UPDATE sessions SET end_reason='session_reset' WHERE id='active'")
+        _exec_sql(db_path, "INSERT INTO state_meta(key,value) VALUES (?,?)", (
             "gateway.local_policy.v1:active", json.dumps({"session_id": "active", "lineage": ["active", "reset"]})))
     else:
-        replacement = db.db_path.with_name("replacement.db")
+        alt_dir = db_path.parent / "alt"
+        alt_dir.mkdir(exist_ok=True)
+        replacement = alt_dir / "state.db"
         other = SessionDB(db_path=replacement)
         other.close()
         db.close()
-        os.replace(replacement, db.db_path)
-    reader = SessionDB(db_path=db.db_path, read_only=True)
+        os.replace(replacement, db_path)
+    from hermes_cli.web_server_sessions import _open_session_db_for_profile, _session_rows
+    reader = _open_session_db_for_profile(None, read_only=True)
     try:
-        rows = reader.list_sessions_rich(limit=50, compact_rows=True)
+        rows = _session_rows(reader, limit=50, compact_rows=True)
         expected = sum(row.get("ended_at") is None and clock[0] - row.get("last_active", row.get("started_at", 0)) < 300 for row in rows)
     finally:
         reader.close()
@@ -230,21 +244,21 @@ def test_cron_wire_hit_preserves_nested_keys_unicode_and_field_order(cron_reads)
 
 
 def test_status_does_not_publish_a_snapshot_built_across_a_write(activity_store, monkeypatch):
+    from hermes_cli import web_server_sessions
     from hermes_cli.web_routers import status
-    from hermes_state import SessionDB
 
-    db, _clock = activity_store
-    original = SessionDB.list_sessions_rich
+    _db, db_path, _clock = activity_store
+    original = web_server_sessions._session_rows
     writes = []
 
-    def raced(self, *args, **kwargs):
-        result = original(self, *args, **kwargs)
+    def raced(*args, **kwargs):
+        result = original(*args, **kwargs)
         if not writes:
-            db._write_sql("UPDATE sessions SET ended_at=1 WHERE id='active'")
+            _exec_sql(db_path, "UPDATE sessions SET ended_at=1 WHERE id='active'")
             writes.append(1)
         return result
 
-    monkeypatch.setattr(SessionDB, "list_sessions_rich", raced)
+    monkeypatch.setattr(web_server_sessions, "_session_rows", raced)
     assert status._count_status_active_sessions() == 1
     assert status._count_status_active_sessions() == 0
 
@@ -297,10 +311,10 @@ def _freeze_same_tick_metadata(monkeypatch, paths):
 def test_status_racy_metadata_does_not_hide_a_same_tick_write(activity_store, monkeypatch):
     from hermes_cli.web_routers import status
 
-    db, _clock = activity_store
-    _freeze_same_tick_metadata(monkeypatch, [db.db_path, Path(str(db.db_path) + "-wal")])
+    _db, db_path, _clock = activity_store
+    _freeze_same_tick_metadata(monkeypatch, [db_path, Path(str(db_path) + "-wal")])
     assert status._count_status_active_sessions() == 1
-    db._write_sql("UPDATE sessions SET ended_at=1 WHERE id='active'")
+    _exec_sql(db_path, "UPDATE sessions SET ended_at=1 WHERE id='active'")
     assert status._count_status_active_sessions() == 0
 
 

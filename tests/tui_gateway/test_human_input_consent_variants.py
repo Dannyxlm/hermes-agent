@@ -5,8 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from pydantic import ValidationError
 
-from tools import approval, approval_context, approval_prompt
-from tools.approval_gateway_wait import _await_gateway_decision
+from approval import context as approval_context, gate as approval, prompt as approval_prompt
+from approval.gateway_wait import _await_gateway_decision
 from tui_gateway import server, server_requests as sr
 from tui_gateway.contracts.server_requests import ApprovalRequestParams
 
@@ -194,7 +194,7 @@ def test_real_payment_consent_preserves_warning_only_limit_and_auth(monkeypatch,
 
 @pytest.mark.parametrize("auth,expected", [("face_id", "face_id"), ("arbitrary-client-text", None)])
 def test_pay_compatible_queue_api_keeps_auth_and_bounded_reason(auth, expected):
-    from tools.approval_gateway_wait import _ApprovalEntry, _ApprovalNotice
+    from approval.gateway_wait import _ApprovalEntry, _ApprovalNotice
 
     entry = _ApprovalEntry({"request_id": "queue", "surface": "vault-payment", "allow_session": False,
                             "allow_permanent": False}, timeout_seconds=30)
@@ -230,7 +230,7 @@ def test_bot_scope_remains_once_only_for_generic_approval(choice):
 
 
 def test_bot_snapshot_offers_and_scope_fences_use_real_dispatch(monkeypatch, tmp_path):
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB  # raw title write needs the holder's _conn
     from tui_gateway.transport import bind_transport, reset_transport
 
     with SessionDB(db_path=tmp_path / "state.db") as db:

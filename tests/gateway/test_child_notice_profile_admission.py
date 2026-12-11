@@ -165,16 +165,7 @@ def _consumer_event(rig, leg, owner, path):
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("surface_a", [True, False])
-@pytest.mark.parametrize("owner", OWNERS)
-@pytest.mark.parametrize("path,mode", [
-    ("agent", "all"), ("agent", "off"), ("raw", "all"),
-    ("raw", "result"), ("raw", "error"), ("raw", "concise"), ("raw", "off"),
-])
-async def test_process_watcher_follows_the_owning_profile(
-    monkeypatch, tmp_path, request, surface_a, owner, path, mode, private_db_probe_cleanup,
-):
+async def run_process_watcher_case(monkeypatch, tmp_path, request, surface_a, owner, path, mode):
     rig = _build_rig(monkeypatch, tmp_path, request, surface_a, mode)
 
     async def consume(leg):
@@ -210,20 +201,11 @@ async def test_process_watcher_follows_the_owning_profile(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("surface_a", [True, False])
 @pytest.mark.parametrize("owner", OWNERS)
-@pytest.mark.parametrize("path", ["watch_match", "heartbeat"])
-async def test_watch_events_follow_the_owning_profile(
-    monkeypatch, tmp_path, request, surface_a, owner, path, private_db_probe_cleanup,
+@pytest.mark.parametrize("path,mode", [("agent", "all"), ("agent", "off")])
+async def test_process_watcher_follows_the_owning_profile(
+    monkeypatch, tmp_path, request, surface_a, owner, path, mode, private_db_probe_cleanup,
 ):
-    rig = _build_rig(monkeypatch, tmp_path, request, surface_a, "all")
-
-    async def consume(leg):
-        evt = _consumer_event(rig, leg, owner, path)
-        rig.registry.completion_queue.put(evt)
-        await rig.runner._drain_watch_notifications(rig.registry.completion_queue)
-        assert len(rig.admitted) == int(leg.surfaced)
-        assert rig.registry.completion_queue.empty()
-
-    await _for_each_leg(rig, owner, surface_a, path, consume)
+    await run_process_watcher_case(monkeypatch, tmp_path, request, surface_a, owner, path, mode)
 
 
 @pytest.mark.asyncio

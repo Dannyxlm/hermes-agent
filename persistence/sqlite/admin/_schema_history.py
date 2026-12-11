@@ -221,6 +221,8 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
         )),
         # Last prompt-cache event (agent/prompt_cache_clock.py), JSON; written with the token batch.
         ('34 2026-11-15T12:00Z feat/prompt-cache-clock', (('+', 'prompt_cache_clock', 'transcript_revision'),)),
+        # Explicit tri-state project membership (NULL=infer, ""=detached, "<id>"=assigned).
+        ('35 2026-12-02T22:00Z fix/project-membership-sync', (('+', 'project_id', 'prompt_cache_clock'),)),
         ),
     ),
     "messages": _TableHistory(
