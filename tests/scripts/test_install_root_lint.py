@@ -87,10 +87,6 @@ def test_new_root_climb_and_module_sys_path_edit_fail_and_name_the_owner(tmp_pat
     ("tui_gateway/methods_mobile_push.py", "def _raise_site(exc):\n"
      "    root = Path(__file__).parent.parent\n",
      "root = Path(__file__).parent.parent\n", "root_from_file"),
-    ("plugins/duty-board/dev/demo_home.py", "ROOT = Path(__file__).resolve().parents[1]\n"
-     "sys.path.insert(0, str(ROOT))\n"
-     "from tests.fixtures.make_home import add_lease, add_message, add_session, make_home\n",
-     "sys.path.insert(0, str(ROOT))\n", "module_sys_path"),
 ])
 def test_non_resolver_classification_is_exact_not_a_file_exemption(tmp_path, relative, source, extra, kind):
     """Reviewed bootstrap/lexical sites pass, but a new site in that same file or another does not."""
@@ -118,9 +114,6 @@ def test_non_resolver_classification_is_exact_not_a_file_exemption(tmp_path, rel
      "    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))\n"),
     ("tui_gateway/methods_mobile_push.py", "def other(exc):\n"
      "    root = Path(__file__).parent.parent\n"),
-    ("plugins/duty-board/dev/demo_home.py", "ROOT = Path(__file__).resolve().parents[1]\n"
-     "sys.path.insert(0, str(ROOT))\n"
-     "from other import make_home\n"),
 ])
 def test_non_resolver_classification_rejects_wrong_scope_or_expression(tmp_path, relative, source):
     lint = _load()

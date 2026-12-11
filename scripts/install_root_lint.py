@@ -158,15 +158,6 @@ def _non_resolver_nodes(rel: Path, tree: ast.Module) -> set[ast.AST]:
                       and stmt.name == "_raise_site"), None)
         if scope is not None:
             statements = [stmt for stmt in scope.body if ast.unparse(stmt) == "root = Path(__file__).parent.parent"][:1]
-    elif rel.as_posix() == "plugins/duty-board/dev/demo_home.py":
-        # This vendored standalone demo selects PLUGIN-local test fixtures, not Hermes.
-        # Keep its bootstrap only when both the root binding and fixture import match.
-        bootstrap = ("ROOT = Path(__file__).resolve().parents[1]", "sys.path.insert(0, str(ROOT))",
-                     "from tests.fixtures.make_home import add_lease, add_message, add_session, make_home")
-        for index in range(len(tree.body) - 2):
-            if tuple(ast.unparse(stmt) for stmt in tree.body[index:index + 3]) == bootstrap:
-                statements.append(tree.body[index + 1])
-                break
     return {node for stmt in statements for node in ast.walk(stmt)}
 
 

@@ -12,7 +12,6 @@
   "overlay_transition": {
     "added": [],
     "retained": [
-      "bundled-plugin-batch",
       "bundled-advanced-delegation",
       "codex-ephemeral-context",
       "managed-upstream-status",
@@ -20,13 +19,15 @@
       "external-memory-provider",
       "managed-claude-credentials",
       "public-dashboard-hardening",
-      "telegram-approval-cockpit",
       "runtime-review-hardening",
       "hermex-shared-state",
       "hermex-hosted-rooms",
       "private-mobile-delivery",
       "cloudseed-mobile-plugin"
     ],
-    "retired": []
+    "retired": [
+      "bundled-plugin-batch",
+      "telegram-approval-cockpit"
+    ]
   }
 }
