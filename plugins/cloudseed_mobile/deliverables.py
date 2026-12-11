@@ -3,6 +3,7 @@
 This is a rebuildable read model, not a file revision or canonical transcript.
 Only saved assistant content, structured user attachments and recognized tool output are inspected.
 """
+import bisect
 import ipaddress
 import json
 import math
@@ -13,7 +14,7 @@ import re
 from urllib.parse import urlsplit
 from fastapi import HTTPException
 from plugins.cloudseed_mobile.image_probe import probe_fd_dimensions
-from plugins.cloudseed_mobile.workspace_files import digest, open_beneath, parts, workspace_aliases
+from plugins.cloudseed_mobile.workspace_files import digest, open_beneath, parts, suffix_allowed, workspace_aliases
 from plugins.cloudseed_mobile.artifact_detect import artifact_slug, detect_artifact, display_name as artifact_display_name, fences
 
 SCHEMA_VERSION=1
@@ -114,10 +115,8 @@ def media_candidates(text):
             yield match, value
 
 
-def references(text, assistant=False):
-    if not isinstance(text,str): return
-    text=text[:MAX_STRING]
-    # Fenced examples remain searchable references, never assistant deliveries.
+def fenced_lines(text):
+    """Offsets of lines inside (or opening/closing) a ``` or ~~~ fence."""
     fenced = set(); fence = None
     offset = 0
     for line in text.splitlines(keepends=True):
@@ -129,6 +128,14 @@ def references(text, assistant=False):
         elif marker:
             fence = marker[1]; fenced.add(offset)
         offset += len(line)
+    return fenced
+
+
+def references(text, assistant=False):
+    if not isinstance(text,str): return
+    text=text[:MAX_STRING]
+    # Fenced examples remain searchable references, never assistant deliveries.
+    fenced = fenced_lines(text)
     code_spans = iter(re.finditer(r'(?<!`)(`+)(?!`)(.*?)\1(?!`)', text, re.DOTALL))
     span = next(code_spans, None)
     for match, value in media_candidates(text):
@@ -144,6 +151,95 @@ def references(text, assistant=False):
     for m in re.finditer(r'!?\[[^\]]*\]\(([^)\n]+)\)',text):
         value=m.group(1).strip().strip('<>')
         if not value.startswith(('http:','https:')): yield value,'referenced'
+
+
+# Desktop's artifact-utils.ts CREATION_CUE_RE, plus the screenshot/capture wording
+# browser and QA tools print. A bare path counts as made only when its own line
+# says so before it ("Saved to /x/report.pdf", "Screenshot path: /x/a.png").
+CREATION_CUE=re.compile(r'\b(?:creat(?:e|ed|es|ing)|wr(?:ote|itten)|sav(?:e|ed|es|ing)|generat(?:e|ed|es|ing)'
+                        r'|export(?:ed|s|ing)?|render(?:ed|s|ing)?|produc(?:e|ed|es|ing)|screenshots?|captur(?:e|ed|es|ing))\b',re.IGNORECASE)
+# Desktop's FILE_EXT_RE (archives aside) plus the native reader's raster types.
+ARTIFACT_PATH_EXTS='png jpg jpeg gif webp bmp tiff heic svg pdf html htm md csv tsv txt json xlsx xls docx doc pptx ppt mp4 mov webm mkv avi mp3 wav m4a ogg opus flac'.split()
+# An uncued path in the assistant's own visible prose delivers these on its own.
+SHOWN_EXTS={'png','jpg','jpeg','gif','webp','bmp','tiff','heic','svg','pdf'}
+_PATH_EXT='|'.join(sorted(ARTIFACT_PATH_EXTS,key=len,reverse=True))
+# Absolute local paths only: a quoted/backticked one may hold spaces, a bare one
+# may not. Never the tail of a URL, a relative path or a MEDIA: tag (own grammar).
+# The bare form is one greedy run (no backtracking), so a long run of path-like
+# program output costs linear time; its extension is checked afterwards.
+_ARTIFACT_PATH=re.compile(
+    r'(?P<q>[`"\'])(?P<quoted>/[^`"\'\n\x00]{1,4000}?\.(?:'+_PATH_EXT+r'))(?P=q)'
+    r'|(?<![\w/.:~\\-])(?P<bare>/[^\s`"\'<>()\[\]{}|*\x00]+)',re.IGNORECASE)
+_PATH_END=re.compile(r'\.(?:'+_PATH_EXT+r')$',re.IGNORECASE)
+# Literal-led prefilter: most tool output names no artifact extension at all.
+_HAS_PATH_EXT=re.compile(r'\.(?:'+_PATH_EXT+r')\b',re.IGNORECASE)
+# Desktop's STRONG_TOOL_ARTIFACT_KEY_RE: a key that names a result file outright.
+STRONG_ARTIFACT_KEYS=re.compile(r'^(?:artifact_(?:file|image|path)|files?_(?:created|modified|written)|generated_(?:file|image|path)'
+                                r'|output_(?:file|path)|result_(?:file|path)|saved_to|screenshot_path)$',re.IGNORECASE)
+# Readers that run the agent's own code or carry a delegate's report: their output
+# is free text, so only a creation-cued line (never a MEDIA echo) names a made file.
+CUE_READERS={'terminal','execute_code','browser_exec','process','process_manage','delegate_task'}
+MAX_PATH_CANDIDATES=64
+
+
+def artifact_paths(text, *, skip_fenced=False):
+    """(path, cued) for absolute artifact paths in one string, bounded per string."""
+    if not isinstance(text,str) or '/' not in text: return
+    text=text[:MAX_STRING]
+    if not _HAS_PATH_EXT.search(text): return
+    fenced=fenced_lines(text) if skip_fenced else ()
+    newlines=None; count=0; seen=0
+    for match in _ARTIFACT_PATH.finditer(text):
+        value=match.group('quoted')
+        if value is None:
+            value=match.group('bare').rstrip('.,;:!?')
+            if len(value)>4096 or not _PATH_END.search(value): continue
+        seen+=1
+        if count>=MAX_PATH_CANDIDATES or seen>4*MAX_PATH_CANDIDATES: return
+        if newlines is None: newlines=[m.start() for m in re.finditer('\n',text)]
+        before=bisect.bisect_left(newlines,match.start())
+        line=newlines[before-1]+1 if before else 0
+        if line in fenced: continue
+        # The cue sits beside its path; a bounded window keeps one long line linear.
+        prefix=text[max(line,match.start()-512):match.start()]
+        if re.search(r'MEDIA:[ \t]*$',prefix): continue
+        count+=1
+        yield value, CREATION_CUE.search(prefix) is not None
+
+
+def assistant_artifacts(text):
+    """The assistant's visible prose: a cued path was made; an uncued image/PDF is shown."""
+    for value,cued in artifact_paths(text,skip_fenced=True):
+        if cued: yield value,'created'
+        elif value.rsplit('.',1)[-1].lower() in SHOWN_EXTS: yield value,'delivered'
+
+
+def tool_artifacts(key,text):
+    """A non-reading tool's own report: cued lines, or a strong result key holding one path."""
+    if isinstance(key,str) and STRONG_ARTIFACT_KEYS.match(key) and isinstance(text,str) and text.startswith('/') and '\n' not in text:
+        yield text.strip()
+        return
+    for value,cued in artifact_paths(text):
+        if cued: yield value
+
+
+def card_outcome(result):
+    """A card the server accepted ({"ok": true}) put its files in front of the owner."""
+    if result is None: return 'pending'
+    body=unwrap(result.get('content'))
+    if isinstance(body,dict) and (body.get('error') or body.get('ok') is False): return 'write_failed'
+    return 'delivered' if isinstance(body,dict) and body.get('ok') is True else 'pending'
+
+
+def card_paths(card):
+    """Local files a show_card call presented (gallery, document, compose, table)."""
+    if not isinstance(card,dict): return []
+    try:
+        from tools.cards.validate import card_files
+        found=card_files(card)
+    except (ImportError,TypeError,AttributeError,ValueError):
+        return []
+    return [value for _field,value in found[:MAX_NODES] if isinstance(value,str) and value.startswith('/')]
 
 
 def delegate_child(session):
@@ -186,6 +282,7 @@ def locator(value,session,workspaces,aliases=None):
         except ValueError: continue
         try: parts(rel,True)
         except HTTPException: return None
+        if not suffix_allowed(ws,rel): return None
         return {'kind':'file','workspace_id':ws['id'],'relative_path':rel,'display_name':path.name}
     return None
 
@@ -205,7 +302,23 @@ def project(profile,session,messages,workspaces,status=None,reference_limit=MAX_
     # A compressed continuation keeps its chat's artifacts (KTD10); the index
     # supplies the compression-lineage root, a bare projection uses the session.
     lineage_root=session.get('lineage_root') or session['id']
-    def add(value,action,message,provenance,inline=None,artifact=None):
+    def probe(rid,loc):
+        if rid not in availability:
+            try:
+                fd=open_beneath(roots[loc['workspace_id']],loc['relative_path'],reveal=True)
+            except (OSError,HTTPException): availability[rid]='unavailable'
+            else:
+                try:
+                    display_type=mimetypes.guess_type(loc['display_name'])[0]
+                    if is_image(loc['display_name'], display_type):
+                        dims = probe_fd_dimensions(fd)
+                        if dims is not None:
+                            dimensions[rid] = dims
+                finally:
+                    os.close(fd)
+                availability[rid]='available'
+        return availability[rid]
+    def add(value,action,message,provenance,inline=None,artifact=None,existing_only=False):
         nonlocal count
         if reference_limit is not None and count>=reference_limit:
             status['partial']=True; return
@@ -213,6 +326,9 @@ def project(profile,session,messages,workspaces,status=None,reference_limit=MAX_
         if not loc: return
         identity=[profile,loc.get('workspace_id'),loc.get('relative_path') or loc.get('url') or [session['id'],loc.get('version_hash')]]
         rid=digest(identity)
+        # A path cut out of prose or program output is evidence only for a file that
+        # is a regular, contained, no-follow file right now (open_beneath).
+        if existing_only and (loc['kind']!='file' or probe(rid,loc)!='available'): return
         mid=str(message.get('message_uid') or message.get('id'))
         occurrence_id=digest([profile,message.get('message_uid') or [session['id'],mid],rid,action])
         if occurrence_id in seen: return
@@ -232,20 +348,7 @@ def project(profile,session,messages,workspaces,status=None,reference_limit=MAX_
                        artifact_title=artifact['title'],artifact_slug=slug,artifact_first_seen=[time or 0,seq,artifact['ordinal'],mid],
                        byte_size=len(inline.encode('utf-8','surrogatepass')))
         if loc['kind']=='file':
-            if rid not in availability:
-                try:
-                    fd=open_beneath(roots[loc['workspace_id']],loc['relative_path'],reveal=True)
-                except (OSError,HTTPException): availability[rid]='unavailable'
-                else:
-                    try:
-                        if is_image(loc['display_name'], row['display_type']):
-                            dims = probe_fd_dimensions(fd)
-                            if dims is not None:
-                                dimensions[rid] = dims
-                    finally:
-                        os.close(fd)
-                    availability[rid]='available'
-            row['availability']=availability[rid]
+            row['availability']=probe(rid,loc)
             if rid in dimensions:
                 row['width'], row['height'] = dimensions[rid]
         existing=rows.get(rid)
@@ -270,6 +373,7 @@ def project(profile,session,messages,workspaces,status=None,reference_limit=MAX_
             for _,text in strings(content,status):
                 text=visible(text)
                 for value,action in references(text, assistant=True): add(value,action,m,'assistant_reference')
+                for value,action in assistant_artifacts(text): add(value,action,m,'assistant_path',existing_only=True)
                 for ordinal,(language,body) in enumerate(fences(text)):
                     artifact=detect_artifact(language,body)
                     if artifact: add(artifact_display_name(artifact),'delivered',m,'assistant_fence',inline=body,artifact={**artifact,'ordinal':ordinal})
@@ -282,10 +386,14 @@ def project(profile,session,messages,workspaces,status=None,reference_limit=MAX_
                 if not isinstance(function,dict) or not isinstance(function.get('name',''),str):
                     status['partial']=True; continue
                 name=function.get('name','').split('__')[-1].rsplit('.',1)[-1]
-                action=MUTATIONS.get(name)
                 args=decode(function.get('arguments',{}))
-                if not action or not isinstance(args,dict): continue
                 call_id=call.get('id')
+                if name=='show_card':
+                    result=results.get(call_id) if isinstance(call_id,str) else None
+                    for value in card_paths(args): add(value,card_outcome(result),result or m,'tool:show_card')
+                    continue
+                action=MUTATIONS.get(name)
+                if not action or not isinstance(args,dict): continue
                 result=results.get(call_id) if isinstance(call_id,str) else None
                 body=unwrap(result.get('content')) if result else None
                 if result is None: outcome='pending'
@@ -303,20 +411,28 @@ def project(profile,session,messages,workspaces,status=None,reference_limit=MAX_
                         for row in rows.values():
                             if row.get('relative_path')==loc.get('relative_path') and row.get('workspace_id')==loc.get('workspace_id'): row['availability']='deleted'
         elif m.get('role')=='tool':
-            name=(m.get('tool_name') or '').split('__')[-1].rsplit('.',1)[-1]
-            body=unwrap(m.get('content'))
-            if isinstance(body,dict) and (body.get('error') or body.get('success') is False or body.get('verified') is False): continue
-            if isinstance(body,dict) and isinstance(body.get('artifacts'),list):
-                for entry in body['artifacts'][:MAX_NODES]:
-                    if isinstance(entry,str):
-                        add(entry,'created',m,'tool_artifact')
-                    elif isinstance(entry,dict):
-                        val=entry.get('path') or entry.get('file_path') or entry.get('output_path') or entry.get('url')
-                        if isinstance(val,str):
-                            add(val,'created',m,'tool_artifact')
-            for key,text in strings(body,status):
-                for value,action in references(text, assistant=True):
-                    action='referenced' if not name or name in CONTENT_READERS else action
-                    add(value,action,m,'tool_media')
-                if name in PRODUCERS and key in OUTPUT_KEYS: add(text,'created',m,'producer:'+name)
+            project_tool_result(m,add,status)
     return list(rows.values())
+
+
+def project_tool_result(m,add,status):
+    """One saved tool result: structured artifacts, MEDIA, producer keys and cued paths."""
+    name=(m.get('tool_name') or '').split('__')[-1].rsplit('.',1)[-1]
+    body=unwrap(m.get('content'))
+    if isinstance(body,dict) and (body.get('error') or body.get('success') is False or body.get('verified') is False): return
+    if isinstance(body,dict) and isinstance(body.get('artifacts'),list):
+        for entry in body['artifacts'][:MAX_NODES]:
+            if isinstance(entry,str):
+                add(entry,'created',m,'tool_artifact')
+            elif isinstance(entry,dict):
+                val=entry.get('path') or entry.get('file_path') or entry.get('output_path') or entry.get('url')
+                if isinstance(val,str):
+                    add(val,'created',m,'tool_artifact')
+    cues=bool(name) and (name not in CONTENT_READERS or name in CUE_READERS)
+    for key,text in strings(body,status):
+        for value,action in references(text, assistant=True):
+            action='referenced' if not name or name in CONTENT_READERS else action
+            add(value,action,m,'tool_media')
+        if name in PRODUCERS and key in OUTPUT_KEYS: add(text,'created',m,'producer:'+name)
+        if cues:
+            for value in tool_artifacts(key,text): add(value,'created',m,'tool_path:'+name,existing_only=True)

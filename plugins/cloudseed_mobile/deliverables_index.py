@@ -32,8 +32,8 @@ REFRESH_SECONDS=0.75
 # many candidates per requested row before handing back a cursor.
 RECENT_SCAN_FACTOR=4
 MAX_PUBLICATION_ROWS=2000
-SCAN_VERSION=7
-FILES_SCAN_VERSION=10
+SCAN_VERSION=8
+FILES_SCAN_VERSION=11
 # Desktop keeps at most this many versions of one artifact; the versions route matches.
 MAX_ARTIFACT_VERSIONS=20
 MAX_LINEAGE_HOPS=64
@@ -50,6 +50,22 @@ def source_signature(home, *, ignore_empty_wal=False):
             values.append((name,None) if ignore_empty_wal and name.endswith('-wal') and st.st_size<=32 else (name,st.st_ino,st.st_size,st.st_mtime_ns))
         except FileNotFoundError: values.append((name,None))
     return digest(values)
+
+
+CREATED_MEDIA_EXTS=frozenset('pdf svg docx xlsx pptx mp4 mov webm mp3 wav m4a'.split())
+# Documents a tool's own report or the assistant's prose said were made. A raw
+# write_file of HTML/Markdown in a repository is source work, not a deliverable.
+CUED_DOCUMENT_EXTS=frozenset('html htm md csv'.split())
+CUED_PROVENANCE=('tool_path:','assistant_path','producer:','tool_artifact')
+
+
+def created_artifact(row):
+    """A made image, PDF, office or media file is a deliverable wherever it was saved
+    (`accounts/x/artifacts/screenshots/a.png`, `ops/y/qa/b.png`), not only under outputs/."""
+    if row.get('kind')!='file' or row.get('action')!='created': return False
+    if is_image(row.get('display_name'),row.get('display_type')): return True
+    extension=Path(row.get('display_name') or '').suffix.lower().lstrip('.')
+    return extension in CREATED_MEDIA_EXTS or (extension in CUED_DOCUMENT_EXTS and str(row.get('provenance') or '').startswith(CUED_PROVENANCE))
 
 
 def superseded(row,versions,q):
@@ -240,7 +256,8 @@ class DeliverablesIndex:
             output_path=(row.get('relative_path') or '').startswith(('outputs/','docs/plans/','docs/reports/','evidence/summaries/'))
             recent=(not row.get('subagent',False) and row.get('availability')!='deleted'
                     and row['action'] in {'delivered','created','edited'}
-                    and (row['action']=='delivered' or row['kind']!='file' or generated_image or output_path))
+                    and (row['action']=='delivered' or row['kind']!='file' or generated_image or output_path
+                         or created_artifact(row)))
             search=' '.join(str(row.get(k) or '') for k in ('display_name','relative_path','source_chat_title','url','title')).casefold()
             search+=' '+next((w['name'] for w in self.workspaces if w['id']==row.get('workspace_id')),'').casefold()
             cache.execute('INSERT OR REPLACE INTO prepared_entries VALUES(?,?,?,?,?,?,?,?,?,?,?)',(sid,rid,generation,-(row.get('observed_at') or 0),row.get('workspace_id'),row['kind'],int(row.get('private',False)),int(recent),search,data,inline))

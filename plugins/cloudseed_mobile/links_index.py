@@ -20,7 +20,7 @@ from fastapi import HTTPException
 from persistence.sqlite._state.holders import read_only_db_uri
 from plugins.cloudseed_mobile.deliverables import MAX_REFERENCES, MAX_STRING, decode, delegate_child, is_image, strings, visible
 from plugins.cloudseed_mobile.image_probe import probe_fd_dimensions
-from plugins.cloudseed_mobile.workspace_files import digest, open_beneath, parts
+from plugins.cloudseed_mobile.workspace_files import digest, open_beneath, parts, suffix_allowed
 
 # SQLite callbacks acquire Python's GIL, including while a projection owns it.
 QUERY_PROGRESS_STEPS = 250_000
@@ -304,6 +304,8 @@ def workspace_children(index, params):
                 info = entry.stat(follow_symlinks=False)
                 directory = stat.S_ISDIR(info.st_mode)
                 if not (directory or stat.S_ISREG(info.st_mode)):
+                    continue
+                if not directory and not suffix_allowed(workspace, relative):
                     continue
                 if params['q'].casefold() not in relative.casefold():
                     continue
