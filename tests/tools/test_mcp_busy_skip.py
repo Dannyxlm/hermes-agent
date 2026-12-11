@@ -11,10 +11,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from tools import mcp_tool, mcp_tool_costs, mcp_tool_loop
-from tools import mcp_tool_handlers as handlers
-from tools import mcp_tool_registration as registration
-from tools.approval_context import reset_current_session_key, set_current_session_key
+from approval.context import reset_current_session_key, set_current_session_key
+from tools.mcp import handlers
+from tools.mcp import handlers as registration
+from tools.mcp import models as mcp_models
+from tools.mcp import policy as mcp_tool_costs
+from tools.mcp import runtime as mcp_tool_loop
+from tools.mcp.models import _store
 
 
 def _run_on_loop(coro_or_factory, timeout=30):
@@ -34,13 +37,13 @@ def occupied():
     session = MagicMock()
     session.call_tool = AsyncMock(return_value=SimpleNamespace(
         content=[SimpleNamespace(type="text", text="ok")], isError=False, structuredContent=None))
-    with patch.dict(mcp_tool._servers, {"srv": SimpleNamespace(session=session, _rpc_lock=lock)}), \
-         patch("tools.mcp_tool_loop._run_on_mcp_loop", side_effect=_run_on_loop), \
-         patch.dict(mcp_tool._server_error_counts, {}, clear=True), \
-         patch.dict(mcp_tool._server_breaker_opened_at, {}, clear=True), \
-         patch.dict(mcp_tool._server_trust_levels, {}, clear=True), \
-         patch.dict(mcp_tool._tool_read_only_hints, {}, clear=True), \
-         patch.dict(mcp_tool._server_cost_policies, {}, clear=True), \
+    with patch.dict(_store.servers, {"srv": SimpleNamespace(session=session, _rpc_lock=lock)}), \
+         patch("tools.mcp.runtime._run_on_mcp_loop", side_effect=_run_on_loop), \
+         patch.dict(_store.error_counts, {}, clear=True), \
+         patch.dict(_store.breaker_opened_at, {}, clear=True), \
+         patch.dict(_store.trust_levels, {}, clear=True), \
+         patch.dict(_store.tool_read_only_hints, {}, clear=True), \
+         patch.dict(_store.cost_policies, {}, clear=True), \
          patch.dict(mcp_tool_costs._spent, {}, clear=True), \
          patch.dict(mcp_tool_costs._ask_locks, {}, clear=True), \
          patch.object(mcp_tool_costs, "_unscoped_moved_to", None):
@@ -51,7 +54,7 @@ def _call(tool, **options):
     asked = []
     token = set_current_session_key("chat-a")
     try:
-        with patch("tools.approval_prompt.request_elicitation_consent",
+        with patch("approval.prompt.request_elicitation_consent",
                    side_effect=lambda msg, desc, **kw: asked.append(msg) or "accept"):
             raw = handlers._make_tool_handler("srv", tool, 30.0, **options)({})
     finally:
@@ -60,9 +63,9 @@ def _call(tool, **options):
 
 
 def test_busy_skips_never_open_the_breaker(occupied):
-    for _ in range(mcp_tool._CIRCUIT_BREAKER_THRESHOLD):
+    for _ in range(mcp_models._CIRCUIT_BREAKER_THRESHOLD):
         assert _call("search", skip_if_busy=True)[0] == {"error": "mcp_busy"}
-    assert mcp_tool._server_error_counts.get("srv", 0) == 0
+    assert _store.error_counts.get("srv", 0) == 0
     occupied.lock.release()
     assert _call("search")[0] == {"result": "ok"}
 
@@ -71,31 +74,31 @@ def test_busy_skips_never_open_the_breaker(occupied):
 def test_caller_budget_timeout_only_spares_ambient_breaker(occupied, ambient):
     occupied.lock.release()
     # Seed a genuine strike: a caller deadline must neither add to nor erase it.
-    mcp_tool._server_error_counts["srv"] = 1
-    with patch("tools.mcp_tool_loop._run_on_mcp_loop",
+    _store.error_counts["srv"] = 1
+    with patch("tools.mcp.runtime._run_on_mcp_loop",
                side_effect=mcp_tool_loop._CallerBudgetTimeout("caller deadline")):
-        for _ in range(mcp_tool._CIRCUIT_BREAKER_THRESHOLD):
+        for _ in range(mcp_models._CIRCUIT_BREAKER_THRESHOLD):
             result, _ = _call("search", skip_if_busy=ambient)
             if ambient:
                 assert result == {"error": "mcp_timeout"}
-    assert mcp_tool._server_error_counts["srv"] == (1 if ambient else mcp_tool._CIRCUIT_BREAKER_THRESHOLD)
+    assert _store.error_counts["srv"] == (1 if ambient else mcp_models._CIRCUIT_BREAKER_THRESHOLD)
     if ambient:
         assert _call("search")[0] == {"result": "ok"}
 
 
 def test_remote_timeout_still_counts_as_a_failure(occupied):
     occupied.lock.release()
-    with patch("tools.mcp_tool_loop._run_on_mcp_loop", side_effect=TimeoutError("remote timeout")):
+    with patch("tools.mcp.runtime._run_on_mcp_loop", side_effect=TimeoutError("remote timeout")):
         assert "error" in _call("search", skip_if_busy=True)[0]
-    assert mcp_tool._server_error_counts["srv"] == 1
+    assert _store.error_counts["srv"] == 1
 
 
 def test_loop_marks_only_its_own_budget_timeout():
     future = MagicMock()
-    with patch("tools.mcp_tool_loop._running_loop", return_value=MagicMock()), \
+    with patch("tools.mcp.runtime._running_loop", return_value=MagicMock()), \
          patch("agent.async_utils.safe_schedule_threadsafe", side_effect=lambda coro, *a, **kw: (coro.close(), future)[1]), \
-         patch("tools.mcp_tool_loop.time.monotonic", side_effect=[0, 1, 1]), \
-         patch("tools.interrupt.is_interrupted", return_value=False):
+         patch("tools.mcp.runtime.time.monotonic", side_effect=[0, 1, 1]), \
+         patch("tools.mcp.runtime.is_interrupted", return_value=False):
         async def call():
             return None
         with pytest.raises(mcp_tool_loop._CallerBudgetTimeout):

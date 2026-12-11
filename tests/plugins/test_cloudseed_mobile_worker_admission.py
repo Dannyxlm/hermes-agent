@@ -13,7 +13,7 @@ read_batch = fixture.read_batch
 
 @pytest.mark.parametrize('build_error', [None, 'fixture preflight rejection', RuntimeError('fixture')])
 def test_constructing_delegate_cannot_clear_workers_and_releases_fence(client, workers, monkeypatch, build_error):
-    from tools import delegate_tool as delegate
+    from agent.subagents import spawn as delegate
     c, _home = client
     observed = []
 
@@ -24,7 +24,7 @@ def test_constructing_delegate_cannot_clear_workers_and_releases_fence(client, w
             raise build_error
         return [], build_error
 
-    from tools import delegate_tool_routes  # the reader binds it (43dc9a0a28)
+    from agent.subagents import routes as delegate_tool_routes  # the reader binds it (43dc9a0a28)
     monkeypatch.setattr(delegate_tool_routes, '_resolve_delegation_credentials', lambda *a: {})
     monkeypatch.setattr(delegate, '_build_children', constructing)
     monkeypatch.setattr(delegate, '_run_batch', lambda *a: '{}')
@@ -47,7 +47,7 @@ def test_async_admission_pending_is_scoped_and_clears_when_settled(client, worke
     import sqlite3
     from persistence.sqlite._schema_ddl import SCHEMA_SQL
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from tools import async_delegation as delegation
+    from agent.subagents import background as delegation
     c, home = client
     delegates, _ = workers
     delegates._active_subagents['active'] = {'subagent_id': 'active', 'status': 'running',

@@ -12,6 +12,7 @@ import pytest
 from hermes_cli.sqlite_safe_read import offline_file_access
 from persistence.core.errors import DeclarativeDrift
 from persistence_assembly import open_persistence, open_persistence_reader, open_store_admin, profile_scope
+from persistence.sqlite._session_changes import TRIGGERS as SESSION_PROJECTION_TRIGGERS
 from tests.fixtures.storage_holder import omit_session_list_revision
 from tests.fixtures.storage_seed import seed_session
 from tests.persistence_sqlite.conftest import profile_home
@@ -29,6 +30,9 @@ def _lagging(name: str):
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
         omit_session_list_revision(conn)
+        # A store that predates last_read_at predates the session projection journal, whose triggers name it.
+        for trigger in SESSION_PROJECTION_TRIGGERS:
+            conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
         conn.commit()
     return path

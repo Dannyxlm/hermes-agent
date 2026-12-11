@@ -6,6 +6,10 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_state import SessionDB
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
+# Raw SQL for rows no storage verb writes (the retired ``hermes_state.SessionDB._conn``).
+from tests.persistence_sqlite.core._fork_store import SessionDB as RawSessionDB
 from tui_gateway import server
 from tui_gateway.transport import bind_transport, reset_transport
 
@@ -35,15 +39,18 @@ def mobile_home(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_hermes_home", home)
     monkeypatch.setattr(server, "_sessions", {})
     for path in (home, home / "profiles" / "ops"):
-        with SessionDB(db_path=path / "state.db") as db:
+        with open_persistence(profile_scope(home=path)) as store:
             sid = "root" if path == home else "ops-root"
-            db.create_session(sid, "desktop")
-            db.set_session_title(sid, "Bot Chat")
-    launch_db = SessionDB(db_path=home / "state.db")
+            store.sessions.create(NewSession(session_id=sid, source="desktop"))
+            store.sessions.set_title(sid, "Bot Chat")
+    # ``_get_db`` serves a store handle (``open_persistence``), not the deprecated hermes_state shim.
+    launch_db = open_persistence(profile_scope(home=home), eager=True)
     monkeypatch.setattr(server, "_get_db", lambda: launch_db)
-    def hydration(sid, key, db, *, close_db=False, tip_only=False, model_history_only=False):
+    def hydration(sid, key, db, *, close_db=False, persistence=None, tip_only=False, model_history_only=False):
         if close_db:
             db.close()
+        if persistence is not None:  # the hydration worker owns (and releases) the resume's store handle
+            persistence.close()
         server._sessions[sid]["resume_hydrating"] = False
         server._sessions[sid]["resume_history_ready"].set()
     monkeypatch.setattr(server, "_schedule_resume_hydration", hydration)
@@ -80,8 +87,8 @@ def test_strict_resume_never_adopts_or_resolves_titles(mobile_home, target):
     response = rpc("session.resume", session_id=target, profile="ops",
                    strict_canonical_root_id=target, defer_history=True, omit_messages=True)
     assert "error" in response
-    with SessionDB(db_path=mobile_home / "profiles" / "ops" / "state.db", read_only=True) as db:
-        assert [row[0] for row in db._conn.execute("SELECT id FROM sessions")] == ["ops-root"]
+    with RawSessionDB(db_path=mobile_home / "profiles" / "ops" / "state.db", read_only=True) as db:
+        assert [row[0] for row in db._read_all("SELECT id FROM sessions")] == ["ops-root"]
 
 
 def test_missing_profile_cannot_create_database(mobile_home):
@@ -91,13 +98,13 @@ def test_missing_profile_cannot_create_database(mobile_home):
 
 
 def test_foreign_root_missing_canonical_never_adopts(mobile_home, peer):
-    with SessionDB(db_path=mobile_home / "profiles" / "ops" / "state.db") as db:
+    with RawSessionDB(db_path=mobile_home / "profiles" / "ops" / "state.db") as db:
         db._conn.execute("DELETE FROM sessions")
     assert "error" in rpc("mobile.open", profile="ops", canonical_root_id="root")
     assert "error" in rpc("session.resume", profile="ops", session_id="root",
                           strict_canonical_root_id="root")
-    with SessionDB(db_path=mobile_home / "profiles" / "ops" / "state.db", read_only=True) as db:
-        assert db._conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+    with RawSessionDB(db_path=mobile_home / "profiles" / "ops" / "state.db", read_only=True) as db:
+        assert db._read_one("SELECT COUNT(*) FROM sessions")[0] == 0
 
 
 @pytest.mark.parametrize("profile", ["../ops", "ops/..", "OPS", "", None, 4])
@@ -162,7 +169,7 @@ def test_real_dispatch_opens_same_runtime_twice_and_bounds_history(mobile_home, 
 
 def test_compression_follows_only_canonical_chain(mobile_home, peer):
     path = mobile_home / "profiles" / "ops" / "state.db"
-    with SessionDB(db_path=path) as db:
+    with RawSessionDB(db_path=path) as db:
         db.append_message("ops-root", "user", "before compression")
         db._conn.execute("UPDATE sessions SET end_reason = 'compression', ended_at = 1 WHERE id = 'ops-root'")
         db.create_session("tip", "desktop", parent_session_id="ops-root")
@@ -179,7 +186,7 @@ def test_compression_follows_only_canonical_chain(mobile_home, peer):
 def test_compaction_paging_dedupes_full_text_and_keeps_tool_result(mobile_home, peer):
     path = mobile_home / "profiles" / "ops" / "state.db"
     long_text = "full text " * 1000
-    with SessionDB(db_path=path) as db:
+    with RawSessionDB(db_path=path) as db:
         db.append_message("ops-root", "user", long_text, timestamp=100)
         db._conn.execute("UPDATE messages SET active=0, compacted=1")
         db.append_message("ops-root", "user", long_text, timestamp=100)
@@ -194,11 +201,11 @@ def test_compaction_paging_dedupes_full_text_and_keeps_tool_result(mobile_home, 
 
 def test_absent_archived_and_duplicate_canonical_are_not_repaired(mobile_home, peer):
     path = mobile_home / "profiles" / "ops" / "state.db"
-    with SessionDB(db_path=path) as db:
+    with RawSessionDB(db_path=path) as db:
         db._conn.execute("UPDATE sessions SET archived=1, end_reason='ws_orphan_reap'")
     assert "error" in rpc("mobile.open", profile="ops", canonical_root_id="ops-root")
     assert rpc("mobile.bots")["result"]["bots"][1]["canonical_session"] is None
-    with SessionDB(db_path=path) as db:
+    with RawSessionDB(db_path=path) as db:
         assert db.get_session("ops-root")["archived"]
         db._conn.execute("UPDATE sessions SET archived=0")
         db.create_session("duplicate", "desktop")
@@ -263,9 +270,9 @@ def test_mobile_owned_attachment_selection_uses_same_backend_as_desktop(mobile_h
 
 
 def test_exact_approval_rejects_other_profile_stale_and_persistent_choice(mobile_home, peer, monkeypatch):
-    import tools.approval as approvals
+    import approval.gate as approvals
     opened = open_bot()
-    from tools.approval_gateway_wait import _ApprovalEntry
+    from approval.gateway_wait import _ApprovalEntry
     entry = _ApprovalEntry({"request_id": "approval-1", "command": "echo safe"})
     event = entry.event
     monkeypatch.setattr(approvals, "_gateway_queues", {"ops-root": [entry]})
@@ -281,7 +288,7 @@ def test_exact_approval_rejects_other_profile_stale_and_persistent_choice(mobile
 
 
 def test_pending_redaction_and_offered_choices(mobile_home, peer, monkeypatch):
-    import tools.approval as approvals
+    import approval.gate as approvals
     opened = open_bot()
     entry = SimpleNamespace(data={"request_id": "approval-1", "command": "echo PRIVATE_FIXTURE", "choices": ["deny"]},
                             event=threading.Event(), result=None)
@@ -374,7 +381,7 @@ def test_real_cold_hydration_never_loads_ancestor_display(mobile_home, peer, mon
 
 
 def test_legacy_adoption_compatibility_stays_outside_strict_lane(mobile_home, peer):
-    with SessionDB(db_path=mobile_home / "profiles" / "ops" / "state.db") as db:
+    with RawSessionDB(db_path=mobile_home / "profiles" / "ops" / "state.db") as db:
         db._conn.execute("DELETE FROM sessions")
     response = rpc("session.resume", session_id="root", profile="ops", defer_history=True, omit_messages=True)
     assert response["result"]["resumed"] == "root"
@@ -466,9 +473,9 @@ def test_snapshot_returns_full_current_plan_and_empty_clear(mobile_home, peer):
 @pytest.mark.parametrize("canonical_id", [False, True])
 def test_canonical_approval_routes_to_real_gateway_queue(mobile_home, peer, monkeypatch, canonical_id):
     from tui_gateway import server_requests as requests
-    import tools.approval as approvals
+    import approval.gate as approvals
     opened = open_bot()
-    from tools.approval_gateway_wait import _ApprovalEntry
+    from approval.gateway_wait import _ApprovalEntry
     entry = _ApprovalEntry({"request_id": "approval-real", "command": "echo safe", "choices": ["once", "deny"]})
     monkeypatch.setattr(approvals, "_gateway_queues", {"ops-root": [entry]})
     server._emit_approval_request(opened["session_id"], entry.data)

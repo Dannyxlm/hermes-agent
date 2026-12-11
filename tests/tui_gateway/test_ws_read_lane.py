@@ -237,26 +237,27 @@ async def test_a_read_sent_after_a_write_sees_it(rig, monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_controls_keep_arrival_order_around_running_reads(rig, monkeypatch):
-    """Submit, queue edit and interrupt never reorder: with the submit held, the steer and the Stop sent
-    after it wait for it, while reads between them run beside the lane."""
+    """Control verbs (queue edit and interrupt) keep strict arrival order with each other on the
+    control lane, never stall behind a held serial submit, and run beside reads."""
     gated, stand_in, connect, tasks = rig
     stand_in("profiles.list")
-    order, lock, submit_may_finish = [], threading.Lock(), threading.Event()
+    order, lock = [], threading.Lock()
+    submit_may_finish, steer_may_finish = threading.Event(), threading.Event()
 
     def control(name, hold=None):
         def run(rid, params):
             with lock:
                 order.append(f"start:{rid}")
             if hold is not None:
-                assert hold.wait(GATE_S), "submit gate never released"
+                assert hold.wait(GATE_S), f"{name} gate never released"
             with lock:
                 order.append(f"done:{rid}")
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": 5000, "message": f"stand-in {name}"}}
         return run
 
     monkeypatch.setitem(server._methods, "prompt.submit", control("prompt.submit", submit_may_finish))
-    for name in ("prompt.steer_queued", "session.interrupt"):
-        monkeypatch.setitem(server._methods, name, control(name))
+    monkeypatch.setitem(server._methods, "prompt.steer_queued", control("prompt.steer_queued", steer_may_finish))
+    monkeypatch.setitem(server._methods, "session.interrupt", control("session.interrupt"))
     sock = connect()
     sock.send("read-0", "profiles.list")
     sock.send("submit", "prompt.submit", session_id="s", text="hi")
@@ -265,14 +266,17 @@ async def test_controls_keep_arrival_order_around_running_reads(rig, monkeypatch
     sock.send("stop", "session.interrupt", session_id="s")
     sock.send("ping", "gateway.ping")
     try:
-        await async_wait_until(lambda: "ping" in sock.replies and "start:submit" in order, timeout=10)
+        await async_wait_until(lambda: "ping" in sock.replies and {"start:submit", "start:steer"} <= set(order), timeout=10)
         await async_wait_until(lambda: sum(e.startswith("start:read") for e in gated.log) == 1, timeout=10)
-        assert order == ["start:submit"]  # the steer and the Stop wait behind the held submit
+        assert "start:stop" not in order  # Stop waits behind the held steer on the control lane
+        steer_may_finish.set()
+        await async_wait_until(lambda: {"steer", "stop"} <= set(sock.replies), timeout=10)
+        assert order.index("done:steer") < order.index("start:stop") < order.index("done:stop")
         submit_may_finish.set()
-        await async_wait_until(lambda: {"submit", "steer", "stop"} <= set(sock.replies), timeout=10)
-        assert order == ["start:submit", "done:submit", "start:steer", "done:steer", "start:stop", "done:stop"]
+        await async_wait_until(lambda: "submit" in sock.replies, timeout=10)
         assert not {"read-0", "read-1"} & set(sock.replies)  # reads still running beside the lane
     finally:
+        steer_may_finish.set()
         submit_may_finish.set()
         gated.release.set()
     await async_wait_until(lambda: {"read-0", "read-1"} <= set(sock.replies), timeout=10)

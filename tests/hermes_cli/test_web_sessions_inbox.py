@@ -1,7 +1,8 @@
 """REST-only Inbox scope and backward-compatibility checks."""
 import sys
 
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 from tests.tui_gateway.test_methods_mobile import mobile_home
 from tests.tui_gateway.test_inbox_summaries import inbox, request, row
 from tui_gateway import server, server_requests
@@ -50,10 +51,9 @@ def test_multiple_pending_requests_revision_and_precedence(inbox):
 
 def test_archived_count_is_filtered_not_an_archived_page_read(inbox, mobile_home):
     home = mobile_home / "profiles" / "ops"
-    with SessionDB(db_path=home / "state.db") as db:
+    with open_persistence(profile_scope(home=home)) as store:
         for sid, source in [("archived-desktop", "desktop"), ("archived-cron", "cron")]:
-            db.create_session(sid, source)
-            db.set_session_archived(sid, True)
+            seed_session(store, sid, source, archived=True)
     response = inbox.get("/api/sessions", params={"profile": "ops", "source": "desktop", "limit": 0})
     assert response.status_code == 200
     assert response.json()["sessions"] == []

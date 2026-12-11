@@ -11,21 +11,40 @@ import pytest
 from tui_gateway import server
 
 
+def conversation(db, session_id):
+    """The active replay transcript (the retired ``SessionDB.get_messages_as_conversation``) via the store handle."""
+    return [message.as_openai_message() for message in db.messages.read_conversation(session_id)]
+
+
+def replace_transcript(db, session_id, messages):
+    """The retired ``SessionDB.replace_messages`` (destructive) via the store handle."""
+    from persistence.conversation.messages import NewMessage, ReplaceMode
+
+    db.messages.replace_transcript(session_id, [NewMessage.from_live(m) for m in messages], ReplaceMode.DESTRUCTIVE)
+
+
+def compression_lock_holder(db, session_id):
+    return db.coordination.get_compression_lock_holder(session_id=session_id)
+
+
 def _fixture(tmp_path, monkeypatch, *, in_place=True):
-    from hermes_state import SessionDB
     from run_agent import AIAgent
     from agent.context_compressor import SUMMARY_PREFIX
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    # The agent's store is a writer's storage-interface handle, as ``_make_agent`` builds it.
+    db = open_persistence(profile_scope(home=tmp_path), eager=True)
     parent = "between-turns-parent"
-    db.create_session(parent, source="cli")
+    db.sessions.create(NewSession(parent, source="cli"))
     for i in range(12):
-        db.append_message(parent, "user", f"question {i} " + "x" * 80)
-        db.append_message(parent, "assistant", f"answer {i} " + "y" * 80)
-    before = db.get_messages_as_conversation(parent)
+        db.messages.append(parent, NewMessage("user", f"question {i} " + "x" * 80))
+        db.messages.append(parent, NewMessage("assistant", f"answer {i} " + "y" * 80))
+    before = conversation(db, parent)
     agent = AIAgent(api_key="fixture-only", base_url="http://127.0.0.1:9/v1",
                     model="test/model", platform="cli", quiet_mode=True,
-                    session_db=db, session_id=parent, skip_context_files=True,
+                    session_db=db, persistence=db, session_id=parent, skip_context_files=True,
                     skip_memory=True, enabled_toolsets=[])
     compressor = MagicMock()
     compressor.compress.return_value = [
@@ -75,14 +94,14 @@ def test_completed_turn_compacts_and_next_turn_uses_committed_history(tmp_path, 
         assert not session["running"]
         assert session["history_version"] == 2
         assert len(session["history"]) < len(before)
-        assert _transcript(session["history"]) == _transcript(db.get_messages_as_conversation(agent.session_id))
+        assert _transcript(session["history"]) == _transcript(conversation(db, agent.session_id))
         assert session["session_key"] == agent.session_id
         assert (agent.session_id == "between-turns-parent") is in_place
         agent.context_compressor.awaiting_real_usage_after_compression = True
         assert server._start_between_turns_compaction("sid", session, {"completed": True}) is None
         with server._session_turn_admission(session) as admitted:
             assert admitted
-            assert _transcript(session["history"]) == _transcript(db.get_messages_as_conversation(agent.session_id))
+            assert _transcript(session["history"]) == _transcript(conversation(db, agent.session_id))
     finally:
         agent.close()
         db.close()
@@ -104,7 +123,7 @@ def test_rebuilt_system_prompt_is_a_fresh_build_not_nested(tmp_path, monkeypatch
         assert rebuilt.count(fresh[:200]) == 1
         assert len(rebuilt) < 1.5 * len(fresh)
         # A resume restores the persisted row, not the in-memory copy.
-        row = db.get_session(session["agent"].session_id)
+        row = db.sessions.get(session["agent"].session_id).as_session_row()
         assert row is not None
         assert row["system_prompt"] == rebuilt
     finally:
@@ -129,7 +148,7 @@ def test_does_not_start_when_ineligible(tmp_path, monkeypatch, guard):
     if guard == "compute_host": session["_compute_host_active"] = True
     if guard == "running": session["running"] = True
     if guard == "queue": session["queued_prompt"] = {"text": "next"}
-    if guard == "lock": assert db.try_acquire_compression_lock(agent.session_id, "another")
+    if guard == "lock": assert db.coordination.try_acquire_compression_lock(session_id=agent.session_id, holder="another")
     if guard in {"below", "threshold", "unanchored"}:
         from agent import turn_context
         def pressure(a, messages, system):
@@ -141,7 +160,7 @@ def test_does_not_start_when_ineligible(tmp_path, monkeypatch, guard):
         assert session["history"] == before
         cc.compress.assert_not_called()
     finally:
-        if guard == "lock": db.release_compression_lock(agent.session_id, "another")
+        if guard == "lock": db.coordination.release_compression_lock(session_id=agent.session_id, holder="another")
         agent.close()
         db.close()
 
@@ -180,8 +199,8 @@ def test_prompt_preempts_slow_provider_without_waiting_or_late_writes(tmp_path, 
             assert job.done.wait(2)
             assert not release.is_set()
             assert session["history"] == before + [{"role": "user", "content": "new prompt"}]
-            assert db.get_messages_as_conversation(agent.session_id) == before
-            assert db.get_compression_lock_holder(agent.session_id) is None
+            assert conversation(db, agent.session_id) == before
+            assert compression_lock_holder(db, agent.session_id) is None
             release.set()
             assert provider_done.wait(2)
             assert session["history_version"] == 2

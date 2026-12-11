@@ -12,7 +12,7 @@ import threading
 import pytest
 
 from hermes_constants import get_hermes_home
-from tools import approval_context
+from approval import context as approval_context
 from tools.registry import invalidate_check_fn_cache
 from tui_gateway import server
 

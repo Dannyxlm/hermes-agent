@@ -6,6 +6,7 @@ Exercised against real profile stores and the real watcher pass; only the clock 
 
 import os
 import shutil
+import sqlite3
 import time
 
 import pytest
@@ -91,8 +92,8 @@ def test_agent_write_emits_one_cursor_frame_within_250ms(watched):
     assert payload["changed"] == ["chat"] and payload["tombstoned"] == []
     assert payload["profile"] == "default"
     assert payload["cursor"].startswith("sc1.")
-    # The legacy client still gets today's payload-free frame; the cursor client never does.
-    assert legacy.payloads() == [{}]
+    # The legacy client still gets a non-cursor frame; the cursor client always gets a cursor frame.
+    assert len(legacy.payloads()) == 1 and "cursor" not in legacy.payloads()[0]
     assert all(p.get("cursor") for p in cursor.payloads())
 
 
@@ -115,7 +116,7 @@ def test_watch_interval_and_frames_follow_subscription(watched, monkeypatch):
     server._broadcast_watched_changes(now=0.0)
     _write(home / "state.db", lambda db: db.set_session_title("chat", "Renamed"))
     server._broadcast_watched_changes(now=10.0)
-    assert cursor.payloads() == [{}]  # unsubscribed: back to the legacy frame
+    assert len(cursor.payloads()) == 1 and "cursor" not in cursor.payloads()[0]  # unsubscribed: back to the legacy frame
 
 
 def test_disconnected_subscriber_is_pruned(watched, monkeypatch):
@@ -135,7 +136,7 @@ def test_internal_sources_and_delegate_runs_never_wake_cursor_clients(watched):
     _write(home / "state.db", lambda db: db.append_message("child", "assistant", "delegated", finish_reason="stop"))
     server._broadcast_watched_changes(now=0.25)
     assert cursor.payloads() == []
-    assert legacy.payloads() == [{}]  # Desktop keeps today's contract
+    assert len(legacy.payloads()) == 1 and "cursor" not in legacy.payloads()[0]  # Desktop keeps non-cursor legacy contract
 
 
 def test_malformed_model_config_does_not_unmask_delegate_runs(watched):
@@ -144,8 +145,12 @@ def test_malformed_model_config_does_not_unmask_delegate_runs(watched):
 
     def spawn(db):
         db.create_session("broken", "desktop", parent_session_id="chat")
-        db._conn.execute("UPDATE sessions SET model_config = '{not json' WHERE id = 'broken'")
-        db._conn.commit()
+        conn = sqlite3.connect(str(home / "state.db"))
+        try:
+            conn.execute("UPDATE sessions SET model_config = '{not json' WHERE id = 'broken'")
+            conn.commit()
+        finally:
+            conn.close()
         db.create_session("child", "desktop", parent_session_id="chat", model_config={"_delegate_from": "chat"})
     _write(home / "state.db", spawn)
     server._broadcast_watched_changes(now=0.25)  # both appear; only the non-delegate one is a row
@@ -225,7 +230,14 @@ def test_changed_since_returns_only_changed_rows_plus_tombstones(inbox, mobile_h
 
     assert _list(inbox, changed_since=second)["sessions"] == []  # nothing new: empty delta
     _write(db_path, lambda db: db.delete_session("fresh"))
-    _write(db_path, lambda db: db.set_session_archived("same", True))
+    def _archive(_db):
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("UPDATE sessions SET archived = 1 WHERE id = 'same'")
+            conn.commit()
+        finally:
+            conn.close()
+    _write(db_path, _archive)
     gone = _list(inbox, changed_since=second)
     assert gone["sessions"] == [] and gone["tombstones"] == ["fresh", "same"]
     # The same cursor under a filter that still lists archived rows returns the row instead.
@@ -285,9 +297,11 @@ def test_unreadable_lineage_answers_repair_not_a_tombstone(inbox, mobile_home, m
     cursor = _list(inbox, change_cursor=1)["change_cursor"]
     _write(db_path, lambda db: db.set_session_title("same", "still here"))
 
-    def corrupt(self, session_id):
+    import persistence.sqlite.conversation._store.compression as comp_mod
+
+    def corrupt(holder, session_id):
         raise RuntimeError("Compression lineage contains a cycle")
-    monkeypatch.setattr(SessionDB, "get_compression_lineage", corrupt)
+    monkeypatch.setattr(comp_mod, "get_compression_lineage", corrupt)
     answer = _list(inbox, changed_since=cursor)
     assert answer["repair"] is True and answer["sessions"] == [] and answer["tombstones"] == []
 

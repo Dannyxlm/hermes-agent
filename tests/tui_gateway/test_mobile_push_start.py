@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB  # raw SQL needs the holder's _conn (retired on hermes_state.SessionDB)
 from tests.tui_gateway.test_methods_mobile import mobile_home as mobile_home, peer as peer, rpc  # noqa: PLC0414 - imported pytest fixtures
 from tests.tui_gateway.test_methods_mobile_push import push_service as push_service  # noqa: PLC0414 - imported pytest fixtures
 from tests.tui_gateway.test_mobile_session_parity import live, ordinary as ordinary  # noqa: PLC0414 - imported pytest fixtures

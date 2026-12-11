@@ -22,7 +22,7 @@ import pytest
 from agent.conversation_loop import _restore_pinned_tools
 from hermes_constants import get_hermes_home
 from hermes_state import SessionDB
-from tools import mcp_tool_agent
+from agent import tool_snapshot as mcp_tool_agent
 from tools.registry import invalidate_check_fn_cache
 from tui_gateway import cards_capability, server
 

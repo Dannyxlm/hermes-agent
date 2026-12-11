@@ -33,9 +33,12 @@ from agent.credential_pool import (
 from agent.error_classifier import FailoverReason
 from agent.credential_pool_model_cooldowns import first_429_rotates, record_plan_window
 from agent.memory_manager import memory_provider_owns_tool
+from agent.provider_error_resets import (
+    _VENDOR_RESET_HEADERS, _header_reset_seconds, metadata_header, set_reset_from_unified_headers,
+)
 from agent.retry_utils import parse_retry_after_seconds, reset_delay_from_message
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
-from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot
+from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, live_pool_entry
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 from session_rules.turns import _msg_has_payload, repair_message_sequence
 logger = logging.getLogger(__name__)
@@ -651,7 +654,8 @@ def recover_with_credential_pool(
     if effective_reason == FailoverReason.rate_limit:
         from agent.agent_runtime_rate_limit import recover_rate_limit
         current_entry = pool.identify_failed_entry(credential_id, api_key_hint, allow_stale_key=True)
-        force_rotate = first_429_rotates(error_context, pool, current_entry, getattr(agent, "model", None))
+        force_rotate = first_429_rotates(
+            error_context, pool, current_entry, getattr(agent, "model", None), getattr(agent, "base_url", None))
         return recover_rate_limit(
             agent, pool, has_retried_429=has_retried_429 or force_rotate, error_context=error_context,
             api_key_hint=api_key_hint, credential_id=credential_id, rotate_and_swap=_rotate_and_swap,
@@ -689,13 +693,26 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
     sync_credential_pool_entry_id(agent)
 
 
+# The credential half of a ``_primary_runtime`` snapshot: what a pool rotation replaces.
+_LIVE_CREDENTIAL_FIELDS = (
+    "api_key", "base_url", "client_kwargs", "anthropic_api_key", "anthropic_base_url", "is_anthropic_oauth",
+)
+
+
+def _with_live_credential(agent, rt: dict[str, Any]) -> dict[str, Any]:
+    """*rt* (left unmodified) with the credential fields of the account the agent holds now: a transport
+    rebuild restores the primary's configuration, not the account a rotation moved it off."""
+    active = _build_primary_runtime_snapshot(agent, agent.api_mode)
+    return {**rt, **{name: active[name] for name in _LIVE_CREDENTIAL_FIELDS if name in active}}
+
+
 def _build_anthropic_client_from_runtime(agent, rt: dict[str, Any]) -> None:
     """Rebuild the native Anthropic client from a ``_primary_runtime`` snapshot."""
     from agent.anthropic_adapter import build_anthropic_client
     agent._anthropic_api_key = rt["anthropic_api_key"]
     agent._anthropic_base_url = rt["anthropic_base_url"]
     agent._anthropic_client = build_anthropic_client(
-        rt["anthropic_api_key"], rt["anthropic_base_url"],
+        rt["anthropic_api_key"], rt["anthropic_base_url"], requested_provider=agent.requested_provider,
         timeout=get_provider_request_timeout(agent.provider, agent.model), provider=agent.provider,
     )
     agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
@@ -739,16 +756,22 @@ def try_recover_primary_transport(
     ):
         return False
     try:
-        # Never hard-close: stale workers may still unwind using the shared pool.
-        # Retire sockets FD-safely; defer final release until all borrowers unwind.
+        # Retire the existing client to release stale connections. #70773: never hard-close the shared
+        # client here: workers from stale-killed streaming attempts may still be unwinding their SSL BIOs
+        # on the old pool. ``_retire_shared_openai_client`` shuts the sockets down (FD-safe from any thread)
+        # and defers the FD release to GC, which cannot complete until every borrowing thread has unwound.
         if getattr(agent, "client", None) is not None:
             with contextlib.suppress(Exception):
                 agent._retire_shared_openai_client(agent.client, reason="primary_recovery")
-        from agent.route_binding import primary_transport_runtime
-        rt, prior_base_url = primary_transport_runtime(agent), agent.base_url
+        rt, prior_base_url = agent._primary_runtime, agent.base_url
+        live_entry = live_pool_entry(agent, rt)  # before the snapshot's (maybe rotated-out) key lands
+        if live_entry is not None:
+            rt = _with_live_credential(agent, rt)  # rebuild on the rotated account, never the rotated-out key
         _apply_primary_runtime_fields(agent, rt)
         reset_route_verdicts_if_moved(agent, prior_base_url)  # a pool rotation may have moved off rt's URL
         _rebuild_primary_client(agent, rt, reason="primary_recovery")
+        if live_entry is not None and getattr(live_entry, "runtime_api_key", None) != agent.api_key:
+            agent._swap_credential(live_entry)  # the row's token moved on since the swap (a peer refreshed it)
         wait_time = min(3 + retry_count, 8)
         agent._vprint(
             f"{agent.log_prefix}🔁 Transient {error_type} on {agent.provider} — "
@@ -1795,21 +1818,15 @@ def _resolve_switch_context_length(agent, snapshot):
     """Resolve the destination context length (LM Studio preload first); returns ``(custom_providers, effective_len)``."""
     custom_providers = None
     try:
-        from hermes_cli.config import (
-            get_compatible_custom_providers, get_custom_provider_context_length, load_config
-        )
-        from agent.agent_init import config_context_length_for_runtime
+        from hermes_cli.config import get_compatible_custom_providers, load_config
+        from agent.context_pin import configured_context_length_for_runtime
         switch_cfg = load_config()
         custom_providers = get_compatible_custom_providers(switch_cfg)
         # The durable ``model.context_length`` pin is re-read from live config (never carried over
         # blindly, never simply dropped): the destination IS the configured default route -> keep the
         # ceiling; it is some other route -> the scoping inside returns None. Same precedence as
         # construction, where the pin outranks custom_providers metadata (#116467).
-        intent = config_context_length_for_runtime(agent, switch_cfg)
-        if intent is None:
-            intent = get_custom_provider_context_length(
-                model=agent.model, base_url=agent.base_url, custom_providers=custom_providers
-            )
+        intent = configured_context_length_for_runtime(agent, switch_cfg)
     except Exception:
         intent = None
     from agent.agent_init import set_config_context_length
@@ -1997,8 +2014,8 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
     no display logic. Used by the concurrent path; the sequential path keeps its own inline
     invocation for display."""
     from agent.inline_tool_executors import (
-        InlineToolContext, apply_transform_tool_result, emit_terminal_post_tool_call,
-        resolve_invoke_tool_executor, tool_hook_ids
+        InlineToolContext, apply_transform_tool_result, emit_on_tool_start, emit_terminal_post_tool_call,
+        resolve_invoke_tool_executor, tool_hook_ids,
     )
     if not isinstance(function_args, dict):
         function_args = {}
@@ -2008,8 +2025,7 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
         from hermes_cli.middleware import apply_tool_request_middleware
         if not skip_tool_request_middleware:
             _tool_request_mw = apply_tool_request_middleware(function_name, function_args, **hook_ids)
-            function_args = _tool_request_mw.payload
-            _tool_middleware_trace = _tool_request_mw.trace
+            function_args, _tool_middleware_trace = _tool_request_mw.payload, _tool_request_mw.trace
     except Exception as _mw_err:
         logger.debug("tool_request middleware error: %s", _mw_err)
     block_message: Optional[str] = None
@@ -2022,20 +2038,21 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
         emit_terminal_post_tool_call(
             agent, function_name=function_name, function_args=function_args, result=result,
             effective_task_id=effective_task_id, tool_call_id=tool_call_id, status="blocked",
-            error_type="plugin_block", error_message=block_message,
-            middleware_trace=_tool_middleware_trace,
+            error_type="plugin_block", error_message=block_message, middleware_trace=_tool_middleware_trace,
         )
         return result
     tool_start_time = time.monotonic()
     inline_executor = resolve_invoke_tool_executor(agent, function_name)
     if inline_executor is not None:
-        inline_ctx = InlineToolContext(
-            effective_task_id=effective_task_id, tool_call_id=tool_call_id, messages=messages
-        )
+        inline_ctx = InlineToolContext(effective_task_id=effective_task_id, tool_call_id=tool_call_id, messages=messages)
 
         def _execute(next_args: dict) -> Any:
-            result = inline_executor(agent, next_args, inline_ctx)
             call_args = next_args if isinstance(next_args, dict) else function_args
+            if not pre_tool_block_checked:
+                emit_on_tool_start(agent, function_name=function_name, function_args=call_args,
+                                   effective_task_id=effective_task_id, tool_call_id=tool_call_id,
+                                   middleware_trace=_tool_middleware_trace)
+            result = inline_executor(agent, next_args, inline_ctx)
             duration_ms = int((time.monotonic() - tool_start_time) * 1000)
             emit_terminal_post_tool_call(
                 agent, function_name=function_name, function_args=call_args,
@@ -3079,42 +3096,21 @@ def _set_reset_from_retry_after(context: dict[str, Any], retry_after: Any) -> No
             context["reset_at"] = reset_at
 
 
-# OpenAI-style relative windows: "6m0s", "1.5s", "20ms", "1h2m3s" (also a bare number of seconds).
-_DURATION_COMPONENT_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
-_DURATION_UNIT_SECONDS = {"h": 3600.0, "m": 60.0, "s": 1.0, "ms": 0.001}
-# Lowest-priority reset sources, after Retry-After and x-ratelimit-reset: OpenAI's per-bucket
-# durations and Anthropic's per-bucket ISO-8601 timestamps. Plain OpenAI/Anthropic 429s often
-# carry only these, and without them the retry status never names the reset window.
-_VENDOR_RESET_HEADERS = (
-    "x-ratelimit-reset-requests", "x-ratelimit-reset-tokens",
-    "anthropic-ratelimit-requests-reset", "anthropic-ratelimit-tokens-reset",
-    "anthropic-ratelimit-unified-reset",
-)
-
-
-def _duration_string_seconds(text: str) -> Optional[float]:
-    raw = text.strip().lower()
-    if not raw:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        pass
-    parts = _DURATION_COMPONENT_RE.findall(raw)
-    if not parts or "".join(n + u for n, u in parts) != raw:
-        return None
-    return sum(float(n) * _DURATION_UNIT_SECONDS[u] for n, u in parts)
+# An absolute instant, never a duration: a bare epoch read as seconds-from-now is decades.
+_UNIFIED_RESET_HEADER = "anthropic-ratelimit-unified-reset"
 
 
 def _set_reset_from_vendor_headers(context: dict[str, Any], headers: Any) -> None:
-    for name in _VENDOR_RESET_HEADERS:
+    """Every bucket widens the pool's ``bench_until``; ``reset_at`` keeps the first source that named one."""
+    for name in (*_VENDOR_RESET_HEADERS, _UNIFIED_RESET_HEADER):
         value = headers.get(name)
         if not isinstance(value, str) or not value.strip():
             continue
-        seconds = None if name == "anthropic-ratelimit-unified-reset" else _duration_string_seconds(value)
-        if seconds is None:
+        if name == _UNIFIED_RESET_HEADER:
             absolute = _parse_absolute_timestamp(value)
             seconds = None if absolute is None else absolute - time.time()
+        else:
+            seconds = _header_reset_seconds(value)
         if seconds is not None and seconds > 0:
             reset_at = time.time() + seconds
             _record_bench_hint(context, reset_at)
@@ -3143,6 +3139,9 @@ def extract_api_error_context(error: Exception) -> dict[str, Any]:
         elif isinstance(payload.get("resets_in_seconds"), (int, float)):
             # Codex/ChatGPT usage-limit bodies carry a relative window beside (or instead of) the epoch.
             context["reset_at"] = time.time() + float(payload["resets_in_seconds"])
+        elif _parse_absolute_timestamp(openrouter_reset := metadata_header(payload, "x-ratelimit-reset")) is not None:
+            # OpenRouter echoes its limiter's headers inside the body (``metadata.headers``, epoch ms).
+            context["reset_at"] = openrouter_reset
     headers = getattr(getattr(error, "response", None), "headers", None)
     for retry_after in (headers, *(s.get("retry_after") for s in (payload, body) if isinstance(s, dict))):  # header first
         _set_reset_from_retry_after(context, retry_after)  # then a body retry_after, nested or beside the error object
@@ -3153,6 +3152,9 @@ def extract_api_error_context(error: Exception) -> dict[str, Any]:
             context["reset_at"] = ratelimit_reset
         record_plan_window(context, headers)
         _set_reset_from_vendor_headers(context, headers)
+        # Unconditional: the unified status says whether the account windows are even
+        # blocking, which matters to the pool whatever window another header named.
+        set_reset_from_unified_headers(context, headers)
     if "message" not in context and str(error).strip():
         context["message"] = str(error).strip()[:500]
     if "reset_at" not in context and isinstance(context.get("message") or "", str):

@@ -47,7 +47,7 @@ def test_orphan_reap_is_restart_only_for_unfinished_work_and_cleanup_is_not_succ
 @pytest.mark.parametrize(('source', 'expected'), [('process.kill', 'user_stop'), ('kill_all', 'parent_stop')])
 def test_process_stop_source_is_not_provider_error(tmp_path, monkeypatch, source, expected):
     from gateway.session_context import scoped_current_session_id
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     registry = ProcessRegistry()
     with scoped_current_session_id('parent'):

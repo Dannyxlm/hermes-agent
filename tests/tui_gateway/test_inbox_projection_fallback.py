@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite._holder import StoreHolder
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tui_gateway import inbox_summaries
 from tui_gateway.mobile_push_payloads import Scope
 from tui_gateway.mobile_push_store import PushStore
@@ -32,7 +33,7 @@ def test_store_failure_warning_is_bounded_across_runtimes_and_requests(tmp_path,
     def unavailable(*args, **kwargs):
         raise sqlite3.OperationalError("private error sentinel")
     if failure == "sessions":
-        monkeypatch.setattr(SessionDB, "_read_all", unavailable)
+        monkeypatch.setattr(StoreHolder, "_read_all", unavailable)  # the projection reads through a read-only holder
     else:
         monkeypatch.setattr(inbox_summaries, "_runs_readonly", unavailable)
     caplog.set_level(logging.WARNING, logger=inbox_summaries.__name__)

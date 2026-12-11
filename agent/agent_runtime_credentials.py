@@ -24,6 +24,8 @@ def _revert_credential_rotation(agent) -> None:
         logger.warning("Credential revert check failed: %s", exc)
         return
     if entry is None:
+        if not any(getattr(e, "id", None) == revert_id for e in pool.entries()):
+            agent._credential_pool_revert_id = None  # removed meanwhile: there is nothing to go back to
         return  # still cooling down; check again next turn
     prior_entry_id = getattr(agent, "_credential_pool_entry_id", None)
     if agent._swap_credential(entry) is not False:

@@ -44,7 +44,7 @@ def run_predecessor(source, path, *, seed):
     env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
     env.update(PYTHONDONTWRITEBYTECODE='1', GIT_OPTIONAL_LOCKS='0')
     proc = subprocess.run([sys.executable, '-B', '-c', code, str(path), verb], cwd=source, env=env,
-                          capture_output=True, text=True, timeout=45)
+                          capture_output=True, text=True, timeout=45, check=False)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
 
@@ -54,7 +54,8 @@ from contextlib import closing
 from pathlib import Path
 import json, sqlite3, sys
 import hermes_state
-from persistence.sqlite._state.errors import classify_persistence_error
+# The predecessor's own module: this driver runs inside its exported tree, which predates persistence/.
+from hermes_state_errors import classify_persistence_error
 assert Path(hermes_state.__file__).parent == Path.cwd()
 """
 

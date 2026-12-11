@@ -4,7 +4,13 @@ import type { ClientSessionState } from '@/app/types'
 import type { SessionRuntimeInfo } from '@/types/hermes'
 
 import { noteListedSubmissions } from './admitted-submissions'
-import { getQueuedPrompts, type QueuedPromptEntry, queuedSubmissionId, writeSessionQueue } from './composer-queue'
+import {
+  getQueuedPrompts,
+  type QueuedPromptEntry,
+  queuedSubmissionId,
+  reconcileOwnerQueueHold,
+  writeSessionQueue
+} from './composer-queue'
 import { recordSessionWriteVerdict } from './read-only-transcript'
 import { $sessions, resolveComposerSessionKey } from './session'
 import { captureSessionControlScope, sessionControlKey, sessionControlOwnerKey, type SessionControlScope } from './session-control-scope'
@@ -357,8 +363,16 @@ function updateKnownReceipts(known: Record<string, PendingSubmission>, value: Ra
 }
 
 /** Project one pending snapshot onto the session's queue. `fence` orders canonical snapshots so a
- *  delayed older one cannot retire an admission a newer one still listed. */
-export function reconcilePendingSubmissions(storedId: string, value: unknown, fence?: PendingSnapshotFence, scope = captureSessionControlScope(storedId)): void {
+ *  delayed older one cannot retire an admission a newer one still listed. `held` is the snapshot's
+ *  `queue_held` (absent from an owner that cannot hold its queue on a Stop). `scope` is the owner the
+ *  snapshot was read from; it defaults to the session's current control scope. */
+export function reconcilePendingSubmissions(
+  storedId: string,
+  value: unknown,
+  fence?: PendingSnapshotFence,
+  held?: unknown,
+  scope: SessionControlScope = captureSessionControlScope(storedId)
+): void {
   if (!Array.isArray(value)) {
     return
   }
@@ -391,6 +405,34 @@ export function reconcilePendingSubmissions(storedId: string, value: unknown, fe
   if (JSON.stringify(current) !== JSON.stringify(next)) {
     writeSessionQueue(key, next)
   }
+
+  reconcileQueueHold(key, held, fence)
+}
+
+// The newest snapshot fence each queue's hold was read from: the hold has no per-row fence, so a
+// delayed older snapshot must not lift (or set) the pause a newer one reported.
+const holdFences = new Map<string, PendingSnapshotFence>()
+
+function reconcileQueueHold(key: string, held: unknown, fence?: PendingSnapshotFence): void {
+  if (typeof held !== 'boolean' || predates(fence, holdFences.get(key))) {
+    return
+  }
+
+  if (fence) {
+    holdFences.set(key, fence)
+  }
+
+  reconcileOwnerQueueHold(key, held)
+}
+
+/** Project a runtime info snapshot's pending set (and its queue hold) onto `storedId`'s queue. */
+export function reconcileRuntimeInfoPending(storedId: string, info: SessionRuntimeInfo): void {
+  reconcilePendingSubmissions(
+    storedId,
+    info.pending_submissions,
+    pendingSnapshotFence(info.replay_epoch, info.last_sequence),
+    info.queue_held
+  )
 }
 
 /** Only a served capability for the exact execution observed on the live stream may target Stop. */
@@ -409,7 +451,7 @@ export function reconcileSessionControlInfo(info: SessionRuntimeInfo, owner?: Se
   recordSessionWriteVerdict(info.stored_session_id, info.writable, scope)
   reconcileLocalQueueReceipts(info.stored_session_id, info.queue_receipts, scope)
   reconcilePendingSubmissions(info.stored_session_id, info.pending_submissions,
-    pendingSnapshotFence(info.replay_epoch, info.last_sequence), scope)
+    pendingSnapshotFence(info.replay_epoch, info.last_sequence), info.queue_held, scope)
   reconcileBlockingUnknown(info.stored_session_id, info.blocking_unknown, scope, pendingSnapshotFence(info.replay_epoch, info.last_sequence), true, info)
 }
 

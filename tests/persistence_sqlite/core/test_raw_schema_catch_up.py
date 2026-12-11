@@ -6,6 +6,7 @@ from contextlib import closing
 from persistence.sqlite import _schema
 from persistence.sqlite._schema import reconcile_state_schema
 from persistence_assembly import open_persistence, profile_scope
+from persistence.sqlite._session_changes import TRIGGERS as SESSION_PROJECTION_TRIGGERS
 from tests.fixtures.storage_holder import omit_session_list_revision
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
@@ -21,6 +22,9 @@ def _lagging_store_with_history(home, rows=5):
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
         omit_session_list_revision(conn)
+        # A store that predates last_read_at predates the session projection journal, whose triggers name it.
+        for trigger in SESSION_PROJECTION_TRIGGERS:
+            conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
         conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")

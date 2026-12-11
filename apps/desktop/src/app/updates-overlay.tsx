@@ -1,14 +1,9 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useState } from 'react'
 
-import { SETTINGS_ROUTE } from '@/app/routes'
-import { SETTING_IDS } from '@/app/settings/settings-manifest'
-import { settingsSearchTargetQuery } from '@/app/settings/settings-search'
 import { BrandMark } from '@/components/brand-mark'
 import { CodexUpdateHandoff } from '@/components/codex-update-handoff'
-import { SyncStatusCard } from '@/components/sync-status-card'
 import { Button } from '@/components/ui/button'
-import { CopyButton } from '@/components/ui/copy-button'
 import {
   Dialog,
   DialogContent,
@@ -19,8 +14,6 @@ import {
 import { ErrorIcon, ErrorState } from '@/components/ui/error-state'
 import { Loader } from '@/components/ui/loader'
 import { Progress } from '@/components/ui/progress'
-import { UpdateStatusCard, VersionHero } from '@/components/update-status'
-import { VersionDetails } from '@/components/version-details'
 import type {
   DesktopUpdateCommit,
   DesktopUpdateStage,
@@ -31,11 +24,10 @@ import type {
 import { useI18n } from '@/i18n'
 import { writeClipboardText } from '@/lib/clipboard'
 import { officialChangesUrl, usesCodexUpdates } from '@/lib/codex-update'
-import { buildCommitChangelog, type CommitGroup, formatFullChangelogText } from '@/lib/commit-changelog'
-import { AlertCircle, Check, Copy, ExternalLink, Terminal } from '@/lib/icons'
-import { resolveUpdateCopy, rollbackRelease } from '@/lib/update-copy'
-import { fetchUpdateNoteItems, updateNotesSource, updateNotesUrl, updateReleaseTag } from '@/lib/update-notes'
+import { AlertCircle, Check, Copy, Terminal } from '@/lib/icons'
 import { cn } from '@/lib/utils'
+import { $backendUpdateWait, refreshBackendUpdatePreflight } from '@/store/backend-update-wait'
+import { usePortalShell } from '@/store/shell-variant'
 import {
   $backendUpdateApply,
   $backendUpdateChecking,
@@ -49,130 +41,24 @@ import {
   $upstreamTrackingChecking,
   applyBackendUpdate,
   applyUpdates,
+  cancelBackendUpdate,
   checkBackendUpdates,
   checkUpdates,
   checkUpstreamTracking,
   dismissDiscontinuedNotice,
+  forceBackendUpdate,
   resetUpdateApplyState,
   setUpdateOverlayOpen,
-  sourceUpdateChannel,
   type UpdateApplyState,
   type UpdateTarget,
   verifiedManagedBehind
 } from '@/store/updates'
 
+import { BackendUpdateWaitingView } from './backend-update-wait-panel'
 import { DiscontinuedNotice } from './retirement-view'
 import { UpdateErrorReport } from './update-error-report'
-
-function totalItems(groups: readonly CommitGroup[]) {
-  return groups.reduce((sum, g) => sum + g.items.length, 0)
-}
-
-/** Release notes (stable) or the latest merged PRs (main); undefined while loading. */
-function useUpdateNotes(status: DesktopUpdateStatus | null, updateAvailable: boolean) {
-  const enabled = Boolean(status?.supported && !status.error && updateAvailable)
-  const source = status && enabled ? updateNotesSource(status) : null
-  const [items, setItems] = useState<{ for: DesktopUpdateStatus; items: string[] } | null>(null)
-
-  useEffect(() => {
-    const notesSource = status && enabled ? updateNotesSource(status) : null
-
-    if (!status || !notesSource) {
-      return
-    }
-
-    let live = true
-
-    void fetchUpdateNoteItems(notesSource, status).then(next => live && setItems({ for: status, items: next }))
-
-    return () => {
-      live = false
-    }
-  }, [enabled, status])
-
-  return {
-    items: items?.for === status ? items.items : undefined,
-    kind: source?.kind,
-    url: source && status ? updateNotesUrl(source, status) : null
-  }
-}
-
-type UpdateNotesView = ReturnType<typeof useUpdateNotes>
-
-/** The dialog's change list: fetched notes when they exist, else the commit changelog; plus the onward link. */
-function UpdateChangeList({
-  commitGroups,
-  copyText,
-  notes: fetched,
-  rollback
-}: {
-  commitGroups: readonly CommitGroup[]
-  copyText?: () => string
-  notes: UpdateNotesView
-  rollback: boolean
-}) {
-  const { t } = useI18n()
-  const u = t.updates
-  // A rollback brings no new changes; the "improvements" fallback would claim some.
-  const notes = rollback ? null : fetched
-  const pending = Boolean(notes?.url) && notes?.items === undefined
-
-  const shown: readonly CommitGroup[] =
-    rollback || pending
-      ? []
-      : notes?.items?.length
-        ? [{ id: 'new', items: notes.items, label: u.changeLogNew }]
-        : commitGroups
-
-  return (
-    <div className="grid gap-3">
-      {pending && <Loader className="mx-auto size-5" label={u.checking} type="lemniscate-bloom" />}
-      {shown.map((group, index) => (
-        <div key={group.id}>
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-[0.625rem] font-semibold text-muted-foreground">{group.label}</p>
-            {index === 0 && copyText && (
-              <CopyButton
-                appearance="icon"
-                buttonSize="icon-xs"
-                className="-my-1 size-5 shrink-0 text-muted-foreground/70 hover:text-foreground"
-                iconClassName="size-3"
-                label={u.copyFullLog}
-                side="left"
-                text={copyText}
-              />
-            )}
-          </div>
-          <ul className="mt-1.5 grid gap-1.5 text-xs text-foreground">
-            {group.items.map(item => (
-              <li className="flex items-start gap-2" key={item}>
-                <span aria-hidden className="mt-1.5 inline-block size-1 shrink-0 rounded-full bg-primary" />
-                <span className="line-clamp-2 leading-snug" title={item}>
-                  {item}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      ))}
-      {notes?.url && (
-        <a
-          className="inline-flex items-center gap-1 text-xs text-primary underline-offset-2 hover:underline"
-          href={notes.url}
-          onClick={event => {
-            event.preventDefault()
-            void window.hermesDesktop?.openExternal?.(event.currentTarget.href)
-          }}
-          rel="noreferrer"
-          target="_blank"
-        >
-          <ExternalLink className="size-3" />
-          {notes.kind === 'release' ? u.releaseNotes : t.settings.about.channel.allChanges}
-        </a>
-      )}
-    </div>
-  )
-}
+import { UpdatesOverlayIdleView } from './updates-overlay-idle'
+import { PortalUpdateApplying, updatesDialogClass } from './updates-portal-views'
 
 function overlayPhase(apply: UpdateApplyState): 'idle' | 'applying' | 'manual' | 'guiSkew' | 'error' {
   if (apply.stage === 'manual' || apply.stage === 'guiSkew') {
@@ -186,6 +72,170 @@ function overlayPhase(apply: UpdateApplyState): 'idle' | 'applying' | 'manual' |
   return apply.stage === 'error' ? 'error' : 'idle'
 }
 
+function canResetApplyOnClose(next: boolean, phase: string, stage: DesktopUpdateStage): boolean {
+  if (next || phase === 'applying') {
+    return false
+  }
+
+  return stage === 'error' || stage === 'restart' || stage === 'manual' || stage === 'guiSkew'
+}
+
+function OverlayApplyingPhase({
+  apply,
+  backendWait,
+  isBackend,
+  onCancelWait,
+  onClose,
+  onForceInstall,
+  statusMechanism
+}: {
+  apply: UpdateApplyState
+  backendWait: ReturnType<typeof $backendUpdateWait.get>
+  isBackend: boolean
+  onCancelWait: () => void
+  onClose: () => void
+  onForceInstall: () => void
+  statusMechanism?: UpdaterMechanismClient
+}) {
+  if (isBackend && backendWait.waitingForIdle) {
+    return (
+      <BackendUpdateWaitingView
+        onCancel={onCancelWait}
+        onContinueInBackground={onClose}
+        onForce={onForceInstall}
+        wait={backendWait}
+      />
+    )
+  }
+
+  return <ApplyingView apply={apply} isBackend={isBackend} statusMechanism={statusMechanism} />
+}
+
+interface OverlayBodyProps {
+  apply: UpdateApplyState
+  backendWait: ReturnType<typeof $backendUpdateWait.get>
+  behind: number
+  building: boolean
+  buildMessage?: string
+  checking: boolean
+  desktopVersion: DesktopVersionInfo | null
+  isBackend: boolean
+  onCancelWait: () => void
+  onCheck: () => void
+  onClose: () => void
+  onForceInstall: () => void
+  onInstall: () => void
+  phase: ReturnType<typeof overlayPhase>
+  status: DesktopUpdateStatus | null
+  target: UpdateTarget
+  updateAvailable: boolean
+}
+
+function OverlayBody({
+  apply,
+  backendWait,
+  behind,
+  building,
+  buildMessage,
+  checking,
+  desktopVersion,
+  isBackend,
+  onCancelWait,
+  onCheck,
+  onClose,
+  onForceInstall,
+  onInstall,
+  phase,
+  status,
+  target,
+  updateAvailable
+}: OverlayBodyProps) {
+  if (phase === 'applying') {
+    return (
+      <OverlayApplyingPhase
+        apply={apply}
+        backendWait={backendWait}
+        isBackend={isBackend}
+        onCancelWait={onCancelWait}
+        onClose={onClose}
+        onForceInstall={onForceInstall}
+        statusMechanism={status?.mechanism}
+      />
+    )
+  }
+
+  if (phase === 'manual') {
+    return <ManualView command={apply.command ?? null} isBackend={isBackend} message={apply.message} onDone={onClose} />
+  }
+
+  if (phase === 'guiSkew') {
+    return <GuiSkewView message={apply.message} onDone={onClose} />
+  }
+
+  if (phase === 'error') {
+    return (
+      <ErrorView
+        // One report per failure: switching target remounts the box.
+        key={target}
+        log={apply.log.map(entry => entry.message)}
+        message={apply.message}
+        onDismiss={onClose}
+        onRetry={onInstall}
+      />
+    )
+  }
+
+  if (!isBackend && status?.retirement?.state === 'discontinued') {
+    return (
+      <DiscontinuedNotice
+        onDismiss={() => {
+          dismissDiscontinuedNotice(status.retirement!)
+          onClose()
+        }}
+        retirement={status.retirement}
+      />
+    )
+  }
+
+  if (!isBackend && status?.retirement) {
+    return null
+  }
+
+  if (status && target === 'client-upstream') {
+    return <DesktopUpstreamTrackingView checking={checking} onCheckNow={onCheck} onDone={onClose} status={status} />
+  }
+
+  if (status && isBackend && status.managedSource) {
+    return (
+      <ManagedSourceUpdateView
+        building={building}
+        buildMessage={buildMessage}
+        checking={checking}
+        onBuildCandidate={onInstall}
+        onCheckNow={onCheck}
+        status={status}
+      />
+    )
+  }
+
+  return (
+    <UpdatesOverlayIdleView
+      backendWait={backendWait}
+      behind={behind}
+      checking={checking}
+      commits={status?.commits ?? []}
+      onForceInstall={isBackend ? onForceInstall : undefined}
+      onInstall={onInstall}
+      onLater={onClose}
+      onRetryCheck={onCheck}
+      status={status}
+      target={target === 'client-upstream' ? 'client' : target}
+      updateAvailable={updateAvailable}
+      version={desktopVersion}
+    />
+  )
+}
+
 export function UpdatesOverlay() {
   const open = useStore($updateOverlayOpen)
   const target = useStore($updateOverlayTarget)
@@ -197,6 +247,7 @@ export function UpdatesOverlay() {
   const backendStatus = useStore($backendUpdateStatus)
   const backendChecking = useStore($backendUpdateChecking)
   const backendApply = useStore($backendUpdateApply)
+  const backendWait = useStore($backendUpdateWait)
   const desktopVersion = useStore($desktopVersion)
 
   const isBackend = target === 'backend'
@@ -217,24 +268,44 @@ export function UpdatesOverlay() {
   const updateAvailable = status?.updateAvailable || behind > 0
 
   const phase = readOnlyUpstream ? 'idle' : overlayPhase(apply)
+  const portal = usePortalShell()
+
+  useEffect(() => {
+    if (open && isBackend && phase === 'idle' && !$backendUpdateWait.get().preflightLoading) {
+      void refreshBackendUpdatePreflight()
+    }
+  }, [isBackend, open, phase])
+
+  const canCloseApplying = isBackend
+  // The read-only upstream and managed-source views are status panels, never the redesign's install pitch.
+  const managedView = phase === 'idle' && (readOnlyUpstream || (isBackend && Boolean(status?.managedSource)))
+
+  const dialogClassName = managedView
+    ? 'max-w-sm'
+    : updatesDialogClass(portal, phase, status, updateAvailable, isBackend)
 
   const handleClose = (next: boolean) => {
-    if (phase === 'applying') {
+    if (phase === 'applying' && !canCloseApplying) {
       return
     }
 
     setUpdateOverlayOpen(next)
 
-    if (
-      !next &&
-      !readOnlyUpstream &&
-      (apply.stage === 'error' || apply.stage === 'restart' || apply.stage === 'manual' || apply.stage === 'guiSkew')
-    ) {
-      resetUpdateApplyState()
+    if (!readOnlyUpstream && canResetApplyOnClose(next, phase, apply.stage)) {
+      resetUpdateApplyState(target)
     }
   }
 
   const handleInstall = () => {
+    if (isBackend) {
+      void applyBackendUpdate({
+        owner: backendWait.preflightOwner ?? undefined,
+        ownerMode: backendWait.preflightOwnerMode
+      })
+
+      return
+    }
+
     void install()
   }
 
@@ -246,294 +317,52 @@ export function UpdatesOverlay() {
         : checkUpdates({ force: true }))
   }
 
+  const handleForceInstall = () => {
+    void forceBackendUpdate()
+  }
+
+  const handleCancelWait = () => {
+    void cancelBackendUpdate()
+  }
+
   return (
     <Dialog onOpenChange={handleClose} open={open}>
       {/* This dialog has no inputs, so Radix's default autofocus would land on
           the close button and trigger its tooltip immediately on open. */}
       <DialogContent
-        // Both managed update details and inline failure reports must stay
-        // reachable in short windows.
-        bodyClassName="overflow-y-auto p-0 gap-0"
-        className="max-w-sm"
+        // The error box grows (output, inline report notice), and so does a
+        // failed check's message: let the body scroll there so short windows
+        // still reach Upload and the end of the error. The read-only upstream
+        // details must stay reachable in short windows too.
+        bodyClassName={cn(
+          'p-0 gap-0',
+          phase !== 'error' && !isBackend && !readOnlyUpstream && !status?.error && 'overflow-hidden'
+        )}
+        className={dialogClassName}
         onOpenAutoFocus={preventCloseButtonAutoFocus}
-        showCloseButton={phase !== 'applying'}
+        showCloseButton={phase !== 'applying' || canCloseApplying}
       >
-        {phase === 'applying' && (
-          <ApplyingView apply={apply} isBackend={isBackend} statusMechanism={status?.mechanism} />
-        )}
-
-        {phase === 'manual' && (
-          <ManualView
-            command={apply.command ?? null}
-            isBackend={isBackend}
-            message={apply.message}
-            onDone={() => handleClose(false)}
-          />
-        )}
-
-        {phase === 'guiSkew' && <GuiSkewView message={apply.message} onDone={() => handleClose(false)} />}
-
-        {phase === 'error' ? (
-          <ErrorView
-            // One report per failure: switching target remounts the box.
-            key={target}
-            log={apply.log.map(entry => entry.message)}
-            message={apply.message}
-            onDismiss={() => handleClose(false)}
-            onRetry={handleInstall}
-          />
-        ) : null}
-
-        {phase === 'idle' && !isBackend && status?.retirement?.state === 'discontinued' && (
-          <DiscontinuedNotice
-            onDismiss={() => {
-              dismissDiscontinuedNotice(status.retirement!)
-              handleClose(false)
-            }}
-            retirement={status.retirement}
-          />
-        )}
-        {phase === 'idle' && (isBackend || !status?.retirement) && (
-          <IdleView
-            behind={behind}
-            building={isBackend && backendApply.applying}
-            buildMessage={isBackend ? backendApply.message : undefined}
-            checking={checking}
-            commits={status?.commits ?? []}
-            onCheckNow={handleCheckNow}
-            onInstall={handleInstall}
-            onLater={() => handleClose(false)}
-            onRetryCheck={handleCheckNow}
-            status={status}
-            target={target}
-            updateAvailable={updateAvailable}
-            version={desktopVersion}
-          />
-        )}
+        <OverlayBody
+          apply={apply}
+          backendWait={backendWait}
+          behind={behind}
+          building={isBackend && backendApply.applying}
+          buildMessage={isBackend ? backendApply.message : undefined}
+          checking={checking}
+          desktopVersion={desktopVersion}
+          isBackend={isBackend}
+          onCancelWait={handleCancelWait}
+          onCheck={handleCheckNow}
+          onClose={() => handleClose(false)}
+          onForceInstall={handleForceInstall}
+          onInstall={handleInstall}
+          phase={phase}
+          status={status}
+          target={target}
+          updateAvailable={updateAvailable}
+        />
       </DialogContent>
     </Dialog>
-  )
-}
-
-function SourceVersionDetails({
-  status,
-  version
-}: {
-  status: DesktopUpdateStatus
-  version: DesktopVersionInfo | null
-}) {
-  const { t } = useI18n()
-  // The channel is chosen in Settings (with its confirm step); here it is named, with a way there.
-  const changeChannel = (
-    <button
-      className="text-primary underline-offset-2 hover:underline"
-      onClick={() => {
-        setUpdateOverlayOpen(false)
-        window.location.hash = `#${SETTINGS_ROUTE}?${settingsSearchTargetQuery({ view: 'about', setting: SETTING_IDS.about.updates })}`
-      }}
-      type="button"
-    >
-      {t.settings.about.channel.change}
-    </button>
-  )
-
-  // Only where Settings shows a selector: a custom branch or an older runtime gets the label alone.
-  return version ? (
-    <VersionDetails channelAction={sourceUpdateChannel(status) ? changeChannel : undefined} version={version} />
-  ) : null
-}
-
-function IdleView({
-  behind,
-  checking,
-  commits,
-  building,
-  buildMessage,
-  onCheckNow,
-  onInstall,
-  onLater,
-  onRetryCheck,
-  status,
-  target,
-  updateAvailable,
-  version
-}: {
-  behind: number
-  checking: boolean
-  commits: readonly DesktopUpdateCommit[]
-  building: boolean
-  buildMessage?: string
-  onCheckNow: () => void
-  onInstall: () => void
-  onLater: () => void
-  onRetryCheck: () => void
-  status: DesktopUpdateStatus | null
-  target: UpdateTarget
-  updateAvailable: boolean
-  version: DesktopVersionInfo | null
-}) {
-  const { t } = useI18n()
-  const u = t.updates
-  const notes = useUpdateNotes(status, updateAvailable)
-
-  if (!status && checking) {
-    return (
-      <CenteredStatus
-        icon={<Loader className="size-12" label={u.checking} type="lemniscate-bloom" />}
-        title={u.checking}
-      />
-    )
-  }
-
-  if (!status) {
-    return (
-      <CenteredStatus
-        action={
-          <Button onClick={onRetryCheck} size="sm">
-            {u.tryAgain}
-          </Button>
-        }
-        icon={<ErrorIcon />}
-        title={u.checkFailedTitle}
-      />
-    )
-  }
-
-  if (target === 'client-upstream') {
-    return <DesktopUpstreamTrackingView checking={checking} onCheckNow={onCheckNow} onDone={onLater} status={status} />
-  }
-
-  if (target === 'backend' && status.managedSource) {
-    return (
-      <ManagedSourceUpdateView
-        building={building}
-        buildMessage={buildMessage}
-        checking={checking}
-        onBuildCandidate={onInstall}
-        onCheckNow={onCheckNow}
-        status={status}
-      />
-    )
-  }
-
-  const details = <SourceVersionDetails status={status} version={version} />
-
-  // App-installer check-unknown (OS checker unavailable): NOT "no updates"
-  // and NOT a generic error — the OS also installs updates automatically on
-  // restart (it re-reads the .appinstaller feed on every launch), so the
-  // honest view names that path. Only this mechanism gets it.
-  if (status.mechanism === 'app-installer' && status.error && !status.updateAvailable) {
-    return (
-      <div className="grid gap-4 px-6 pb-6 pt-1 pr-8">
-        <VersionHero
-          renderHeading={heading => (
-            <DialogTitle className="text-lg font-semibold tracking-tight">{heading}</DialogTitle>
-          )}
-          version={version}
-        />
-        <div className="flex flex-col items-center gap-2 text-center">
-          <AlertCircle className="size-6 text-muted-foreground" />
-          <p className="text-sm font-medium">{u.checkUnknownTitleAppInstaller}</p>
-          <p className="max-w-prose text-sm leading-5 text-muted-foreground">{u.checkUnknownBodyAppInstaller}</p>
-        </div>
-        <Button onClick={onRetryCheck} size="sm">
-          {u.tryAgain}
-        </Button>
-        {details}
-      </div>
-    )
-  }
-
-  // Everything that is NOT the install pitch — unsupported, check error, and
-  // already-latest — is exactly the About page's state: render the shared
-  // hero + status card so the two surfaces cannot drift. The card owns the
-  // check/retry actions (its "Check now" covers the old Try-again button).
-  if (!status.supported || status.error || !updateAvailable) {
-    return (
-      <div className="grid gap-4 px-6 pb-6 pt-1 pr-8">
-        <VersionHero
-          renderHeading={heading => (
-            <DialogTitle className="text-lg font-semibold tracking-tight">{heading}</DialogTitle>
-          )}
-          version={version}
-        />
-        <UpdateStatusCard target={target} version={version} />
-        <SyncStatusCard />
-        {details}
-      </div>
-    )
-  }
-
-  const groups = buildCommitChangelog(commits, {
-    labels: {
-      new: u.changeLogNew,
-      fixed: u.changeLogFixed,
-      faster: u.changeLogFaster,
-      improved: u.changeLogImproved,
-      other: u.changeLogOther
-    },
-    fallback: { label: u.changeLogFallbackLabel, item: u.changeLogFallbackItem }
-  })
-
-  // Notes are their own summary and link onward, so the commit count tail would mismatch them.
-  const shownItems = totalItems(groups)
-  const remaining = notes.items?.length ? 0 : Math.max(0, behind - shownItems)
-
-  // Name what's being updated. In remote mode the overlay acts on the connected
-  // backend, not the local client — say so. When there are no commit rows to
-  // show (e.g. pip/non-git backend), degrade to honest "no release notes" copy
-  // instead of generic filler. On a release-feed channel (stable), name the
-  // release tag instead of commit vocabulary.
-  // A stable release this checkout already contains is a move back, never "a new update".
-  const rollbackTag = rollbackRelease(status)
-  const channelCopy = t.settings.about.channel
-
-  const { title, body } = rollbackTag
-    ? { title: channelCopy.rollbackTitle(rollbackTag), body: channelCopy.rollbackBody(rollbackTag) }
-    : resolveUpdateCopy({
-        target,
-        shownItems,
-        channel: status?.channel === 'stable' ? 'stable' : 'main',
-        latestTag: updateReleaseTag(status),
-        mechanism: status?.mechanism,
-        copy: u
-      })
-
-  const handleCopyFullLog = () => formatFullChangelogText(commits, behind, status.branch)
-
-  return (
-    <div className="grid gap-5 px-6 pb-6 pt-7 pr-8">
-      <div className="flex flex-col items-center gap-3 text-center">
-        <BrandMark className="size-16" />
-
-        <DialogTitle className="text-center text-xl">{title}</DialogTitle>
-        <DialogDescription className="text-center text-sm">{body}</DialogDescription>
-      </div>
-
-      <UpdateChangeList
-        commitGroups={groups}
-        copyText={commits.length > 0 ? handleCopyFullLog : undefined}
-        notes={notes}
-        rollback={Boolean(rollbackTag)}
-      />
-
-      <div className="grid gap-2">
-        {usesCodexUpdates(status) ? (
-          <CodexUpdateHandoff status={status} />
-        ) : (
-          <Button className="font-semibold" onClick={onInstall} size="lg">
-            {rollbackTag ? channelCopy.rollbackAction(rollbackTag) : u.updateNow}
-          </Button>
-        )}
-        <Button className="font-medium" onClick={onLater} type="button" variant="text">
-          {u.maybeLater}
-        </Button>
-      </div>
-
-      {remaining > 0 && <p className="text-center text-xs text-muted-foreground">{u.moreChanges(remaining)}</p>}
-
-      <SyncStatusCard />
-    </div>
   )
 }
 
@@ -595,16 +424,18 @@ export function DesktopUpstreamTrackingView({
 
   if (!source) {
     return (
-      <CenteredStatus
-        action={
+      <div className="grid gap-4 px-6 pb-6 pt-8 pr-8">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <ErrorIcon />
+          <DialogTitle className="text-center text-lg">{u.desktopUpstreamError}</DialogTitle>
+          <DialogDescription className="text-center text-sm">{u.desktopUpstreamUnavailable}</DialogDescription>
+        </div>
+        <div className="flex justify-center">
           <Button disabled={checking} onClick={onCheckNow} size="sm">
             {u.tryAgain}
           </Button>
-        }
-        body={u.desktopUpstreamUnavailable}
-        icon={<ErrorIcon />}
-        title={u.desktopUpstreamError}
-      />
+        </div>
+      </div>
     )
   }
 
@@ -638,16 +469,16 @@ export function DesktopUpstreamTrackingView({
       <div className="rounded-md border border-border/70 bg-muted/25 px-4 py-3">
         <div className="flex items-start gap-2">
           {degraded ? (
-            <AlertCircle className="mt-0.5 size-4 shrink-0 text-amber-500" />
+            <AlertCircle className="mt-0.5 size-4 shrink-0 text-ds-warning" />
           ) : (
-            <Check className="mt-0.5 size-4 shrink-0 text-emerald-500" />
+            <Check className="mt-0.5 size-4 shrink-0 text-ds-success" />
           )}
           <div className="min-w-0">
             <p className="text-sm font-medium">
               {!degraded && (source.behind ?? 0) > 0 ? u.managedCommitsBehind(source.behind!) : stateCopy}
             </p>
             {source.message ? <p className="mt-1 text-xs text-muted-foreground">{source.message}</p> : null}
-            {source.identityDirty ? <p className="mt-1 text-xs text-amber-600">{u.desktopUpstreamDirty}</p> : null}
+            {source.identityDirty ? <p className="mt-1 text-xs text-ds-warning">{u.desktopUpstreamDirty}</p> : null}
           </div>
         </div>
       </div>
@@ -741,9 +572,9 @@ export function ManagedSourceUpdateView({
       <div className="rounded-md border border-border/70 bg-muted/25 px-4 py-3">
         <div className="flex items-start gap-2">
           {source.stale || source.availability !== 'ready' ? (
-            <AlertCircle className="mt-0.5 size-4 shrink-0 text-amber-500" />
+            <AlertCircle className="mt-0.5 size-4 shrink-0 text-ds-warning" />
           ) : (
-            <Check className="mt-0.5 size-4 shrink-0 text-emerald-500" />
+            <Check className="mt-0.5 size-4 shrink-0 text-ds-success" />
           )}
           <div className="min-w-0">
             <p className="text-sm font-medium">{availabilityCopy}</p>
@@ -794,7 +625,7 @@ export function ManagedSourceUpdateView({
           <ul className="mt-2 grid gap-1.5 text-xs">
             {source.blockers.map(blocker => (
               <li className="flex items-start gap-2" key={blocker}>
-                <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+                <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-ds-warning" />
                 <span>{blocker}</span>
               </li>
             ))}
@@ -934,7 +765,7 @@ function GuiSkewView({ message, onDone }: { message?: string; onDone: () => void
   return (
     <div className="grid gap-5 px-6 pb-6 pt-7 pr-8">
       <div className="flex flex-col items-center gap-3 text-center">
-        <AlertCircle className="size-8 text-amber-500" />
+        <AlertCircle className="size-8 text-ds-warning" />
 
         <DialogTitle className="text-center text-xl">{u.guiSkewTitle}</DialogTitle>
         <DialogDescription className="max-w-prose text-center text-sm leading-5 text-muted-foreground">
@@ -960,6 +791,7 @@ function ApplyingView({
 }) {
   const { t } = useI18n()
   const u = t.updates
+  const portal = usePortalShell()
   const label = u.stages[apply.stage as DesktopUpdateStage] ?? u.stages.idle
   const isWindowsPackage = statusMechanism === 'app-installer' || statusMechanism === 'microsoft-store'
 
@@ -972,6 +804,10 @@ function ApplyingView({
     typeof apply.percent === 'number' && Number.isFinite(apply.percent)
       ? Math.max(2, Math.min(100, Math.round(apply.percent)))
       : null
+
+  if (portal) {
+    return <PortalUpdateApplying apply={apply} body={body} closeNote={u.applyingClose} label={u.stages.update} />
+  }
 
   return (
     <div className="grid gap-5 px-6 pb-6 pt-7">
@@ -1040,30 +876,5 @@ function ErrorView({
       </Button>
       <UpdateErrorReport log={log} message={message || u.errorBody} />
     </ErrorState>
-  )
-}
-
-function CenteredStatus({
-  action,
-  body,
-  icon,
-  title
-}: {
-  action?: React.ReactNode
-  body?: string
-  icon: React.ReactNode
-  title: string
-}) {
-  return (
-    <div className="grid gap-4 px-6 pb-6 pt-8 pr-8">
-      <div className="flex flex-col items-center gap-3 text-center">
-        {icon}
-
-        <DialogTitle className="text-center text-lg">{title}</DialogTitle>
-        {body && <DialogDescription className="text-center text-sm">{body}</DialogDescription>}
-      </div>
-
-      {action && <div className="flex justify-center">{action}</div>}
-    </div>
   )
 }

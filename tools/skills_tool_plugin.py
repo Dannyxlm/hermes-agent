@@ -65,7 +65,10 @@ def _safe_frontmatter(path: Path | None = None, *, content: str | None = None) -
             _FRONTMATTER_MEMO[str(path)] = (key, parsed)
             return dict(parsed)
     with suppress(Exception):
-        return _st._parse_frontmatter(_read_skill_text(path) if content is None else content)[0]
+        text = content if content is not None else (_read_skill_text(path) if path is not None else None)
+        if text is None:
+            return {}
+        return _st._parse_frontmatter(text)[0]
     return {}
 
 

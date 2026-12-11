@@ -1,5 +1,7 @@
-"""Gateway housekeeping chores that keep the data disk healthy: checkpoint-store pruning, stale media-cache
-cleanup, the scratch-prune cadence and the home-channel prompt for the low-disk auto-prune decision (see ``hermes_cli/prune_advisor.py``).
+"""Gateway housekeeping chores that keep the data disk healthy: checkpoint-store pruning, stale
+media-cache, expired-paste and idle-scratch cleanup, settled-result compaction and state_meta TTL
+pruning in state.db, plus the home-channel prompt for the low-disk auto-prune decision (see
+``hermes_cli/prune_advisor.py``).
 
 A headless gateway on a small VPS is where a disk fills up, and its owner may never open the CLI,
 so the question goes to each served profile's home channel; Desktop and Ink TUI viewers of local
@@ -113,25 +115,50 @@ def housekeeping_state_meta_ttl_prune() -> None:
                 )
 
 
-def housekeeping_disk_tick(runner, loop) -> None:
-    """Every-tick disk chores: the low-disk prompt, scratch prune, and rate-limited state_meta TTL prune."""
-    from gateway.run import _housekeeping_chore
+def housekeeping_paste_sweep() -> None:
+    """Sweep paste files past their expiry; the retention rule stays in ``hermes_cli.debug``."""
+    from hermes_cli.debug import _sweep_expired_pastes
+    deleted, remaining = _sweep_expired_pastes()
+    if deleted:
+        logger.info("Paste sweep: deleted %d expired paste(s), %d pending", deleted, remaining)
 
-    _housekeeping_chore("Auto-prune low-disk prompt", maybe_post_auto_prune_prompt, runner, loop)
-    _housekeeping_chore("Scratch prune tick", housekeeping_scratch_prune, runner)
-    _housekeeping_chore("state_meta TTL prune", housekeeping_state_meta_ttl_prune)
+
+def housekeeping_settled_results() -> None:
+    """Compact one bounded batch of aged settled results per store this process holds open; a read and no write
+    when nothing is due."""
+    from gateway.run import _housekeeping_chore
+    from persistence_assembly import live_stores
+    with live_stores() as stores:
+        for store in stores:
+            _housekeeping_chore("Settled result compaction", store.maintenance.compact_settled_results)
 
 
 def housekeeping_scratch_prune(runner) -> None:
-    """Start each served home's scratch prune when its shared stamp says one is due. A process
-    prunes once at boot, and a gateway can run for days with no other Hermes process starting,
-    so without this tick a finished lane's 13 GB database copy waited for whatever started next."""
-    from hermes_constants import get_routing_process_hermes_home, get_scratch_dir, maybe_prune_scratch_dir
+    """Hourly idle-scratch prune for every home this gateway serves.
 
-    homes = {Path(get_routing_process_hermes_home())}
-    homes.update(Path(home) for home in (getattr(runner, "_served_profile_homes", None) or {}).values())
-    for home in sorted(homes):
-        maybe_prune_scratch_dir(get_scratch_dir(home, prune=False))
+    A process asks once per scratch root at boot, and a served profile's root is only reached
+    when one of its turns resolves the scratch dir, so a gateway that stays up for days pruned
+    each root at most once and most of them never. Every tick re-asks the stamped hour
+    (``prune_scratch_dir_if_due``: one ``stat`` per root, the pass itself in a detached child)
+    for the launch home and each served profile home, by path: this thread carries no profile
+    scope, so a home resolved here would be the launch profile's for every profile.
+
+    Only a scratch folder the home already has is asked about. Creating one here would put a
+    folder, a stamp and a child process into every served home on the gateway's first tick, and
+    on Windows a running pass holds a file in the home, which makes a rename or delete of that
+    profile fail for as long as the pass lasts.
+    """
+    from gateway.run import _multiplex_profile_homes
+    from hermes_constants import get_routing_process_hermes_home, prune_scratch_dir_if_due
+
+    homes = [get_routing_process_hermes_home()]
+    config = getattr(runner, "config", None)
+    if getattr(config, "multiplex_profiles", False):
+        homes += [Path(home) for _name, home in _multiplex_profile_homes(config)]
+    for home in dict.fromkeys(homes):
+        scratch = home / "cache" / "scratch"
+        if scratch.is_dir() and prune_scratch_dir_if_due(scratch, running_service=True):
+            logger.info("Scratch prune: started the idle pass for %s", home)
 
 
 def maybe_post_auto_prune_prompt(runner, loop) -> None:
