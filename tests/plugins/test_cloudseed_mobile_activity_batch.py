@@ -25,16 +25,19 @@ def read_batch(c, *ids, profile='default'):
 
 
 def test_batch_discovers_scoped_workers_and_clears_after_last_exit(client, workers):
-    from tools.process_registry import ProcessRegistry
-    from tools.delegate_tool_child_run import _register_child
+    from terminal_backends.process_registry import ProcessRegistry
+    from agent.subagents.child_run import _register_child
     from tui_gateway.side_task_activity import registry
     c, home = client
     delegates, processes = workers
-    parent = SimpleNamespace(session_id='root')
-    child = SimpleNamespace(_subagent_id='child', session_id='child-session')
+    # Real delegates carry their owner's store: upstream derives the roster's owner_profile_home from it
+    # and never from the ambient home.
+    store = SimpleNamespace(db_path=home / 'state.db')
+    parent = SimpleNamespace(session_id='root', _session_db=store)
+    child = SimpleNamespace(_subagent_id='child', session_id='child-session', _session_db=store)
     _register_child(child, parent, 'private goal', owner_session_id=None,
                     owner_transport=None, owner_session_record=None)
-    grandchild = SimpleNamespace(_subagent_id='grandchild', session_id='grandchild-session')
+    grandchild = SimpleNamespace(_subagent_id='grandchild', session_id='grandchild-session', _session_db=store)
     _register_child(grandchild, child, 'nested private goal', owner_session_id=None,
                     owner_transport=None, owner_session_record=None)
     proc = ProcessRegistry._new_session('private command', 'grandchild', 'grandchild',
@@ -65,7 +68,7 @@ def test_batch_discovers_scoped_workers_and_clears_after_last_exit(client, worke
 def test_batch_cloned_ids_and_compression_do_not_cross_profiles_or_branches(client, workers):
     import sqlite3
     from gateway.session_context import scoped_current_session_id
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     c, home = client
     delegates, processes = workers
@@ -102,7 +105,7 @@ def test_batch_cloned_ids_and_compression_do_not_cross_profiles_or_branches(clie
 @pytest.mark.parametrize('durable_id', ['stored-id', ''])
 def test_gateway_process_requires_durable_conversation_not_routing_key(client, workers, durable_id):
     from gateway.session_context import scoped_current_session_id
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     c, home = client
     _, processes = workers
     route = 'agent:main:telegram:dm:fixture'
@@ -116,7 +119,7 @@ def test_gateway_process_requires_durable_conversation_not_routing_key(client, w
 
 
 def test_old_unknown_provenance_cannot_authorize_empty_worker_evidence(client, workers):
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
     c, _home = client
     delegates, processes = workers
     delegates._active_subagents['old'] = {'subagent_id': 'old', 'status': 'running',

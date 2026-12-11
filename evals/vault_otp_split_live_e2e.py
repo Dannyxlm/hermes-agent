@@ -97,7 +97,7 @@ def main() -> int:
     site = f"http://127.0.0.1:{port}"  # the CRM stand-in
     elsewhere = f"http://localhost:{port}"  # another origin: the unrelated pinned tab
 
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     try:
         _exec("new_tab('about:blank')")
         out = _exec(f"new_tab({site + '/verify'!r}); wait_for_load(); print(current_tab()['targetId'])")
@@ -137,7 +137,7 @@ def main() -> int:
         return 0
     finally:
         SUPERVISOR_REGISTRY.stop_all()
-        from tools.browser_session_lifecycle import cleanup_all_browsers
+        from browser.session_lifecycle import cleanup_all_browsers
         cleanup_all_browsers()
         srv.shutdown()
 

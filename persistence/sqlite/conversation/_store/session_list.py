@@ -34,8 +34,10 @@ def hydrate_listing_rows(db, selected, compact_rows):
     return result
 
 
-def project_compression_tips(db, sessions: list[dict[str, Any]], compact_rows: bool,
-                             selection_only: bool = False) -> list[dict[str, Any]]:
+def project_compression_tips(
+    db, sessions: list[dict[str, Any]], compact_rows: bool, selection_only: bool = False, *,
+    include_preview: bool = True,
+) -> list[dict[str, Any]]:
     """Replace each compression root's surfaced fields with its live tip's (root ``started_at`` kept
     for stable ordering), one batched query. ``_lineage_ids`` carries every chain id (a tile may
     hold a MIDDLE segment's id)."""
@@ -54,6 +56,7 @@ def project_compression_tips(db, sessions: list[dict[str, Any]], compact_rows: b
         tip_rows = (
             _get_session_rich_rows_batch(db,
                 {chain[-1] for chain in chain_by_root.values()}, compact_rows=compact_rows,
+                include_preview=include_preview,
             ) if chain_by_root else {}
     )
     # An untitled tip inherits the nearest titled segment's name, not only the root's: a lineage

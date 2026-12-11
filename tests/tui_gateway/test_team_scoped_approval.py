@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import approval
-from tools.approval_gateway_wait import _ApprovalEntry
+from approval import gate as approval
+from approval.gateway_wait import _ApprovalEntry
 from tui_gateway import server, server_requests as sr
 from tui_gateway.hosted_room_server_rpc import HostedRoomServerRPC
 from tui_gateway.hosted_room_service import HostedRoomService

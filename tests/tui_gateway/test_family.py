@@ -1,7 +1,7 @@
 """Legacy Family dispatcher parity, capability and transport ownership."""
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB  # raw launch rows need the holder's _conn
 from tests.test_hermes_family import LAUNCH_DDL, launch
 from tests.tui_gateway.test_methods_mobile import rpc
 
@@ -84,7 +84,7 @@ def test_legacy_idle_viewer_does_not_erase_resident_work(family_home, monkeypatc
     agent = SimpleNamespace(session_id="ops-root", _session_db=SimpleNamespace(db_path=family_home / "profiles" / "ops" / "state.db"))
     registry = SimpleNamespace(_active_subagents_lock=threading.Lock(),
         _active_subagents={"thread": {"agent": agent, "status": "running"}})
-    monkeypatch.setitem(sys.modules, "tools.delegate_tool_registry", registry)
+    monkeypatch.setitem(sys.modules, "agent.subagents.registry", registry)
     server._sessions["ops"]["agent_running"] = False
     result = rpc("session.family", profile="default", session_id="root")["result"]
     thread = next(n for n in result["nodes"] if n["session_id"] == "ops-root")

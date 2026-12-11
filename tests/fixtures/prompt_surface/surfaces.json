@@ -188,8 +188,8 @@
   "desktop.claude": {
     "prompt_tokens": {
       "context": 0,
-      "stable": 1495,
-      "volatile": 1296
+      "stable": 1552,
+      "volatile": 1269
     },
     "tool_tokens": 10180,
     "tools": [

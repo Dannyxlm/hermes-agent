@@ -63,7 +63,7 @@ def test_unavailable_live_profile_is_reported(family_home, monkeypatch):
 
 @pytest.mark.parametrize("requested", ["root", "tip"])
 def test_legacy_compressed_root_keeps_family_and_transport_ownership(family_home, requested):
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB  # raw launch rows need the holder's _conn
     from tui_gateway import server
     from tests.test_hermes_family import launch
     with SessionDB(db_path=family_home / "state.db") as db:

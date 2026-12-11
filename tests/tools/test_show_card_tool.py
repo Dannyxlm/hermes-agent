@@ -40,7 +40,7 @@ def test_flag_off_by_default_hides_the_tool():
 
 
 def test_flag_on_offers_it_only_to_sessions_that_name_the_toolset(cards_on):
-    from toolsets import resolve_toolset, session_disabled_toolsets
+    from tools.toolsets import resolve_toolset, session_disabled_toolsets
     assert _offered(["cards"])
     assert not _offered(None)  # "every toolset" never includes it: the app's capability folds it in
     assert "show_card" not in resolve_toolset("all")
@@ -51,7 +51,7 @@ def test_flag_on_offers_it_only_to_sessions_that_name_the_toolset(cards_on):
 
 
 def test_subagents_never_get_it():
-    from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS
+    from agent.subagents.toolsets import DELEGATE_BLOCKED_TOOLS
     assert "show_card" in DELEGATE_BLOCKED_TOOLS
 
 

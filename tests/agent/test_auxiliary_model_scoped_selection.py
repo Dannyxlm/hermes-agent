@@ -91,7 +91,7 @@ def test_unmatched_rotation_and_child_lease_obey_requested_model(auth_store):
                                       failure_reason="model_entitlement", model="gpt-6-luna")
     assert pool.mark_exhausted_and_rotate(status_code=401, api_key_hint="unmatched-fixture",
                                           model="gpt-6-luna") is None
-    from tools.delegate_tool_child_run import _lease_child_credential
+    from agent.subagents.child_run import _lease_child_credential
     bound = []
     child = SimpleNamespace(_credential_pool=pool, model="gpt-6-luna", provider="openai-codex",
                             base_url="https://chatgpt.com/backend-api/codex", _swap_credential=bound.append)

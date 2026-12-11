@@ -50,7 +50,7 @@ def test_auxiliary_uses_the_requested_models_account(incident_pool, monkeypatch,
     from agent import anthropic_adapter, auxiliary_client
 
     # Only the external SDK boundary is replaced; pool loading, resolution and wrapping are real.
-    monkeypatch.setattr(anthropic_adapter, "build_anthropic_client", lambda *_args: object())
+    monkeypatch.setattr(anthropic_adapter, "build_anthropic_client", lambda *_args, **_kwargs: object())
     client, resolved = auxiliary_client.resolve_provider_client("anthropic", model=model)
     assert resolved == model
     assert client is not None
@@ -64,7 +64,7 @@ def test_auxiliary_legacy_fallback_keeps_the_requested_model(incident_pool, monk
     # fixture token is known to that resolver's pool and benched only for Fable.
     monkeypatch.setenv("ANTHROPIC_TOKEN", "fixture-account-0")
     monkeypatch.setattr(auxiliary_client, "_select_pool_entry", lambda *_args, **_kwargs: (False, None))
-    monkeypatch.setattr(anthropic_adapter, "build_anthropic_client", lambda *_args: object())
+    monkeypatch.setattr(anthropic_adapter, "build_anthropic_client", lambda *_args, **_kwargs: object())
     client, resolved = auxiliary_client.resolve_provider_client("anthropic", model=OPUS)
     assert resolved == OPUS
     assert client is not None

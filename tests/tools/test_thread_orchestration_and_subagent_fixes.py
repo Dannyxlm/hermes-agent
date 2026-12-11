@@ -172,7 +172,7 @@ def test_thread_wake_skips_uninitialized_profile_store_without_work_launches(tmp
 def test_output_schema_skips_failed_api_turn_but_retries_max_iterations_handoff():
     """API failures (failed=True / error set) skip the output_schema retry turn, while a
     non-failed max-iterations handoff (completed=False, failed=False) still gets one retry."""
-    from tools.delegate_tool_child_run import _validate_child_output_schema
+    from agent.subagents.child_run import _validate_child_output_schema
 
     schema = {"type": "object", "required": ["verdict"]}
 
@@ -233,12 +233,12 @@ def test_canonical_resume_omit_info_skips_snapshot_info_and_hooks():
         route=None,
         event_stream=MagicMock(),
     )
-    db = MagicMock()
-    db.get_session.return_value = None
+    persistence = MagicMock()
+    persistence.sessions.get.return_value = None
     authority = SimpleNamespace(
         profile_id="/tmp/fake-home",
         instance_id="inst-1",
-        db=db,
+        persistence=persistence,
         runner=MagicMock(),
         sessions={"sess-1": live},
         events={},
@@ -294,32 +294,31 @@ def test_resume_lightweight_falls_back_against_older_owner():
 def test_thread_wake_deliver_scans_threads_of_once(tmp_path, monkeypatch):
     """deliver() fetches threads_of once and shares the launch list between wake_state and _still_working."""
     from gateway import thread_wake
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
     from tools import thread_state as ts
 
     home = tmp_path / "home"
     home.mkdir()
-    db = SessionDB(db_path=home / "state.db")
+    with open_persistence(profile_scope(home=home)) as store:  # the real schema, through the storage interface
+        seed_session(store, "lead-1", "local")
+        seed_session(store, "child-1", "local")
+    db = sqlite3.connect(home / "state.db")
     now = 1_800_000_000.0
-    db._conn.execute(
-        "INSERT INTO sessions (id, source, started_at, last_activity_at, archived, title) VALUES (?, 'local', ?, ?, 0, ?)",
-        ("lead-1", now - 100, now - 50, "Lead"),
-    )
-    db._conn.execute(
-        "INSERT INTO sessions (id, source, started_at, last_activity_at, archived, title) VALUES (?, 'local', ?, ?, 0, ?)",
-        ("child-1", now - 100, now - 10, "Child"),
-    )
-    db._conn.execute(
+    for sid, last_activity_at, title in (("lead-1", now - 50, "Lead"), ("child-1", now - 10, "Child")):
+        db.execute("UPDATE sessions SET started_at=?, last_activity_at=?, archived=0, title=? WHERE id=?",
+                   (now - 100, last_activity_at, title, sid))
+    db.execute(
         "INSERT INTO work_launches (launch_id, kind, child_profile, child_session_id, launcher_profile, launcher_session_id, title, created_at) "
         "VALUES ('thread:1', 'thread', 'default', 'child-1', 'default', 'lead-1', 'Child', ?)",
         (now - 90,),
     )
-    db._conn.execute(
+    db.execute(
         "INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json, "
         "payload_json, payload_digest, intent, status, outcome, owner_epoch, generation) "
         "VALUES ('adm-1', 'thread-1', 'uid:1000', 'child-1', '[]', '{}', 'd', 'queue', 'terminal', 'completed', 1, 1)"
     )
-    db._conn.commit()
+    db.commit()
     db.close()
 
     monkeypatch.setattr(ts, "homes", lambda: {"default": home})

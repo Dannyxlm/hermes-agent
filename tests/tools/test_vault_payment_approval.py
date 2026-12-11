@@ -9,11 +9,11 @@ from unittest.mock import patch
 
 import pytest
 
-import tools.approval as approval_module
+import approval.gate as approval_module
 from agent.vault_backends.base import LoginBackend
-from tools import approval_context
-from tools.approval import clear_session
-from tools.approval_context import set_current_session_key
+from approval import context as approval_context
+from approval.gate import clear_session
+from approval.context import set_current_session_key
 
 _CARD = {"card_number": "4111111111114821", "exp_month": "07", "exp_year": "2029", "cvc": "321",
          "cardholder_name": "Test Holder"}
@@ -73,6 +73,8 @@ def _run(consent, *, summary=_SUMMARY, backend=None, limits=None, href="https://
         return {"success": True, "result": json.dumps(_CONTROLS)}
 
     def fake_eval_secret(task_id, expression):
+        if "landed" in expression:  # build_fill_verify_js reads the controls back: every value stayed
+            return {"success": True, "result": json.dumps({"landed": 3, "reverted": 0, "missing": []})}
         secret_exprs.append(expression)
         return {"success": True, "result": json.dumps({"filled": 3})}
 
@@ -82,7 +84,7 @@ def _run(consent, *, summary=_SUMMARY, backend=None, limits=None, href="https://
              patch.object(browser_vault_tool, "_eval_js", side_effect=fake_eval), \
              patch.object(browser_vault_tool, "_eval_js_secret", side_effect=fake_eval_secret), \
              patch.object(browser_vault_tool, "_payment_limits_config", return_value=limits or {}), \
-             patch("tools.approval_prompt.request_elicitation_consent", side_effect=consent):
+             patch("approval.prompt.request_elicitation_consent", side_effect=consent):
             raw = browser_vault_tool.browser_vault_fill("op:crd")
     finally:
         redact.clear_vault_redaction_values()
@@ -240,7 +242,7 @@ def gateway_session(monkeypatch, tmp_path):
 
 
 def _payment_consent(**kw):
-    from tools.approval_prompt import request_elicitation_consent
+    from approval.prompt import request_elicitation_consent
     return request_elicitation_consent(
         "Pay $32.77 at https://checkout.harbortype.com with Expense Card ••4821", "Approve $32.77?",
         surface="vault-payment", title="Approve $32.77 at checkout.harbortype.com?",

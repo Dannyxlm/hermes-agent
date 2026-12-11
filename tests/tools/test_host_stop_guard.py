@@ -1,3 +1,4 @@
+# ruff: noqa: S604
 """Accident guard: every signal target is a process spawned by this test tree."""
 
 import json
@@ -15,9 +16,9 @@ import pytest
 _HOST = r'''
 import json, logging, os, signal, sys
 logging.basicConfig(level=logging.INFO)
-logging.getLogger("tools.environments.host_stop_guard").setLevel(logging.DEBUG)
-from tools.environments.local import LocalEnvironment
-import tools.process_registry as registry_module
+logging.getLogger("terminal_backends.host_stop_guard").setLevel(logging.DEBUG)
+from terminal_backends.local import LocalEnvironment
+import terminal_backends.process_registry as registry_module
 registry_module._SYSTEMD_SCOPE_AVAILABLE = False
 
 def stop(sig, frame):
@@ -156,7 +157,7 @@ def test_external_stop_still_runs_existing_callback(tmp_path, sig):
 @pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("error", [OSError, TimeoutError, ImportError])
 def test_discovery_errors_fail_open(monkeypatch, error):
-    from tools.environments import host_stop_guard
+    from terminal_backends import host_stop_guard
 
     def unavailable():
         raise error("process inspection unavailable")
@@ -167,7 +168,7 @@ def test_discovery_errors_fail_open(monkeypatch, error):
 
 
 def test_no_kill_command_never_inspects_processes(monkeypatch):
-    from tools.environments import host_stop_guard
+    from terminal_backends import host_stop_guard
 
     def unexpected():
         pytest.fail("ordinary commands must not pay for process inspection")
@@ -199,7 +200,7 @@ def test_explicit_binary_bypass_is_fail_open(tmp_path):
 
 @pytest.mark.platforms("linux", "macos")
 def test_unsupported_shell_is_untouched():
-    from tools.environments.host_stop_guard import guard_shell_command
+    from terminal_backends.host_stop_guard import guard_shell_command
 
     command = "kill -0 $$"
     assert guard_shell_command(command, shell="/bin/zsh") == command
@@ -208,7 +209,7 @@ def test_unsupported_shell_is_untouched():
 
 def _dry_run(arguments, targets, preamble=""):
     """Run the guard with `builtin` shadowed, so a call the guard lets through prints PASS and signals nothing."""
-    from tools.environments import host_stop_guard
+    from terminal_backends import host_stop_guard
 
     shadow = "builtin() { printf 'PASS\\n'; }\n"
     with pytest.MonkeyPatch.context() as patch:
@@ -249,7 +250,7 @@ def test_an_alias_named_kill_does_not_break_the_command():
 
 def test_protected_targets_include_the_parent_and_survive_one_lookup_failure(monkeypatch):
     """The compute-host shape needs ancestors: the tool shell's parent is not the service's main process."""
-    from tools.environments import host_stop_guard
+    from terminal_backends import host_stop_guard
 
     targets = host_stop_guard._protected_targets()
     assert {os.getpid(), os.getppid(), -os.getpgid(os.getppid()), -1} <= targets
@@ -261,14 +262,14 @@ def test_protected_targets_include_the_parent_and_survive_one_lookup_failure(mon
 
 @pytest.mark.parametrize("command", ["cd /home/u/skills && ls", "pkill -f nothing-here", "echo skillful", "killall nothing-here"])
 def test_only_the_word_kill_switches_the_guard_on(monkeypatch, command):
-    from tools.environments import host_stop_guard
+    from terminal_backends import host_stop_guard
 
     monkeypatch.setattr(host_stop_guard, "_protected_targets", lambda: pytest.fail("inspected processes"))
     assert host_stop_guard.guard_shell_command(command, shell="/bin/bash") == command
 
 
 def test_a_command_near_the_argument_limit_is_left_alone(monkeypatch):
-    from tools.environments import host_stop_guard
+    from terminal_backends import host_stop_guard
 
     monkeypatch.setattr(host_stop_guard, "_protected_targets", lambda: {-1, _FAKE_HOST})
     command = "kill -0 $$ #" + "x" * 130000
@@ -286,7 +287,7 @@ def test_a_command_near_the_argument_limit_is_left_alone(monkeypatch):
 @pytest.mark.platforms("linux", "macos")
 def test_the_session_bootstrap_is_not_guarded(tmp_path, monkeypatch):
     """A guarded login bootstrap would save the function and that moment's PIDs into the session snapshot."""
-    from tools.environments import local
+    from terminal_backends import local
 
     env = local.LocalEnvironment(cwd=str(tmp_path), persistent=False)
     seen = []

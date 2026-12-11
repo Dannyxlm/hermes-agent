@@ -2,7 +2,8 @@
 
 import pytest
 
-from hermes_state import SessionDB
+# Raw SQL for a watermark no storage verb writes (the retired ``hermes_state.SessionDB._conn``).
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tests.tui_gateway.test_inbox_summaries import inbox, row
 from tests.tui_gateway.test_methods_mobile import mobile_home, peer, rpc
 from tui_gateway import server

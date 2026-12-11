@@ -6,8 +6,9 @@ import httpx
 import pytest
 from mcp.shared.auth import OAuthToken
 
-from tools import mcp_oauth
-from tools.mcp_oauth_manager import MCPOAuthManager
+from tools.mcp.auth import coordinator as mcp_oauth_manager
+from tools.mcp.auth import flows as mcp_oauth
+from tools.mcp.auth.coordinator import MCPOAuthManager
 
 
 @pytest.fixture
@@ -15,6 +16,7 @@ def provider(tmp_path, monkeypatch):
     # Upstream v0.23.2 deleted the unreached build_oauth_auth path (dd478aa3f3); the manager is the live one.
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(mcp_oauth, "_is_interactive", lambda: True)
+    monkeypatch.setattr(mcp_oauth_manager, "_is_interactive", lambda: True)
     result = MCPOAuthManager().get_or_build_provider(
         "sample-server", "https://mcp.example.com", {}
     )

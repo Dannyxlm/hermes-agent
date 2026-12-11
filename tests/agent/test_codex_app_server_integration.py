@@ -21,6 +21,18 @@ import run_agent
 from agent.transports.codex_app_server_session import CodexAppServerSession, TurnResult
 
 
+@pytest.fixture(autouse=True)
+def _pinned_workspace_snapshot(monkeypatch):
+    """Pin the workspace snapshot: every AIAgent prompt build here would otherwise shell out to live
+    ``git status``/``git log`` against the checkout the suite runs from (seconds per build on a large or
+    mid-merge tree, far more under a loaded parallel run). Nothing here asserts the workspace block;
+    its contract is covered by ``test_coding_context``."""
+    monkeypatch.setattr(
+        "agent.coding_context.build_coding_workspace_block",
+        lambda cwd=None: "Workspace (snapshot at session start):\n- Root: /pinned",
+    )
+
+
 @pytest.fixture
 def fake_session(monkeypatch):
     """Replace CodexAppServerSession with a stub that returns a fixed

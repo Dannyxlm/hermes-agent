@@ -272,9 +272,9 @@ def test_thread_status_reads_the_ledger(home):
 
 def test_threads_toolset_is_local_only_and_opt_in():
     from hermes_cli.tools_config import CONFIGURABLE_TOOLSETS
-    from toolsets import TOOLSETS, TOOLSET_SESSION_PLATFORMS, resolve_toolset, session_platform_tool_drops
-    from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS
-    from tools.tool_search import is_deferrable_tool_name
+    from tools.toolsets import TOOLSETS, TOOLSET_SESSION_PLATFORMS, resolve_toolset, session_platform_tool_drops
+    from agent.subagents.toolsets import DELEGATE_BLOCKED_TOOLS
+    from tools.deferral import is_deferrable_tool_name
     assert resolve_toolset("threads") == ["thread"]
     assert TOOLSET_SESSION_PLATFORMS["threads"] == frozenset({"cli", "tui", "desktop"})
     for platform in ("cli", "tui", "desktop"):
@@ -350,7 +350,7 @@ def test_automatic_turns_in_the_parent_are_not_the_user_writing(home):
     from hermes_cli.heartbeat import HEARTBEAT_PROMPT_TEMPLATE
     from hermes_cli.loops import WAKEUP_PROMPT_TEMPLATE, WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE
     from tools import thread_tool as tool
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
     delegation = _format_async_delegation({"delegation_id": "deleg_1", "goal": "g", "completed_at": 0,
                                            "results": [{"status": "completed", "summary": "ok", "task_index": 0}]})
     kanban = [t("gateway.kanban.ping.head", lang=lang, board_tag="", assignee_tag="@iris ", task_id="t_1a2b") + " done"

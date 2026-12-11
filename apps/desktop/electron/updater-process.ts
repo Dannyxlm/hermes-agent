@@ -948,7 +948,7 @@ export function observeUpdaterHandoff(
 
     const timer = setTimeoutFn(() => finish({ ok: true }), settleMs)
 
-    observable.once('error', onError)
-    observable.once('exit', onExit)
+    observable.once?.('error', onError)
+    observable.once?.('exit', onExit)
   })
 }

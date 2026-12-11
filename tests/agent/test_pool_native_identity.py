@@ -91,10 +91,15 @@ def test_native_peer_rotation_binds_wire_identity_before_429(native_agent, monke
 
 
 def test_native_external_token_switch_does_not_blame_pool(native_agent, monkeypatch):
+    """An external bearer (``ANTHROPIC_TOKEN``) never replaces a pool-bound agent's row on the wire
+    (upstream's bound-pool refresh), so a 429 is attributed to the row that sent the request and to
+    no other account."""
     agent, pool = native_agent
+    bound = (agent.api_key, agent._credential_pool_entry_id)
     monkeypatch.setenv("ANTHROPIC_TOKEN", "fixture-external-bearer")
     agent._create_request_anthropic_client(reason="external_identity_control")
-    assert agent._credential_pool_entry_id is None
-    assert fingerprint_secret_value(agent.api_key) == fingerprint_secret_value("fixture-external-bearer")
+    assert (agent.api_key, agent._credential_pool_entry_id) == bound
+    assert fingerprint_secret_value(agent.api_key) != fingerprint_secret_value("fixture-external-bearer")
+    assert fingerprint_secret_value(agent._anthropic_api_key) == fingerprint_secret_value(agent.api_key)
     agent._recover_with_credential_pool(status_code=429, has_retried_429=False)
-    assert all(not entry.model_cooldowns for entry in pool.entries())
+    assert [entry.id for entry in pool.entries() if entry.model_cooldowns] == [bound[1]]

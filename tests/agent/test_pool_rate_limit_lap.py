@@ -7,7 +7,7 @@ import pytest
 
 from agent.agent_runtime_helpers import extract_api_error_context
 from agent.credential_pool import (
-    EXHAUSTED_TTL_429_SECONDS, EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS,
+    EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS,
     STATUS_EXHAUSTED, _cooldown_error_context, _normalize_error_context,
 )
 from agent.credential_pool_model_cooldowns import model_cooldown_until
@@ -94,18 +94,24 @@ def test_expired_model_hint_uses_default_ttl(pooled_agent, hint):
         error_context={"reset_at": reset},
     )
     assert next_entry is not None and next_entry.id == "entry-1"
-    assert model_cooldown_until(pool.entries()[0], agent.model) >= now + EXHAUSTED_TTL_429_SECONDS
+    assert model_cooldown_until(pool.entries()[0], agent.model) > now
+    assert pool.entries()[0].model_cooldown_kinds[agent.model] == "transient"
 
 
-def test_model_rotation_rejects_same_entry_after_resync(pooled_agent):
+@pytest.mark.parametrize("sibling", [True, False])
+def test_model_rotation_rejects_same_entry_after_resync(pooled_agent, sibling):
+    """A store resync that lifts the just-written model bench mid-rotation (#97315) never hands the
+    failed entry back: the rotation moves to a healthy sibling, or reports no recovery without one."""
     agent, pool = pooled_agent("anthropic")
-    first = pool.entries()[0]
-    with patch.object(pool, "_select_unlocked", return_value=(first, [])):
+    first, second = pool.entries()
+    resynced = [first, second] if sibling else [first]  # the failed row first, bench lifted
+    with patch.object(pool, "_available_entries", return_value=(resynced, [])):
         result = pool.mark_exhausted_and_rotate(
             status_code=429, credential_id=first.id, model=agent.model,
             error_context={"reset_at": time.time() + 600},
         )
-    assert result is None
+    assert (result.id if result else None) == (second.id if sibling else None)
+    assert model_cooldown_until(pool.entries()[0], agent.model) is not None
 
 
 def test_body_reset_precedence_and_longer_rotation_bench(monkeypatch):

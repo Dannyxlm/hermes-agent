@@ -816,9 +816,8 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     None means the target's durable receipt is settled (or a failure notice was recorded as
     ``suppressed`` — a durable disposition, never a send — and flagged on the job); anything
     else is an explicit unverified status string so Optional[str] callers cannot misreport
-    admission as delivery. ``profile`` is ``""`` for the job's own profile. There is no
-    second-writer fallback: a target whose authority is not ready gets the payload parked under
-    the same delivery id (``cron.bot_chat_legacy.defer``) and admitted by a later tick.
+    admission as delivery. ``profile`` is ``""`` for the job's own profile. No second writer: a payload
+    nothing admitted is parked under its delivery id (``cron.bot_chat_legacy.park``) for a later tick.
     """
     import uuid
     from cron.bot_chat_outcome import delivery_key
@@ -827,6 +826,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     from bots.live_delivery import (
         deliver_to_live_owner, find_canonical_live_owner, read_delivery_result,
     )
+    from cron.bot_chat_legacy import deferrable_failure, park
 
     job_id = job.get("id", "?")
     profile_label = profile or "(own)"
@@ -860,16 +860,18 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             try:
                 owner = find_canonical_live_owner(home)
             except ValueError:  # the target's gateway is down or starting: not a disposition
-                from cron.bot_chat_legacy import defer
-                defer(key, job, content, home, for_failure=for_failure)
-                job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "queued", "delivery_id": key}
-                return f"{target} queued (receipt {key}): target profile not running; admitted once it is"
+                return park(job, key, content, home, target, for_failure=for_failure, why="target profile not running")
             if owner is None:
                 return f"bot-chat delivery to profile '{profile_label}' unverified: no canonical Bot Chat"
             # A failure notice rides as ``diagnostic`` so the target's reply stays muted; a staged
             # decision as ``attention`` so the phone alerts (``bot_chat_notification_category``).
-            receipt = deliver_to_live_owner(home, owner, message, delivery_id=key,
-                **({"notification_category": category} if category != "result" else {}))
+            try:
+                receipt = deliver_to_live_owner(home, owner, message, delivery_id=key,
+                    **({"notification_category": category} if category != "result" else {}))
+            except Exception as exc:
+                if (why := deferrable_failure(exc)) is None:
+                    raise  # possibly admitted: keeps the unverified outcome
+                return park(job, key, content, home, target, for_failure=for_failure, why=why)
         if (receipt["message"] != message
                 or receipt.get("notification_category", "result") != category):
             raise ValueError("delivery id already belongs to a different payload")
@@ -1158,13 +1160,13 @@ def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
         logger.debug("Job '%s': could not record delivery verification: %s", job.get("id"), exc)
 
 
-def _note_live_delivery_receipt(t: "_TargetDelivery", message_id: Any) -> None:
+def _note_live_delivery_receipt(t: _TargetDelivery, message_id: Any) -> None:
     """Remember one confirmed live-adapter send for this run (persisted by
     ``_record_live_delivery_receipt``). Until now the platform message id lived only in the log line."""
-    from datetime import datetime, timezone
+    from datetime import UTC, datetime
     t.job.setdefault("_live_delivery_receipts", {})[t.where] = {
         "message_id": None if message_id is None else str(message_id),
-        "at": datetime.now(timezone.utc).isoformat(),
+        "at": datetime.now(UTC).isoformat(),
     }
 
 
@@ -1226,6 +1228,7 @@ class _TargetDelivery:
     # is not — so the queue gate keys on this flag, not on widening a string set.
     live_retryable: Optional[bool] = None
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
+    run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
 
     @property
     def is_relay(self) -> bool:
@@ -1375,9 +1378,9 @@ def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]
         if thread_id:
             media_metadata["thread_id"] = thread_id
 
-    # Relay egress discriminators (scope_id / user_id) from the persisted origin: the adapter's caches are cold
-    # after a restart. See cron/scheduler_delivery_origin.py.
-    _origin.stamp_origin_discriminators(t, route_metadata, media_metadata)
+    _origin.stamp_origin_discriminators(t, route_metadata, media_metadata)  # relay caches are cold after a restart
+    # Name the run's session: a channel keeping a transcript per delivery (mobile push) links it, not a copy.
+    route_metadata.update({"session_id": t.run_session_id} if t.run_session_id else {})
     return route_thread_id, route_metadata, media_metadata
 
 
@@ -2014,12 +2017,11 @@ def _deliver_result(
         if t is None:
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
+        t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
         target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, cleaned_delivery_content, media_files,
-            target_errors=target_errors, delivery_errors=delivery_errors,
-            unverified_targets=unverified_targets,
-        )
+            t, cleaned_delivery_content, media_files, target_errors=target_errors,
+            delivery_errors=delivery_errors, unverified_targets=unverified_targets)
         reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
 
     # Filter-time drops apply to every target; report them once. A run whose every target was

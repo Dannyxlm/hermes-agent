@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import hermes_constants_scratch_dbcopies as dbcopies
-from hermes_constants import get_scratch_dir, maybe_prune_scratch_dir, prune_scratch_dir
+from hermes_constants import get_scratch_dir, prune_scratch_dir, prune_scratch_dir_if_due
 
 _OLD = 2 * 3600  # older than the 30 min reclaim window, younger than the 24 h entry prune
 
@@ -174,10 +174,10 @@ def test_top_level_copy_file_is_reclaimed(tmp_path):
 
 def test_prune_is_due_every_quarter_hour_from_any_caller(tmp_path, scratch_prune_spawns):
     scratch = get_scratch_dir(tmp_path, prune=False)
-    assert maybe_prune_scratch_dir(scratch) is True
-    assert maybe_prune_scratch_dir(scratch) is False  # stamp is fresh
+    assert prune_scratch_dir_if_due(scratch) is True
+    assert prune_scratch_dir_if_due(scratch) is False  # stamp is fresh
     _age(scratch / ".last_prune", seconds=16 * 60)
-    assert maybe_prune_scratch_dir(scratch) is True
+    assert prune_scratch_dir_if_due(scratch) is True
     assert scratch_prune_spawns == [scratch, scratch]
 
 
@@ -188,8 +188,15 @@ def test_gateway_tick_keeps_the_cadence_for_every_served_home(tmp_path, monkeypa
     from gateway.run_housekeeping_disk import housekeeping_scratch_prune
 
     launch, profile = tmp_path / "home", tmp_path / "profiles" / "atlas"
+    bare = tmp_path / "profiles" / "bare"  # served, but has no scratch folder yet
+    for home in (launch, profile):
+        (home / "cache" / "scratch").mkdir(parents=True)
+    bare.mkdir(parents=True)
     monkeypatch.setattr(hermes_constants, "get_routing_process_hermes_home", lambda: launch)
-    runner = SimpleNamespace(_served_profile_homes={"atlas": profile})
+    config = SimpleNamespace(multiplex_profiles=True,
+                             _runtime_profile_homes=[("atlas", profile), ("bare", bare)])
+    runner = SimpleNamespace(config=config)
     housekeeping_scratch_prune(runner)
     housekeeping_scratch_prune(runner)  # within the interval: no second pass
     assert sorted(scratch_prune_spawns) == sorted([launch / "cache" / "scratch", profile / "cache" / "scratch"])
+    assert not (bare / "cache").exists()  # the tick never creates a served home's scratch root

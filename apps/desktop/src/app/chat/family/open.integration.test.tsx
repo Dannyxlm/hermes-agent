@@ -107,7 +107,8 @@ it.each(['clarify', 'approval'] as const)('answers %s by opening an off-list com
     tiles: expect.arrayContaining([expect.objectContaining({ runtimeId: 'logical-control' })])
   }), { timeout: 5000 })
   await opening
-  expect(dial).toHaveBeenCalledWith({ connectionId: 'owning-box', profile: 'desktop-door' })
+  // A Family open is the user's own activation, which may wake a Cloud machine (`wake: true`).
+  expect(dial).toHaveBeenCalledWith({ connectionId: 'owning-box', profile: 'desktop-door', wake: true })
   expect(getSessionOwnerHint(target.sessionId, target.owner)).toEqual(target.owner)
   expect($sessionTiles.get()).toEqual(expect.arrayContaining([expect.objectContaining({ storedSessionId: target.sessionId, runtimeId: 'logical-control' })]))
   expect(view.result.current.cache.sessionStateByRuntimeIdRef.current.get('logical-control')?.messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: 'assistant' })]))
@@ -152,7 +153,7 @@ it('surfaces native open failure and retries the same captured route without mod
   const opening = openFamilyChat(target)
   await waitFor(() => expect($sessionTiles.get()).toEqual(expect.arrayContaining([expect.objectContaining({ runtimeId: 'logical-control' })])), { timeout: 5000 })
   await opening
-  expect(dial.mock.calls.every(args => JSON.stringify(args) === JSON.stringify([{ connectionId: 'owning-box', profile: 'desktop-door' }]))).toBe(true)
+  expect(dial.mock.calls.every(args => JSON.stringify(args) === JSON.stringify([{ connectionId: 'owning-box', profile: 'desktop-door', wake: true }]))).toBe(true)
   expect($sessions.get()).toBe(humanRows)
   expect(getSessionOwnerHint(target.sessionId, target.owner)).toEqual(target.owner)
   view.unmount()

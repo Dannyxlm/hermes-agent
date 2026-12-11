@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import approval
-from tools.approval_gateway_wait import _ApprovalNotice
+from approval import gate as approval
+from approval.gateway_wait import _ApprovalNotice
 from tools.connectors import live
 from tui_gateway import server, server_requests
 
@@ -71,6 +71,9 @@ def test_secure_callbacks_share_policy_without_shortening_clarify(monkeypatch):
     captures = []
     callbacks = {}
     monkeypatch.setattr(server, "_ask", lambda method, sid, params, **kw: captures.append((method, kw)) or "")
+    # Vault prompts send directly (``_ask`` would fold "nobody answered" into a decline).
+    monkeypatch.setattr(server_requests, "send",
+                        lambda method, sid, params, **kw: captures.append((method, kw)) or {"value": ""})
     monkeypatch.setattr(terminal_tool, "set_sudo_password_callback", lambda cb: callbacks.update(sudo=cb))
     monkeypatch.setattr(skills_tool, "set_secret_capture_callback", lambda cb: callbacks.update(secret=cb))
     monkeypatch.setattr(unlock, "set_unlock_prompt_callback", lambda cb: callbacks.update(unlock=cb))

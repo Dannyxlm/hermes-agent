@@ -5,7 +5,8 @@ import pytest
 
 from tests.persistence_sqlite.core._fork_store import SessionDB
 
-INDEXES = {'idx_state_meta_local_lineage', 'idx_sessions_listing_scope', 'idx_sessions_listing_pinned'}
+# idx_state_meta_local_lineage is created by schema init (upstream expression index), not here.
+INDEXES = {'idx_sessions_listing_scope', 'idx_sessions_listing_pinned'}
 
 
 def index_names(path):

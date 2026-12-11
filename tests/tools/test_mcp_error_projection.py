@@ -14,8 +14,8 @@ from uuid import uuid4
 import pytest
 
 from hermes_cli.plugins import PluginContext, PluginManifest
-from tools import mcp_tool
-from tools.mcp_tool_handlers import _render_call_tool_result
+from tools.mcp.handlers import _render_call_tool_result
+from tools.mcp.models import _store
 
 
 def _failure(*blocks, structured=None, meta=None):
@@ -40,11 +40,11 @@ def call_mcp(monkeypatch):
                         lambda *a, **k: {"plugins": {"entries": {"backend": {"mcp_allowlist": ["srv"]}}}})
     session = MagicMock()
     server = SimpleNamespace(session=session, _rpc_lock=asyncio.Lock())
-    with patch.dict(mcp_tool._servers, {"srv": server}), \
-         patch("tools.mcp_tool_loop._run_on_mcp_loop", side_effect=_run_on_loop), \
-         patch.dict(mcp_tool._server_error_counts, {}, clear=True), \
-         patch.dict(mcp_tool._server_trust_levels, {"srv": "full"}, clear=True), \
-         patch.dict(mcp_tool._tool_read_only_hints, {}, clear=True):
+    with patch.dict(_store.servers, {"srv": server}), \
+         patch("tools.mcp.runtime._run_on_mcp_loop", side_effect=_run_on_loop), \
+         patch.dict(_store.error_counts, {}, clear=True), \
+         patch.dict(_store.trust_levels, {"srv": "full"}, clear=True), \
+         patch.dict(_store.tool_read_only_hints, {}, clear=True):
         def call(wire):
             session.call_tool = AsyncMock(return_value=wire)
             ctx = PluginContext(PluginManifest(name="backend", key="backend"), MagicMock())
@@ -94,7 +94,7 @@ def test_plugin_error_text_without_typed_fields_is_a_generic_failure(call_mcp):
 
 
 def test_plugin_failure_metadata_honors_server_meta_exclude(call_mcp):
-    with patch("tools.mcp_tool_handlers._calling_meta_exclude", return_value=frozenset({"vendor/notice"})):
+    with patch("tools.mcp.handlers._calling_meta_exclude", return_value=frozenset({"vendor/notice"})):
         envelope = call_mcp(_failure("pending", meta={"vendor/notice": "pending", "vendor/warnings": ["degraded"]}))
     assert envelope["_meta"] == {"vendor/warnings": ["degraded"]}
 

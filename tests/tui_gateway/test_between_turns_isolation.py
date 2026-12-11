@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from tui_gateway import server
-from tests.tui_gateway.test_between_turns_compaction import _fixture
+from tests.tui_gateway.test_between_turns_compaction import _fixture, compression_lock_holder, conversation
 
 
 def test_plugin_engine_uses_its_resource_aware_clone_contract():
@@ -112,14 +112,14 @@ def test_uncooperative_worker_is_detached_and_cannot_write_live_state(tmp_path, 
         assert not job.done.is_set(), "human admission must not join an uncooperative engine"
         assert dispatched == ["next"]
         assert session["history"] == before
-        assert db.get_compression_lock_holder(agent.session_id) is None
+        assert compression_lock_holder(db, agent.session_id) is None
         release.set()
         assert job.done.wait(5)
         assert agent.context_compressor is original_compressor
         assert original_compressor.last_prompt_tokens == original_prompt
         assert session["history"] == before
         assert session["history_version"] == 1
-        assert db.get_messages_as_conversation(agent.session_id) == before
+        assert conversation(db, agent.session_id) == before
     finally:
         release.set()
         if "job" in holder:
@@ -145,7 +145,7 @@ def test_history_edit_wins_before_commit(tmp_path, monkeypatch):
             session["history_version"] += 1
         release.set()
         assert job.done.wait(5)
-        assert db.get_messages_as_conversation(agent.session_id) == before
+        assert conversation(db, agent.session_id) == before
         assert session["history"] == before[:-2]
         assert session["history_version"] == 2
     finally:
@@ -157,12 +157,13 @@ def test_history_edit_wins_before_commit(tmp_path, monkeypatch):
 def test_commit_winner_publishes_before_next_admission(tmp_path, monkeypatch):
     db, agent, session, before = _fixture(tmp_path, monkeypatch)
     entered, release, admitted = threading.Event(), threading.Event(), threading.Event()
-    original = db.archive_and_compact
+    from agent import conversation_compression_archive as archive
+    original = archive.commit_compaction
     def blocked_commit(*a, **kw):
         entered.set()
         assert release.wait(10)
         return original(*a, **kw)
-    monkeypatch.setattr(db, "archive_and_compact", blocked_commit)
+    monkeypatch.setattr(archive, "commit_compaction", blocked_commit)
     seen = []
     def next_turn():
         with server._session_turn_admission(session):

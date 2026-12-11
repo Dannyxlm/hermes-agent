@@ -1,8 +1,13 @@
+import type { GatewayEndpoint } from './gateway-endpoint'
+
 interface ResolvedPrimaryRemote {
   backendProfile?: string
-  authMode?: 'oauth' | 'token'
+  authMode?: 'native' | 'oauth' | 'token'
   baseUrl: string
   connectionId?: string
+  /** An SSH connection attached to the host's own gateway (ssh-gateway-attach.ts): its REST and
+   *  socket grants are minted per request, so the descriptor must keep the endpoint. */
+  gatewayEndpoint?: GatewayEndpoint
   headers?: Record<string, string>
   /** A desktop plugin's launcher on this computer serves this profile's backend. */
   launcher?: { plugin: string }
@@ -45,6 +50,7 @@ export function createPrimaryRemoteConnection<State extends object>(
     ...(remote.backendProfile ? { backendProfile: remote.backendProfile } : {}),
     ...(remote.launcher ? { launcher: remote.launcher } : {}),
     ...(remote.ssh ? { ssh: remote.ssh } : {}),
+    ...(remote.gatewayEndpoint ? { gatewayEndpoint: remote.gatewayEndpoint } : {}),
     // fetchJsonForBackend reads descriptor.headers for every REST call; the
     // WebSocket header store is keyed by exact URL and cannot stand in for it.
     headers: remote.headers,
