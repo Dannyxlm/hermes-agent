@@ -12,7 +12,6 @@
   "overlay_transition": {
     "added": [],
     "retained": [
-      "bundled-plugin-batch",
       "bundled-advanced-delegation",
       "codex-ephemeral-context",
       "managed-upstream-status",
@@ -27,6 +26,8 @@
       "private-mobile-delivery",
       "cloudseed-mobile-plugin"
     ],
-    "retired": []
+    "retired": [
+      "bundled-plugin-batch"
+    ]
   }
 }
