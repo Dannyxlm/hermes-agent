@@ -737,7 +737,7 @@ def get_compression_tip(holder: ReadHolder, session_id: str) -> Optional[str]:
 
 
 def _compression_tip_on(holder: StoreHolder, conn, session_id: str) -> str:
-    path = _compression_lineage_on(holder, conn, session_id, skip_subagents=True)
+    path = _compression_lineage_on(holder, conn, session_id)
     return path[-1] if path else session_id
 
 
@@ -757,7 +757,7 @@ def get_compression_lineage(holder: ReadHolder, session_id: str) -> list[str]:
         return _compression_lineage_on(holder, conn, session_id)
 
 
-def _compression_lineage_on(holder, conn, session_id: str, *, skip_subagents: bool = False) -> list[str]:
+def _compression_lineage_on(holder, conn, session_id: str) -> list[str]:
     """The lineage selector on a caller's connection, including a mutation transaction."""
     def get_session(sid):
         row = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
@@ -785,7 +785,7 @@ def _compression_lineage_on(holder, conn, session_id: str, *, skip_subagents: bo
     # Normalize every alias—including a stale continuation sibling—to the
     # root before selecting the live path. Starting the forward walk at the
     # stale sibling would otherwise make that sibling look like the tip.
-    sql = [_CHAIN_STEP_SQL if skip_subagents else _CHAIN_STEP_SQL_WITHOUT_CREATED]
+    sql = [_CHAIN_STEP_SQL]
 
     def _step(sid: str):
         try:
