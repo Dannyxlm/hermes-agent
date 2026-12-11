@@ -367,6 +367,14 @@ unrelated sibling folders. No host path is hardcoded.
 Optional `cloudseed_mobile.generation_roots: [absolute_path, ...]` grants approved
 external producer roots to deliverable-ID reads only (not workspace browsing).
 Grant configuration is deployment/owner policy, never a client-provided root.
+Profile-owned synthetic roots (`generated:true`) are fixed leaves of the selected
+profile home, each opened with `O_NOFOLLOW` (a symlinked or missing leaf grants
+nothing): `cache/generated/images` (Generated), `attachments` (Attachments),
+`artifacts` (Artifacts) and up to 32 non-symlink `cache/generated/<job>` folders
+(`Generated · <job>`). `artifacts` and the job folders also hold agent receipts and
+scripts, so they are `artifact_only`: listing, indexing and every byte route admit
+only artifact types (images, PDF, HTML, Markdown, CSV, Office, audio/video); a
+`.json`/`.py` there is 403. The shared sensitive/private floor still applies inside.
 
 Workspace IDs are opaque SHA256 handles bound to profile home, profile and exact
 absolute root. They are not bearer credentials. Favourites never create grants.
@@ -395,7 +403,7 @@ Paths append to `/api/plugins/cloudseed_mobile`; query defaults are listed here.
 
 | Method/path | Query | Success |
 |---|---|---|
-| GET `/workspaces` | `profile` | `{items:[{id,name,root_path,quick_folders:{outputs,plans,reports}}],partial}`; quick-folder values are booleans |
+| GET `/workspaces` | `profile` | `{items:[{id,name,root_path,quick_folders:{outputs,plans,reports},generated?,artifact_only?}],partial}`; quick-folder values are booleans |
 | GET `/deliverables` | `profile, workspace_id?, session_id?, kind?, q="", cursor?, limit=50, reveal=0` | `{items,next_cursor,coverage,index_revision,updated_at,partial,refresh_status}` |
 | GET `/deliverables/content` | `profile, id, reveal=0` | `{id,profile,content,version_hash,display_type,not_saved_to_workspace:true}`; inline content only |
 | GET `/deliverables/versions` | `profile, artifact_key` | `{items:[{id,version_index,version_hash,observed_at,stored_session_id,message_id,byte_size}],version_count,partial}`; inline artifacts only, message order, newest 20 kept; unknown key is an empty list |
@@ -456,6 +464,26 @@ last successful production/delivery drives recency. Default Recent includes expl
 deliveries plus successful production under `outputs`, `docs/plans`, `docs/reports`,
 `evidence/summaries`; `session_id` adds touched/read/failed/pending references and
 follows native compression-only ancestry/continuations, not arbitrary branch ancestry.
+
+Coverage beyond MEDIA (Desktop `artifact-utils.ts` parity, scan v8 / files v11):
+- `show_card` calls: every local file `tools.cards.validate.card_files` names (gallery
+  images, document/table file, compose hero and image blocks) is `delivered` once its
+  receipt says `{"ok":true}`; a refused card is `write_failed`, an unanswered one `pending`.
+- Creation-cued absolute paths (`Saved to …`, `wrote …`, `Screenshot path: …`, the
+  Desktop CREATION_CUE words plus screenshot/capture) in assistant prose outside fences
+  and in non-reader tool output (`execute_code`, `browser_exec`, `terminal`, `process`,
+  `delegate_task`, custom tools) are `created`; a Desktop strong result key
+  (`screenshot_path`, `saved_to`, `output_path`, …) names one made file. An uncued
+  image/SVG/PDF path in the assistant's own visible prose is `delivered`. Content
+  readers (`read_file`, search, web/page text) never contribute, a MEDIA tag keeps its
+  own grammar, and every such path counts only if it is a regular, contained, no-follow
+  file at index time (≤64 candidates per string, linear scan).
+- Default Recent also admits a `created` image, PDF, SVG, Office or audio/video file
+  anywhere in a workspace, and cued (not raw `write_file`) HTML/Markdown/CSV.
+- Delegate children stay out of Recent and the Files index; their files reach both
+  through the parent's `delegate_task` report when it names them with a cue.
+- `outputs/private` / `evidence/private` rows stay out of `/deliverables` without
+  `reveal=1` and out of `files.index`/`links.index` (no reveal parameter there).
 
 ### Cache, bounds and partial semantics
 

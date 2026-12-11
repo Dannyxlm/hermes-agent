@@ -139,6 +139,9 @@ def workspaces(profile, include_generation=False):
         _stat_key(home/'projects.db-wal'),
         _stat_key(home/'config.yaml'),
         _stat_key(home/'cache/generated/images'),
+        _stat_key(home/'cache/generated'),
+        _stat_key(home/'attachments'),
+        _stat_key(home/'artifacts'),
     )
     now = time.monotonic()
     with _WORKSPACES_CACHE_LOCK:
@@ -211,18 +214,70 @@ def workspaces(profile, include_generation=False):
     return result
 
 
-def generated_workspace(home,profile):
-    # Only this synthetic, profile-bound leaf can bypass registered-root denial.
-    # Discovery is read-only; a missing or symlinked tree grants nothing.
-    generated = home.absolute() / 'cache/generated/images'
+# Profile-owned synthetic roots that bypass the registered-root denial of the profile
+# store. Each is one fixed leaf (no configured path can name another). ``suffixes``
+# None serves any file the DENIED/private floor allows: generated images and the
+# owner's own uploads (the media route already serves every attachment). The other
+# roots also hold agent receipts and scripts (`*-oauth-*-proof.json`, `*.py`), so
+# they serve only artifact types.
+ARTIFACT_SUFFIXES = frozenset(
+    '.png .jpg .jpeg .gif .webp .heic .bmp .tiff .tif .ico .svg .pdf .html .htm .md .csv '
+    '.docx .xlsx .pptx .mp4 .mov .webm .mp3 .wav .m4a .ogg .opus .flac'.split())
+MAX_GENERATED_SUBDIRS = 32
+
+
+def _synthetic_roots(home):
+    home = home.absolute()
+    yield 'cache/generated/images', 'Generated', None
+    yield 'attachments', 'Attachments', None
+    yield 'artifacts', 'Artifacts', ARTIFACT_SUFFIXES
+    # Other generators write sibling folders (`cache/generated/<job>`); a symlinked
+    # or missing parent grants nothing.
     try:
-        fd = open_absolute_directory(generated)
+        fd = open_absolute_directory(home / 'cache/generated')
     except (OSError, HTTPException):
-        return []
-    os.close(fd)
-    return [{'id':digest([str(home.absolute()),profile,str(generated)]),
-             'name':'Generated','root_path':str(generated),'generated':True,
-             'quick_folders':{}}]
+        return
+    try:
+        with os.scandir(fd) as entries:
+            names = sorted(e.name for e in entries if e.name != 'images' and e.is_dir(follow_symlinks=False))
+    finally:
+        os.close(fd)
+    for name in names[:MAX_GENERATED_SUBDIRS]:
+        try: parts(name, True)
+        except HTTPException: continue
+        yield 'cache/generated/' + name, 'Generated · ' + name, ARTIFACT_SUFFIXES
+
+
+def generated_workspace(home,profile):
+    # Only these synthetic, profile-bound leaves can bypass registered-root denial.
+    # Discovery is read-only; a missing or symlinked tree grants nothing.
+    items = []
+    for relative, name, suffixes in _synthetic_roots(home):
+        root = home.absolute() / relative
+        try:
+            fd = open_absolute_directory(root)
+        except (OSError, HTTPException):
+            continue
+        os.close(fd)
+        item = {'id':digest([str(home.absolute()),profile,str(root)]),
+                'name':name,'root_path':str(root),'generated':True,'quick_folders':{}}
+        if suffixes is not None:
+            item['artifact_only'] = True
+        items.append(item)
+    return items
+
+
+def suffix_allowed(item, path):
+    """An artifact-only synthetic root serves (and indexes) artifact types only."""
+    return not (item or {}).get('artifact_only') or Path(path or '').suffix.lower() in ARTIFACT_SUFFIXES
+
+
+def artifact_only_root(root):
+    """Same predicate from a resolved root: registered roots never live under the profile
+    store (safe_root), so only the synthetic artifact leaves can match."""
+    home = get_hermes_home().absolute()
+    root = Path(root).absolute()
+    return root == home / 'artifacts' or (root.parent == home / 'cache/generated' and root.name != 'images')
 
 
 def workspace_aliases(workspaces):
@@ -275,8 +330,10 @@ def open_beneath(root,path,reveal=False,directory=False):
 
 
 def file_open(profile,wid,path,reveal=False,generation=False):
+    root=workspace(profile,wid,generation)
+    if not suffix_allowed({'artifact_only':artifact_only_root(root)},path): raise HTTPException(403,'Artifact type required')
     try:
-        return open_beneath(workspace(profile,wid,generation),path,reveal)
+        return open_beneath(root,path,reveal)
     except FileNotFoundError: raise HTTPException(404,'File not found') from None
     except OSError: raise HTTPException(403,'File access denied') from None
 
@@ -604,6 +661,7 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
 def listing(profile,wid,path='',q='',cursor=None,limit=50,reveal=False):
     if not 1<=limit<=200 or len(q)>256: raise HTTPException(400,'Invalid query')
     root=workspace(profile,wid)
+    item={'artifact_only':artifact_only_root(root)}
     parts(path,reveal)
     deadline=time.monotonic()+SCAN_SECONDS
     items=[]; visited=0; partial=False
@@ -626,6 +684,7 @@ def listing(profile,wid,path='',q='',cursor=None,limit=50,reveal=False):
                     st=e.stat(follow_symlinks=False)
                     isdir=stat.S_ISDIR(st.st_mode)
                     if not (isdir or stat.S_ISREG(st.st_mode)): continue
+                    if not isdir and not suffix_allowed(item,child): continue
                     if not q or q.casefold() in child.casefold():
                         items.append({'name':e.name,'path':child,'isDirectory':isdir,'byteSize':None if isdir else st.st_size,'mtime':st.st_mtime,'mime':None if isdir else mimetypes.guess_type(child)[0] or 'application/octet-stream'})
                     if q and isdir:
