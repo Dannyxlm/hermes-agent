@@ -181,14 +181,23 @@ class GatewayDashboardMount:
                 # A bind that fails partway (the auth gate refusing a gated bind, or the Webapp's
                 # browser credential that cannot be read or written) is undone like a failed lifespan:
                 # the listener the gateway falls back to finds the app as main's does.
+                from hermes_cli.route_metrics import start_route_metrics_reporters, stop_route_metrics_reporters
+
                 self._bind_state(web)
                 lifespan = web.app.router.lifespan_context(web.app)
                 await lifespan.__aenter__()
+                start_route_metrics_reporters(web.app)
                 if self._closed:  # close() won while the lifespan started; it never saw this mount
+                    await stop_route_metrics_reporters(web.app)
                     await lifespan.__aexit__(None, None, None)
                     raise RuntimeError("gateway API stopped")
             except BaseException:
                 self.web = web
+                try:
+                    from hermes_cli.route_metrics import stop_route_metrics_reporters
+                    await stop_route_metrics_reporters(web.app)
+                except Exception:  # health: allow BLE001 -- best-effort reporter teardown during mount rollback
+                    logger.debug("Ignoring route_metrics reporter teardown error during mount rollback", exc_info=True)
                 self._unbind_state()
                 self.web = None
                 raise
@@ -198,7 +207,11 @@ class GatewayDashboardMount:
     async def close(self) -> None:
         self._closed = True
         lifespan, self._lifespan = self._lifespan, None
+        web = self.web
         try:
+            if web is not None:
+                from hermes_cli.route_metrics import stop_route_metrics_reporters
+                await stop_route_metrics_reporters(web.app)
             if lifespan is not None:
                 await lifespan.__aexit__(None, None, None)
         finally:
