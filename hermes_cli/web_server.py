@@ -13,10 +13,9 @@ from collections import deque
 import hmac
 import json
 import stat
-from datetime import datetime, timedelta, timezone, UTC
+from datetime import datetime, timezone, UTC
 import logging
 import os
-import re
 import secrets
 import subprocess
 import sys

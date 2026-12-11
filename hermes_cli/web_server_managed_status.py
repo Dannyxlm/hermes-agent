@@ -1,7 +1,9 @@
-"""Bounded readers for the CloudSeed managed-update status payload (overlay ``managed-upstream-status``).
+"""Bounded readers and request handlers for CloudSeed managed-update status (overlay ``managed-upstream-status``).
 
-Pure helpers moved out of ``hermes_cli/web_server.py`` unchanged, so the managed-update overlay carries
-fewer lines inside the upstream-owned facade. ``web_server`` re-imports them under the same names.
+Extracted from ``hermes_cli/web_server.py`` so the managed-update overlay lives in its own module instead
+of inside the upstream-owned facade. ``web_server`` re-imports these names and late-bound state/hooks
+(paths, clock, version lookup, and train opt-in) are resolved on ``web_server`` at call time via
+``web_deps._server()``.
 """
 
 from __future__ import annotations
