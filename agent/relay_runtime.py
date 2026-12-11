@@ -39,6 +39,10 @@ _PROFILE_KEY_CACHE: dict[str, str] = {}
 SCOPE_OP_TIMEOUT = 10.0
 
 
+class RelaySessionClosingError(RuntimeError):
+    """Raised when a Relay operation targets a session already marked closing."""
+
+
 
 class _Lazy:
     """Double-checked, thread-safe once-only factory; ``reset()`` re-arms it (tests)."""
@@ -605,7 +609,7 @@ class RelayRuntime:
         """Copy the current context and overlay the session's saved Relay vars (a copy: re-entrant from callbacks)."""
         with session.lock:
             if session.closing and not allow_closing:
-                raise RuntimeError("Hermes Relay session is closing")
+                raise RelaySessionClosingError("Hermes Relay session is closing")
             if session.context is None or session.handle is None:
                 raise RuntimeError("Hermes Relay session context is unavailable")
             relay_context = session.context.copy()

@@ -746,7 +746,14 @@ class _Runtime:
         """Run under the task context when the call belongs to a task, else the session."""
         if task is not None:
             return self._run_in_task(task, callback, *args, **kwargs)
-        return self.host.run_in_session(session.relay_session, callback, *args, **kwargs)
+        if not kwargs.get("allow_closing") and getattr(session.relay_session, "closing", False):
+            return None
+        from agent.relay_runtime import RelaySessionClosingError
+
+        try:
+            return self.host.run_in_session(session.relay_session, callback, *args, **kwargs)
+        except RelaySessionClosingError:
+            return None
 
     def _schedule_flush_and_export(self, failure_message: str) -> None:
         """Schedule the process-wide Relay flush without blocking the finishing turn.

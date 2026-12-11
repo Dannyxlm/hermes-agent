@@ -370,6 +370,7 @@ class RouteMetricsMiddleware:
         self.metrics = metrics
         self._instrumented_count = -1
         self._instrumentation_disabled = False
+        self._reporter: asyncio.Task | None = None
 
     def _ensure_routes_instrumented(self) -> None:
         if self._instrumentation_disabled:
@@ -400,25 +401,30 @@ class RouteMetricsMiddleware:
             await asyncio.sleep(_SUMMARY_INTERVAL_S)
             await asyncio.to_thread(self.metrics.emit_summary)
 
-    async def _lifespan(self, scope, receive, send):
-        reporter = None
+    def start_reporter(self) -> None:
+        self._ensure_routes_instrumented()
+        if self._reporter is None or self._reporter.done():
+            self._reporter = asyncio.create_task(self._report_periodically())
 
+    async def stop_reporter(self) -> None:
+        reporter, self._reporter = self._reporter, None
+        if reporter is not None:
+            reporter.cancel()
+            try:
+                await reporter
+            except asyncio.CancelledError:
+                pass
+
+    async def _lifespan(self, scope, receive, send):
         async def lifespan_send(message):
-            nonlocal reporter
             if message["type"] == "lifespan.startup.complete":
-                self._ensure_routes_instrumented()
-                reporter = asyncio.create_task(self._report_periodically())
+                self.start_reporter()
             await send(message)
 
         try:
             await self.app(scope, receive, lifespan_send)
         finally:
-            if reporter is not None:
-                reporter.cancel()
-                try:
-                    await reporter
-                except asyncio.CancelledError:
-                    pass
+            await self.stop_reporter()
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -471,3 +477,36 @@ class RouteMetricsMiddleware:
                 handler_ms = max(0.0, ((obs.handler_finished if obs.handler_finished is not None else now) - obs.handler_started) * 1000.0)
             self.metrics.record(label, max(0.0, (now - started) * 1000.0), size,
                                 queue_ms=queue_ms, handler_ms=handler_ms)
+
+
+def _iter_route_metrics_middlewares(app) -> list[RouteMetricsMiddleware]:
+    stack = getattr(app, "middleware_stack", None)
+    if stack is None and callable(getattr(app, "build_middleware_stack", None)):
+        app.middleware_stack = app.build_middleware_stack()
+        stack = app.middleware_stack
+    found: list[RouteMetricsMiddleware] = []
+    cur = stack
+    for _ in range(32):
+        if cur is None:
+            break
+        if isinstance(cur, RouteMetricsMiddleware):
+            found.append(cur)
+        nxt = getattr(cur, "app", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return found
+
+
+def start_route_metrics_reporters(app) -> int:
+    """Start RouteMetricsMiddleware reporters when an app's lifespan is entered without ASGI lifespan."""
+    middlewares = _iter_route_metrics_middlewares(app)
+    for mw in middlewares:
+        mw.start_reporter()
+    return len(middlewares)
+
+
+async def stop_route_metrics_reporters(app) -> None:
+    """Stop RouteMetricsMiddleware reporters started by ``start_route_metrics_reporters``."""
+    for mw in _iter_route_metrics_middlewares(app):
+        await mw.stop_reporter()
