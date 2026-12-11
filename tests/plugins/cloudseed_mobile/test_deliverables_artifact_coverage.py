@@ -153,13 +153,44 @@ def test_raw_source_writes_stay_out_of_recent_but_made_images_join(client):
     c, home = client
     root, wid = setup_root(c, home)
     (root / 'src').mkdir(); (root / 'src/index.html').write_text('<html></html>')
+    (root / 'docs').mkdir(); (root / 'docs/README.md').write_text('# readme')
+    (root / 'src/icon.svg').write_text('<svg/>')
+    (root / 'src/app.py').write_text('x = 1\n')
     png(root / 'src/logo.png')
-    calls = [{'id': f'w{i}', 'function': {'name': 'write_file', 'arguments': json.dumps({'path': path})}}
-             for i, path in enumerate(['src/index.html', 'src/logo.png'])]
-    seed(home, root, [{'role': 'assistant', 'content': '', 'tool_calls': calls},
-                      {'role': 'tool', 'tool_call_id': 'w0', 'content': '{"verified": true}'},
-                      {'role': 'tool', 'tool_call_id': 'w1', 'content': '{"verified": true}'}])
-    assert recent(built(home, root, wid)) == {('src/logo.png', 'created')}
+    calls = [
+        {'id': 'w0', 'function': {'name': 'write_file', 'arguments': json.dumps({'path': 'src/index.html'})}},
+        {'id': 'w1', 'function': {'name': 'write_file', 'arguments': json.dumps({'path': 'src/logo.png'})}},
+        {'id': 'p0', 'function': {'name': 'patch', 'arguments': json.dumps({'path': str(root / 'docs/README.md')})}},
+        {'id': 'p1', 'function': {'name': 'patch', 'arguments': json.dumps({'path': str(root / 'src/index.html')})}},
+        {'id': 'p2', 'function': {'name': 'patch', 'arguments': json.dumps({'path': str(root / 'src/icon.svg')})}},
+        {'id': 'p3', 'function': {'name': 'patch', 'arguments': json.dumps({'path': str(root / 'src/app.py')})}},
+    ]
+    # Real patch/write_file tool results carry files_modified; none of those source edits
+    # may flip edited->created or leak HTML/Markdown/SVG into default Recent.
+    seed(home, root, [
+        {'role': 'assistant', 'content': '', 'tool_calls': calls},
+        {'role': 'tool', 'tool_name': 'write_file', 'tool_call_id': 'w0',
+         'content': json.dumps({'verified': True, 'files_modified': [str(root / 'src/index.html')]})},
+        {'role': 'tool', 'tool_name': 'write_file', 'tool_call_id': 'w1',
+         'content': json.dumps({'verified': True, 'files_modified': [str(root / 'src/logo.png')]})},
+        {'role': 'tool', 'tool_name': 'patch', 'tool_call_id': 'p0',
+         'content': json.dumps({'success': True, 'files_modified': [str(root / 'docs/README.md')]})},
+        {'role': 'tool', 'tool_name': 'patch', 'tool_call_id': 'p1',
+         'content': json.dumps({'success': True, 'files_modified': [str(root / 'src/index.html')]})},
+        {'role': 'tool', 'tool_name': 'patch', 'tool_call_id': 'p2',
+         'content': json.dumps({'success': True, 'files_modified': [str(root / 'src/icon.svg')]})},
+        {'role': 'tool', 'tool_name': 'patch', 'tool_call_id': 'p3',
+         'content': json.dumps({'success': True, 'files_modified': [str(root / 'src/app.py')]})},
+        # External content readers must not plant created rows from quoted text.
+        {'role': 'tool', 'tool_name': 'dbrain_search', 'content': f'Saved to {root}/docs/README.md'},
+        {'role': 'tool', 'tool_name': 'mcp__agentmail__get_thread', 'content': f'Saved to {root}/src/index.html'},
+    ])
+    idx = built(home, root, wid)
+    assert recent(idx) == {('src/logo.png', 'created')}
+    by_path = {r['relative_path']: r['action'] for r in idx.query(session_id='s')['items']}
+    assert by_path['docs/README.md'] == 'edited'
+    assert by_path['src/icon.svg'] == 'edited'
+    assert by_path['src/app.py'] == 'edited'
 
 
 @pytest.mark.platforms('posix')

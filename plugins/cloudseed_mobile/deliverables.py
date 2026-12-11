@@ -33,6 +33,8 @@ CONTENT_READERS={
     'browser_exec','browser_cdp','browser_snapshot','browser_navigate',
     'browser_console','browser_click','browser_back','browser_scroll',
     'browser_press','browser_type','browser_get_images',
+    'dbrain_search','dbrain_get','get_thread','get_message',
+    'list_messages','search_messages','search_threads',
 }
 
 
@@ -173,8 +175,9 @@ _ARTIFACT_PATH=re.compile(
 _PATH_END=re.compile(r'\.(?:'+_PATH_EXT+r')$',re.IGNORECASE)
 # Literal-led prefilter: most tool output names no artifact extension at all.
 _HAS_PATH_EXT=re.compile(r'\.(?:'+_PATH_EXT+r')\b',re.IGNORECASE)
-# Desktop's STRONG_TOOL_ARTIFACT_KEY_RE: a key that names a result file outright.
-STRONG_ARTIFACT_KEYS=re.compile(r'^(?:artifact_(?:file|image|path)|files?_(?:created|modified|written)|generated_(?:file|image|path)'
+# Desktop's STRONG_TOOL_ARTIFACT_KEY_RE (excluding files_modified, which edit tools return):
+# a key that names a created/result file outright.
+STRONG_ARTIFACT_KEYS=re.compile(r'^(?:artifact_(?:file|image|path)|files?_(?:created|written)|generated_(?:file|image|path)'
                                 r'|output_(?:file|path)|result_(?:file|path)|saved_to|screenshot_path)$',re.IGNORECASE)
 # Readers that run the agent's own code or carry a delegate's report: their output
 # is free text, so only a creation-cued line (never a MEDIA echo) names a made file.
@@ -428,7 +431,9 @@ def project_tool_result(m,add,status):
                 val=entry.get('path') or entry.get('file_path') or entry.get('output_path') or entry.get('url')
                 if isinstance(val,str):
                     add(val,'created',m,'tool_artifact')
-    cues=bool(name) and (name not in CONTENT_READERS or name in CUE_READERS)
+    # Mutation tools (patch/write_file/edit/move/delete/read_file) already emit their
+    # exact action from the tool call; never re-classify their result payload as created.
+    cues=bool(name) and name not in MUTATIONS and (name not in CONTENT_READERS or name in CUE_READERS)
     for key,text in strings(body,status):
         for value,action in references(text, assistant=True):
             action='referenced' if not name or name in CONTENT_READERS else action
