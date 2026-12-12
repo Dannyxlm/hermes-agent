@@ -15,7 +15,8 @@ import secrets
 import sqlite3
 import sys
 import threading
-from collections import deque
+import time
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -127,23 +128,30 @@ def _live_main_key(key: str) -> Optional[str]:
     return None
 
 
-# canonical main-db key -> release(): closes a connection this process keeps only as an idle background
-# probe (the session change watcher's). A recovery that must raw-copy the file calls
-# :func:`release_evictable` first, so the probe never turns its "no live connection" guard into a refusal.
-_evictors: dict[str, Callable[[], None]] = {}
+# canonical main-db key -> {owner: release()}: closes connections this process keeps only as idle
+# background probes (the session change watcher, cache data_version probes). A recovery that must
+# raw-copy the file calls :func:`release_evictable` first, so idle probes never turn its "no live
+# connection" guard into a refusal.
+_evictors: dict[str, dict[str, Callable[[], None]]] = {}
 
 
-def register_evictor(path: Path | str, release: Callable[[], None]) -> None:
+def register_evictor(path: Path | str, release: Callable[[], None], *, owner: str = "default") -> None:
     with _live_lock:
-        _evictors[_key(path)] = release
+        _evictors.setdefault(_key(path), {})[owner] = release
 
 
 def release_evictable(path: Path | str) -> None:
-    """Close the evictable probe on *path*, if any. Every other connection is untouched and still counts."""
+    """Close every evictable probe on *path*, if any. Every other connection is untouched and still counts.
+
+    Evictor callbacks run after releasing ``_live_lock`` so per-path probe locks never invert against
+    ``_live_lock`` (global lock order: probe stripe lock -> ``_dv_meta_lock`` -> ``_live_lock``).
+    """
+    key = _key(path)
+    _evict_data_version_probe(key)
     with _live_lock:
-        release = _evictors.get(_key(path))
-        if release is not None:
-            release()
+        releases = list((_evictors.get(key) or {}).values())
+    for release in releases:
+        release()
 
 
 def has_live_connection(path: Path | str) -> bool:
@@ -320,3 +328,230 @@ def offline_file_access(path: Path | str, *, what: str = "read"):
                 "connection's POSIX advisory locks. Close all database "
                 "handles (stop the gateway/dashboard) and retry.")
         yield
+
+
+# ── Lock-safe WAL/DB change-version probe (PRAGMA data_version) ──
+# Replaces raw ``open(f"{db_path}-shm", "rb")`` reads: closing ANY raw fd on ``-shm``
+# cancels every POSIX fcntl lock this process holds on ``-shm`` (WAL_WRITE_LOCK,
+# WAL_CKPT_LOCK, WAL_READ_LOCK(0..4), DMS), letting a concurrent process wrap/overwrite
+# WAL frames under active readers (SQLITE_CORRUPT) or race concurrent writers.
+# Going through a tracked read-only SQLite connection preserves SQLite's internal
+# ``unixShmNode`` refcount and never cancels sibling locks.
+_DV_PROBE_MAX = 32
+_DV_PROBE_HOLDOFF_S = 60.0
+_DV_LOCK_STRIPE_COUNT = 64
+_dv_meta_lock = threading.Lock()
+_dv_lock_stripes: tuple[threading.Lock, ...] = tuple(
+    threading.Lock() for _ in range(_DV_LOCK_STRIPE_COUNT)
+)
+_dv_probes: OrderedDict[str, tuple[sqlite3.Connection, tuple[int, int], int]] = OrderedDict()
+_dv_holdoff_until: dict[str, float] = {}
+_dv_generation = 0
+
+
+def _stat_file_identity(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _dv_path_lock(key: str) -> threading.Lock:
+    return _dv_lock_stripes[hash(key) % _DV_LOCK_STRIPE_COUNT]
+
+
+def _prune_expired_holdoffs(now: float) -> None:
+    """Drop expired holdoff timestamps (caller holds ``_dv_meta_lock``)."""
+    expired = [k for k, until in _dv_holdoff_until.items() if until <= now]
+    for k in expired:
+        _dv_holdoff_until.pop(k, None)
+
+
+def _close_probe_quietly(conn: Optional[sqlite3.Connection]) -> None:
+    if conn is None:
+        return
+    with contextlib.suppress(Exception):
+        conn.close()
+
+
+def _evict_data_version_probe(key: str) -> None:
+    """Close the cached data_version probe for *key* and hold off reopens during offline recovery."""
+    now = time.monotonic()
+    with _dv_meta_lock:
+        _prune_expired_holdoffs(now)
+        _dv_holdoff_until[key] = now + _DV_PROBE_HOLDOFF_S
+    lock = _dv_path_lock(key)
+    if not lock.acquire(timeout=0.5):
+        return
+    try:
+        with _dv_meta_lock:
+            entry = _dv_probes.pop(key, None)
+        if entry is not None:
+            _close_probe_quietly(entry[0])
+    finally:
+        lock.release()
+
+
+def _evict_oldest_idle_dv_probe(exclude_key: str) -> None:
+    """Best-effort LRU eviction when the probe table reaches ``_DV_PROBE_MAX``."""
+    with _dv_meta_lock:
+        candidates = [k for k in _dv_probes.keys() if k != exclude_key]
+    for victim in candidates:
+        vlock = _dv_path_lock(victim)
+        if not vlock.acquire(blocking=False):
+            continue
+        try:
+            with _dv_meta_lock:
+                entry = _dv_probes.pop(victim, None)
+            if entry is not None:
+                _close_probe_quietly(entry[0])
+                return
+        finally:
+            vlock.release()
+
+
+def close_data_version_probes(
+    db_path: Path | str | None = None,
+    *,
+    clear_holdoff: Optional[bool] = None,
+) -> None:
+    """Close cached data_version probe connection(s) cleanly (deletion, cache invalidation, teardown).
+
+    ``clear_holdoff`` defaults to ``True`` only for global teardown (``db_path is None``) so
+    closing a probe on a transiently missing file during offline recovery does not prematurely
+    clear its recovery holdoff.
+    """
+    should_clear = (db_path is None) if clear_holdoff is None else clear_holdoff
+    if db_path is None:
+        with _dv_meta_lock:
+            keys = list(set(_dv_probes.keys()) | set(_dv_holdoff_until.keys()))
+    else:
+        keys = [_key(db_path)]
+    for key in keys:
+        if should_clear:
+            with _dv_meta_lock:
+                _dv_holdoff_until.pop(key, None)
+        lock = _dv_path_lock(key)
+        if not lock.acquire(timeout=1.0):
+            continue
+        try:
+            with _dv_meta_lock:
+                entry = _dv_probes.pop(key, None)
+            if entry is not None:
+                _close_probe_quietly(entry[0])
+        finally:
+            lock.release()
+
+
+def close_data_version_probes_under(directory: Path | str) -> int:
+    """Close every cached data_version probe at or under *directory* (e.g., profile teardown/delete).
+
+    Preserves any active offline-recovery holdoffs. Returns the number of probes closed.
+    """
+    try:
+        resolved_root = Path(directory).expanduser().resolve()
+    except OSError:
+        resolved_root = Path(directory).expanduser()
+    with _dv_meta_lock:
+        keys = list(_dv_probes.keys())
+    closed = 0
+    for key in keys:
+        candidate = Path(key)
+        if candidate != resolved_root and resolved_root not in candidate.parents:
+            continue
+        lock = _dv_path_lock(key)
+        if not lock.acquire(timeout=1.0):
+            continue
+        try:
+            with _dv_meta_lock:
+                entry = _dv_probes.pop(key, None)
+            if entry is not None:
+                _close_probe_quietly(entry[0])
+                closed += 1
+        finally:
+            lock.release()
+    return closed
+
+
+def sqlite_data_version_token(
+    db_path: Path | str, *, timeout: float = 0.05,
+) -> Optional[tuple[tuple[int, int], int, int]]:
+    """Lock-safe ``(file_identity, probe_generation, PRAGMA data_version)`` for *db_path*, or ``None``.
+
+    Moves on every committed write (including same-tick, same-size WAL commits and WAL resets)
+    from any other connection in this process or another process, without ever raw-opening
+    ``state.db`` or its ``-wal``/``-shm`` sidecars. Detects replaced inodes before querying and
+    fails open to ``None`` (caller treats store as uncacheable) when the file is missing, held
+    off for offline recovery, or busy/unreadable.
+    """
+    global _dv_generation
+    try:
+        resolved = Path(db_path).resolve()
+    except OSError:
+        return None
+    key = str(resolved)
+    identity = _stat_file_identity(resolved)
+    if identity is None:
+        close_data_version_probes(resolved)
+        return None
+
+    lock = _dv_path_lock(key)
+    with lock:
+        with _dv_meta_lock:
+            if _dv_holdoff_until.get(key, 0.0) > time.monotonic():
+                return None
+            entry = _dv_probes.get(key)
+            if entry is not None and entry[1] != identity:
+                _dv_probes.pop(key, None)
+                stale_conn = entry[0]
+                entry = None
+            else:
+                stale_conn = None
+        if stale_conn is not None:
+            _close_probe_quietly(stale_conn)
+
+        if entry is None:
+            with _dv_meta_lock:
+                need_evict = len(_dv_probes) >= _DV_PROBE_MAX
+            if need_evict:
+                _evict_oldest_idle_dv_probe(key)
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                uri = resolved.as_uri() + "?mode=ro"
+                conn = connect_tracked(
+                    uri,
+                    tracking_path=resolved,
+                    uri=True,
+                    timeout=timeout,
+                    check_same_thread=False,
+                    isolation_level=None,
+                )
+                conn.execute("PRAGMA query_only=1")
+                with _dv_meta_lock:
+                    if _dv_holdoff_until.get(key, 0.0) > time.monotonic():
+                        raise sqlite3.OperationalError("probe held off for offline recovery")
+                    _dv_generation += 1
+                    gen = _dv_generation
+                    entry = (conn, identity, gen)
+                    _dv_probes[key] = entry
+            except (sqlite3.Error, OSError, ValueError):
+                _close_probe_quietly(conn)
+                return None
+        else:
+            with _dv_meta_lock:
+                if key in _dv_probes:
+                    _dv_probes.move_to_end(key)
+
+        try:
+            row = entry[0].execute("PRAGMA data_version").fetchone()
+            if not row or row[0] is None:
+                raise sqlite3.OperationalError("empty PRAGMA data_version result")
+            return (entry[1], entry[2], int(row[0]))
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            with _dv_meta_lock:
+                current = _dv_probes.get(key)
+                if current is entry:
+                    _dv_probes.pop(key, None)
+            _close_probe_quietly(entry[0])
+            return None

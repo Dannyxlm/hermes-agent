@@ -64,6 +64,8 @@ def _sqlite_operation() -> str:
     frame = None
     try:
         root = Path(__file__).parents[1]
+        package = root.parents[1]
+        fallback = "other"
         frame = sys._getframe(1)
         for _ in range(16):
             if frame is None:
@@ -73,12 +75,22 @@ def _sqlite_operation() -> str:
             if path.is_relative_to(root) and path.name not in {"health.py", "_holder.py"}:
                 if code.co_name.isidentifier() and path.stem.isidentifier():
                     return f"{path.stem}.{code.co_name}:{frame.f_lineno}"
+            # Some reads go directly to StoreHolder from the CLI or gateway.
+            # Keep the nearest approved source location only. Never inspect locals,
+            # SQL text, parameters, exception text or caller-supplied module names.
+            if fallback == "other" and path.is_relative_to(package) and code.co_name.isidentifier():
+                relative = path.relative_to(package).with_suffix("")
+                if relative.parts and relative.parts[0] in {"gateway", "hermes_cli", "tui_gateway", "hermes_state"}:
+                    if all(part.isidentifier() for part in relative.parts):
+                        fallback = f"{'.'.join(relative.parts)}.{code.co_name}:{frame.f_lineno}"
+                elif path == root / "_holder.py" and code.co_name == "list_meta_prefix":
+                    fallback = f"_holder.list_meta_prefix:{frame.f_lineno}"
             frame = frame.f_back
+        return fallback
     except Exception:
         return "other"
     finally:
         frame = None
-    return "other"
 
 
 def _sqlite_origin(reason: object) -> str:

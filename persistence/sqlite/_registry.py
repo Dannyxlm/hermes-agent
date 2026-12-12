@@ -390,6 +390,8 @@ def close_all_under(directory: str | Path) -> int:
                 _generations.pop(generation.path, None)
             _retired.pop(id(generation.db), None)
     closed = _teardown_swept_generations(generations, teardown_barriers, active_teardowns)
+    from hermes_cli.sqlite_safe_read import close_data_version_probes_under
+    close_data_version_probes_under(root)
     _release_header_probes_under(root)
     return closed
 

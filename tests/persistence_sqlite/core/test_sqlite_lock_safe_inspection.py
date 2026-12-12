@@ -416,3 +416,297 @@ def test_file_length_check_never_reports_truncated_db_as_healthy(tmp_path):
         assert file_length_matches_header(conn) is not True
     finally:
         conn.close()
+
+
+def _has_shm_posix_dms_lock(shm_path) -> bool:
+    """Linux-only: True when this process holds a POSIX fcntl READ lock on ``-shm`` byte 128."""
+    import os
+
+    ino = os.stat(shm_path).st_ino
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            if os.fstat(int(fd)).st_ino != ino:
+                continue
+            with open(f"/proc/self/fdinfo/{fd}", encoding="utf-8") as fh:
+                for line in fh:
+                    if "POSIX" in line and "128 128" in line:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def test_wal_cache_signatures_preserve_shm_posix_locks_and_writer_exclusion(tmp_path, clean_registry):
+    """Profile/family WAL cache signatures must never raw-open ``-shm`` and cancel POSIX locks.
+
+    Closing a raw fd on ``state.db-shm`` drops every POSIX fcntl lock held by this process on
+    ``-shm`` (WAL_WRITE_LOCK, WAL_CKPT_LOCK, WAL_READ_LOCK(0..4), DMS). That lets a sibling
+    process break write exclusion or overwrite WAL frames under active pooled readers
+    (SQLITE_CORRUPT code 11 on an intact database).
+    """
+    import os
+    import time
+    from pathlib import Path
+
+    import hermes_family
+    from hermes_cli.sqlite_safe_read import close_data_version_probes
+    from tui_gateway import profile_roster_cache as roster_cache
+
+    db_path = tmp_path / "state.db"
+    _make_db(db_path, "WAL")
+    settled = time.time_ns() - 60 * 1_000_000_000
+    os.utime(db_path, ns=(settled, settled))
+
+    writer = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        # Commit one row so -wal is non-empty and fresh (mtime_is_racy=True), then hold WAL_WRITE_LOCK.
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO t(v) VALUES ('fresh')")
+        writer.execute("COMMIT")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("INSERT INTO t(v) VALUES ('locked')")
+
+        shm_path = Path(f"{db_path}-shm")
+        assert shm_path.exists()
+        assert _external_writer_can_break_in(db_path) is False
+        if sys.platform.startswith("linux"):
+            assert _has_shm_posix_dms_lock(shm_path)
+
+        sig_roster = roster_cache.store_signature(tmp_path)
+        sig_family = hermes_family._db_files_signature(db_path)
+        assert sig_roster is not None
+        assert sig_family is not None
+
+        assert _external_writer_can_break_in(db_path) is False, (
+            "WAL cache signature dropped this process's POSIX WAL_WRITE_LOCK on state.db-shm"
+        )
+        if sys.platform.startswith("linux"):
+            assert _has_shm_posix_dms_lock(shm_path), (
+                "WAL cache signature cancelled this process's POSIX DMS lock on state.db-shm"
+            )
+
+        # Closing the probe via SQLite must also keep sibling POSIX locks intact.
+        close_data_version_probes(db_path)
+        assert _external_writer_can_break_in(db_path) is False
+        if sys.platform.startswith("linux"):
+            assert _has_shm_posix_dms_lock(shm_path)
+        writer.execute("ROLLBACK")
+    finally:
+        close_data_version_probes(db_path)
+        writer.close()
+
+
+def test_wal_cache_signatures_never_corrupt_concurrent_pooled_readers(tmp_path, clean_registry):
+    """Under a concurrent cross-process writer+checkpointer, pooled ro readers must survive cache polling."""
+    import os
+    import time
+    from pathlib import Path
+
+    import hermes_family
+    from hermes_cli.sqlite_safe_read import close_data_version_probes
+    from tui_gateway import profile_roster_cache as roster_cache
+
+    db_path = tmp_path / "state.db"
+    w = sqlite3.connect(str(db_path), isolation_level=None)
+    w.execute("PRAGMA journal_mode=WAL")
+    w.execute("CREATE TABLE msgs(id INTEGER PRIMARY KEY AUTOINCREMENT, sess TEXT, body TEXT)")
+    w.execute("CREATE INDEX idx_sess ON msgs(sess)")
+    w.execute("BEGIN")
+    w.executemany("INSERT INTO msgs(sess, body) VALUES (?, ?)", [(f"s{i%20}", "A" * 2048) for i in range(250)])
+    w.execute("COMMIT")
+    w.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    settled = time.time_ns() - 60 * 1_000_000_000
+    os.utime(db_path, ns=(settled, settled))
+
+    writer_code = textwrap.dedent(
+        """
+        import sqlite3, sys, time
+        db_path, secs = sys.argv[1], float(sys.argv[2])
+        c = sqlite3.connect(db_path, isolation_level=None, timeout=30.0)
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA wal_autocheckpoint=8")
+        c.execute("PRAGMA synchronous=NORMAL")
+        end = time.monotonic() + secs
+        i = 0
+        while time.monotonic() < end:
+            c.execute("BEGIN IMMEDIATE")
+            for _ in range(4):
+                i += 1
+                c.execute("INSERT INTO msgs(sess, body) VALUES (?, ?)", (f"s{i%20}", "X" * 2048))
+            c.execute("DELETE FROM msgs WHERE id IN (SELECT id FROM msgs ORDER BY id LIMIT 3)")
+            c.execute("COMMIT")
+            if i % 12 == 0:
+                c.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        c.close()
+        """
+    )
+
+    ro_conns = [
+        sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, isolation_level=None, check_same_thread=False, timeout=5.0)
+        for _ in range(3)
+    ]
+    errors: list[tuple[str, object]] = []
+    stop = threading.Event()
+    proc = subprocess.Popen([sys.executable, "-c", writer_code, str(db_path), "1.8"])
+
+    def reader(conn: sqlite3.Connection) -> None:
+        while not stop.is_set() and not errors:
+            try:
+                conn.execute("SELECT id, sess, length(body) FROM msgs ORDER BY sess, id").fetchall()
+            except Exception as exc:
+                errors.append(("reader", exc))
+                break
+
+    def poller() -> None:
+        while not stop.is_set() and not errors:
+            try:
+                roster_cache.store_signature(tmp_path)
+                hermes_family._db_files_signature(db_path)
+            except Exception as exc:
+                errors.append(("poller", exc))
+                break
+            time.sleep(0.002)
+
+    threads = [threading.Thread(target=reader, args=(c,)) for c in ro_conns]
+    threads.append(threading.Thread(target=poller))
+    for t in threads:
+        t.start()
+    try:
+        proc.wait(timeout=30)
+        stop.set()
+        for t in threads:
+            t.join(timeout=10)
+        assert proc.returncode == 0
+        assert errors == [], f"concurrent reader/poller failed: {errors}"
+        if sys.platform.startswith("linux"):
+            assert _has_shm_posix_dms_lock(Path(f"{db_path}-shm"))
+    finally:
+        stop.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        close_data_version_probes(db_path)
+        for c in ro_conns:
+            c.close()
+        w.close()
+
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as chk:
+        assert chk.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+
+def test_multiple_evictors_and_data_version_probe_release_before_offline_access(tmp_path, clean_registry):
+    """Multiple evictable probes on one DB path must coexist and all release for offline_file_access."""
+    from hermes_cli.sqlite_safe_read import (
+        close_data_version_probes,
+        offline_file_access,
+        register_evictor,
+        release_evictable,
+        sqlite_data_version_token,
+    )
+
+    db_path = tmp_path / "state.db"
+    _make_db(db_path, "WAL")
+    other_evicted = []
+    register_evictor(db_path, lambda: other_evicted.append(True), owner="watcher_test")
+
+    try:
+        tok = sqlite_data_version_token(db_path)
+        assert tok is not None
+        assert has_live_connection(db_path) is True
+
+        release_evictable(db_path)
+        assert other_evicted == [True]
+        assert has_live_connection(db_path) is False
+        with offline_file_access(db_path, what="test-offline-copy"):
+            pass
+    finally:
+        close_data_version_probes(db_path)
+
+
+def test_no_runtime_raw_open_on_sqlite_shm_or_wal_sidecars():
+    """Static guard: runtime Python modules must never raw-open ``-shm`` or ``-wal`` sidecars."""
+    import os
+    import re
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    skip_dirs = {"tests", "scripts", "evals", "docs", "apps", "skills", "__pycache__", ".git", "node_modules"}
+    open_pat = re.compile(r"(?:\bopen|os\.open|\.open|\.read_bytes)\s*\([^\n]*(?:-shm|-wal)")
+    violations: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fn in filenames:
+            if not fn.endswith(".py"):
+                continue
+            path = Path(dirpath) / fn
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for idx, line in enumerate(text.splitlines(), 1):
+                stripped = line.lstrip()
+                if stripped.startswith("#"):
+                    continue
+                if open_pat.search(line):
+                    violations.append(f"{path.relative_to(repo_root)}:{idx}: {stripped}")
+
+    assert violations == [], f"Raw open() on SQLite -shm/-wal sidecar cancels POSIX locks: {violations}"
+
+
+def test_data_version_probes_release_on_delete_and_close_all_under(tmp_path):
+    """Deleting a store or tearing down a profile dir must release data_version probes and preserve holdoffs."""
+    from pathlib import Path
+    from hermes_cli.sqlite_safe_read import (
+        close_data_version_probes,
+        has_live_connection,
+        release_evictable,
+        sqlite_data_version_token,
+    )
+    from persistence.sqlite._registry import close_all_under
+    from tui_gateway.profile_roster_cache import store_signature
+    import hermes_family
+
+    profile_dir = tmp_path / "profile-a"
+    profile_dir.mkdir()
+    db_path = profile_dir / "state.db"
+
+    def _create_db():
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE IF NOT EXISTS t (v INTEGER)")
+            conn.execute("INSERT INTO t VALUES (1)")
+            conn.commit()
+
+    try:
+        # 1. Missing-DB branch in store_signature releases deleted-inode probe FDs
+        _create_db()
+        assert sqlite_data_version_token(db_path) is not None
+        assert has_live_connection(db_path)
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        assert store_signature(profile_dir) is None
+        assert not has_live_connection(db_path)
+
+        # 2. Missing-DB branch in hermes_family._db_files_signature releases probe FDs
+        _create_db()
+        assert sqlite_data_version_token(db_path) is not None
+        assert has_live_connection(db_path)
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        assert hermes_family._db_files_signature(db_path) == (None, None)
+        assert not has_live_connection(db_path)
+
+        # 3. close_all_under(profile_dir) releases probes under that profile root
+        _create_db()
+        assert sqlite_data_version_token(db_path) is not None
+        assert has_live_connection(db_path)
+        close_all_under(profile_dir)
+        assert not has_live_connection(db_path)
+
+        # 4. Single-path close_data_version_probes preserves active recovery holdoff
+        release_evictable(db_path)
+        close_data_version_probes(db_path)
+        assert sqlite_data_version_token(db_path) is None
+        # Global teardown clears holdoff
+        close_data_version_probes()
+        assert sqlite_data_version_token(db_path) is not None
+    finally:
+        close_data_version_probes()
