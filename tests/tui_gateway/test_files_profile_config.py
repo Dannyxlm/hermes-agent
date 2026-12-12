@@ -47,6 +47,18 @@ def test_files_cache_tracks_profile_backend_revision(tmp_path, monkeypatch):
 
 def test_warm_files_query_rechecks_sibling_config(multi_profile_indexed, monkeypatch):
     home, _ = multi_profile_indexed
+    # A single time-bounded refresh can leave a cold page on a busy host.
+    # Finish the fixture scans before comparing two warm reads.
+    for name in ("default", "ops", "matisse", "iris"):
+        root = home if name == "default" else home / "profiles" / name
+        with profiles.server._session_profile_runtime_scope({"profile_home": str(root)}, hydrate_secrets=False):
+            index = profiles.deliverable_store(name, files_index=True)
+            for _ in range(8):
+                if not index.snapshot()["refresh_pending"]:
+                    break
+                index.refresh(max_sessions=50)
+            assert not index.snapshot()["refresh_pending"], name
+
     calls = []
     query = methods_files.query_index
 
@@ -60,6 +72,8 @@ def test_warm_files_query_rechecks_sibling_config(multi_profile_indexed, monkeyp
         return profiles.rpc("files.index", profile="default", all_profiles=True, limit=10)["result"]
 
     first = listing()
+    assert first["coverage"]["complete"] and not first["coverage"]["refresh_pending"]
+    assert first["totals"]["media"] == 2 and first["totals"]["files"] == 1
     assert "matisse" in calls
     calls.clear()
     assert listing() == first
