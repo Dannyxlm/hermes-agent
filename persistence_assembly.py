@@ -16,12 +16,15 @@ from __future__ import annotations
 import inspect
 import logging
 import re
+import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional
+from typing import Any, Callable, Generator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
+from persistence.conversation.mobile import MobileActivity, MobileReads
+from persistence.conversation.observation import SessionFileReads
 from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
 from persistence.core.backend import PersistenceStore
 
@@ -30,12 +33,15 @@ __all__ = [
     "close_all_stores",
     "close_stores_under",
     "live_stores",
+    "mobile_activity",
+    "mobile_reads",
     "open_long_read",
     "open_persistence",
     "open_persistence_reader",
     "open_profile_repair",
     "open_store_admin",
     "profile_scope",
+    "session_file_reads",
     "storage_health",
     "store_exists",
     "store_home_key",
@@ -125,6 +131,27 @@ class Persistence:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def mobile_activity(connection: sqlite3.Connection) -> MobileActivity:
+    """Borrow a read-only activity cut, retaining the caller's statement budget and legacy schema."""
+    from persistence.sqlite.conversation.mobile_activity import SQLiteMobileActivity
+
+    return SQLiteMobileActivity(connection)
+
+
+def mobile_reads(store: Persistence) -> MobileReads:
+    """Mobile read models over this handle's existing store and generation, never an extra connection."""
+    from persistence.sqlite.conversation.mobile import SQLiteMobileReads
+
+    return SQLiteMobileReads(store._bound_store())
+
+
+def session_file_reads(conn: sqlite3.Connection) -> SessionFileReads:
+    """Bind to the tracked file reader the caller owns, preserving its transaction and generation."""
+    from persistence.sqlite.conversation.observation import SQLiteSessionFileReads
+
+    return SQLiteSessionFileReads(conn)
 
 
 def profile_scope(profile: Optional[str] = None, *, home: Optional[Path] = None) -> ProfileScope:
@@ -257,7 +284,7 @@ def open_persistence(scope: ProfileScope, *, eager: bool = False) -> Persistence
 
 @contextmanager
 def open_persistence_reader(target: str | Path, *, patience_s: Optional[float] = None,
-                            check_drift: bool = False, record_init_error: bool = True) -> Iterator[Persistence]:
+                            check_drift: bool = False, record_init_error: bool = True) -> Generator[Persistence, None, None]:
     """An owned, read-only handle over one target, closed on exit or by its ``close``.
 
     ``target`` is a profile name, a Hermes home directory, or a database file (a ``state.db`` path or any existing
@@ -294,7 +321,7 @@ def open_persistence_reader(target: str | Path, *, patience_s: Optional[float] =
 
 
 @contextmanager
-def open_long_read(db: Any, *, patience_s: Optional[float] = None) -> Iterator[Any]:
+def open_long_read(db: Any, *, patience_s: Optional[float] = None) -> Generator[Any, None, None]:
     """A handle for one long read of ``db``'s store that leaves the store's writer free: a side read-only handle on
     the store's file, or ``db`` itself when one is not safe or cannot open.
 
@@ -393,7 +420,7 @@ def store_exists(scope: ProfileScope) -> bool:
 
 
 @contextmanager
-def live_stores() -> Iterator[list[Persistence]]:
+def live_stores() -> Generator[list[Persistence], None, None]:
     """A handle on every store this process holds open, for in-process maintenance such as the deferred search-index
     retry. Each store stays open for the block even when its last owner releases it meanwhile; a handle acts on the
     store as it is held and never opens it again. The handles close when the block exits."""

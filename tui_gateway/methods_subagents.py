@@ -210,7 +210,7 @@ def _(rid, params):
     found = False
     if agent is not None:
         try:
-            from persistence.sqlite.conversation._store.launch_causes import stamp_stop
+            from agent.interrupt_compat import stamp_stop
             stamp_stop(agent, "user_stop")
             found = bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
         except Exception:

@@ -475,20 +475,17 @@ def _session_list_delta(persistence, db_path, changed_since, include_hidden: boo
     from tui_gateway import session_change_cursor
     from types import SimpleNamespace
 
-    from persistence.sqlite._backend import SQLiteStore
-    from persistence.sqlite.conversation._store.sessions import list_sessions_rich
+    from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 
-    if (
-        db_path is None
-        or not isinstance(changed_since, str)
-        or include_subagents
-        or not isinstance(store := persistence._bound_store(), SQLiteStore)
+    if db_path is None or not isinstance(changed_since, str) or include_subagents or not hasattr(
+        persistence.sessions, "listing_rows"
     ):
         answer = {"repair": True, "change_cursor": None}
     else:
         def read_rows(ids):
-            rows = list_sessions_rich(store.holder(), limit=len(ids), order_by_last_active=True,
-                                      compact_rows=True, include_hidden=include_hidden, root_ids=ids)
+            rows = persistence.sessions.listing_rows(
+                SessionQuery(order=SessionOrder.LAST_ACTIVE, include_hidden=include_hidden), SessionWindow(len(ids)),
+                compact_rows=True, root_ids=ids)
             return [row for row in rows if not _denied_source(row)]
 
         cursor_store = SimpleNamespace(db_path=db_path, get_compression_lineage=persistence.lineage.lineage)
@@ -746,17 +743,6 @@ def _resume_adopt_stranded(ctx: _Resume) -> None:
         logger.exception("stranded-session adoption failed for %s", ctx.target)
 
 
-def _track_read_from_birth(persistence, session_id: str) -> None:
-    """Opt into unread tracking without marking an existing chat unread or overwriting its watermark."""
-    # The generic set_read(False) overwrites a watermark for the whole lineage; it is not a birth stamp.
-    from persistence.sqlite._backend import SQLiteStore
-
-    store = persistence._bound_store()
-    if isinstance(store, SQLiteStore):
-        store.holder()._execute_write(lambda conn: conn.execute(
-            "UPDATE sessions SET last_read_at = 0.0 WHERE id = ? AND last_read_at IS NULL", (session_id,)))
-
-
 def _resume_materialize_minted(ctx: _Resume) -> None:
     """Row for a minted-but-never-persisted key (#96793): adopt the id, not 4007.
 
@@ -771,16 +757,19 @@ def _resume_materialize_minted(ctx: _Resume) -> None:
     not clobbered (only its NULL model/source columns would fill in).
     """
     from persistence.conversation.sessions import NewSession
+    persistence = ctx.persistence
+    if persistence is None:
+        return
     try:
-        ctx.persistence.sessions.create(NewSession(
+        persistence.sessions.create(NewSession(
             session_id=ctx.target,
             source=_resolve_session_source(_str_param(ctx.params, "source") or None),
             model=_resolve_model(),
             profile_name=profile_name_for_home(ctx.profile_home) or _response_profile_name(ctx.profile),
         ))
-        if _transport_tracks_read(current_transport()):
-            _track_read_from_birth(ctx.persistence, ctx.target)
-        ctx.found = _row_of(ctx.persistence.sessions.get(ctx.target))
+        if _transport_tracks_read(current_transport()) and hasattr(persistence.sessions, "track_read_from_birth"):
+            persistence.sessions.track_read_from_birth(ctx.target)
+        ctx.found = _row_of(persistence.sessions.get(ctx.target))
         logger.info(
             "materialized session row for minted-but-unpersisted key %s (resume no longer 4007s)",
             ctx.target,
@@ -791,15 +780,11 @@ def _resume_materialize_minted(ctx: _Resume) -> None:
 
 def _mobile_resume_identity(persistence, root_id):
     """Keep mobile resume's exact, unambiguous Bot Chat registry check on the same profile store."""
-    from persistence.sqlite._backend import SQLiteStore
     from bots.roster_probe import BOT_CHAT_TITLE
 
-    store = persistence._bound_store()
-    if not isinstance(store, SQLiteStore):
+    if not hasattr(persistence.sessions, "unique_title_id"):
         raise ValueError("canonical registry unavailable")
-    with store.holder()._read_ctx() as conn:
-        rows = conn.execute("SELECT id FROM sessions WHERE title = ? LIMIT 2", (BOT_CHAT_TITLE,)).fetchall()
-    if len(rows) != 1 or rows[0][0] != root_id:
+    if persistence.sessions.unique_title_id(BOT_CHAT_TITLE) != root_id:
         raise ValueError("canonical identity mismatch")
     root = _row_of(persistence.sessions.get(root_id))
     chain = persistence.lineage.chain(root_id)

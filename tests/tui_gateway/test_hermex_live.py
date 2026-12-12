@@ -387,18 +387,17 @@ def test_legacy_tool_call_copies_keep_the_canonical_representative(live_home):
     assert [m["id"] for m in window["messages"]] == [newer]
 
 
-@pytest.mark.parametrize("stage", ["owned_lineage", "_metadata_search"])
+@pytest.mark.parametrize("stage", ["owned_lineage", "metadata_ids"])
 def test_search_budget_interruption_outside_batch_requires_page_retry(live_home, monkeypatch, stage):
-    import hermex_live_reads as reads
+    from persistence.sqlite.conversation.mobile_history import SQLiteHistorySnapshot
 
-    operation = getattr(reads, stage)
+    operation = getattr(SQLiteHistorySnapshot, stage)
 
-    def interrupt(*args, **kwargs):
-        conn = kwargs["conn"] if stage == "owned_lineage" else args[1]
-        conn.set_progress_handler(lambda: 1, 1)
-        return operation(*args, **kwargs)
+    def interrupt(snapshot, *args, **kwargs):
+        snapshot._conn.set_progress_handler(lambda: 1, 1)
+        return operation(snapshot, *args, **kwargs)
 
-    monkeypatch.setattr(reads, stage, interrupt)
+    monkeypatch.setattr(SQLiteHistorySnapshot, stage, interrupt)
     params = {"session_id": "chat"} if stage == "owned_lineage" else {}
     response = rpc("session.search", query="needle", **params)
     assert response["error"] == {
@@ -409,7 +408,7 @@ def test_search_budget_interruption_outside_batch_requires_page_retry(live_home,
 
 def test_search_interrupted_seek_before_batch_keeps_a_cursor(live_home, monkeypatch):
     """A seek interrupted before fetching keeps its cursor; fetched batches must finish."""
-    import hermex_search_pages as pages
+    from persistence.sqlite.conversation._store import hermex_search_pages as pages
 
     operation = pages.candidates
 
@@ -477,14 +476,15 @@ def test_search_over_budget_batch_advances_and_terminates(live_home, monkeypatch
             db.append_message("chat", "user", f"filler {i}")
     clock = SimpleNamespace(offset=0.0)
     monkeypatch.setattr(reads, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + clock.offset))
-    operation = reads._lineage_rows
+    from persistence.sqlite.conversation.mobile_history import SQLiteHistorySnapshot
+    operation = SQLiteHistorySnapshot.lineage_rows
 
     def over_budget(*args, **kwargs):
         # Real lineage SQL exceeds the 1000-op progress interval after the deadline.
         clock.offset = 10.0
         return operation(*args, **kwargs)
 
-    monkeypatch.setattr(reads, "_lineage_rows", over_budget)
+    monkeypatch.setattr(SQLiteHistorySnapshot, "lineage_rows", over_budget)
     first = result("session.search", query="needle", session_id=session_id, limit=1)
     assert [m["message_id"] for g in first["results"] for m in g["matches"]] == [str(needle)]
     assert first["next_cursor"] is not None

@@ -98,7 +98,7 @@ def test_compression_is_continuation_and_explicit_receipt_refines_unknown(tmp_pa
 
 
 def test_interruption_cause_requires_receipt_and_precedes_cancellation_error():
-    from hermes_state_launch_causes import result_cause, GATEWAY_RESTART
+    from session_rules.launches import result_cause, GATEWAY_RESTART
     assert result_cause({'completed': True}) == 'success'
     assert result_cause({'error': 'fixture'}) == 'error'
     assert result_cause({'interrupted': True}) == 'unknown'
@@ -109,7 +109,7 @@ def test_interruption_cause_requires_receipt_and_precedes_cancellation_error():
 def test_a_later_restart_does_not_reclassify_an_already_requested_user_stop():
     from threading import Event
     from types import SimpleNamespace
-    from hermes_state_launch_causes import stamp_stop
+    from agent.interrupt_compat import stamp_stop
     agent = SimpleNamespace(_hard_interrupt_requested=Event())
     stamp_stop(agent, 'user_stop')
     agent._hard_interrupt_requested.set()

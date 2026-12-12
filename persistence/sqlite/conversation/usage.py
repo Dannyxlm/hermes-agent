@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Optional
 
-from persistence import SessionId
+from persistence import JsonValue, SessionId
 from persistence.conversation.usage import (
     AuxiliaryTaskUsage, BillingRoute, PromptCacheClockRecord, RouteUsage, TokenCounts, UsageDelta, UsageTotals,
     UsageTotalsQuery,
@@ -33,6 +33,7 @@ def _delta_kwargs(delta: UsageDelta) -> dict[str, Any]:
     tokens = delta.tokens
     return {
         "source": delta.source,
+        **({"turn_id": delta.turn_id} if delta.turn_id is not None else {}),
         "input_tokens": tokens.input_tokens,
         "output_tokens": tokens.output_tokens,
         "cache_read_tokens": tokens.cache_read_tokens,
@@ -65,6 +66,7 @@ class SQLiteUsageRepository:
         self, session_id: SessionId, task: str, *, model: Optional[str] = None, billing_provider: Optional[str] = None,
         billing_base_url: Optional[str] = None, tokens: TokenCounts = TokenCounts(),
         estimated_cost_usd: Optional[float] = None, api_call_count: int = 1,
+        usage_events: Optional[list[dict[str, JsonValue]]] = None,
     ) -> None:
         holder = self._store.holder()
         with refusals(holder, session_id):
@@ -73,7 +75,7 @@ class SQLiteUsageRepository:
                 input_tokens=tokens.input_tokens, output_tokens=tokens.output_tokens,
                 cache_read_tokens=tokens.cache_read_tokens, cache_write_tokens=tokens.cache_write_tokens,
                 reasoning_tokens=tokens.reasoning_tokens, estimated_cost_usd=estimated_cost_usd,
-                api_call_count=api_call_count)
+                api_call_count=api_call_count, usage_events=usage_events)
 
     def set_billing_route(self, session_id: SessionId, *, provider: str, base_url: str,
                           billing_mode: Optional[str] = None) -> None:

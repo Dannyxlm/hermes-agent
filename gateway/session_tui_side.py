@@ -186,7 +186,7 @@ async def background(connection, ref, params):
     def body():
         from tui_gateway.methods_prompt import _final_response_text
         with _side_scope(authority, policy, task_id):
-            db = authority_persistence(authority)._bound_store().holder()
+            db = authority_persistence(authority)
             launch_id = reserve_background(db, ref.session_id, task_id, text, policy.platform)
             agent = None
             try:

@@ -2,14 +2,14 @@
 reads use indexed metadata only, never messages or JSONL transcripts.
 """
 import json
-import time
 from decimal import Decimal
 from math import nextafter
 
 from agent.api_value_pricing import estimate_aggregate_api_value_decimal, get_api_value_rates
 from agent.usage_pricing import CanonicalUsage
 
-_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "api_call_count")
+from session_rules.usage import USAGE_COUNTERS as _COUNTERS, follows_usage_parent, resolve_usage_chat
+
 _PROVIDER = "COALESCE(NULLIF(provider,''),'unknown')"
 _SUMS = ", ".join(f"COALESCE(SUM(e.{key}),0) AS {key}" for key in _COUNTERS)
 
@@ -45,48 +45,13 @@ def _minimum_float(value):
     return amount
 
 
-def follows_usage_parent(source, model_config, parent_end_reason):
-    delegated = source in {"subagent", "delegate"}
-    if model_config:
-        try:
-            config = json.loads(model_config)
-            if isinstance(config, dict) and config.get("_branched_from"):
-                return False
-            delegated = delegated or isinstance(config, dict) and bool(config.get("_delegate_from"))
-        except (ValueError, TypeError):
-            pass
-    return parent_end_reason == "compression" or delegated
-
-
 def _chat_id(conn, session_id):
-    """Compression and delegated work belong to the owning chat; explicit branches do not."""
-    seen = set()
-    while session_id not in seen:
-        seen.add(session_id)
-        row = conn.execute("SELECT s.parent_session_id, s.source, s.model_config, p.end_reason "
+    def read_parent(sid):
+        return conn.execute("SELECT s.parent_session_id, s.source, s.model_config, p.end_reason "
                            "FROM sessions s LEFT JOIN sessions p ON p.id=s.parent_session_id WHERE s.id=?",
-                           (session_id,)).fetchone()
-        if not row or not row[0]:
-            break
-        if not follows_usage_parent(row[1], row[2], row[3]):
-            break
-        session_id = row[0]
-    return session_id
+                           (sid,)).fetchone()
 
-
-def record_usage_event(conn, session_id, *, model, provider, counts, task="", turn_id=None, occurred_at=None):
-    usage = CanonicalUsage(**{key: int(counts.get(key) or 0) for key in _COUNTERS if key != "api_call_count"})
-    value = estimate_aggregate_api_value_decimal(model, usage, provider=provider,
-                                                api_call_count=int(counts.get("api_call_count") or 0))
-    exact = value["estimated_cost_usd"]
-    conn.execute("""INSERT INTO usage_events (
-        session_id, chat_id, occurred_at, turn_id, model, provider, task,
-        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, api_call_count,
-        estimated_cost_usd, price_reason, pricing_date, source_url)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (session_id, _chat_id(conn, session_id), time.time() if occurred_at is None else occurred_at,
-         turn_id or None, model, provider, task, *[int(counts.get(k) or 0) for k in _COUNTERS],
-         float(exact) if exact is not None else None, value["reason"], value["pricing_date"], value["source_url"]))
+    return resolve_usage_chat(session_id, read_parent)
 
 
 def _event_value(model, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,

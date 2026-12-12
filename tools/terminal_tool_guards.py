@@ -1,6 +1,6 @@
 """Pre-execution guards for the terminal tool.
 
-Pure functions that decide whether a command may run at all: workdir
+Pure functions for command admission, Docker host access, PTY safety, workdir
 validation, the foreground long-lived/background-operator guidance, the
 supervised-gateway lifecycle block, and the Windows self-repo git guard.
 Each ``*_block`` helper returns a finished JSON error string, or None when
@@ -47,6 +47,36 @@ def _validate_workdir(workdir: str) -> str | None:
                 "Use a simple filesystem path without shell metacharacters."
             )
     return None
+
+
+def _docker_volume_uses_host_path(volume_spec: str) -> bool:
+    """Return True when a docker volume spec bind-mounts a host path."""
+    if not isinstance(volume_spec, str):
+        return False
+    vol = volume_spec.strip()
+    return bool(vol) and (
+        vol.startswith(("/", "~", "./", "../")) or
+        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
+    )
+
+
+def _docker_has_host_access(config: dict[str, Any]) -> bool:
+    """Return True when a Docker sandbox exposes host paths through bind mounts."""
+    if config.get("env_type") != "docker":
+        return False
+    # With the flag on, a session's own workspace is bound at /workspace even when the launch dir
+    # is not (a backend launched under /root has no config host_cwd): never assume an empty sandbox.
+    if config.get("docker_mount_cwd_to_workspace"):
+        return True
+    return any(_docker_volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))
+
+
+def _command_requires_pipe_stdin(command: str) -> bool:
+    """True when PTY mode would break a stdin-driven command: `gh auth login
+    --with-token` waits for EOF on piped stdin, and under a PTY
+    `process.submit()` only sends a newline, so it hangs forever."""
+    normalized = " ".join(command.lower().split())
+    return normalized.startswith("gh auth login") and "--with-token" in normalized
 
 
 def _safe_command_preview(command: Any, limit: int = 200) -> str:

@@ -1,9 +1,12 @@
 """Profile-local launch provenance. It never grants access or changes session lineage."""
+import json
 import math
 import time
 
+from .optional_launch import transactional_launch
+from session_rules.launches import TERMINAL_CAUSES, short_title
+
 KINDS = frozenset({'helper', 'lane', 'teammate', 'check_in', 'check_in_run', 'process', 'background'})
-TERMINAL_CAUSES = frozenset({'success', 'error', 'user_stop', 'parent_stop', 'owner_restart', 'failed_start', 'unknown'})
 RECORD_FIELDS = frozenset({'launch_id', 'kind', 'launcher_profile', 'launcher_session_id', 'child_profile',
                            'parent_launch_id', 'batch_id', 'batch_name', 'title', 'backend_ref', 'next_run_at'})
 
@@ -21,7 +24,6 @@ def thread_parents(db, profile, lineages):
     ``lineages`` contains only selected compression continuations, never ordinary forks.
     A parent link, launch kind or title alone is not evidence of a thread-tool launch.
     """
-    import json
     if not lineages:
         return {}
     rows = db._read_all("""
@@ -38,6 +40,38 @@ def thread_parents(db, profile, lineages):
     return result
 
 
+def ancestor_thread_parents(db, profile, ids):
+    """Only self or SELECTED compression ancestors can supply launch evidence.
+
+    Never project forward: a malformed descendant binding must not relabel its human
+    ancestor. The selected-step predicate also rejects ordinary branch/reset children
+    and unselected siblings. Cycles and depth-capped walks provide no evidence.
+    """
+    from .compression import _CHAIN_CAP, _CHAIN_STEP_SQL
+
+    if not ids:
+        return {}
+    step = _CHAIN_STEP_SQL.replace('parent.id = ?', 'parent.id = p.id')
+    rows = db._read_all(f"""
+        WITH RECURSIVE ancestors(key,id,depth,seen,cycle) AS (
+            SELECT requested.value,s.id,0,'/' || hex(s.id) || '/',0
+            FROM json_each(?) requested CROSS JOIN sessions s ON s.id=requested.value
+            UNION ALL
+            SELECT a.key,p.id,a.depth+1,a.seen || hex(p.id) || '/',
+                instr(a.seen,'/' || hex(p.id) || '/')>0
+            FROM ancestors a CROSS JOIN sessions s ON s.id=a.id
+            JOIN sessions p ON p.id=s.parent_session_id
+            WHERE a.depth < ? AND NOT a.cycle AND s.id=({step})
+        )
+        SELECT key,id FROM ancestors
+        WHERE key NOT IN (SELECT key FROM ancestors WHERE cycle OR depth>=?)
+    """, (json.dumps(ids), _CHAIN_CAP, _CHAIN_CAP))
+    lineages = {}
+    for row in rows:
+        lineages.setdefault(row['key'], []).append(row['id'])
+    return thread_parents(db, profile, lineages)
+
+
 def exclude_threads_where(profile):
     """SQL list scope, before paging/counts. Only bound thread-tool provenance qualifies.
 
@@ -50,10 +84,6 @@ def exclude_threads_where(profile):
         WHERE substr(launch_id,1,7)='thread:' AND child_profile=?
           AND child_session_id IS NOT NULL AND length(trim(launcher_session_id))>0
     )""", [profile]
-
-
-def short_title(title):
-    return title if title is None or len(title) <= 40 else title[:39] + '…'
 
 
 def validate_record(payload):
@@ -116,6 +146,20 @@ def finish_launch(conn, launch_id, terminal_cause):
                  (time.time(), terminal_cause, launch_id, terminal_cause))
 
 
+@transactional_launch
+def bind_run_session(conn, request, session_id):
+    from gateway.session_cron import scheduler_execution_id
+    from cron.launches import run_fields
+    job = request.get('cron_job')
+    if not job or job.get('creator_profile') is None:
+        return
+    eid = scheduler_execution_id(job['id'], request['request_id'])
+    fields = run_fields(job, eid)
+    if not conn.execute('SELECT 1 FROM work_launches WHERE launch_id=?', (fields['launch_id'],)).fetchone():
+        record_launch(conn, **fields)
+    bind_launch(conn, fields['launch_id'], child_session_id=session_id, backend_ref=eid)
+
+
 def sync_job_launches(conn, jobs, removed_ids):
     from datetime import datetime
     schedules = []
@@ -139,6 +183,42 @@ def launch_write_patience(db) -> dict:
     unbounded; upstream 4c5b875f69 made ``patience_s`` bound it too, which turned patience 0 into
     "drop the launch record whenever another thread is mid-write"."""
     return {"patience_s": 0, "mutex_patience_s": db._WRITE_PATIENCE_S}
+
+
+def reserve_background(holder, *, parent_session_id, child_session_id, title, source, fallback_profile):
+    from .sessions import _own_profile_name
+    from .worker_lifecycle import insert_session_row_in_transaction
+
+    lid = 'background:' + child_session_id
+
+    def write(conn):
+        parent = conn.execute('SELECT profile_name FROM sessions WHERE id=?', (parent_session_id,)).fetchone()
+        profile = (parent[0] if parent else None) or fallback_profile or _own_profile_name(holder) or 'default'
+        record_launch(conn, launch_id=lid, kind='background', launcher_profile=profile,
+                      launcher_session_id=parent_session_id, child_profile=profile, title=title,
+                      backend_ref=child_session_id)
+        insert_session_row_in_transaction(holder, conn, child_session_id, source, profile_name=profile)
+        bind_launch(conn, lid, child_session_id=child_session_id, backend_ref=child_session_id)
+
+    holder._execute_write(write, **launch_write_patience(holder))
+    return lid
+
+
+def reserve_helper(holder, *, parent_session_id, child_session_id, metadata):
+    from .sessions import _own_profile_name
+    from .worker_lifecycle import insert_session_row_in_transaction
+
+    def reserve(conn):
+        parent = conn.execute("SELECT profile_name FROM sessions WHERE id=?", (parent_session_id,)).fetchone()
+        profile = parent[0] if parent and parent[0] else _own_profile_name(holder)
+        record_launch(conn, **metadata, kind="helper", launcher_profile=profile,
+                      launcher_session_id=parent_session_id, child_profile=profile)
+        insert_session_row_in_transaction(holder, conn, child_session_id, "subagent",
+                                          model_config={"_delegate_from": parent_session_id},
+                                          parent_session_id=parent_session_id, profile_name=profile)
+        bind_launch(conn, metadata["launch_id"], child_session_id=child_session_id)
+
+    holder._execute_write(reserve, **launch_write_patience(holder))
 
 
 def sync_stored_launch_jobs(holder, jobs, removed_ids):

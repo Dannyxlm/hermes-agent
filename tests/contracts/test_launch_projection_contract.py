@@ -1,0 +1,97 @@
+"""Cross-backend checks for launch binding, session reads and delegation retention."""
+
+from persistence import SessionId
+from persistence.authority.coordination import DeliveryState, OwnerStamp
+from persistence.conversation.messages import ConversationRequest, NewMessage
+from persistence.conversation.sessions import NewSession, SessionCountQuery, SessionQuery, SessionWindow
+
+
+def test_launch_reservations_keep_bound_profile_and_distinguish_detached_work(backend, scope_a, scope_b):
+    store = backend.open(scope_a)
+    other = backend.open(scope_b)
+    store.sessions.create(NewSession(SessionId("parent"), "cli", profile_name="owner"))
+    lid = store.sessions.reserve_background(
+        parent_session_id="parent", child_session_id="bg", title="work", source="cli",
+    )
+    store.sessions.reserve_helper(
+        parent_session_id="parent", child_session_id="helper", metadata={"launch_id": "child", "title": "work"},
+    )
+    assert store.sessions.get("bg").parent_session_id is None
+    assert store.sessions.get("helper").model_config["_delegate_from"] == "parent"
+    for key, sid in ((lid, "bg"), ("child", "helper")):
+        store.sessions.finish_launch(key, "success")
+        assert store.sessions.thread_launch(key) == {
+            "child_session_id": sid, "launcher_session_id": "parent", "launcher_profile": "owner",
+        }
+        assert store.sessions.family_matches_owner(sid, "owner")
+        assert not store.sessions.family_matches_owner(sid, "other")
+        assert other.sessions.thread_launch(key) is None
+    assert not store.sessions.has_unowned_sessions()
+    assert not store.sessions.family_matches_owner("missing", "owner")
+
+
+def test_listing_filters_before_paging_and_hydrates_only_selected_roots(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = store.runtime.begin_epoch(instance_id="fixture")
+    for sid in ("chat", "archived", "thread"):
+        store.sessions.create(NewSession(SessionId(sid), "cli"))
+    store.sessions.set_title("chat", "unique")
+    assert store.sessions.unique_title_id("unique") == "chat"
+    assert store.sessions.unique_title_id("missing") is None
+    store.sessions.set_archived("archived", True)
+    fields = dict(started_by_session="chat", started_by_profile=store.sessions.store_owner(), launch_id="thread:one")
+    store.bindings.bind_resumed_launch(epoch=epoch + 1, session_id="thread", fields=fields)
+    assert store.sessions.thread_launch("thread:one") is None
+    store.bindings.bind_resumed_launch(epoch=epoch, session_id="thread", fields=fields)
+    assert store.lineage.thread_parents(["chat", "thread"]) == {"thread": "chat"}
+    query, window = SessionQuery(sources=("cli",)), SessionWindow(limit=1)
+    store.messages.append_batch("chat", [NewMessage("user", "a preview")])
+    selected = store.sessions.listing_rows(query, window, selection_only=True, exclude_threads=True)
+    assert [row["id"] for row in selected] == ["chat"]
+    hydrated = store.sessions.hydrate_listing(selected, compact_rows=True)
+    assert [(row["id"], row["preview"]) for row in hydrated] == [("chat", "a preview")]
+    assert store.sessions.listing_rows(query, window, root_ids=[]) == []
+    assert store.sessions.listing_counts(SessionCountQuery(), exclude_threads=True) == (1, 1)
+    assert store.sessions.listing_counts(SessionCountQuery()) == (2, 1)
+
+
+def test_read_watermark_visible_dialogue_and_replay_preserve_distinct_identity(backend, scope_a):
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession(SessionId("chat"), "cli"))
+    store.sessions.track_read_from_birth("chat")
+    assert store.sessions.get("chat").last_read_at == 0.0
+    store.sessions.set_read("chat")
+    stamp = store.sessions.get("chat").last_read_at
+    store.sessions.track_read_from_birth("chat")
+    assert store.sessions.get("chat").last_read_at == stamp > 0
+    store.messages.append_batch("chat", [
+        NewMessage("user", "again", message_uid="earlier"),
+        NewMessage("user", "again", message_uid="staged"),
+    ])
+    request = ConversationRequest(include_row_ids=True, repair_alternation=True, exclude_message_uid="staged")
+    assert [row.message_uid for row in store.messages.read_conversation("chat", request)] == ["earlier"]
+    store.messages.append_batch("chat", [NewMessage("assistant", "internal", display_kind="hidden")])
+    assert store.messages.latest_visible_dialogue("chat") == {
+        "role": "user", "content": "again", "display_kind": None, "display_metadata": None,
+    }
+
+
+def test_receipt_metadata_omits_payload_and_retention_marks_dropped_results(backend, scope_a):
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession(SessionId("chat"), "cli"))
+    epoch = store.runtime.begin_epoch(instance_id="fixture")
+    record, _ = store.admissions.admit(
+        epoch=epoch, session_id="chat", principal_id="p", request_id="turn", payload={"text": "fixture"},
+    )
+    keys = ("admission_id", "target_session_id", "principal_id", "seq", "status", "outcome", "owner_epoch", "generation")
+    assert store.admissions.receipt_metadata(admission_id=record.admission_id) == {key: getattr(record, key) for key in keys}
+    ledger = store.coordination
+    ledger.record_delegation_dispatch(
+        delegation_id="id", origin_session="origin", origin_ui_session_id="ui", parent_session_id="chat",
+        dispatched_at=1, owner=OwnerStamp(pid=1, started_at=None), task={},
+    )
+    ledger.record_delegation_completion(delegation_id="id", state="completed", completed_at=2, event={}, result={"ok": True})
+    ledger.prune_delegation_history(now=10, cutoff=0, max_completed=1, max_pending=0)
+    dropped = ledger.get_delegation(delegation_id="id")
+    assert dropped.delivery_state == DeliveryState.DROPPED
+    assert dropped.result == {"ok": True}

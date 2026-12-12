@@ -151,7 +151,7 @@ def test_recoverable_launch_statement_rolls_back_only_optional_effects(tmp_path,
 @pytest.mark.parametrize('code', [sqlite3.SQLITE_IOERR, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_INTERRUPT])
 def test_injected_transaction_abort_propagates_the_original_error_once(tmp_path, monkeypatch, caplog, code):
     from persistence.sqlite.conversation._store import launches as hermes_state_launches
-    import hermes_state_optional_launch
+    from persistence.core import launches as hermes_state_optional_launch
     error = sqlite3.OperationalError('injected transaction-aborting launch failure')
     error.sqlite_errorcode = code
     def aborted(conn, **payload):

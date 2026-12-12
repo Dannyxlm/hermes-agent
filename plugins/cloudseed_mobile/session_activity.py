@@ -5,9 +5,8 @@ import math
 
 from fastapi import HTTPException
 from hermes_constants import get_hermes_home
-from persistence.sqlite._state.holders import read_only_db_uri
-from persistence.sqlite._schema_ddl import _non_continuation_child_sql
-from persistence.sqlite.conversation._store.sessions import _LINEAGE_CTE_SQL
+from sqlite_support import read_only_db_uri
+from persistence_assembly import mobile_activity
 from plugins.cloudseed_mobile.scope import profile_id
 from tui_gateway.side_task_activity import registry
 
@@ -20,42 +19,15 @@ def _valid_id(value):
 
 
 def _lineages(home, ids):
-    parents = {sid: [sid] for sid in ids}
     path = home / 'state.db'
     if not path.is_file():
-        return parents
+        return {sid: [sid] for sid in ids}
     # A batch opens one read-only connection, never SessionDB (which can migrate).
     db = sqlite3.connect(read_only_db_uri(path), uri=True, timeout=1)
     try:
-        sql = """
-            WITH RECURSIVE roots(root) AS (VALUES {}),
-            ancestors(root,id) AS (
-                SELECT root,root FROM roots
-                UNION
-                SELECT a.root,parent.id FROM ancestors a
-                JOIN sessions child ON child.id=a.id
-                JOIN sessions parent ON parent.id=child.parent_session_id
-                WHERE parent.end_reason='compression'
-                {continuation}
-            ),
-            descendants(root,id) AS (
-                SELECT root,root FROM roots
-                UNION
-                SELECT d.root,child.id FROM descendants d
-                JOIN sessions parent ON parent.id=d.id
-                JOIN sessions child ON child.parent_session_id=parent.id
-                WHERE parent.end_reason='compression'
-                {continuation}
-            )
-            SELECT root,id FROM ancestors UNION SELECT root,id FROM descendants
-        """.format(','.join('(?)' for _ in ids),
-                   continuation=_non_continuation_child_sql('child.', 'parent.id'))
-        parents = {sid: [] for sid in ids}
-        for root, member in db.execute(sql, ids):
-            parents[root].append(member)
+        return mobile_activity(db).lineages(ids)
     finally:
         db.close()
-    return parents
 
 
 def _agent_snapshot():
@@ -173,17 +145,7 @@ def session_activity(profile, stored_session_id):
     if not stored_session_id or len(stored_session_id) > 512 or '\x00' in stored_session_id:
         raise ValueError('Invalid stored session id')
     home = get_hermes_home()
-    parents = [stored_session_id]
-    path = home / 'state.db'
-    # Do not instantiate SessionDB: even initialization may migrate/create state.
-    if path.is_file():
-        db = sqlite3.connect(read_only_db_uri(path), uri=True, timeout=1)
-        try:
-            parents = [row[0] for row in db.execute(
-                _LINEAGE_CTE_SQL + ' SELECT id FROM lineage',
-                (stored_session_id, stored_session_id))]
-        finally:
-            db.close()
+    parents = _lineages(home, [stored_session_id])[stored_session_id]
     return {'version': 1, 'profile': profile, 'stored_session_id': stored_session_id,
             'epoch': registry.epoch, 'complete': True,
             'tasks': registry.snapshot(home, parents)}

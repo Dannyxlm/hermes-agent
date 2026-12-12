@@ -381,6 +381,26 @@ class SQLiteHostedRoomDriverRepository:
         self._bare_files = HostedFiles(store)
         self._read_only = store.read_only
 
+    def with_current_approval_authority(
+        self, *, placement: HostedPlacement, room_id: str, member_id: str, task_id: str,
+        execution_generation: int, gateway_id: str, epoch: int, answer: Callable[[], Any],
+    ) -> Any:
+        def settle(conn):
+            room = conn.execute("SELECT authority_gateway_id, authority_epoch, disbanded_at FROM hosted_rooms "
+                                "WHERE room_id=?", (room_id,)).fetchone()
+            if room is None or (room[0], room[1]) != (gateway_id, epoch) or room[2] is not None:
+                raise RuntimeError("room approval authority changed")
+            row = conn.execute("SELECT * FROM hosted_room_driver_tasks WHERE room_id=? AND task_id=?",
+                               (room_id, task_id)).fetchone()
+            task = _task_from_row(row) if row is not None else None
+            if (task is None or task["status"] != "running" or task["execution_generation"] != execution_generation
+                    or task["run_gateway_id"] != gateway_id
+                    or str(task["payload"].get("target_member_id") or task["payload"]["target_profile"]) != member_id):
+                raise RuntimeError("room approval task is no longer current")
+            return answer()
+
+        return self._files._hosted_write(placement, settle, immediate=True)
+
     def _transition(
         self, placement: HostedPlacement, identity: HostedTaskIdentity, *, sql: str, set_params: tuple[Any, ...],
         fence_params: tuple[Any, ...], stale: str, now: float, lease: DriverLease | None = None,

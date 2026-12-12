@@ -23,6 +23,7 @@ from persistence.gateway.hosted_rooms import (
     HostedRoomError,
     HostedRoomRefusal,
     RoomConflictError,
+    room_memory_trigger_key,
 )
 from session_rules.legacy_local import same_owner
 
@@ -115,13 +116,16 @@ def _adopt_legacy_room(tables: HostedTables, existing: dict[str, Any], *, member
     return {**room_from_row(existing, idempotent=True), "adopted": True, "claim_event": event_from_row(claim)}
 
 
-def _existing_room(tables: HostedTables, existing: dict[str, Any], *, name: str, members: list[dict[str, Any]], members_json: str, gateway_id: str, now: float) -> dict[str, Any]:
+def _existing_room(
+    tables: HostedTables, existing: dict[str, Any], *, name: str, members: list[dict[str, Any]],
+    members_json: str, meeting_json: str | None, gateway_id: str, now: float,
+) -> dict[str, Any]:
     """An existing room: the idempotent replay, the legacy adoption or a conflict."""
     if existing["disbanded_at"] is not None:
         raise RoomConflictError("room_id belongs to a disbanded room")
     legacy = existing["authority_gateway_id"] == "legacy" and gateway_id != "legacy"
     members_match = existing["members_json"] == members_json or (legacy and rules.legacy_members_match(existing["members_json"], members))
-    if existing["name"] != name or not members_match:
+    if existing["name"] != name or not members_match or existing.get("meeting_json") != meeting_json:
         raise RoomConflictError("room_id already exists with different state")
     if legacy:
         return _adopt_legacy_room(tables, existing, members_json=members_json, gateway_id=gateway_id, now=now)
@@ -130,19 +134,23 @@ def _existing_room(tables: HostedTables, existing: dict[str, Any], *, name: str,
     return room_from_row(existing, idempotent=True)
 
 
-def _create(tables: HostedTables, *, room_id: str, name: str, members: list[dict[str, Any]], members_json: str, gateway_id: str, now: float) -> dict[str, Any]:
+def _create(
+    tables: HostedTables, *, room_id: str, name: str, members: list[dict[str, Any]],
+    members_json: str, meeting_json: str | None, gateway_id: str, now: float,
+) -> dict[str, Any]:
     """Create the room after the owner claim: a retired id refuses, an existing room goes through :func:`_existing_room`, the active-room cap applies to a new one."""
     if room_id in tables["hosted_room_retired_ids"]:
         raise RoomConflictError("room_id belongs to a disbanded room")
     existing = tables["hosted_rooms"].get(room_id)
     if existing is not None:
-        return _existing_room(tables, existing, name=name, members=members, members_json=members_json, gateway_id=gateway_id, now=now)
+        return _existing_room(tables, existing, name=name, members=members, members_json=members_json,
+                              meeting_json=meeting_json, gateway_id=gateway_id, now=now)
     if sum(row["disbanded_at"] is None for row in tables["hosted_rooms"].values()) >= rules.MAX_ACTIVE_ROOMS:
         raise HostedRoomError("This host has too many active Group Chats. Delete one and try again.")
     row = tables["hosted_rooms"][room_id] = {
         "room_id": room_id, "name": name, "members_json": members_json, "authority_gateway_id": gateway_id,
         "authority_epoch": 1, "next_seq": 1, "event_bytes": 0, "revision": 1, "created_at": now, "updated_at": now,
-        "disbanded_at": None}
+        "disbanded_at": None, "meeting_json": meeting_json}
     return {**room_from_row(row, latest_seq=False), "members": members}
 
 
@@ -175,17 +183,23 @@ class InMemoryHostedRoomRepository(HostedRoomLogMixin, HostedRoomHandoffMixin):
         if stored is None or not same_owner(stored, actor, owner):
             raise AuthorityRefusal("permission_denied")
 
-    def create_room(self, *, placement: HostedPlacement, room_id: str, name: str, members: Sequence[Mapping[str, JsonValue]], authority_gateway_id: str, owner: HostedOwnerClaim | None = None, now: float | None = None) -> Mapping[str, JsonValue]:
+    def create_room(
+        self, *, placement: HostedPlacement, room_id: str, name: str, members: Sequence[Mapping[str, JsonValue]],
+        authority_gateway_id: str, owner: HostedOwnerClaim | None = None,
+        meeting: Mapping[str, JsonValue] | None = None, now: float | None = None,
+    ) -> Mapping[str, JsonValue]:
         room_id = rules.room_id(room_id)
         name = rules.validate_room_name(name)
         normalized, members_json = rules.validate_members(members)
+        meeting_json = rules.compact_json(dict(meeting)) if meeting is not None else None
         gateway_id = rules.actor_id(authority_gateway_id, "authority_gateway_id")
         timestamp = rules.clock(now)
         if owner is not None and placement != "profile":
             raise ValueError("an owner claim requires placement='profile'")
         with write_tables(self._store, placement) as tables:
             claimed = owner is not None and self._claim_for_create(tables, room_id, owner)
-            room = _create(tables, room_id=room_id, name=name, members=normalized, members_json=members_json, gateway_id=gateway_id, now=timestamp)
+            room = _create(tables, room_id=room_id, name=name, members=normalized, members_json=members_json,
+                           meeting_json=meeting_json, gateway_id=gateway_id, now=timestamp)
         if claimed:
             assert owner is not None
             self._meta()[OWNER_PREFIX + room_id] = owner.actor
@@ -281,6 +295,33 @@ class InMemoryHostedRoomRepository(HostedRoomLogMixin, HostedRoomHandoffMixin):
 
     def owner(self, room_id: str) -> str | None:
         return self._meta().get(OWNER_PREFIX + room_id)
+
+    def memory_trigger(
+        self, *, placement: HostedPlacement, room_id: str, source_event_seq: int,
+        authority_epoch: int, owner: OwnerRule | None = None,
+    ) -> str | None:
+        if placement != "profile":
+            return None
+        tables = read_tables(self._store, placement)
+        room = tables["hosted_rooms"].get(room_id)
+        if room is None or room["disbanded_at"] is not None or room["authority_epoch"] != authority_epoch:
+            return None
+        event = tables["hosted_room_events"].get(room_id, {}).get(source_event_seq)
+        if event is None or event["kind"] != "message.user" or event["authority_epoch"] != authority_epoch:
+            return None
+        subject = self.owner(room_id)
+        receipt = self._meta().get(room_memory_trigger_key(room_id, event["event_id"]))
+        if subject is None or receipt is None:
+            return None
+        trigger = json.loads(receipt)
+        kind = trigger.get("trigger")
+        if kind not in {"owner", "team-room"} or not same_owner(subject, trigger.get("subject"), owner):
+            return None
+        actor = json.loads(event["actor_json"])
+        expected_actor = "team-room" if kind == "team-room" else "desktop"
+        if actor.get("kind") != "user" or actor.get("id") != expected_actor:
+            return None
+        return kind
 
     def owned_rooms(self) -> frozenset[str]:
         return frozenset(key[len(OWNER_PREFIX):] for key in self._meta() if key.startswith(OWNER_PREFIX))

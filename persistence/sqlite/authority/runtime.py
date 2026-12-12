@@ -9,8 +9,8 @@ Each verb converts its typed parameters to its body's arguments, runs one body (
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal
 
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.bindings import api_generation_id, generation_request_id, local_session_id, room_session_id
@@ -36,7 +36,7 @@ from persistence.authority.vocabulary import OwnerRule
 from persistence.core.identity import SessionId
 
 from .._backend import SQLiteStore, register_repository
-from . import _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement
+from . import _local_receipts, _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement
 from ._runtime import refused
 
 __all__ = ["SQLiteSessionRuntimeRepository"]
@@ -79,6 +79,17 @@ class SQLiteSessionRuntimeRepository:
         self._store = store
 
     # Writes
+
+    def accept_local_receipt(self, receipt: dict[str, Any]) -> None:
+        _local_receipts.accept(self._store.holder(), receipt)
+
+    def settle_local_receipt(self, updated: dict[str, Any]) -> dict[str, Any]:
+        return _local_receipts.settle(self._store.holder(), updated)
+
+    def reconcile_local_receipts(
+        self, session_id: str, classify: Callable[[dict[str, Any]], Literal["live", "lost", "unsettled"]],
+    ) -> list[dict[str, Any]]:
+        return _local_receipts.reconcile(self._store.holder(), session_id, classify)
 
     def begin_epoch(self, *, instance_id: str) -> int:
         with refused():
@@ -213,6 +224,16 @@ class SQLiteSessionRuntimeRepository:
     def viewer_closes(self) -> list[tuple[str, str]]:
         with refused():
             return sorted(_runtime_ends.stored_closes(self._store.holder()))
+
+    def blocking_ledger_entry(self, session_key: str) -> tuple[str | None, str | None]:
+        with refused(), self._store.holder()._read_ctx() as conn:
+            row = conn.execute("""SELECT status,admission_id FROM (
+                SELECT status,admission_id,seq FROM session_admissions WHERE target_session_id=? AND status!='terminal'
+                UNION ALL SELECT status,NULL,0 FROM worker_executions WHERE session_id=? AND status!='terminal'
+                ) ORDER BY CASE status WHEN 'unknown' THEN 0 WHEN 'started' THEN 1 WHEN 'running' THEN 1
+                    WHEN 'registered' THEN 2 ELSE 3 END, admission_id IS NULL, seq LIMIT 1""",
+                (session_key, session_key)).fetchone()
+        return (row[0], row[1]) if row is not None else (None, None)
 
     def pending_ledger_status(self, session_key: str) -> str | None:
         with refused():

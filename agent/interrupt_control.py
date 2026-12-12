@@ -8,7 +8,7 @@ import logging
 import threading
 from typing import Optional
 
-from agent.interrupt_compat import request_hard_interrupt
+from agent.interrupt_compat import request_hard_interrupt, stamp_stop
 from tools.context import request_yield as _request_yield
 from tools.context import set_interrupt as _set_interrupt
 
@@ -315,7 +315,7 @@ class InterruptControlMixin:
         for child in children_copy:
             try:
                 if hard_cancel:
-                    from hermes_state_launch_causes import result_cause, stamp_stop
+                    from session_rules.launches import result_cause
                     cause = result_cause({"interrupted": True, "interrupt_message": message})
                     restarting = cause == "owner_restart" or getattr(self, "_launch_stop_cause", None) == "owner_restart"
                     stamp_stop(child, "owner_restart" if restarting else "parent_stop")

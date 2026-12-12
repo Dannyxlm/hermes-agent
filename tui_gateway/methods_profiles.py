@@ -105,32 +105,24 @@ _NOTICE_DISPLAY_KINDS = frozenset({"process_complete", "process_complete_notice"
 
 def _latest_message_preview_and_role(db, session_id):
     """Preview and author from the same visible row; server notices carry no author."""
-    from persistence.sqlite._backend import SQLiteStore
-    from persistence_assembly import Persistence
+    from tui_gateway.store_handles import borrow_persistence
 
-    sql = ("SELECT content, display_kind, display_metadata, role FROM messages"
-           " WHERE session_id = ? AND role IN ('user', 'assistant')"
-           " AND active = 1 AND content IS NOT NULL AND TRIM(content) != ''"
-           " AND COALESCE(display_kind, '') != 'hidden' ORDER BY id DESC LIMIT 1")
     try:
-        if isinstance(db, Persistence):
-            store = db._bound_store()
-            if not isinstance(store, SQLiteStore):
-                content = db.messages.latest_dialogue_message(session_id)
+        with borrow_persistence(db) as persistence:
+            if persistence is None:
+                return "", None
+            messages = persistence.messages
+            if not hasattr(messages, "latest_visible_dialogue"):
+                content = messages.latest_dialogue_message(session_id)
                 text = " ".join(str(content or "").split()).strip()
                 return (text[:80] + "..." if len(text) > 80 else text), None
-            with store.holder()._read_ctx_with_timeout(1.0) as conn:
-                row = conn.execute(sql, (session_id,)).fetchone()
-        else:
-            # The native mobile SQLite snapshot passes its own reader, not a second profile handle.
-            row = db._read_one(sql, (session_id,))
+            row = messages.latest_visible_dialogue(session_id)
         if not row:
             return "", None
-        text = " ".join(_notice_preview_text({"content": row[0], "display_kind": row[1],
-                                            "display_metadata": row[2]}).split()).strip()
+        text = " ".join(_notice_preview_text(row).split()).strip()
     except Exception:
         return "", None
-    role = row[3] if row[1] not in _NOTICE_DISPLAY_KINDS and text else None
+    role = row["role"] if row["display_kind"] not in _NOTICE_DISPLAY_KINDS and text else None
     return (text[:80] + "..." if len(text) > 80 else text), role
 
 

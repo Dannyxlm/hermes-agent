@@ -16,7 +16,6 @@ import pytest
 
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
-from persistence.sqlite._holder import StoreHolder
 from persistence_assembly import open_persistence, profile_scope
 from tests.tui_gateway.test_session_resume_materializes_minted_key import MINTED_KEY, real_db as real_db  # noqa: PLC0414 - imported pytest fixture
 from tui_gateway import server
@@ -77,8 +76,7 @@ def inbox_unread_after_reply(store, key):
     """What the Inbox projection says once the first reply lands (the user already left the chat)."""
     store.messages.append(key, NewMessage("assistant", "the answer", finish_reason="stop"))
     row = session_row(store, key)
-    with StoreHolder(store.scope.profile_dir / "state.db", read_only=True) as holder:
-        return page_replies(holder, [{"id": key, "last_read_at": row["last_read_at"]}])[key]["unread"]
+    return page_replies(store, [{"id": key, "last_read_at": row["last_read_at"]}])[key]["unread"]
 
 
 @pytest.mark.parametrize("user_agent", [PHONE, DESKTOP])

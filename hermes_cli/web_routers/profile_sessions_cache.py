@@ -18,7 +18,7 @@ from fastapi.encoders import jsonable_encoder
 from starlette.responses import JSONResponse, Response
 
 from hermes_cli.session_listing import subagent_listing_scope
-from persistence.sqlite._state.health import storage_state
+from persistence_assembly import profile_scope, storage_health
 
 _MAX_ENTRIES = 32
 _MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -205,7 +205,7 @@ def _dependencies(arguments: Mapping[str, Any], listing: _Listing) -> _Dependenc
                  if db_id is not None else None)
         versions.append(_ProfileVersion(
             name, str(home), _norm_home(home), db_id, profile_revision(home),
-            storage_state(db_path),
+            storage_health(profile_scope(home=home)).storage_state().value,
             (scope[0], tuple(scope[1]) if scope[1] is not None else None) if scope is not None else None))
     return _Dependencies(tuple(arguments.items()), tuple(versions))
 

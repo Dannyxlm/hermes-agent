@@ -4,11 +4,12 @@ restore, and the path-targeted verify, recovery and ledger probes."""
 from __future__ import annotations
 
 from ._backup import BackupAdmin
+from ._archive import ArchiveAdmin
 from ._doctor import DoctorAdmin
 from ._maintenance import MaintenanceAdmin
 
 __all__ = ["SQLiteStoreAdmin"]
 
 
-class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
+class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin, ArchiveAdmin):
     """Every ``StoreAdmin`` operation on the one file the handle was opened for."""

@@ -59,6 +59,10 @@ def _handle(db):
             release_turn_lease=lambda *, session_id, holder: db.release_session_turn_lease(session_id, holder),
             turn_lease_expires_at=lambda *, session_id, holder: None,
         ),
+        lineage=SimpleNamespace(resolve_resume_target=db.resolve_resume_session_id),
+        messages=SimpleNamespace(
+            read_conversation=lambda session_id, request: db.get_messages_as_conversation(session_id, request=request),
+        ),
         sessions=SimpleNamespace(get=db.get_session),
     )
 

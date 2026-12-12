@@ -1074,9 +1074,9 @@ class SessionAuthority:
         if live is not None:
             with live.event_stream.lock:
                 shown = live.shown.get(admission_id)
-        from persistence.sqlite.authority._admission_store import get_session_admission
-        holder = authority_persistence(self)._bound_store().holder()
-        row = await asyncio.to_thread(get_session_admission, holder, admission_id=admission_id, metadata_only=True)
+        def read_receipt():
+            return authority_persistence(self).admissions.receipt_metadata(admission_id=admission_id)
+        row = await asyncio.to_thread(read_receipt)
         if row is None or row['target_session_id'] != ref.session_id:
             raise AuthorityRefusal('not_found')
         from gateway.owner_identity import same_owner
@@ -1323,7 +1323,7 @@ class SessionAuthority:
                 clear()
             if stopped:
                 from agent.interrupt_compat import request_hard_interrupt
-                from persistence.sqlite.conversation._store.launch_causes import stamp_stop
+                from agent.interrupt_compat import stamp_stop
                 stamp_stop(agent, "user_stop")
                 request_hard_interrupt(agent)
             for text in steers if latched == generation else ():

@@ -190,6 +190,10 @@ class SQLiteAdmissionRepository:
             rows = store.list_session_admissions(self._store.holder(), session_id=session_id, pending_only=pending_only)
         return [_record(row) for row in rows]
 
+    def receipt_metadata(self, *, admission_id: str) -> Mapping[str, str | int | None] | None:
+        with refused():
+            return store.get_session_admission(self._store.holder(), admission_id=admission_id, metadata_only=True)
+
     def get(self, *, admission_id: str) -> AdmissionRecord | None:
         with refused():
             return _record(store.get_session_admission(self._store.holder(), admission_id=admission_id))

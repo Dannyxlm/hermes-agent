@@ -169,37 +169,15 @@ def _check_approval_coordinates(gateway_id, epoch):
         raise ValueError("Exact room authority required")
 
 
-def _require_current_approval_authority(conn, room_id, member_id, task_id, execution_generation, gateway_id, epoch):
-    """Check and dispatch from the same room transaction; a takeover cannot change the cut in between."""
-    from persistence.sqlite.gateway.hosted_room_driver import _task_from_row
-
-    _check_approval_coordinates(gateway_id, epoch)
-    room = conn.execute("SELECT authority_gateway_id, authority_epoch, disbanded_at FROM hosted_rooms "
-                        "WHERE room_id=?", (room_id,)).fetchone()
-    if room is None or (room[0], room[1]) != (gateway_id, epoch) or room[2] is not None:
-        raise RuntimeError("room approval authority changed")
-    row = conn.execute("SELECT * FROM hosted_room_driver_tasks WHERE room_id=? AND task_id=?",
-                       (room_id, task_id)).fetchone()
-    task = _task_from_row(row) if row is not None else None
-    if (task is None or task["status"] != "running" or task["execution_generation"] != execution_generation
-            or task_member_id(task) != member_id or task["run_gateway_id"] != gateway_id):
-        raise RuntimeError("room approval task is no longer current")
-
-
 def with_current_approval_authority(store, placement, room_id, member_id, task_id, execution_generation,
                                     gateway_id, epoch, answer):
     """Run one scoped approval against the exact live attempt, fencing writes on its own room placement."""
-    from persistence.sqlite.gateway.hosted_room_driver import SQLiteHostedRoomDriverRepository
-
-    repository = store.hosted_room_driver
-    if not isinstance(repository, SQLiteHostedRoomDriverRepository):
+    _check_approval_coordinates(gateway_id, epoch)
+    settle = getattr(store.hosted_room_driver, "with_current_approval_authority", None)
+    if not callable(settle):
         raise RuntimeError("room approval authority fence unavailable")
-
-    def settle(conn):
-        _require_current_approval_authority(conn, room_id, member_id, task_id, execution_generation, gateway_id, epoch)
-        return answer()
-
-    return repository._files._hosted_write(placement, settle, immediate=True)
+    return settle(placement=placement, room_id=room_id, member_id=member_id, task_id=task_id,
+                  execution_generation=execution_generation, gateway_id=gateway_id, epoch=epoch, answer=answer)
 
 
 # Every room service this process built (the standalone one and each gateway authority's): the change

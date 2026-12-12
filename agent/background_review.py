@@ -889,7 +889,7 @@ def _record_review_usage_to_parent(
                 session_id, task, model=usage.get("model"),
                 billing_provider=usage.get("provider"), billing_base_url=usage.get("base_url"),
                 tokens=TokenCounts(**counts), estimated_cost_usd=usage.get("estimated_cost_usd"),
-                api_call_count=api_calls,
+                api_call_count=api_calls, usage_events=usage.get("usage_events"),
             )
             return
         session_db.record_auxiliary_usage(

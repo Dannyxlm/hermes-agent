@@ -70,6 +70,11 @@ class AdmissionReadsMixin:
         selected = rows.session_rows(self._committed(), session_id)
         return [rows.record(r) for r in selected if not pending or r["status"] in _PENDING]
 
+    def receipt_metadata(self, *, admission_id: str) -> Mapping[str, str | int | None] | None:
+        row = rows.lookup(self._committed(), admission_id)
+        keys = ("admission_id", "target_session_id", "principal_id", "seq", "status", "outcome", "owner_epoch", "generation")
+        return None if row is None else {key: row.get(key) for key in keys}
+
     def get(self, *, admission_id: str) -> AdmissionRecord | None:
         row = rows.lookup(self._committed(), admission_id)
         return rows.record(row) if row is not None else None

@@ -1,4 +1,6 @@
 """Shared fixture verbs for the fork's relocated SQLite regression tests."""
+import sqlite3
+
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.authority.coordination import SQLiteCoordinationRepository
 from persistence.sqlite.conversation._store import compression, launches, messages, sessions
@@ -31,6 +33,21 @@ class SessionDB(StoreHolder):
     record_launch = launches.write_launch
     bind_launch = launches.bind_stored_launch
     finish_launch = launches.finish_stored_launch
+
+    def __enter__(self) -> "SessionDB":
+        super().__enter__()
+        return self
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """Expose only a live SQLite fixture connection for raw test seeding."""
+        assert self._conn is not None
+        return self._conn
+
+    def require_session(self, sid: str):
+        row = self.get_session(sid)
+        assert row is not None, f"Missing session {sid}"
+        return row
 
     def holder(self):
         return self

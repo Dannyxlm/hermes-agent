@@ -471,6 +471,41 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         with translated():
             self._ledger_write(_do)
 
+    def prune_delegation_history(
+        self, *, now: float, cutoff: float, max_completed: int, max_pending: int,
+    ) -> None:
+        """Protect waiting children and leave dropped rows queryable for queued delivery attempts."""
+        keep = KEEP_WAITING_UNITS_SQL
+        settled = "state NOT IN ('running','stalling','finalizing') AND delivery_state IN ('delivered','dropped')" + keep
+
+        def prune(conn):
+            conn.execute(f"DELETE FROM async_delegations WHERE {settled} AND updated_at < ?", (cutoff,))
+            terminal_count = conn.execute(f"SELECT COUNT(*) FROM async_delegations WHERE {settled}").fetchone()[0]
+            if terminal_count > max_completed:
+                conn.execute(f"""DELETE FROM async_delegations WHERE delegation_id IN (
+                         SELECT delegation_id FROM async_delegations
+                         WHERE {settled}
+                         ORDER BY updated_at ASC LIMIT ?
+                       )""", (terminal_count - max_completed,))
+            pending = "state NOT IN ('running','stalling','finalizing') AND delivery_state='pending'" + keep
+            pending_count = conn.execute(f"SELECT COUNT(*) FROM async_delegations WHERE {pending}").fetchone()[0]
+            if pending_count > max_pending:
+                # Keep the disposition through this prune so queued copies still encounter
+                # the durable claim gate, not the missing-row legacy delivery fallback.
+                conn.execute(f"""UPDATE async_delegations SET delivery_state='dropped',
+                         delivery_claim=NULL, delivery_claimed_at=NULL, updated_at=?
+                       WHERE delegation_id IN (
+                         SELECT delegation_id FROM async_delegations
+                         WHERE {pending}
+                         ORDER BY updated_at ASC LIMIT ?
+                       )""", (now, pending_count - max_pending))
+                _delegation_logger.warning("Async delegation pending retention limit (%d) exceeded; "
+                               "terminally dropped %d oldest completions (results remain queryable).",
+                               max_pending, pending_count - max_pending)
+
+        with translated():
+            self._ledger_write(prune)
+
     def prune_delegation_ledger(self) -> None:
         """Bound terminal history, preferring delivered records for deletion. A unit a waiting child reports on is
         kept out of the retention and the terminal cap (``KEEP_WAITING_UNITS_SQL``), not the pending cap."""

@@ -59,7 +59,7 @@ def _validate_unit(args, fields, command):
 def _write(home, method, *args, **kwargs):
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from hermes_state_launch_context import launch_writer
-    from hermes_state_optional_launch import optional_launch
+    from persistence.core.launches import optional_launch
     with optional_launch("unit " + method):
         token = set_hermes_home_override(home)
         try:

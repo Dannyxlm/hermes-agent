@@ -9,7 +9,6 @@ from dataclasses import asdict
 
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
-from persistence.sqlite.conversation._store.launches import thread_launch
 
 
 def _check_thread(authority, ref, control):
@@ -22,7 +21,7 @@ def _check_thread(authority, ref, control):
     if not (tool_sent(row) or control['force']):
         raise AuthorityRefusal('permission_denied')
     store = authority_persistence(authority)
-    launch = thread_launch(store._bound_store().holder(), control['launch_id'])
+    launch = store.sessions.thread_launch(control['launch_id'])
     lineage = store.lineage.lineage(ref.session_id) or (ref.session_id,)
     if (not control['launch_id'].startswith(LAUNCH_PREFIX) or launch is None
             or launch['child_session_id'] not in lineage
@@ -142,7 +141,7 @@ def _interrupt(authority, actor, ref, generation, control):
         agent = _read_then_lock(live, read, apply)
         if agent is not None:
             from agent.interrupt_compat import request_hard_interrupt
-            from persistence.sqlite.conversation._store.launch_causes import stamp_stop
+            from agent.interrupt_compat import stamp_stop
             stamp_stop(agent, 'user_stop')
             request_hard_interrupt(agent)
         return authority._handle(ref)

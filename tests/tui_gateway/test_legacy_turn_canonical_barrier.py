@@ -30,7 +30,6 @@ def test_legacy_submit_refuses_while_canonical_ledger_holds_work(monkeypatch, tm
     monkeypatch.setattr(server, "_restart_completed_failed_agent_build", lambda *_a: False)
     turns = []
     monkeypatch.setattr(server, "_run_after_agent_ready", lambda *a, **_k: turns.append(a[1]))
-    monkeypatch.setattr(server.threading, "Thread", _InlineThread)
     created = server.handle_request({"id": "c", "method": "session.create", "params": {"source": "desktop"}})
     sid, key = created["result"]["session_id"], created["result"]["stored_session_id"]
     seed_session(db, key, "cli")
@@ -42,6 +41,17 @@ def test_legacy_submit_refuses_while_canonical_ledger_holds_work(monkeypatch, tm
         db.admissions.claim(epoch=first, session_id=key)
         epoch = db.runtime.begin_epoch(instance_id="gateway-2")
         db.admissions.recover(epoch=epoch)
+
+    # Keep the store's worker threads independent. Only the submitted prompt runs inline.
+    from agent import memory_provider
+    spawn = memory_provider.spawn_context_thread
+
+    def start_prompt(target, **options):
+        if options.get("name") == f"prompt-{sid}":
+            return _InlineThread(target)
+        return spawn(target, **options)
+
+    monkeypatch.setattr(memory_provider, "spawn_context_thread", start_prompt)
 
     def submit():
         return server.handle_request({"id": "p", "method": "prompt.submit", "params": {"session_id": sid, "text": "hi"}})

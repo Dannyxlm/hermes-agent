@@ -22,7 +22,7 @@ from persistence.conversation.sessions import (
 )
 from persistence.core.identity import MessageId
 
-from ..backend import InMemoryBackend, register_repository
+from ..backend import InMemoryBackend, InMemoryStore, register_repository
 from .sessions import InMemorySessionRepository, blank_session_row, sync_lineage_markers
 from .sessions_listing import recency_key
 from .transcript_store import (
@@ -76,6 +76,21 @@ def _non_continuation(row: Mapping[str, Any], parent_id: str) -> bool:
     return row["source"] == "tool" or any(row["model_config"].get(marker) == parent_id for marker in _FORK_MARKERS)
 
 
+def _chain_child(parent: Mapping[str, Any], child: Mapping[str, Any]) -> bool:
+    """An inherited fork marker can continue its own run. A chat cannot continue into a worker."""
+    config = child["model_config"]
+    if _non_continuation(child, parent["session_id"]) or config.get("_reset_from") is not None:
+        return False
+    if config.get("_chat_adopted") is not None:
+        return True
+    if not config.get("_delegate_from") and child.get("created_source") != "subagent":
+        return True
+    origin = parent["model_config"]
+    return origin.get("_chat_adopted") is None and (
+        bool(origin.get("_delegate_from")) or "subagent" in (parent["source"], parent.get("created_source"))
+    )
+
+
 def _descent_child(table: Mapping[str, dict[str, Any]], row: Mapping[str, Any]) -> bool:
     """A child a resume descends into: no fork marker at all, no legacy reset child of a reset-ended parent on the same routing key, not a tool row."""
     if row["source"] == "tool" or any(row["model_config"].get(marker) is not None for marker in _FORK_MARKERS):
@@ -113,11 +128,11 @@ class InMemoryLineageRepository:
         self._backend = backend
 
     def _chain_step(self, scope: ProfileScope, table: Mapping[str, dict[str, Any]], current: str) -> Optional[str]:
-        """The preferred continuation of ``current``: a child of a compression-ended parent without a fork marker, reset or tool origin; one that compressed again first, then an open one, then the most recently active."""
+        """Prefer a continuation that compressed again, then an open one, then the most recently active."""
         parent = table.get(current)
         if parent is None or parent["end_reason"] != END_REASON_COMPRESSION:
             return None
-        candidates = [row for row in table.values() if row["parent_session_id"] == current and _descent_child(table, row)]
+        candidates = [row for row in table.values() if row["parent_session_id"] == current and _chain_child(parent, row)]
         if not candidates:
             return None
 
@@ -145,8 +160,42 @@ class InMemoryLineageRepository:
         return tuple(SessionId(sid) for sid in walked)
 
     def tip(self, session_id: SessionId) -> SessionId:
-        walked = self.chain(session_id)
+        walked = self.lineage(session_id)
         return walked[-1] if walked else session_id
+
+    def thread_parents(
+        self, session_ids: Sequence[SessionId], *, include_continuations: bool = False,
+    ) -> Mapping[SessionId, SessionId]:
+        from .launches import thread_origins
+
+        if not isinstance(self._backend, InMemoryStore):
+            raise TypeError("Thread ancestry requires a profile-bound store")
+        scope = self._backend.scope
+        table = _sessions_table(self._backend, scope)
+        parents = thread_origins(self._backend)
+        result = {}
+        for sid in session_ids:
+            if sid not in table:
+                continue
+            chain = {sid}
+            if include_continuations:
+                chain.update(self.lineage(sid))
+            else:
+                current = sid
+                while True:
+                    parent = table[current]["parent_session_id"]
+                    if not parent or self._chain_step(scope, table, parent) != current:
+                        break
+                    if parent in chain or len(chain) >= 4096:
+                        chain.clear()
+                        break
+                    chain.add(parent)
+                    current = parent
+            for child, parent in parents.items():
+                if child in chain:
+                    result[sid] = SessionId(parent)
+                    break
+        return result
 
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
         scope = self._backend.scope
@@ -154,8 +203,6 @@ class InMemoryLineageRepository:
         session = table.get(str(session_id))
         if session is None:
             return ()
-        if _fork(session):
-            return (session_id,)
         root = session
         ancestors = {root["session_id"]}
         while _compression_child(table, root):
@@ -164,16 +211,8 @@ class InMemoryLineageRepository:
                 break
             root = parent
             ancestors.add(root["session_id"])
-        walked = [root["session_id"]]
-        current = root
-        while current["end_reason"] == END_REASON_COMPRESSION:
-            children = sorted((row for row in table.values() if row["parent_session_id"] == current["session_id"]), key=lambda row: row["started_at"])
-            following = next((row for row in children if _compression_child(table, row)), None)
-            if following is None or following["session_id"] in walked:
-                break
-            walked.append(following["session_id"])
-            current = following
-        return tuple(SessionId(sid) for sid in walked) if session_id in walked else (session_id,)
+        # A stale sibling is an alias for the selected path, even if that path skips it.
+        return self.chain(SessionId(root["session_id"]))
 
     def conversation_root(self, session_id: SessionId) -> SessionId:
         scope = self._backend.scope

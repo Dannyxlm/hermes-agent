@@ -274,7 +274,7 @@ def _build_child_agent(
 
     # Shared ref: session_id once the child exists, delegation_id once
     # delegate_task stamps it — both ride on every relayed event.
-    from persistence.sqlite.conversation._store.launches import short_title
+    from session_rules.launches import short_title
     from uuid import uuid4
     launch = dict(launch_id=str(uuid4()), batch_id=batch_id or str(uuid4()),
                   batch_name=short_title(batch_name), title=short_title(title))
@@ -346,11 +346,10 @@ def _build_child_agent(
             except BaseException:
                 # No child close() will ever run: release the dedicated handle here.
                 if child_session_db is not None and child_sid:
-                    from hermes_state_optional_launch import optional_launch
+                    from persistence.core.launches import optional_launch
                     with optional_launch("delegate.failed_start"):
                         if child_persistence is not None:
-                            from persistence.sqlite.conversation._store.launches import finish_stored_launch
-                            finish_stored_launch(child_persistence._bound_store().holder(), launch["launch_id"], "failed_start")
+                            child_persistence.sessions.finish_launch(launch["launch_id"], "failed_start")
                         else:
                             child_session_db.finish_launch(launch["launch_id"], "failed_start")
                 if child_session_db is not None:
@@ -735,7 +734,7 @@ def delegate_task(
         return tool_error("batch_name must be a string")
     if any(t.get("title") is not None and not isinstance(t["title"], str) for t in task_list):
         return tool_error("task title must be a string")
-    from persistence.sqlite.conversation._store.launches import short_title
+    from session_rules.launches import short_title
     batch_name = short_title(batch_name)
     overall_start = time.monotonic()
     # Live transcripts: cache/delegation/live/<id>/task-<n>.log per task, a side channel with zero effect on message

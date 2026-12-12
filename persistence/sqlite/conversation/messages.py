@@ -582,7 +582,8 @@ class SQLiteMessageRepository:
             messages = get_messages_as_conversation(holder,
                 session_id, include_ancestors=request.include_lineage,
                 include_inactive=request.view is TranscriptView.ALL, repair_alternation=request.repair_alternation,
-                include_row_ids=request.include_row_ids, include_compacted=request.view is TranscriptView.DISPLAY)
+                include_row_ids=request.include_row_ids, include_compacted=request.view is TranscriptView.DISPLAY,
+                exclude_message_uid=request.exclude_message_uid)
         return _conversation(messages)
 
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
@@ -673,6 +674,17 @@ class SQLiteMessageRepository:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return latest_conversation_role(holder, session_id)
+
+    def latest_visible_dialogue(self, session_id: SessionId) -> Optional[dict[str, JsonValue]]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id), holder._read_ctx_with_timeout(1.0) as conn:
+            row = conn.execute(
+                "SELECT content, display_kind, display_metadata, role FROM messages"
+                " WHERE session_id = ? AND role IN ('user', 'assistant')"
+                " AND active = 1 AND content IS NOT NULL AND TRIM(content) != ''"
+                " AND COALESCE(display_kind, '') != 'hidden' ORDER BY id DESC LIMIT 1",
+                (session_id,)).fetchone()
+        return dict(row) if row else None
 
     def latest_dialogue_message(self, session_id: SessionId) -> Optional[str]:
         # Read with the writer connection's 1 s lock wait.

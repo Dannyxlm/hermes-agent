@@ -829,10 +829,9 @@ class AuthorityConnection:
         launch = {k: v for k, v in params.items() if k in FIELDS and v is not None}
         if launch:
             self.authority.authorize(self.actor, ref, 'session:control')
-            from persistence.sqlite.authority._local import bind_resumed_launch
             from gateway.session_runtime_workers import tracked_write
-            await tracked_write(self.authority, partial(bind_resumed_launch,
-                authority_persistence(self.authority)._bound_store().holder(),
+            await tracked_write(self.authority, partial(
+                authority_persistence(self.authority).bindings.bind_resumed_launch,
                 epoch=self.authority.epoch, session_id=ref.session_id, fields=launch))
         mounted = self.authority.sessions[ref.session_id].source
         replay_from = replay_from if ref.session_id == requested else None

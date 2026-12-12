@@ -5,6 +5,8 @@ Every case runs on each registered backend through the ``backend`` fixture and s
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from persistence import AuthorityRefusal, FenceStale, ProfileScope, SessionId
@@ -15,7 +17,9 @@ from persistence.gateway.hosted_rooms import (
     HostedRoomError,
     HostedRoomRefusal,
     HostedTaskIdentity,
+    RoomConflictError,
     RoomHeldGrantsPendingError,
+    room_memory_trigger_key,
 )
 from tests.contracts._reference._authority import AuthorityState, InjectedFailure, authority_state
 from tests.contracts.authority.test_owner_rule_contract import OWNER, RULE, STRANGER
@@ -48,7 +52,8 @@ def test_create_room_with_an_owner_claims_it_and_claim_owner_authorizes_only_tha
     room = _room(store, owner=HostedOwnerClaim(epoch, "alice", rule=None))
     # CONTRACT: the fresh room dict has no latest_seq and carries the normalized members.
     assert room == {
-        "room_id": "room", "name": "Room", "members": MEMBERS, "authority_gateway_id": "gw", "authority_epoch": 1,
+        "room_id": "room", "name": "Room", "members": MEMBERS, "meeting": None,
+        "authority_gateway_id": "gw", "authority_epoch": 1,
         "revision": 1, "created_at": 100.0, "updated_at": 100.0, "idempotent": False}
     assert store.hosted_rooms.owner("room") == "alice"
     assert store.hosted_rooms.owned_rooms() == frozenset({"room"})
@@ -61,6 +66,17 @@ def test_create_room_with_an_owner_claims_it_and_claim_owner_authorizes_only_tha
         store.hosted_rooms.claim_owner(epoch=epoch, room_id="elsewhere", actor="alice", owner=None)
     assert unowned.value.reason == "permission_denied"
     assert store.hosted_rooms.owner("elsewhere") is None
+
+
+def test_room_creation_and_replay_preserve_the_meeting(backend, scope_a):
+    rooms = backend.open(scope_a).hosted_rooms
+    meeting = {"kind": "standup", "schedule_local": "08:15", "timezone": "America/Edmonton"}
+    args = dict(placement="profile", room_id="room", name="Room", members=MEMBERS, authority_gateway_id="gw")
+    assert rooms.create_room(**args, meeting=meeting)["meeting"] == meeting
+    assert rooms.create_room(**args, meeting=dict(reversed(meeting.items())))["idempotent"] is True
+    with pytest.raises(RoomConflictError, match="room_id already exists with different state"):
+        rooms.create_room(**args)
+    assert rooms.room_state(placement="profile", room_id="room")["meeting"] == meeting
 
 
 def test_claims_read_the_stored_owner_through_the_owner_rule(backend, scope_a):
@@ -78,6 +94,31 @@ def test_claims_read_the_stored_owner_through_the_owner_rule(backend, scope_a):
         with pytest.raises(AuthorityRefusal) as create:
             _room(store, owner=HostedOwnerClaim(epoch, actor, rule))
         assert create.value.reason == "permission_denied"
+
+
+@pytest.mark.parametrize(("trigger", "actor_id"), [("owner", "desktop"), ("team-room", "team-room")])
+def test_memory_trigger_requires_the_current_owner_event_receipt_and_authority(backend, scope_a, trigger, actor_id):
+    store = backend.open(scope_a)
+    rooms = store.hosted_rooms
+    _room(store, owner=HostedOwnerClaim(_epoch(backend, scope_a), "basic:admin", RULE))
+    rooms.append_event(
+        placement="profile", room_id="room", event_id="source", kind="message.user",
+        actor={"kind": "user", "id": actor_id}, payload={"text": "hello"},
+        authority_gateway_id="gw", authority_epoch=1, now=110.0)
+    key = room_memory_trigger_key("room", "source")
+    query = dict(placement="profile", room_id="room", source_event_seq=1, authority_epoch=1, owner=RULE)
+    assert rooms.memory_trigger(**query) is None
+    other_trigger = "team-room" if trigger == "owner" else "owner"
+    for kind, subject in [(trigger, STRANGER), (other_trigger, OWNER), ("unknown", OWNER)]:
+        store.state_meta.set(key, json.dumps({"trigger": kind, "subject": subject}))
+        assert rooms.memory_trigger(**query) is None
+    store.state_meta.set(key, json.dumps({"trigger": trigger, "subject": OWNER}))
+    assert rooms.memory_trigger(**query) == trigger
+    for change in [{"placement": "shared"}, {"owner": None}, {"source_event_seq": 2}, {"authority_epoch": 2}]:
+        assert rooms.memory_trigger(**{**query, **change}) is None
+    rooms.claim_authority(placement="profile", room_id="room", expected_gateway_id="gw", expected_epoch=1,
+                          new_gateway_id="other", event_id="move", now=120.0)
+    assert rooms.memory_trigger(**query) is None
 
 
 def test_the_owner_replays_an_identical_create_and_anyone_else_is_refused(backend, scope_a):

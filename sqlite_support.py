@@ -874,6 +874,16 @@ def add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, ddl
         raise
 
 
+def stat_db_file_identity(path) -> tuple[int, int] | None:
+    """``(st_dev, st_ino)`` for *path*, or None.  st_ino=0 (Windows, some network FS) would false-positive
+    every replaced-file check, so it counts as unknown."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino) if st.st_dev and st.st_ino else None
+
+
 def read_only_db_uri(db_path) -> str:
     """``file:`` URI for a ``mode=ro`` open. ``as_uri()`` percent-encodes ``?``/``#`` in the home
     path; a raw ``f"file:{path}?mode=ro"`` truncates there and opens the wrong (empty) database."""

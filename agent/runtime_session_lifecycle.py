@@ -8,7 +8,7 @@ separate from ending its session and settling execution (including deferred work
 class RuntimeSessionLifecycleMixin:
     def _launch(self, operation, payload):
         # Metadata has no ordered outbox entry: a lost ACK must not poison transcript writes.
-        from hermes_state_optional_launch import optional_launch
+        from persistence.core.launches import optional_launch
         with optional_launch(operation), self.lock:
             return self.rpc('worker.persist', **self.scope, sequence=0,
                             operation=operation, payload=payload)['value']

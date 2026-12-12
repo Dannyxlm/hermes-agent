@@ -75,22 +75,45 @@ def test_prune_refuses_open_rows_and_negative_age(seeded):
         store.maintenance.list_prune_candidates(-1)
 
 
-def test_session_projection_digest_matches_legacy_probe(seeded):
+def test_session_projection_digest_and_watcher_detect_visible_edits(seeded):
+    import hashlib
+
     from tui_gateway.change_watcher import _session_db_content_sig
 
     store = seeded(_seed_selection)
     maintenance = store.maintenance
     store.holder()._execute_write(omit_session_list_revision)
     assert maintenance.session_projection_revision() is None
-    digest = maintenance.session_projection_digest()
-    assert digest is not None and digest[0] == SESSION_PROJECTION_FIELDS
-    assert digest == _session_db_content_sig(store.store_path)
-    # The activity columns the heartbeat restamps are not part of it; a projected column is.
+
+    def checked_signatures():
+        # Maintenance hashes ordered rows. The watcher incrementally combines
+        # row hashes, so compare each to a fresh projection of the same store.
+        digest = maintenance.session_projection_digest(busy_timeout_s=1.0)
+        watcher = _session_db_content_sig(store.store_path)
+        assert digest is not None and digest[0] == SESSION_PROJECTION_FIELDS
+        assert watcher is not None
+        common = tuple(field for field in SESSION_PROJECTION_FIELDS if field != "project_id")
+        assert watcher[0] in (common, SESSION_PROJECTION_FIELDS)
+        with store.holder()._read_ctx() as conn:
+            fields = ", ".join(SESSION_PROJECTION_FIELDS)
+            rows = list(conn.execute(f"SELECT {fields} FROM sessions ORDER BY id"))
+        checksum = hashlib.blake2b(digest_size=16)
+        fingerprints = 0
+        for row in rows:
+            checksum.update(repr(tuple(row)).encode("utf-8", "backslashreplace") + bytes(1))
+            fingerprints ^= hash(tuple(row)[:len(watcher[0])])
+        assert digest[1] == checksum.digest()
+        assert watcher[1:] == (fingerprints, len(rows))
+        return digest, watcher
+
+    original = checked_signatures()
     store.holder()._write_sql("UPDATE sessions SET last_activity_at = ? WHERE id = 'old-a'", (NOW,))
-    assert maintenance.session_projection_digest(busy_timeout_s=1.0) == digest
+    assert checked_signatures() == original
     store.holder()._write_sql("UPDATE sessions SET title = 'renamed' WHERE id = 'old-a'")
-    changed = maintenance.session_projection_digest()
-    assert changed != digest and changed == _session_db_content_sig(store.store_path)
+    renamed = checked_signatures()
+    assert renamed[0] != original[0] and renamed[1] != original[1]
+    store.holder()._write_sql("UPDATE sessions SET project_id = 'project-1' WHERE id = 'old-a'")
+    assert checked_signatures()[0] != renamed[0]
     # The read connection's own busy budget is restored after the probe.
     with store.holder()._read_ctx() as conn:
         budget = conn.execute("PRAGMA busy_timeout").fetchone()[0]

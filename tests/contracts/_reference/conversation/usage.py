@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Optional
 
-from persistence import ProfileScope, RowVisibility, SessionId
+from persistence import JsonValue, ProfileScope, RowVisibility, SessionId
 from persistence.conversation.sessions import SessionLineageKind
 from persistence.conversation.usage import (
     AuxiliaryTaskUsage,
@@ -171,7 +171,9 @@ class InMemoryUsageRepository:
         tokens: TokenCounts = TokenCounts(),
         estimated_cost_usd: Optional[float] = None,
         api_call_count: int = 1,
+        usage_events: Optional[list[dict[str, JsonValue]]] = None,
     ) -> None:
+        # This reference exposes route totals only. Per-call events never add to those totals.
         scope = self._backend.scope
         if not session_id or not task:
             return

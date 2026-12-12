@@ -76,15 +76,6 @@ _MODEL_USAGE_FIELDS = frozenset((
     "actual_cost_usd", "cost_status", "cost_source", "api_call_count"))
 
 
-AUXILIARY_USAGE_TASKS = frozenset({
-    "approval", "background_review", "call", "compression", "curator", "embedding",
-    "goal_judge", "kanban_decomposer", "kanban_estimator", "mcp", "memory_query_rewrite", "monitor",
-    "profile_describer", "session_search", "side_question", "title_generation", "triage_specifier",
-    "tts_audio_tags", "vision", "web_extract",
-})
-
-
-
 def update_session_billing_route(
     holder: StoreHolder, session_id: str, *, provider: str, base_url: str, billing_mode: Optional[str] = None,
 ) -> None:
@@ -248,7 +239,7 @@ def _record_model_usage(
         billing_mode or sess.get("billing_mode") or "", task or "", api_call_count or 0, *counts,
         float(estimated_cost_usd or 0.0), float(actual_cost_usd or 0.0), cost_status, cost_source, now, now))
 
-    from hermes_state_rollup import record_usage_event
+    from .usage_events import record_usage_event
     event_counts = dict(zip((*_TOKEN_COUNTERS, "api_call_count"), (*counts, api_call_count)))
     events = usage_events or [{**event_counts, "turn_id": turn_id, "usage_timestamp": usage_timestamp}]
     for event in events:

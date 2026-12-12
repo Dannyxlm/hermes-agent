@@ -1,5 +1,5 @@
 """Consume one process launch's provenance before profile switching or tool environment capture."""
-from hermes_state_optional_launch import best_effort
+from persistence.core.launches import best_effort
 import os
 from uuid import uuid4
 
@@ -33,7 +33,7 @@ def take_launch(args=None):
 
 
 def validate_intake(fields):
-    from hermes_state_optional_launch import warn
+    from persistence.core.launches import warn
     invalid = {k for k, v in fields.items() if k in FIELDS and (not isinstance(v, str) or not v.strip())}
     if fields.get('launch_kind') is not None and ('launch_kind' in invalid or fields['launch_kind'] not in {'lane', 'teammate'}):
         invalid.add('launch_kind')

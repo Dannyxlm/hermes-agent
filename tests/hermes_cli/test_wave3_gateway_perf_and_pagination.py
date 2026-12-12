@@ -72,7 +72,6 @@ def test_profile_sessions_cache_ignores_wal_churn_and_invalidates_on_mutation(tm
     monkeypatch.setattr(profiles, "_profile_targets", lambda _label: [("p1", home)])
     monkeypatch.setattr(profiles, "_scoped_profile_targets", lambda _label, _p: [("p1", home)])
     monkeypatch.setattr(psc, "subagent_listing_scope", lambda *a, **k: (False, None))
-    monkeypatch.setattr(psc, "storage_state", lambda _p: "")
 
     calls = 0
 
@@ -96,6 +95,16 @@ def test_profile_sessions_cache_ignores_wal_churn_and_invalidates_on_mutation(tm
     third = json.loads(fake_sidebar().body)
     assert third["recents"]["sessions"][0]["id"] == "s-2"
     assert calls == 2
+
+    # A real corruption latch must invalidate even when inode and revisions stay unchanged.
+    from persistence.sqlite._state.health import mark_storage_corrupt, reset_storage_state
+    mark_storage_corrupt(home / "state.db", "fixture")
+    try:
+        assert json.loads(fake_sidebar().body)["recents"]["sessions"][0]["id"] == "s-3"
+    finally:
+        reset_storage_state(home / "state.db")
+    # Resetting only the test latch restores the still-valid healthy cache key.
+    assert json.loads(fake_sidebar().body)["recents"]["sessions"][0]["id"] == "s-2"
 
 
 def test_profile_fanout_executes_concurrently():
@@ -129,25 +138,33 @@ def test_mobile_history_page_uses_no_sqlite_udf(tmp_path, monkeypatch):
         db.append_message("root", "assistant", "", tool_calls=[{"id": "c1", "function": {"name": "read_file", "arguments": "{}"}}], timestamp=30)
 
     with server._mobile_read_db(tmp_path) as rdb:
-        udf_calls = []
-        orig_read_ctx = rdb._read_ctx
         from contextlib import contextmanager
+        from tests.fixtures.storage_holder import raw_holder
+
+        holder = raw_holder(rdb)
+        read_context = holder._read_ctx
+        registered = []
+
+        class CheckedConnection:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+            def create_function(self, name, *args, **kwargs):
+                registered.append(name)
+                return self.conn.create_function(name, *args, **kwargs)
 
         @contextmanager
-        def checked_read_ctx():
-            with orig_read_ctx() as conn:
-                orig_create = conn.create_function
-                try:
-                    monkeypatch.setattr(conn, "create_function", lambda *a, **k: (udf_calls.append(a), orig_create(*a, **k))[1])
-                except AttributeError:
-                    pass  # C-level sqlite3.Connection prevents attribute monkeypatching; inspect source too
-                yield conn
+        def checked_read():
+            with read_context() as conn:
+                yield CheckedConnection(conn)
 
-        monkeypatch.setattr(rdb, "_read_ctx", checked_read_ctx)
+        monkeypatch.setattr(holder, "_read_ctx", checked_read)
         page = server._mobile_history_page(rdb, "root", ["root"], {"limit": 10})
-        assert udf_calls == []
+        assert registered == []
         assert len(page["messages"]) == 3
-        assert "create_function" not in Path("tui_gateway/methods_mobile.py").read_text()
 
 
 def test_messages_endpoint_compatibility_safe_defaults(tmp_path, monkeypatch):

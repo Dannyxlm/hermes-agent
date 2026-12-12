@@ -20,6 +20,8 @@ from persistence.gateway.hosted_rooms import (
     RoomMembershipBusyError,
     RoomMembershipConflictError,
     RoomNotFoundError,
+    WRITABLE_ROUTING_MODES,
+    refuse_unwritable_routing,
 )
 from session_rules.hosted_rooms import (
     _CONTEXT_ACTOR,
@@ -171,7 +173,12 @@ class HostedRoomLogMixin:
             room.update(members_json=members_json, revision=int(room["revision"]) + 1)
             return room_from_row(room)
 
-    def save_room_settings(self, *, placement: HostedPlacement, room_id: str, event_id: str, purpose: str, notes: str, routing: str | None, lead_member_id: str | None, seated_member_ids: Collection[str], authority_gateway_id: str, authority_epoch: int, now: float | None = None) -> Mapping[str, JsonValue]:
+    def save_room_settings(
+        self, *, placement: HostedPlacement, room_id: str, event_id: str, purpose: str, notes: str,
+        routing: str | None, lead_member_id: str | None, seated_member_ids: Collection[str],
+        authority_gateway_id: str, authority_epoch: int,
+        writable_routing_modes: Collection[str] = WRITABLE_ROUTING_MODES, now: float | None = None,
+    ) -> Mapping[str, JsonValue]:
         timestamp = rules.clock(now)
         actor = dict(_CONTEXT_ACTOR)
         actor_json = rules.actor_json(actor)
@@ -185,6 +192,8 @@ class HostedRoomLogMixin:
                 active = {member["member_id"] for member in json.loads(room_row(tables, room_id, include_disbanded=False)["members_json"])}
                 if context["lead_member_id"] not in set(seated_member_ids) & active:
                     raise HostedRoomError("the lead must be a member of this Group Chat")
+            if first is None:
+                refuse_unwritable_routing((context,), writable_routing_modes)
             payload = context if original is None else retry_fields(context, original)
             event = _append_locked(tables, room_id=room_id, event_id=event_id, kind=CONTEXT_EVENT_KIND, actor=actor, actor_json=actor_json, payload_json=rules.payload_json(payload), authority_gateway_id=authority_gateway_id, authority_epoch=authority_epoch, expected_latest_seq=None, control_reserve=False, timestamp=timestamp)
         return {"context": context, "event": event}

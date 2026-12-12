@@ -38,7 +38,7 @@ from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
 from ._portability import SessionPortability
-from ._retirement import prune_retired_tombstones
+from ._retirement import prune_expired_state_meta, prune_retired_tombstones
 from ._settled_results import compact_settled_results, settled_results_due
 
 __all__ = ["SQLiteSessionMaintenance"]
@@ -348,6 +348,19 @@ class SQLiteSessionMaintenance(SessionPortability):
         self._store = store
 
     # ── prune and sweeps ──────────────────────────────────────────────────
+
+    def prune_expired_state_meta(self, *, now: float) -> dict[str, int]:
+        def _prune(conn):
+            stats = prune_expired_state_meta(conn)
+            conn.execute(
+                "INSERT INTO state_meta(key, value) VALUES('last_state_meta_ttl_prune', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(now),),
+            )
+            return stats
+
+        with translated():
+            return self._store.holder()._execute_write(_prune)
 
     def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *,
                        criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False,
