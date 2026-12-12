@@ -81,7 +81,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
             (sid, policy['source'], created, receipt['principal_id'], route,
              entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
              _json(entry['origin']), started, _row_project_id(policy)))
-        from hermes_state_optional_launch import optional_launch
+        from ..conversation._store.optional_launch import optional_launch
         with optional_launch('session.create.launch', conn=conn):
             from hermes_cli.launch_provenance import launch_record
             from ..conversation._store.launches import record_launch, bind_launch
@@ -90,7 +90,7 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
             if launch:
                 record_launch(conn, **launch)
                 bind_launch(conn, launch['launch_id'], child_session_id=sid)
-        from cron.launches import bind_run_session
+        from ..conversation._store.launches import bind_run_session
         bind_run_session(conn, json.loads(policy['request_json']), sid)
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
@@ -495,6 +495,6 @@ def bind_resumed_launch(holder, *, epoch, session_id, fields):
             bind_launch(conn, launch['launch_id'], child_session_id=session_id)
             conn.execute('UPDATE work_launches SET finished_at=NULL,terminal_cause=NULL WHERE launch_id=?',
                          (launch['launch_id'],))
-    from hermes_state_optional_launch import optional_launch
+    from persistence.core.launches import optional_launch
     with optional_launch("resume.launch"):
         holder._execute_write(write, **launch_write_patience(holder))

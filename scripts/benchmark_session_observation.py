@@ -82,9 +82,11 @@ def run(args):
         hermes_state._connect_tracked_db = connect
     path, writer, count = private_copy(args.snapshot, args.work_dir)
     if args.journal:
-        from hermes_state_session_changes import ensure_session_change_journal
-        ensure_session_change_journal(writer.cursor())
-        writer.commit()
+        from persistence.core.admin import AdminUnsupported
+        from persistence_assembly import open_store_admin
+        admin = open_store_admin(path, read_only=False)
+        if isinstance(admin, AdminUnsupported) or not admin.ensure_session_change_journal():
+            raise RuntimeError("The disposable benchmark copy cannot support session change tracking.")
     sid = writer.execute("SELECT id FROM sessions LIMIT 1").fetchone()[0]
     if args.journal:
         # Steady-state includes pruning, not merely the first minute of an empty journal.

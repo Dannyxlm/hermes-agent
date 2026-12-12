@@ -704,6 +704,87 @@ describe('watchSessionPins remote pull', () => {
     await flush()
   })
 
+  it.each([
+    ['direct', '403: {"detail":"permission_denied"}'],
+    ['ipc', "Error invoking remote method 'hermes:api': Error: 403: profile_mismatch"],
+    ['unauthorized', '401: Unauthorized']
+  ])('stops automatic pin replay after %s and permits a new user toggle', async (id, refusal) => {
+    const api = await import('@/api/client')
+    const { setSessionPinnedRemote } = await import('@/api/sessions')
+    const transport = vi.spyOn(api, 'hermesApi').mockImplementation(async request => {
+      if (!request.method || request.method === 'GET') {
+        return { exists: true, runtime_revision: 3, runtime_generation: 1 } as never
+      }
+
+      throw new Error(refusal)
+    })
+    const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+
+    try {
+      patch.mockImplementation(setSessionPinnedRemote)
+      $sessions.set([row(id, { pinned: false, profile: 'work' })])
+      $pinnedSessionIds.set([id])
+      await settle()
+
+      for (let i = 0; i < 10; i++) {
+        $messagingSessions.set([row('unrelated', { message_count: i })])
+        await settle()
+      }
+
+      expect($pinnedSessionIds.get()).toContain(id)
+      expect(transport.mock.calls.map(([req]) => req.method ?? 'GET')).toEqual(['GET', 'PATCH'])
+      expect(transport.mock.calls[1][0].body).toMatchObject({ pinned: true, profile: 'work', expected_revision: 3 })
+      $sessions.set([row(id, { pinned: false, profile: 'work' })])
+      expect($pinnedSessionIds.get()).not.toContain(id)
+      $pinnedSessionIds.set([id])
+      await settle()
+      // A 401 without a definitive mutation verdict keeps the first fenced
+      // identity. A permission denial releases it for the next explicit edit.
+      const expected = refusal.startsWith('401') ? ['GET', 'PATCH', 'PATCH'] : ['GET', 'PATCH', 'GET', 'PATCH']
+
+      expect(transport.mock.calls.map(([req]) => req.method ?? 'GET')).toEqual(expected)
+    } finally {
+      transport.mockRestore()
+      patch.mockImplementation(() => Promise.resolve({ ok: true }))
+    }
+  })
+
+  it('does not let a late pin failure undo a newer sidebar settlement', async () => {
+    const deferred = Promise.withResolvers<{ ok: boolean }>()
+    patch.mockImplementationOnce(() => deferred.promise)
+    const item = row('superseded', { pinned: false })
+    $sessions.set([item])
+    $pinnedSessionIds.set([item.id])
+    settleRemotePinWrite(item, true)
+    deferred.reject(new Error('offline'))
+    await flush()
+    await flush()
+    $cronSessions.set([row('unrelated')])
+    expect(patch).toHaveBeenCalledTimes(1)
+    expect($unconfirmedPinWrites.get().has(item.id)).toBe(true)
+  })
+
+  it('keeps a delayed transport failure retryable after an optimistic row outlives the guard', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const deferred = Promise.withResolvers<{ ok: boolean }>()
+      patch.mockImplementationOnce(() => deferred.promise)
+      $sessions.set([row('slow', { pinned: false })])
+      $pinnedSessionIds.set(['slow'])
+      vi.advanceTimersByTime(11_000)
+      $cronSessions.set([row('unrelated')])
+      deferred.reject(new Error('offline'))
+      await flush()
+      await flush()
+      $messagingSessions.set([row('unrelated')])
+      expect(patch).toHaveBeenCalledTimes(2)
+      expect($pinnedSessionIds.get()).toContain('slow')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps the pin and retries when the write itself fails', async () => {
     patch.mockImplementationOnce(() => Promise.reject(new Error('offline')))
 

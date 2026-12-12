@@ -2,9 +2,7 @@
 from pathlib import Path
 
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.compression import get_compression_lineage
-from persistence.sqlite.conversation._store.sessions import get_session
+from persistence_assembly import mobile_reads, open_persistence_reader
 from .mobile_push_payloads import Scope
 
 
@@ -16,43 +14,9 @@ def projection_destinations(db, profile, stored_ids):
     Missing or depth-capped lineages are omitted, never partially projected;
     one invalid destination must not discard evidence for the rest of the page.
     """
-    from persistence.sqlite.conversation._store.compression import _CHAIN_CAP, _CHAIN_STEP_SQL
-    from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
-
-    if not stored_ids:
-        return {}
-    fork = f"""COALESCE({_sql_json_extract('s.model_config', '$._branched_from')}, '') = s.parent_session_id
-        OR COALESCE({_sql_json_extract('s.model_config', '$._delegate_from')}, '') = s.parent_session_id
-        OR ({_RESET_CHILD_SQL.format(a='s')}) OR COALESCE(s.source, '') = 'tool'"""
-    step = _CHAIN_STEP_SQL.replace('parent.id = ?', 'parent.id = c.id')
-    rows = db._read_all(f"""
-        WITH RECURSIVE requested(key) AS (VALUES {','.join('(?)' for _ in stored_ids)}),
-        ancestors(key,id,depth) AS (
-            SELECT key,s.id,0 FROM requested JOIN sessions s ON s.id=key
-            UNION ALL
-            SELECT a.key,p.id,a.depth+1 FROM ancestors a
-            JOIN sessions s ON s.id=a.id JOIN sessions p ON p.id=s.parent_session_id
-            WHERE p.end_reason='compression' AND NOT ({fork}) AND a.depth < {_CHAIN_CAP}
-        ), roots(key,id) AS (
-            SELECT key,id FROM ancestors a WHERE depth < {_CHAIN_CAP}
-                AND depth=(SELECT MAX(depth) FROM ancestors b WHERE b.key=a.key)
-        ), chain(key,id,depth) AS (
-            SELECT key,id,0 FROM roots
-            UNION ALL
-            SELECT c.key,child.id,c.depth+1 FROM chain c
-            JOIN sessions child ON child.id=({step}) WHERE c.depth < {_CHAIN_CAP}
-        )
-        SELECT c.key,c.depth,s.id,s.title,s.last_read_at,
-               original.title AS input_title FROM chain c JOIN sessions s ON s.id=c.id
-        JOIN sessions original ON original.id=c.key ORDER BY c.key,c.depth
-    """, list(stored_ids))
-    grouped = {}
-    for row in rows:
-        grouped.setdefault(row['key'], []).append(row)
+    grouped = mobile_reads(db).destination_chains(stored_ids)
     result = {}
     for key, chain in grouped.items():
-        if chain[-1]['depth'] >= _CHAIN_CAP:
-            continue
         root, tip = chain[0], chain[-1]
         canonical = root['title'] == CANONICAL_BOT_CHAT_TITLE
         # Canonical Bot Chats have their own producer surface, not native_session.
@@ -99,20 +63,20 @@ def resolve_destination(profile, home, stored_id):
     path = Path(home) / "state.db"
     if not path.is_file():
         raise FileNotFoundError("profile state unavailable")
-    with StoreHolder(path, read_only=True) as db:
-        row = get_session(db, stored_id)
+    with open_persistence_reader(path) as db:
+        row = db.sessions.get(stored_id)
         if not row:
             draft = live_draft(home, stored_id)
             if draft is not None:
                 return Scope("native_session", profile, stored_id), stored_id, draft.get('title') or "Hermex Ava"
             raise ValueError("unknown stored session")
-        chain = get_compression_lineage(db, stored_id)
+        chain = db.lineage.lineage(stored_id)
         if not chain:
             raise ValueError("unknown lineage")
-        root, tip = get_session(db, chain[0]), get_session(db, chain[-1])
-        if not root or not tip or any(r.get("title") == CANONICAL_BOT_CHAT_TITLE for r in (root, tip)):
+        root, tip = db.sessions.get(chain[0]), db.sessions.get(chain[-1])
+        if not root or not tip or any(r.title == CANONICAL_BOT_CHAT_TITLE for r in (root, tip)):
             raise ValueError("Bot Chat requires canonical registration")
-        return Scope("native_session", profile, root["id"]), tip["id"], tip.get("title") or "Hermex Ava"
+        return Scope("native_session", profile, root.session_id), tip.session_id, tip.title or "Hermex Ava"
 
 
 # Desktop's Chats split (apps/desktop: SIDEBAR_EXCLUDED_SOURCES + MESSAGING_SESSION_SOURCE_IDS in
@@ -132,20 +96,13 @@ def listed_chat(home, root_id):
     a delegate child is recognised by its source or by the ``_delegate_from`` creation marker,
     because children spawned under a Desktop turn inherit ``desktop`` as their source.
     """
-    import json
     path = Path(home) / "state.db"
     if not path.is_file():
         return False
-    with StoreHolder(path, read_only=True) as db:
-        row = get_session(db, root_id)
+    with open_persistence_reader(path) as db:
+        row = db.sessions.get(root_id)
     if not row:
         return False
-    if str(row.get("source") or "").strip().lower() in UNLISTED_SOURCES:
+    if str(row.source or "").strip().lower() in UNLISTED_SOURCES:
         return False
-    config = row.get("model_config") or {}
-    if isinstance(config, str):
-        try:
-            config = json.loads(config)
-        except ValueError:
-            return False
-    return not (isinstance(config, dict) and config.get("_delegate_from"))
+    return not row.model_config_corrupt and not row.model_config.get("_delegate_from")

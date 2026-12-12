@@ -4,10 +4,7 @@ from __future__ import annotations
 import sqlite3
 import time
 
-
-def start_position(chain, high_water):
-    """Global search walks newest-first from just above the high-water mark; a chat walks oldest-first."""
-    return 0 if chain is not None else high_water + 1
+from .search import _compile_like_boolean_query, _contains_cjk
 
 
 def candidates(db, conn, query, chain, position, high_water, *, deadline, cancelled, batch=64):
@@ -20,7 +17,7 @@ def candidates(db, conn, query, chain, position, high_water, *, deadline, cancel
     """
     newest_first = chain is None
     done = 0 if newest_first else high_water
-    if newest_first and db._fts_enabled and not db._fts_stale and not db._contains_cjk(query):
+    if newest_first and db._fts_enabled and not db._fts_stale and not _contains_cjk(query):
         sql = """SELECT m.id, m.session_id, m.role FROM messages_fts f
                  JOIN messages m ON m.id=f.rowid
                  WHERE messages_fts MATCH ? AND f.rowid < ? AND f.rowid <= ?
@@ -48,7 +45,7 @@ def candidates(db, conn, query, chain, position, high_water, *, deadline, cancel
         "SELECT id FROM messages WHERE " + where + scan, (*binds, position, high_water, batch))]
     if not ids:
         return [], done, True
-    predicate, values, _ = db._compile_like_boolean_query(query)
+    predicate, values, _ = _compile_like_boolean_query(query)
     rows = conn.execute(
         "SELECT m.id, m.session_id, m.role FROM messages m WHERE m.id IN ("
         + ",".join("?" for _ in ids) + ") AND m.role IN ('user','assistant') "

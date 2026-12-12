@@ -265,6 +265,10 @@ class SessionBindingRepository(Protocol):
         """
         ...
 
+    def bind_resumed_launch(self, *, epoch: int, session_id: SessionId, fields: Mapping[str, JsonValue]) -> None:
+        """Bind launch provenance for an eligible resumed session under the active epoch."""
+        ...
+
     def adopt_untracked_compression(self, *, epoch: int, session_id: SessionId, expected: SessionBinding) -> None:
         """Append compression steps an older writer published past the receipt's tip, once: one write; nothing happens when the stored receipt is no longer ``expected`` or nothing is adoptable (every step must carry the receipt's route, owner and principal, and the route must still target the tip); otherwise the receipt, its routing entry and the logical revision move to the last step, validated first."""
         ...

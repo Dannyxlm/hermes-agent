@@ -500,7 +500,7 @@ def _open_store(key: str):
     ``version`` is None, and the connection a throwaway the caller closes, when this pass cannot trust a
     kept one: no file identity, a probe the recovery path released, or a failing PRAGMA.
     Callers hold the store's observation lock."""
-    from persistence.sqlite._state.common import stat_db_file_identity
+    from sqlite_support import stat_db_file_identity
     identity = stat_db_file_identity(key)
     held = _store_probes.get(key)
     if held is not None and held[1] != identity:  # replaced or removed: that connection is on the old file
@@ -570,8 +570,9 @@ def _read_session_db_content_sig(db_path: Path):
         if version is not None and cached is not None and cached[0] == version:
             _note_observed(cache_key)
             return cached[1]
-        from tui_gateway.session_observation import projection_snapshot
-        with projection_snapshot(conn, _session_projection_cache.get(cache_key) if cached is not None else None) as snapshot:
+        from persistence_assembly import session_file_reads
+        reader = session_file_reads(conn)
+        with reader.projection_snapshot(_session_projection_cache.get(cache_key) if cached is not None else None) as snapshot:
             observation, observed, removed, available = snapshot
             if observation is None:
                 # Foreign/transient schema: retain the wake-up signal rather than silently freeze.
@@ -582,7 +583,7 @@ def _read_session_db_content_sig(db_path: Path):
                     from tui_gateway import session_change_cursor
                     session_change_cursor.observe(
                         db_path, observation.fields, observed, removed_ids=removed,
-                        delegate_ids=lambda ids: _delegate_session_ids(conn, ids, available))
+                        delegate_ids=lambda ids: reader.delegate_session_ids(ids, available))
         if version is not None and observation is not None:
             _session_projection_cache[cache_key] = observation
     except Exception:
@@ -646,20 +647,6 @@ def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: 
         signature, is_fallback = fallback(mtime), True
     cache[cache_key] = ((identity, settled), signature, is_fallback)
     return signature
-
-def _delegate_session_ids(conn, ids: list, available: set) -> set:
-    """Ids among ``ids`` that are delegated child runs (``_delegate_from`` marker): many inherit
-    their parent's surface as ``source``, so only the marker tells them from a conversation."""
-    if "model_config" not in available:
-        return set()
-    from persistence.sqlite._state.common import _id_chunks, _placeholders
-    from persistence.sqlite.conversation._store.sessions import _delegate_from_json
-    found = set()
-    for chunk in _id_chunks(ids):
-        found.update(row[0] for row in conn.execute(
-            f"SELECT id FROM sessions WHERE id IN ({_placeholders(chunk)}) "
-            f"AND {_delegate_from_json()} IS NOT NULL", chunk))
-    return found
 
 def _watched_homes() -> tuple[Path, ...]:
     """The watcher home and every sibling profile home this gateway serves."""

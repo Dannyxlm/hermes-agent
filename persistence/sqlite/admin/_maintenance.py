@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Callable, Optional
 
+from hermes_cli.sqlite_safe_read import connect_tracked
+from persistence.sqlite._session_changes import ensure_session_change_journal
 from persistence.sqlite._state.holders import foreign_state_db_holders, in_process_state_db_holders
 from persistence.sqlite._state.repair import _release_auto_maintenance_lock, _try_acquire_auto_maintenance_lock
 
@@ -716,6 +718,17 @@ class MaintenanceAdmin(AdminFile):
     ) -> dict[str, Any]:
         with self._reader() as holder:
             return _FtsStorageOptimizer(holder).optimize_fts_storage(progress_cb=progress_cb, vacuum=vacuum)
+
+    def ensure_session_change_journal(self) -> bool:
+        self._require_writable("session change journal")
+        uri = self.db_path.resolve().as_uri() + "?mode=rw"
+        with translated():
+            db = connect_tracked(uri, uri=True, tracking_path=self.db_path)
+            try:
+                with db:
+                    return ensure_session_change_journal(db.cursor())
+            finally:
+                db.close()
 
     def fts_layout_drift(self) -> list[str]:
         """FTS tables on an older release's definition that only ``optimize_fts_storage`` replaces, read on a

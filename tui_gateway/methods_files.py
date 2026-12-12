@@ -12,7 +12,9 @@ import threading
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from persistence.sqlite._state.holders import read_only_db_uri
+from hermes_cli.config_backend import config_exists, config_version_or_none
+from hermes_constants import named_profile_is_live
+from sqlite_support import read_only_db_uri
 from plugins.cloudseed_mobile.dashboard.plugin_api import deliverable_store, owner_config
 from plugins.cloudseed_mobile.links_index import query_index
 from .contracts.files import FilesIndexParams, IndexParams
@@ -70,7 +72,7 @@ def _read_index_meta_keys(index_path: Path):
 
 
 def _all_profiles_fingerprint(server, profile_names):
-    """Key all-profiles cache on index_revision + grant_signature + config/projects mtime (no state.db-wal churn)."""
+    """Key all-profiles cache on index_revision + grant_signature + config version/projects mtime (no state.db-wal churn)."""
     rows = []
     for p_name in profile_names:
         try:
@@ -78,10 +80,10 @@ def _all_profiles_fingerprint(server, profile_names):
         except server.ProfileUnavailableError:
             rows.append((p_name, None))
             continue
-        cfg_stat = _stat_tuple(home / 'config.yaml')
+        cfg_version = config_version_or_none(home / 'config.yaml')
         proj_stat = _stat_tuple(home / 'projects.db')
         rev, grant = _read_index_meta_keys(home / 'plugin_data/cloudseed_mobile/files-index.sqlite3')
-        rows.append((p_name, str(home), cfg_stat, proj_stat, rev, grant))
+        rows.append((p_name, str(home), cfg_version, proj_stat, rev, grant))
     return tuple(rows)
 
 
@@ -155,7 +157,10 @@ def _all_profile_names(server, base_profile):
                 continue
             if entry.is_symlink() or not entry.is_dir():
                 continue
-            if (entry / 'state.db').is_file() or (entry / 'config.yaml').is_file():
+            # A remote configuration exists even for an empty directory left by a worker.
+            if (entry / 'state.db').is_file() or (
+                config_exists(entry / 'config.yaml') and named_profile_is_live(entry)
+            ):
                 names.append(name)
                 seen.add(name)
     return names
@@ -271,8 +276,8 @@ def _rpc_all_profiles(server, links, principal, params):
             continue
         revisions.append([p_name, res['index_revision']])
         merged_items.extend(res['items'])
-        for key in totals:
-            totals[key] = _sum_total(totals[key], res['totals'].get(key))
+        for key, total in totals.items():
+            totals[key] = _sum_total(total, res['totals'].get(key))
         cov = res['coverage']
         complete = complete and bool(cov.get('complete'))
         refresh_pending = refresh_pending or bool(cov.get('refresh_pending'))

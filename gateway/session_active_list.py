@@ -27,17 +27,6 @@ def _status(live, handle, pending) -> str:
     return 'starting' if any(row['status'] == 'queued' for row in pending) else 'idle'
 
 
-def _thread_parents(store, session_ids):
-    from persistence.sqlite.conversation._store.launches import thread_parents
-    from persistence_assembly import store_owner_name
-
-    if not session_ids:
-        return {}
-    profile = store_owner_name(store.scope.profile_dir) or 'default'
-    lineages = {sid: store.lineage.lineage(sid) for sid in session_ids}
-    return thread_parents(store._bound_store().holder(), profile, lineages)
-
-
 def _statuses(entries) -> list[str]:
     """Worker thread: a running turn's status takes its stream lock and the approval and viewer-request
     locks, which the turn's own thread holds while it asks."""
@@ -59,7 +48,12 @@ async def active_list(connection, ref, params):
                if entry.row.get('source') not in INTERNAL_LISTING_SOURCES and not entry.closed]
     if not entries:
         return {'sessions': []}
-    parents = await asyncio.to_thread(_thread_parents, authority.persistence, [entry.session_id for entry in entries])
+    # Binding the repository can take the handle lock too.
+    def read_parents():
+        return authority.persistence.lineage.thread_parents(
+            [entry.session_id for entry in entries], include_continuations=True)
+
+    parents = await asyncio.to_thread(read_parents)
     statuses = await asyncio.to_thread(_statuses, entries)
     if authority.retiring or authority.retired:
         return {'sessions': []}  # parked or unserved during the read, as ``live_entries`` answers

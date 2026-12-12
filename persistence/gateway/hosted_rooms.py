@@ -774,6 +774,13 @@ class HostedRoomReplicaRepository(Protocol):
 class HostedRoomDriverRepository(Protocol):
     """Room driver leases and tasks. The caller runs the driver's validators first (``DriverValidationError``). Every write that changes a task runs the work-record capture after its update in the same transaction. Task dicts are the driver's task view."""
 
+    def with_current_approval_authority(
+        self, *, placement: HostedPlacement, room_id: str, member_id: str, task_id: str,
+        execution_generation: int, gateway_id: str, epoch: int, answer: Callable[[], Any],
+    ) -> Any:
+        """Run the answer only while this exact running task and room authority remain current."""
+        ...
+
     def acquire_lease(self, *, placement: HostedPlacement, room_id: str, gateway_id: str, authority_epoch: int, process_generation: str, ttl_seconds: float, now: float | None = None) -> DriverLease:
         """Acquire, extend or take over the room's driver lease; ``RoomUnavailableError``, ``StaleLeaseError``, ``LeaseHeldError``."""
         ...

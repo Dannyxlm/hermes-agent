@@ -3,16 +3,31 @@ import pytest
 import threading
 from types import SimpleNamespace
 
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 from tui_gateway import server
 from tests.tui_gateway.test_queued_prompt_persistence import _busy, _desktop_session
 
 pytest_plugins = ['tests.tui_gateway.test_auto_continue']
 
 
+@pytest.fixture(autouse=True)
+def _queue_home(monkeypatch, marker_home):
+    """Keep launch, marker, and resume reads on the same synthetic profile."""
+    monkeypatch.setenv("HERMES_HOME", str(marker_home))
+
+
+def _queue_store(monkeypatch, home):
+    """Use the same handle for row creation and receipts, including after restart."""
+    db = open_persistence(profile_scope(home=home))
+    monkeypatch.setattr(server, "_db", db)
+    return db
+
+
 def test_compressed_queue_merge_retains_original_receipt_identity(monkeypatch, tmp_path):
     from tui_gateway.local_queue_receipts import snapshot
-    with SessionDB(db_path=tmp_path / 'state.db') as db:
+    with _queue_store(monkeypatch, tmp_path) as db:
         sid, key = _desktop_session(monkeypatch, db)
         session = server._sessions[sid]
         try:
@@ -20,8 +35,8 @@ def test_compressed_queue_merge_retains_original_receipt_identity(monkeypatch, t
             first = server._handle_busy_submit('B', sid, session, 'B', None, queued=True)['result']['input_id']
             server._ensure_session_db_row(session)
             tip = key + '-cont'
-            db.create_session(tip, 'desktop', parent_session_id=key)
-            db.end_session(key, end_reason='compression')
+            seed_session(db, tip, 'desktop', parent_session_id=key)
+            db.sessions.end(key, 'compression')
             session['session_key'] = tip
             second = server._handle_busy_submit('C', sid, session, 'C', None, queued=True)['result']['input_id']
             assert first == second
@@ -36,7 +51,7 @@ def test_compressed_queue_merge_retains_original_receipt_identity(monkeypatch, t
 
 def test_a_dispatched_inline_queue_commits_its_terminal_receipt_with_the_real_turn(
         monkeypatch, tmp_path, turn_env, marker_home, emits):
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    db = _queue_store(monkeypatch, tmp_path)
     sid, key = _desktop_session(monkeypatch, db)
     session, executed = server._sessions[sid], []
 
@@ -69,7 +84,7 @@ def test_a_dispatched_inline_queue_commits_its_terminal_receipt_with_the_real_tu
 
 def test_restart_after_dispatch_preserves_unknown_without_refusing_new_human_input(monkeypatch, tmp_path):
     from tui_gateway.local_queue_receipts import snapshot
-    with SessionDB(db_path=tmp_path / 'state.db') as db:
+    with _queue_store(monkeypatch, tmp_path) as db:
         sid, key = _desktop_session(monkeypatch, db)
         session = server._sessions[sid]
         try:
@@ -104,7 +119,7 @@ def test_restart_after_dispatch_preserves_unknown_without_refusing_new_human_inp
 
 @pytest.mark.parametrize('compute', [False, True])
 def test_restart_cancels_accepted_queue_and_resume_returns_the_same_durable_receipt(monkeypatch, tmp_path, compute):
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    db = _queue_store(monkeypatch, tmp_path)
     sid, key = _desktop_session(monkeypatch, db)
     session = server._sessions[sid]
     _busy(session)
@@ -115,7 +130,7 @@ def test_restart_cancels_accepted_queue_and_resume_returns_the_same_durable_rece
         # Backend loss destroys the runtime/queue but not the canonical profile store.
         server._sessions.pop(sid)
         db.close()
-        db = SessionDB(db_path=tmp_path / 'state.db')
+        db = _queue_store(monkeypatch, tmp_path)
         monkeypatch.setattr(server, '_get_db', lambda: db)
         monkeypatch.setattr(server, '_session_uses_compute_host', lambda _s: False)
         opened = server.handle_request({'id': 'resume', 'method': 'session.resume',
@@ -135,7 +150,7 @@ def test_restart_cancels_accepted_queue_and_resume_returns_the_same_durable_rece
 
 
 def test_stop_racing_a_queue_claim_prevents_dispatch_and_records_cancellation(monkeypatch, tmp_path):
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    db = _queue_store(monkeypatch, tmp_path)
     sid, _key = _desktop_session(monkeypatch, db)
     session, executed = server._sessions[sid], []
     _busy(session)
@@ -164,7 +179,7 @@ def test_stop_racing_a_queue_claim_prevents_dispatch_and_records_cancellation(mo
 def test_a_sibling_backend_must_prove_writer_death_before_cancelling(monkeypatch, tmp_path, liveness):
     from tui_gateway import turn_marker
     from tui_gateway.local_queue_receipts import snapshot
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    db = _queue_store(monkeypatch, tmp_path)
     sid, key = _desktop_session(monkeypatch, db)
     session = server._sessions[sid]
     _busy(session)
@@ -174,8 +189,11 @@ def test_a_sibling_backend_must_prove_writer_death_before_cancelling(monkeypatch
         server._handle_busy_submit('B', sid, session, 'B', None, queued=True)
         receipt = snapshot(db, key, {})[0]  # another process has no local runtime map
         assert receipt['status'] == ('terminal' if liveness == 'dead' else 'queued')
-        with SessionDB(db_path=tmp_path / 'foreign.db') as foreign:
-            foreign.create_session(key, 'desktop')
+        foreign_home = tmp_path / 'profiles' / 'foreign'
+        foreign_home.mkdir(parents=True)
+        with open_persistence(profile_scope(home=foreign_home)) as foreign:
+            assert foreign.scope.name == 'foreign'
+            seed_session(foreign, key, 'desktop')
             assert snapshot(foreign, key, {}) == []
     finally:
         server._sessions.pop(sid, None)
@@ -184,16 +202,16 @@ def test_a_sibling_backend_must_prove_writer_death_before_cancelling(monkeypatch
 
 def test_deleting_the_session_also_deletes_its_queue_receipt_content(monkeypatch, tmp_path):
     from hermes_state_common import LEGACY_QUEUE_RECEIPT_PREFIX
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    db = _queue_store(monkeypatch, tmp_path)
     sid, key = _desktop_session(monkeypatch, db)
     session = server._sessions[sid]
     _busy(session)
     try:
         server._handle_busy_submit('B', sid, session, 'private queued text', None, queued=True)
-        assert db.delete_session(key)
-        with db._read_ctx() as conn:
-            assert conn.execute('SELECT key FROM state_meta WHERE key GLOB ?',
-                                (LEGACY_QUEUE_RECEIPT_PREFIX + '*',)).fetchall() == []
+        holder = raw_holder(db)
+        assert holder.list_meta_prefix(LEGACY_QUEUE_RECEIPT_PREFIX)
+        assert db.sessions.delete(key, media_root=str(tmp_path / 'media')) == (key,)
+        assert holder.list_meta_prefix(LEGACY_QUEUE_RECEIPT_PREFIX) == []
     finally:
         server._sessions.pop(sid, None)
         db.close()
@@ -202,7 +220,7 @@ def test_deleting_the_session_also_deletes_its_queue_receipt_content(monkeypatch
 def test_storage_failure_cannot_acknowledge_an_in_memory_only_queue(monkeypatch, tmp_path):
     import sqlite3
     from tui_gateway import local_queue_receipts
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    db = _queue_store(monkeypatch, tmp_path)
     sid, _key = _desktop_session(monkeypatch, db)
     session = server._sessions[sid]
     _busy(session)
@@ -220,7 +238,7 @@ def test_storage_failure_cannot_acknowledge_an_in_memory_only_queue(monkeypatch,
 
 @pytest.mark.parametrize('boundary', ['reset', 'unreachable_host'])
 def test_queue_clearing_boundaries_commit_cancellation_while_runtime_is_live(monkeypatch, tmp_path, boundary):
-    with SessionDB(db_path=tmp_path / 'state.db') as db:
+    with _queue_store(monkeypatch, tmp_path) as db:
         sid, key = _desktop_session(monkeypatch, db)
         session = server._sessions[sid]
         try:
@@ -248,7 +266,7 @@ def test_queue_clearing_boundaries_commit_cancellation_while_runtime_is_live(mon
 
 
 def test_dispatch_exception_is_unknown_without_waiting_for_backend_death(monkeypatch, tmp_path):
-    with SessionDB(db_path=tmp_path / 'state.db') as db:
+    with _queue_store(monkeypatch, tmp_path) as db:
         sid, _key = _desktop_session(monkeypatch, db)
         session, invoked = server._sessions[sid], []
         try:
@@ -278,7 +296,7 @@ def test_dispatch_exception_is_unknown_without_waiting_for_backend_death(monkeyp
 
 def test_queued_terminal_callback_cannot_bypass_strict_nonreplay_marker(
         monkeypatch, tmp_path, turn_env, marker_home, emits):
-    with SessionDB(db_path=tmp_path / 'state.db') as db:
+    with _queue_store(monkeypatch, tmp_path) as db:
         sid, _key = _desktop_session(monkeypatch, db)
         session, invoked = server._sessions[sid], []
         session['agent'] = SimpleNamespace(session_id=session['session_key'], clear_interrupt=lambda: None,
@@ -305,7 +323,7 @@ def test_queued_terminal_callback_cannot_bypass_strict_nonreplay_marker(
 
 
 def test_stop_durably_cancels_the_queue_before_dropping_it(monkeypatch, tmp_path):
-    db = SessionDB(db_path=tmp_path / 'state.db')
+    db = _queue_store(monkeypatch, tmp_path)
     sid, _key = _desktop_session(monkeypatch, db)
     session = server._sessions[sid]
     _busy(session)

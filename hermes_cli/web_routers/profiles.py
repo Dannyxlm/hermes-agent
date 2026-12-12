@@ -50,7 +50,7 @@ from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
 )
 from hermes_cli.web_server_sessions import _open_session_db_at_path
-from hermes_cli.web_routers.sessions import _fork_listing_counts, _listing_holder
+from hermes_cli.web_routers.sessions import _listing_counts, _listing_rows
 from gateway.session_persistence import owner_rule
 from persistence import AuthorityRefusal, SessionId, StorageState
 from persistence.conversation.sessions import SessionCountQuery, SessionQuery, SessionWindow
@@ -221,20 +221,14 @@ def _recency(s: dict[str, Any]) -> Any:
     return s.get("last_active") or s.get("started_at") or 0
 
 
-def _profile_listing_rows(store, **options):
-    from persistence.sqlite.conversation._store.sessions import list_sessions_rich
-    return list_sessions_rich(_listing_holder(store), **options)
-
-
 def _hydrate_profile_windows(windows, targets, errors, now, *, compact_rows=True):
-    from persistence.sqlite.conversation._store.session_list import hydrate_listing_rows
     failed = set()
     for name, home in targets:
         selected = [row for window in windows for row in window if row['profile'] == name]
         if not selected:
             continue
         hydrated = _read_profile_db(name, home, errors,
-            lambda store: hydrate_listing_rows(_listing_holder(store), selected, compact_rows))
+            lambda store: store.sessions.hydrate_listing(selected, compact_rows=compact_rows))
         if hydrated is None:
             failed.add(name)
         by_root = {row.get('_lineage_root_id') or row['id']: row for row in hydrated or []}
@@ -584,11 +578,7 @@ def _csv_list(value: Optional[str]) -> list[str]:
 
 
 def _has_created_source_column(store) -> bool:
-    sessions_repo = getattr(store, "sessions", None)
-    if sessions_repo is not None and hasattr(sessions_repo, "records_created_surface"):
-        return bool(sessions_repo.records_created_surface())
-    holder = _listing_holder(store)
-    return any(row[1] == "created_source" for row in holder._read_all("PRAGMA table_info(sessions)"))
+    return store.sessions.records_created_surface()
 
 
 def _expand_surface_sources(
@@ -809,18 +799,18 @@ def _profile_sessions_payload(
             if row_filter.active:
                 # The predicates read titles, previews and counts, so every row is read whole
                 # (``limit=-1``: no LIMIT) and ``total`` counts the matches.
-                rows = _profile_listing_rows(store,
+                rows = _listing_rows(store,
                     limit=-1, offset=0, order_by_last_active=order == "recent",
                     compact_rows=not full, include_pinned=True, **scoped)
                 pinned = _PinnedReach(store, row_filter.owner) if row_filter.exclude_pinned else None
                 rows = [row for row in rows if row_filter.matches(row, pinned)]
                 result_box.append(([dict(row, profile=name) for row in rows], len(rows)))
                 return
-            rows = _profile_listing_rows(store,
+            rows = _listing_rows(store,
                 limit=per_profile, offset=0, order_by_last_active=order == "recent",
                 # Same SQL-level blob skip as /api/sessions.
                 compact_rows=not full, include_pinned=True, selection_only=True, **scoped)
-            total_count, _ = _fork_listing_counts(_listing_holder(store), **scoped)
+            total_count, _ = _listing_counts(store, **scoped)
             result_box.append(([dict(row, profile=name) for row in rows], total_count))
 
         _read_profile_db(name, home, local_errors, _read)
@@ -890,7 +880,7 @@ def _sidebar_sessions_payload(
         include_subagents, exclude = recents_subagents if key == "recents" else (False, exclude)
         # include_pinned: a pinned conversation must reach the sidebar even when it has aged
         # past the window, or its Pinned row renders empty.
-        return _profile_listing_rows(
+        return _listing_rows(
             store, source=source, exclude_sources=exclude or None, limit=cap[key], offset=0,
             min_message_count=1, include_archived=False, archived_only=False,
             order_by_last_active=True, compact_rows=True, include_pinned=True,

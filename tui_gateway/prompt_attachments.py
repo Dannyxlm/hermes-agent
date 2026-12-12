@@ -8,8 +8,18 @@ from __future__ import annotations
 
 import os
 import re as _re
+import typing
+from pathlib import Path
 
 from .method_ctx import HandlerRegistry, bind_module
+from .session_transports import _session_auth_user_id
+
+if typing.TYPE_CHECKING:
+    # bind_module supplies these at runtime after server initialization.
+    from . import server
+
+    _err = server._err
+    _image_meta = server._image_meta
 
 _registry = HandlerRegistry()
 
@@ -88,9 +98,62 @@ def _decode_attach_payload(
     return data, None
 
 
+def _attached_image_result(session, image_path, **extra) -> dict:
+    """Common ``{attached, path, count, ...meta}`` reply after queuing an image."""
+    return {
+        "attached": True, "path": str(image_path), "count": len(session["attached_images"]),
+        **extra, **_image_meta(image_path)}
+
+
+def _pdf_attach_source(rid, params, td_path, raw_path, raw_b64):
+    """Materialize the PDF to render: ``(pdf_path, display_name, err)``."""
+    if raw_b64:
+        pdf_bytes, err = _decode_attach_payload(
+            rid, raw_b64, mime_prefix="application/pdf", max_bytes=_PDF_ATTACH_MAX_BYTES,
+            label="PDF", empty_msg="decoded PDF is empty")
+        if err is not None:
+            return None, None, err
+        if pdf_bytes[:5] != b"%PDF-":
+            return None, None, _err(rid, 4017, "payload is not a PDF (missing %PDF- magic bytes)")
+        pdf_path = td_path / "input.pdf"
+        pdf_path.write_bytes(pdf_bytes)
+        return pdf_path, str(params.get("filename", "") or "uploaded.pdf"), None
+    try:
+        from cli import _resolve_attachment_path
+        resolved = _resolve_attachment_path(raw_path)
+    except Exception:
+        resolved = None
+    if resolved is None or not (pdf := Path(resolved)).is_file():
+        return None, None, _err(rid, 4016, f"PDF not found: {raw_path}")
+    if pdf.suffix.lower() != ".pdf":
+        return None, None, _err(rid, 4016, f"not a PDF: {pdf.name}")
+    if pdf.stat().st_size > _PDF_ATTACH_MAX_BYTES:
+        mb = _PDF_ATTACH_MAX_BYTES // (1024 * 1024)
+        return None, None, _err(rid, 4018, f"PDF too large; cap is {mb} MB")
+    return pdf, pdf.name, None
+
+
+def _pdf_page_range(rid, params):
+    """Validate first/last page against the per-call cap: ``(first, last, err)``."""
+    try:
+        first_page = int(params.get("first_page") or 1)
+        last_page = None if params.get("last_page") is None else int(params.get("last_page"))
+    except (TypeError, ValueError):
+        return None, None, _err(rid, 4015, "first_page/last_page must be integers")
+    if first_page < 1:
+        return None, None, _err(rid, 4015, "first_page must be >= 1")
+    if last_page is None:
+        last_page = first_page + _PDF_ATTACH_MAX_PAGES - 1
+    if last_page < first_page:
+        return None, None, _err(rid, 4015, "last_page must be >= first_page")
+    if last_page - first_page + 1 > _PDF_ATTACH_MAX_PAGES:
+        return None, None, _err(
+            rid, 4019, f"page range exceeds cap of {_PDF_ATTACH_MAX_PAGES} pages per attach call")
+    return first_page, last_page, None
+
+
 def _sniff_image_ext(img_bytes: bytes, filename: str = "") -> str:
     """Extension from the filename hint, else magic bytes (WebP: RIFF container), else ``.png``."""
-    from pathlib import Path
     if filename and (suffix := Path(filename).suffix.lower()):
         return suffix
     head = img_bytes[:16]
@@ -171,6 +234,35 @@ def _session_images_dir(session: dict) -> Path:
     return _session_home_dir(session, "images")
 
 
+def _attachment_receipt_segments(persistence, key: str, subject: str | None) -> tuple[str, ...]:
+    """Only the active segment and its verified compression ancestors may share receipts."""
+    from gateway.owner_identity import owners_agree, same_owner
+
+    lineage = persistence.lineage.lineage(key)
+    if not lineage:
+        return (key,)  # A newly minted session can attach before its first persisted turn.
+    # A stale sibling may resolve to a *different* selected tip. It keeps only its own receipts.
+    segments = lineage[:lineage.index(key) + 1] if key in lineage else (key,)
+    # A nonstandard HERMES_HOME is a default scope but the TUI stamps its rows "custom".
+    profile = persistence.scope.name
+    if profile == "default" and persistence.sessions.store_owner() is None:
+        profile = None
+    owner = None
+    for index, segment in enumerate(segments):
+        row = persistence.sessions.get(segment)
+        if profile is None and row is not None and row.profile_name in ("custom", "default"):
+            profile = row.profile_name
+        if row is None or row.profile_name not in (None, profile):
+            raise ValueError("attachment operation profile does not own the session lineage")
+        if subject and row.user_id and not same_owner(row.user_id, subject):
+            raise ValueError("attachment operation session owner changed")
+        if index == 0:
+            owner = row.user_id
+        elif not owners_agree(owner, row.user_id):
+            raise ValueError("attachment operation lineage crosses session owners")
+    return segments
+
+
 def _attachment_operation_store(session: dict, params: dict):
     """Admit a live peer/profile and anchor receipts on the durable compression root."""
     from tui_gateway.attachment_operations import AttachmentOperations
@@ -188,12 +280,13 @@ def _attachment_operation_store(session: dict, params: dict):
     key = _submit_row_target_key(session)
     if not key:
         raise ValueError("attachment operation requires a durable session identity")
+    segments = (key,)
     if (home / "state.db").is_file():
         from persistence_assembly import open_persistence_reader
 
         with open_persistence_reader(home / "state.db") as persistence:
-            key = persistence.lineage.chain(key)[0]
-    return AttachmentOperations(_session_images_dir(session), key)
+            segments = _attachment_receipt_segments(persistence, key, _session_auth_user_id(session))
+    return AttachmentOperations(_session_images_dir(session), segments[0], legacy_segments=segments[1:])
 
 
 def _attachment_operation_error(rid, exc):
@@ -382,6 +475,7 @@ def _stage_session_file_attachment(
         with upload:
             if payload is None:
                 import shutil as _shutil
+                assert resolved is not None  # Only an uncapped local file streams from its path.
                 with resolved.open("rb") as source:
                     _shutil.copyfileobj(source, upload, 1024 * 1024)
             else:

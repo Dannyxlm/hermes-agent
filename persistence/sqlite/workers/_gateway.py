@@ -141,7 +141,7 @@ def reserve_child_execution(holder, conn, session_id, payload, *, epoch, executi
     from ..conversation._store.worker_lifecycle import insert_session_row_in_transaction
     insert_session_row_in_transaction(holder, conn, child_sid, 'subagent', model_config={'_delegate_from': session_id},
                                       parent_session_id=session_id, profile_name=parent['profile_name'])
-    from hermes_state_optional_launch import optional_launch
+    from ..conversation._store.optional_launch import optional_launch
     from ..conversation._store.launches import record_launch, bind_launch
     from ..conversation._store.sessions import _own_profile_name
     with optional_launch('child.reserve.launch', conn=conn):

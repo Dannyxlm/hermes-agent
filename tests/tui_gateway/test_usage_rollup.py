@@ -5,8 +5,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.conversation.usage import TokenCounts
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session, seed_usage
 from tui_gateway import server
+
+
+def _seed_ledger_delta(db, session_id, **counts):
+    """Replay a timestamped delta or absolute checkpoint using the real accounting writer."""
+    assert raw_holder(db)._apply_token_batch([(session_id, counts)])
 
 
 def rpc(**params):
@@ -14,7 +22,7 @@ def rpc(**params):
 
 
 def test_rollup_is_available_before_any_usage(tmp_path, monkeypatch):
-    with SessionDB(db_path=tmp_path / "state.db"):
+    with open_persistence(profile_scope(home=tmp_path), eager=True):
         monkeypatch.setattr(server, "_hermes_home", tmp_path)
         value = rpc(window="7d")
         assert "result" in value, value
@@ -23,14 +31,14 @@ def test_rollup_is_available_before_any_usage(tmp_path, monkeypatch):
 
 def test_events_have_window_and_model_attribution(tmp_path, monkeypatch):
     now = time.time()
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
         monkeypatch.setattr(server, "_hermes_home", tmp_path)
-        db.create_session("one", "desktop", model="gpt-6.1-sol")
+        seed_session(db, "one", "desktop", model="gpt-6.1-sol")
         for model, stamp, turn in [("gpt-6.1-sol", now - 60, "t1"), ("gpt-6.1-sol", now - 30, "t1"),
                                   ("gpt-5.3-codex", now - 86400 * 10, "old")]:
-            db.update_token_counts("one", model=model, billing_provider="openai-codex", input_tokens=1000,
-                                   output_tokens=100, api_call_count=1, usage_timestamp=stamp, turn_id=turn)
-        db.update_token_counts("one", input_tokens=3000, output_tokens=300, absolute=True)
+            _seed_ledger_delta(db, "one", model=model, billing_provider="openai-codex", input_tokens=1000,
+                               output_tokens=100, api_call_count=1, usage_timestamp=stamp, turn_id=turn)
+        _seed_ledger_delta(db, "one", input_tokens=3000, output_tokens=300, absolute=True)
         value = rpc(window="7d")["result"]
         assert value["totals"]["input_tokens"] == 2000
         assert value["totals"]["turn_count"] == 1
@@ -42,9 +50,9 @@ def test_events_have_window_and_model_attribution(tmp_path, monkeypatch):
 
 
 def test_read_path_refuses_transcript_reads_and_writes(tmp_path, monkeypatch):
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        db.create_session("one", "desktop")
-        db.update_token_counts("one", input_tokens=50, model="unknown", api_call_count=1)
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        seed_session(db, "one", "desktop")
+        seed_usage(db, "one", input_tokens=50, model="unknown", api_call_count=1)
     from hermes_state_rollup import read_usage_rollup
     conn = sqlite3.connect(f"file:{tmp_path / 'state.db'}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
@@ -66,19 +74,19 @@ def test_read_path_refuses_transcript_reads_and_writes(tmp_path, monkeypatch):
 
 def test_coalesced_accounting_keeps_each_call_and_timestamp(tmp_path, monkeypatch):
     now = time.time()
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
         monkeypatch.setattr(server, "_hermes_home", tmp_path)
-        db.create_session("chat", "desktop")
+        seed_session(db, "chat", "desktop")
         common = {"model": "gpt-6.1-sol", "billing_provider": "openai-codex", "api_call_count": 1}
         batch = [("chat", {**common, "input_tokens": 200000, "usage_timestamp": now - 5, "turn_id": "t1"}),
                  ("chat", {**common, "input_tokens": 200000, "usage_timestamp": now - 1, "turn_id": "t2"})]
-        db._apply_token_batch(batch)
+        assert raw_holder(db)._apply_token_batch(batch)
         value = rpc()["result"]["totals"]
         assert value["event_count"] == 2
         assert value["turn_count"] == 2
         # Each call is SHORT context. Pricing a coalesced 400K prompt would double it.
         assert value["estimated_cost_usd"] == pytest.approx(0.8)
-        stamps = [r[0] for r in db._conn.execute("SELECT occurred_at FROM usage_events ORDER BY occurred_at")]
+        stamps = [r[0] for r in raw_holder(db)._read_all("SELECT occurred_at FROM usage_events ORDER BY occurred_at")]
         assert stamps == [now - 5, now - 1]
 
 
@@ -88,9 +96,9 @@ def test_profiles_are_isolated_and_bad_params_fail_closed(tmp_path, monkeypatch)
     secondary.mkdir()
     monkeypatch.setattr(server, "_profile_home", lambda profile: secondary if profile == "secondary" else None)
     for home, tokens in [(tmp_path, 100), (secondary, 800)]:
-        with SessionDB(db_path=home / "state.db") as db:
-            db.create_session("same-id", "desktop")
-            db.update_token_counts("same-id", input_tokens=tokens, api_call_count=1, turn_id="t")
+        with open_persistence(profile_scope(home=home), eager=True) as db:
+            seed_session(db, "same-id", "desktop")
+            seed_usage(db, "same-id", input_tokens=tokens, api_call_count=1, turn_id="t")
     assert rpc(profile="secondary")["result"]["totals"]["input_tokens"] == 800
     assert rpc()["result"]["totals"]["input_tokens"] == 100
     for params in [{"window": "90d"}, {"limit": -1}, {"timezone": "No/SuchZone"}, {"window": 7}]:
@@ -98,13 +106,15 @@ def test_profiles_are_isolated_and_bad_params_fail_closed(tmp_path, monkeypatch)
 
 
 def test_chat_filter_limit_auxiliary_and_unknown_are_honest(tmp_path, monkeypatch):
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
         monkeypatch.setattr(server, "_hermes_home", tmp_path)
         for sid, tokens in [("a", 10), ("b", 100)]:
-            db.create_session(sid, "desktop")
-            db.update_token_counts(sid, model="gpt-6.1-sol", billing_provider="openai-codex",
-                                   input_tokens=tokens, api_call_count=1, turn_id="turn-" + sid)
-        db.record_auxiliary_usage("a", "vision", model="unpriced", input_tokens=20)
+            seed_session(db, sid, "desktop")
+            seed_usage(db, sid, model="gpt-6.1-sol", billing_provider="openai-codex",
+                       input_tokens=tokens, api_call_count=1, turn_id="turn-" + sid)
+        db.usage.record_auxiliary_usage(
+            "a", "vision", model="unpriced", tokens=TokenCounts(input_tokens=20),
+        )
         result = rpc(limit=1)["result"]
         assert result["totals"]["input_tokens"] == 130
         assert result["chat_count"] == 2
@@ -122,11 +132,12 @@ def test_calendar_day_uses_requested_timezone(tmp_path):
     from datetime import UTC, datetime
     from hermes_state_rollup import read_usage_rollup
     stamp = datetime(2026, 10, 19, 2, tzinfo=UTC).timestamp()
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        db.create_session("chat", "desktop")
-        db.update_token_counts("chat", input_tokens=1, usage_timestamp=stamp)
-        result = read_usage_rollup(db._conn, start=stamp - 1, end=stamp + 1,
-                                   profile="default", timezone_name="America/Montreal")
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        seed_session(db, "chat", "desktop")
+        _seed_ledger_delta(db, "chat", input_tokens=1, usage_timestamp=stamp)
+        with raw_holder(db)._read_ctx() as conn:
+            result = read_usage_rollup(conn, start=stamp - 1, end=stamp + 1,
+                                       profile="default", timezone_name="America/Montreal")
         assert result["days"][0]["day"] == "2026-10-18"
 
 
@@ -139,12 +150,13 @@ def test_every_day_bucket_matches_the_local_date_across_a_dst_change(tmp_path):
     start = datetime(2026, 10, 20, tzinfo=zone).timestamp()
     end = datetime(2026, 11, 12, tzinfo=zone).timestamp()
     stamps = [start + hour * 3600 for hour in range(0, int((end - start) // 3600), 7)]
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        db.create_session("chat", "desktop")
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        seed_session(db, "chat", "desktop")
         for stamp in stamps:
-            db.update_token_counts("chat", input_tokens=1, usage_timestamp=stamp)
-        result = read_usage_rollup(db._conn, start=start, end=end, profile="default",
-                                   timezone_name="America/Toronto")
+            _seed_ledger_delta(db, "chat", input_tokens=1, usage_timestamp=stamp)
+        with raw_holder(db)._read_ctx() as conn:
+            result = read_usage_rollup(conn, start=start, end=end, profile="default",
+                                       timezone_name="America/Toronto")
         expected = Counter(datetime.fromtimestamp(stamp, zone).date().isoformat() for stamp in stamps)
         assert {row["day"]: row["input_tokens"] for row in result["days"]} == expected
 
@@ -156,18 +168,18 @@ def test_absent_store_is_not_created_by_request(tmp_path, monkeypatch):
 
 
 def test_compression_delegation_and_explicit_branch_attribution(tmp_path, monkeypatch):
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
         monkeypatch.setattr(server, "_hermes_home", tmp_path)
-        db.create_session("root", "desktop")
-        db.end_session("root", "compression")
-        db.create_session("tip", "desktop", parent_session_id="root")
-        db.create_session("child", "desktop", parent_session_id="tip",
-                          model_config={"_delegate_from": "tip"})
-        db.create_session("fork", "desktop", parent_session_id="root",
-                          model_config={"_branched_from": "root"})
+        seed_session(db, "root", "desktop")
+        db.sessions.end("root", "compression")
+        seed_session(db, "tip", "desktop", parent_session_id="root")
+        seed_session(db, "child", "desktop", parent_session_id="tip",
+                     model_config={"_delegate_from": "tip"})
+        seed_session(db, "fork", "desktop", parent_session_id="root",
+                     model_config={"_branched_from": "root"})
         for sid, tokens in [("tip", 10), ("child", 20), ("fork", 40)]:
-            db.update_token_counts(sid, model="gpt-6.1-sol", billing_provider="openai-codex",
-                                   input_tokens=tokens, api_call_count=1, turn_id="turn-" + sid)
+            seed_usage(db, sid, model="gpt-6.1-sol", billing_provider="openai-codex",
+                       input_tokens=tokens, api_call_count=1, turn_id="turn-" + sid)
         chats = {row["session_id"]: row["input_tokens"] for row in rpc()["result"]["top_chats"]}
         assert chats == {"root": 30, "fork": 40}
         assert rpc(session_id="tip")["result"]["totals"]["input_tokens"] == 30
@@ -182,10 +194,10 @@ def test_background_review_aggregate_requires_original_call_boundaries(tmp_path,
     if with_events:
         usage["usage_events"] = [{"input_tokens": 200000, "api_call_count": 1, "usage_timestamp": stamp}
                                  for stamp in stamps]
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
         monkeypatch.setattr(server, "_hermes_home", tmp_path)
-        db.create_session("parent", "desktop")
-        parent = SimpleNamespace(_session_db=db, session_id="parent")
+        seed_session(db, "parent", "desktop")
+        parent = SimpleNamespace(_session_db=db, persistence=db, session_id="parent")
         _record_review_usage_to_parent(parent, usage)
         result = rpc()["result"]["totals"]
         assert result["input_tokens"] == 400000
@@ -193,7 +205,7 @@ def test_background_review_aggregate_requires_original_call_boundaries(tmp_path,
         if with_events:
             assert result["estimated_cost_usd"] == pytest.approx(0.8)
             assert result["event_count"] == 2
-            recorded = [row[0] for row in db._conn.execute("SELECT occurred_at FROM usage_events ORDER BY occurred_at")]
+            recorded = [row[0] for row in raw_holder(db)._read_all("SELECT occurred_at FROM usage_events ORDER BY occurred_at")]
             assert recorded == stamps
         else:
             assert result["estimated_cost_usd"] is None
@@ -201,7 +213,7 @@ def test_background_review_aggregate_requires_original_call_boundaries(tmp_path,
             assert "call boundaries" in result["cost_reason"]
             assert result["event_count"] == 1
         # The auxiliary checkpoint must still leave the parent's main-loop counters alone.
-        assert db.get_session("parent")["input_tokens"] == 0
+        assert db.sessions.get("parent").input_tokens == 0
 
 
 @pytest.mark.parametrize("model,provider,input_tokens,output_tokens,expected", [
@@ -214,13 +226,13 @@ def test_background_review_aggregate_requires_original_call_boundaries(tmp_path,
 def test_auxiliary_aggregate_writer_only_nulls_rate_sensitive_usage(
         tmp_path, monkeypatch, model, provider, input_tokens, output_tokens, expected):
     from agent.background_review import _record_review_usage_to_parent
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
         monkeypatch.setattr(server, "_hermes_home", tmp_path)
-        db.create_session("parent", "desktop")
-        parent = SimpleNamespace(_session_db=db, session_id="parent")
+        seed_session(db, "parent", "desktop")
+        parent = SimpleNamespace(_session_db=db, persistence=db, session_id="parent")
         _record_review_usage_to_parent(parent, {"model": model, "provider": provider,
             "input_tokens": input_tokens, "output_tokens": output_tokens, "api_calls": 2})
-        stored = db._conn.execute("SELECT estimated_cost_usd, price_reason FROM usage_events").fetchone()
+        stored = raw_holder(db)._read_one("SELECT estimated_cost_usd, price_reason FROM usage_events")
         totals = rpc()["result"]["totals"]
         if expected is None:
             assert stored[0] is None
@@ -235,7 +247,7 @@ def test_auxiliary_aggregate_writer_only_nulls_rate_sensitive_usage(
             assert totals["cost_status"] == "est"
         assert totals["api_call_count"] == 2
         assert totals["event_count"] == 1
-        assert db.get_session("parent")["input_tokens"] == 0
+        assert db.sessions.get("parent").input_tokens == 0
 
 
 @pytest.mark.parametrize("profile", ["default", "secondary"])
@@ -251,27 +263,33 @@ def test_historical_nulls_reprice_before_every_group_without_writes(
     secondary.mkdir()
     monkeypatch.setattr(profiles, "get_profile_dir", lambda name: secondary if name == "secondary" else tmp_path)
     home = tmp_path if profile == "default" else secondary
-    with SessionDB(db_path=home / "state.db") as db:
-        db.create_session("mixed", "desktop")
-        db.record_auxiliary_usage("mixed", "background_review", model="claude-opus-5-5",
-                                  billing_provider="anthropic", input_tokens=100000,
-                                  output_tokens=10000, api_call_count=2)
-        db.record_auxiliary_usage("mixed", "background_review", model="gpt-6.1-sol",
-                                  billing_provider="openai-codex", input_tokens=400001,
-                                  output_tokens=1001, cache_read_tokens=71, cache_write_tokens=3,
-                                  api_call_count=4)
+    with open_persistence(profile_scope(home=home), eager=True) as db:
+        seed_session(db, "mixed", "desktop")
+        db.usage.record_auxiliary_usage(
+            "mixed", "background_review", model="claude-opus-5-5", billing_provider="anthropic", api_call_count=2,
+            tokens=TokenCounts(input_tokens=100000, output_tokens=10000),
+        )
+        db.usage.record_auxiliary_usage(
+            "mixed", "background_review", model="gpt-6.1-sol", billing_provider="openai-codex", api_call_count=4,
+            tokens=TokenCounts(input_tokens=400001, output_tokens=1001, cache_read_tokens=71, cache_write_tokens=3),
+        )
         if include_unknown:
-            db.record_auxiliary_usage("mixed", "vision", model="unpriced", input_tokens=100)
-            db.record_auxiliary_usage("mixed", "title_generation", model="claude-opus-5-5",
-                                      billing_provider="anthropic", api_call_count=1)
-        db._conn.execute("UPDATE usage_events SET estimated_cost_usd=NULL, "
-                         "price_reason='aggregate usage: original call boundaries unavailable'")
-        db.update_token_counts("mixed", model="claude-opus-5-5", billing_provider="anthropic",
-                               input_tokens=100, api_call_count=1, turn_id="exact")
+            db.usage.record_auxiliary_usage(
+                "mixed", "vision", model="unpriced", tokens=TokenCounts(input_tokens=100),
+            )
+            db.usage.record_auxiliary_usage(
+                "mixed", "title_generation", model="claude-opus-5-5", billing_provider="anthropic",
+                api_call_count=1,
+            )
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE usage_events SET estimated_cost_usd=NULL, "
+            "price_reason='aggregate usage: original call boundaries unavailable'"))
+        seed_usage(db, "mixed", model="claude-opus-5-5", billing_provider="anthropic",
+                   input_tokens=100, api_call_count=1, turn_id="exact")
         # Stored exact prices remain authoritative when the table changes.
-        db._conn.execute("UPDATE usage_events SET estimated_cost_usd=0.123456789 WHERE turn_id='exact'")
-        db._conn.commit()
-        before = list(db._conn.execute("SELECT * FROM usage_events ORDER BY id"))
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE usage_events SET estimated_cost_usd=0.123456789 WHERE turn_id='exact'"))
+        before = list(raw_holder(db)._read_all("SELECT * FROM usage_events ORDER BY id"))
         connect = sqlite3.connect
         denied = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
                   sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX}
@@ -307,19 +325,20 @@ def test_historical_nulls_reprice_before_every_group_without_writes(
             assert sum(row["minimum_estimated_cost_usd"] for row in value[key]) == pytest.approx(float(expected_bound))
             assert sum(row["known_estimated_cost_usd"] for row in value[key]) == pytest.approx(0.723456789)
         assert value["agents"][0]["profile"] == profile
-        assert list(db._conn.execute("SELECT * FROM usage_events ORDER BY id")) == before
+        assert list(raw_holder(db)._read_all("SELECT * FROM usage_events ORDER BY id")) == before
 
 
 def test_timestamped_decimal_minimum_never_overshoots(tmp_path, monkeypatch):
     from decimal import Decimal
     monkeypatch.setattr(server, "_hermes_home", tmp_path)
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        db.create_session("many", "desktop")
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        seed_session(db, "many", "desktop")
         for _ in range(31):
-            db.record_auxiliary_usage("many", "background_review", model="gpt-6.1-sol",
-                                      billing_provider="openai-codex", input_tokens=400001,
-                                      output_tokens=1001, cache_read_tokens=71, cache_write_tokens=3,
-                                      api_call_count=2)
+            db.usage.record_auxiliary_usage(
+                "many", "background_review", model="gpt-6.1-sol", billing_provider="openai-codex",
+                api_call_count=2,
+                tokens=TokenCounts(input_tokens=400001, output_tokens=1001, cache_read_tokens=71, cache_write_tokens=3),
+            )
         totals = rpc()["result"]["totals"]
         expected = Decimal("0.8100266") * 31
         observed = Decimal(str(totals["minimum_estimated_cost_usd"]))
@@ -330,19 +349,18 @@ def test_large_window_prices_each_null_event_once_per_request(tmp_path, monkeypa
     from unittest.mock import Mock
     import hermes_state_rollup as rollup
     monkeypatch.setattr(server, "_hermes_home", tmp_path)
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        db.create_session("many", "desktop")
-        db.update_token_counts("many", model="claude-opus-5-5", billing_provider="anthropic",
-                               input_tokens=100, api_call_count=1, turn_id="stored")
-        db._conn.execute("""WITH RECURSIVE n(i) AS (
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        seed_session(db, "many", "desktop")
+        seed_usage(db, "many", model="claude-opus-5-5", billing_provider="anthropic",
+                   input_tokens=100, api_call_count=1, turn_id="stored")
+        raw_holder(db)._execute_write(lambda conn: conn.execute("""WITH RECURSIVE n(i) AS (
             SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<8200
         ) INSERT INTO usage_events (
             session_id, chat_id, occurred_at, model, provider, task,
             input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
             reasoning_tokens, api_call_count, estimated_cost_usd, pricing_date)
         SELECT 'many', 'many', ?, 'claude-opus-5-5', 'anthropic', 'background_review',
-            i, 0, 0, 0, 0, 2, NULL, '2026-10-19' FROM n""", (time.time() - 1,))
-        db._conn.commit()
+            i, 0, 0, 0, 0, 2, NULL, '2026-10-19' FROM n""", (time.time() - 1,)))
         price = Mock(wraps=rollup.estimate_aggregate_api_value_decimal)
         monkeypatch.setattr(rollup, "estimate_aggregate_api_value_decimal", price)
         for _ in range(2):
@@ -371,11 +389,11 @@ def test_model_list_rates_are_additive_and_use_base_tier(
         tmp_path, monkeypatch, window, model, provider, expected):
     from tui_gateway.contracts.usage import UsageRollupWireResult
     monkeypatch.setattr(server, "_hermes_home", tmp_path)
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        db.create_session("priced", "desktop")
-        db.update_token_counts("priced", model=model, billing_provider=provider, input_tokens=400000,
-                               output_tokens=100, cache_read_tokens=50, cache_write_tokens=10,
-                               api_call_count=1, turn_id="one")
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        seed_session(db, "priced", "desktop")
+        seed_usage(db, "priced", model=model, billing_provider=provider, input_tokens=400000,
+                   output_tokens=100, cache_read_tokens=50, cache_write_tokens=10,
+                   api_call_count=1, turn_id="one")
         response = rpc(window=window)
         assert "result" in response, response
         value = response["result"]
@@ -397,17 +415,17 @@ def test_model_list_rates_are_additive_and_use_base_tier(
 
 def legacy_session(db, sid, started, *, tokens=100, model="claude-opus-5-5",
                    provider="anthropic", parent=None, source="desktop", config=None):
-    db.create_session(sid, source, model=model, parent_session_id=parent, model_config=config)
-    db._conn.execute("UPDATE sessions SET started_at=?, billing_provider=?, input_tokens=?, "
-                     "output_tokens=10, cache_read_tokens=20, cache_write_tokens=5, "
-                     "reasoning_tokens=3, api_call_count=2, title=? WHERE id=?",
-                     (started, provider, tokens, "Fictional " + sid, sid))
-    db._conn.commit()
+    seed_session(db, sid, source, model=model, parent_session_id=parent, model_config=config)
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET started_at=?, billing_provider=?, input_tokens=?, "
+        "output_tokens=10, cache_read_tokens=20, cache_write_tokens=5, "
+        "reasoning_tokens=3, api_call_count=2, title=? WHERE id=?",
+        (started, provider, tokens, "Fictional " + sid, sid)))
 
 
 def set_coverage(db, since):
-    db._conn.execute("UPDATE state_meta SET value=? WHERE key='usage_events_since'", (str(since),))
-    db._conn.commit()
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE state_meta SET value=? WHERE key='usage_events_since'", (str(since),)))
 
 
 def readonly_rollup(path, *, start, end, **params):
@@ -429,14 +447,14 @@ def readonly_rollup(path, *, start, end, **params):
 
 def test_backfill_gap_merges_every_projection_and_preserves_event_counts(tmp_path):
     path = tmp_path / "state.db"
-    with SessionDB(db_path=path) as db:
+    with open_persistence(profile_scope(home=path.parent), eager=True) as db:
         legacy_session(db, "old", 150)
         legacy_session(db, "outside", 99, tokens=999)
         legacy_session(db, "boundary", 200, tokens=999)
         legacy_session(db, "new", 250, tokens=0)
         set_coverage(db, 200)
-        db.update_token_counts("new", model="claude-opus-5-5", billing_provider="anthropic",
-                               input_tokens=50, api_call_count=1, usage_timestamp=260, turn_id="t")
+        _seed_ledger_delta(db, "new", model="claude-opus-5-5", billing_provider="anthropic",
+                           input_tokens=50, api_call_count=1, usage_timestamp=260, turn_id="t")
     value = readonly_rollup(path, start=100, end=300)
     totals = value["totals"]
     assert totals["input_tokens"] == 150
@@ -468,18 +486,23 @@ def test_backfill_gap_merges_every_projection_and_preserves_event_counts(tmp_pat
 
 def test_backfill_reconciles_main_switches_and_disjoint_auxiliaries_per_counter(tmp_path):
     path = tmp_path / "state.db"
-    with SessionDB(db_path=path) as db:
+    with open_persistence(profile_scope(home=path.parent), eager=True) as db:
         legacy_session(db, "mixed", 150)
-        db.update_token_counts("mixed", model="gpt-6.1-sol", billing_provider="openai-codex",
-                               input_tokens=40, output_tokens=30, api_call_count=1, usage_timestamp=250)
-        db.record_auxiliary_usage("mixed", "vision", model="claude-opus-5-5", billing_provider="anthropic",
-                                  input_tokens=70, usage_events=[{"input_tokens": 30, "api_call_count": 1,
-                                                               "usage_timestamp": 250}])
-        db.record_auxiliary_usage("mixed", "title_generation", model="claude-opus-5-5",
-                                  billing_provider="anthropic", input_tokens=11,
-                                  usage_events=[{"input_tokens": 4, "api_call_count": 1, "usage_timestamp": 250}])
+        _seed_ledger_delta(db, "mixed", model="gpt-6.1-sol", billing_provider="openai-codex",
+                           input_tokens=40, output_tokens=30, api_call_count=1, usage_timestamp=250)
+        db.usage.record_auxiliary_usage(
+            "mixed", "vision", model="claude-opus-5-5", billing_provider="anthropic",
+            usage_events=[{"input_tokens": 30, "api_call_count": 1, "usage_timestamp": 250}],
+            tokens=TokenCounts(input_tokens=70),
+        )
+        db.usage.record_auxiliary_usage(
+            "mixed", "title_generation", model="claude-opus-5-5", billing_provider="anthropic",
+            usage_events=[{"input_tokens": 4, "api_call_count": 1, "usage_timestamp": 250}],
+            tokens=TokenCounts(input_tokens=11),
+        )
         # The main route table overlaps stored session counters and is not another source of totals.
-        db._conn.execute("UPDATE sessions SET model='claude-opus-5-5', billing_provider='anthropic' WHERE id='mixed'")
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET model='claude-opus-5-5', billing_provider='anthropic' WHERE id='mixed'"))
         set_coverage(db, 200)
     value = readonly_rollup(path, start=100, end=300)
     assert value["totals"]["input_tokens"] == 221
@@ -493,12 +516,13 @@ def test_backfill_reconciles_main_switches_and_disjoint_auxiliaries_per_counter(
 
 def test_backfill_floors_each_counter_and_ignores_events_outside_window(tmp_path):
     path = tmp_path / "state.db"
-    with SessionDB(db_path=path) as db:
+    with open_persistence(profile_scope(home=path.parent), eager=True) as db:
         legacy_session(db, "mixed", 150)
-        db.update_token_counts("mixed", model="claude-opus-5-5", billing_provider="anthropic",
-                               input_tokens=20, output_tokens=40, api_call_count=1, usage_timestamp=250)
-        db.update_token_counts("mixed", input_tokens=7, api_call_count=1, usage_timestamp=90)
-        db._conn.execute("UPDATE sessions SET input_tokens=100, output_tokens=10 WHERE id='mixed'")
+        _seed_ledger_delta(db, "mixed", model="claude-opus-5-5", billing_provider="anthropic",
+                           input_tokens=20, output_tokens=40, api_call_count=1, usage_timestamp=250)
+        _seed_ledger_delta(db, "mixed", input_tokens=7, api_call_count=1, usage_timestamp=90)
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET input_tokens=100, output_tokens=10 WHERE id='mixed'"))
         set_coverage(db, 200)
     value = readonly_rollup(path, start=100, end=300)
     assert value["totals"]["input_tokens"] == 100
@@ -509,16 +533,17 @@ def test_backfill_floors_each_counter_and_ignores_events_outside_window(tmp_path
 
 def test_backfill_lineage_cohorts_branches_filters_limits_and_cycles(tmp_path):
     path = tmp_path / "state.db"
-    with SessionDB(db_path=path) as db:
+    with open_persistence(profile_scope(home=path.parent), eager=True) as db:
         legacy_session(db, "root", 99, tokens=999)
-        db.end_session("root", "compression")
+        db.sessions.end("root", "compression")
         legacy_session(db, "tip", 120, parent="root")
         legacy_session(db, "child", 130, parent="tip", source="subagent")
         legacy_session(db, "metadata", 140, parent="tip", config={"_delegate_from": "tip"})
         legacy_session(db, "branch", 150, parent="root", config={"_branched_from": "root"})
         legacy_session(db, "cycle-a", 160, source="subagent")
         legacy_session(db, "cycle-b", 170, parent="cycle-a", source="subagent")
-        db._conn.execute("UPDATE sessions SET parent_session_id='cycle-b' WHERE id='cycle-a'")
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET parent_session_id='cycle-b' WHERE id='cycle-a'"))
         set_coverage(db, 200)
     value = readonly_rollup(path, start=100, end=300, limit=1)
     assert value["chat_count"] == 3
@@ -535,7 +560,7 @@ def test_backfill_lineage_cohorts_branches_filters_limits_and_cycles(tmp_path):
 @pytest.mark.parametrize("since", [50, 100])
 def test_backfill_not_needed_when_window_is_inside_collector_coverage(tmp_path, since):
     path = tmp_path / "state.db"
-    with SessionDB(db_path=path) as db:
+    with open_persistence(profile_scope(home=path.parent), eager=True) as db:
         legacy_session(db, "not-backfilled", 150)
         set_coverage(db, since)
     value = readonly_rollup(path, start=100, end=300)
@@ -548,11 +573,11 @@ def test_backfill_not_needed_when_window_is_inside_collector_coverage(tmp_path, 
 @pytest.mark.parametrize("since", [None, 400])
 def test_backfill_missing_or_future_coverage_keeps_partial_semantics(tmp_path, since):
     path = tmp_path / "state.db"
-    with SessionDB(db_path=path) as db:
+    with open_persistence(profile_scope(home=path.parent), eager=True) as db:
         legacy_session(db, "old", 150)
         if since is None:
-            db._conn.execute("DELETE FROM state_meta WHERE key='usage_events_since'")
-            db._conn.commit()
+            raw_holder(db)._execute_write(lambda conn: conn.execute(
+                "DELETE FROM state_meta WHERE key='usage_events_since'"))
         else:
             set_coverage(db, since)
     value = readonly_rollup(path, start=100, end=300)
@@ -562,7 +587,7 @@ def test_backfill_missing_or_future_coverage_keeps_partial_semantics(tmp_path, s
 
 def test_backfill_unknown_model_is_not_priced_as_zero(tmp_path):
     path = tmp_path / "state.db"
-    with SessionDB(db_path=path) as db:
+    with open_persistence(profile_scope(home=path.parent), eager=True) as db:
         legacy_session(db, "unknown", 150, model="not-a-priced-model", provider="unknown")
         set_coverage(db, 200)
     value = readonly_rollup(path, start=100, end=300)
@@ -583,7 +608,7 @@ def test_backfill_day_uses_session_start_at_timezone_and_dst_midnight(tmp_path, 
     from datetime import datetime
     path = tmp_path / "state.db"
     started = datetime.fromisoformat(stamp).timestamp()
-    with SessionDB(db_path=path) as db:
+    with open_persistence(profile_scope(home=path.parent), eager=True) as db:
         legacy_session(db, "old", started)
         set_coverage(db, started + 60)
     value = readonly_rollup(path, start=started - 1, end=started + 120, timezone_name="America/Toronto")
@@ -601,7 +626,7 @@ def test_backfill_rpc_windows_and_profile_scope(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_current_profile_name", lambda: "default")
     monkeypatch.setattr(profiles, "get_profile_dir", lambda name: secondary if name == "secondary" else tmp_path)
     for home, tokens in [(tmp_path, 100), (secondary, 800)]:
-        with SessionDB(db_path=home / "state.db") as db:
+        with open_persistence(profile_scope(home=home), eager=True) as db:
             legacy_session(db, "same-id", (midnight - timedelta(days=4)).timestamp(), tokens=tokens)
             legacy_session(db, "month-only", (midnight - timedelta(days=20)).timestamp(), tokens=50)
             set_coverage(db, (midnight - timedelta(days=2)).timestamp())

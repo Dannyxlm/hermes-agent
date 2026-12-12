@@ -48,6 +48,7 @@ from ..backend import InMemoryBackend, register_repository
 from ..housekeeping.maintenance import newest_imported_timestamp
 from .transcript_store import _messages_namespace, advance_conversation_generation, newest_transcript_timestamp
 from .sessions_delete import SessionDeleteMixin
+from .launches import LaunchReservations
 from .sessions_listing import SessionListingMixin
 from .sessions_titles_config import MARKER_BY_KIND as _MARKER_BY_KIND
 from .sessions_titles_config import SessionTitlesConfigMixin, sync_lineage_markers, tool_pin_text
@@ -209,7 +210,7 @@ def _cooldown_columns(cooldown: Any) -> dict[str, Any]:
     return {"compression_failure_cooldown_until": cooldown.until, "compression_failure_error": cooldown.error}
 
 
-class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, SessionListingMixin):
+class InMemorySessionRepository(LaunchReservations, SessionTitlesConfigMixin, SessionDeleteMixin, SessionListingMixin):
     """See module docstring; semantics follow persistence/conversation/sessions.py exactly."""
 
     def __init__(self, backend: InMemoryBackend) -> None:
@@ -648,6 +649,43 @@ class InMemorySessionRepository(SessionTitlesConfigMixin, SessionDeleteMixin, Se
         scope = self._backend.scope
         row = self._table(scope).get(session_id)
         return None if row is None else self._last_active(scope, row)
+
+    def track_read_from_birth(self, session_id: SessionId) -> None:
+        row = self._table(self._backend.scope).get(session_id)
+        if row is not None and row.get("last_read_at") is None:
+            row["last_read_at"] = 0.0
+
+    def unique_title_id(self, title: str) -> Optional[SessionId]:
+        matches = [sid for sid, row in self._table(self._backend.scope).items() if row["title"] == title]
+        return SessionId(matches[0]) if len(matches) == 1 else None
+
+    def has_unowned_sessions(self) -> bool:
+        return any(not (row.get("profile_name") or "").strip(" ") for row in self._table(self._backend.scope).values())
+
+    def family_matches_owner(self, session_id: SessionId, owner: str) -> bool:
+        from .lineage import _compression_child
+
+        table = self._table(self._backend.scope)
+        if session_id not in table:
+            return False
+        root = session_id
+        seen = set()
+        while _compression_child(table, table[root]):
+            if root in seen:
+                return False
+            seen.add(root)
+            root = table[root]["parent_session_id"]
+        family = {root}
+        queue = [root]
+        while queue:
+            sid = queue.pop()
+            if table[sid].get("profile_name") not in (None, owner):
+                return False
+            for key, row in table.items():
+                if key not in family and row["parent_session_id"] == sid and _compression_child(table, row):
+                    family.add(key)
+                    queue.append(key)
+        return True
 
     def owns_session(self, session_id: SessionId) -> bool:
         scope = self._backend.scope

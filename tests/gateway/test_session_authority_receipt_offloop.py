@@ -13,11 +13,11 @@ import types
 from gateway.session_authority import SessionAuthority
 
 
-def test_receipt_reads_the_admission_off_the_event_loop(monkeypatch):
+def test_receipt_reads_the_admission_off_the_event_loop():
     seen = {}
 
     class _Admissions:
-        def get(self, *, admission_id):
+        def receipt_metadata(self, *, admission_id):
             seen['thread'] = threading.get_ident()
             seen['admission_id'] = admission_id
             return {'target_session_id': 's1', 'principal_id': 'p1', 'status': 'terminal'}
@@ -28,8 +28,6 @@ def test_receipt_reads_the_admission_off_the_event_loop(monkeypatch):
         sessions={'s1': types.SimpleNamespace(settling={}, shown={},
                                               event_stream=types.SimpleNamespace(lock=threading.Lock()))},
         _receipt=lambda row: row)
-    # Patch the bindings the method body reads, keeping the test about thread affinity.
-    monkeypatch.setattr('gateway.session_authority.admission_row', lambda record: record)
     actor = types.SimpleNamespace(subject='p1', capabilities={'session:submit', 'session:control'})
     ref = types.SimpleNamespace(session_id='s1')
 

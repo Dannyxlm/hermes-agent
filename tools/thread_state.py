@@ -27,6 +27,10 @@ import sqlite3
 import time
 from pathlib import Path
 
+from hermes_cli.sqlite_safe_read import connect_tracked
+from persistence_assembly import session_file_reads
+from sqlite_support import read_only_db_uri
+
 LAUNCH_PREFIX = "thread:"
 REQUEST_PREFIX = "thread-"
 MARK = "\u21b3"  # ↳
@@ -87,7 +91,7 @@ def reader(home: Path):
     if not path.exists():
         yield None
         return
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    conn = connect_tracked(read_only_db_uri(path), tracking_path=path, uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA query_only=1")
@@ -101,29 +105,11 @@ def _marks(ids) -> str:
 
 
 def lineage(conn, session_id: str) -> frozenset:
-    """The session plus its compression continuations, in both directions (one conversation)."""
-    from persistence.sqlite.conversation._store.sessions import _expand_compression_lineage_ids
-    seen, frontier = {session_id}, [session_id]
-    for _ in range(32):
-        frontier = [sid for sid in _expand_compression_lineage_ids(conn, frontier) if sid not in seen]
-        if not frontier:
-            break
-        seen.update(frontier)
-    return frozenset(seen)
+    return session_file_reads(conn).thread_lineage(session_id)
 
 
 def tip(conn, session_id: str) -> str:
-    """The live end of a compression chain, walked forward with the store's own chain step
-    (``SessionDB.get_compression_tip`` semantics) on this connection."""
-    from persistence.sqlite.conversation._store.compression import _CHAIN_STEP_SQL
-    current, seen = session_id, {session_id}
-    for _ in range(64):
-        row = conn.execute(_CHAIN_STEP_SQL, (current,)).fetchone()
-        if row is None or not row[0] or row[0] in seen:
-            return current
-        current = row[0]
-        seen.add(current)
-    return current
+    return session_file_reads(conn).thread_tip(session_id)
 
 
 def launches(conn, launcher_profile: str, launcher_ids, since: float = 0) -> list[dict]:
@@ -209,11 +195,7 @@ def last_reply(conn, ids) -> str:
 
 def outcome(conn, admission: dict, ids) -> dict:
     """What a settled admission produced: its final reply, error and usage, from the committed result."""
-    from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX, load_result
-    saved = conn.execute("SELECT value FROM state_meta WHERE key=?",
-                         (RESULT_PREFIX + admission["admission_id"],)).fetchone()
-    saved = load_result(saved[0]) if saved else None
-    result = saved["result"] if isinstance(saved, dict) and isinstance(saved.get("result"), dict) else {}
+    result = session_file_reads(conn).committed_result(admission["admission_id"])
     out = {"final_response": result.get("final_response") or "", "error": result.get("error")
            or result.get("failure_reason")}
     usage = {k: result[k] for k in ("api_calls", "estimated_cost_usd", "model") if result.get(k) is not None}

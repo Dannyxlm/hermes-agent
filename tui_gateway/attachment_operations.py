@@ -33,19 +33,55 @@ class OperationConflict(ValueError):
     """A busy, incomplete, detached or already-dispatched operation cannot be replayed."""
 
 
+def _present(path: Path) -> bool:
+    """Only absence is safe evidence that a prior operation was never staged."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 class AttachmentOperations:
-    def __init__(self, images_root: Path, session_root: str):
-        self.root = images_root / "operations" / hashlib.sha256(session_root.encode()).hexdigest()
+    def __init__(self, images_root: Path, session_root: str, *, legacy_segments: tuple[str, ...] = ()):
+        def folder(key: str) -> Path:
+            return images_root / "operations" / hashlib.sha256(key.encode()).hexdigest()
+
+        self.root = folder(session_root)
+        self._legacy_roots = tuple(folder(key) for key in legacy_segments)
 
     def directory(self, operation_id: str) -> Path:
+        """Reuse a pre-upgrade receipt in place. Only brand-new operations go to the root."""
         if not isinstance(operation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation_id):
             raise ValueError("operation_id must be 1–128 letters, digits, underscores or hyphens")
+        if self._legacy_roots:
+            matches = [root / operation_id for root in (self.root, *self._legacy_roots)
+                       if _present(root / operation_id / "receipt.json")]
+            if len(matches) > 1:
+                raise OperationConflict("attachment operation has multiple receipts; reconcile before continuing")
+            if matches:
+                return matches[0]
         return self.root / operation_id
 
     @contextlib.contextmanager
     def locked(self, operation_id: str):
-        from gateway.status import _release_file_lock, _try_acquire_file_lock
         directory = self.directory(operation_id)
+        with contextlib.ExitStack() as locks:
+            locks.enter_context(self._lock_directory(directory))
+            # An older writer might already hold a segment's lock before publishing its intent.
+            for root in (self.root, *self._legacy_roots):
+                candidate = root / operation_id
+                if candidate != directory and _present(candidate / "lock"):
+                    locks.enter_context(self._lock_directory(candidate))
+            if self.directory(operation_id) != directory:
+                raise OperationConflict("attachment receipt changed during admission; reconcile before continuing")
+            yield directory
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _lock_directory(directory: Path):
+        from gateway.status import _release_file_lock, _try_acquire_file_lock
+
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Sync ancestors even on retry: a refused first write may have left directories
         # present in memory without their parent entries reaching durable storage.
@@ -68,9 +104,9 @@ class AttachmentOperations:
             return {"operation_id": operation_id, "state": "missing", "image_paths": []}
 
     def write(self, operation_id: str, receipt: dict):
-        atomic_json_write(self.directory(operation_id) / "receipt.json", receipt,
-                          mode=0o600)
-        _sync_directory(self.directory(operation_id))
+        directory = self.directory(operation_id)
+        atomic_json_write(directory / "receipt.json", receipt, mode=0o600)
+        _sync_directory(directory)
 
     def stage(self, operation_id: str, fingerprint: str, files: list[tuple[bytes | Path, str]], result):
         """``result(paths)`` builds the existing attach reply; each planned file belongs to this op."""

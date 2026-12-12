@@ -43,7 +43,10 @@ import {
 import { isSessionRemovalPending } from '@/store/session-removal'
 import type { SessionInfo } from '@/types/hermes'
 
-// pin ids we've successfully PATCHed pinned=true this session.
+// Local pins already handled on this gateway, including pins adopted from a
+// server page. A refused mirror stays here until a real page corrects it, the
+// user toggles it or the connection scope resets. Never reassert it on every
+// unrelated sidebar update.
 const mirrored = new Set<string>()
 
 /**
@@ -80,7 +83,7 @@ const pending = new Set<string>()
 // our ack — so the ack is not proof the page we're reading is newer than the
 // write. Hold the guard until a page actually CONFIRMS the written value,
 // with a cooldown so a row that never comes back can't fence itself forever.
-const unconfirmed = new Map<string, { at: number; value: boolean }>()
+const unconfirmed = new Map<string, { at: number; value: boolean; inFlight?: boolean }>()
 // Marker stamped on rows this module repainted to match a local toggle. They
 // carry OUR intent, not the server's, so they may never confirm (release) a
 // write guard — only a row a real list page delivered can do that. It is an
@@ -269,7 +272,8 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
     profile: resolvedProfile,
     value: pinned
   })
-  unconfirmed.set(id, { at: Date.now(), value: pinned })
+  const guard = { at: Date.now(), value: pinned, inFlight: true }
+  unconfirmed.set(id, guard)
   applyRowPinned(id, pinned, profile)
 
   const scopeConnectionId = connectionId?.trim() || $connection.get()?.connectionId?.trim() || ''
@@ -279,23 +283,63 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
 
   return setSessionPinnedRemote(id, pinned, scope).then(
     () => {
+      guard.inFlight = false
       // Deliberately NOT cleared here: a list request issued before this PATCH
       // can still land after the ack carrying the pre-write value. The guard
       // is released by pullRemotePins when a page confirms the written value,
       // or by the cooldown if none ever does.
     },
     (err: unknown) => {
-      // A failed write leaves the server on the old value, so the guard would
-      // be fencing out the truth. Drop it and let the page win.
-      // The painted rows are left as-is (pin or unpin alike): a failed pin is
-      // retried by the caller (repainting here would fire a reconcile before
-      // that retry is booked and drop the pin), a failed unpin keeps the local
-      // value until the next real page, and the next page replaces them anyway.
+      // A newer toggle, sidebar settlement, page confirmation or connection
+      // reset already retired this write. Never clear its successor's guard
+      // or put the old intent back in the retry queue.
+      if (unconfirmed.get(id) !== guard) {
+        return
+      }
+
       unconfirmed.delete(id)
+      // A permission refusal is final for this attempt. A sidebar refresh
+      // cannot authorize another edit with a new revision fence. Transport
+      // failures keep the existing retry path and mutation identity.
+      const message = err instanceof Error ? err.message : String(err)
+      const refused = /^(?:Error invoking remote method '[^']+': Error: )?(?:401|403):/.test(message)
+
+      if (pinned && !refused) {
+        mirrored.delete(id)
+        pending.add(id)
+      }
+
       publishUnconfirmed()
-      throw err
     }
   )
+}
+
+/** A stale page cannot override a recent toggle. Only real rows can confirm the write. */
+function shouldDeferRemotePin(pinId: string, row: SessionInfo): boolean {
+  const key = unconfirmed.has(pinId) ? pinId : row.id
+  const guard = unconfirmed.get(key)
+
+  if (!guard) {
+    return false
+  }
+
+  if (isOptimisticRow(row)) {
+    // We painted this row ourselves. Keep the guard until the request settles
+    // and the cooldown expires, even if the row has been copied.
+    if (!guard.inFlight && Date.now() - guard.at >= WRITE_GUARD_MS) {
+      unconfirmed.delete(key)
+    }
+
+    return false
+  }
+
+  if (guard.value !== row.pinned && Date.now() - guard.at < WRITE_GUARD_MS) {
+    return true
+  }
+
+  // The server has confirmed the write or the cooldown has elapsed.
+  unconfirmed.delete(key)
+  return false
 }
 
 /**
@@ -321,30 +365,8 @@ function pullRemotePins(): void {
     const pinId = sessionPinId(row)
     const heldLocally = local.has(pinId) || local.has(row.id)
 
-    // A write of ours this page may predate. Confirmed (page agrees) → release
-    // the guard, the server has caught up. Contradicted but still inside the
-    // cooldown → the page was almost certainly issued before our PATCH, so our
-    // write is newer: skip the row. Contradicted past the cooldown → no page
-    // ever confirmed us, so stop fencing and let the server win.
-    const guardKey = unconfirmed.has(pinId) ? pinId : unconfirmed.has(row.id) ? row.id : null
-    const guard = guardKey ? unconfirmed.get(guardKey) : undefined
-
-    if (guard && guardKey) {
-      if (isOptimisticRow(row)) {
-        // Our own painted row agrees by construction (as does any value copy
-        // of it — the marker is enumerable and spreads with the row), so it is
-        // not a confirmation. Let the cooldown retire the guard as usual; the
-        // row then matches the local set and the checks below are a no-op.
-        if (Date.now() - guard.at >= WRITE_GUARD_MS) {
-          unconfirmed.delete(guardKey)
-        }
-      } else if (guard.value === row.pinned) {
-        unconfirmed.delete(guardKey)
-      } else if (Date.now() - guard.at < WRITE_GUARD_MS) {
-        continue
-      } else {
-        unconfirmed.delete(guardKey)
-      }
+    if (shouldDeferRemotePin(pinId, row)) {
+      continue
     }
 
     // Local intent still waiting on its PATCH (row unresolved when the push
@@ -419,7 +441,7 @@ function reconcileInner(): void {
       // revision snapshot. Archive clears the pin in the same PATCH.
       if (!isSessionRemovalPending(id)) {
         const row = loadedRowFor(id)
-        void writePin(id, false, row?.profile ?? profileFor(id), row?.connection_id).catch(() => {})
+        void writePin(id, false, row?.profile ?? profileFor(id), row?.connection_id)
       }
     }
   }
@@ -443,11 +465,7 @@ function reconcileInner(): void {
 
     pending.delete(id)
     mirrored.add(id)
-    void writePin(id, true, row.profile, row.connection_id).catch(() => {
-      // Let a later reconcile retry the mirror.
-      mirrored.delete(id)
-      pending.add(id)
-    })
+    void writePin(id, true, row.profile, row.connection_id)
   }
 
   pullRemotePins()

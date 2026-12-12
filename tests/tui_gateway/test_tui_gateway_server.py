@@ -500,16 +500,17 @@ def test_prompt_submit_unknown_session_logs_warning(caplog):
     )
 
 
-def _inline_prompt_threads(monkeypatch, immediate):
+def _inline_prompt_threads(monkeypatch):
     # Inline just the prompt worker. Patching threading.Thread process-wide also
     # ran the Darwin SQLite holder scan under the lock its completion acquires.
     from agent import memory_provider
     spawn = memory_provider.spawn_context_thread
 
     def worker(target, *, name, **options):
+        thread = spawn(target, name=name, **options)
         if name.startswith("prompt-"):
-            return immediate(target=memory_provider.ctx_bound(target), **options)
-        return spawn(target, name=name, **options)
+            monkeypatch.setattr(thread, "start", thread.run)
+        return thread
 
     monkeypatch.setattr(memory_provider, "spawn_context_thread", worker)
 
@@ -528,14 +529,6 @@ def test_prompt_submit_fails_open_inline_when_compute_host_dispatch_breaks(monke
                 )
             raise BrokenPipeError("broken pipe")
 
-    class _ImmediateThread:
-        def __init__(self, target=None, **_kwargs):
-            self._target = target
-
-        def start(self):
-            assert self._target is not None
-            self._target()
-
     session = _session(agent=None, agent_ready=threading.Event())
     server._sessions["iso-fallback"] = session
     inline_calls = []
@@ -552,7 +545,7 @@ def test_prompt_submit_fails_open_inline_when_compute_host_dispatch_breaks(monke
         "_run_prompt_submit",
         lambda rid, sid, _session, text, **_kwargs: inline_calls.append((rid, sid, text)),
     )
-    _inline_prompt_threads(monkeypatch, _ImmediateThread)
+    _inline_prompt_threads(monkeypatch)
 
     try:
         resp = server.handle_request(
@@ -787,14 +780,6 @@ def test_slash_exec_compress_flag_on_applies_host_control_mirror(monkeypatch):
 
 
 def test_prompt_submit_golden_transcript_matches_flag_off_and_on(monkeypatch):
-    class _ImmediateThread:
-        def __init__(self, target=None, daemon=None, **_kwargs):
-            self._target = target
-
-        def start(self):
-            assert self._target is not None
-            self._target()
-
     class _Agent:
         model = "gold-model"
         provider = "gold-provider"
@@ -823,7 +808,7 @@ def test_prompt_submit_golden_transcript_matches_flag_off_and_on(monkeypatch):
 
     fixed_info = {"model": "gold-model", "provider": "gold-provider", "usage": {"total": 15}}
     usage = server._get_usage(_Agent())
-    _inline_prompt_threads(monkeypatch, _ImmediateThread)
+    _inline_prompt_threads(monkeypatch)
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda _session: None)
     monkeypatch.setattr(server, "_persist_branch_seed", lambda _session: None)
     monkeypatch.setattr(server, "_session_info", lambda _agent, _session=None: dict(fixed_info))
@@ -1568,7 +1553,7 @@ def test_run_prompt_submit_never_ticks_after_message_complete(monkeypatch):
         "_start_usage_ticker",
         lambda sid, agent, interval=1.0: real_ticker(sid, agent, interval=0.01),
     )
-    _inline_prompt_threads(monkeypatch, _ImmediateThread)
+    _inline_prompt_threads(monkeypatch)
     monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
     monkeypatch.setattr(server, "_get_db", lambda: None)
@@ -6545,6 +6530,14 @@ def _capture_session_rows(monkeypatch, project):
     return created
 
 
+def _isolate_truncation_worker(monkeypatch):
+    # Truncation is durable before dispatch. Complete the prompt worker here so a
+    # synthetic agent cannot emit into the next test after the patches unwind.
+    _inline_prompt_threads(monkeypatch)
+    monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_run_prompt_submit", lambda *a, **k: None)
+
+
 def test_prompt_submit_truncates_by_message_id(monkeypatch):
     """#82756: truncate_before_message_id resolves target message and cuts history accurately."""
     replaced = []
@@ -6563,9 +6556,7 @@ def test_prompt_submit_truncates_by_message_id(monkeypatch):
     server._sessions["msg-id-trunc-sid"] = _session(history=list(history))
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
     _route_store(monkeypatch, messages=_FakeDB())
-    monkeypatch.setattr(
-        server, "_start_agent_build", lambda *a, **k: None
-    )
+    _isolate_truncation_worker(monkeypatch)
     monkeypatch.setattr(
         server, "_start_inflight_turn", lambda *a, **k: None
     )
@@ -6809,10 +6800,7 @@ def test_prompt_submit_truncates_by_row_id(monkeypatch):
     server._sessions["row-id-trunc-sid"] = sess
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
     _route_store(monkeypatch, messages=_FakeDB())
-    started = []
-    monkeypatch.setattr(
-        server, "_start_agent_build", lambda *a, **k: started.append(k)
-    )
+    _isolate_truncation_worker(monkeypatch)
 
     try:
         resp = server.handle_request(
@@ -6856,7 +6844,7 @@ def test_prompt_submit_truncates_by_string_row_id(monkeypatch):
     server._sessions["str-row-id-trunc-sid"] = sess
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
     _route_store(monkeypatch, messages=_FakeDB())
-    monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
+    _isolate_truncation_worker(monkeypatch)
 
     try:
         resp = server.handle_request(
@@ -7020,7 +7008,7 @@ def test_prompt_submit_resolves_row_id_absorbed_into_marker_merge(monkeypatch):
     monkeypatch.setattr(server, "_session_db", _fake_session_db)
     monkeypatch.setattr(server, "_get_db", lambda: _FakeDB())
     _route_store(monkeypatch, messages=_FakeDB())
-    monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
+    _isolate_truncation_worker(monkeypatch)
     monkeypatch.setattr(server, "_start_inflight_turn", lambda *a, **k: None)
 
     try:
@@ -7127,7 +7115,7 @@ def test_prompt_submit_resolves_row_id_swallowed_by_marker_merge(monkeypatch):
     monkeypatch.setattr(server, "_session_db", _fake_session_db)
     monkeypatch.setattr(server, "_get_db", lambda: fake_db)
     _route_store(monkeypatch, messages=fake_db)
-    monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
+    _isolate_truncation_worker(monkeypatch)
     monkeypatch.setattr(server, "_start_inflight_turn", lambda *a, **k: None)
 
     try:
@@ -7205,7 +7193,7 @@ def test_prompt_submit_resolves_row_id_swallowed_by_plain_user_merge(monkeypatch
     monkeypatch.setattr(server, "_session_db", _fake_session_db)
     monkeypatch.setattr(server, "_get_db", lambda: fake_db)
     _route_store(monkeypatch, messages=fake_db)
-    monkeypatch.setattr(server, "_start_agent_build", lambda *a, **k: None)
+    _isolate_truncation_worker(monkeypatch)
     monkeypatch.setattr(server, "_start_inflight_turn", lambda *a, **k: None)
 
     try:
@@ -7625,19 +7613,8 @@ def test_notification_poller_delivers_owned_events(
 def _configure_immediate_prompt_run(
     monkeypatch, tmp_path, *, immediate_threads=True
 ):
-    class _ImmediateThread:
-        def __init__(self, target=None, daemon=None, **_kwargs):
-            self._target = target
-
-        def start(self):
-            if self._target is not None:
-                self._target()
-
-        def is_alive(self):
-            return False
-
     if immediate_threads:
-        _inline_prompt_threads(monkeypatch, _ImmediateThread)
+        _inline_prompt_threads(monkeypatch)
     monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(server, "make_stream_renderer", lambda _cols: None)
     monkeypatch.setattr(server, "render_message", lambda _raw, _cols: None)
@@ -8494,13 +8471,6 @@ def test_session_create_drops_pending_title_on_valueerror(monkeypatch):
     def _title_in_use(_key, _title):
         raise ValueError("Title already in use")
 
-    class _ImmediateThread:
-        def __init__(self, target=None, daemon=None, **kw):
-            self._target = target
-
-        def start(self):
-            self._target()
-
     agent = _Agent()
     session = {
         "agent": agent,
@@ -8527,7 +8497,7 @@ def test_session_create_drops_pending_title_on_valueerror(monkeypatch):
     monkeypatch.setattr(
         server, "_sync_session_key_after_compress", lambda *a, **kw: None
     )
-    _inline_prompt_threads(monkeypatch, _ImmediateThread)
+    _inline_prompt_threads(monkeypatch)
 
     try:
         server.handle_request(
@@ -10128,16 +10098,6 @@ def test_session_list_returns_clean_error_when_state_db_is_unavailable(monkeypat
 # ---------------------------------------------------------------------------
 # prompt.submit — auto-title
 # ---------------------------------------------------------------------------
-
-
-class _ImmediateThread:
-    """Runs the target callable synchronously so assertions can follow."""
-
-    def __init__(self, target=None, daemon=None, **_thread_options):
-        self._target = target
-
-    def start(self):
-        self._target()
 
 
 # ── active live TUI sessions ─────────────────────────────────────────

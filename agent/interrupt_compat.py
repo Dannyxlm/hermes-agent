@@ -6,6 +6,13 @@ import inspect
 from typing import Any
 
 
+def stamp_stop(agent: Any, cause: str) -> None:
+    """Keep the first hard interrupt’s cause when another stop follows it."""
+    pending = vars(agent).get("_hard_interrupt_requested")
+    if pending is None or not pending.is_set():
+        agent._launch_stop_cause = cause
+
+
 def _accepts_keyword(callable_obj: Any, name: str) -> bool:
     """Return whether a callable explicitly supports a keyword argument."""
     try:

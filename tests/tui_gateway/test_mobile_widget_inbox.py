@@ -6,7 +6,8 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from hermes_state import SessionDB
+from persistence.sqlite.conversation.mobile import SQLiteMobileReads
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tests.tui_gateway.test_methods_mobile import mobile_home, peer, rpc
 from tests.tui_gateway.test_methods_mobile_push import push_service
 from tui_gateway.mobile_widget_inbox import inbox_snapshot, WidgetInboxChanged
@@ -121,7 +122,6 @@ def test_inbox_capability_cannot_expand_authority_and_logout_wins(push_service, 
 
 
 def test_inbox_retained_cut_skips_signature_then_expires_or_evicts(push_service, mobile_home, peer, monkeypatch):
-    from tui_gateway import mobile_widget_inbox as inbox
     path = mobile_home / 'profiles' / 'ops' / 'state.db'
     with SessionDB(db_path=path) as db:
         for n in range(105):
@@ -130,12 +130,12 @@ def test_inbox_retained_cut_skips_signature_then_expires_or_evicts(push_service,
     now = [1000.0]
     monkeypatch.setattr('time.monotonic', lambda: now[0])
     first = inbox_snapshot(push_service.store, params['read_token'])
-    original = inbox._signature
+    original = SQLiteMobileReads.widget_signature
     def forbidden(db):
         raise AssertionError('retained page recomputed signature')
-    monkeypatch.setattr(inbox, '_signature', forbidden)
+    monkeypatch.setattr(SQLiteMobileReads, 'widget_signature', forbidden)
     assert inbox_snapshot(push_service.store, params['read_token'], first['next_cursor'])['revision'] == first['revision']
-    monkeypatch.setattr(inbox, '_signature', original)
+    monkeypatch.setattr(SQLiteMobileReads, 'widget_signature', original)
     for n in range(4):
         with SessionDB(db_path=path) as db:
             db.set_session_title('page-104', f'cut {n}')
@@ -149,17 +149,16 @@ def test_inbox_retained_cut_skips_signature_then_expires_or_evicts(push_service,
 
 
 def test_inbox_stable_store_skips_signature_but_racy_store_does_not(push_service, mobile_home, peer, monkeypatch):
-    from tui_gateway import mobile_widget_inbox as inbox
     import utils
     params, _ = register(peer)
     monkeypatch.setattr(utils, 'mtime_is_racy', lambda stamp: False)
     first = inbox_snapshot(push_service.store, params['read_token'])
     calls = []
-    original = inbox._signature
+    original = SQLiteMobileReads.widget_signature
     def counted(db):
         calls.append(1)
         return original(db)
-    monkeypatch.setattr(inbox, '_signature', counted)
+    monkeypatch.setattr(SQLiteMobileReads, 'widget_signature', counted)
     assert inbox_snapshot(push_service.store, params['read_token'])['revision'] == first['revision']
     assert calls == []
     monkeypatch.setattr(utils, 'mtime_is_racy', lambda stamp: True)

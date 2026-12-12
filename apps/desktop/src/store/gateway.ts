@@ -65,6 +65,7 @@ import {
   routeOpened,
   type Secondary,
   secondaryDialTarget,
+  secondaryWorkCount,
   wakingDial
 } from '@/store/gateway-socket-entry'
 import { notifyError, RECOVERY_ACTIONS } from '@/store/notifications'
@@ -829,7 +830,10 @@ async function reconnectSecondary(entry: Secondary, wake = false): Promise<void>
 
 function createSecondary(profile: string, connectionId: null | string = null): Secondary {
   // Stall probe reads the forced-wake probe's work signal (#95327); `entry` is set before it runs.
-  const gateway = new HermesGateway({ dialTarget: () => secondaryDialTarget(entry), workingSessionCount: () => secondaryWorkCount(entry) })
+  const gateway = new HermesGateway({
+    dialTarget: () => secondaryDialTarget(entry),
+    workingSessionCount: () => secondaryWorkCount(entry, g.config?.liveScopes?.())
+  })
   const scope = registryBackendScopeKey(connectionId, profile)
 
   const entry: Secondary = {
@@ -1834,15 +1838,6 @@ export async function ensureActiveGatewayOpen({
 // (#94769 prune ↔ redial race). Exported for the tests that age a socket past it.
 export const SECONDARY_MIN_LIFETIME_MS = 30_000
 
-// Scope-local in-flight work for both the forced-wake and stall probes. prompt.submit returns before
-// the turn ends (activeRequests 0 mid tool call), so the registry's live-scope hook supplies the turn.
-function secondaryWorkCount(entry: Secondary): number {
-  const live = g.config?.liveScopes?.()
-  const turnInFlight = live && (live.has(entry.scope) || (!entry.connectionId && live.has(entry.profile))) ? 1 : 0
-
-  return entry.activeRequests + turnInFlight
-}
-
 // Probe a live-in-use secondary instead of blind-closing it on a forced wake,
 // and close it only when the probe proves it not alive. A half-open TCP
 // connection (sleep/wake, silent network drop) reports connectionState
@@ -1884,7 +1879,7 @@ function probeSecondaryLiveness(entry: Secondary): void {
       entry.livenessProbeFailures += 1
 
       const decision = decideLivenessForceClose({
-        workingSessionCount: secondaryWorkCount(entry),
+        workingSessionCount: secondaryWorkCount(entry, g.config?.liveScopes?.()),
         consecutiveFailures: entry.livenessProbeFailures
       })
 

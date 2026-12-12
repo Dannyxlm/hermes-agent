@@ -157,6 +157,7 @@ def room_from_row(row: Mapping[str, Any], *, idempotent: bool = False, latest_se
     """The room dict of a room row; ``latest_seq=False`` is the fresh-create reload, which selects no ``next_seq``."""
     room = {
         "room_id": row["room_id"], "name": row["name"], "members": json.loads(row["members_json"]),
+        "meeting": json.loads(row["meeting_json"]) if row.get("meeting_json") is not None else None,
         "authority_gateway_id": row["authority_gateway_id"], "authority_epoch": int(row["authority_epoch"]),
         "revision": int(row["revision"]), "created_at": float(row["created_at"]),
         "updated_at": float(row["updated_at"]), "idempotent": idempotent}

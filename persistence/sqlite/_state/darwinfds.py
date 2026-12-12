@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Optional
 
+from agent.memory_provider import spawn_context_thread
+
 logger = logging.getLogger("hermes_state")
 
 # ── macOS fd enumeration (libproc) ──────────────────────────────────────────────────────────────
@@ -75,7 +77,7 @@ class _ScanPass:
         self.expired = False  # this walk ran past the budget
         self.skip_logged = False  # the first caller skipped because of this walk has warned
         self.done = threading.Event()
-        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread = spawn_context_thread(self._run, name="sqlite-darwin-holder-scan")
 
     def _run(self) -> None:
         error: Optional[BaseException] = None

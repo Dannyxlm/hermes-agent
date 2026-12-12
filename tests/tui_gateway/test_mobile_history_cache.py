@@ -4,12 +4,21 @@ import sqlite3
 
 import pytest
 
-from persistence.sqlite._holder import StoreHolder
+from persistence_assembly import Persistence
+from tests.fixtures.storage_holder import holder_type
+from tests.persistence_sqlite.core._lent_store import lent_store
 from session_rules import turns
 from tests.hermes_cli import test_sessions_messages_paging
 from tests.hermes_cli.test_sessions_messages_paging import lineage, legacy_lineage
 from tests.persistence_sqlite.core._fork_store import SessionDB
 from tui_gateway import mobile_history_cache, server
+
+
+def _fixture_page(holder, *args):
+    # Preserve the fixture's exact connection, including pinned snapshots and pending writes.
+    store = lent_store(holder)
+    with Persistence(store.scope, read_only=holder.read_only, bind=lambda: store, release=lambda: None) as handle:
+        return server._mobile_history_page(handle, *args)
 
 
 @pytest.fixture(autouse=True)
@@ -20,10 +29,10 @@ def lineage_store(monkeypatch):
 
 def test_readonly_legacy_mobile_pages_use_computed_identity(legacy_lineage, history_cache):
     db, expected = legacy_lineage
-    page = server._mobile_history_page(db, 'tip', ['root', 'tip'], {'limit': 1})
+    page = _fixture_page(db, 'tip', ['root', 'tip'], {'limit': 1})
     assert [(m['row_id'], m['text']) for m in page['messages']] == expected[-1:]
     assert page['has_more']
-    older = server._mobile_history_page(db, 'tip', ['root', 'tip'],
+    older = _fixture_page(db, 'tip', ['root', 'tip'],
                                        {'limit': 1, 'before_row_id': page['before_row_id']})
     assert [(m['row_id'], m['text']) for m in older['messages']] == expected[:1]
     assert not older['has_more']
@@ -32,10 +41,10 @@ def test_readonly_legacy_mobile_pages_use_computed_identity(legacy_lineage, hist
 @pytest.mark.parametrize("size", [50, 100])
 def test_long_lineage_mobile_exact_pages(lineage, history_cache, size):
     db, expected = lineage
-    page = server._mobile_history_page(db, "tip", ["root", "middle", "tip"], {"limit": size})
+    page = _fixture_page(db, "tip", ["root", "middle", "tip"], {"limit": size})
     assert [(m["row_id"], m["text"]) for m in page["messages"]] == expected[-size:]
     assert page["has_more"]
-    older = server._mobile_history_page(db, "tip", ["root", "middle", "tip"],
+    older = _fixture_page(db, "tip", ["root", "middle", "tip"],
                                        {"limit": size, "before_row_id": page["before_row_id"]})
     assert [(m["row_id"], m["text"]) for m in older["messages"]] == expected[-2*size:-size]
 
@@ -51,7 +60,7 @@ def test_mobile_materializes_only_page_plus_lookahead(lineage, history_cache):
             return factory(cursor, row)
         conn.row_factory = count
         try:
-            page = server._mobile_history_page(db, 'tip', ['root', 'middle', 'tip'], {'limit': 100})
+            page = _fixture_page(db, 'tip', ['root', 'middle', 'tip'], {'limit': 100})
         finally:
             conn.row_factory = factory
     assert [(m['row_id'], m['text']) for m in page['messages']] == expected[-100:]
@@ -159,7 +168,7 @@ def test_cache_never_publishes_racing_uncommitted_or_replaced_data(tmp_path, mon
             # Force the holder's real writer-read fallback: a pooled reader
             # intentionally cannot see the uncommitted writer transaction.
             patch.setattr(writer, "_checkout_read_conn", lambda: None)
-            assert server._mobile_history_page(writer, "root", ["root"], {})["messages"][0]["text"] == "uncommitted text"
+            assert _fixture_page(writer, "root", ["root"], {})["messages"][0]["text"] == "uncommitted text"
         writer._conn.execute("ROLLBACK")
         assert _page(tmp_path)["messages"][0]["text"] == "committed during read"
 
@@ -215,7 +224,7 @@ def test_replacement_during_handle_open_closes_mismatched_reader(tmp_path, monke
             writer.append_message("root", "user", text)
 
     opened = []
-    initialize = StoreHolder.__init__
+    initialize = holder_type().__init__
     def replace_after_open(db, *args, **kwargs):
         initialize(db, *args, **kwargs)
         if kwargs.get("read_only") and not opened:
@@ -223,12 +232,12 @@ def test_replacement_during_handle_open_closes_mismatched_reader(tmp_path, monke
             replacement.replace(path)
 
     if replace_during == "reader":
-        monkeypatch.setattr(StoreHolder, "__init__", replace_after_open)
+        monkeypatch.setattr(holder_type(), "__init__", replace_after_open)
         with pytest.raises(RuntimeError, match="replaced during open"):
             _page(tmp_path)
     else:
         with server._mobile_read_db(tmp_path) as reader:
-            monkeypatch.setattr(StoreHolder, "__init__", replace_after_open)
+            monkeypatch.setattr(holder_type(), "__init__", replace_after_open)
             assert server._mobile_history_page(reader, "root", ["root"], {})["messages"][0]["text"] == "original file"
 
     assert opened[0]._conn is None  # The mismatched read-only handle must not leak.

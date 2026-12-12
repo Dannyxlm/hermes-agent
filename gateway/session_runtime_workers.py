@@ -175,7 +175,8 @@ def interrupt_side_agents(runner, reason):
     for authority in all_authorities(runner):
         for _, holder in side_agents(authority):
             if holder and holder[0] is not None:
-                from persistence.sqlite.conversation._store.launch_causes import result_cause, stamp_stop
+                from agent.interrupt_compat import stamp_stop
+                from session_rules.launches import result_cause
                 cause = result_cause({'interrupted': True, 'interrupt_message': reason})
                 stamp_stop(holder[0], 'owner_restart' if cause == 'owner_restart' else 'parent_stop')
                 count += bool(interrupt_for_stop(authority, holder[0], reason))

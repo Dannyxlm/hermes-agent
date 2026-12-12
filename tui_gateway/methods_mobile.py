@@ -1,5 +1,7 @@
 """Existing canonical Bot Chats for native clients; no creation or migration authority."""
 
+import contextlib
+
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()
@@ -15,11 +17,12 @@ def _mobile_handler(name):
     def decorate(fn):
         def handle(rid, params):
             import sqlite3
+            from persistence.core.errors import STORE_FAILURES
             try:
                 return fn(rid, params)
             except (ValueError, FileNotFoundError):
                 return _err(rid, 4400, "invalid mobile scope or unavailable canonical Bot Chat")
-            except (sqlite3.Error, RuntimeError):
+            except (sqlite3.Error, RuntimeError, *STORE_FAILURES):
                 return _err(rid, 4401, "canonical state unavailable; reconnect and reopen Bot Chat")
         return method(name)(handle)
     return decorate
@@ -52,41 +55,33 @@ def _mobile_profile(params):
 def _mobile_canonical_identity(db, root_id=None):
     """Reject duplicate registry rows and retired chats; never resurrect them during reads."""
     from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
-    from persistence.sqlite.conversation._store.compression import _compression_lineage_on
-    from persistence.sqlite.conversation._store.timeline import _snapshot
+    from persistence_assembly import mobile_reads
 
-    with _snapshot(db) as conn:
-        rows = conn.execute("SELECT * FROM sessions WHERE title = ? LIMIT 2", (CANONICAL_BOT_CHAT_TITLE,)).fetchall()
-        if len(rows) != 1:
-            raise ValueError("canonical absent or ambiguous")
-        root = dict(rows[0])
-        if root.get("archived") or _denied_source(root):
-            raise ValueError("canonical unavailable")
-        if root_id is not None and root["id"] != root_id:
-            raise ValueError("canonical identity mismatch")
-        chain = _compression_lineage_on(db, conn, root["id"])
-        if not chain or chain[0] != root["id"]:
-            raise ValueError("canonical root is not a compression root")
-        tip = dict(conn.execute("SELECT * FROM sessions WHERE id = ?", (chain[-1],)).fetchone() or {})
-        if not tip or tip.get("archived") or _denied_source(tip):
-            raise ValueError("canonical tip unavailable")
-        return root, tip, chain
+    root, tip, chain = mobile_reads(db).canonical_chat(CANONICAL_BOT_CHAT_TITLE)
+    if root.get("archived") or _denied_source(root):
+        raise ValueError("canonical unavailable")
+    if root_id is not None and root["id"] != root_id:
+        raise ValueError("canonical identity mismatch")
+    if not tip or tip.get("archived") or _denied_source(tip):
+        raise ValueError("canonical tip unavailable")
+    return root, tip, chain
 
 
+@contextlib.contextmanager
 def _mobile_read_db(home):
-    from persistence.sqlite._holder import StoreHolder
-    from persistence.sqlite._state.common import stat_db_file_identity
+    from persistence_assembly import open_persistence_reader
+    from sqlite_support import stat_db_file_identity
     from tui_gateway.mobile_history_cache import history_pages
     path = home / "state.db"
     history_pages.invalidate_replaced(path)
     if not path.is_file():
         raise FileNotFoundError("profile state unavailable")
     identity = stat_db_file_identity(path)
-    db = StoreHolder(path, read_only=True)
-    if stat_db_file_identity(path) != identity:
-        db.close()
-        raise RuntimeError("profile state replaced during open")
-    return db
+    with open_persistence_reader(path) as reader:
+        reader.ready()
+        if stat_db_file_identity(path) != identity:
+            raise RuntimeError("profile state replaced during open")
+        yield reader
 
 
 def _mobile_scope(params):
@@ -144,6 +139,7 @@ def _video_upload_limits():
 @_mobile_handler("mobile.bots")
 def _(rid, params):
     import sqlite3
+    from persistence.core.errors import STORE_FAILURES
     from hermes_cli.profiles import list_profiles
     limit = _mobile_limit(params)
     offset = _mobile_limit(params, "offset", 0, 100000, 0)
@@ -195,123 +191,35 @@ def _(rid, params):
                     row["working"] = bool(live.get("running"))
             else:
                 row["unavailable_reason"] = canonical_fields.get("unavailable_reason", "canonical_unavailable")
-        except (ValueError, FileNotFoundError, sqlite3.Error, RuntimeError):
+        except (ValueError, FileNotFoundError, sqlite3.Error, RuntimeError, *STORE_FAILURES):
             row["unavailable_reason"] = "canonical_unavailable"
         out.append(row)
     return _ok(rid, {"bots": out, "next_offset": offset + limit if offset + limit < len(profiles) else None})
 
 
 def _mobile_history_page(db, tip_id, chain, params):
-    """Bounded output, canonical generation dedupe in SQLite; cursor is logical first-row ID.
-
-    SQLite may scan the lineage to deduplicate, but Python never materializes an unbounded transcript.
-    The chosen durable row can change after compaction; logical ordering and pagination stay stable.
-    Unchanged polls reuse bounded row pages; every database commit invalidates that reuse.
-    """
-    from persistence.sqlite.conversation._store.messages import (
-        _decode_content, _decode_display_metadata, _display_identity, _encode_content, _rows_to_conversation,
-    )
-    from session_rules.turns import split_user_originated_turn
+    """Project one bounded display page using a stable logical first-row cursor."""
+    from persistence_assembly import mobile_reads
     from tui_gateway.mobile_history_cache import history_pages
+
     limit = _mobile_limit(params)
     before = _mobile_limit(params, "before_row_id", 2**63 - 1, 2**63 - 1)
-
-    def content_key(role, content, kind, metadata):
-        if role == "user":
-            handoff, live = split_user_originated_turn({"role": role, "content": _decode_content(content),
-                "display_kind": kind, "display_metadata": _decode_display_metadata(metadata)})
-            if handoff is not None and live is not None:
-                return _encode_content(live.get("content"))
-        return content
-
-    def identity_key(role, content, timestamp, call_id, calls, tool_name, kind, metadata):
-        return _display_identity((role, content_key(role, content, kind, metadata),
-                                     timestamp, call_id, calls, tool_name))
-
-    slots = ",".join("?" for _ in chain)
-    # Stored identities avoid reading every content blob. Mobile historically keys
-    # assistant tool calls by their payload (not stable call IDs); compute missing/tool-call
-    # identities in Python batch after SQLite returns rows (zero SQLite UDF / per-row GIL).
-    page_key = (tip_id, tuple(chain), before, limit)
-    with db._read_ctx() as conn:
-        token, rows = history_pages.lookup(db, conn, page_key)
-        if rows is None:
-            columns = {row[1] for row in conn.execute('PRAGMA table_info(messages)')}
-            if 'display_identity' in columns:
-                need_compute = "(display_identity IS NULL OR (role = 'assistant' AND tool_calls IS NOT NULL))"
-                candidates = conn.execute(f"""
-                    SELECT id, active,
-                           CASE WHEN role = 'assistant' AND tool_calls IS NOT NULL THEN NULL ELSE display_identity END,
-                           CASE WHEN {need_compute} THEN role ELSE NULL END,
-                           CASE WHEN {need_compute} THEN content ELSE NULL END,
-                           CASE WHEN {need_compute} THEN timestamp ELSE NULL END,
-                           CASE WHEN {need_compute} THEN tool_call_id ELSE NULL END,
-                           CASE WHEN {need_compute} THEN tool_calls ELSE NULL END,
-                           CASE WHEN {need_compute} THEN tool_name ELSE NULL END,
-                           CASE WHEN {need_compute} THEN display_kind ELSE NULL END,
-                           CASE WHEN {need_compute} THEN display_metadata ELSE NULL END
-                    FROM messages
-                    WHERE session_id IN ({slots}) AND (active = 1 OR compacted = 1)
-                    ORDER BY id ASC
-                """, (*chain,)).fetchall()
-            else:
-                candidates = conn.execute(f"""
-                    SELECT id, active, NULL, role, content, timestamp, tool_call_id,
-                           tool_calls, tool_name, display_kind, display_metadata
-                    FROM messages
-                    WHERE session_id IN ({slots}) AND (active = 1 OR compacted = 1)
-                    ORDER BY id ASC
-                """, (*chain,)).fetchall()
-
-            groups: dict[object, list[int | None]] = {}
-            for row_id, active, stored_ident, role, content, timestamp, call_id, calls, tool_name, kind, metadata in candidates:
-                ident = stored_ident if stored_ident is not None else identity_key(
-                    role, content, timestamp, call_id, calls, tool_name, kind, metadata)
-                grp = groups.get(ident)
-                if grp is None:
-                    groups[ident] = [row_id, row_id if active == 1 else None, row_id]
-                else:
-                    if row_id < grp[0]:
-                        grp[0] = row_id
-                    if active == 1 and (grp[1] is None or row_id > grp[1]):
-                        grp[1] = row_id
-                    if row_id > grp[2]:
-                        grp[2] = row_id
-
-            selected_pairs = sorted(
-                ((grp[1] if grp[1] is not None else grp[2], grp[0])
-                 for grp in groups.values() if grp[0] < before),
-                key=lambda pair: pair[1], reverse=True)[:limit + 1]
-            if not selected_pairs:
-                rows = []
-            else:
-                values_sql = ",".join("(?,?)" for _ in selected_pairs)
-                flat_params = [val for pair in selected_pairs for val in pair]
-                rows = conn.execute(f"""
-                    WITH page(id, logical_id) AS (VALUES {values_sql})
-                    SELECT chosen.*, page.logical_id FROM page
-                    JOIN messages chosen ON chosen.id = page.id
-                    ORDER BY page.logical_id DESC
-                """, flat_params).fetchall()
-            history_pages.publish(token, page_key, rows)
-    has_more = len(rows) > limit
-    selected = list(reversed(rows[:limit]))
-    profile_home = getattr(getattr(db, "db_path", None), "parent", None)
+    selected, has_more = mobile_reads(db).history_page(tip_id, chain, before=before, limit=limit, cache=history_pages)
+    profile_home = db.scope.profile_dir
     messages = []
     for row in selected:
-        history = _rows_to_conversation(db, [row], session_id=tip_id, include_ancestors=False,
-                                           repair_alternation=False, include_row_ids=True)
+        history = row.history
         projected = _history_to_messages(history, profile_home=profile_home, image_dimensions=True)
         tool_calls = history[0].get("tool_calls") if history else None
-        if not projected and row["role"] == "assistant" and tool_calls and row["display_kind"] != "hidden":
+        if not projected and row.role == "assistant" and tool_calls and row.display_kind != "hidden":
             from utils.image_probe import enrich_message_image_dimensions
             projected = [enrich_message_image_dimensions(
                 {"role": "assistant", "text": "", "tool_calls": tool_calls}, home=profile_home,
             )]
         # Existing compact tool cards omit the result. Mobile history retains its full text too.
         for ordinal, message in enumerate(projected):
-            message["row_id"] = row["id"]
-            message["message_id"] = f"{row['id']}:{ordinal}"
+            message["row_id"] = row.row_id
+            message["message_id"] = f"{row.row_id}:{ordinal}"
             if tool_calls and "tool_calls" not in message:
                 message["tool_calls"] = tool_calls
                 from utils.image_probe import enrich_message_image_dimensions
@@ -321,12 +229,12 @@ def _mobile_history_page(db, tip_id, chain, params):
                 if card_dims:
                     message["image_dimensions"] = {**message.get("image_dimensions", {}), **card_dims}
             if message.get("role") == "tool":
-                message["text"] = _coerce_message_text(_decode_content(row["content"]))
-                message["timestamp"] = row["timestamp"]
-                message["tool_call_id"] = row["tool_call_id"]
+                message["text"] = _coerce_message_text(row.tool_content)
+                message["timestamp"] = row.timestamp
+                message["tool_call_id"] = row.tool_call_id
         messages.extend(projected)
     return {"messages": messages, "has_more": has_more,
-            "before_row_id": selected[0]["logical_id"] if has_more and selected else None}
+            "before_row_id": selected[0].logical_id if has_more and selected else None}
 
 
 def _mobile_approvals(session, requests=()):

@@ -10,6 +10,7 @@ import logging
 import contextlib
 
 from .method_ctx import bind_module
+from .store_handles import _is_handle
 
 
 @contextlib.contextmanager
@@ -173,19 +174,9 @@ def _end_unless_ledger_busy(persistence, session_id: str, session_key, end_reaso
 
 def _prioritized_ledger_status(persistence, key):
     """Unknown work in either ledger takes priority over a queued admission; carry its public receipt ID."""
-    from persistence.sqlite._backend import SQLiteStore
-    from persistence_assembly import Persistence
-
-    store = persistence._bound_store() if isinstance(persistence, Persistence) else None
-    if not isinstance(store, SQLiteStore):
-        return persistence.runtime.pending_ledger_status(key), None
-    with store.holder()._read_ctx() as conn:
-        row = conn.execute("""SELECT status,admission_id FROM (
-            SELECT status,admission_id,seq FROM session_admissions WHERE target_session_id=? AND status!='terminal'
-            UNION ALL SELECT status,NULL,0 FROM worker_executions WHERE session_id=? AND status!='terminal'
-            ) ORDER BY CASE status WHEN 'unknown' THEN 0 WHEN 'started' THEN 1 WHEN 'running' THEN 1
-                WHEN 'registered' THEN 2 ELSE 3 END, admission_id IS NULL, seq LIMIT 1""", (key, key)).fetchone()
-    return tuple(row) if row is not None else (None, None)
+    if _is_handle(persistence) and hasattr(persistence.runtime, "blocking_ledger_entry"):
+        return persistence.runtime.blocking_ledger_entry(key)
+    return persistence.runtime.pending_ledger_status(key), None
 
 
 def _canonical_ledger_refusal(session: dict):

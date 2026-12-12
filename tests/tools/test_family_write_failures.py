@@ -3,10 +3,12 @@ import json
 import sqlite3
 from contextlib import contextmanager, suppress
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 def unavailable(*args, **kwargs):
@@ -20,7 +22,7 @@ def unavailable_writer():
 
 
 def test_process_spawn_survives_unavailable_metadata(tmp_path, monkeypatch):
-    from tools import process_registry as pr
+    from terminal_backends import process_registry as pr
     import hermes_state_launch_context
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(pr, '_checkpoint_path', lambda: tmp_path / 'processes.json')
@@ -40,7 +42,8 @@ def test_process_spawn_survives_unavailable_metadata(tmp_path, monkeypatch):
 
 
 def test_process_recording_happens_after_spawn(tmp_path, monkeypatch):
-    from tools import process_registry as pr, process_launches
+    from terminal_backends import process_registry as pr
+    from tools import process_launches
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     registry = pr.ProcessRegistry()
     order = []
@@ -53,9 +56,8 @@ def test_process_recording_happens_after_spawn(tmp_path, monkeypatch):
 @pytest.mark.parametrize('failure_at', ['reserve', 'finish'])
 def test_delegate_keeps_success_and_complete_event(tmp_path, monkeypatch, failure_at):
     from run_agent import AIAgent
-    from tools import delegate_tool as dt, delegate_tool_child_run as child_run, delegate_tool_config as cfg
-    from tools import delegate_tool_routes as routes
-    import hermes_state_launches
+    from agent.subagents import child_run, config as cfg, routes, spawn as dt
+    from persistence.sqlite.conversation._store import launches
     monkeypatch.setenv('HERMES_SINGLE_QUERY_SESSION', '1')
     # Patch where each is read: delegate_tool no longer re-exports config helpers (43dc9a0a28).
     monkeypatch.setattr(cfg, '_load_config', dict)
@@ -64,8 +66,8 @@ def test_delegate_keeps_success_and_complete_event(tmp_path, monkeypatch, failur
         model='fixture', provider='openrouter', base_url='https://openrouter.ai/api/v1',
         api_key='fixture', api_mode='chat_completions', command=None, args=None))
     events, ran = [], []
-    with SessionDB(tmp_path / 'state.db') as db:
-        parent = AIAgent(session_id='parent', session_db=db, model='fixture', provider='openrouter',
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        parent = AIAgent(session_id='parent', session_db=db, persistence=db, model='fixture', provider='openrouter',
                          api_key='fixture', base_url='https://openrouter.ai/api/v1', quiet_mode=True,
                          skip_memory=True, skip_context_files=True, enabled_toolsets=['file'],
                          tool_progress_callback=lambda event, *a, **kw: events.append(event))
@@ -75,10 +77,8 @@ def test_delegate_keeps_success_and_complete_event(tmp_path, monkeypatch, failur
             ran.append(child.session_id)
             return dict(final_response='real child result', completed=True, api_calls=0, messages=[])
         monkeypatch.setattr(AIAgent, 'run_conversation', conversation)
-        if failure_at == 'reserve':
-            monkeypatch.setattr(hermes_state_launches, 'record_launch', unavailable)
-        else:
-            monkeypatch.setattr(SessionDB, 'finish_launch', unavailable)
+        failure = Mock(side_effect=unavailable)
+        monkeypatch.setattr(launches, 'record_launch' if failure_at == 'reserve' else 'finish_stored_launch', failure)
         result = None
         try:
             result = json.loads(dt.delegate_task(tasks=[{'goal': 'fixture'}], parent_agent=parent))
@@ -88,6 +88,7 @@ def test_delegate_keeps_success_and_complete_event(tmp_path, monkeypatch, failur
             parent.close()
         assert len(ran) == 1 and 'subagent.complete' in events, result
         assert 'real child result' in json.dumps(result), result
+        failure.assert_called()
 
 
 def test_cron_save_and_execution_survive_projection_failure(tmp_path, monkeypatch):
@@ -110,13 +111,15 @@ def test_cron_save_and_execution_survive_projection_failure(tmp_path, monkeypatc
 
 
 def test_disconnect_is_not_restart(tmp_path):
+    from tests.persistence_sqlite.core._fork_store import SessionDB
     with SessionDB(tmp_path / 'state.db') as db:
         db.create_session('child', 'cli')
         db.record_launch('launch', kind='lane', launcher_profile='default', launcher_session_id='parent',
                          child_profile='default')
         db.bind_launch('launch', child_session_id='child')
         db.end_session('child', 'ws_orphan_reap')
-        assert db._read_one('SELECT terminal_cause FROM work_launches')[0] == 'unknown'
+        row = db._read_one('SELECT terminal_cause FROM work_launches')
+        assert row is not None and row[0] == 'unknown'
 
 
 @pytest.mark.parametrize('values', [dict(HERMES_LAUNCH_TITLE=''), dict(HERMES_LAUNCH_KIND='teamate')])
@@ -185,23 +188,27 @@ def test_multiturn_launch_stays_open_after_turn(tmp_path, end_reason, expected, 
         epoch = begin_runtime_epoch(db, instance_id='fixture')
         admit_session_input(db, epoch=epoch, principal_id='fixture', session_id='child', request_id='turn', payload={'text': 'fixture'})
         admission = claim_session_input(db, epoch=epoch, session_id='child')
+        assert admission
         settle_session_input(db, epoch=epoch, admission_id=admission['admission_id'],
                              generation=admission['generation'], outcome='completed', result={'completed': True})
-        assert db._read_one('SELECT finished_at FROM work_launches')[0] is None
+        row = db._read_one('SELECT finished_at FROM work_launches')
+        assert row is not None and row[0] is None
         db.end_session('child', end_reason)
-        assert db._read_one('SELECT terminal_cause FROM work_launches')[0] == expected
+        row = db._read_one('SELECT terminal_cause FROM work_launches')
+        assert row is not None and row[0] == expected
 
 
 def test_cron_only_updates_changed_launches_in_one_transaction(tmp_path, monkeypatch):
     from cron import jobs
     import hermes_state_launch_context
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    with SessionDB(tmp_path / 'state.db') as db:
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        db = raw_holder(store)
         depths = []
         @contextmanager
         def writer():
             depths.append(getattr(jobs._jobs_lock_state, 'depth', 0))
-            yield db
+            yield store.sessions
         monkeypatch.setattr(hermes_state_launch_context, 'launch_writer', writer)
         first = jobs.create_job('first', 'every 2h')
         jobs.create_job('second', 'every 3h')
@@ -235,9 +242,22 @@ def test_cron_execution_does_not_reload_job_store(tmp_path, monkeypatch):
 
 
 
-def test_failed_worker_launch_does_not_poison_transcript_outbox(tmp_path):
-    from tests.hermes_state.test_runtime_worker_lifecycle import setup_store
-    db, store, _scope = setup_store(tmp_path)
+@pytest.fixture
+def launched_worker(tmp_path):
+    from tests.fixtures.storage_holder import _sqlite_store
+    from tests.persistence_sqlite.workers._runtime_worker import setup_store
+
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        holder, store, _scope = setup_store(_sqlite_store(db), tmp_path)
+        try:
+            yield db, holder, store
+        finally:
+            with suppress(Exception):
+                store.close()
+
+
+def test_failed_worker_launch_does_not_poison_transcript_outbox(launched_worker):
+    db, _holder, store = launched_worker
     original = store.rpc
     def failed_metadata(method, **params):
         if params['operation'].startswith('launch.'):
@@ -245,23 +265,18 @@ def test_failed_worker_launch_does_not_poison_transcript_outbox(tmp_path):
         return original(method, **params)
     store.rpc = failed_metadata
     try:
-        try:
-            store.record_launch('optional', kind='process', launcher_profile='fixture',
-                                launcher_session_id='owned', child_profile='fixture')
-        except Exception:
-            pass
-        saved = False
-        try:
-            store.append_messages_batch('owned', [{'role': 'assistant', 'content': 'real result'}])
-            saved = True
-        except Exception:
-            pass
-        assert saved and not store.journal['pending'] and store.failure is None
-        assert db.get_messages_as_conversation('owned')[0]['content'] == 'real result'
-    finally:
-        with suppress(Exception):
-            store.close()
-        db.close()
+        store.record_launch('optional', kind='process', launcher_profile='fixture',
+                            launcher_session_id='owned', child_profile='fixture')
+    except Exception:
+        pass
+    saved = False
+    try:
+        store.append_messages_batch('owned', [{'role': 'assistant', 'content': 'real result'}])
+        saved = True
+    except Exception:
+        pass
+    assert saved and not store.journal['pending'] and store.failure is None
+    assert db.messages.read_conversation('owned')[0].content == 'real result'
 
 
 @pytest.mark.asyncio
@@ -271,7 +286,7 @@ async def test_background_runs_when_launch_reservation_fails(tmp_path, monkeypat
     from gateway import session_tui_side as side
     from gateway.session_controls import AuthorityConnection
     from tests.gateway.test_local_source_labels import _authority
-    import hermes_state_background
+    from persistence.sqlite.conversation._store import launches
     authority, _ = await _authority(tmp_path, monkeypatch)
     connection = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {'user_id': 'owner'})
     done, ran = threading.Event(), []
@@ -284,15 +299,17 @@ async def test_background_runs_when_launch_reservation_fails(tmp_path, monkeypat
         created = await connection.dispatch({'id': 1, 'method': 'session.create',
             'params': dict(request_id='optional-bg', source='cli', cwd=str(tmp_path))})
         sid = created['result']['stored_session_id']
-        monkeypatch.setattr(hermes_state_background, 'record_launch', unavailable)
+        failure = Mock(side_effect=unavailable)
+        monkeypatch.setattr(launches, 'record_launch', failure)
         spawned = await connection.dispatch({'id': 2, 'method': 'prompt.background',
             'params': dict(session_id=sid, text='fixture')})
         assert 'result' in spawned, spawned
         assert await asyncio.to_thread(done.wait, 5)
         assert ran == [spawned['result']['task_id']]
+        failure.assert_called()
     finally:
         await connection.close()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -310,11 +327,11 @@ async def test_resume_metadata_conflict_keeps_original_row(tmp_path, monkeypatch
             result = await connection.dispatch({'id': i, 'method': 'session.resume',
                 'params': dict(fields, launch_title=title)})
             assert 'result' in result, result
-        row = authority.db._read_one('SELECT title,child_session_id FROM work_launches WHERE launch_id=?', ('fixed',))
+        row = raw_holder(authority.persistence)._read_one('SELECT title,child_session_id FROM work_launches WHERE launch_id=?', ('fixed',))
         assert tuple(row) == ('original', fields['session_id'])
     finally:
         await connection.close()
-        authority.db.close()
+        authority.persistence.close()
 
 
 def test_batch_names_are_capped_at_the_producer():
@@ -323,26 +340,22 @@ def test_batch_names_are_capped_at_the_producer():
 
 
 
-def test_worker_process_launch_uses_compression_lineage(tmp_path):
-    from tests.hermes_state.test_runtime_worker_lifecycle import setup_store
-    db, store, _scope = setup_store(tmp_path)
+def test_worker_process_launch_uses_compression_lineage(launched_worker):
+    db, holder, store = launched_worker
+    from persistence.conversation.sessions import NewSession
+    from persistence.core.identity import SessionId
+    db.sessions.end('owned', 'compression')
+    db.sessions.create(NewSession(SessionId('continuation'), 'cli', parent_session_id=SessionId('owned'),
+                                  profile_name='fixture'))
+    recorded = None
     try:
-        db.end_session('owned', 'compression')
-        db.create_session('continuation', 'cli', parent_session_id='owned', profile_name='fixture')
-        recorded = None
-        try:
-            recorded = store.record_launch('continued-process', kind='process', launcher_profile='fixture',
-                launcher_session_id='continuation', child_profile='fixture', backend_ref='process-ref')
-        except Exception:
-            pass
-        assert recorded == 'continued-process'
-        row = db._read_one('SELECT launcher_session_id FROM work_launches WHERE launch_id=?', ('continued-process',))
-        assert row[0] == 'continuation'
-    finally:
-        with suppress(Exception):
-            store.close()
-        db.close()
-
+        recorded = store.record_launch('continued-process', kind='process', launcher_profile='fixture',
+            launcher_session_id='continuation', child_profile='fixture', backend_ref='process-ref')
+    except Exception:
+        pass
+    assert recorded == 'continued-process'
+    row = holder._read_one('SELECT launcher_session_id FROM work_launches WHERE launch_id=?', ('continued-process',))
+    assert row[0] == 'continuation'
 
 
 @pytest.mark.asyncio
@@ -355,7 +368,6 @@ async def test_authenticated_optional_worker_write_keeps_receipt_stream_free(tmp
     from gateway.session_controls import AuthorityConnection
     from gateway.session_worker import _claim
     from hermes_cli.process_identity import worker_birth
-    from tests.fixtures.storage_holder import raw_holder
     from tests.gateway.test_local_source_labels import _authority
     authority, _ = await _authority(tmp_path, monkeypatch)
     connection = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {'user_id': 'owner'})

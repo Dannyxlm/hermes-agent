@@ -94,7 +94,7 @@ def test_import_copies_the_room_with_its_history_then_claims_and_owns_it(backend
     assert room == {
         "room_id": "desk", "name": "desk", "members": MEMBERS, "authority_gateway_id": LOCAL, "authority_epoch": 3,
         "revision": 3, "created_at": 100.0, "updated_at": 200.0, "idempotent": False, "latest_seq": 3,
-        "authority_claim": claim}
+        "authority_claim": claim, "meeting": None}
     events = store.hosted_rooms.read_events(placement="profile", room_id="desk")["events"]
     assert [event["kind"] for event in events] == ["message.user", "authority.lost", "authority.claimed"]
     assert events[-1] == claim

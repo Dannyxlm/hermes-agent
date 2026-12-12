@@ -141,7 +141,7 @@ def interrupt_subagent(subagent_id: str) -> bool:
         return False
     agent._delegate_stop_requested = True  # read where a run that never started settles its record
     try:
-        from persistence.sqlite.conversation._store.launch_causes import stamp_stop
+        from agent.interrupt_compat import stamp_stop
         stamp_stop(agent, "user_stop")
         return bool(request_hard_interrupt(agent, f"Interrupted via TUI ({subagent_id})"))
     except Exception as exc:

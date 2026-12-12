@@ -4,6 +4,8 @@ import sqlite3
 import pytest
 
 from hermes_cli import sqlite_safe_read
+from persistence.sqlite._holder import StoreHolder
+from persistence_assembly import open_persistence, profile_scope
 from tests.persistence_sqlite.core._fork_store import SessionDB
 from tui_gateway import server, session_change_cursor
 from tui_gateway.inbox_summaries import page_replies
@@ -77,22 +79,23 @@ def test_latest_reply_seeks_stop_before_old_transcript(tmp_path, monkeypatch):
         db.append_message("tip", "assistant", " \t\r\n", timestamp=105)
         db._conn.commit()
         steps = []
-        get_read_conn = db._get_read_conn
+        get_read_conn = StoreHolder._get_read_conn
 
-        def monitored_reader():
-            conn = get_read_conn()
+        def monitored_reader(holder, *, warn=True):
+            conn = get_read_conn(holder, warn=warn)
             assert conn is not None
             conn.set_progress_handler(lambda: steps.append(1) or 0, 100)
             return conn
 
-        monkeypatch.setattr(db, "_get_read_conn", monitored_reader)
-        result = page_replies(db, [
-            {"id": "root", "_lineage_ids": ["root"], "last_read_at": 99},
-            {"id": "tip", "_lineage_ids": ["root", "tip"], "last_read_at": 103},
-            {"id": "missing"},
-        ])
+        with open_persistence(profile_scope(home=tmp_path), eager=True) as reader:
+            monkeypatch.setattr(StoreHolder, "_get_read_conn", monitored_reader)
+            result = page_replies(reader, [
+                {"id": "root", "_lineage_ids": ["root"], "last_read_at": 99},
+                {"id": "tip", "_lineage_ids": ["root", "tip"], "last_read_at": 103},
+                {"id": "missing"},
+            ])
         assert result == {
             "root": {"row_id": old, "at": 100, "unread": True, "preview": "compacted reply"},
             "tip": {"row_id": final, "at": 103, "unread": False, "preview": "latest reply"},
         }
-        assert len(steps) < 100, "A latest-reply read must not walk the historical transcript"
+        assert 0 < len(steps) < 100, "A latest-reply read must not walk the historical transcript"

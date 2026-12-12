@@ -132,7 +132,7 @@ def _aux_daily_rows(persistence, cutoff: float) -> list[dict[str, Any]]:
     """Aux usage per local calendar day of the owning session's start, the same
     day key the sessions-derived ``daily`` rows use. [] on a pre-task-column DB."""
     try:
-        from persistence.sqlite.conversation._store.usage import AUXILIARY_USAGE_TASKS
+        from persistence.conversation.usage import AUXILIARY_USAGE_TASKS
 
         holder = persistence._bound_store().holder()
         return [dict(row) for row in holder._read_all("""

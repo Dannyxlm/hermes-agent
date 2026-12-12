@@ -108,6 +108,23 @@ class DelegationLedger:
                 if row["state"] in ("resumable", "expired") and row["document"].get("auto_promised")
                 and row["document"].get("auto_gave_up") is None and row["document"].get("unit_id") is not None}
 
+    def prune_delegation_history(
+        self, *, now: float, cutoff: float, max_completed: int, max_pending: int,
+    ) -> None:
+        ledger, keep = self._ledger(), self._units_owed_a_resume()
+        terminal = sorted(
+            (row for key, row in ledger.items()
+             if key not in keep and row["state"] not in ("running", "stalling", "finalizing")),
+            key=lambda row: row["updated_at"],
+        )
+        settled = [row for row in terminal if row["delivery_state"] in (DeliveryState.DELIVERED, DeliveryState.DROPPED)]
+        for index, row in enumerate(settled):
+            if row["updated_at"] < cutoff or index < len(settled) - max_completed:
+                del ledger[row["delegation_id"]]
+        pending = [row for row in terminal if row["delivery_state"] == DeliveryState.PENDING]
+        for row in pending[:max(0, len(pending) - max_pending)]:
+            _drop(row, now)
+
     def prune_delegation_ledger(self) -> None:
         ledger, keep = self._ledger(), self._units_owed_a_resume()
         cutoff = time.time() - DELEGATION_RETENTION_SECONDS

@@ -4,7 +4,9 @@ import sqlite3
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.sqlite.conversation._store.messages import deactivate_message
+from persistence_assembly import open_persistence_reader
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tests.tui_gateway.test_methods_mobile import rpc
 from tui_gateway import server
 from tui_gateway.mobile_push_payloads import Scope
@@ -98,7 +100,7 @@ def test_active_list_excludes_rewound_replies(mobile_home, peer, monkeypatch, co
         if compacted:
             db._write_sql('UPDATE messages SET active=0, compacted=1 WHERE id=?', (kept,))
         revoked = db.append_message('ordinary', 'assistant', 'rewound reply', timestamp=20)
-        db.deactivate_message('ordinary', revoked)
+        deactivate_message(db, 'ordinary', revoked)
         db._write_sql("UPDATE sessions SET last_read_at=15 WHERE id='ordinary'")
         assert [m['id'] for m in db.get_messages('ordinary', include_compacted=True)] == [kept]
     server._sessions['live'] = {'session_key': 'ordinary', 'history': []}
@@ -106,7 +108,7 @@ def test_active_list_excludes_rewound_replies(mobile_home, peer, monkeypatch, co
     assert row['last_assistant_reply'] == {
         'row_id': kept, 'at': 10, 'preview': 'retained reply', 'unread': False}
     with SessionDB(db_path=mobile_home / 'state.db') as db:
-        db.deactivate_message('ordinary', kept)
+        deactivate_message(db, 'ordinary', kept)
         db._write_sql('UPDATE messages SET compacted=0 WHERE id=?', (kept,))
     assert 'last_assistant_reply' not in rpc('session.active_list')['result']['sessions'][0]
 
@@ -176,7 +178,8 @@ def test_batched_destinations_match_selected_compression_paths(mobile_home, peer
             db.create_session(key, source, parent_session_id='ops-root', model_config=cfg)
         ids = ['ops-root', 'middle', 'tip', 'stale', 'branch', 'reset', 'delegate', 'tool']
         expected = {key: db.get_compression_lineage(key) for key in ids}
-        projected = projection_destinations(db, 'ops', ids)
+        with open_persistence_reader(home / 'state.db') as reader:
+            projected = projection_destinations(reader, 'ops', ids)
         assert {key: value['root']['_lineage_ids'] for key, value in projected.items()} == expected
         assert projected['tip']['scope'] == Scope('native', 'ops', 'ops-root')
         assert projected['branch']['scope'] == Scope('native_session', 'ops', 'branch')

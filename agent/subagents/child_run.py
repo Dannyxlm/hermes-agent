@@ -18,6 +18,7 @@ from agent.session_activity import format_iteration_progress
 from dataclasses import dataclass, field
 from tools import file_state
 from agent.subagents.config import _get_child_timeout, _get_subagent_approval_callback, _get_worktree_isolation
+from agent.subagents.launches import finish_child
 from agent.subagents.progress import _quiet, _resolve_workspace_hint, _safe_progress
 from agent.subagents.registry import (
     _capture_gateway_steer_authority, _close_subagent_steering, _mark_subagent_resumable, _register_subagent,
@@ -129,7 +130,6 @@ def _append_missed_steer(entry: dict[str, Any], late_steer: Optional[str]) -> No
 def _close_child(child: Any, log_message: str) -> None:
     """Best-effort ``child.close()`` (tool sandboxes, browser daemons, httpx clients)."""
     with _quiet(log_message, exc_info=True):
-        from persistence.sqlite.conversation._store.launch_causes import finish_child
         if not getattr(child, "_launch_executed", False):
             # A queued child stopped before it ran keeps the stop's cause (parent_stop, user_stop);
             # only a child nothing stopped failed to start.
@@ -191,7 +191,7 @@ def _signal_child_stop(child: Any, *reason: str, tool_reason: str = "parent dele
     fixed cause the child's tools see (a pending approval wait reports it instead of a user deny)."""
     with _quiet(None):
         if child is not None:
-            from persistence.sqlite.conversation._store.launch_causes import stamp_stop
+            from agent.interrupt_compat import stamp_stop
             stamp_stop(child, terminal_cause)
         if (child is not None and not request_hard_interrupt(child, *reason, tool_reason=tool_reason)
                 and hasattr(child, "_interrupt_requested")):
@@ -1027,7 +1027,6 @@ class _ChildRun:
     ) -> dict[str, Any]:
         """Shared tail of every failure path: emit ``subagent.complete`` (``status`` defaults to the entry's), note
         the steer text that won the race with the failure, report the worktree."""
-        from persistence.sqlite.conversation._store.launch_causes import finish_child
         finish_child(self.child, cause=getattr(self.child, "_launch_stop_cause", None) or "error")
         _safe_progress(
             self.child_progress_cb, "subagent.complete", preview=redact_child_text(preview, force=False), status=status or entry["status"],
@@ -1278,7 +1277,6 @@ class _ChildRun:
     def emit_complete(self, result: dict[str, Any], entry: dict[str, Any], duration: float) -> None:
         """Fire ``subagent.complete`` with the per-branch observability payload (tokens, cost, files touched,
         tool-output tail); every field is optional and degrades gracefully on the client."""
-        from persistence.sqlite.conversation._store.launch_causes import finish_child
         finish_child(self.child, result=result)
         if not self.child_progress_cb:
             return

@@ -62,6 +62,10 @@ class SQLiteSessionBindingRepository:
                 created_source=binding.created_source, owner=owner)
             return ReservedBinding(binding=_local.binding_record(receipt), created=created)
 
+    def bind_resumed_launch(self, *, epoch: int, session_id: SessionId, fields: Mapping[str, JsonValue]) -> None:
+        with refused():
+            _local.bind_resumed_launch(self._store.holder(), epoch=epoch, session_id=session_id, fields=fields)
+
     def adopt_untracked_compression(self, *, epoch: int, session_id: SessionId, expected: SessionBinding) -> None:
         with refused():
             _local.adopt_untracked_compression(self._store.holder(), epoch=epoch, session_id=session_id, expected=expected)

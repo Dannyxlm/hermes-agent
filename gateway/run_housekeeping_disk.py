@@ -80,7 +80,6 @@ def housekeeping_state_meta_ttl_prune() -> None:
     ``gateway.local_policy.v1:*`` rows across currently open writable stores."""
     import time
     from persistence_assembly import live_stores
-    from persistence.sqlite.housekeeping._retirement import prune_expired_state_meta
 
     now = time.time()
     with live_stores() as stores:
@@ -101,16 +100,7 @@ def housekeeping_state_meta_ttl_prune() -> None:
                 _LAST_STATE_META_TTL_PRUNE[db_key] = last_db
                 continue
 
-            def _prune(conn):
-                stats = prune_expired_state_meta(conn)
-                conn.execute(
-                    "INSERT INTO state_meta(key, value) VALUES('last_state_meta_ttl_prune', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (str(now),),
-                )
-                return stats
-
-            stats = holder._execute_write(_prune)
+            stats = store.maintenance.prune_expired_state_meta(now=now)
             _LAST_STATE_META_TTL_PRUNE[db_key] = now
             if stats["admission_results_deleted"] or stats["local_policies_deleted"]:
                 logger.info(

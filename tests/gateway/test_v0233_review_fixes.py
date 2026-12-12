@@ -18,7 +18,7 @@ def test_housekeeping_checkpoint_prune_imports_relocated_maintenance(monkeypatch
 def test_finish_child_finishes_launch_with_persistence_handle(tmp_path):
     from persistence.conversation.sessions import NewSession
     from persistence_assembly import open_persistence, profile_scope
-    from persistence.sqlite.conversation._store.launch_causes import finish_child
+    from agent.subagents.launches import finish_child
     from persistence.sqlite.conversation._store.launches import record_launch
 
     with open_persistence(profile_scope(home=tmp_path)) as store:

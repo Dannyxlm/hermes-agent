@@ -599,6 +599,8 @@ class ConversationRequest:
     include_lineage: bool = False
     repair_alternation: bool = False
     include_row_ids: bool = False
+    # Filter a staged input by durable identity before adjacent user rows can merge.
+    exclude_message_uid: Optional[str] = None
 
 
 # Replay dict keys after role, content and the born-durable marker, in emission order, with the record field each maps to.
@@ -1351,6 +1353,11 @@ class MessageRepository(Protocol):
 
     def latest_conversation_role(self, session_id: SessionId) -> Optional[str]:
         """The role of the newest active row that is not ``session_meta`` or ``system``, or ``None``."""
+        ...
+
+    def latest_visible_dialogue(self, session_id: SessionId) -> Optional[dict[str, JsonValue]]:
+        """Newest active nonblank user or assistant row except hidden rows. Return stored
+        content, role, display_kind and display_metadata together so notice attribution is atomic."""
         ...
 
     def latest_dialogue_message(self, session_id: SessionId) -> Optional[str]:

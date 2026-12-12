@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generator, Mapping, Optional, Sequence
 
-from persistence import AuthorityRefusal, RetiredSessionError, SessionId
+from persistence import AuthorityRefusal, JsonValue, RetiredSessionError, SessionId
 from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
 from persistence.conversation.sessions import (
@@ -32,7 +32,9 @@ from .._schema import TITLE_SOURCE_USER
 from .._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from .._state.common import _shape_preview
 from ._store import stored_reads
-from ._store.compression import _compression_tip_on, reopen_if_explicitly_closed
+from ._store.listing_counts import listing_counts
+from ._store.session_list import hydrate_listing_rows
+from ._store.compression import _compression_tip_on, get_compression_family, reopen_if_explicitly_closed
 from ._store.core import is_kanban_owned_session, retag_kanban_worker_sessions
 from ._store.gateway import list_gateway_sessions
 from ._store.local import LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_policy_target_expr
@@ -721,6 +723,30 @@ class SQLiteSessionRepository:
 
     # ── reads ──
 
+    def reserve_background(
+        self, *, parent_session_id: SessionId, child_session_id: SessionId, title: str,
+        source: str, fallback_profile: Optional[str] = None,
+    ) -> str:
+        from ._store.launches import reserve_background
+
+        holder = self._store.holder()
+        with refusals(holder):
+            return reserve_background(
+                holder, parent_session_id=parent_session_id, child_session_id=child_session_id,
+                title=title, source=source, fallback_profile=fallback_profile,
+            )
+
+    def reserve_helper(
+        self, *, parent_session_id: SessionId, child_session_id: SessionId, metadata: Mapping[str, JsonValue],
+    ) -> None:
+        from ._store.launches import reserve_helper
+
+        holder = self._store.holder()
+        with refusals(holder):
+            reserve_helper(
+                holder, parent_session_id=parent_session_id, child_session_id=child_session_id, metadata=metadata,
+            )
+
     def record_launch(self, *args, **kwargs):
         from ._store.launches import write_launch
         return write_launch(self._store.holder(), *args, **kwargs)
@@ -752,6 +778,31 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id):
             row = get_session(holder, session_id)
         return session_record(row) if row else None
+
+    def thread_launch(self, launch_id: str) -> Optional[Mapping[str, Optional[str]]]:
+        from ._store.launches import thread_launch
+
+        holder = self._store.holder()
+        with refusals(holder):
+            row = thread_launch(holder, launch_id)
+        return dict(row) if row is not None else None
+
+    def has_unowned_sessions(self) -> bool:
+        holder = self._store.holder()
+        with refusals(holder):
+            return holder._read_one(
+                "SELECT 1 FROM sessions WHERE profile_name IS NULL OR TRIM(profile_name) = '' LIMIT 1"
+            ) is not None
+
+    def family_matches_owner(self, session_id: SessionId, owner: str) -> bool:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            family = get_compression_family(holder, session_id)
+            if not family:
+                return False
+            owners = holder._read_all(
+                f"SELECT profile_name FROM sessions WHERE id IN ({','.join('?' for _ in family)})", family)
+        return bool(owners) and all(row["profile_name"] in (None, owner) for row in owners)
 
     def owns_session(self, session_id: SessionId) -> bool:
         holder = self._store.holder()
@@ -796,6 +847,12 @@ class SQLiteSessionRepository:
         with refusals(holder):
             row = get_session_by_title(holder, title)
         return session_record(row) if row else None
+
+    def unique_title_id(self, title: str) -> Optional[SessionId]:
+        holder = self._store.holder()
+        with refusals(holder), holder._read_ctx() as conn:
+            rows = conn.execute("SELECT id FROM sessions WHERE title = ? LIMIT 2", (title,)).fetchall()
+        return SessionId(rows[0][0]) if len(rows) == 1 else None
 
     def resolve_by_title(self, title: str) -> Optional[SessionId]:
         holder = self._store.holder()
@@ -924,17 +981,14 @@ class SQLiteSessionRepository:
                 f"SELECT {_sql_session_last_active('s')} FROM sessions s WHERE s.id = ?", (session_id,)).fetchone()
         return row[0] if row else None
 
-    def list_sessions(
-        self,
-        query: SessionQuery,
-        window: SessionWindow = SessionWindow(limit=20),
-        *,
-        compact_rows: bool = False,
-        include_preview: bool = True,
-    ) -> tuple[SessionListEntry, ...]:
+    def listing_rows(
+        self, query: SessionQuery, window: SessionWindow, *, compact_rows: bool = False,
+        include_preview: bool = True, exclude_threads: bool = False, selection_only: bool = False,
+        root_ids: Optional[Sequence[SessionId]] = None,
+    ) -> list[dict[str, JsonValue]]:
         holder = self._store.holder()
         with refusals(holder):
-            rows = list_sessions_rich(holder,
+            return list_sessions_rich(holder,
                 sources=_listed(query.sources), exclude_sources=_listed(query.exclude_sources),
                 cwd_prefix=query.cwd_prefix, limit=_sql_limit(window), offset=window.offset,
                 include_children=query.include_children, min_message_count=query.min_message_count,
@@ -944,8 +998,38 @@ class SQLiteSessionRepository:
                 compact_rows=compact_rows, include_pinned=query.include_pinned, session_key=query.session_key,
                 include_hidden=query.include_hidden, include_subagents=query.include_subagents,
                 local_created_sources=_optional_list(query.local_created_sources), workspace_key=query.workspace_key,
-                include_preview=include_preview,
+                include_preview=include_preview, root_ids=root_ids, exclude_threads=exclude_threads,
+                selection_only=selection_only,
             )
+
+    def hydrate_listing(
+        self, selected: Sequence[Mapping[str, JsonValue]], *, compact_rows: bool,
+    ) -> list[dict[str, JsonValue]]:
+        holder = self._store.holder()
+        with refusals(holder):
+            return hydrate_listing_rows(holder, selected, compact_rows)
+
+    def listing_counts(self, query: SessionCountQuery, *, exclude_threads: bool = False) -> tuple[int, int]:
+        holder = self._store.holder()
+        with refusals(holder):
+            return listing_counts(
+                holder, include_archived=query.include_archived, archived_only=query.archived_only,
+                exclude_threads=exclude_threads, exclude_children=query.exclude_children,
+                sources=_listed(query.sources), exclude_sources=_listed(query.exclude_sources),
+                cwd_prefix=query.cwd_prefix, min_message_count=query.min_message_count,
+                include_subagents=query.include_subagents, local_created_sources=_optional_list(query.local_created_sources),
+            )
+
+    def list_sessions(
+        self,
+        query: SessionQuery,
+        window: SessionWindow = SessionWindow(limit=20),
+        *,
+        compact_rows: bool = False,
+        include_preview: bool = True,
+    ) -> tuple[SessionListEntry, ...]:
+        holder = self._store.holder()
+        rows = self.listing_rows(query, window, compact_rows=compact_rows, include_preview=include_preview)
         return tuple(_list_entry(holder, row, compact=compact_rows) for row in rows)
 
     def previews_for(self, session_ids: Sequence[SessionId]) -> dict[SessionId, str]:

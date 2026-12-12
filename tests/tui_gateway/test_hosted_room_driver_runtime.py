@@ -25,7 +25,13 @@ from tui_gateway.hosted_room_peer_transport import (
     PeerHostedRoomTransport,
     PeerMemberRoute,
 )
-from persistence.gateway.hosted_rooms import HostedTaskIdentity, InvalidTaskTransitionError, StaleTaskError, TaskAttempt
+from persistence.gateway.hosted_rooms import (
+    DriverLease,
+    HostedTaskIdentity,
+    InvalidTaskTransitionError,
+    StaleTaskError,
+    TaskAttempt,
+)
 from persistence_assembly import open_persistence, profile_scope
 
 
@@ -1592,11 +1598,10 @@ def test_transient_remote_stop_failure_stays_pending_and_retries(db: Path, store
     assert state.get_task(store, identity, placement="profile")["status"] == "cancelled"
 
 
-def test_provisional_stopping_response_does_not_acknowledge_cancellation(db: Path, store):
-    identity = _identity()
-    _admit(store, identity)
-    rpc = FakeSessionRPC(auto_complete=False)
-    runtime = _runtime(store, rpc)
+def _start_peer_attempt(
+    store, runtime: HostedRoomRuntime, identity: HostedTaskIdentity,
+) -> tuple[DriverLease, TaskAttempt]:
+    """Start the admitted task under this runtime's lease without starting its worker."""
     lease = state.acquire_lease(
         store, placement="profile",
         room_id=ROOM_ID,
@@ -1614,6 +1619,15 @@ def test_provisional_stopping_response_does_not_acknowledge_cancellation(db: Pat
         expected_cancel_generation=0,
         clock=time.time,
     )
+    return lease, attempt
+
+
+def test_provisional_stopping_response_does_not_acknowledge_cancellation(db: Path, store):
+    identity = _identity()
+    _admit(store, identity)
+    rpc = FakeSessionRPC(auto_complete=False)
+    runtime = _runtime(store, rpc)
+    _, attempt = _start_peer_attempt(store, runtime, identity)
     session_id = rpc.add_session(active=True, task_id=identity.task_id)
     rpc.states[session_id]["execution_generation"] = attempt.execution_generation
     terminal = False
@@ -1639,23 +1653,7 @@ def test_peer_terminal_status_acknowledges_durable_stop_on_retry(db: Path, store
     _admit(store, identity)
     rpc = FakeSessionRPC(auto_complete=False)
     runtime = _runtime(store, rpc)
-    lease = state.acquire_lease(
-        store, placement="profile",
-        room_id=ROOM_ID,
-        gateway_id=BINDING.gateway_id,
-        authority_epoch=BINDING.authority_epoch,
-        process_generation=runtime.process_generation,
-        ttl_seconds=1,
-        clock=time.time,
-    )
-    runtime._leases[ROOM_ID] = lease
-    attempt = state.start_task(
-        store,
-        identity,
-        lease, placement="profile",
-        expected_cancel_generation=0,
-        clock=time.time,
-    )
+    lease, attempt = _start_peer_attempt(store, runtime, identity)
     client = TerminalPeerClient(
         task_id=identity.task_id,
         execution_generation=attempt.execution_generation,
@@ -1681,23 +1679,7 @@ def test_peer_terminal_status_must_match_exact_task_attempt(db: Path, store):
     _admit(store, identity)
     rpc = FakeSessionRPC(auto_complete=False)
     runtime = _runtime(store, rpc)
-    lease = state.acquire_lease(
-        store, placement="profile",
-        room_id=ROOM_ID,
-        gateway_id=BINDING.gateway_id,
-        authority_epoch=BINDING.authority_epoch,
-        process_generation=runtime.process_generation,
-        ttl_seconds=1,
-        clock=time.time,
-    )
-    runtime._leases[ROOM_ID] = lease
-    attempt = state.start_task(
-        store,
-        identity,
-        lease, placement="profile",
-        expected_cancel_generation=0,
-        clock=time.time,
-    )
+    _, attempt = _start_peer_attempt(store, runtime, identity)
     client = TerminalPeerClient(
         task_id=identity.task_id,
         execution_generation=attempt.execution_generation,

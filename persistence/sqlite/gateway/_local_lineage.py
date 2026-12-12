@@ -27,10 +27,17 @@ def moved_receipts(conn, target_ids=None):
     if target_ids is not None:
         if not target_ids:
             return {}
-        # Drive each index probe from a requested ID, even after ANALYZE on a skewed store.
+        # Two releases used the same index name. The family index stores valid JSON's
+        # raw target, the earlier handoff index its text form. Supply both predicates
+        # so either can drive a bounded probe. Numeric JSON ids compare as text to
+        # sessions.id. The final text check keeps "07", "7" and "7.0" distinct.
         rows = (
             "json_each(?) AS wanted CROSS JOIN state_meta m INDEXED BY idx_state_meta_local_target "
-            f"ON {target} = wanted.value AND wanted.type = 'text' CROSS JOIN sessions s"
+            f"ON {target} = wanted.value AND wanted.type = 'text' AND json_valid(m.value) "
+            "AND json_extract(m.value, '$.entry.session_id') IN (wanted.value, "
+            "CASE WHEN CAST(CAST(wanted.value AS NUMERIC) AS TEXT) = wanted.value THEN CAST(wanted.value AS NUMERIC) "
+            "WHEN CAST(CAST(wanted.value AS REAL) AS TEXT) = wanted.value THEN CAST(wanted.value AS REAL) END) "
+            "CROSS JOIN sessions s"
         )
         params.append(json.dumps(list(target_ids)))
     query = (

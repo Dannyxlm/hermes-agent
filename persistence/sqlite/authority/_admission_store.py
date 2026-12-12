@@ -273,7 +273,8 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                          (RESULT_PREFIX + admission_id, _sqlite_text(encoded)))
-        from ..conversation._store.launch_causes import finish_for_session, result_cause
+        from ..conversation._store.launch_causes import finish_for_session
+        from session_rules.launches import result_cause
         finish_for_session(conn, row['target_session_id'], result_cause(result, outcome=outcome), turn_only=True)
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)

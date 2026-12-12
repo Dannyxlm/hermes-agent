@@ -262,6 +262,28 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
         sessions: dict[str, Any] = self._backend.scope_store(self._backend.scope).setdefault("sessions", {})
         return self._state().snapshot["meta"], sessions
 
+    def bind_resumed_launch(self, *, epoch: int, session_id: SessionId, fields: Mapping[str, JsonValue]) -> None:
+        from hermes_cli.launch_provenance import launch_record
+        from persistence.core.launches import optional_launch
+        from ..conversation.launches import launches, stage_launch
+
+        with optional_launch("resume.launch"):
+            state = self._state()
+            state.require_epoch(state.snapshot, epoch)
+            session = self._committed()[1].get(session_id)
+            if session is None:
+                return
+            record = launch_record(fields, self._backend.owner_profile or "default", launch_id="session:" + session_id)
+            if record is None:
+                return
+            ledger = launches(self._backend)
+            key = record["launch_id"]
+            known = key in ledger or any(row["child_session_id"] == session_id for row in ledger.values())
+            if not known and session["source"] not in ("cli", "oneshot", "tool"):
+                return
+            row = stage_launch(self._backend, session_id, record)
+            ledger[key] = dict(row, terminal_cause=None)
+
     def reserve(self, *, epoch: int, binding: NewSessionBinding, client_request: Mapping[str, JsonValue] | None = None, owner: OwnerRule | None) -> ReservedBinding:
         request: Mapping[str, Any] = client_request if client_request is not None else {}
         if client_request is None and binding.policy.get("client_env_json") is not None:

@@ -12,6 +12,7 @@ from tui_gateway import user_device_sidecar
 
 from .method_ctx import HandlerRegistry, bind_module
 from .methods_session import _invalidate_gateway_caches
+from .prompt_attachments import _attached_image_result, _pdf_attach_source, _pdf_page_range
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -1499,40 +1500,27 @@ def _(rid, params: dict) -> dict:
 
 def _reserve_tui_background(persistence, parent_id, task_id, title):
     """Best-effort provenance and session reservation in the same SQLite write."""
-    from hermes_state_optional_launch import optional_launch
-    from persistence.sqlite._backend import SQLiteStore
-    from persistence.sqlite.conversation._store.launches import bind_launch, launch_write_patience, record_launch
-    from persistence.sqlite.conversation._store.worker_lifecycle import insert_session_row_in_transaction
+    from persistence.core.launches import optional_launch
 
     with optional_launch("reserve_tui_background"):
-        store = persistence._bound_store() if persistence is not None else None
-        if not isinstance(store, SQLiteStore):
+        if persistence is None:
             return None
-        holder = store.holder()
-        launch_id = "background:" + task_id
-
-        def write(conn):
-            parent = conn.execute("SELECT profile_name FROM sessions WHERE id=?", (parent_id,)).fetchone()
-            profile = (parent[0] if parent else None) or persistence.scope.name or "default"
-            record_launch(conn, launch_id=launch_id, kind="background", launcher_profile=profile,
-                          launcher_session_id=parent_id, child_profile=profile, title=title, backend_ref=task_id)
-            insert_session_row_in_transaction(holder, conn, task_id, "tui", profile_name=profile)
-            bind_launch(conn, launch_id, child_session_id=task_id, backend_ref=task_id)
-
-        holder._execute_write(write, **launch_write_patience(holder))
-        return holder, launch_id
+        launch_id = persistence.sessions.reserve_background(
+            parent_session_id=parent_id, child_session_id=task_id, title=title,
+            source="tui", fallback_profile=persistence.scope.name or "default",
+        )
+        return persistence, launch_id
 
 
 def _finish_tui_background(launch, result=None, *, cause=None):
     if launch is None:
         return
-    from persistence.sqlite.conversation._store.launch_causes import result_cause
-    from hermes_state_optional_launch import optional_launch
-    from persistence.sqlite.conversation._store.launches import finish_stored_launch
+    from session_rules.launches import result_cause
+    from persistence.core.launches import optional_launch
 
     with optional_launch("finish_tui_background"):
-        holder, launch_id = launch
-        finish_stored_launch(holder, launch_id, cause or result_cause(result))
+        persistence, launch_id = launch
+        persistence.sessions.finish_launch(launch_id, cause or result_cause(result))
 
 
 @method("prompt.background")
@@ -1765,62 +1753,6 @@ def _(rid, params: dict) -> dict:
         lambda a: a.resolve_gateway_approval(
             session["session_key"], params.get("choice", "deny"),
             resolve_all=params.get("all", False), request_id=params.get("request_id")))
-
-
-# ── attachments ─────────────────────────────────────────────────────────────
-
-def _attached_image_result(session, image_path, **extra) -> dict:
-    """Common ``{attached, path, count, ...meta}`` reply after queuing an image."""
-    return {
-        "attached": True, "path": str(image_path), "count": len(session["attached_images"]),
-        **extra, **_image_meta(image_path)}
-
-
-def _pdf_attach_source(rid, params, td_path, raw_path, raw_b64):
-    """Materialize the PDF to render: ``(pdf_path, display_name, err)``."""
-    if raw_b64:
-        pdf_bytes, err = _decode_attach_payload(
-            rid, raw_b64, mime_prefix="application/pdf", max_bytes=_PDF_ATTACH_MAX_BYTES,
-            label="PDF", empty_msg="decoded PDF is empty")
-        if err is not None:
-            return None, None, err
-        if pdf_bytes[:5] != b"%PDF-":
-            return None, None, _err(rid, 4017, "payload is not a PDF (missing %PDF- magic bytes)")
-        pdf_path = td_path / "input.pdf"
-        pdf_path.write_bytes(pdf_bytes)
-        return pdf_path, str(params.get("filename", "") or "uploaded.pdf"), None
-    try:
-        from cli import _resolve_attachment_path
-        resolved = _resolve_attachment_path(raw_path)
-    except Exception:
-        resolved = None
-    if resolved is None or not (pdf := Path(resolved)).is_file():
-        return None, None, _err(rid, 4016, f"PDF not found: {raw_path}")
-    if pdf.suffix.lower() != ".pdf":
-        return None, None, _err(rid, 4016, f"not a PDF: {pdf.name}")
-    if pdf.stat().st_size > _PDF_ATTACH_MAX_BYTES:
-        mb = _PDF_ATTACH_MAX_BYTES // (1024 * 1024)
-        return None, None, _err(rid, 4018, f"PDF too large; cap is {mb} MB")
-    return pdf, pdf.name, None
-
-
-def _pdf_page_range(rid, params):
-    """Validate first/last page against the per-call cap: ``(first, last, err)``."""
-    try:
-        first_page = int(params.get("first_page") or 1)
-        last_page = None if params.get("last_page") is None else int(params.get("last_page"))
-    except (TypeError, ValueError):
-        return None, None, _err(rid, 4015, "first_page/last_page must be integers")
-    if first_page < 1:
-        return None, None, _err(rid, 4015, "first_page must be >= 1")
-    if last_page is None:
-        last_page = first_page + _PDF_ATTACH_MAX_PAGES - 1
-    if last_page < first_page:
-        return None, None, _err(rid, 4015, "last_page must be >= first_page")
-    if last_page - first_page + 1 > _PDF_ATTACH_MAX_PAGES:
-        return None, None, _err(
-            rid, 4019, f"page range exceeds cap of {_PDF_ATTACH_MAX_PAGES} pages per attach call")
-    return first_page, last_page, None
 
 
 # ── side agents (background / btw / preview.restart) ────────────────────────

@@ -1046,6 +1046,10 @@ class SessionRepository(Protocol):
         """Set ``hidden`` across the lineage."""
         ...
 
+    def track_read_from_birth(self, session_id: SessionId) -> None:
+        """Start tracking this row at zero only when it has no existing read watermark."""
+        ...
+
     def set_read(self, session_id: SessionId, read: bool = True) -> bool:
         """Set the ``last_read_at`` watermark across the lineage: now when read, 0 when unread."""
         ...
@@ -1125,6 +1129,35 @@ class SessionRepository(Protocol):
         """The row, after queued usage is flushed; on a thread running an asyncio event loop the read does not wait for the usage writer and sees the committed totals."""
         ...
 
+    def reserve_background(
+        self, *, parent_session_id: SessionId, child_session_id: SessionId, title: str,
+        source: str, fallback_profile: Optional[str] = None,
+    ) -> str:
+        """Create a detached background session and bind its launch in one write."""
+        ...
+
+    def reserve_helper(
+        self, *, parent_session_id: SessionId, child_session_id: SessionId, metadata: Mapping[str, JsonValue],
+    ) -> None:
+        """Bind a new delegated session and its helper launch in one write."""
+        ...
+
+    def finish_launch(self, launch_id: str, terminal_cause: str) -> None:
+        """Record the terminal cause once, allowing a later known cause to refine an unknown one."""
+        ...
+
+    def thread_launch(self, launch_id: str) -> Optional[Mapping[str, Optional[str]]]:
+        """The optional child and launcher identities for an exact stored launch ID."""
+        ...
+
+    def has_unowned_sessions(self) -> bool:
+        """Whether any existing row needs a profile stamp, including blank legacy values."""
+        ...
+
+    def family_matches_owner(self, session_id: SessionId, owner: str) -> bool:
+        """True for a nonempty compression family whose stamped members all belong to this owner."""
+        ...
+
     def owns_session(self, session_id: SessionId) -> bool:
         """Whether the row exists and its owner is unset or the scope's profile."""
         ...
@@ -1155,6 +1188,10 @@ class SessionRepository(Protocol):
 
     def get_by_title(self, title: str) -> Optional[SessionRecord]:
         """The row with exactly this title. An archived row titled :data:`CANONICAL_BOT_CHAT_TITLE` reads as absent when its archive is deliberate: not ``auto_archived`` and its compression tip's ``end_reason`` not recoverable (:data:`RECOVERABLE_END_REASONS`)."""
+        ...
+
+    def unique_title_id(self, title: str) -> Optional[SessionId]:
+        """The sole exact stored title match, or None if missing or ambiguous. Include archived rows."""
         ...
 
     def resolve_by_title(self, title: str) -> Optional[SessionId]:
@@ -1204,6 +1241,27 @@ class SessionRepository(Protocol):
 
     def count_empty(self) -> int:
         """How many rows ``delete_empty`` selects before its ledger check."""
+        ...
+
+    def listing_rows(
+        self, query: SessionQuery, window: SessionWindow, *, compact_rows: bool = False,
+        include_preview: bool = True, exclude_threads: bool = False, selection_only: bool = False,
+        root_ids: Optional[Sequence[SessionId]] = None,
+    ) -> list[dict[str, JsonValue]]:
+        """Mutable dashboard rows preserving every extension field. Selection reads rank roots
+        without full hydration for cross-profile paging. Exact root IDs constrain a delta read
+        before paging, and an empty sequence admits no rows. Exclude bound threads before paging.
+        """
+        ...
+
+    def hydrate_listing(
+        self, selected: Sequence[Mapping[str, JsonValue]], *, compact_rows: bool,
+    ) -> list[dict[str, JsonValue]]:
+        """Load selected roots in order with the chosen tip, original lineage IDs and unread flag."""
+        ...
+
+    def listing_counts(self, query: SessionCountQuery, *, exclude_threads: bool = False) -> tuple[int, int]:
+        """Return the requested total and archived total together over the same listing filters."""
         ...
 
     def list_sessions(

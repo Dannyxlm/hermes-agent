@@ -1,6 +1,6 @@
 """Fail-closed pre-compress checkpoint gate for ``agent.conversation_compression``.
 
-The refusal type, its remediation text and the startup warning for
+Normalization of direct-message evidence, the refusal type, its remediation text and the startup warning for
 ``compression.checkpoint_required`` (``conversation_compression`` re-exports the refusal
 helpers), plus the record for lossy authorities outside compression the armed gate withholds.
 """
@@ -26,6 +26,29 @@ _CHECKPOINT_REQUIRED_REMEDIATION = (
     "set compression.checkpoint_required: false, or switch to a memory "
     "provider that implements checkpoint API v2"
 )
+
+
+def _direct_messages_for_pre_compress_memory(messages: Any) -> list[dict[str, Any]]:
+    """Return direct user/assistant evidence safe for memory checkpointing.
+    Summaries, tool rows and system messages are omitted; assistant prose is kept with ``tool_calls``
+    stripped, and pure tool-call wrappers are dropped."""
+    # Deferred import: context_compressor → turn_context → this module would form an import cycle.
+    from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
+    direct_messages: list[dict[str, Any]] = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role not in {"user", "assistant"} or message.get(COMPRESSED_SUMMARY_METADATA_KEY):
+            continue
+        if role == "assistant" and message.get("tool_calls"):
+            content = message.get("content")
+            has_prose = bool(content.strip() if isinstance(content, str) else content)
+            if not has_prose:
+                continue
+            message = {k: v for k, v in message.items() if k != "tool_calls"}
+        direct_messages.append(message)
+    return direct_messages
 
 
 def _active_memory_provider_label(agent: Any) -> str:

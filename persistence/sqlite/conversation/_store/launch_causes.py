@@ -1,31 +1,9 @@
 """Typed terminal causes derived from execution receipts, never from activity descriptions."""
-from hermes_state_optional_launch import best_effort, transactional_launch
+from .optional_launch import transactional_launch
 import json
 import time
 
-from .launches import TERMINAL_CAUSES
-
-GATEWAY_SHUTDOWN = 'Gateway shutting down'
-GATEWAY_RESTART = 'Gateway restarting'
-RESTART_END_REASONS = frozenset({'startup_orphan_reap', 'owner_restart'})
-CONTINUATION_END_REASONS = frozenset({'compression', 'compression_in_place'})
-
-
-def result_cause(result, *, stop_cause=None, outcome=None):
-    value = (result or {}).get('result', result or {})
-    if value.get('interrupted') or outcome == 'interrupted':
-        recorded = value.get('terminal_cause') or stop_cause
-        if recorded in TERMINAL_CAUSES:
-            return recorded
-        return {GATEWAY_RESTART: 'owner_restart', GATEWAY_SHUTDOWN: 'parent_stop'}.get(
-            value.get('interrupt_message'), 'unknown')
-    if value.get('failed') or value.get('error') or outcome in {'failed', 'rejected'}:
-        return 'error'
-    if value.get('completed') is True or outcome == 'completed':
-        return 'success'
-    if value.get('completed') is False:
-        return 'error'
-    return 'unknown'
+from session_rules.launches import CONTINUATION_END_REASONS, RESTART_END_REASONS, result_cause
 
 
 @transactional_launch
@@ -73,43 +51,3 @@ def resume_for_session(conn, session_id):
                  "WHERE child_session_id IN (SELECT value FROM json_each(?)) "
                  "AND kind IN ('lane','teammate') AND terminal_cause='owner_restart'",
                  (json.dumps(sorted(ids)),))
-
-
-def stamp_stop(agent, cause):
-    pending = vars(agent).get("_hard_interrupt_requested")
-    if pending is None or not pending.is_set():
-        agent._launch_stop_cause = cause
-
-
-@best_effort
-def finish_child(child, *, result=None, cause=None):
-    lid, db = getattr(child, '_launch_id', None), getattr(child, '_session_db', None)
-    if isinstance(lid, str) and lid and db is not None:
-        terminal_cause = cause or result_cause(
-            result, stop_cause=getattr(child, '_launch_stop_cause', None))
-        from agent.runtime_session_store import call_off_event_loop
-        finish = getattr(db, 'finish_launch', None)
-        if not callable(finish):
-            sessions = getattr(db, 'sessions', None)
-            finish = getattr(sessions, 'finish_launch', None)
-        if callable(finish):
-            call_off_event_loop(finish, lid, terminal_cause)
-        else:
-            bound = getattr(db, '_bound_store', None)
-            if callable(bound):
-                from persistence.sqlite.conversation._store.launches import finish_stored_launch
-                call_off_event_loop(finish_stored_launch, bound().holder(), lid, terminal_cause)
-
-
-def process_cause(session):
-    if session.completion_reason == 'failed_start' or session.termination_source == 'failed_start':
-        return 'failed_start'
-    if session.completion_reason == 'killed':
-        if session.termination_source == 'gateway_restart':
-            return 'owner_restart'
-        if session.termination_source in {'process.kill', 'process.stop', 'slash.stop', 'cli.stop'}:
-            return 'user_stop'
-        return 'parent_stop'
-    if session.completion_reason == 'lost' or (session.completion_reason == 'already_exited' and session.exit_code is None):
-        return 'unknown'
-    return ('success' if session.exit_code == 0 else 'error') if session.exit_code is not None else 'unknown'

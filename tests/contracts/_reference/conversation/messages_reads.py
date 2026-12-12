@@ -37,6 +37,7 @@ from persistence.conversation.messages import (
 from persistence.core.identity import MessageId, SessionId
 
 from .._authority import authority_state
+from ..backend import InMemoryStore
 from . import _turn_policy as policy
 from ._tool_preview import apply_tool_preview_python
 from .messages_base import MessageBase
@@ -224,6 +225,8 @@ class MessageReadsMixin(MessageBase):
     def read_conversation(self, session_id: SessionId, request: ConversationRequest = ConversationRequest()) -> tuple[ConversationMessage, ...]:
         scope = self._backend.scope
         rows = self._conversation_rows(scope, session_id, request.view, request.include_lineage)
+        if request.exclude_message_uid:
+            rows = [row for row in rows if row.message.message_uid != request.exclude_message_uid]
         return _messages(conversation_dicts(rows, include_lineage=request.include_lineage, repair_alternation=request.repair_alternation,
                                             include_row_ids=request.include_row_ids, include_summary_markers=request.repair_alternation))
 
@@ -376,6 +379,19 @@ class MessageReadsMixin(MessageBase):
         scope = self._backend.scope
         transcript = self._transcript(scope, session_id)
         return next((row.message.role for row in reversed(transcript.active()) if row.message.role not in ("session_meta", "system")), None) if transcript else None
+
+    def latest_visible_dialogue(self, session_id: SessionId) -> Optional[dict[str, Any]]:
+        if not isinstance(self._backend, InMemoryStore):
+            raise TypeError("Message reads require a profile-bound store")
+        transcript = self._transcript(self._backend.scope, session_id)
+        for row in reversed(transcript.active() if transcript else []):
+            message = row.message
+            if message.role in ("user", "assistant") and message.display_kind != "hidden" and _has_text(message.content):
+                return {
+                    "content": _content_text(message.content), "role": message.role, "display_kind": message.display_kind,
+                    "display_metadata": json.dumps(dict(message.display_metadata)) if message.display_metadata else None,
+                }
+        return None
 
     def latest_dialogue_message(self, session_id: SessionId) -> Optional[str]:
         scope = self._backend.scope

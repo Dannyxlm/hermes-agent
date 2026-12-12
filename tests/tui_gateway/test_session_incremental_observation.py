@@ -99,7 +99,7 @@ def test_same_count_projection_edits_are_all_observed(store):
 
 
 def test_racing_commit_is_not_consumed_by_an_older_snapshot(store, monkeypatch):
-    from tui_gateway import session_observation
+    from persistence.sqlite.conversation import observation as session_observation
     server._session_db_content_sig(store)
     with sqlite3.connect(store) as writer:
         writer.execute("UPDATE sessions SET title='first' WHERE id='s00001'")
