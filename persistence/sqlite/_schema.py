@@ -1067,16 +1067,11 @@ def _init_schema(holder: StoreHolder):
     """Create tables and FTS if missing, reconcile columns, run data migrations. Column
     additions are declarative via _reconcile_columns(), so reordered migrations can
     never skip a column; schema_version remains for data migrations only."""
-    # Startup-watchdog lease: on multi-GB files this is I/O-bound (near-zero CPU), which
-    # the watchdog's CPU fallback would misread as a parked deadlock.
-    # Declare a startup-watchdog progress lease before potentially long synchronous work: on multi-GB
-    # state.db files the reconciliation + version-gated data migrations below are legitimately slow and
-    # can be I/O-bound (near-zero CPU), which the watchdog's CPU fallback would misread as a parked
-    # deadlock (OOF-298 / PR #89750). Single lease is deliberate: this is the one pre-loop phase that
-    # can legitimately exceed the 300s default deadline (multi-GB DBs), and the lease is clamped to
-    # _MAX_LEASE_S=900. Honest worst case: a genuinely wedged DB init delays supervisor respawn by up to
-    # the lease duration. Per-chunk renewal would shrink that, but adds complexity to the migration
-    # loops for a rare failure mode.
+    # Multi-GB reconciliation and migrations are I/O-bound. Declare a lease so the watchdog's
+    # CPU fallback does not mistake near-zero CPU for a deadlock (OOF-298 / PR #89750).
+    # Only this pre-loop phase can exceed the 300s deadline. A single lease (capped at
+    # _MAX_LEASE_S=900) can delay supervisor respawn by its duration if initialization
+    # really hangs. Per-chunk renewal would complicate migrations for a rare failure.
     report_startup_progress(600.0, phase="state_db_init_schema")
     from persistence.sqlite.conversation._store.legacy_refusal import (
         LEGACY_REFUSAL_REPAIR_DONE, advance_legacy_refusal_repair,
@@ -1085,6 +1080,10 @@ def _init_schema(holder: StoreHolder):
     if conn is None:
         raise sqlite3.ProgrammingError(f"SessionDB for {holder.db_path} is closed")
     cursor = conn.cursor()
+    # The target index and usage marker both need value before normal column repair.
+    meta_columns = {row[1] for row in cursor.execute("PRAGMA table_info(state_meta)")}
+    if meta_columns and "value" not in meta_columns:
+        _reconcile_columns(cursor, holder.db_path.parent)
     cursor.executescript(SCHEMA_SQL)
     if cursor.execute("SELECT 1 FROM state_meta WHERE key = 'usage_events_since'").fetchone() is None:
         cursor.execute("INSERT OR IGNORE INTO state_meta(key,value) VALUES ('usage_events_since', ?)", (str(time.time()),))

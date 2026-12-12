@@ -93,11 +93,17 @@ class LineageRepository(Protocol):
         ...
 
     def tip(self, session_id: SessionId) -> SessionId:
-        """The live end of the session's compression chain, preferring at each step a continuation that compressed again, then an open one, then the most recently active; the input when nothing continued it."""
+        """The last segment of the selected ``lineage``, even for a stale sibling alias. An unknown id projects to itself."""
         ...
 
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
-        """The compression lineage holding the session, root first through its oldest continuations; ``()`` for an unknown id, ``(session_id,)`` for a fork child or when the session is off the walked chain."""
+        """Walk back to the compression root and return its preferred ``chain``.
+
+        A fork starts its own lineage. Copied branch and delegate markers still
+        refer to the original fork edge. A stale sibling selects the live path,
+        which can omit the requested segment. Use ``resume_lineage_ids`` for that
+        segment's display history. An unknown id returns ``()``.
+        """
         ...
 
     def thread_parents(
@@ -112,7 +118,10 @@ class LineageRepository(Protocol):
         ...
 
     def chain(self, session_id: SessionId) -> tuple[SessionId, ...]:
-        """The compression chain walked forward from the session to its tip (``tip`` is the last element), without ancestors."""
+        """Walk forward from this segment only, preferring a child that compressed
+        again, then an open one, then the most recently active. A stale sibling
+        stays on its own path here even when ``tip`` selects a different sibling.
+        """
         ...
 
     def conversation_root(self, session_id: SessionId) -> SessionId:

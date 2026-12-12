@@ -187,16 +187,20 @@ def test_chain_walks_forward_from_the_segment_to_the_tip(backend, scope_a):
     assert store_a.lineage.chain(SessionId("lin-ch-ghost")) == (SessionId("lin-ch-ghost"),)
 
 
-def test_chain_follows_the_preferred_continuation_where_lineage_takes_the_oldest(backend, scope_a):
+def test_chain_lineage_and_tip_follow_the_most_recently_active_open_child(backend, scope_a):
     store_a = backend.open(scope_a)
-    store_a.sessions.create(_new("lin-cp-root"))
-    _continue(backend, scope_a, "lin-cp-root", "lin-cp-first")
-    store_a.sessions.create(_new("lin-cp-second", parent_session_id=SessionId("lin-cp-root")))
-    root = SessionId("lin-cp-root")
-    # CONTRACT: two open continuations: the chain steps into the most recently active one, as tip does, while lineage descends through the oldest.
-    assert store_a.lineage.chain(root) == (root, SessionId("lin-cp-second"))
-    assert store_a.lineage.chain(root)[-1] == store_a.lineage.tip(root)
-    assert store_a.lineage.lineage(root) == (root, SessionId("lin-cp-first"))
+    root, first, second = SessionId("lin-cp-root"), SessionId("lin-cp-first"), SessionId("lin-cp-second")
+    _chain(backend, scope_a, root, first)
+    store_a.sessions.create(_new(second, parent_session_id=root))
+    # CONTRACT: the same live path wins from every alias, even when activity changes the winner.
+    for winner in (second, first):
+        if winner == first:
+            store_a.messages.append(first, NewMessage(
+                role="user", content="late", timestamp=datetime(2100, 1, 1, tzinfo=UTC).timestamp()))
+        assert store_a.lineage.chain(root) == (root, winner)
+        for alias in (root, first, second):
+            assert store_a.lineage.lineage(alias) == (root, winner)
+            assert store_a.lineage.tip(alias) == winner
 
 
 # ── lineage ───────────────────────────────────────────────────────────────────
@@ -222,14 +226,19 @@ def test_lineage_of_a_fork_child_is_itself_and_a_fork_starts_its_own_lineage(bac
     assert store_a.lineage.is_fork_child(SessionId("lin-lf-branch")) is True
 
 
-def test_lineage_off_chain_segment_reads_itself(backend, scope_a):
+def test_stale_alias_selects_live_lineage_but_preserves_its_own_display_history(backend, scope_a):
     store_a = backend.open(scope_a)
-    store_a.sessions.create(_new("lin-o-root"))
-    _continue(backend, scope_a, "lin-o-root", "lin-o-first")
-    store_a.sessions.create(_new("lin-o-second", parent_session_id=SessionId("lin-o-root")))
-    # CONTRACT: the descent takes the OLDEST continuation; the newer sibling is not on the computed chain and reads itself.
-    assert store_a.lineage.lineage(SessionId("lin-o-root")) == (SessionId("lin-o-root"), SessionId("lin-o-first"))
-    assert store_a.lineage.lineage(SessionId("lin-o-second")) == (SessionId("lin-o-second"),)
+    root, live, stale = SessionId("lin-o-root"), SessionId("lin-o-live"), SessionId("lin-o-stale")
+    _chain(backend, scope_a, root, live)
+    store_a.sessions.create(_new(stale, parent_session_id=root))
+    store_a.sessions.end(stale, "ws_orphan_reap")
+    # CONTRACT: an ended sibling never displaces a live one, even when the stale id is requested.
+    assert store_a.lineage.lineage(stale) == (root, live)
+    assert store_a.lineage.tip(stale) == live
+    # Forward-only and display reads stay on the requested segment and never splice in a sibling.
+    assert store_a.lineage.chain(stale) == (stale,)
+    assert store_a.lineage.resume_lineage_ids(stale) == (root, stale)
+    assert store_a.lineage.resume_lineage_ids(live) == (root, live)
 
 
 # ── conversation_root ─────────────────────────────────────────────────────────
@@ -300,19 +309,34 @@ def test_is_fork_child_classifies_intent_not_edge_presence(backend, scope_a):
     assert repo.is_fork_child(SessionId("lin-k-root")) is False
 
 
-def test_continuation_inheriting_parent_config_is_not_a_fork(backend, scope_a):
+@pytest.mark.parametrize("kind", [SessionLineageKind.DELEGATE, SessionLineageKind.BRANCH])
+def test_continuation_inheriting_parent_config_is_not_a_fork(backend, scope_a, kind):
     store_a = backend.open(scope_a)
-    store_a.sessions.create(_new("lin-i-root"))
-    store_a.sessions.create(_new(
-        "lin-i-delegate", parent_session_id=SessionId("lin-i-root"), lineage_kind=SessionLineageKind.DELEGATE,
-        model_config={"model": "m"}))
-    delegate = store_a.sessions.get(SessionId("lin-i-delegate"))
-    store_a.sessions.end(SessionId("lin-i-delegate"), "compression")
-    store_a.sessions.create(_new(
-        "lin-i-cont", parent_session_id=SessionId("lin-i-delegate"), model_config=dict(delegate.model_config)))
-    # CONTRACT: a copied delegate marker does not make a branch, but excludes the child from the compression chain.
-    assert store_a.lineage.is_fork_child(SessionId("lin-i-cont")) is False
-    assert store_a.lineage.tip(SessionId("lin-i-delegate")) == SessionId("lin-i-delegate")
+    root, fork, cont = SessionId("lin-i-root"), SessionId("lin-i-fork"), SessionId("lin-i-cont")
+    store_a.sessions.create(_new(root))
+    _continue(backend, scope_a, root, fork, lineage_kind=kind, model_config={"model": "m"})
+    config = dict(store_a.sessions.get(fork).model_config)
+    assert config["_delegate_from" if kind == SessionLineageKind.DELEGATE else "_branched_from"] == root
+    _continue(backend, scope_a, fork, cont, model_config=config)
+    # CONTRACT: the marker names the original parent. It blocks that edge only.
+    assert store_a.lineage.is_fork_child(fork) is True
+    assert store_a.lineage.lineage(root) == (root,)
+    assert store_a.lineage.is_fork_child(cont) is False
+    assert store_a.lineage.is_compression_child(store_a.sessions.get(cont)) is True
+    assert store_a.lineage.lineage(fork) == store_a.lineage.lineage(cont) == (fork, cont)
+    assert store_a.lineage.tip(fork) == cont
+    assert store_a.lineage.resume_lineage_ids(cont) == (fork, cont)
+
+
+def test_unmarked_worker_never_becomes_a_chat_continuation(backend, scope_a):
+    store_a = backend.open(scope_a)
+    root, worker, cont = SessionId("lin-w-root"), SessionId("lin-w-worker"), SessionId("lin-w-cont")
+    store_a.sessions.create(_new(root))
+    _continue(backend, scope_a, root, worker, source="subagent")
+    _continue(backend, scope_a, worker, cont, source="subagent")
+    # CONTRACT: an unstamped worker cannot take over a chat, but its own compression can continue.
+    assert store_a.lineage.chain(root) == (root,)
+    assert store_a.lineage.chain(worker) == (worker, cont)
 
 
 # ── resolve_resume_target ─────────────────────────────────────────────────────

@@ -7,6 +7,7 @@ import pytest
 
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema import reconcile_state_schema
+from persistence.sqlite._schema_ddl import LOCAL_RECEIPT_TARGET_INDEX_SQL
 from persistence.sqlite.conversation._store.local import POLICY_PREFIX
 from persistence.sqlite.gateway._local_lineage import moved_receipts
 
@@ -36,13 +37,17 @@ def test_scoped_handoff_after_repairing_missing_receipt_value(tmp_path, opener):
 
 
 @pytest.mark.parametrize("analyzed", [False, True], ids=["fresh", "analyzed"])
-def test_scoped_handoff_on_an_existing_store(tmp_path, analyzed):
+@pytest.mark.parametrize("text_index", [False, True], ids=["family", "handoff"])
+def test_scoped_handoff_on_an_existing_store(tmp_path, analyzed, text_index):
     path = tmp_path / 'state.db'
     with closing(StoreHolder(path)):
         pass
     with closing(sqlite3.connect(path)) as conn, conn:
-        # Reopen a populated database that predates the target index.
+        # A store with no index gets the family definition when reopened.
+        # A store with the older text index keeps it under the same name.
         conn.execute('DROP INDEX IF EXISTS idx_state_meta_local_target')
+        if text_index:
+            conn.execute(LOCAL_RECEIPT_TARGET_INDEX_SQL)
         conn.executemany('INSERT INTO sessions(id, source, started_at, session_key) VALUES (?, ?, 1, ?)', [
             ('head', 'discord', 'peer'), ('other', 'telegram', 'peer2'), ('7', 'discord', 'peer'),
             ('same', 'cli', 'local'), ('unrouted', 'cli', None),
@@ -76,3 +81,17 @@ def test_scoped_handoff_on_an_existing_store(tmp_path, analyzed):
         conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_receipt('other'), POLICY_PREFIX + 'owner'))
         assert moved_receipts(conn, {'head'}) == {}
         assert moved_receipts(conn, {'other'})['owner'] == ('other', 'telegram')
+
+
+def test_scoped_handoff_keeps_numeric_and_padded_targets_distinct(tmp_path):
+    path = tmp_path / "state.db"
+    with closing(StoreHolder(path)):
+        pass
+    with closing(sqlite3.connect(path)) as conn:
+        for owner, target in (("integer", 7), ("real", 7.0), ("padded", "07"), ("zero", 0)):
+            conn.execute("INSERT INTO sessions(id, source, started_at, session_key) VALUES (?, 'discord', 1, 'peer')",
+                         (str(target),))
+            conn.execute("INSERT INTO state_meta(key, value) VALUES (?, ?)", (POLICY_PREFIX + owner, _receipt(target)))
+        for owner, sid in (("integer", "7"), ("real", "7.0"), ("padded", "07"), ("zero", "0")):
+            assert moved_receipts(conn, {sid}) == {owner: (sid, "discord")}
+        assert moved_receipts(conn, {"not-a-number"}) == {}
