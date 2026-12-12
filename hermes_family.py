@@ -46,25 +46,22 @@ _READ_PROFILE_CACHE_LOCK = threading.Lock()
 _READ_PROFILE_CACHE_MAX = 256
 
 
-def _wal_shm_header(db_path: Path) -> bytes | None:
-    try:
-        with open(f"{db_path}-shm", "rb") as fh:
-            raw = fh.read(96)
-    except OSError:
-        return None
-    if len(raw) != 96:
-        return None
-    h1, h2 = raw[:48], raw[48:96]
-    return h1 if (h1 == h2 and any(h1)) else None
+def _wal_change_token(db_path: Path) -> tuple | None:
+    """Lock-safe WAL commit token via SQLite's ``PRAGMA data_version`` (never raw-opens ``-shm``)."""
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+    return sqlite_data_version_token(db_path)
 
 
-def _db_files_signature(db_path: Path) -> tuple | None:
+def _db_files_signature(db_path: Path, *, allow_wal_probe: bool = True) -> tuple | None:
     """Stat signature for a SQLite DB and its WAL sidecar, or None if racy/unreadable."""
     parts: list = []
     for is_wal, candidate in ((False, db_path), (True, Path(f"{db_path}-wal"))):
         try:
             st = candidate.stat()
         except FileNotFoundError:
+            if not is_wal and allow_wal_probe:
+                from hermes_cli.sqlite_safe_read import close_data_version_probes
+                close_data_version_probes(db_path)
             parts.append(None)
             continue
         except OSError:
@@ -74,12 +71,12 @@ def _db_files_signature(db_path: Path) -> tuple | None:
             parts.append(None)
             continue
         if mtime_is_racy(st.st_mtime_ns):
-            if not is_wal:
+            if not is_wal or not allow_wal_probe:
                 return None
-            hdr = _wal_shm_header(db_path)
-            if hdr is None:
+            token = _wal_change_token(db_path)
+            if token is None:
                 return None
-            parts.append((st.st_mtime_ns, st.st_size, st.st_ino, hdr))
+            parts.append((st.st_mtime_ns, st.st_size, st.st_ino, token))
             continue
         parts.append((st.st_mtime_ns, st.st_size, st.st_ino))
     return tuple(parts)
@@ -96,8 +93,10 @@ def _clone_profile(profile: Profile) -> Profile:
 
 
 def invalidate_profile_cache() -> None:
+    from hermes_cli.sqlite_safe_read import close_data_version_probes
     with _READ_PROFILE_CACHE_LOCK:
         _READ_PROFILE_CACHE.clear()
+    close_data_version_probes()
 
 
 def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, walk="descendants") -> Profile:
@@ -107,7 +106,7 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
     cache_key = None
     if trace is None:
         state_sig = _db_files_signature(resolved)
-        projects_sig = _db_files_signature(projects_path)
+        projects_sig = _db_files_signature(projects_path, allow_wal_probe=False)
         if state_sig is not None and state_sig[0] is not None and projects_sig is not None:
             seeds_key = None if seeds is None else tuple(tuple(s) for s in seeds)
             cache_key = (name, str(resolved), state_sig, projects_sig, seeds_key, since, walk)
@@ -115,8 +114,9 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
                 cached = _READ_PROFILE_CACHE.get(cache_key)
             if cached is not None:
                 return _clone_profile(cached)
+    from hermes_cli.sqlite_safe_read import connect_tracked
     uri = resolved.as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+    with closing(connect_tracked(uri, tracking_path=resolved, uri=True, timeout=2)) as conn:
         conn.row_factory = sqlite3.Row
         if trace is not None:
             conn.set_trace_callback(trace)

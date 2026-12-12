@@ -248,3 +248,28 @@ def test_corrupt_state_db_is_published_to_every_desktop_surface(client):
     assert status["components"]["storage"] == {"status": "degraded", "reason": "corrupt"}
     assert status["overall"] == "degraded"
     assert client.get("/api/profiles/sessions?profile=all").json()["storage"] == {"default": "corrupt"}
+
+
+def test_direct_reader_operation_uses_only_approved_code_locations():
+    from pathlib import Path
+    from types import FunctionType
+
+    from persistence.sqlite._state.health import _sqlite_operation
+
+    def read(private_value, probe):
+        return probe()
+
+    def at(path):
+        return FunctionType(read.__code__.replace(co_filename=str(path)), globals())
+
+    package = Path(_holder.__file__).parents[2]
+    site = at(package / "tui_gateway" / "mobile_widget_inbox.py")
+    private = "private session and SQL parameter"
+    tag = site(private, _sqlite_operation)
+    assert tag.startswith("tui_gateway.mobile_widget_inbox.read:")
+    assert tag.rpartition(":")[2].isdigit()
+    assert private not in tag and str(package) not in tag
+    assert at(package / "extensions" / "custom.py")(private, _sqlite_operation) == "other"
+    assert at(package.parent / "tui_gateway" / "external.py")(private, _sqlite_operation) == "other"
+    inner = at(package / "persistence" / "sqlite" / "conversation" / "sessions.py")
+    assert site(private, lambda: inner(private, _sqlite_operation)).startswith("sessions.read:")

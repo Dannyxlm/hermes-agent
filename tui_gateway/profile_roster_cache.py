@@ -93,25 +93,15 @@ def _cached(cache: dict, key: str, signature: Optional[tuple], compute: Callable
             _FLIGHTS.pop(flight_key, None)
 
 
-def wal_shm_header(db_path: Path) -> Optional[bytes]:
-    """Consistent 48-byte SQLite WAL-index header from ``<db>-shm``, or None when absent/mid-write.
+def _wal_change_token(db_path: Path) -> Optional[tuple]:
+    """Lock-safe WAL commit token via SQLite's ``PRAGMA data_version``, or None when unavailable.
 
-    SQLite maintains two copies of the 48-byte WalIndexHdr at offsets 0 and 48 of the ``-shm`` file
-    and updates ``iChange``, ``mxFrame``, ``aSalt``, and ``aFrameCksum`` synchronously on every WAL
-    commit. Matching non-zero copies prove a settled WAL commit state even when ``-wal`` mtime is
-    within the filesystem racy-mtime window.
+    Never raw-opens ``<db>-shm``: closing any raw descriptor on ``-shm`` cancels every POSIX
+    advisory lock held by this process on ``-shm`` (WAL read/write/checkpoint locks), which lets
+    a sibling process overwrite WAL frames under active pooled readers.
     """
-    try:
-        with open(f"{db_path}-shm", "rb") as fh:
-            raw = fh.read(96)
-    except OSError:
-        return None
-    if len(raw) != 96:
-        return None
-    h1, h2 = raw[:48], raw[48:96]
-    if h1 != h2 or not any(h1):
-        return None
-    return h1
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+    return sqlite_data_version_token(db_path)
 
 
 def store_signature(profile_path: str | Path) -> Optional[tuple]:
@@ -119,8 +109,8 @@ def store_signature(profile_path: str | Path) -> Optional[tuple]:
 
     The pair the change watcher already trusts for ``sessions.changed``. None too while a file's
     mtime is fresh enough that a same-tick, same-size WAL rewrite could still hide behind it —
-    unless only ``state.db-wal`` is fresh and ``state.db-shm`` provides a consistent WAL-index
-    header that changes on every SQLite commit.
+    unless only ``state.db-wal`` is fresh and SQLite's ``PRAGMA data_version`` provides a
+    lock-safe commit token that changes on every SQLite commit.
     """
     base = Path(profile_path)
     parts = [p for p in (_file_parts(base / name, with_inode=True) for name in _STORE_FILES) if p is not None]
@@ -128,16 +118,22 @@ def store_signature(profile_path: str | Path) -> Optional[tuple]:
     # carries no frames, so it must not read as "the store moved" on the very next poll.
     parts = [p for p in parts if not (p[0].endswith("-wal") and p[2] == 0)]
     if not parts:
+        from hermes_cli.sqlite_safe_read import close_data_version_probes
+        close_data_version_probes(base / "state.db")
         return None
     db_part = next((p for p in parts if p[0] == "state.db"), None)
-    if db_part is None or mtime_is_racy(db_part[1]):
+    if db_part is None:
+        from hermes_cli.sqlite_safe_read import close_data_version_probes
+        close_data_version_probes(base / "state.db")
+        return None
+    if mtime_is_racy(db_part[1]):
         return None
     wal_part = next((p for p in parts if p[0] == "state.db-wal"), None)
     if wal_part is not None and mtime_is_racy(wal_part[1]):
-        hdr = wal_shm_header(base / "state.db")
-        if hdr is None:
+        token = _wal_change_token(base / "state.db")
+        if token is None:
             return None
-        parts.append(("state.db-shm", hdr))
+        parts.append(("data_version", token))
     return tuple(parts)
 
 
@@ -176,6 +172,7 @@ def cached_mobile_bot_canonical(profile_path: str | Path, compute: Callable[[], 
 def invalidate(profile_path: str | Path | None = None) -> None:
     """Drop one profile's memos, or all of them. For tests and for a caller that knows better."""
     global _GENERATION
+    from hermes_cli.sqlite_safe_read import close_data_version_probes
     with _LOCK:
         _GENERATION += 1
         for cache in (_SESSION_CACHE, _UI_META_CACHE, _MOBILE_BOT_CANONICAL_CACHE):
@@ -185,3 +182,4 @@ def invalidate(profile_path: str | Path | None = None) -> None:
                 cache.pop(str(profile_path), None)
         for key in [key for key in _READER_SESSION_CACHE if profile_path is None or key[0] == str(profile_path)]:
             _READER_SESSION_CACHE.pop(key, None)
+    close_data_version_probes(None if profile_path is None else Path(profile_path) / "state.db")
