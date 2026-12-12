@@ -509,6 +509,13 @@ async def _component_health(gateway: dict[str, Any]) -> dict[str, Any]:
     return components
 
 
+async def _add_component_health(status: dict[str, Any], gateway: dict[str, Any]) -> None:
+    components = await _component_health(gateway)
+    status["components"] = components
+    status["overall"] = ("ok" if all(item.get("status") == "ok" for item in components.values())
+                         else "degraded")
+
+
 async def _advisory_pressure(status: dict[str, Any], home: Path) -> None:
     """Memory / disk pressure rollups + deferred FTS rebuild progress (coarse numbers/enums
     only; public payload). Deliberately NOT folded into components/overall: pressure is
@@ -642,7 +649,10 @@ async def get_status(profile: Optional[str] = None,
         status_scope.__enter__()
 
     try:
-        local = await run_in_threadpool(_status_local_reads)
+        if signed_out:
+            local = {"version": (await run_in_threadpool(get_version_info)).base_version}
+        else:
+            local = await run_in_threadpool(_status_local_reads)
         gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
         gateway_running, gateway_state = gateway["gateway_running"], gateway["gateway_state"]
 
@@ -653,6 +663,17 @@ async def get_status(profile: Optional[str] = None,
         if not requested_profile:
             gateway["gateway_platforms"] = _merge_profile_gateway_platforms(
                 gateway["gateway_platforms"], topology.get("profile_platforms") or {})
+
+        if signed_out:
+            # The gated Webapp needs the same live platform and storage checks,
+            # but no session listing, installation identity or pressure reports.
+            public = {
+                "version": local["version"], "release_date": __release_date__,
+                "gateway_running": gateway_running, "gateway_state": gateway_state,
+                **_auth_gate_status()}
+            await _add_component_health(public, gateway)
+            redact_status_for_unverified(public)
+            return {key: value for key, value in public.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
 
         active_sessions = await _status_active_sessions()
 
@@ -740,10 +761,7 @@ async def get_status(profile: Optional[str] = None,
         if request is not None and (relay := getattr(request.app.state, "session_relay", None)) is not None:
             status["session_relay"] = relay.snapshot()
 
-        components = await _component_health(gateway)
-        status["components"] = components
-        status["overall"] = ("ok" if all(item.get("status") == "ok" for item in components.values())
-                             else "degraded")
+        await _add_component_health(status, gateway)
         await _advisory_pressure(status, profile_dir if profile_dir else get_hermes_home())
 
         # Profile NAMES and ``gateway_mode`` are low-sensitivity product surface (Hermes Cloud
@@ -781,8 +799,6 @@ async def get_status(profile: Optional[str] = None,
 
         if not verified:
             redact_status_for_unverified(status)
-        if signed_out:
-            return {key: value for key, value in status.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
         return status
     finally:
         if status_scope is not None:

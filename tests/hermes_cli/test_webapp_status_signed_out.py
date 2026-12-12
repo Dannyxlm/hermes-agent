@@ -90,3 +90,25 @@ def test_a_cookie_the_gate_would_refuse_reads_as_signed_out_on_the_webapp(wildca
         forged.cookies.set(cookie.name, value, domain=cookie.domain, path=cookie.path)
     assert "profiles" not in forged.get("/api/status").json()
     assert "profiles" not in client.get("/api/status", headers={"Authorization": "Bearer forged"}).json()
+
+
+def test_signed_out_webapp_status_checks_storage_without_listing_sessions(wildcard_gate, monkeypatch):
+    if wildcard_gate != "webapp":
+        pytest.skip("the standalone dashboard exposes the full activity count")
+    from gateway import readiness
+    from hermes_cli.web_routers import status
+
+    async def unexpected(*_args):
+        pytest.fail("signed-out health must not scan sessions or host diagnostics")
+
+    monkeypatch.setattr(status, "_status_active_sessions", unexpected)
+    monkeypatch.setattr(status, "_advisory_pressure", unexpected)
+    monkeypatch.setattr(readiness, "_probe_state_db", lambda _home: {"status": "degraded", "detail": "corrupt"})
+    client = TestClient(web_server.app, base_url=LAN)
+    response = client.get("/api/status?profile=nope")
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"version", "release_date", "gateway_running", "gateway_state", "overall",
+                         "components", "auth_required", "auth_providers", "auth_flows"}
+    assert body["components"]["storage"] == {"status": "degraded", "reason": "corrupt"}
+    assert body["overall"] == "degraded"
