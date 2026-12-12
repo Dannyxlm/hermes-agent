@@ -63,7 +63,7 @@ def homes(tmp_path, monkeypatch):
 @pytest.fixture
 def seen(monkeypatch):
     """``(home, secret)`` observed each time a route script's subprocess env is built."""
-    import tools.environments.local as local_env
+    import terminal_backends.local as local_env
     from agent.secret_scope import get_secret
     from hermes_constants import get_hermes_home
 
@@ -180,7 +180,7 @@ async def test_bare_scope_does_not_widen_route_authorization(homes, seen, multip
 @pytest.mark.asyncio
 async def test_concurrent_bare_and_routed_scripts_do_not_share_scope(homes, seen, multiplex_guard, monkeypatch):
     """Both script envs are built at the same moment on worker threads; each keeps its own scope."""
-    import tools.environments.local as local_env
+    import terminal_backends.local as local_env
     observed_build = local_env.build_subprocess_env
     overlap = threading.Barrier(2, timeout=10)
 
@@ -203,7 +203,7 @@ async def test_concurrent_bare_and_routed_scripts_do_not_share_scope(homes, seen
 async def test_script_failure_leaves_no_scope_behind(homes, seen, multiplex_guard, monkeypatch):
     """A failing env build drops that event only; the next one re-enters a fresh, correct scope."""
     from hermes_constants import get_hermes_home_override
-    import tools.environments.local as local_env
+    import terminal_backends.local as local_env
     observed_build = local_env.build_subprocess_env
     calls = []
 
@@ -253,7 +253,7 @@ async def test_standalone_hosted_guard_keeps_launch_env_only_keys(tmp_path, monk
 async def test_single_profile_gateway_enters_no_scope(tmp_path, monkeypatch, seen):
     """No multiplexing anywhere: no home override, and the secret comes from the process env."""
     from hermes_constants import get_hermes_home_override
-    import tools.environments.local as local_env
+    import terminal_backends.local as local_env
     observed_build = local_env.build_subprocess_env
     overrides = []
 

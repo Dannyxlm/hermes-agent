@@ -553,7 +553,7 @@ class TestPayloadFilters:
 
         # In a live multiplexed gateway, platform/plugin hooks read profile secrets while the
         # script's subprocess env is built; reproduce that read deterministically here.
-        import tools.environments.local as local_env
+        import terminal_backends.local as local_env
         from agent.secret_scope import get_secret
         real_build = local_env.build_subprocess_env
 
