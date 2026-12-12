@@ -114,7 +114,12 @@ def test_codex_credits_are_finite_or_unknown(monkeypatch, codex_entry, balance, 
     assert codex.fetch(codex_entry).extras["credits"] == expected
 
 
-def test_xai_saved_identity_headers_plan_and_weekly_window(monkeypatch, xai_entry):
+@pytest.mark.parametrize("route", [
+    None, "https://api.x.ai/v1", "https://cli-chat-proxy.grok.com/v1",
+    "https://cli-chat-proxy.grok.com/v1/",
+])
+def test_xai_saved_identity_headers_plan_and_weekly_window(monkeypatch, xai_entry, route):
+    xai_entry.base_url = route
     get_json = Mock(side_effect=[billing(1.5), {"subscriptionTier": "GrokPro", "email": "ignored"}])
     monkeypatch.setattr(usage, "_get_json", get_json)
     result = xai.fetch(xai_entry)
@@ -171,7 +176,11 @@ def test_xai_missing_identity_never_calls_http(monkeypatch, subject):
 
 
 @pytest.mark.parametrize("provider", ["openai-codex", "xai-oauth"])
-@pytest.mark.parametrize("route", ["https://proxy.invalid/v1", "https://api.x.ai.evil.invalid/v1", "http://api.x.ai/v1"])
+@pytest.mark.parametrize("route", [
+    "https://proxy.invalid/v1", "https://api.x.ai.evil.invalid/v1", "http://api.x.ai/v1",
+    "https://cli-chat-proxy.grok.com.invalid/v1", "http://cli-chat-proxy.grok.com/v1",
+    "https://cli-chat-proxy.grok.com/v1/other", "https://cli-chat-proxy.grok.com/v1?target=other",
+])
 def test_non_official_routes_never_send_tokens(monkeypatch, provider, route):
     entry = saved_entry(provider, sub="user-a")
     entry.base_url = route

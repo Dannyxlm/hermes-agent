@@ -1443,9 +1443,9 @@ class TestSafeCopyDb:
         conn.close()
         assert rows == [(42,)]
 
-    def test_aborts_when_source_remains_busy_past_deadline(
-        self, tmp_path, monkeypatch
-    ):
+    def test_aborts_when_source_remains_busy_past_deadline(self, tmp_path, monkeypatch):
+        from unittest.mock import Mock
+
         from hermes_cli import backup as backup_mod
 
         src = tmp_path / "locked.db"
@@ -1455,41 +1455,30 @@ class TestSafeCopyDb:
 
         clock = iter((100.0, 100.5, 101.1))
 
-        class FakeSourceConnection:
-            def backup(self, _destination, *, pages, progress, sleep):
-                assert pages > 0
-                assert sleep > 0
-                progress(sqlite3.SQLITE_BUSY, 0, 1)
-                progress(sqlite3.SQLITE_BUSY, 0, 1)
+        def busy_backup(_destination, *, pages, progress, sleep):
+            assert pages > 0
+            assert sleep > 0
+            progress(sqlite3.SQLITE_BUSY, 0, 1)
+            progress(sqlite3.SQLITE_BUSY, 0, 1)
 
-            def close(self):
-                pass
-
-        destination_closed = []
-
-        class FakeDestinationConnection:
-            def close(self):
-                destination_closed.append(True)
-
-        connections = iter((FakeSourceConnection(), FakeDestinationConnection()))
+        source = Mock()
+        source.execute.return_value.fetchone.return_value = ("delete",)
+        source.backup.side_effect = busy_backup
+        destination = Mock()
         real_unlink = Path.unlink
 
         def assert_closed_before_unlink(path, *args, **kwargs):
-            assert destination_closed
+            destination.close.assert_called_once()
             return real_unlink(path, *args, **kwargs)
 
-        connect_calls = []
-
-        def fake_connect(*args, **kwargs):
-            connect_calls.append((args, kwargs))
-            return next(connections)
-
-        monkeypatch.setattr(sqlite3, "connect", fake_connect)
+        connect = Mock(side_effect=[source, destination])
+        monkeypatch.setattr(sqlite3, "connect", connect)
         monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
         monkeypatch.setattr(Path, "unlink", assert_closed_before_unlink)
 
         assert backup_mod._safe_copy_db(src, dst, timeout_seconds=1.0) is False
-        assert connect_calls[0][1]["timeout"] == 0.0
+        source.backup.assert_called_once()
+        assert connect.call_args_list[0].kwargs["timeout"] == 0.0
         assert not dst.exists()
 
 

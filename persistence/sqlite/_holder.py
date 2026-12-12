@@ -973,6 +973,8 @@ class StoreHolder:
             fn_started = False
             try:
                 with writer_mutex_until(self._lock, mutex_deadline, db=self, site=write_site(fn)):
+                    # A pooled reader can publish corruption while this writer waits.
+                    self._raise_if_db_corrupt(storage=True)
                     self._raise_if_db_replaced()
                     conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
                     conn.execute("BEGIN IMMEDIATE")
@@ -1437,6 +1439,8 @@ class StoreHolder:
             return "a replaced state.db file"
         if self._db_wal_generation_lost:
             return "a deleted WAL generation (split-brain)"
+        if storage_state(self.db_path) == STORAGE_CORRUPT:
+            return "structural corruption reported by another reader or writer"
         return None
 
     def _try_wal_checkpoint(self) -> None:
@@ -1446,12 +1450,10 @@ class StoreHolder:
         Previous TRUNCATE strategy caused B-tree corruption on large databases (65K+ pages) due to the
         exclusive-lock I/O pressure from checkpointing thousands of frames at once (issue #45383).
         """
-        if self._quarantine_reason() is not None:
-            return
         try:
             with self._lock:
-                if self._conn is None:
-                    return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
+                if self._conn is None or self._quarantine_reason() is not None:
+                    return
                 if self._wal_lock_guard:
                     _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
                 result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
@@ -1515,6 +1517,8 @@ class StoreHolder:
                 retire_without_close = generation_lost and self._settle_lost_generation_locked()
                 quarantine_reason = None if generation_lost else self._quarantine_reason()
                 if quarantine_reason is not None:
+                    if not self.read_only:
+                        self._disable_close_time_checkpoint()
                     logger.warning(
                         "Skipping the close-time WAL checkpoint for %s: this "
                         "handle observed %s. Take a snapshot of state.db, -wal and -shm "

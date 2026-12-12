@@ -11,7 +11,7 @@ import time
 from agent import account_usage as usage
 from agent.account_usage_nous import _is_finite_num  # moved out of account_usage upstream (b2c6bc4e1e)
 from agent.account_router.types import AccountMeter, MeterWindow
-from hermes_cli.auth_constants import _decode_jwt_claims
+from hermes_cli.auth_constants import DEFAULT_XAI_API_BASE_URL, DEFAULT_XAI_OAUTH_BASE_URL, _decode_jwt_claims
 
 _BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 _USER_URL = "https://cli-chat-proxy.grok.com/v1/user?include=subscription"
@@ -60,7 +60,9 @@ def _window(payload: dict) -> MeterWindow:
 
 def fetch(entry) -> AccountMeter:
     """Two read-only GETs with 5 s timeouts, using only the saved row token."""
-    if entry.base_url and entry.base_url.rstrip("/") != "https://api.x.ai/v1":
+    # Saved grants can use either the original API route or the Grok OAuth route.
+    # The meter always sends its two reads to the fixed billing and user endpoints.
+    if entry.base_url and entry.base_url.rstrip("/") not in (DEFAULT_XAI_API_BASE_URL, DEFAULT_XAI_OAUTH_BASE_URL):
         raise ValueError("Unsupported usage route")
     token = entry.access_token
     if not token:

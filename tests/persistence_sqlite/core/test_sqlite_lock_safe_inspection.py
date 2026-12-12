@@ -328,6 +328,26 @@ def test_repair_connections_are_tracked_for_byte_probe_safety(tmp_path, clean_re
     assert read_header_bytes_preopen(db_path, length=16) is not None
 
 
+@pytest.mark.parametrize("implementation", ["cli", "admin"])
+def test_backup_preserves_a_sibling_writers_reservation(tmp_path, implementation):
+    """A backup can share a read lock with a reserved writer, but cannot free its lock."""
+    from contextlib import closing
+
+    from hermes_cli import backup_sqlite
+    from persistence.sqlite.admin import _backup
+
+    source = tmp_path / "state.db"
+    _make_db(source, "DELETE")
+    copy = backup_sqlite._safe_copy_db if implementation == "cli" else _backup._safe_copy_db
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert not _external_writer_can_break_in(source)
+        assert copy(source, tmp_path / "snapshot.db")
+        assert not _external_writer_can_break_in(source)
+        writer.rollback()
+    assert _external_writer_can_break_in(source)
+
+
 def test_byte_probe_never_cancels_the_repair_exclusion(tmp_path, clean_registry):
     """A live repair's EXCLUSIVE lock must survive Hermes' own inspection (#63386).
 

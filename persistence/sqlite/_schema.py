@@ -1723,11 +1723,11 @@ def _enter_fts_fail_open(
     if deadline is None:
         deadline = time.monotonic() + patience_s
     while True:
-        # Re-checked every attempt: a sibling may quarantine the file while we wait for the
-        # lock, and nothing may be committed on a quarantined handle.
+        # Check before waiting and again under the lock in case a sibling quarantined the file.
         holder._raise_if_db_corrupt(storage=True)
         try:
             with holder._lock:
+                holder._raise_if_db_corrupt(storage=True)
                 holder._raise_if_db_replaced()
                 conn = holder._conn if holder._conn is not None else holder._reopen_after_close_locked(context="write")
                 conn.execute("BEGIN IMMEDIATE")
@@ -1911,7 +1911,7 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
     executed = 0
     with holder._lock:
         conn = holder._conn
-        if conn is None:
+        if conn is None or holder._quarantine_reason() is not None:
             return 0
         for tbl in _present_fts_tables(holder):
             if not holder._fts_usermerge_floor_applied:

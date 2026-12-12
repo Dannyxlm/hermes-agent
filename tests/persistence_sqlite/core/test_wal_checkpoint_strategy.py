@@ -175,8 +175,18 @@ class TestVacuumUsesPassive:
         # TRUNCATE must come only AFTER the VACUUM (never before it).
         assert tracking_conn.execute_calls.index(truncate_calls[0]) > vacuum_index
 
-    def test_optimize_storage_uses_passive_after_vacuum(self, db):
-        """optimize_fts_storage() checkpoints PASSIVE after its VACUUM."""
+    def test_optimize_skips_vacuum_while_store_is_held(self, db, monkeypatch):
+        """A busy or unverifiable store must never enter the vacuum step."""
+        monkeypatch.setattr(db, "_foreign_state_db_holders", lambda: [(123, "test-peer")])
+        optimizer = _FtsStorageOptimizer(db)
+        monkeypatch.setattr(optimizer, "_optimize_vacuum", lambda *args: pytest.fail("store held"))
+        result = optimizer.optimize_fts_storage(vacuum=True)
+        assert result["ok"] is True
+        assert result["vacuumed"] is False
+
+    def test_optimize_storage_uses_passive_after_vacuum(self, db, monkeypatch):
+        """Check the exclusive fixture independently of host-wide process visibility."""
+        monkeypatch.setattr(db, "_foreign_state_db_holders", list)
         real_conn = db._conn
         tracking_conn = TrackingConnection(real_conn)
         db._conn = tracking_conn
