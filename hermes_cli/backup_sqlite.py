@@ -46,11 +46,24 @@ _ROLLBACK_MAX_RESTARTS = 20
 _ROLLBACK_LOCK_HOLD_SECONDS = 0.25
 
 
-def _uses_wal(src: Path) -> bool:
-    # Header byte 18 (file format write version) is 2 for WAL; reading it takes no lock.
-    with open(src, "rb") as handle:
-        header = handle.read(19)
-    return len(header) == 19 and header[18] == 2
+def _uses_wal(conn: sqlite3.Connection, check_busy) -> bool:
+    """Ask the open source connection. Closing a raw header probe can release sibling POSIX locks."""
+    while True:
+        try:
+            row = conn.execute("PRAGMA journal_mode").fetchone()
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0)
+            if code == sqlite3.SQLITE_BUSY_RECOVERY:
+                # WAL index recovery is already in progress. The WAL copy loop retries it.
+                return True
+            if code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            check_busy(code, 0, 0)
+            time.sleep(_ROLLBACK_BUSY_SLEEP_SECONDS)
+            continue
+        if not row or row[0] not in ("wal", "delete", "truncate", "persist", "memory", "off"):
+            raise RuntimeError("Cannot determine SQLite source journal mode")
+        return row[0] == "wal"
 
 
 class _CopyRate:
@@ -195,7 +208,7 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
             else:
                 busy_deadline = now + max(0.0, timeout_seconds)
 
-        if _uses_wal(src):
+        if _uses_wal(conn, _check_backup_progress):
             # One step: SQLite restarts a multi-step backup whenever another connection writes the
             # source, and a WAL reader never blocks a writer however long the copy takes.
             # Run off the main thread so a SIGTERM is serviced during the copy (_OffThreadCopy).

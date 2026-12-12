@@ -8,9 +8,11 @@ probe publish into it, and every surface below reads it.
 """
 
 import sqlite3
+from contextlib import contextmanager
 
 import pytest
 
+from persistence.sqlite import _holder, _schema
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._state.errors import StateDbCorruptError, classify_persistence_error
 from persistence.sqlite._state.health import (
@@ -113,6 +115,33 @@ class TestPeerWritesAfterLatch:
         finally:
             conn.close()
         assert "after the latch" not in contents
+
+    def test_queued_write_rechecks_reader_latch_at_mutex_grant(self, tmp_path, monkeypatch):
+        path = tmp_path / "state.db"
+        real_lock = _holder.writer_mutex_until
+
+        @contextmanager
+        def grant_after_latch(*args, **kwargs):
+            with real_lock(*args, **kwargs):
+                note_storage_error(path, sqlite3.DatabaseError("database disk image is malformed"))
+                yield
+
+        with StoreHolder(path) as db:
+            create_session(db, "s", "local")
+            monkeypatch.setattr(_holder, "writer_mutex_until", grant_after_latch)
+            with pytest.raises(StateDbCorruptError):
+                append_message(db, session_id="s", role="user", content="queued")
+            assert db._read_one("SELECT COUNT(*) FROM messages")[0] == 0
+
+    def test_reader_latch_skips_pending_maintenance_and_close_checkpoint(self, tmp_path):
+        path = tmp_path / "state.db"
+        seen = []
+        with StoreHolder(path) as db:
+            db._conn.set_trace_callback(seen.append)
+            note_storage_error(path, sqlite3.DatabaseError("database disk image is malformed"))
+            db._try_wal_checkpoint()
+            _schema._try_incremental_merge_fts(db)
+        assert not any("wal_checkpoint" in sql.lower() or "INSERT INTO messages_fts" in sql for sql in seen)
 
     def test_quarantine_on_one_handle_publishes_the_latch(self, tmp_path):
         path = tmp_path / "state.db"
