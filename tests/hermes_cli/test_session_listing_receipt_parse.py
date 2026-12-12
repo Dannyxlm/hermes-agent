@@ -11,6 +11,8 @@ import pytest
 from persistence.sqlite import _holder
 from persistence.sqlite.conversation._store import local
 from hermes_cli.web_routers import sessions
+from hermes_cli.web_server_sessions import _open_session_db_at_path
+from starlette.requests import Request
 from tests.persistence_sqlite.core._fork_store import SessionDB
 
 
@@ -68,14 +70,17 @@ def reset(db, previous, new, lineage, *, grow_in_place=False):
 def list_ids(monkeypatch, tmp_path):
     path = seed(tmp_path / "state.db")
     monkeypatch.setattr(sessions, "_open_session_db_for_profile",
-                        lambda profile, read_only: SessionDB(db_path=path, read_only=True))
+                        lambda profile, read_only: _open_session_db_at_path(path, read_only=read_only))
     monkeypatch.setattr(sessions, "_cron_profile_home", lambda profile: ("ops", tmp_path))
 
     def ids():
-        result = sessions.get_sessions(
+        response = sessions.get_sessions(
+            request=Request({"type": "http", "headers": []}),
             limit=100, offset=0, min_messages=0, archived="exclude", order="recent",
             source=None, sources=None, exclude_sources=None, cwd_prefix=None,
             full=False, profile="ops", changed_since=None, change_cursor=False)
+        assert response.status_code == 200
+        result = json.loads(response.body)
         return sorted(row["id"] for row in result["sessions"])
 
     ids.path = path

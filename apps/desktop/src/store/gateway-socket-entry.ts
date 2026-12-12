@@ -154,6 +154,14 @@ export async function joinedDialOpened(entry: Secondary, wake: boolean): Promise
   }
 }
 
+// Scope-local in-flight work for both the forced-wake and stall probes. prompt.submit returns before
+// the turn ends (activeRequests 0 mid tool call), so the registry's live-scope hook supplies the turn.
+export function secondaryWorkCount(entry: Secondary, live: ReadonlySet<string> | undefined): number {
+  const turnInFlight = live && (live.has(entry.scope) || (!entry.connectionId && live.has(entry.profile))) ? 1 : 0
+
+  return entry.activeRequests + turnInFlight
+}
+
 export function clearTimer(entry: Secondary): void {
   if (entry.reconnectTimer !== null) {
     clearTimeout(entry.reconnectTimer)

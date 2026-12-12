@@ -1,5 +1,5 @@
 """Launch persistence for terminal process producers and their retained completion receipts."""
-from hermes_state_optional_launch import best_effort
+from persistence.core.launches import best_effort
 from pathlib import Path
 
 
@@ -26,7 +26,7 @@ def finish_process_launch(session, cause=None):
         return
     from agent.runtime_session_store import is_worker_process
     if cause is None:
-        from persistence.sqlite.conversation._store.launch_causes import process_cause
+        from session_rules.launches import process_cause
         with session._lock:
             # The signal receipt, not a raced reader exit, owns an in-progress kill's cause.
             if session._launch_pending_kills:

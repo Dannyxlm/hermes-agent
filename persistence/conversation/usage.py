@@ -22,6 +22,7 @@ from typing import Mapping, Optional, Protocol, runtime_checkable
 from ..core.identity import JsonValue, SessionId
 
 __all__ = [
+    "AUXILIARY_USAGE_TASKS",
     "AuxiliaryTaskUsage",
     "BillingRoute",
     "PromptCacheClockRecord",
@@ -33,6 +34,14 @@ __all__ = [
     "UsageTotals",
     "UsageTotalsQuery",
 ]
+
+
+AUXILIARY_USAGE_TASKS = frozenset({
+    "approval", "background_review", "call", "compression", "curator", "embedding",
+    "goal_judge", "kanban_decomposer", "kanban_estimator", "mcp", "memory_query_rewrite", "monitor",
+    "profile_describer", "session_search", "side_question", "title_generation", "triage_specifier",
+    "tts_audio_tags", "vision", "web_extract",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +85,8 @@ class UsageDelta:
     source: Optional[str] = None
     task: str = ""
     prompt_cache_clock: Optional[str] = None
+    # The event retains its owning turn even when the writer batches same-route deltas.
+    turn_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.api_call_count < 0:
@@ -148,8 +159,13 @@ class UsageRepository(Protocol):
         tokens: TokenCounts = TokenCounts(),
         estimated_cost_usd: Optional[float] = None,
         api_call_count: int = 1,
+        usage_events: Optional[list[dict[str, JsonValue]]] = None,
     ) -> None:
         """Record an auxiliary call's usage (vision, compression, title generation, background review) under ``task``.
+
+        A nonempty ``usage_events`` list supplies the individual token counters, call counts,
+        timestamps (``usage_timestamp``) and optional turn ids for the per-call ledger.
+        Without it the ledger records the aggregate once. Attribution always uses the supplied totals.
 
         No-op for an empty id or task. One write: a missing session row is inserted as the ``unknown`` placeholder with the store owner's profile (a deleted session is refused), an existing row with no profile takes the owner's; then the attribution row keyed by (model or ``unknown``, provider or empty, base URL or empty, empty mode, task) adds the counters, ``api_call_count`` (None counts 1) and the estimate. The session counters, cost fields and recent route are untouched.
         """

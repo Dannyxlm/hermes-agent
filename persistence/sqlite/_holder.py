@@ -29,7 +29,7 @@ from typing import Any, Callable, Generator, Literal, Optional, Protocol, TypeVa
 
 from hermes_constants import mkdir_under_hermes_home
 from persistence.core.io_guard import check_storage_io
-from persistence.sqlite._state.common import escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity
+from persistence.sqlite._state.common import escape_like as _escape_like
 from persistence.sqlite._state.holders import read_only_db_uri
 from persistence.sqlite._state.health import (
     STORAGE_CORRUPT, mark_storage_corrupt, note_storage_error, storage_corrupt_reason, storage_state,
@@ -62,7 +62,7 @@ from persistence.sqlite._state.dbfile import (
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
-from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
+from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback, stat_db_file_identity as _stat_db_file_identity
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 

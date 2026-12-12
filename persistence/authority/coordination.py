@@ -527,6 +527,12 @@ class CoordinationRepository(SubagentLedger, Protocol):
         """Insert or replace the row: state ``running``, delivery ``pending`` with 0 attempts, ``updated_at`` now, the owner stamp and the task payload."""
         ...
 
+    def prune_delegation_history(
+        self, *, now: float, cutoff: float, max_completed: int, max_pending: int,
+    ) -> None:
+        """Bound settled history and mark excess pending results dropped, retaining their claim gates."""
+        ...
+
     def prune_delegation_ledger(self) -> None:
         """Delete delivered rows not updated for :data:`DELEGATION_RETENTION_SECONDS`, then cap terminal rows at :data:`DELEGATION_MAX_RETAINED_TERMINAL` (delivered, then oldest first) and terminal pending rows at :data:`DELEGATION_MAX_DURABLE_PENDING` (oldest first), in one write. A unit still owed a resume (the ``unit_id`` of a ``resumable`` or ``expired`` subagent record owed its report) is neither deleted by the retention nor counted or deleted by the terminal cap, because its child's give-up is routed through it; the pending cap counts and deletes it like any row."""
         ...

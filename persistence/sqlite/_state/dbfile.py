@@ -26,10 +26,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from persistence.sqlite._state import darwinfds
 from persistence.sqlite._state.holders import canonical_sqlite_path, read_only_db_uri
 from persistence.sqlite._state.common import (
-    FTS_REBUILD_DEFERRAL_KEY, path_is_under, stat_db_file_identity as _stat_db_file_identity
+    FTS_REBUILD_DEFERRAL_KEY, path_is_under
 )
 from persistence.sqlite._state.lockguard import own_descriptors
-from sqlite_support import is_zeroed_sqlite_file
+from sqlite_support import is_zeroed_sqlite_file, stat_db_file_identity as _stat_db_file_identity
 
 # Tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")

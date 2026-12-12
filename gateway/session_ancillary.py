@@ -54,7 +54,7 @@ async def subagent_control(connection, ref, params, *, steer):
     if not steer:
         from agent.interrupt_compat import request_hard_interrupt
         if child is not None:
-            from persistence.sqlite.conversation._store.launch_causes import stamp_stop
+            from agent.interrupt_compat import stamp_stop
             stamp_stop(child, "user_stop")
         return {'found': child is not None and bool(request_hard_interrupt(child, f'Interrupted via Desktop ({sub})')),
                 'subagent_id': sub}

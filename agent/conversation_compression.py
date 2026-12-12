@@ -30,6 +30,11 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
+from agent.conversation_compression_checkpoint import (
+    _checkpoint_blocked,
+    _checkpoint_incapable,
+    _direct_messages_for_pre_compress_memory,
+)
 from agent.conversation_compression_codex import _compress_context_via_codex_app_server
 from agent.conversation_compression_deadline import resolve_context_compression_timeouts
 from agent.conversation_compression_scaffolding import (
@@ -1318,7 +1323,6 @@ def run_compress_context_with_progress_timeout(
             fence.revoke_commit_admission()
 
 
-from agent.conversation_compression_checkpoint import _checkpoint_blocked, _checkpoint_incapable
 from agent.conversation_compression_feasibility import lazy_compression_feasibility_check
 
 
@@ -1772,29 +1776,6 @@ class _CompressionActivityHeartbeat:
                 return
             self._touch("context compression in progress")
             self._emit_progress_status()
-
-
-def _direct_messages_for_pre_compress_memory(messages: Any) -> list[dict[str, Any]]:
-    """Return direct user/assistant evidence safe for memory checkpointing.
-    Summaries, tool rows and system messages are omitted; assistant prose is kept with ``tool_calls``
-    stripped, and pure tool-call wrappers are dropped."""
-    # Deferred import: context_compressor → turn_context → this module would form an import cycle.
-    from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
-    direct_messages: list[dict[str, Any]] = []
-    for message in messages or []:
-        if not isinstance(message, dict):
-            continue
-        role = message.get("role")
-        if role not in {"user", "assistant"} or message.get(COMPRESSED_SUMMARY_METADATA_KEY):
-            continue
-        if role == "assistant" and message.get("tool_calls"):
-            content = message.get("content")
-            has_prose = bool(content.strip() if isinstance(content, str) else content)
-            if not has_prose:
-                continue
-            message = {k: v for k, v in message.items() if k != "tool_calls"}
-        direct_messages.append(message)
-    return direct_messages
 
 
 class _CompressionLockLeaseRefresher:

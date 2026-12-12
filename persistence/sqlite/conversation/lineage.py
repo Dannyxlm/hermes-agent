@@ -14,7 +14,7 @@ from persistence.conversation.sessions import SessionRecord
 from .._backend import SQLiteStore, register_repository
 from ._store.compression import (
     finalize_orphaned_compression_sessions, get_compression_chain, get_compression_fallback_streak,
-    get_compression_ineffective_count, get_compression_lineage, get_compression_overload_streak,
+    get_compression_ineffective_count, get_compression_overload_streak,
     get_compression_recovery_deadline, get_compression_tip, get_tool_rotation_root, increment_compression_overload_streak,
     publish_compression_child, reopen_orphaned_compression_session, set_compression_fallback_streak,
     set_compression_ineffective_count, set_compression_overload_streak, set_compression_recovery_deadline,
@@ -24,7 +24,8 @@ from ._store.messages import (
     _resume_lineage_ids, get_ancestor_display_prefix, get_conversation_root, is_explicit_fork_child,
     resolve_resume_session_id,
 )
-from ._store.sessions import delegate_descendant_ids
+from ._store import compression, launches
+from ._store.sessions import _own_profile_name, delegate_descendant_ids
 from ._store.stored_reads import session_current_segments, transcript_lineage_ids
 from ._errors import refusals
 from .messages import _message_dict, _stamp
@@ -122,7 +123,20 @@ class SQLiteLineageRepository:
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            return tuple(SessionId(sid) for sid in get_compression_lineage(holder, session_id))
+            return tuple(SessionId(sid) for sid in compression.get_compression_lineage(holder, session_id))
+
+    def thread_parents(
+        self, session_ids: Sequence[SessionId], *, include_continuations: bool = False,
+    ) -> Mapping[SessionId, SessionId]:
+        if not session_ids:
+            return {}
+        holder = self._store.holder()
+        profile = _own_profile_name(holder) or "default"
+        with refusals(holder):
+            if not include_continuations:
+                return launches.ancestor_thread_parents(holder, profile, list(session_ids))
+            lineages = {sid: self.lineage(sid) for sid in session_ids}
+            return launches.thread_parents(holder, profile, lineages)
 
     def chain(self, session_id: SessionId) -> tuple[SessionId, ...]:
         holder = self._store.holder()

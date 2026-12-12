@@ -40,6 +40,11 @@ def _redact_terminal_error_text(value: Any) -> str:
 
 from agent.delegation_context import is_delegated_child_context
 from tools.registry import tool_error
+from tools.terminal_tool_guards import (
+    _command_requires_pipe_stdin, _docker_has_host_access,
+    _foreground_background_guidance, _safe_command_preview, _validate_workdir,
+    gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
+)
 from terminal_backends.lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
     _evict_environment_for_task, cleanup_all_environments, drain_teardown_workers, ensure_task_env,
@@ -163,28 +168,6 @@ from approval.gate import (
     check_all_command_guards as _check_all_guards_impl,
     check_preconfirmed_command_guards as _check_preconfirmed_guards,
 )
-
-
-def _docker_volume_uses_host_path(volume_spec: str) -> bool:
-    """Return True when a docker volume spec bind-mounts a host path."""
-    if not isinstance(volume_spec, str):
-        return False
-    vol = volume_spec.strip()
-    return bool(vol) and (
-        vol.startswith(("/", "~", "./", "../")) or
-        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
-    )
-
-
-def _docker_has_host_access(config: dict[str, Any]) -> bool:
-    """Return True when a Docker sandbox exposes host paths through bind mounts."""
-    if config.get("env_type") != "docker":
-        return False
-    # With the flag on, a session's own workspace is bound at /workspace even when the launch dir
-    # is not (a backend launched under /root has no config host_cwd): never assume an empty sandbox.
-    if config.get("docker_mount_cwd_to_workspace"):
-        return True
-    return any(_docker_volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))
 
 
 def _check_all_guards(command: str, env_type: str,
@@ -1129,18 +1112,6 @@ def _atexit_cleanup():
 atexit.register(_atexit_cleanup)
 
 
-def _command_requires_pipe_stdin(command: str) -> bool:
-    """True when PTY mode would break a stdin-driven command: `gh auth login
-    --with-token` waits for EOF on piped stdin, and under a PTY
-    `process.submit()` only sends a newline, so it hangs forever."""
-    normalized = " ".join(command.lower().split())
-    return normalized.startswith("gh auth login") and "--with-token" in normalized
-
-
-from tools.terminal_tool_guards import (
-    _foreground_background_guidance, _safe_command_preview, _validate_workdir,
-    gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
-)
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
 from tools.terminal_tool_result import _cwd_fallback_note, finalize_foreground_result
 

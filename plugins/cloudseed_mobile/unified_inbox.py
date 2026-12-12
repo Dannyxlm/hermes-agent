@@ -26,7 +26,7 @@ from typing import Any, Callable
 
 from cron.inbox import INBOX_MARKER
 from hermes_constants import get_default_hermes_root, get_hermes_home
-from persistence.sqlite._state.holders import read_only_db_uri
+from sqlite_support import read_only_db_uri
 from plugins.cloudseed_mobile.scope import profile_id, state_dir
 from plugins.cloudseed_mobile.unified_inbox_push import (
     DEDUP_LEDGER_SCHEMA,

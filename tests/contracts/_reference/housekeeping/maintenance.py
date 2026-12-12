@@ -345,6 +345,12 @@ class InMemoryMaintenance:
             prunable=len(prunable), total=total, prunable_bytes=measured(prunable), total_bytes=measured(list(transcripts)) if measure_total_bytes else None,
         )
 
+    def prune_expired_state_meta(self, *, now: float) -> dict[str, int]:
+        from .expiry import prune
+
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            return prune(staged, now)
+
     def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *, criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False, media_root: str) -> PruneResult:
         if criteria.include_open:
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")

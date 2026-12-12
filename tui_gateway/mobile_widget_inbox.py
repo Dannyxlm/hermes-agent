@@ -10,6 +10,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from threading import Lock
 
+from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+from persistence_assembly import mobile_reads, open_persistence_reader
+
 from .inbox_summaries import page_attention, summary_scope
 
 
@@ -73,45 +76,6 @@ def _cursor_offset(cursor, grant, revision, epoch):
     return value["offset"]
 
 
-def _signature(db):
-    from persistence.sqlite.conversation._store.sessions import _session_filter_where
-    from persistence.sqlite.conversation._store.sql_common import _SQL_IN_WINDOW, _sql_json_extract
-
-    clauses, params = _session_filter_where(exclude_children=True)
-    clauses.append("s.hidden = 0")
-    # Metadata and indexed timestamp/reply-head seeks, never previews or reply grouping.
-    # Include linked segments (even hidden ones) because reply/local-lineage
-    # projection can depend on them. UNION also bounds malformed cycles.
-    rows = db._read_all(f"""
-        WITH RECURSIVE members(id) AS (
-            SELECT s.id FROM sessions s WHERE {' AND '.join(clauses)}
-            UNION
-            SELECT s.id FROM sessions s JOIN members m ON s.parent_session_id = m.id
-            WHERE {_sql_json_extract('s.model_config', '$._delegate_from')} IS NULL
-              AND COALESCE(s.source, '') != 'tool'
-            UNION
-            SELECT s.parent_session_id FROM sessions s JOIN members m ON s.id = m.id
-            WHERE s.parent_session_id IS NOT NULL
-        )
-        SELECT s.id, s.parent_session_id, s.source, s.session_key, s.user_id,
-               s.model_config, s.started_at, s.ended_at, s.end_reason, s.title,
-               s.archived, s.hidden, s.last_read_at, s.last_activity_at,
-               s.message_count, s.transcript_revision,
-               (SELECT MAX(m.timestamp) FROM messages m INDEXED BY idx_messages_session
-                WHERE m.session_id = s.id AND m.timestamp {_SQL_IN_WINDOW}),
-               reply.id, reply.timestamp
-        FROM sessions s JOIN members m ON m.id = s.id
-        LEFT JOIN messages reply ON reply.id = (
-            SELECT r.id FROM messages r WHERE r.session_id = s.id AND r.role = 'assistant'
-              AND (r.active = 1 OR r.compacted = 1)
-              AND COALESCE(r.finish_reason, '') != 'tool_calls'
-              AND length(trim(COALESCE(r.content, ''), char(9)||char(10)||char(13)||' ')) > 0
-            ORDER BY r.id DESC LIMIT 1)
-        ORDER BY s.id
-    """, params)
-    return tuple(tuple(row) for row in rows)
-
-
 def _replies(rows, signature):
     latest = {r[0]: (r[-2], r[-1]) for r in signature if r[-2] is not None}
     result = {}
@@ -154,15 +118,14 @@ def _retained(home, revision):
 
 
 def _projection(db, home):
-    from persistence.sqlite.conversation._store.sessions import list_sessions_rich
-
     with _PROJECTION_LOCK:
         stamp = _store_stamp(home)
         cut = _PROJECTIONS.get(home)
-        signature = cut.signature if cut is not None and stamp is not None and cut.stamp == stamp else _signature(db)
+        signature = cut.signature if cut is not None and stamp is not None and cut.stamp == stamp else mobile_reads(db).widget_signature()
         if cut is None or cut.signature != signature:
-            rows = list_sessions_rich(db, limit=-1, compact_rows=True,
-                order_by_last_active=True, include_pinned=False)
+            rows = db.sessions.listing_rows(
+                SessionQuery(order=SessionOrder.LAST_ACTIVE), SessionWindow(limit=None), compact_rows=True,
+            )
             cut = _Projection(signature, rows, _replies(rows, signature))
         attention = page_attention(cut.rows, home)
         if cut.items is None or cut.attention != attention:
@@ -195,7 +158,6 @@ def _items(rows, replies, attention):
 
 
 def inbox_snapshot(store, token, cursor=None):
-    from persistence.sqlite._holder import StoreHolder
     from . import server
     grant = store.widget_inbox_grant(token)
     home = profile_home(grant['profile'])
@@ -210,11 +172,7 @@ def inbox_snapshot(store, token, cursor=None):
         items, revision = _retained(home, value['revision'])
     else:
         with server._session_profile_runtime_scope({"profile_home": str(home)}, hydrate_secrets=False):
-            with StoreHolder(path, read_only=True) as db:
-                # This private read-only holder has one connection. Release its lock
-                # before nested store reads, but keep the transaction until close.
-                with db._read_ctx() as conn:
-                    conn.execute("BEGIN")
+            with open_persistence_reader(path) as db, mobile_reads(db).widget_snapshot():
                 items, revision = _projection(db, home)
     if summary_scope(grant['profile']).get('pending_epoch') != epoch:
         raise WidgetInboxChanged("Inbox changed while reading")

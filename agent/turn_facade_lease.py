@@ -14,10 +14,11 @@ import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TypedDict
 
 from agent.agent_init_session import agent_interface
 from persistence.core.errors import STORE_FAILURES
+from persistence.core.identity import SessionId
 from process_identity import holder_namespace_token
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -345,6 +346,14 @@ def _durable_session_exists(db, store, session_id: str) -> Optional[bool]:
         return None
 
 
+class _LeaseWait(TypedDict):
+    ttl_seconds: float
+    wait_seconds: float
+    on_wait: Callable[[float], None]
+    on_contended: Callable[[], None]
+    should_abort: Callable[[], bool]
+
+
 def admit_durable_turn_lease(
     agent, *, session_id: str, relay_turn_id: str, task_context: dict[str, Any],
     conversation_history: Optional[list[dict[str, Any]]],
@@ -396,7 +405,7 @@ def admit_durable_turn_lease(
         )
 
     authority_floor = time.time()  # every acquisition attempt stamps its expiry after this instant
-    wait = dict(
+    wait = _LeaseWait(
         ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
         on_wait=_on_wait, on_contended=_on_contended,
         should_abort=lambda: getattr(agent, "_interrupt_requested", False),
@@ -411,7 +420,7 @@ def admit_durable_turn_lease(
     elif store is not None:
         from persistence.authority.coordination import acquire_turn_lease_waiting
 
-        acquired = acquire_turn_lease_waiting(store.coordination, session_id=session_id, holder=holder, **wait)
+        acquired = acquire_turn_lease_waiting(store.coordination, session_id=SessionId(session_id), holder=holder, **wait)
     else:
         acquired = db.acquire_session_turn_lease(session_id, holder, **wait)
     if not acquired:
@@ -475,17 +484,11 @@ def admit_durable_turn_lease(
             if store is not None:
                 from persistence.conversation.messages import ConversationRequest
 
-                exclude_uid = replay_options.get("exclude_message_uid")
-                if exclude_uid:
-                    # The interface has not yet grown the staged-UID filter; the SQLite
-                    # reader must apply it before its normal replay policy merges rows.
-                    from persistence.sqlite.conversation._store.messages import get_messages_as_conversation
-                    reloaded = get_messages_as_conversation(
-                        store._bound_store().holder(), agent.session_id,
-                        repair_alternation=True, include_row_ids=True, exclude_message_uid=exclude_uid)
-                else:
-                    reloaded = [m.as_openai_message() for m in store.messages.read_conversation(
-                        agent.session_id, ConversationRequest(repair_alternation=True, include_row_ids=True))]
+                request = ConversationRequest(
+                    repair_alternation=True, include_row_ids=True,
+                    exclude_message_uid=replay_options.get("exclude_message_uid"),
+                )
+                reloaded = [m.as_openai_message() for m in store.messages.read_conversation(agent.session_id, request)]
             else:
                 reloaded = db.get_messages_as_conversation(
                     agent.session_id, repair_alternation=True, include_row_ids=True, **replay_options)
@@ -552,9 +555,8 @@ def _lease_not_acquired_result(agent, session_id: str, conversation_history, *, 
     if getattr(agent, "_interrupt_requested", False):
         logger.info("session turn lease wait aborted by interrupt: %s", session_id)
         hard_event = getattr(agent, "_hard_interrupt_requested", None)
-        hard_interrupted = bool(
-            callable(getattr(hard_event, "is_set", None)) and hard_event.is_set()
-        )
+        is_set = getattr(hard_event, "is_set", None)
+        hard_interrupted = bool(callable(is_set) and is_set())
         result = {
             "final_response": (
                 "Stopped waiting for another Hermes process on this session. "

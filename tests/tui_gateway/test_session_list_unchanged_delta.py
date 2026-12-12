@@ -7,7 +7,7 @@ import pytest
 
 from hermes_cli import web_server_sessions
 from hermes_cli.web_routers import sessions
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tests.tui_gateway.test_inbox_summaries import inbox  # fixture
 from tests.tui_gateway.test_methods_mobile import mobile_home  # fixture
 from tests.tui_gateway.test_session_change_cursor import PHONE_EXCLUDES

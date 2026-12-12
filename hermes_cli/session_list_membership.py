@@ -5,10 +5,8 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite.conversation._store.compression import _CHAIN_CAP, _CHAIN_STEP_SQL
-from persistence.sqlite.conversation._store.launches import thread_parents
-from persistence.sqlite.conversation._store.sessions import _own_profile_name
+from persistence import PersistenceError, StoreUnavailable
+from persistence_assembly import open_persistence_reader
 
 
 def requested_ids(raw):
@@ -28,45 +26,19 @@ def requested_ids(raw):
     return list(dict.fromkeys(ids))
 
 
-def trusted_thread_parents(db, ids):
-    """Only self or SELECTED compression ancestors can supply launch evidence.
-
-    Never project forward: a malformed descendant binding must not relabel its human
-    ancestor. The selected-step predicate also rejects ordinary branch/reset children
-    and unselected siblings. Cycles and depth-capped walks provide no evidence.
-    """
-    if not ids:
-        return {}
-    step = _CHAIN_STEP_SQL.replace('parent.id = ?', 'parent.id = p.id')
-    rows = db._read_all(f"""
-        WITH RECURSIVE ancestors(key,id,depth,seen,cycle) AS (
-            SELECT requested.value,s.id,0,'/' || hex(s.id) || '/',0
-            FROM json_each(?) requested CROSS JOIN sessions s ON s.id=requested.value
-            UNION ALL
-            SELECT a.key,p.id,a.depth+1,a.seen || hex(p.id) || '/',
-                instr(a.seen,'/' || hex(p.id) || '/')>0
-            FROM ancestors a CROSS JOIN sessions s ON s.id=a.id
-            JOIN sessions p ON p.id=s.parent_session_id
-            WHERE a.depth < ? AND NOT a.cycle AND s.id=({step})
-        )
-        SELECT key,id FROM ancestors
-        WHERE key NOT IN (SELECT key FROM ancestors WHERE cycle OR depth>=?)
-    """, (json.dumps(ids), _CHAIN_CAP, _CHAIN_CAP))
-    lineages = {}
-    for row in rows:
-        lineages.setdefault(row['key'], []).append(row['id'])
-    return thread_parents(db, _own_profile_name(db) or 'default', lineages)
-
-
 def read_membership(db_path, ids):
-    """Strict mode=ro: unlike general browse reads, never reconcile schema drift."""
+    """Read exact membership without creating or repairing a store."""
     from hermes_cli.web_routers._common import corrupt_store_as_status
 
-    with corrupt_store_as_status(db_path):
-        try:
-            with StoreHolder(Path(db_path), read_only=True) as db:
-                parents = trusted_thread_parents(db, ids)
-                return {'profile': _own_profile_name(db) or 'default',
-                        'thread_session_ids': [sid for sid in ids if sid in parents]}
-        except sqlite3.OperationalError as exc:
-            raise HTTPException(status_code=503, detail='Session store unavailable; membership is unknown') from exc
+    try:
+        with corrupt_store_as_status(db_path), open_persistence_reader(Path(db_path)) as store:
+            parents = store.lineage.thread_parents(ids)
+            return {"profile": store.sessions.store_owner() or "default",
+                    "thread_session_ids": [sid for sid in ids if sid in parents]}
+    except StoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Session store unavailable") from exc
+    except PersistenceError as exc:
+        # A read-only projection can encounter an older or incomplete schema.
+        if not isinstance(exc.__cause__, sqlite3.OperationalError):
+            raise
+        raise HTTPException(status_code=503, detail="Session store unavailable; membership is unknown") from exc

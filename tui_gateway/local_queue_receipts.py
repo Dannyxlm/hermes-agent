@@ -7,28 +7,19 @@ created here: doing so would retire the canonical gateway sharing this database.
 """
 from __future__ import annotations
 
-import json
 import os
 import uuid
 from contextlib import contextmanager
 
-from persistence.sqlite._backend import SQLiteStore
-from persistence.sqlite._state.common import LEGACY_QUEUE_RECEIPT_PREFIX as _PREFIX
-from persistence.sqlite.conversation._store.compression import get_compression_lineage
 from tui_gateway.store_handles import borrow_persistence
 
 
 @contextmanager
-def _receipt_holder(db):
+def _queue_runtime(db):
     with borrow_persistence(db) as persistence:
-        store = persistence._bound_store() if persistence is not None else None
-        if not isinstance(store, SQLiteStore):
-            raise RuntimeError("local queue receipts require SQLite session storage")
-        yield store.holder()
-
-
-def _key(receipt):
-    return _PREFIX + receipt['session_id'] + ':' + receipt['input_id']
+        if persistence is None:
+            raise RuntimeError("local queue receipts require session storage")
+        yield persistence.runtime
 
 
 def accept(db, session, envelope):
@@ -39,10 +30,8 @@ def accept(db, session, envelope):
                'session_id': existing['session_id'] if existing else session['session_key'],
                'runtime_id': session.setdefault('_queue_owner', uuid.uuid4().hex),
                'status': 'queued', 'outcome': None, 'user': envelope['text'], **_writer_identity()}
-    with _receipt_holder(db) as holder:
-        holder._execute_write(lambda conn: conn.execute(
-            'INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-            (_key(receipt), json.dumps(receipt))))
+    with _queue_runtime(db) as runtime:
+        runtime.accept_local_receipt(receipt)
     envelope['_queue_receipt'] = receipt
     return receipt
 
@@ -54,14 +43,8 @@ def disposition(db, envelope, outcome):
         return
     status = {'dispatched': 'transferred', 'unknown': 'unknown'}.get(outcome, 'terminal')
     updated = {**receipt, 'status': status, 'outcome': None if outcome == 'unknown' else outcome}
-    def write(conn):
-        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (_key(receipt),)).fetchone()
-        if row is not None and (stored := json.loads(row['value']))['status'] == 'terminal':
-            return stored  # A lost dispatch acknowledgement cannot undo an already committed completion.
-        conn.execute('UPDATE state_meta SET value=? WHERE key=?', (json.dumps(updated), _key(receipt)))
-        return updated
-    with _receipt_holder(db) as holder:
-        envelope['_queue_receipt'] = holder._execute_write(write)
+    with _queue_runtime(db) as runtime:
+        envelope['_queue_receipt'] = runtime.settle_local_receipt(updated)
 
 
 def snapshot(db, session_id, live_sessions):
@@ -70,34 +53,18 @@ def snapshot(db, session_id, live_sessions):
     A same-process detached runtime is still an owner; a new window with the same stored
     session id cannot inherit an old promise. A foreign writer must be provably dead.
     """
-    def read(conn):
-        from tui_gateway.turn_marker import marker_writer_state
-        out = []
-        placeholders = ','.join('?' for _ in lineage)
-        rows = conn.execute(f'SELECT key,value FROM state_meta WHERE key LIKE ? '
-                            f'AND json_extract(value,\'$.session_id\') IN ({placeholders})',
-                            (_PREFIX + '%', *lineage)).fetchall()
-        for stored in rows:
-            receipt = json.loads(stored['value'])
-            runtime = next((r for r in list(live_sessions.values())
-                            if r.get('_queue_owner') == receipt['runtime_id'] and not r.get('_finalized')), None)
-            lost = runtime is None and (receipt.get('writer_pid') == os.getpid()
-                                       or marker_writer_state(receipt) == 'dead')
+    from tui_gateway.turn_marker import marker_writer_state
 
-            unresolved = runtime is not None and receipt['input_id'] in runtime.get('_unsettled_local_queue', {})
-            if unresolved and receipt['status'] not in {'terminal', 'unknown'}:
-                receipt.update(status='unknown', outcome=None, reason='terminal_receipt_unsaved')
-            elif receipt['status'] == 'queued' and lost:
-                receipt.update(status='terminal', outcome='cancelled', reason='backend_restart')
-                conn.execute('UPDATE state_meta SET value=? WHERE key=?', (json.dumps(receipt), stored['key']))
-            elif receipt['status'] == 'transferred' and lost:
-                # The queue handed off to a local turn. Without its terminal receipt we cannot
-                # assert it completed, or cancel/replay possible side effects.
-                receipt.update(status='unknown', outcome=None, reason='backend_restart_after_dispatch')
-                conn.execute('UPDATE state_meta SET value=? WHERE key=?', (json.dumps(receipt), stored['key']))
-            out.append({k: v for k, v in receipt.items()
-                        if k not in ('runtime_id', 'writer_pid', 'writer_start_time')})
-        return out
-    with _receipt_holder(db) as holder:
-        lineage = get_compression_lineage(holder, session_id) or [session_id]
-        return holder._execute_write(read)
+    def classify(receipt):
+        runtime = next((r for r in list(live_sessions.values())
+                        if r.get('_queue_owner') == receipt['runtime_id'] and not r.get('_finalized')), None)
+        if runtime is not None:
+            return "unsettled" if receipt['input_id'] in runtime.get('_unsettled_local_queue', {}) else "live"
+        if receipt.get('writer_pid') == os.getpid() or marker_writer_state(receipt) == 'dead':
+            return "lost"
+        return "live"
+
+    with _queue_runtime(db) as runtime:
+        receipts = runtime.reconcile_local_receipts(session_id, classify)
+    return [{k: v for k, v in receipt.items() if k not in ('runtime_id', 'writer_pid', 'writer_start_time')}
+            for receipt in receipts]

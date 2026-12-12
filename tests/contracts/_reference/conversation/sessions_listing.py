@@ -331,10 +331,67 @@ class SessionListingMixin:
         compact_rows: bool = False,
         include_preview: bool = True,
     ) -> tuple[SessionListEntry, ...]:
+        return self._list_selected(query, window, compact_rows=compact_rows, include_preview=include_preview)
+
+    def listing_rows(
+        self, query: SessionQuery, window: SessionWindow, *, compact_rows: bool = False,
+        include_preview: bool = True, exclude_threads: bool = False, selection_only: bool = False,
+        root_ids: Optional[Sequence[SessionId]] = None,
+    ) -> list[dict[str, Any]]:
+        entries = self._list_selected(
+            query, window, compact_rows=compact_rows or selection_only, include_preview=include_preview and not selection_only,
+            exclude_threads=exclude_threads, root_ids=root_ids,
+        )
+        rows = [entry.as_list_row() for entry in entries]
+        if not selection_only:
+            return rows
+        keys = {"id", "started_at", "ended_at", "end_reason", "archived", "pinned", "last_active", "preview", "unread",
+                "_lineage_root_id", "_lineage_ids", "continuation_kind"}
+        return [{key: value for key, value in row.items() if key in keys} for row in rows]
+
+    def hydrate_listing(self, selected: Sequence[Mapping[str, Any]], *, compact_rows: bool) -> list[dict[str, Any]]:
+        scope = self._backend.scope
+        table = self._table(scope)
+        result = []
+        for selection in selected:
+            root = selection.get("_lineage_root_id") or selection["id"]
+            if root not in table:
+                continue
+            row = self._entry(scope, table, table[root], project=True, compact=compact_rows).as_list_row()
+            if "_lineage_ids" in selection:
+                row["_lineage_ids"] = list(selection["_lineage_ids"])
+            result.append(row)
+        return result
+
+    def listing_counts(self, query: SessionCountQuery, *, exclude_threads: bool = False) -> tuple[int, int]:
+        from .launches import thread_origins
+
+        hidden = thread_origins(self._backend) if exclude_threads else {}
+        all_rows = self._counted(self._backend.scope, dataclasses.replace(query, include_archived=True, archived_only=False))
+        rows = [row for row in all_rows if row["session_id"] not in hidden]
+        archived = sum(bool(row["archived"]) for row in rows)
+        return (archived if query.archived_only else len(rows) if query.include_archived else len(rows) - archived), archived
+
+    def _list_selected(
+        self,
+        query: SessionQuery,
+        window: SessionWindow = SessionWindow(limit=20),
+        *,
+        compact_rows: bool = False,
+        include_preview: bool = True,
+        exclude_threads: bool = False,
+        root_ids: Optional[Sequence[SessionId]] = None,
+    ) -> tuple[SessionListEntry, ...]:
         scope = self._backend.scope
         table = self._table(scope)
         exclude_children = not query.include_children
         superseded, heads = self._local_lineage_index(scope, table) if exclude_children else (set(), {})
+        if exclude_threads:
+            from .launches import thread_origins
+
+            superseded.update(thread_origins(self._backend))
+        if root_ids is not None:
+            superseded.update(set(table).difference(root_ids))
         # The archived-only view is the recovery surface, so it admits hidden rows.
         hidden_ok = query.include_hidden or query.archived_only
 

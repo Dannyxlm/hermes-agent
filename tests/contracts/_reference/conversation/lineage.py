@@ -22,7 +22,7 @@ from persistence.conversation.sessions import (
 )
 from persistence.core.identity import MessageId
 
-from ..backend import InMemoryBackend, register_repository
+from ..backend import InMemoryBackend, InMemoryStore, register_repository
 from .sessions import InMemorySessionRepository, blank_session_row, sync_lineage_markers
 from .sessions_listing import recency_key
 from .transcript_store import (
@@ -147,6 +147,40 @@ class InMemoryLineageRepository:
     def tip(self, session_id: SessionId) -> SessionId:
         walked = self.chain(session_id)
         return walked[-1] if walked else session_id
+
+    def thread_parents(
+        self, session_ids: Sequence[SessionId], *, include_continuations: bool = False,
+    ) -> Mapping[SessionId, SessionId]:
+        from .launches import thread_origins
+
+        if not isinstance(self._backend, InMemoryStore):
+            raise TypeError("Thread ancestry requires a profile-bound store")
+        scope = self._backend.scope
+        table = _sessions_table(self._backend, scope)
+        parents = thread_origins(self._backend)
+        result = {}
+        for sid in session_ids:
+            if sid not in table:
+                continue
+            chain = {sid}
+            if include_continuations:
+                chain.update(self.lineage(sid))
+            else:
+                current = sid
+                while True:
+                    parent = table[current]["parent_session_id"]
+                    if not parent or self._chain_step(scope, table, parent) != current:
+                        break
+                    if parent in chain or len(chain) >= 4096:
+                        chain.clear()
+                        break
+                    chain.add(parent)
+                    current = parent
+            for child, parent in parents.items():
+                if child in chain:
+                    result[sid] = SessionId(parent)
+                    break
+        return result
 
     def lineage(self, session_id: SessionId) -> tuple[SessionId, ...]:
         scope = self._backend.scope

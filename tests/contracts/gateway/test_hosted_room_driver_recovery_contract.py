@@ -264,6 +264,50 @@ def test_cancel_task_cancels_queued_and_deferred_work_directly(backend, scope_a)
     assert cancel(1, now=250.0)["status"] == "cancelled"
 
 
+@pytest.mark.parametrize("status", ["queued", "running", "indeterminate", "deferred"])
+def test_cancel_task_exact_fences_authority_attempt_and_replay(backend, scope_a, status):
+    store = backend.open(scope_a)
+    driver = store.hosted_room_driver
+    identity = _identity()
+    if status in {"queued", "running"}:
+        _running(store)
+        if status == "queued":
+            _admit(store, 2)
+            identity = _identity(2)
+    else:
+        lease = _indeterminate(store)
+        if status == "deferred":
+            driver.defer_indeterminate_task(identity, lease, placement="profile", expected_execution_generation=1,
+                                            expected_cancel_generation=0, reason="peer-unreachable", now=210.0)
+    query = dict(placement="profile", cancel_id="stop", expected_execution_generation=0 if status == "queued" else 1,
+                 expected_cancel_generation=0, expected_authority_gateway_id="gw", expected_authority_epoch=1, now=220.0)
+
+    def cancel(**changes):
+        return driver.cancel_task_exact(identity, **{**query, **changes})
+
+    if status == "deferred":
+        with pytest.raises(StaleTaskError, match="deferred task needs member Stop confirmation"):
+            cancel()
+        query["deferred_confirmed"] = True
+    with pytest.raises(StaleTaskError, match="task cancellation generation changed"):
+        cancel(expected_cancel_generation=1)
+    assert driver.get_task(identity, placement="profile")["status"] == status
+    stopped = cancel()
+    direct = status in {"queued", "deferred"}
+    assert _fields(stopped, "status", "terminal_at", "updated_at", "cancel_id", "cancel_generation", "idempotent") == {
+        "status": "cancelled" if direct else "stopping", "terminal_at": 220.0 if direct else None,
+        "updated_at": 220.0, "cancel_id": "stop", "cancel_generation": 1, "idempotent": False}
+    assert cancel(now=230.0) == {**stopped, "idempotent": True}
+    with pytest.raises(StaleLeaseError, match="hosted room authority changed"):
+        cancel(expected_authority_epoch=2)
+    with pytest.raises(StaleTaskError, match="task execution generation changed"):
+        cancel(expected_execution_generation=2)
+    with pytest.raises(StaleTaskError, match="task cancellation generation changed"):
+        cancel(cancel_id="different")
+    with pytest.raises(InvalidTaskTransitionError, match="cannot request exact stop"):
+        cancel(expected_cancel_generation=1)
+
+
 def test_begin_task_cancel_records_a_stop_intent_for_running_and_indeterminate_work(backend, scope_a):
     store = backend.open(scope_a)
     lease = _indeterminate(store)

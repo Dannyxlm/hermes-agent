@@ -282,7 +282,7 @@ def create_execution(
         record = _fetch(conn, execution_id)
     if job is _JOB_UNSET:
         from cron.jobs import get_job
-        from hermes_state_optional_launch import optional_launch
+        from persistence.core.launches import optional_launch
         job = None
         with optional_launch("cron.execution.snapshot"):
             job = get_job(job_id)

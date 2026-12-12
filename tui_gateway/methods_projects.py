@@ -10,6 +10,7 @@ import os
 import threading
 
 from .method_ctx import HandlerRegistry, bind_module
+from .store_handles import _is_handle
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -411,29 +412,23 @@ def _project_tree_inputs(
     the distinct-cwd scan + git probes) on that per-turn path."""
     # compact_rows: selecting the system-prompt blob only to drop it costs tens of MB of reads.
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
-    from persistence.sqlite._backend import SQLiteStore
-    from persistence.sqlite.conversation._store.sessions import list_sessions_rich
-    from persistence_assembly import Persistence
-
-    store = persistence._bound_store() if isinstance(persistence, Persistence) else None
-    if isinstance(store, SQLiteStore):
-        # Fork thread provenance is stored in SQLite; filter it before LIMIT, not at render time.
-        sessions = list_sessions_rich(
-            store.holder(), limit=-1 if session_limit is None else session_limit, order_by_last_active=True,
-            min_message_count=1, include_children=False, exclude_sources=_PROJECT_TREE_EXCLUDED_SOURCES,
-            include_archived=False, compact_rows=True, exclude_threads=True,
-            include_pinned=include_pinned, include_preview=include_preview)
-        # The SQLite listing annotates only rows with a lineage. Match the sidebar's
-        # nullable shape without discarding compression or local-reset annotations.
+    query = SessionQuery(
+        order=SessionOrder.LAST_ACTIVE, min_message_count=1, include_children=False,
+        exclude_sources=tuple(_PROJECT_TREE_EXCLUDED_SOURCES), include_archived=False, include_pinned=include_pinned,
+    )
+    window = SessionWindow(limit=session_limit)
+    if _is_handle(persistence) and hasattr(persistence.sessions, "listing_rows"):
+        # Filter thread provenance before LIMIT and keep compression and reset markers.
+        sessions = persistence.sessions.listing_rows(
+            query, window, compact_rows=True, exclude_threads=True, include_preview=include_preview)
         for row in sessions:
             row.setdefault("_lineage_root_id", None)
             row.setdefault("_lineage_ids", None)
+            # Raw store flags can be integers. Match the JSON booleans in _project_tree_row.
+            row["pinned"] = bool(row.get("pinned"))
+            row["archived"] = bool(row.get("archived"))
     else:
-        rows = persistence.sessions.list_sessions(
-            SessionQuery(order=SessionOrder.LAST_ACTIVE, min_message_count=1, include_children=False,
-                         exclude_sources=tuple(_PROJECT_TREE_EXCLUDED_SOURCES), include_archived=False,
-                         include_pinned=include_pinned),
-            SessionWindow(limit=session_limit, offset=0), compact_rows=True, include_preview=include_preview)
+        rows = persistence.sessions.list_sessions(query, window, compact_rows=True, include_preview=include_preview)
         sessions = [_project_tree_row(row) for row in rows]
     # Parallel-warm the git cache so build_tree's resolver doesn't cold-probe each cwd in turn.
     git_probe.warm_roots(s["cwd"] for s in sessions if s.get("cwd"))

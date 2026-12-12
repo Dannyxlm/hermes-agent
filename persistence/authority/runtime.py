@@ -8,7 +8,7 @@ Owner checks arrive as data: ``live_guard`` is the gateway's runtime-coordinatio
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
@@ -601,6 +601,20 @@ class SessionRuntimeRepository(Protocol):
 
     # Writes
 
+    def accept_local_receipt(self, receipt: dict[str, Any]) -> None:
+        """Persist a local queue obligation before its admission is acknowledged."""
+        ...
+
+    def settle_local_receipt(self, updated: dict[str, Any]) -> dict[str, Any]:
+        """Record its disposition, keeping a terminal outcome if already committed."""
+        ...
+
+    def reconcile_local_receipts(
+        self, session_id: str, classify: Callable[[dict[str, Any]], Literal["live", "lost", "unsettled"]],
+    ) -> list[dict[str, Any]]:
+        """Read the compression family's receipts and resolve lost owners in one write."""
+        ...
+
     def begin_epoch(self, *, instance_id: str) -> int:
         """Advance the store's authority epoch (1 on first acquisition), record ``instance_id`` as holder, return it. The bump is a takeover and an owner captures the epoch once at boot, so the caller must own the profile: while another process holds the profile's gateway ownership the bump raises ``AuthorityRefusal('ownership_conflict', field='runtime_epoch')`` and the epoch is unchanged; a reservation this process holds is granted. A store with no profile directory (the reference backend) has no owner to fence out and never refuses."""
         ...
@@ -700,6 +714,11 @@ class SessionRuntimeRepository(Protocol):
 
     def viewer_closes(self) -> list[tuple[str, str]]:
         """``(session_id, record)`` of every stored close."""
+        ...
+
+    def blocking_ledger_entry(self, session_key: str) -> tuple[str | None, str | None]:
+        """One read of the blocking status and optional admission id. Unknown work outranks
+        started/running, then registered, then queued. Admissions win ties in sequence order."""
         ...
 
     def pending_ledger_status(self, session_key: str) -> str | None:

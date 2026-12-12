@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from persistence_assembly import mobile_activity
+
 
 class ProjectionUnavailable(RuntimeError):
     pass
@@ -57,7 +59,7 @@ def profile_homes(names):
 
 @contextmanager
 def _read_store(path):
-    from persistence.sqlite._state.holders import read_only_db_uri
+    from sqlite_support import read_only_db_uri
     conn = sqlite3.connect(read_only_db_uri(path), uri=True, timeout=0.2)
     deadline = time.monotonic() + 2
     conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
@@ -97,14 +99,6 @@ def _ordinary_chat(row):
     return isinstance(config, dict) and not config.get("_delegate_from") and row["title"] != "Bot Chat"
 
 
-def _canonical_lineage(conn, stored_id):
-    return conn.execute("""WITH RECURSIVE ancestors(id,parent_session_id,title) AS (
-        SELECT id,parent_session_id,title FROM sessions WHERE id=?
-        UNION SELECT s.id,s.parent_session_id,s.title FROM sessions s
-        JOIN ancestors a ON s.id=a.parent_session_id)
-        SELECT 1 FROM ancestors WHERE title='Bot Chat' LIMIT 1""", (stored_id,)).fetchone() is not None
-
-
 def _session_activity(home, profile, runtimes):
     current = None
     last = None
@@ -115,29 +109,20 @@ def _session_activity(home, profile, runtimes):
                        "started_at": _epoch(runtimes[0].get("turn_started_at")), "open_chat": None}
         return last, current
     from tui_gateway.mobile_session_scope import UNLISTED_SOURCES
-    from persistence.sqlite._schema_ddl import _sql_json_extract
     hidden = tuple(sorted(UNLISTED_SOURCES | {"unknown"}))
     with _read_store(path) as conn:
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-        hidden_filter = " AND hidden=0" if "hidden" in columns else ""
-        hidden_column = "hidden" if "hidden" in columns else "0 AS hidden"
-        row = conn.execute(f"""WITH RECURSIVE bots(id) AS (
-            SELECT id FROM sessions WHERE title='Bot Chat'
-            UNION SELECT s.id FROM sessions s JOIN bots b ON s.parent_session_id=b.id)
-            SELECT MAX(COALESCE(last_activity_at,started_at)) AS stamp FROM sessions
-            WHERE archived=0{hidden_filter} AND lower(trim(COALESCE(source,''))) NOT IN ({','.join('?' for _ in hidden)})
-            AND COALESCE({_sql_json_extract('model_config', '$._delegate_from')}, '') = ''
-            AND id NOT IN (SELECT id FROM bots)""", hidden).fetchone()
-        last = _epoch(row["stamp"])
+        activity = mobile_activity(conn)
+        last = _epoch(activity.last_chat_activity(hidden))
         for runtime in runtimes:
-            row = conn.execute(f"SELECT id,title,source,archived,model_config,{hidden_column} FROM sessions WHERE id=?",
-                               (runtime.get("session_key"),)).fetchone()
-            ordinary = _ordinary_chat(row) and not _canonical_lineage(conn, row["id"])
+            row = activity.session_summary(runtime.get("session_key"))
+            open_chat = None
+            if row is not None and _ordinary_chat(row) and not activity.in_bot_lineage(row["id"]):
+                open_chat = {"profile": profile, "stored_session_id": row["id"]}
             title = (row["title"] or "").strip() if row is not None else ""
             current = {"kind": "session", "title": title[:160] or None, "work_label": None,
                        "started_at": _epoch(runtime.get("turn_started_at")),
-                       "open_chat": {"profile": profile, "stored_session_id": row["id"]} if ordinary else None}
-            if ordinary:
+                       "open_chat": open_chat}
+            if open_chat is not None:
                 break
     return last, current
 

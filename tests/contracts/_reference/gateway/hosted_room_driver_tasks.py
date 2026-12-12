@@ -341,6 +341,38 @@ class DriverTaskMixin:
         changes = {"status": "cancelled", "cancel_generation": expected_cancel_generation + 1, "cancel_id": cancel_id, "terminal_at": now, "updated_at": now}
         return self._transition(placement, identity, now=now, replay=_cancel_replay(cancel_id), guard=guard, fence=fence, changes=changes, stale="task changed during cancellation")
 
+    def cancel_task_exact(
+        self, identity: HostedTaskIdentity, *, placement: HostedPlacement, cancel_id: str,
+        expected_execution_generation: int, expected_cancel_generation: int,
+        expected_authority_gateway_id: str, expected_authority_epoch: int,
+        deferred_confirmed: bool = False, now: float | None = None,
+    ) -> Mapping[str, JsonValue]:
+        now = rules.clock(now)
+        with write_tables(self._store, placement) as tables:
+            require_room_authority(tables, identity.room_id, expected_authority_gateway_id, expected_authority_epoch)
+            row = load_task(tables, identity)
+            assert row is not None
+            if int(row["execution_generation"]) != expected_execution_generation:
+                raise StaleTaskError("task execution generation changed")
+            status = row["status"]
+            generation = int(row["cancel_generation"])
+            if (status in {"cancelled", "stopping"} and row["cancel_id"] == cancel_id
+                    and generation == expected_cancel_generation + 1):
+                return task_view(row, idempotent=True)
+            if generation != expected_cancel_generation:
+                raise StaleTaskError("task cancellation generation changed")
+            if status not in {"queued", "deferred", "running", "indeterminate"}:
+                raise InvalidTaskTransitionError(f"cannot request exact stop in state '{status}'")
+            if status == "deferred" and not deferred_confirmed:
+                raise StaleTaskError("deferred task needs member Stop confirmation")
+            row.update(cancel_id=cancel_id, cancel_generation=generation + 1, updated_at=now)
+            if status in {"queued", "deferred"}:
+                row.update(status="cancelled", terminal_at=now)
+            else:
+                row.update(status="stopping")
+            capture_transition_locked(tables, identity.room_id)
+            return task_view(row)
+
     def begin_task_cancel(self, identity: HostedTaskIdentity, *, placement: HostedPlacement, cancel_id: str, expected_cancel_generation: int, now: float | None = None) -> Mapping[str, JsonValue]:
         now = rules.clock(now)
 

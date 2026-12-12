@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import atexit
-import sqlite3
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state.common import stat_db_file_identity
+from typing import Any, Sequence
+
+from sqlite_support import stat_db_file_identity
 
 _HISTORY_CACHE_TTL_S = 15.0
 
@@ -78,15 +78,12 @@ class HistoryPageCache:
             if stat_db_file_identity(path) != entry.identity:
                 del self._databases[path]
 
-    def lookup(self, db: StoreHolder, conn: sqlite3.Connection, key: tuple):
+    def lookup(self, path: Path, identity: tuple[int, int] | None, key: tuple):
         """Return a publication token and cached rows for the borrowed connection."""
-        if conn.in_transaction:
-            return None, None
-        path = Path(db.db_path).resolve()
+        path = Path(path).resolve()
         now = time.monotonic()
         with self._lock:
-            identity = stat_db_file_identity(path)
-            if identity is None or identity != db._db_file_identity:
+            if identity is None or identity != stat_db_file_identity(path):
                 return None, None
             revision = self._effective_revision(path)
             entry = self._databases.pop(path, None)
@@ -108,7 +105,7 @@ class HistoryPageCache:
                 entry.size -= size
             return (path, entry, revision), None
 
-    def publish(self, token, key: tuple, rows: list[sqlite3.Row]) -> None:
+    def publish(self, token, key: tuple, rows: Sequence[Sequence[Any]]) -> None:
         if token is None or self._ttl_s <= 0:
             return
         path, entry, revision = token

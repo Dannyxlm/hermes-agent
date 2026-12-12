@@ -73,15 +73,8 @@ def queue_usage(agent: Any, session_id: Any = None, source: Optional[str] = None
     tokens = TokenCounts(**{key: counts.pop(key, 0) for key in (
         "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")})
     route = {key: counts.pop(key, None) for key in ("model", "billing_provider", "billing_base_url", "billing_mode")}
-    delta = UsageDelta(tokens=tokens, route=BillingRoute(**route) if route["model"] else None, source=source, **counts)
-    if turn_id is not None:
-        # The portable UsageDelta does not yet carry the fork's event identity.
-        # Enqueue through the same SQLite writer and retry queue, not a second handle.
-        from persistence.sqlite.conversation.usage import SQLiteUsageRepository, _delta_kwargs
-        usage_repo = store.usage
-        if isinstance(usage_repo, SQLiteUsageRepository):
-            usage_repo._store.holder().queue_token_counts(session_id, turn_id=turn_id, **_delta_kwargs(delta))
-            return
+    delta = UsageDelta(tokens=tokens, route=BillingRoute(**route) if route["model"] else None,
+                       source=source, turn_id=turn_id, **counts)
     store.usage.queue_usage(session_id, delta)
 
 

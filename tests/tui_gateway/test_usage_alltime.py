@@ -4,7 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.conversation.usage import TokenCounts
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session, seed_usage
 from tui_gateway import server
 
 
@@ -22,20 +25,19 @@ def result(**params):
 def seed(db, sid, *, model="claude-opus-5-5", provider="anthropic", started=1000,
          input_tokens=100, output_tokens=20, cache_read_tokens=50, cache_write_tokens=10,
          calls=2, parent=None, source="desktop", config=None):
-    db.create_session(sid, source, model=model, parent_session_id=parent, model_config=config)
-    db._conn.execute("""UPDATE sessions SET started_at=?, billing_provider=?, input_tokens=?,
+    seed_session(db, sid, source, model=model, parent_session_id=parent, model_config=config)
+    raw_holder(db)._execute_write(lambda conn: conn.execute("""UPDATE sessions SET started_at=?, billing_provider=?, input_tokens=?,
         output_tokens=?, cache_read_tokens=?, cache_write_tokens=?, reasoning_tokens=5,
         api_call_count=?, title=? WHERE id=?""",
         (started, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-         calls, "Fictional " + sid, sid))
-    db._conn.commit()
+         calls, "Fictional " + sid, sid)))
 
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_hermes_home", tmp_path)
     monkeypatch.setattr(server, "_current_profile_name", lambda: "default")
-    with SessionDB(db_path=tmp_path / "state.db") as db:
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
         yield db
 
 
@@ -43,8 +45,8 @@ def test_alltime_totals_breakdowns_and_provider_coverage(store):
     seed(store, "old", started=1000)
     seed(store, "new", model="gpt-5.3-codex", provider="openai-codex", started=2000,
          input_tokens=200, output_tokens=30, cache_read_tokens=60, cache_write_tokens=0)
-    store.update_token_counts("new", model="gpt-5.3-codex", billing_provider="openai-codex",
-                              input_tokens=10, api_call_count=1, turn_id="ledger")
+    seed_usage(store, "new", model="gpt-5.3-codex", billing_provider="openai-codex",
+               input_tokens=10, api_call_count=1, turn_id="ledger")
     value = result(timezone="America/Montreal")
     assert value["source"] == "session_totals"
     assert value["window"] == "all"
@@ -107,7 +109,7 @@ def test_alltime_limit_filter_and_unknown_price(store):
 
 def test_alltime_owning_chat_compression_delegate_and_branch(store):
     seed(store, "root", started=1000)
-    store.end_session("root", "compression")
+    store.sessions.end("root", "compression")
     seed(store, "tip", started=2000, parent="root")
     seed(store, "child", started=3000, parent="tip", source="subagent")
     seed(store, "metadata-child", started=4000, parent="tip", config={"_delegate_from": "tip"})
@@ -131,7 +133,7 @@ def test_alltime_empty_and_zero_counter_chats(store):
     assert empty["coverage_since"] is None
     assert empty["coverage"] == []
     assert empty["chat_count"] == 0
-    store.create_session("zero", "desktop")
+    seed_session(store, "zero", "desktop")
     zero = result()
     assert zero["chat_count"] == 0
     assert zero["top_chats"] == []
@@ -151,7 +153,7 @@ def test_alltime_profiles_and_admission(store, tmp_path, monkeypatch):
             return secondary
         raise ValueError("unknown fixture profile")
     monkeypatch.setattr(profiles, "get_profile_dir", profile_dir)
-    with SessionDB(db_path=secondary / "state.db") as db:
+    with open_persistence(profile_scope(home=secondary), eager=True) as db:
         seed(db, "same", input_tokens=800)
     assert result(profile="secondary")["totals"]["input_tokens"] == 800
     assert result()["totals"]["input_tokens"] == 100
@@ -164,9 +166,8 @@ def test_alltime_profiles_and_admission(store, tmp_path, monkeypatch):
 
 def test_alltime_no_ledger_messages_or_writes(store, monkeypatch):
     seed(store, "legacy")
-    store._conn.execute("DROP TABLE usage_events")
-    store._conn.execute("DROP TABLE state_meta")
-    store._conn.commit()
+    raw_holder(store)._execute_write(lambda conn: conn.execute("DROP TABLE usage_events"))
+    raw_holder(store)._execute_write(lambda conn: conn.execute("DROP TABLE state_meta"))
     connect = sqlite3.connect
     denied = {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
               sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX}
@@ -188,8 +189,8 @@ def test_alltime_no_ledger_messages_or_writes(store, monkeypatch):
 @pytest.mark.parametrize("window", ["today", "7d", "30d"])
 def test_existing_windows_keep_event_only_shape(store, window):
     seed(store, "legacy")
-    store.update_token_counts("legacy", model="claude-opus-5-5", billing_provider="anthropic",
-                              input_tokens=3, api_call_count=1, turn_id="one")
+    seed_usage(store, "legacy", model="claude-opus-5-5", billing_provider="anthropic",
+               input_tokens=3, api_call_count=1, turn_id="one")
     value = result(window=window)
     assert value["totals"]["input_tokens"] == 3
     assert value["totals"]["event_count"] == 1
@@ -274,14 +275,14 @@ def test_alltime_missing_store_does_not_create_it(tmp_path, monkeypatch):
 ])
 def test_alltime_and_events_share_metadata_ownership(store, config, end_reason, follow):
     seed(store, "root")
-    store.end_session("root", end_reason)
+    store.sessions.end("root", end_reason)
     seed(store, "child", parent="root", config=config if isinstance(config, dict) else None)
     if config == "malformed":
-        store._conn.execute("UPDATE sessions SET model_config='{' WHERE id='child'")
-        store._conn.commit()
+        raw_holder(store)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET model_config='{' WHERE id='child'"))
     for sid in ("root", "child"):
-        store.update_token_counts(sid, model="claude-opus-5-5", billing_provider="anthropic",
-                                  input_tokens=1, api_call_count=1, turn_id=sid)
+        seed_usage(store, sid, model="claude-opus-5-5", billing_provider="anthropic",
+                   input_tokens=1, api_call_count=1, turn_id=sid)
     assert result(session_id="root")["totals"]["input_tokens"] == (202 if follow else 101)
     assert result(window="today", session_id="root")["totals"]["input_tokens"] == (2 if follow else 1)
 
@@ -302,15 +303,16 @@ def test_alltime_completed_call_without_tokens_is_unknown(store):
 
 
 def test_alltime_auxiliary_once_without_voice_double_count(store):
-    store.create_session("root", "desktop")
-    store.end_session("root", "compression")
-    store.create_session("child", "desktop", parent_session_id="root")
-    store.update_token_counts("child", model="claude-opus-5-5", billing_provider="anthropic",
-                              input_tokens=100, output_tokens=20, api_call_count=1,
-                              task="voice_chat", turn_id="voice")
-    store.record_auxiliary_usage("child", "background_review", model="gpt-6.1-sol",
-                                 billing_provider="openai-codex", input_tokens=400000,
-                                 output_tokens=1000, api_call_count=4)
+    seed_session(store, "root", "desktop")
+    store.sessions.end("root", "compression")
+    seed_session(store, "child", "desktop", parent_session_id="root")
+    seed_usage(store, "child", model="claude-opus-5-5", billing_provider="anthropic",
+               input_tokens=100, output_tokens=20, api_call_count=1,
+               task="voice_chat", turn_id="voice")
+    store.usage.record_auxiliary_usage(
+        "child", "background_review", model="gpt-6.1-sol", billing_provider="openai-codex", api_call_count=4,
+        tokens=TokenCounts(input_tokens=400000, output_tokens=1000),
+    )
     value = result(session_id="child")
     assert value["totals"]["total_tokens"] == 401120
     assert value["totals"]["api_call_count"] == 5
@@ -329,9 +331,11 @@ def test_alltime_auxiliary_once_without_voice_double_count(store):
 
 @pytest.mark.parametrize("task", ["compression", "vision", "title_generation", "web_extract", "session_search"])
 def test_alltime_auxiliary_only_chat_counts(store, task):
-    store.create_session("aux-only", "desktop")
-    store.record_auxiliary_usage("aux-only", task, model="claude-opus-5-5",
-                                 billing_provider="anthropic", input_tokens=50, output_tokens=10)
+    seed_session(store, "aux-only", "desktop")
+    store.usage.record_auxiliary_usage(
+        "aux-only", task, model="claude-opus-5-5", billing_provider="anthropic",
+        tokens=TokenCounts(input_tokens=50, output_tokens=10),
+    )
     value = result()
     assert value["totals"]["total_tokens"] == 60
     assert value["chat_count"] == 1
@@ -342,13 +346,15 @@ def test_alltime_auxiliary_only_chat_counts(store, task):
 @pytest.mark.parametrize("include_unknown", [False, True])
 def test_alltime_minimum_on_every_envelope_and_status_precedence(store, include_unknown):
     seed(store, "mixed", input_tokens=100, output_tokens=20, cache_read_tokens=0, cache_write_tokens=0, calls=1)
-    store.record_auxiliary_usage("mixed", "background_review", model="gpt-6.1-sol",
-                                 billing_provider="openai-codex", input_tokens=400001,
-                                 output_tokens=1001, cache_read_tokens=71, cache_write_tokens=3,
-                                 api_call_count=4)
+    store.usage.record_auxiliary_usage(
+        "mixed", "background_review", model="gpt-6.1-sol", billing_provider="openai-codex", api_call_count=4,
+        tokens=TokenCounts(input_tokens=400001, output_tokens=1001, cache_read_tokens=71, cache_write_tokens=3),
+    )
     if include_unknown:
-        store.record_auxiliary_usage("mixed", "vision", model="gpt-5.5", billing_provider="openai",
-                                     input_tokens=400000, cache_write_tokens=1, api_call_count=2)
+        store.usage.record_auxiliary_usage(
+            "mixed", "vision", model="gpt-5.5", billing_provider="openai", api_call_count=2,
+            tokens=TokenCounts(input_tokens=400000, cache_write_tokens=1),
+        )
     value = result()
     expected_status = "unknown" if include_unknown else "minimum"
     assert value["totals"]["cost_status"] == expected_status

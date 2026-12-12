@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tui_gateway import server
 from tui_gateway.transport import bind_transport, reset_transport
 
@@ -45,9 +45,9 @@ def homes(tmp_path, monkeypatch):
     for home in (root, named):
         with SessionDB(db_path=home / "state.db") as db:
             db.create_session("same-id", "desktop")
-            db._conn.execute("UPDATE sessions SET title=?, last_activity_at=100", (home.name,))
+            db.connection.execute("UPDATE sessions SET title=?, last_activity_at=100", (home.name,))
             db.create_session("worker", "kanban")
-            db._conn.execute("UPDATE sessions SET last_activity_at=9999999999 WHERE id='worker'")
+            db.connection.execute("UPDATE sessions SET last_activity_at=9999999999 WHERE id='worker'")
     peer = OwnerPeer()
     token = bind_transport(peer)
     yield root, named, peer
@@ -111,7 +111,7 @@ def test_team_positive_runtime_is_exact_profile_and_idle_is_unknown(homes):
 def test_team_never_offers_worker_canonical_or_archived_chat(homes, source, title, archived):
     _, named, _ = homes
     with SessionDB(db_path=named / "state.db") as db:
-        db._conn.execute("UPDATE sessions SET source=?,title=?,archived=? WHERE id='same-id'",
+        db.connection.execute("UPDATE sessions SET source=?,title=?,archived=? WHERE id='same-id'",
                          (source, title, archived))
     server._sessions["runtime"] = {"profile_home": str(named), "session_key": "same-id", "running": True}
     response = rpc("team.activity", profiles=["ops"])
@@ -232,7 +232,7 @@ def test_desktop_delegate_and_canonical_continuation_never_open_as_ordinary(home
     _, named, _ = homes
     with SessionDB(db_path=named / "state.db") as db:
         db.create_session("child", "desktop", model_config={"_delegate_from": "same-id"})
-        db._conn.execute("UPDATE sessions SET title='Bot Chat',end_reason='compression',ended_at=1 WHERE id='same-id'")
+        db.connection.execute("UPDATE sessions SET title='Bot Chat',end_reason='compression',ended_at=1 WHERE id='same-id'")
         db.create_session("tip", "desktop", parent_session_id="same-id")
     for key in ("child", "tip"):
         server._sessions["runtime"] = {"profile_home": str(named), "session_key": key, "running": True}

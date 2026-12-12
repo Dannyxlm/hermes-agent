@@ -64,8 +64,8 @@ def test_process_completion_has_structured_output(mobile_home, peer, monkeypatch
     from types import SimpleNamespace
     event = {"type": "completion", "session_id": "p-1", "exit_code": 1, "output": "Process result"}
     submitted = []
-    monkeypatch.setattr("tools.async_delegation.claim_event_delivery", lambda *a: "claim")
-    monkeypatch.setattr("tools.async_delegation.complete_event_delivery", lambda *a: None)
+    monkeypatch.setattr("agent.subagents.background.claim_event_delivery", lambda *a: "claim")
+    monkeypatch.setattr("agent.subagents.background.complete_event_delivery", lambda *a: None)
     monkeypatch.setattr(server, "_run_prompt_submit", lambda *a, **kw: submitted.append(kw))
     registry = SimpleNamespace(completion_queue=queue.Queue(), is_completion_consumed=lambda sid: False)
     session = {"history_lock": threading.RLock(), "history": []}

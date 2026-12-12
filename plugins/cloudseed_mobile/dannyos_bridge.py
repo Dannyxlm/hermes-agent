@@ -200,7 +200,7 @@ def _read_env_key_from_file(env_path: Path, key: str) -> str:
             return ""
         prefix = key + "="
         found = ""
-        for line in env_path.read_text(encoding="utf-8").splitlines():
+        for line in env_path.read_text(encoding="utf-8-sig").splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("#") or not stripped.startswith(prefix):
                 continue
@@ -384,7 +384,7 @@ def location_status(*, data_root: Path | None = None) -> dict[str, Any]:
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > 200_000:
             return {"ok": True, "has_location": False}
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             return {"ok": True, "has_location": False}
         updated_at = _clean_opt_text(data.get("updated_at"), 64)

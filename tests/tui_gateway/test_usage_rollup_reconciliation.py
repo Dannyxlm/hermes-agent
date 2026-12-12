@@ -4,7 +4,10 @@ import math
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence.conversation.usage import TokenCounts
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 from tui_gateway import server
 
 _COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
@@ -102,27 +105,27 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(datetime, "datetime", Clock)
     monkeypatch.setattr(server, "_hermes_home", tmp_path)
     monkeypatch.setattr(server, "_current_profile_name", lambda: "default")
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        db._conn.execute("UPDATE state_meta SET value=? WHERE key='usage_events_since'",
-                         (str(_START + 3600),))
-        db._conn.commit()
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as db:
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE state_meta SET value=? WHERE key='usage_events_since'",
+            (str(_START + 3600),)))
         yield db
 
 
 def _legacy(db, sid, *, tokens=0, provider="anthropic"):
-    db.create_session(sid, "desktop", model="claude-opus-5-5")
-    db._conn.execute("UPDATE sessions SET started_at=?, billing_provider=?, input_tokens=?, "
-                     "api_call_count=? WHERE id=?", (_START + 100, provider, tokens, int(tokens > 0), sid))
-    db._conn.commit()
+    seed_session(db, sid, "desktop", model="claude-opus-5-5")
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET started_at=?, billing_provider=?, input_tokens=?, "
+        "api_call_count=? WHERE id=?", (_START + 100, provider, tokens, int(tokens > 0), sid)))
 
 
 def _aux(db, sid, *, provider="anthropic", base_url="https://x", mode="", task="vision", counts=None):
     counts = counts or (100, 0, 0, 0, 0, 1)
-    db._conn.execute("INSERT INTO session_model_usage (session_id, model, billing_provider, "
-                     "billing_base_url, billing_mode, task, input_tokens, output_tokens, cache_read_tokens, "
-                     "cache_write_tokens, reasoning_tokens, api_call_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                     (sid, "claude-opus-5-5", provider, base_url, mode, task, *counts))
-    db._conn.commit()
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "INSERT INTO session_model_usage (session_id, model, billing_provider, "
+        "billing_base_url, billing_mode, task, input_tokens, output_tokens, cache_read_tokens, "
+        "cache_write_tokens, reasoning_tokens, api_call_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (sid, "claude-opus-5-5", provider, base_url, mode, task, *counts)))
 
 
 def _rollup(window):
@@ -138,14 +141,17 @@ def test_legacy_missing_providers_decode_every_row(store, window, source):
     legacy_tokens = 0 if source == "events" else 13
     _legacy(store, "legacy", tokens=legacy_tokens, provider=None)
     if source == "events":
-        store._conn.execute("UPDATE state_meta SET value=? WHERE key='usage_events_since'", (str(_START - 1),))
-        store._conn.commit()
+        raw_holder(store)._execute_write(lambda conn: conn.execute(
+            "UPDATE state_meta SET value=? WHERE key='usage_events_since'", (str(_START - 1),)))
     if source in {"backfill", "mixed"}:
         _aux(store, "legacy", provider="")
     if source in {"events", "mixed"}:
         for task in ("vision", "title_generation"):
-            store.record_auxiliary_usage("legacy", task, model="claude-opus-5-5", input_tokens=7,
-                usage_events=[{"input_tokens": 7, "api_call_count": 1, "usage_timestamp": _START + 7200}])
+            store.usage.record_auxiliary_usage(
+                "legacy", task, model="claude-opus-5-5",
+                usage_events=[{"input_tokens": 7, "api_call_count": 1, "usage_timestamp": _START + 7200}],
+                tokens=TokenCounts(input_tokens=7),
+            )
     value = _rollup(window)
     _shipped_decode(value)
     for key in ("models", "providers", "days", "coverage"):
@@ -158,8 +164,10 @@ def test_legacy_missing_providers_decode_every_row(store, window, source):
 @pytest.mark.parametrize("task", ["voice_chat", "future_route"])
 def test_voice_route_double_count(store, task):
     _legacy(store, "voice", tokens=1000, provider="openai-codex")
-    store.update_token_counts("voice", model="gpt-6.1-sol", billing_provider="openai-codex",
-        input_tokens=500, api_call_count=1, usage_timestamp=_START + 7200, turn_id="t1", task=task)
+    assert raw_holder(store)._apply_token_batch([("voice", {
+        "model": "gpt-6.1-sol", "billing_provider": "openai-codex", "input_tokens": 500,
+        "api_call_count": 1, "usage_timestamp": _START + 7200, "turn_id": "t1", "task": task,
+    })])
     value = _rollup("7d")
     assert value["totals"]["input_tokens"] == 1500
     assert value["totals"]["api_call_count"] == 2
@@ -172,9 +180,12 @@ def test_voice_route_double_count(store, task):
 def test_multi_row_aux(store, split):
     _legacy(store, "aux")
     _aux(store, "aux", base_url="https://x", mode="legacy" if split == "billing_mode" else "")
-    store.record_auxiliary_usage("aux", "vision", model="claude-opus-5-5", billing_provider="anthropic",
-        billing_base_url="https://x" if split == "billing_mode" else "https://y", input_tokens=100,
-        usage_events=[{"input_tokens": 100, "api_call_count": 1, "usage_timestamp": _START + 7200}])
+    store.usage.record_auxiliary_usage(
+        "aux", "vision", model="claude-opus-5-5", billing_provider="anthropic",
+        billing_base_url="https://x" if split == "billing_mode" else "https://y",
+        usage_events=[{"input_tokens": 100, "api_call_count": 1, "usage_timestamp": _START + 7200}],
+        tokens=TokenCounts(input_tokens=100),
+    )
     value = _rollup("7d")
     assert value["totals"]["input_tokens"] == 200
     assert value["totals"]["api_call_count"] == 2

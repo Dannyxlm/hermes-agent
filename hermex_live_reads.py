@@ -14,20 +14,10 @@ import re
 import secrets
 import threading
 import time
-import sqlite3
 from contextlib import contextmanager
 
-from types import SimpleNamespace
-
-from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
-from persistence.sqlite.conversation._store.compression import _compression_lineage_on
-from persistence.sqlite.conversation._store.identity import _stable_tool_key
-from persistence.sqlite.conversation._store.messages import _display_dedupe_key, _row_to_message_dict
-from persistence.sqlite.conversation._store.messages_sql import DISPLAY_VISIBLE_SQL
-from persistence.sqlite.conversation._store.search import (
-    _compile_like_boolean_query, _contains_cjk, _flatten_text, _sanitize_fts5_query,
-)
-from persistence.sqlite.conversation._store.timeline import _snapshot
+from persistence.conversation.mobile import HistoryInterrupted
+from persistence_assembly import mobile_reads
 
 _CURSOR_KEY = secrets.token_bytes(32)
 _CATALOGS = OrderedDict()
@@ -99,19 +89,9 @@ def _file_hash(path, stat):
     return value
 
 
-def owned_lineage(db, session_id, profile, *, conn=None):
-    if conn is None:
-        with _snapshot(db) as conn:
-            return owned_lineage(db, session_id, profile, conn=conn)
-    chain = _compression_lineage_on(db, conn, session_id)
-    if session_id not in chain:
-        raise ValueError("session unavailable")
-    for sid in chain:
-        row = conn.execute("SELECT profile_name, source FROM sessions WHERE id=?", (sid,)).fetchone()
-        if (not row or row["profile_name"] not in (None, profile)
-                or str(row["source"] or "").strip().lower() in INTERNAL_LISTING_SOURCES):
-            raise ValueError("session unavailable")
-    return chain
+def owned_lineage(db, session_id, profile):
+    with mobile_reads(db).history_snapshot() as snapshot:
+        return snapshot.owned_lineage(session_id, profile)
 
 
 def _skill_signature(info, ledger_updates):
@@ -175,63 +155,9 @@ def catalog_metadata(cat, skills, *, profile, scope, since_revision, successful)
             "observed_at": datetime.now(UTC).isoformat(), "entries": entries}
 
 
-def lineage_rows_sql(db, conn, chain):
-    """Native SQLite identities for legacy rows, durable display order when indexed."""
-    slots = ','.join('?' for _ in chain)
-    indexed = conn.execute(
-        f"SELECT 1 FROM messages WHERE session_id IN ({slots}) AND (active=1 OR compacted=1) "
-        "AND (display_identity IS NULL OR display_order IS NULL) LIMIT 1", chain).fetchone() is None
-    if indexed:
-        return f"""WITH display_rows AS (
-            SELECT COALESCE(MAX(CASE WHEN active=1 THEN id END), MAX(id)) AS row_id,
-                   MIN(display_order) AS logical_id FROM messages
-            WHERE session_id IN ({slots}) AND (active=1 OR compacted=1){DISPLAY_VISIBLE_SQL}
-            GROUP BY display_identity)"""
-    _register_lineage_functions(db, conn)
-    return f"""WITH normalized AS (
-        SELECT id, active, role, content, timestamp, tool_call_id, tool_calls, tool_name,
-               display_kind, display_metadata,
-               CASE WHEN role='assistant' AND tool_calls IS NOT NULL
-                    THEN hermex_stable_calls(tool_calls) END AS stable_calls
-        FROM messages WHERE session_id IN ({slots}) AND (active=1 OR compacted=1){DISPLAY_VISIBLE_SQL}
-    ), identities AS (
-        SELECT id, active, MIN(id) OVER identity AS logical_id,
-               ROW_NUMBER() OVER (identity ORDER BY active DESC, id DESC) AS preference
-        FROM normalized
-        WINDOW identity AS (PARTITION BY role,
-            CASE WHEN stable_calls IS NOT NULL THEN NULL
-                 WHEN role='user' THEN hermex_user_content(content, display_kind, display_metadata) ELSE content END,
-            timestamp, tool_call_id, COALESCE(stable_calls, tool_calls), tool_name)
-    ), display_rows AS (SELECT id AS row_id, logical_id FROM identities WHERE preference=1)"""
-
-
-def _register_lineage_functions(db, conn):
-    def stable_calls(calls):
-        key = _stable_tool_key({"role": "assistant", "tool_calls": calls,
-                                "timestamp": None, "tool_call_id": None, "tool_name": None})
-        return json.dumps(key[4]) if key is not None else None
-
-    def user_content(content, kind, metadata):
-        return _display_dedupe_key(db, {"role": "user", "content": content, "display_kind": kind,
-            "display_metadata": metadata, "timestamp": None, "tool_call_id": None,
-            "tool_calls": None, "tool_name": None})[1]
-
-    conn.create_function("hermex_stable_calls", 1, stable_calls, deterministic=True)
-    conn.create_function("hermex_user_content", 3, user_content, deterministic=True)
-
-
-def lineage_generation(conn, chain):
-    slots = ','.join('?' for _ in chain)
-    rows = conn.execute(
-        f"SELECT session_id, MAX(id), SUM(active=0 AND compacted=0) FROM messages "
-        f"WHERE session_id IN ({slots}) GROUP BY session_id", chain).fetchall()
-    ends = conn.execute(f"SELECT id,end_reason FROM sessions WHERE id IN ({slots}) ORDER BY id", chain).fetchall()
-    return digest([chain, [list(r) for r in rows], [list(r) for r in ends]])
-
-
-def _lineage_rows(db, conn, chain):
-    return conn.execute(lineage_rows_sql(db, conn, chain)
-                        + "SELECT row_id, logical_id FROM display_rows ORDER BY logical_id", chain).fetchall()
+def start_position(chain, high_water):
+    """Global search walks newest-first from just above the high-water mark; a chat walks oldest-first."""
+    return 0 if chain is not None else high_water + 1
 
 
 @dataclass(frozen=True)
@@ -244,19 +170,19 @@ _LINEAGE_INDEXES = OrderedDict()
 _LINEAGE_INDEX_LOCK = threading.Lock()
 
 
-def _lineage_index(db, conn, home, chain):
+def _lineage_index(snapshot, home, chain):
     """Row-to-logical map for one lineage, reused until that lineage changes.
 
     Long legacy chats take seconds to map, so search-as-you-type would otherwise
     rebuild the same map on every keystroke and run out of its budget."""
-    generation = lineage_generation(conn, chain)
+    generation = digest(snapshot.generation_data(chain))
     key = (tuple(_store_identity(home)), tuple(chain), generation)
     with _LINEAGE_INDEX_LOCK:
         cached = _LINEAGE_INDEXES.get(key)
         if cached is not None:
             _LINEAGE_INDEXES.move_to_end(key)
             return cached
-    index = _LineageIndex({r["row_id"]: str(r["logical_id"]) for r in _lineage_rows(db, conn, chain)}, generation)
+    index = _LineageIndex({r["row_id"]: str(r["logical_id"]) for r in snapshot.lineage_rows(chain)}, generation)
     with _LINEAGE_INDEX_LOCK:
         _LINEAGE_INDEXES[key] = index
         while len(_LINEAGE_INDEXES) > 64:
@@ -264,14 +190,12 @@ def _lineage_index(db, conn, home, chain):
     return index
 
 
-def _display_messages(db, rows, home):
+def _display_messages(messages, home):
     from hermes_cli.web_routers.sessions import _project_for_display
-    messages = [_row_to_message_dict(db, row, warn_context="Hermex window", summary_flag=True) for row in rows]
     return _project_for_display(messages, home=home, inline_images=False)
 
 
-def _snippet(message, query):
-    text = _flatten_text(message.get("display_content", message.get("content")))
+def _snippet(text, query):
     terms = [token.strip('"').rstrip("*") for token in re.findall(r'"[^"]*"|\S+', query)
              if token.upper() not in {"AND", "OR", "NOT", "NEAR"}]
     terms = [term for term in terms if term]
@@ -284,13 +208,13 @@ def _snippet(message, query):
     return snippet, ranges
 
 
-def _search_batch(db, conn, home, hits, profile, cache, representatives, query):
+def _search_batch(snapshot, home, hits, profile, cache, representatives, query):
     batches = {}
     for hit in hits:
         sid = hit["session_id"]
         if sid not in cache:
             try:
-                chain = owned_lineage(db, sid, profile, conn=conn)
+                chain = snapshot.owned_lineage(sid, profile)
                 for member in chain:
                     cache[member] = chain
             except ValueError:
@@ -300,16 +224,16 @@ def _search_batch(db, conn, home, hits, profile, cache, representatives, query):
     selected = {}
     for chain, candidates in batches.items():
         if chain not in representatives:
-            representatives[chain] = _lineage_index(db, conn, home, chain)
+            representatives[chain] = _lineage_index(snapshot, home, chain)
         logical_ids = representatives[chain].logical_ids
         ids = [hit["id"] for hit in candidates if hit["id"] in logical_ids]
         if not ids:
             continue
-        rows = conn.execute("SELECT * FROM messages WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids).fetchall()
-        for message in _display_messages(db, rows, home):
+        for message in _display_messages(snapshot.messages(ids), home):
             if message.get("display_kind") == "hidden":
                 continue
-            snippet, ranges = _snippet(message, query)
+            text = snapshot.search_text(message.get("display_content", message.get("content")))
+            snippet, ranges = _snippet(text, query)
             if "display_content" in message and not ranges:
                 continue
             selected[message["id"]] = (chain, {
@@ -319,18 +243,16 @@ def _search_batch(db, conn, home, hits, profile, cache, representatives, query):
     return selected
 
 
-def _metadata_search(db, conn, profile, query, offset, limit):
-    pattern = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    rows = conn.execute("SELECT id FROM sessions WHERE (id LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\') "
-                        "ORDER BY id LIMIT ? OFFSET ?", (pattern, pattern, limit + 1, offset)).fetchall()
+def _metadata_search(snapshot, profile, query, offset, limit):
+    ids = snapshot.metadata_ids(query, offset, limit + 1)
     groups = {}
-    for row in rows[:limit]:
+    for key in ids[:limit]:
         try:
-            chain = owned_lineage(db, row["id"], profile, conn=conn)
+            chain = snapshot.owned_lineage(key, profile)
         except ValueError:
             continue
         groups[chain[0]] = {"session_id": chain[-1], "lineage_root": chain[0], "matches": [], "match_count": None}
-    return list(groups.values()), offset + limit if len(rows) > limit else None
+    return list(groups.values()), offset + limit if len(ids) > limit else None
 
 
 _SEARCHES = {}
@@ -350,12 +272,12 @@ def _search_snapshot(db, principal, home):
         _SEARCHES[key] = cancelled
     deadline = time.monotonic() + _SEARCH_BUDGET
     try:
-        with _snapshot(db) as conn:
-            conn.set_progress_handler(lambda: cancelled.is_set() or time.monotonic() >= deadline, 1000)
+        with mobile_reads(db).history_snapshot() as snapshot:
+            snapshot.cancel_when(lambda: cancelled.is_set() or time.monotonic() >= deadline)
             try:
-                yield conn, deadline, cancelled
+                yield snapshot, deadline, cancelled
             finally:
-                conn.set_progress_handler(None, 0)
+                snapshot.cancel_when(None)
     finally:
         with _SEARCH_LOCK:
             if _SEARCHES.get(key) is cancelled:
@@ -375,26 +297,23 @@ def search(db, home, params, principal):
     query = params["query"]
     if not query.strip():
         raise ValueError("query is empty")
-    with _search_snapshot(db, principal, home) as (conn, deadline, cancelled):
-        try:
-            return _search_page(db, conn, home, params, principal, deadline, cancelled)
-        except sqlite3.OperationalError as exc:
-            if str(exc) == "interrupted":
-                raise LiveConflict("search superseded or budget exceeded; retry the page") from exc
-            raise
+    try:
+        with _search_snapshot(db, principal, home) as (snapshot, deadline, cancelled):
+            return _search_page(snapshot, home, params, principal, deadline, cancelled)
+    except HistoryInterrupted as exc:
+        raise LiveConflict("search superseded or budget exceeded; retry the page") from exc
 
 
-def _search_page(db, conn, home, params, principal, deadline, cancelled):
-    from hermex_search_pages import candidates, start_position
+def _search_page(snapshot, home, params, principal, deadline, cancelled):
     profile, query = params["profile"], params["query"]
     target = params.get("session_id")
-    target_chain = owned_lineage(db, target, profile, conn=conn) if target else None
-    target_generation = lineage_generation(conn, target_chain) if target_chain else None
+    target_chain = snapshot.owned_lineage(target, profile) if target else None
+    target_generation = digest(snapshot.generation_data(target_chain)) if target_chain else None
     scope = ["search", principal, profile, str(home), query, target, _store_identity(home)]
     if params.get("cursor"):
         phase, high_water, after, search_id = cursor_decode(params["cursor"], scope)
     else:
-        high_water = conn.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
+        high_water = snapshot.high_water()
         phase, after = "messages", start_position(target_chain, high_water)
         search_id = secrets.token_hex(16)
     revision_scope = _revision_scope(principal, profile, home)
@@ -411,28 +330,24 @@ def _search_page(db, conn, home, params, principal, deadline, cancelled):
         cache.update({sid: target_chain for sid in target_chain})
     next_position = None
     if phase == "messages":
-        search_sql = SimpleNamespace(_fts_enabled=db._fts_enabled, _fts_stale=db._fts_stale,
-                                     _contains_cjk=_contains_cjk, _compile_like_boolean_query=_compile_like_boolean_query)
-        prefix = _sanitize_fts5_query(" ".join(
-            token if token.startswith('"') or token.endswith("*") or token.upper() in {"AND", "OR", "NOT"}
-            else token + "*" for token in re.findall(r'"[^"]*"|\S+', query.strip())))
+        prefix = snapshot.search_prefix(query)
         while consumed < 1000 and time.monotonic() < deadline - 0.15:
             batch = min(64, 1000 - consumed)
             try:
-                hits, examined, exhausted = candidates(
-                    search_sql, conn, prefix, target_chain, after, high_water,
+                hits, examined, exhausted = snapshot.candidates(
+                    prefix, target_chain, after, high_water,
                     deadline=deadline, cancelled=cancelled, batch=batch)
-            except sqlite3.OperationalError as exc:
-                if str(exc) != "interrupted" or cancelled.is_set():
+            except HistoryInterrupted:
+                if cancelled.is_set():
                     raise
                 next_position = ["messages", high_water, after, search_id]
                 break
             # Finish fetched work so its lineage indexes and scan position survive the deadline.
-            conn.set_progress_handler(cancelled.is_set, 1000)
+            snapshot.cancel_when(cancelled.is_set)
             try:
-                selected = _search_batch(db, conn, home, hits, profile, cache, representatives, query)
+                selected = _search_batch(snapshot, home, hits, profile, cache, representatives, query)
             finally:
-                conn.set_progress_handler(lambda: cancelled.is_set() or time.monotonic() >= deadline, 1000)
+                snapshot.cancel_when(lambda: cancelled.is_set() or time.monotonic() >= deadline)
             for hit in hits:
                 after = hit["id"]
                 value = selected.get(hit["id"])
@@ -457,15 +372,15 @@ def _search_page(db, conn, home, params, principal, deadline, cancelled):
             next_position = ["messages", high_water, after, search_id]
         results = list(groups.values())
     else:
-        results, next_offset = _metadata_search(db, conn, profile, query, after, limit)
+        results, next_offset = _metadata_search(snapshot, profile, query, after, limit)
         next_position = ["metadata", high_water, next_offset, search_id] if next_offset is not None else None
     if not results and next_position == ["metadata", high_water, 0, search_id]:
-        results, next_offset = _metadata_search(db, conn, profile, query, 0, limit)
+        results, next_offset = _metadata_search(snapshot, profile, query, 0, limit)
         next_position = ["metadata", high_water, next_offset, search_id] if next_offset is not None else None
-    conn.set_progress_handler(None, 0)
+    snapshot.cancel_when(None)
     if cancelled.is_set():
         raise LiveConflict("search superseded")
-    if db._db_file_was_replaced():
+    if snapshot.replaced():
         raise LiveConflict("history store replaced; search again")
     generations = {digest(chain): index.generation for chain, index in representatives.items()}
     if target_chain:
@@ -481,12 +396,12 @@ def _search_page(db, conn, home, params, principal, deadline, cancelled):
 
 
 def window(db, home, params, principal):
-    with _snapshot(db) as conn:
-        chain = owned_lineage(db, params["session_id"], params["profile"], conn=conn)
+    with mobile_reads(db).history_snapshot() as snapshot:
+        chain = snapshot.owned_lineage(params["session_id"], params["profile"])
         revision_key = (digest(_revision_scope(principal, params["profile"], home)), params["expected_revision"])
         with _SEARCH_LOCK:
             generations = _REVISIONS.get(revision_key, {})
-        generation = lineage_generation(conn, chain)
+        generation = digest(snapshot.generation_data(chain))
         if generations.get(digest(tuple(chain))) != generation:
             raise LiveConflict("history changed in this conversation; search again")
         anchor = int(params["message_id"])
@@ -494,7 +409,7 @@ def window(db, home, params, principal):
             raise ValueError("message ID is outside the stored row-ID range")
         scope = ["window", principal, params["profile"], str(home), params["session_id"], str(anchor), generation]
         limit = params.get("limit", 100)
-        index = [r["row_id"] for r in _lineage_rows(db, conn, chain)]
+        index = [r["row_id"] for r in snapshot.lineage_rows(chain)]
         if anchor not in index:
             raise ValueError("message unavailable or no longer representative")
         start = index.index(anchor)
@@ -502,10 +417,8 @@ def window(db, home, params, principal):
         if params.get("cursor"):
             start, end = cursor_decode(params["cursor"], scope)
         ids = index[start:end]
-        rows = conn.execute("SELECT * FROM messages WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids).fetchall()
-        by_id = {r["id"]: r for r in rows}
-        messages = _display_messages(db, [by_id[i] for i in ids], home)
-        if db._db_file_was_replaced():
+        messages = _display_messages(snapshot.messages(ids), home)
+        if snapshot.replaced():
             raise LiveConflict("history store replaced; search again")
     return {"version": 1, "profile": params["profile"], "session_id": chain[-1], "revision": params["expected_revision"],
             "anchor_message_id": str(anchor), "messages": messages, "offset": None,

@@ -183,37 +183,12 @@ def _persist_dispatch(record: dict[str, Any]) -> None:
 def _prune_durable_records() -> None:
     """Bound settled history separately from completions still awaiting delivery."""
     require_ledger_owner()
-    from persistence.sqlite.authority.subagents import KEEP_WAITING_UNITS_SQL as keep
     now = time.time()
     cutoff = now - _DURABLE_RETENTION_SECONDS
-    settled = "state NOT IN ('running','stalling','finalizing') AND delivery_state IN ('delivered','dropped')" + keep
-    def prune(conn):
-        conn.execute(f"DELETE FROM async_delegations WHERE {settled} AND updated_at < ?", (cutoff,))
-        terminal_count = conn.execute(f"SELECT COUNT(*) FROM async_delegations WHERE {settled}").fetchone()[0]
-        if terminal_count > _MAX_RETAINED_COMPLETED:
-            conn.execute(f"""DELETE FROM async_delegations WHERE delegation_id IN (
-                     SELECT delegation_id FROM async_delegations
-                     WHERE {settled}
-                     ORDER BY updated_at ASC LIMIT ?
-                   )""", (terminal_count - _MAX_RETAINED_COMPLETED,))
-        pending = "state NOT IN ('running','stalling','finalizing') AND delivery_state='pending'" + keep
-        pending_count = conn.execute(f"SELECT COUNT(*) FROM async_delegations WHERE {pending}").fetchone()[0]
-        if pending_count > _MAX_DURABLE_PENDING:
-            # Keep the disposition through this prune so queued copies still encounter
-            # the durable claim gate, not the missing-row legacy delivery fallback.
-            conn.execute(f"""UPDATE async_delegations SET delivery_state='dropped',
-                     delivery_claim=NULL, delivery_claimed_at=NULL, updated_at=?
-                   WHERE delegation_id IN (
-                     SELECT delegation_id FROM async_delegations
-                     WHERE {pending}
-                     ORDER BY updated_at ASC LIMIT ?
-                   )""", (now, pending_count - _MAX_DURABLE_PENDING))
-            logger.warning("Async delegation pending retention limit (%d) exceeded; "
-                           "terminally dropped %d oldest completions (results remain queryable).",
-                           _MAX_DURABLE_PENDING, pending_count - _MAX_DURABLE_PENDING)
-
     with _DB_LOCK, _ledger() as store:
-        store.coordination._ledger_write(prune)
+        store.coordination.prune_delegation_history(
+            now=now, cutoff=cutoff, max_completed=_MAX_RETAINED_COMPLETED, max_pending=_MAX_DURABLE_PENDING,
+        )
 
 
 def merge_completion_children(event, result, task, partial):

@@ -30,7 +30,7 @@ from tui_gateway import git_probe
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_gateway import _strip_session_list_rows
-from hermes_cli.web_server_sessions import _session_latest_descendant
+from hermes_cli.web_server_sessions import _listing_filters, _session_latest_descendant
 from hermes_cli.web_models import (
     BulkDeleteSessions, SessionImport, SessionOwnerBackfill, SessionPrune, SessionRename)
 from hermes_cli.web_routers._common import (
@@ -41,6 +41,7 @@ from persistence.conversation.messages import TranscriptCursor, TranscriptRead, 
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
 from persistence.core.errors import AuthorityRefusal, CorruptStoreError, PersistenceError, SearchIndexCorrupt, StoreReplaced
 from persistence.core.health import StorageState
+from persistence.core.identity import MessageId
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
 from storage_errors import is_malformed_db_error
@@ -313,57 +314,20 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
             raise
 
 
-def _listing_holder(store):
-    """Use the existing reader for the fork-only SQLite listing projections."""
-    return store._bound_store().holder()
+def _listing_rows(store, *, limit, offset, order_by_last_active, compact_rows, include_pinned,
+                  selection_only=False, root_ids=None, exclude_threads=False, **scope):
+    query = SessionQuery(
+        order=SessionOrder.LAST_ACTIVE if order_by_last_active else SessionOrder.STARTED_AT,
+        include_pinned=include_pinned, **_listing_filters(**scope))
+    window = SessionWindow(limit=None if limit == -1 else limit, offset=offset)
+    return store.sessions.listing_rows(
+        query, window, compact_rows=compact_rows, exclude_threads=exclude_threads,
+        selection_only=selection_only, root_ids=root_ids)
 
 
-def _compression_lineage(store, sid):
-    from persistence.sqlite.conversation._store.compression import get_compression_lineage
-    return get_compression_lineage(_listing_holder(store), sid)
-
-
-def _thread_parents(store, ids):
-    from persistence.sqlite.conversation._store.compression import _CHAIN_CAP, _CHAIN_STEP_SQL
-    from persistence.sqlite.conversation._store.launches import thread_parents
-
-    holder = _listing_holder(store)
-    if not ids:
-        return {}
-    step = _CHAIN_STEP_SQL.replace('parent.id = ?', 'parent.id = p.id')
-    rows = holder._read_all(f"""
-        WITH RECURSIVE ancestors(key,id,depth,seen,cycle) AS (
-            SELECT requested.value,s.id,0,'/' || hex(s.id) || '/',0
-            FROM json_each(?) requested CROSS JOIN sessions s ON s.id=requested.value
-            UNION ALL
-            SELECT a.key,p.id,a.depth+1,a.seen || hex(p.id) || '/',
-                instr(a.seen,'/' || hex(p.id) || '/')>0
-            FROM ancestors a CROSS JOIN sessions s ON s.id=a.id
-            JOIN sessions p ON p.id=s.parent_session_id
-            WHERE a.depth < ? AND NOT a.cycle AND s.id=({step})
-        )
-        SELECT key,id FROM ancestors
-        WHERE key NOT IN (SELECT key FROM ancestors WHERE cycle OR depth>=?)
-    """, (json.dumps(ids), _CHAIN_CAP, _CHAIN_CAP))
-    lineages = {}
-    for row in rows:
-        lineages.setdefault(row['key'], []).append(row['id'])
-    return thread_parents(holder, store.sessions.store_owner() or 'default', lineages)
-
-
-def _fork_listing_counts(holder, *, include_archived=False, archived_only=False, exclude_threads=False, **scope):
-    from persistence.sqlite.conversation._store.sessions import _own_profile_name, _session_filter_where
-
-    where, params = _session_filter_where(
-        exclude_children=True, include_archived=True,
-        thread_profile=(_own_profile_name(holder) or "default") if exclude_threads else None, **scope)
-    from persistence.sqlite.conversation._store.local import exclude_superseded_segments
-    exclude_superseded_segments(holder, where, params)
-    conditions = " WHERE " + " AND ".join(where) if where else ""
-    total, visible, archived = holder._read_one(
-        "SELECT COUNT(*), COUNT(CASE WHEN s.archived = 0 THEN 1 END), "
-        "COUNT(CASE WHEN s.archived = 1 THEN 1 END) FROM sessions s" + conditions, params)
-    return (archived if archived_only else total if include_archived else visible), archived
+def _listing_counts(store, *, exclude_threads=False, **scope):
+    query = SessionCountQuery(exclude_children=True, **_listing_filters(**scope))
+    return store.sessions.listing_counts(query, exclude_threads=exclude_threads)
 
 
 def _list_scope(home: Path, *, source, sources, exclude_sources, cwd_prefix, min_messages, archived) -> dict:
@@ -417,6 +381,15 @@ def _unchanged_delta(db_path, scope: dict, changed_since: str, limit: int, row_p
                          {"delta": True, "repair": False, "tombstones": [], "change_cursor": cursor})
 
 
+def _remember_listing_totals(db_path, scope, cursor_fields, total, archived_count):
+    """Only reuse counts under a cursor captured before reading this page."""
+    cursor = cursor_fields.get("change_cursor")
+    if isinstance(cursor, str) and cursor:
+        if len(_LIST_TOTALS) >= 64:
+            _LIST_TOTALS.clear()
+        _LIST_TOTALS[_totals_key(db_path, scope)] = (cursor, total, archived_count)
+
+
 # ``le=100`` on limit: an unbounded limit lets one request drag every session
 # row (plus correlated-subquery preview work) out of SQLite in a single hit.
 @list_router.get("/api/sessions")
@@ -456,13 +429,11 @@ def get_sessions(
             if unchanged is not None:
                 return unchanged
         store = _open_session_db_for_profile(profile, read_only=True)
-        from persistence.sqlite._backend import translated
-        # The fork listing reads the holder directly, below the storage interface: translate its raw
-        # sqlite3 errors into the contract family so a damaged store answers 503, not 500 (#72046).
-        with closing(store), translated():
-            db = _listing_holder(store)
-            from persistence.sqlite.conversation._store.sessions import list_sessions_rich
-            scope = scope or _list_scope(Path(db.db_path).parent, **query)
+        with closing(store):
+            db_path = store_location(store.scope)
+            if db_path is None:
+                raise HTTPException(status_code=503, detail="Session store location is unavailable.")
+            scope = scope or _list_scope(db_path.parent, **query)
             cursor_fields: dict = {}
             if changed_since is not None:
                 from tui_gateway import session_change_cursor as changes
@@ -471,13 +442,13 @@ def get_sessions(
                                               include_subagents=scope["include_subagents"]):
                     from types import SimpleNamespace
                     cursor_store = SimpleNamespace(
-                        db_path=db.db_path, get_compression_lineage=lambda sid: _compression_lineage(store, sid))
-                    answer = changes.delta(cursor_store, changed_since, lambda ids: list_sessions_rich(db,
+                        db_path=db_path, get_compression_lineage=store.lineage.lineage)
+                    answer = changes.delta(cursor_store, changed_since, lambda ids: _listing_rows(store,
                         limit=len(ids), offset=0, order_by_last_active=order == "recent",
                         compact_rows=not full, include_pinned=True, root_ids=ids, **scope))
                 else:  # the filter lists sessions the journal never tracks: a delta could miss them
-                    answer = {"repair": True, "change_cursor": None}
-                if answer["repair"]:
+                    answer = None
+                if answer is None or answer["repair"]:
                     return {"sessions": [], "tombstones": [], "delta": True, "repair": True,
                             "change_cursor": None, "limit": limit, "offset": 0}
                 sessions, offset = answer["rows"], 0
@@ -486,9 +457,9 @@ def get_sessions(
             else:
                 if change_cursor:
                     from tui_gateway import session_change_cursor as changes
-                    changes.refresh(db.db_path)  # the cursor must not be newer than these rows
-                    cursor_fields = {"change_cursor": changes.current_cursor(db.db_path)}
-                sessions = list_sessions_rich(db,
+                    changes.refresh(db_path)  # the cursor must not be newer than these rows
+                    cursor_fields = {"change_cursor": changes.current_cursor(db_path)}
+                sessions = _listing_rows(store,
                     limit=limit,
                     offset=offset,
                     order_by_last_active=order == "recent",
@@ -497,16 +468,13 @@ def get_sessions(
                     compact_rows=not full,
                     include_pinned=True,
                     **scope)
-            total, archived_count = _fork_listing_counts(db, **scope)
-            if cursor_fields.get("change_cursor"):  # taken before the rows and counts were read
-                if len(_LIST_TOTALS) >= 64:
-                    _LIST_TOTALS.clear()
-                _LIST_TOTALS[_totals_key(db.db_path, scope)] = (cursor_fields["change_cursor"], total, archived_count)
+            total, archived_count = _listing_counts(store, **scope)
+            _remember_listing_totals(db_path, scope, cursor_fields, total, archived_count)
             now = time.time()
             row_profile = profile_name or _cron_default_profile()
             from tui_gateway.inbox_summaries import page_attention, page_replies
-            attention = page_attention(sessions, Path(db.db_path).parent)
-            replies = page_replies(db, sessions)
+            attention = page_attention(sessions, db_path.parent)
+            replies = page_replies(store, sessions)
             for s in sessions:
                 if s["id"] in replies:
                     s["last_assistant_reply"] = replies[s["id"]]
@@ -521,7 +489,7 @@ def get_sessions(
             if not full:
                 _strip_session_list_rows(sessions)
             return _conditional_list_response(request, _list_payload(
-                db.db_path, row_profile, sessions, total, archived_count, limit, offset, cursor_fields))
+                db_path, row_profile, sessions, total, archived_count, limit, offset, cursor_fields))
     except HTTPException:
         raise
     except StoreReplaced as exc:
@@ -874,7 +842,7 @@ async def get_session_stats(profile: Optional[str] = None):
 async def get_session_list_membership(profile: str = Query(..., min_length=1), ids: str = Query(...)):
     """Close a bounded client cache using exact, profile-local launch provenance."""
     from hermes_cli.profiles import normalize_profile_name, validate_profile_name
-    from hermes_cli.session_list_membership import requested_ids
+    from hermes_cli.session_list_membership import read_membership, requested_ids
 
     stored_ids = requested_ids(ids)
     try:
@@ -883,23 +851,11 @@ async def get_session_list_membership(profile: str = Query(..., min_length=1), i
             raise ValueError('profile must be an exact profile name')
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    def read_membership():
-        from persistence.core.errors import StoreUnavailable
-        from persistence_assembly import open_persistence_reader
 
-        path = _session_db_path_for_profile(profile)
-        try:
-            with corrupt_store_as_status(path), open_persistence_reader(path) as store:
-                parents = _thread_parents(store, stored_ids)
-                return {"profile": store.sessions.store_owner() or "default",
-                        "thread_session_ids": [sid for sid in stored_ids if sid in parents]}
-        except StoreUnavailable as exc:
-            raise HTTPException(status_code=503, detail="Session store unavailable") from exc
-        except sqlite3.OperationalError as exc:
-            # This read-only projection can encounter older or incomplete schemas.
-            raise HTTPException(status_code=503, detail="Session store unavailable; membership is unknown") from exc
+    def read():
+        return read_membership(_session_db_path_for_profile(profile), stored_ids)
 
-    return await asyncio.to_thread(read_membership)
+    return await asyncio.to_thread(read)
 
 
 @manage_router.get("/api/sessions/{session_id}")
@@ -919,7 +875,7 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None, com
         # clients resolve them to whichever gateway happened to be active.
         session["profile"] = _serving_profile(profile)
         session["is_default_profile"] = session["profile"] == "default"
-        session["thread_parent_id"] = _thread_parents(store, [sid]).get(sid)
+        session["thread_parent_id"] = store.lineage.thread_parents([sid]).get(sid)
         # A cron run's liveness is scheduler ownership, not the 300s activity
         # window (#88443): a run inside a long tool call is still owned. A
         # unified-runtime run's local id names no job, so stamp its identity first.
@@ -1446,11 +1402,9 @@ async def backfill_session_owner_profiles(body: SessionOwnerBackfill, request: R
             # Desktop repeats this migration on reconnect. A completed store needs no
             # writer reservation (and a standalone dashboard cannot reserve a live owner's).
             pending = await asyncio.to_thread(
-                _with_db, body.profile, lambda store: _listing_holder(store)._read_one(
-                    "SELECT 1 FROM sessions WHERE profile_name IS NULL OR TRIM(profile_name) = '' LIMIT 1"),
-                read_only=True)
+                _with_db, body.profile, lambda store: store.sessions.has_unowned_sessions(), read_only=True)
             stamped = 0
-            if pending is not None:
+            if pending:
                 stamped = await asyncio.to_thread(
                     _with_db, body.profile, lambda store: store.sessions.backfill_session_owners(stamp=stamp),
                     read_only=False)
@@ -1473,15 +1427,7 @@ async def rename_session_endpoint(session_id: str, body: SessionRename, request:
             if not sid:
                 raise HTTPException(status_code=404, detail=_NOT_FOUND)
             owner = _serving_profile(body.profile)
-            from persistence.sqlite.conversation._store.compression import get_compression_family
-
-            holder = _listing_holder(db)
-            family = get_compression_family(holder, sid)
-            owners = holder._read_all(
-                f"SELECT profile_name FROM sessions WHERE id IN ({','.join('?' for _ in family)})",
-                family,
-            )
-            if not owners or any(row["profile_name"] not in (None, owner) for row in owners):
+            if not db.sessions.family_matches_owner(sid, owner):
                 raise HTTPException(status_code=404, detail=_NOT_FOUND)
 
         # Read stamps cover the whole compression family, never a foreign segment.
@@ -1524,7 +1470,7 @@ async def export_session_endpoint(session_id: str, profile: Optional[str] = None
             # Keyset pagination (id > last_seen): O(n) total over the
             # transcript, vs OFFSET's O(n²) on huge sessions. Every row with its
             # active/compacted flags, so re-importing restores compacted history as archived.
-            last_id, first = 0, True
+            last_id, first = MessageId(0), True
             while True:
                 messages = [row.as_wire_row() for row in store.messages.read_transcript(
                     sid, TranscriptRead(view=TranscriptView.ALL, limit=500, after_id=last_id))]

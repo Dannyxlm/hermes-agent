@@ -7,7 +7,8 @@ from fastapi import FastAPI
 from starlette.testclient import TestClient
 
 from hermes_cli.web_routers import profiles
-from hermes_state import SessionDB
+from tests.fixtures.storage_holder import raw_holder
+from tests.persistence_sqlite.core._fork_store import SessionDB
 
 
 @pytest.fixture
@@ -24,10 +25,11 @@ def listing(tmp_path, monkeypatch):
                 db._write_sql('UPDATE sessions SET started_at=?,last_activity_at=? WHERE id=?',
                               (1700000000 + i * 10 + index, 1700000000 + i * 10 + index, sid))
     parsed = []
+    original = profiles._open_session_db_at_path
     def opener(path, *, read_only):
         assert read_only
-        db = SessionDB(db_path=path, read_only=True)
-        with db._read_ctx() as conn:
+        db = original(path, read_only=True)
+        with raw_holder(db)._read_ctx() as conn:
             conn.execute('PRAGMA query_only=1')
             def replace(text, old, new):
                 if text.startswith('hello '):
@@ -73,7 +75,14 @@ def test_sidebar_hydrates_overlapping_windows_once(listing):
 def test_failed_hydration_is_not_an_authoritative_empty_sidebar(listing, monkeypatch):
     def unreadable(*args, **kwargs):
         raise sqlite3.OperationalError('disk I/O error')
-    monkeypatch.setattr(SessionDB, '_get_session_rich_rows_batch', unreadable)
+    original = profiles._open_session_db_at_path
+
+    def without_previews(*args, **kwargs):
+        store = original(*args, **kwargs)
+        monkeypatch.setattr(type(store.sessions), 'hydrate_listing', unreadable)
+        return store
+
+    monkeypatch.setattr(profiles, '_open_session_db_at_path', without_previews)
     client, _ = listing
     response = client.get('/api/profiles/sessions/sidebar?recents_limit=2&messaging_limit=2')
     assert response.status_code == 200

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from persistence import JsonValue
@@ -23,6 +23,7 @@ from persistence.gateway.hosted_rooms import (
     LeaseRelease,
     RoomChangeRows,
     RoomRecovery,
+    RoomUnavailableError,
     StaleLeaseError,
     TaskStatus,
 )
@@ -70,6 +71,23 @@ class InMemoryHostedRoomDriverRepository(DriverTaskMixin):
 
     def __init__(self, store: Any) -> None:
         self._store = store
+
+    def with_current_approval_authority(
+        self, *, placement: HostedPlacement, room_id: str, member_id: str, task_id: str,
+        execution_generation: int, gateway_id: str, epoch: int, answer: Callable[[], Any],
+    ) -> Any:
+        with write_tables(self._store, placement) as tables:
+            try:
+                require_room_authority(tables, room_id, gateway_id, epoch)
+            except (RoomUnavailableError, StaleLeaseError) as exc:
+                raise RuntimeError("room approval authority changed") from exc
+            row = tables["hosted_room_driver_tasks"].get(room_id, {}).get(task_id)
+            task = task_view(row) if row is not None else None
+            if (task is None or task["status"] != "running"
+                    or task["execution_generation"] != execution_generation or task["run_gateway_id"] != gateway_id
+                    or str(task["payload"].get("target_member_id") or task["payload"]["target_profile"]) != member_id):
+                raise RuntimeError("room approval task is no longer current")
+            return answer()
 
     def acquire_lease(self, *, placement: HostedPlacement, room_id: str, gateway_id: str, authority_epoch: int, process_generation: str, ttl_seconds: float, now: float | None = None) -> DriverLease:
         now = rules.clock(now)

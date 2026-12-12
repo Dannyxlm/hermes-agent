@@ -266,7 +266,7 @@ class WorkerControls:
         self.stopped.set()
         if self.agent is not None:
             from agent.interrupt_compat import request_hard_interrupt
-            from hermes_state_launch_causes import stamp_stop
+            from agent.interrupt_compat import stamp_stop
             stamp_stop(self.agent, self.terminal_cause)
             request_hard_interrupt(self.agent)  # parity with the canonical Stop (SessionAuthority.interrupt)
         with self.lock:
@@ -481,7 +481,7 @@ def execute(frame, channel, controls_in=None):
                                      args=(agent, channel, turn_done, interval)).start()
             if controls.stopped.is_set():
                 from agent.interrupt_compat import request_hard_interrupt
-                from hermes_state_launch_causes import stamp_stop
+                from agent.interrupt_compat import stamp_stop
                 stamp_stop(agent, controls.terminal_cause)
                 request_hard_interrupt(agent)
             channel.send('ready', pid=os.getpid())

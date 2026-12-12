@@ -2395,7 +2395,7 @@ _INTERRUPT_REASON_EVICTED = "Session ended while the turn was running"
 _INTERRUPT_TOOL_REASON_EVICTED = "session evicted"
 _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN = "gateway shutdown"
 _INTERRUPT_REASON_SSE_DISCONNECT = "SSE client disconnected"
-from persistence.sqlite.conversation._store.launch_causes import (
+from session_rules.launches import (
     GATEWAY_SHUTDOWN as _INTERRUPT_REASON_GATEWAY_SHUTDOWN,
     GATEWAY_RESTART as _INTERRUPT_REASON_GATEWAY_RESTART,
 )

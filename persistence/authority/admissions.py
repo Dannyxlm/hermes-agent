@@ -349,6 +349,10 @@ class AdmissionRepository(Protocol):
         """The session's rows in ``seq`` order; pending is ``queued``, ``started`` or ``unknown``."""
         ...
 
+    def receipt_metadata(self, *, admission_id: str) -> Mapping[str, str | int | None] | None:
+        """Receipt identity, sequence, status and fences without reading the input payload."""
+        ...
+
     def get(self, *, admission_id: str) -> AdmissionRecord | None:
         """The live row, else its terminal tombstone, else ``None``."""
         ...

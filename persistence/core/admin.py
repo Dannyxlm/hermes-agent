@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, ContextManager, Iterable, Literal, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "ProfileRepairAdmin", "RepairGuard",
@@ -173,6 +173,26 @@ class StoreAdmin(Protocol):
 
     def release_auto_maintenance_lock(self, handle: AdminLockHandle) -> None:
         """Release a lock :meth:`try_acquire_auto_maintenance_lock` returned."""
+        ...
+
+    def ensure_session_change_journal(self) -> bool:
+        """Install or repair the session change journal on an existing file with a compatible sessions table."""
+        ...
+
+    def export_and_compact_cold_archive(
+        self,
+        *,
+        archive_out: Path | None = None,
+        backup_out: Path | None = None,
+        sources: Sequence[str] = ("cron", "subagent"),
+        include_other_older_than_days: float | None = None,
+        ttl_days: float = ...,
+        dry_run: bool = False,
+        offline: bool = False,
+        overwrite: bool = False,
+        skip_backup: bool = False,
+    ) -> dict[str, Any]:
+        """Inspect the archive candidates, or verify an export before offline compaction of this file."""
         ...
 
     def backup_to(self, dst: Path, *, timeout_seconds: float = 10.0) -> bool:

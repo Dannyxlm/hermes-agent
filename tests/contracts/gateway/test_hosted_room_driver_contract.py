@@ -234,6 +234,37 @@ def test_start_task_refusals_check_the_task_then_the_lease_generation_and_state(
         _start(store, lease, now=130.0)
 
 
+@pytest.mark.parametrize(("target", "member"), [({}, "p1"), ({"target_member_id": "m1"}, "m1")])
+def test_approval_only_answers_for_the_current_running_member_and_gateway(backend, scope_a, target, member):
+    store = backend.open(scope_a)
+    _room(store)
+    driver = store.hosted_room_driver
+    lease = _lease(store)
+    driver.admit_task(_identity(), placement="profile", payload=_payload(**target), now=100.0)
+    answers = []
+
+    def answer():
+        answers.append(member)
+        return "answered"
+
+    query = dict(placement="profile", room_id=ROOM, member_id=member, task_id=_identity().task_id,
+                 execution_generation=1, gateway_id="gw", epoch=1, answer=answer)
+    with pytest.raises(RuntimeError, match="room approval task is no longer current"):
+        driver.with_current_approval_authority(**{**query, "execution_generation": 0})
+    _start(store, lease)
+    assert driver.with_current_approval_authority(**query) == "answered"
+    for change in [{"member_id": "p1" if target else "m1"}, {"execution_generation": 2}, {"task_id": "gone"}]:
+        with pytest.raises(RuntimeError, match="room approval task is no longer current"):
+            driver.with_current_approval_authority(**{**query, **change})
+    store.hosted_rooms.claim_authority(placement="profile", room_id=ROOM, expected_gateway_id="gw",
+                                      expected_epoch=1, new_gateway_id="other", event_id="move", now=120.0)
+    with pytest.raises(RuntimeError, match="room approval authority changed"):
+        driver.with_current_approval_authority(**query)
+    with pytest.raises(RuntimeError, match="room approval task is no longer current"):
+        driver.with_current_approval_authority(**{**query, "gateway_id": "other", "epoch": 2})
+    assert answers == [member]
+
+
 def test_settle_task_settles_and_replays_before_the_lease_check(backend, scope_a):
     store = backend.open(scope_a)
     _room(store)

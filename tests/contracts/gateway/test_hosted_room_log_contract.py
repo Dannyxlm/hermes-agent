@@ -366,7 +366,7 @@ def test_list_rooms_pages_by_latest_change_then_room_id(backend, scope_a):
     assert [room["room_id"] for room in rooms] == ["c", "a", "b"]
     assert rooms[0] == {
         "room_id": "c", "name": "Room", "members": MEMBERS, "authority_gateway_id": "gw", "authority_epoch": 1, "revision": 1,
-        "created_at": 300.0, "updated_at": 300.0, "idempotent": False, "latest_seq": 0}
+        "created_at": 300.0, "updated_at": 300.0, "idempotent": False, "latest_seq": 0, "meeting": None}
     every = store.hosted_rooms.list_rooms(placement="profile", include_disbanded=True)
     assert [room["room_id"] for room in every] == ["d", "c", "a", "b"] and every[0]["disbanded_at"] == 400.0
     assert [room["room_id"] for room in store.hosted_rooms.list_rooms(placement="profile", include_disbanded=True, limit=2, offset=1)] == ["c", "a"]
@@ -496,12 +496,20 @@ def test_save_room_settings_keeps_the_routing_a_save_omits(backend, scope_a):
     assert _settings(store, "c3", routing="everyone")["context"]["lead_member_id"] == ""
 
 
-def test_save_room_settings_accepts_auto_routing_with_no_lead(backend, scope_a):
+def test_save_room_settings_only_writes_auto_routing_when_enabled_but_allows_replay(backend, scope_a):
     store = backend.open(scope_a)
     _create(store)
-    saved = _settings(store, "c1", routing="auto", lead="m1")
-    # CONTRACT: auto is a routing mode; like everyone it keeps no lead.
+    with pytest.raises(HostedRoomError, match="automatic routing arrives in the next Hermes update"):
+        _settings(store, "c1", routing="auto", lead="m1")
+    assert _latest(store) is None
+    saved = store.hosted_rooms.save_room_settings(
+        placement="profile", room_id="room", event_id="c1", purpose="Ship", notes="", routing="auto",
+        lead_member_id="m1", seated_member_ids=("m1",), authority_gateway_id="gw", authority_epoch=1,
+        writable_routing_modes=("everyone", "lead", "auto"), now=120.0)
     assert saved["context"] == {"purpose": "Ship", "notes": "", "routing": "auto", "lead_member_id": ""}
+    assert _settings(store, "c1", routing="auto", lead="m1")["event"]["idempotent"] is True
+    with pytest.raises(HostedRoomError, match="automatic routing arrives in the next Hermes update"):
+        _settings(store, "c2", purpose="New purpose")
     assert _latest(store) == saved["context"]
 
 
@@ -584,7 +592,7 @@ def test_claim_authority_fences_the_epoch_and_replays_until_superseded(backend, 
     claimed = _claim(store)
     assert claimed == {
         "room_id": "room", "name": "Room", "members": MEMBERS, "authority_gateway_id": "gw-b", "authority_epoch": 2, "revision": 2,
-        "created_at": 100.0, "updated_at": 120.0, "idempotent": False, "latest_seq": 2,
+        "created_at": 100.0, "updated_at": 120.0, "idempotent": False, "latest_seq": 2, "meeting": None,
         "claim_event": {
             "room_id": "room", "seq": 2, "event_id": "claim-b", "kind": "authority.claimed",
             "actor": {"kind": "system", "id": "authority-control"},

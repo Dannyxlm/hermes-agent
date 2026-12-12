@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Generator, List, Optional, Tuple
 
 from persistence.sqlite._state.common import path_is_under as _path_is_under
-from persistence.sqlite._state.common import stat_db_file_identity as _stat_db_file_identity
+from sqlite_support import stat_db_file_identity as _stat_db_file_identity
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard, typed only
     from persistence.sqlite._holder import StoreHolder

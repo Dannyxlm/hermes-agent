@@ -1,5 +1,5 @@
 """Cron creator provenance and exact execution identities share the profile's launch ledger."""
-from hermes_state_optional_launch import best_effort, transactional_launch
+from persistence.core.launches import best_effort
 from datetime import datetime
 
 
@@ -73,20 +73,6 @@ def run_fields(job, execution_id):
                 title=job.get('launch_title'), backend_ref=execution_id)
 
 
-@transactional_launch
-def bind_run_session(conn, request, session_id):
-    from gateway.session_cron import scheduler_execution_id
-    from hermes_state_launches import record_launch, bind_launch
-    job = request.get('cron_job')
-    if not job or job.get('creator_profile') is None:
-        return
-    eid = scheduler_execution_id(job['id'], request['request_id'])
-    fields = run_fields(job, eid)
-    if not conn.execute('SELECT 1 FROM work_launches WHERE launch_id=?', (fields['launch_id'],)).fetchone():
-        record_launch(conn, **fields)
-    bind_launch(conn, fields['launch_id'], child_session_id=session_id, backend_ref=eid)
-
-
 def signature(job):
     return tuple(job.get(k) for k in ('creator_profile', 'creator_session_id', 'launch_title', 'next_run_at', 'state'))
 
@@ -97,7 +83,7 @@ def remember_jobs(fn):
     def load(*args, **kwargs):
         jobs = fn(*args, **kwargs)
         from cron.jobs import _jobs_lock_state as state
-        from hermes_state_optional_launch import optional_launch
+        from persistence.core.launches import optional_launch
         with optional_launch('cron.load.snapshot'):
             if getattr(state, 'depth', 0) and state.launch_before is None:
                 state.launch_before = {j['id']: signature(j) for j in jobs if j.get('id')}

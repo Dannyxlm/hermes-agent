@@ -22,7 +22,7 @@ from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
 from hermes_cli.config import load_config, read_raw_config_readonly
 from hermes_constants import get_hermes_home, get_default_hermes_root
-from persistence.sqlite._state.holders import read_only_db_uri
+from sqlite_support import read_only_db_uri
 from plugins.cloudseed_mobile.image_probe import (
     ImageHeaderInfo, MAX_PROBE_READ_BYTES, avg_color_from_bytes, compute_avg_color,
     get_cached_meta, info_from_dict, info_to_dict, is_raster_image_path, meta_headers,
@@ -488,7 +488,7 @@ def _prune_thumb_cache(cache_dir: Path) -> None:
 
 def _read_thumb_meta(meta_path: Path) -> ImageHeaderInfo | None:
     try:
-        return info_from_dict(json.loads(meta_path.read_text(encoding='utf-8')))
+        return info_from_dict(json.loads(meta_path.read_text(encoding='utf-8-sig')))
     except (OSError, ValueError, TypeError):
         return None
 

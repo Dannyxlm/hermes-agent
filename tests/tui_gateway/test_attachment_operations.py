@@ -178,13 +178,17 @@ def test_changed_bytes_cannot_reuse_an_operation_identity(session):
     assert Path(first["path"]).read_bytes() == b"image bytes"
 
 
-def test_busy_dispatch_selects_only_own_operations_and_receipt_is_durable(session, monkeypatch):
-    staged = upload()["result"]
+def _busy_queue(session, monkeypatch):
     session.update(running=True, agent=types.SimpleNamespace(), attached_images=["desktop-image"])
     monkeypatch.setattr(server, "_ensure_active_session_slot", lambda *_: None)
     monkeypatch.setattr(server, "_reattach_refusal", lambda *_: None)
     monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "queue")
     monkeypatch.setattr(server, "_persist_queued_user_row", lambda *_: None)
+
+
+def test_busy_dispatch_selects_only_own_operations_and_receipt_is_durable(session, monkeypatch):
+    staged = upload()["result"]
+    _busy_queue(session, monkeypatch)
     response = call("prompt.submit", text="inspect", image_paths=[],
                     attachment_operation_ids=["image-operation"], queued=True)
     assert response["result"]["status"] == "queued"
@@ -252,14 +256,161 @@ def test_selection_preserves_composer_order_and_explicit_empty_on_drain(session,
     assert session["attached_images"] == ["desktop-image"]
 
 
-def test_receipt_scope_follows_compression_root_but_not_branches(session):
-    from hermes_state import SessionDB
-    with SessionDB(db_path=Path(session["profile_home"]) / "state.db") as db:
-        db.create_session("conversation", "desktop")
-        db._conn.execute("UPDATE sessions SET end_reason='compression' WHERE id='conversation'")
-        db.create_session("continuation", "desktop", parent_session_id="conversation")
+def _attachment_scope(session):
+    from persistence_assembly import profile_scope
+
+    return profile_scope(home=Path(session["profile_home"]))
+
+
+def _compression_segments(session, *, root_owner=None, child_owner=None, root_profile=None):
+    from persistence import SessionId
+    from persistence.conversation.sessions import NewSession, SessionLineageKind
+    from persistence_assembly import open_persistence
+
+    root, child = SessionId("conversation"), SessionId("continuation")
+    with open_persistence(_attachment_scope(session)) as store:
+        store.sessions.create(NewSession(root, "desktop", user_id=root_owner, profile_name=root_profile))
+        store.sessions.end(root, "compression")
+        store.sessions.create(NewSession(child, "desktop", parent_session_id=root, user_id=child_owner))
+        store.sessions.end(child, "compression")
+        store.sessions.create(NewSession(SessionId("tip"), "desktop", parent_session_id=child))
+        store.sessions.create(NewSession(SessionId("sibling"), "desktop", parent_session_id=root))
+        store.sessions.end(SessionId("sibling"), "ws_orphan_reap")
+        for kind in (SessionLineageKind.BRANCH, SessionLineageKind.DELEGATE, SessionLineageKind.RESET):
+            store.sessions.create(NewSession(SessionId(kind.value), "desktop", parent_session_id=root,
+                                             lineage_kind=kind))
+
+
+def _legacy_operations(session, key):
+    """The old server addressed a single directory, even on a continuation."""
+    from tui_gateway.attachment_operations import AttachmentOperations
+
+    return AttachmentOperations(Path(session["profile_home"]) / "images", key)
+
+
+def _legacy_stage(session, key, operation_id="image-operation"):
+    import hashlib
+
+    store = _legacy_operations(session, key)
+    data = b"image bytes"
+    # Pin the pre-upgrade fingerprint independently from the current RPC.
+    result = store.stage(operation_id, hashlib.sha256(data + b'["image", ".png"]').hexdigest(),
+                         [(data, ".png")], lambda paths: {"path": paths[0], "attached": True})
+    return store, result
+
+
+@pytest.mark.parametrize("legacy_key", ["continuation", "tip"])
+@pytest.mark.parametrize("state", ["staged", "dispatching", "submitted"])
+def test_upgrade_keeps_the_exact_segment_receipt_and_dispatch_fence(session, legacy_key, state):
+    _compression_segments(session)
+    session["session_key"] = "tip"
+    old, staged = _legacy_stage(session, legacy_key)
+    if state != "staged":
+        with old.selection(["image-operation"]) as receipts:
+            old.dispatch(receipts)
+            if state == "submitted":
+                old.accepted(receipts, {"status": "streaming"})
+    status = call("attachment.operation.status", operation_id="image-operation")["result"]
+    assert status["state"] == state
+    assert status["image_paths"] == [staged["path"]]
+    if state == "staged":
+        assert upload()["result"] == staged
+        assert call("attachment.operation.detach", operation_id="image-operation")["result"]["state"] == "detached"
+        assert old.read("image-operation")["state"] == "detached"
+    else:
+        assert upload()["error"]["code"] == 4020
+        assert call("attachment.operation.detach", operation_id="image-operation")["error"]["code"] == 4020
+        assert call("prompt.submit", text="retry", attachment_operation_ids=["image-operation"])["error"]["code"] == 4020
+        assert old.read("image-operation")["state"] == state
+        assert Path(staged["path"]).read_bytes() == b"image bytes"
+    assert _legacy_operations(session, "conversation").read("image-operation")["state"] == "missing"
+
+
+def test_upgrade_resolves_a_mixed_selection_per_operation_and_writes_new_receipts_at_root(session, monkeypatch):
+    _compression_segments(session)
+    session["session_key"] = "tip"
+    old, staged = _legacy_stage(session, "continuation", "old")
+    fresh = upload("fresh")["result"]
+    root = _legacy_operations(session, "conversation")
+    _busy_queue(session, monkeypatch)
+    response = call("prompt.submit", text="inspect", attachment_operation_ids=["old", "fresh"], queued=True)
+    assert response["result"]["status"] == "queued"
+    assert session["queued_prompt"]["image_paths"] == [staged["path"], fresh["path"]]
+    assert old.read("old")["state"] == root.read("fresh")["state"] == "submitted"
+    assert old.read("fresh")["state"] == root.read("old")["state"] == "missing"
+
+
+@pytest.mark.parametrize("other", ["conversation", "continuation"])
+def test_upgrade_rejects_ambiguous_receipts_without_mutation(session, other):
+    _compression_segments(session)
+    session["session_key"] = "tip"
+    original = [_legacy_stage(session, key) for key in ("tip", other)]
+    assert upload()["error"]["code"] == 4020
+    for method in ("attachment.operation.status", "attachment.operation.detach"):
+        assert call(method, operation_id="image-operation")["error"]["code"] == 4020
+    assert call("prompt.submit", text="retry", attachment_operation_ids=["image-operation"])["error"]["code"] == 4020
+    for store, result in original:
+        assert store.read("image-operation")["state"] == "staged"
+        assert Path(result["path"]).read_bytes() == b"image bytes"
+
+
+def test_upgrade_respects_a_legacy_writer_before_it_stores_intent(session):
+    _compression_segments(session)
+    session["session_key"] = "tip"
+    with _legacy_operations(session, "continuation").locked("image-operation"):
+        assert upload()["error"]["code"] == 4020
+    assert _legacy_operations(session, "conversation").read("image-operation")["state"] == "missing"
+
+
+def test_upgrade_never_searches_siblings_or_descendants(session):
+    _compression_segments(session)
+    _legacy_stage(session, "sibling", "sibling-upload")
+    _legacy_stage(session, "tip", "tip-upload")
+    for key, op in [("tip", "sibling-upload"), ("continuation", "tip-upload"), ("sibling", "tip-upload")]:
+        session["session_key"] = key
+        assert call("attachment.operation.status", operation_id=op)["result"]["state"] == "missing"
+
+
+@pytest.mark.parametrize(("changes", "subject"), [
+    ({"root_profile": "foreign"}, None),
+    ({"root_owner": "user-a", "child_owner": "user-b"}, None),
+    ({"root_owner": "user-a", "child_owner": "user-a"}, "user-b"),
+])
+def test_upgrade_rejects_foreign_receipt_ownership(session, changes, subject):
+    _compression_segments(session, **changes)
+    session.update(session_key="continuation", auth_user_id=subject)
+    old, result = _legacy_stage(session, "conversation")
+    assert call("attachment.operation.status", operation_id="image-operation")["error"]["code"] == 4017
+    assert upload()["error"]["code"] == 4017
+    assert old.read("image-operation")["state"] == "staged"
+    assert Path(result["path"]).read_bytes() == b"image bytes"
+
+
+def test_receipt_scope_follows_compression_root_but_not_forks(session):
+    _compression_segments(session)
     first = upload()["result"]
     session["session_key"] = "continuation"
+    status = call("attachment.operation.status", operation_id="image-operation")["result"]
+    assert status["state"] == "staged"
+    assert status["image_paths"] == [first["path"]]
+    for key in ("branch", "delegate", "reset", "sibling"):
+        session["session_key"] = key
+        branch = call("attachment.operation.status", operation_id="image-operation")["result"]
+        assert branch["state"] == "missing"
+        assert branch["image_paths"] == []
+
+
+def test_receipt_for_a_lazy_session_keeps_its_key_before_the_first_write(session):
+    from persistence import SessionId
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence
+
+    scope = _attachment_scope(session)
+    with open_persistence(scope) as store:
+        store.sessions.create(NewSession(SessionId("other"), "desktop"))
+    first = upload()["result"]
+    with open_persistence(scope) as store:
+        store.sessions.create(NewSession(SessionId(session["session_key"]), "desktop"))
     status = call("attachment.operation.status", operation_id="image-operation")["result"]
     assert status["state"] == "staged"
     assert status["image_paths"] == [first["path"]]

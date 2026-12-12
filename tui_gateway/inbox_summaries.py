@@ -5,6 +5,8 @@ import re
 import sys
 from threading import Lock
 
+from persistence import PersistenceError
+from persistence_assembly import mobile_reads, open_persistence_reader
 from . import server_requests
 
 
@@ -40,7 +42,7 @@ def _warn_unavailable(error):
 
 def _runs_readonly(path, keys):
     import sqlite3
-    from persistence.sqlite._state.holders import read_only_db_uri
+    from sqlite_support import read_only_db_uri
     db = sqlite3.connect(read_only_db_uri(path), uri=True)
     try:
         db.execute('PRAGMA query_only=ON')
@@ -58,9 +60,6 @@ def _runs_readonly(path, keys):
 def live_projections(entries, launch_home):
     """One metadata/reply read per profile and one run read for the whole list."""
     import sqlite3
-    from persistence.sqlite._holder import StoreHolder
-    from persistence.sqlite.conversation._store.launches import thread_parents
-    from persistence.sqlite.conversation._store.sessions import _own_profile_name
     from .mobile_session_scope import projection_destinations
 
     result = {sid: {} for sid, _key, _session in entries}
@@ -76,12 +75,12 @@ def live_projections(entries, launch_home):
         if not path.is_file():
             continue
         try:
-            with StoreHolder(path, read_only=True) as db:
-                profile = _own_profile_name(db) or 'default'
+            with open_persistence_reader(path) as db:
+                profile = db.sessions.store_owner() or 'default'
                 destinations = projection_destinations(db, profile, list(dict.fromkeys(key for _, key, _ in members)))
                 roots = {dest['root']['id']: dest['root'] for dest in destinations.values()}
                 replies = page_replies(db, list(roots.values()))
-                parents = thread_parents(db, profile,
+                parents = mobile_reads(db).thread_parents(
                     {key: dest['root']['_lineage_ids'] for key, dest in destinations.items()})
             for sid, key, session in members:
                 dest = destinations.get(key)
@@ -94,8 +93,8 @@ def live_projections(entries, launch_home):
                 if reply := replies.get(dest['root']['id']):
                     result[sid]['last_assistant_reply'] = reply
                 scopes[sid] = dest['scope'].key
-        except (OSError, ValueError, sqlite3.Error, RuntimeError) as error:
-            _warn_unavailable(error)
+        except (OSError, ValueError, sqlite3.Error, RuntimeError, PersistenceError) as error:
+            _warn_unavailable(error.__cause__ if isinstance(error, PersistenceError) and error.__cause__ else error)
     path = Path(launch_home) / 'mobile-push' / 'outbox.sqlite3'
     if scopes and path.is_file():
         try:
@@ -128,19 +127,7 @@ def page_replies(db, rows):
     ids = list({sid for chain in lineages.values() for sid in chain})
     if not ids:
         return {}
-    latest = db._read_all(f"""
-        WITH requested(session_id) AS (VALUES {','.join('(?)' for _ in ids)})
-        SELECT m.session_id, m.id, m.timestamp, substr(m.content, 1, 1200) AS head
-        FROM requested r JOIN messages m ON m.id = (
-            SELECT id FROM messages
-            WHERE session_id = r.session_id
-                AND role = 'assistant'
-                AND (active = 1 OR compacted = 1)
-                AND COALESCE(finish_reason, '') != 'tool_calls'
-                AND length(trim(COALESCE(content, ''), char(9)||char(10)||char(13)||' ')) > 0
-            ORDER BY id DESC LIMIT 1)
-    """, ids)
-    by_id = {r["session_id"]: r for r in latest}
+    by_id = mobile_reads(db).reply_heads(ids)
     result = {}
     for key, chain in lineages.items():
         candidates = [by_id[sid] for sid in chain if sid in by_id]
@@ -165,25 +152,22 @@ def live_reply(session, launch_home, stored_id):
     """Project the durable reply without hydrating a runtime or creating a store."""
     import logging
     import sqlite3
-    from persistence.sqlite._holder import StoreHolder
 
-    from persistence.sqlite.conversation._store.compression import get_compression_lineage
-    from persistence.sqlite.conversation._store.sessions import get_session
 
     path = Path(session.get("profile_home") or launch_home) / "state.db"
     if not path.is_file():
         return None
     try:
-        with StoreHolder(path, read_only=True) as db:
-            chain = get_compression_lineage(db, stored_id)
+        with open_persistence_reader(path) as db:
+            chain = db.lineage.lineage(stored_id)
             if not chain:
                 return None
-            root = get_session(db, chain[0])
+            root = db.sessions.get(chain[0])
             if root is None:
                 return None
-            root["_lineage_ids"] = chain
-            return page_replies(db, [root]).get(root["id"])
-    except (OSError, sqlite3.Error, RuntimeError) as error:
+            row = {"id": root.session_id, "last_read_at": root.last_read_at, "_lineage_ids": chain}
+            return page_replies(db, [row]).get(root.session_id)
+    except (OSError, sqlite3.Error, RuntimeError, PersistenceError) as error:
         logging.getLogger(__name__).warning("Inbox reply summary unavailable (%s)", type(error).__name__)
         return None
 
