@@ -149,6 +149,29 @@ class TestTakeCheckpoint:
         assert mgr.ensure_checkpoint("/", "root") is False
         assert mgr.ensure_checkpoint(str(Path.home()), "home") is False
 
+    def test_locked_index_stops_before_staging_and_recovers_next_turn(self, mgr, work_dir, caplog):
+        wd = str(work_dir)
+        assert mgr.ensure_checkpoint(wd, "first")
+        original = mgr.list_checkpoints(wd)
+        index_lock = _store_path() / "indexes" / f"{_project_hash(wd)}.lock"
+        index_lock.write_bytes(b"fixture writer")
+        (work_dir / "main.py").write_text("changed\n")
+
+        mgr.new_turn()
+        caplog.clear()
+        assert not mgr.ensure_checkpoint(wd, "blocked")
+        failures = [record.getMessage() for record in caplog.records
+                    if record.getMessage().startswith("Git command failed:")]
+        assert len(failures) == 1
+        assert " read-tree " in failures[0] and "File exists" in failures[0]
+        assert index_lock.read_bytes() == b"fixture writer"
+        assert mgr.list_checkpoints(wd) == original
+
+        index_lock.unlink()
+        mgr.new_turn()
+        assert mgr.ensure_checkpoint(wd, "recovered")
+        assert [c["reason"] for c in mgr.list_checkpoints(wd)] == ["recovered", "first"]
+
     def test_new_turn_resets_dedup_but_needs_changes(self, mgr, work_dir):
         assert mgr.ensure_checkpoint(str(work_dir), "turn 1") is True
         mgr.new_turn()

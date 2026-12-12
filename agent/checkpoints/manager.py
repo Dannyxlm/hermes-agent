@@ -1600,12 +1600,12 @@ class CheckpointManager:
                 allowed_returncodes={128},
             )
             if ok_ref and ref_commit:
-                _run_git(
-                    ["read-tree", ref_commit],
-                    store, working_dir,
-                    index_file=index_file,
-                    allowed_returncodes={128},
+                seeded, _, err = _run_git(
+                    ["read-tree", ref_commit], store, working_dir, index_file=index_file,
                 )
+                if not seeded:
+                    logger.debug("Checkpoint could not seed the index from the previous snapshot: %s", err)
+                    return False
             else:
                 try:
                     index_file.unlink()
