@@ -7,6 +7,7 @@ method_ctx.bind_module), so they reference server.py globals bare.
 from typing import Any
 import contextlib
 
+from hermes_cli.route_metrics import rpc_submit_mark as _submit_mark, rpc_submit_stage as _submit_stage
 from tui_gateway import user_device_sidecar
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -819,7 +820,9 @@ def _lock_in_submit_turn(
     the cut, mark the turn running + in flight.  Returns ``(err, survivor_fields)``; ``err`` is the
     ownership refusal itself (a str) when an idle-released lease cannot be re-claimed."""
     fields = {}
+    waiting = _submit_mark()
     with _session_turn_admission(session) as admitted:
+        _submit_mark("admission_wait", waiting)
         if not admitted:
             return _err(rid, 5035, "backend is retiring; reconnect to continue"), fields
         # The ownership check above ran before this lock: the idle reaper (which releases under it) may have
@@ -925,7 +928,9 @@ def _rebind_submit_transport(rid, sid, session, params):
     # Re-bind to the current transport: streaming must stay on the active websocket even
     # if a disconnect/fallback moved the session to stdio. Through _rebind_live_transport so a
     # socket that already closed cannot cancel the orphan reap without coming back (#116464).
+    waiting = _submit_mark()
     with _session_resume_lock:
+        _submit_mark("rebind_lock", waiting)
         if params.get("_mobile_expected_record") is not None:
             try:
                 mobile_session = _mobile_scope(params["_mobile_scope_params"])[3]
@@ -951,7 +956,9 @@ def _submit_busy_prompt(
     # finished between the two acquisitions, retry the claim rather than strand this
     # prompt in a queue whose drain already ran.
     while True:
+        waiting = _submit_mark()
         with session["history_lock"]:
+            _submit_mark("busy_lock", waiting)
             if not session.get("running"):
                 return None
             if internal_hosted_submit:
@@ -1091,10 +1098,11 @@ def _submit_prompt(rid, params: dict, image_paths=None, operations=None, receipt
         return err
     if hosted_images is not None:
         image_paths = hosted_images
-    if (limit_message := _ensure_active_session_slot(sid, session)) is not None:
-        # Refused HERE — before the busy queue, db row and agent build — so a refusal
-        # leaves the session untouched.  The reason travels as machine-readable data.
-        return _slot_refusal(rid, sid, session, text, params, limit_message, internal_hosted_submit)
+    with _submit_stage("slot"):
+        if (limit_message := _ensure_active_session_slot(sid, session)) is not None:
+            # Refused HERE — before the busy queue, db row and agent build — so a refusal
+            # leaves the session untouched.  The reason travels as machine-readable data.
+            return _slot_refusal(rid, sid, session, text, params, limit_message, internal_hosted_submit)
     # Rewritten every submit: a session alternates app window / HUD / live voice; a stale value misinforms.
     session["client_surface"] = params.get("surface") if params.get("surface") in _CLIENT_SURFACES else ""
     # Live-voice delegations carry the recent spoken transcript for the MODEL INPUT only (the persisted
@@ -1111,21 +1119,24 @@ def _submit_prompt(rid, params: dict, image_paths=None, operations=None, receipt
     turn_isolation = _session_uses_compute_host(session, _load_dashboard_process_isolation_config())
     if internal_hosted_submit and turn_isolation:
         return _err(rid, 4121, "hosted room turns do not support isolated compute workers yet")
-    t, err = _rebind_submit_transport(rid, sid, session, params)
+    with _submit_stage("rebind"):
+        t, err = _rebind_submit_transport(rid, sid, session, params)
     if err is not None:
         return err
-    busy_response = _submit_busy_prompt(
-        rid, sid, session, params, text, t, display_kind, turn_author,
-        internal_hosted_submit, has_truncation, image_paths, operations, receipts, attachment_admission)
+    with _submit_stage("busy_check"):
+        busy_response = _submit_busy_prompt(
+            rid, sid, session, params, text, t, display_kind, turn_author,
+            internal_hosted_submit, has_truncation, image_paths, operations, receipts, attachment_admission)
     if busy_response is not None:
         return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
     requested_rebind_ids = (
         {r for r in raw_rebind_ids if isinstance(r, int) and not isinstance(r, bool)}
         if isinstance(raw_rebind_ids, list) else None)
-    err, survivor_fields = _claim_submit_turn(
-        rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
-        internal_hosted_submit)
+    with _submit_stage("admission"):
+        err, survivor_fields = _claim_submit_turn(
+            rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
+            internal_hosted_submit)
     if err is not None:
         return err
     return _dispatch_admitted_submit(
@@ -1142,9 +1153,10 @@ def _dispatch_admitted_submit(
             return err
         if attachment_admission is not None:
             attachment_admission["dispatch_started"] = True
-        isolated_response = _dispatch_submit_isolated(
-            rid, sid, session, params, text, display_kind, display_metadata, image_paths,
-            turn_author, survivor_fields, auto_continue=not bool(receipts))
+        with _submit_stage("isolated_dispatch"):
+            isolated_response = _dispatch_submit_isolated(
+                rid, sid, session, params, text, display_kind, display_metadata, image_paths,
+                turn_author, survivor_fields, auto_continue=not bool(receipts))
         if isolated_response is not None:
             if isolated_response.get("error", {}).get("data", {}).get("dispatch_refused"):
                 if operations is not None:
@@ -1152,10 +1164,12 @@ def _dispatch_admitted_submit(
                 if attachment_admission is not None:
                     attachment_admission["dispatch_started"] = False
             if "result" in isolated_response:
-                _invalidate_gateway_caches(session.get("profile_home"))
+                with _submit_stage("invalidate"):
+                    _invalidate_gateway_caches(session.get("profile_home"))
             return isolated_response
-    if (err := _persist_session_row_for_submit(rid, session, text, display_kind)) is not None:
-        return err
+    with _submit_stage("persist"):
+        if (err := _persist_session_row_for_submit(rid, session, text, display_kind)) is not None:
+            return err
     if (err := _fence_submit_attachments(rid, session, operations, receipts)) is not None:
         return err
     # Before the worker starts: its message.start must see this submission as human (KTD7).
@@ -1164,6 +1178,7 @@ def _dispatch_admitted_submit(
     staged_user = session.get("_submit_user_row") or {}
     if isinstance(staged_user.get("_row_id"), int):
         survivor_fields["user_row_id"] = staged_user["_row_id"]
+    starting = _submit_mark()
     # A completed FAILED build must not wedge the session: rebuild, don't replay it.
     if not _restart_completed_failed_agent_build(sid, session, session.get("agent_ready")):
         _start_agent_build(sid, session)
@@ -1178,7 +1193,9 @@ def _dispatch_admitted_submit(
     if attachment_admission is not None:
         attachment_admission["dispatch_started"] = True
     run_thread.start()
-    _invalidate_gateway_caches(session.get("profile_home"))
+    _submit_mark("inline_start", starting)
+    with _submit_stage("invalidate"):
+        _invalidate_gateway_caches(session.get("profile_home"))
     return _ok(rid, {"status": "streaming", **survivor_fields})
 
 

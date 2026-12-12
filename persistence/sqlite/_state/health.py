@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import sys
 import threading
+import traceback
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -57,6 +59,40 @@ def is_structural_corruption_error(exc: BaseException) -> bool:
     )
 
 
+def _sqlite_operation() -> str:
+    """Identify the active storage caller even when a shared helper caught the error."""
+    frame = None
+    try:
+        root = Path(__file__).parents[1]
+        frame = sys._getframe(1)
+        for _ in range(16):
+            if frame is None:
+                break
+            code = frame.f_code
+            path = Path(code.co_filename)
+            if path.is_relative_to(root) and path.name not in {"health.py", "_holder.py"}:
+                if code.co_name.isidentifier() and path.stem.isidentifier():
+                    return f"{path.stem}.{code.co_name}:{frame.f_lineno}"
+            frame = frame.f_back
+    except Exception:
+        return "other"
+    finally:
+        frame = None
+    return "other"
+
+
+def _sqlite_origin(reason: object) -> str:
+    """Keep only Hermes module names and line numbers. No SQL, locals, source text or full paths."""
+    if not isinstance(reason, sqlite3.Error) or reason.__traceback__ is None:
+        return "other"
+    sites = []
+    for frame, line in traceback.walk_tb(reason.__traceback__):
+        module = frame.f_globals.get("__name__", "")
+        if isinstance(module, str) and module.startswith(("persistence.sqlite.", "hermes_cli.", "gateway.")):
+            sites.append(f"{module}:{line}")
+    return ">".join(sites[-6:]) or "other"
+
+
 def mark_storage_corrupt(db_path, reason: object) -> None:
     """Latch *db_path* as corrupt for the life of this process (idempotent)."""
     key = _key(db_path)
@@ -66,9 +102,11 @@ def mark_storage_corrupt(db_path, reason: object) -> None:
         _corrupt[key] = str(reason)
     logger.error(
         "state.db at %s is structurally corrupt (%s); session storage is reported as corrupt "
-        "until Hermes restarts on a recovered or restored file. Stop Hermes, then run "
+        "until Hermes restarts on a recovered or restored file. "
+        "sqlite_code=%s sqlite_version=%s origin=%s operation=%s. Stop Hermes, then run "
         "`hermes sessions recover --source %s --inspect-only` or restore a snapshot.",
-        db_path, reason, db_path,
+        db_path, reason, getattr(reason, "sqlite_errorcode", "unknown"), sqlite3.sqlite_version,
+        _sqlite_origin(reason), _sqlite_operation(), db_path,
     )
 
 

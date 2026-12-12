@@ -28,6 +28,7 @@ from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
 from gateway.user_device_bridge import note_connection as note_device_connection
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
+from hermes_cli.route_metrics import rpc_submit_mark, rpc_submit_stage
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptStoreError, StoreReplaced
@@ -952,7 +953,9 @@ class SessionAuthority:
         self.authorize(actor, request.ref, 'session:submit')
         if (transport := self.events.get(actor.transport_id)) is not None:
             note_device_connection(self, request.ref.session_id, transport)
+        waiting = rpc_submit_mark()
         async with self.sessions[request.ref.session_id].mutation_lock:
+            rpc_submit_mark("authority_lock", waiting)
             # Deletion can retire this session while the caller waits on its writer.
             self.authorize(actor, request.ref, 'session:submit')
             from gateway.session_ingress_media import capture_lease
@@ -1018,8 +1021,9 @@ class SessionAuthority:
                 lift(self.sessions[request.ref.session_id])
             return self._admitted(request.ref, None, row)
         from gateway.session_runtime_workers import tracked_write
-        return await tracked_write(self, admit, then=admitted, ordered=True,
-                                   after=partial(self._schedule_admitted, request.ref))
+        with rpc_submit_stage("authority_write"):
+            return await tracked_write(self, admit, then=admitted, ordered=True,
+                                       after=partial(self._schedule_admitted, request.ref))
 
     def _release_refused_capture(self, request, payload):
         """A refused submission's captured bytes have no owner unless another admission holds the

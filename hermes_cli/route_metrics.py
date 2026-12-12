@@ -65,6 +65,13 @@ def _percentile(histogram, bounds, count, fraction):
             return bounds[index] if index < len(bounds) else "overflow"
 
 
+# Fixed names only. Durations sharing one response are summed before aggregation.
+_SUBMIT_STAGES = frozenset({
+    "slot", "rebind", "rebind_lock", "busy_check", "busy_lock", "admission_wait", "admission", "persist",
+    "isolated_dispatch", "inline_start", "invalidate", "authority_lock", "authority_write",
+})
+
+
 class RouteMetrics:
     """One cheap lock per update; bounded storage, fixed histogram buckets."""
 
@@ -73,7 +80,7 @@ class RouteMetrics:
         self._lock = threading.Lock()
         self._rows = {}
 
-    def record(self, label, duration_ms, output_bytes, *, queue_ms=None, handler_ms=None):
+    def record(self, label, duration_ms, output_bytes, *, queue_ms=None, handler_ms=None, submit_ms=None):
         with self._lock:
             # Reserve the last slot for overflow, so the cap includes `other`.
             if label not in self._rows and len(self._rows) >= self.max_labels - 1:
@@ -86,6 +93,7 @@ class RouteMetrics:
                     [0] * (len(_BYTES) + 1),
                     0, [0] * (len(_DURATION_MS) + 1),
                     0, [0] * (len(_DURATION_MS) + 1),
+                    {},
                 ]
                 self._rows[label] = row
             row[0] += 1
@@ -99,13 +107,21 @@ class RouteMetrics:
                 row[6] += 1
                 row[7][bisect_left(_DURATION_MS, max(0.0, handler_ms))] += 1
 
+            if submit_ms and label[:2] == ("rpc", "prompt.submit"):
+                for name, elapsed in submit_ms.items():
+                    if name not in _SUBMIT_STAGES:
+                        continue
+                    if name not in row[8]:
+                        row[8][name] = [0] * (len(_DURATION_MS) + 1)
+                    row[8][name][bisect_left(_DURATION_MS, elapsed)] += 1
+
     def emit_summary(self):
         with self._lock:
             rows, self._rows = self._rows, {}
         if not rows:
             return
         summary = []
-        for label, (count, byte_total, durations, sizes, q_count, q_hist, h_count, h_hist) in sorted(rows.items()):
+        for label, (count, byte_total, durations, sizes, q_count, q_hist, h_count, h_hist, stages) in sorted(rows.items()):
             entry = {"label": label, "count": count, "bytes_total": byte_total,
                      "p50_ms": _percentile(durations, _DURATION_MS, count, .50),
                      "p95_ms": _percentile(durations, _DURATION_MS, count, .95),
@@ -120,6 +136,14 @@ class RouteMetrics:
                 entry["handler_p50_ms"] = _percentile(h_hist, _DURATION_MS, h_count, .50)
                 entry["handler_p95_ms"] = _percentile(h_hist, _DURATION_MS, h_count, .95)
                 entry["handler_p99_ms"] = _percentile(h_hist, _DURATION_MS, h_count, .99)
+            if stages:
+                entry["submit_stages"] = {
+                    name: {"count": sum(hist),
+                           "over_500_ms": sum(hist[_DURATION_MS.index(500) + 1:]),
+                           "p50_ms": _percentile(hist, _DURATION_MS, sum(hist), .50),
+                           "p95_ms": _percentile(hist, _DURATION_MS, sum(hist), .95)}
+                    for name, hist in sorted(stages.items())
+                }
             summary.append(entry)
         _LOG.info("route_metrics %s", json.dumps(summary, separators=(",", ":")))
 
@@ -167,6 +191,7 @@ class _RPCObservation:
         self.handler_started = None
         self.handler_finished = None
         self.finished = False
+        self.submit_ms = {} if method == "prompt.submit" else None
 
     def mark_handler_start(self):
         if self.handler_started is None:
@@ -177,6 +202,8 @@ class _RPCObservation:
             self.handler_finished = time.perf_counter()
 
     def reset_handler_timing(self):
+        if self.submit_ms is not None:
+            self.submit_ms.clear()
         self.handler_started = None
         self.handler_finished = None
 
@@ -195,7 +222,28 @@ class _RPCObservation:
             self.metrics.record((*self.label, status),
                                 max(0.0, (now - self.started) * 1000.0),
                                 len(text) if text.isascii() else len(text.encode("utf-8")),
-                                queue_ms=queue_ms, handler_ms=handler_ms)
+                                queue_ms=queue_ms, handler_ms=handler_ms,
+                                **({"submit_ms": self.submit_ms.copy()} if self.submit_ms else {}))
+
+
+def rpc_submit_mark(stage=None, start=None):
+    """Start or end a synchronous span on this handler. The reply owns its timings."""
+    obs = _RPC.get()
+    if obs is None or obs.submit_ms is None or obs.finished or obs.handler_finished is not None:
+        return None
+    now = time.perf_counter()
+    if start is not None and stage in _SUBMIT_STAGES:
+        obs.submit_ms[stage] = obs.submit_ms.get(stage, 0.0) + max(0.0, (now - start) * 1000)
+    return now
+
+
+@contextmanager
+def rpc_submit_stage(stage):
+    start = rpc_submit_mark()
+    try:
+        yield
+    finally:
+        rpc_submit_mark(stage, start)
 
 
 def rpc_arrival_time() -> float:

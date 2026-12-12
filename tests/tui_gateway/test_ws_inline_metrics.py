@@ -43,3 +43,110 @@ def test_inline_mobile_scope_refusal_is_counted(monkeypatch, caplog):
     assert rows[0]["count"] == 1
     assert rows[0]["bytes_total"] == len(reply.encode("utf-8"))
     assert "PRIVATE_ID_SENTINEL" not in logs[-1]
+
+
+def _observe_prompt(fn, caplog):
+    import asyncio
+    from hermes_cli.route_metrics import rpc_dispatch_metrics
+    metrics = RouteMetrics()
+
+    async def sink(message):
+        assert message["type"] == "websocket.send"
+
+    async def app(scope, receive, send):
+        with rpc_dispatch_metrics("prompt.submit", server._methods):
+            reply = await fn()
+            await send({"type": "websocket.send", "text": json.dumps(reply)})
+
+    scope = {"type": "websocket", "headers": [(b"user-agent", b"HermesMobile/123")]}
+    asyncio.run(RouteMetricsMiddleware(app, metrics)(scope, None, sink))
+    with caplog.at_level("INFO", logger="hermes_cli.web_server.route_metrics"):
+        metrics.emit_summary()
+    report = caplog.records[-1].message
+    assert "PRIVATE_SENTINEL" not in report
+    row, = json.loads(report.split("route_metrics ", 1)[1])
+    assert row["label"] == ["rpc", "prompt.submit", "phone", "123", "success"]
+    assert row["count"] == 1
+    return row["submit_stages"]
+
+
+def test_legacy_submit_observes_persist_without_changing_receipt(monkeypatch, tmp_path, caplog):
+    from types import SimpleNamespace
+    from hermes_cli import route_metrics
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.tui_gateway.test_submit_time_user_row import _desktop_session
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    sid, key = _desktop_session(monkeypatch, db)
+    clock = [0.0]
+    monkeypatch.setattr(route_metrics, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    original = server._persist_session_row_for_submit
+
+    def persist(*args):
+        clock[0] += 1.5
+        return original(*args)
+
+    monkeypatch.setattr(server, "_persist_session_row_for_submit", persist)
+    monkeypatch.setattr(server, "_start_agent_build", lambda *args: None)
+    monkeypatch.setattr(server, "_restart_completed_failed_agent_build", lambda *args: False)
+    monkeypatch.setattr(server, "_run_after_agent_ready", lambda *args, **kwargs: None)
+
+    async def submit():
+        reply = server.handle_request({"id": "PRIVATE_SENTINEL", "method": "prompt.submit", "params": {
+            "session_id": sid, "text": "PRIVATE_SENTINEL"}})
+        assert reply["result"]["user_row_id"] > 0
+        assert db.sessions.get(key).message_count == 1
+        return reply
+
+    try:
+        stages = _observe_prompt(submit, caplog)
+        assert stages["persist"] == {"count": 1, "over_500_ms": 1, "p50_ms": 2500, "p95_ms": 2500}
+        assert {"admission_wait", "admission", "inline_start", "invalidate", "slot", "busy_check", "rebind"} <= stages.keys()
+        assert {"rebind_lock", "busy_lock"} <= stages.keys()
+        assert "isolated_dispatch" not in stages
+    finally:
+        server._sessions.pop(sid, None)
+        db.close()
+
+
+def test_authority_submit_observes_lock_and_write_once(monkeypatch, tmp_path, caplog):
+    from hermes_cli.route_metrics import rpc_handler_timing
+    from tests.gateway.test_session_authority_cancel_settlement import _authority, _submit
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    monkeypatch.setattr(authority, "_schedule", lambda ref: None)
+
+    async def submit():
+        with rpc_handler_timing():
+            receipt = await _submit(authority, "PRIVATE_SENTINEL")
+        return {"id": "PRIVATE_SENTINEL", "result": {"id": receipt.admission_id}}
+
+    with db:
+        stages = _observe_prompt(submit, caplog)
+        assert set(stages) == {"authority_lock", "authority_write"}
+        assert all(value["count"] == 1 for value in stages.values())
+
+
+def test_isolated_submit_omits_inline_stages_and_keeps_reply(monkeypatch, tmp_path, caplog):
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.tui_gateway.test_submit_time_user_row import _desktop_session
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    sid, _ = _desktop_session(monkeypatch, db)
+    expected = server._ok("PRIVATE_SENTINEL", {"status": "streaming"})
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda *args: True)
+    monkeypatch.setattr(server, "_dispatch_submit_isolated", lambda *args, **kwargs: expected)
+
+    async def submit():
+        reply = server.handle_request({"id": "PRIVATE_SENTINEL", "method": "prompt.submit", "params": {
+            "session_id": sid, "text": "PRIVATE_SENTINEL"}})
+        assert reply == expected
+        return reply
+
+    try:
+        stages = _observe_prompt(submit, caplog)
+        assert {"isolated_dispatch", "invalidate"} <= stages.keys()
+        assert not {"persist", "inline_start"} & stages.keys()
+    finally:
+        server._sessions.pop(sid, None)
+        db.close()
