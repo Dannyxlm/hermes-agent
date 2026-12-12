@@ -40,7 +40,8 @@ class ActivityTrackingMixin:
 
     def _touch_activity(
         self, desc: str, *, provenance: Optional[ActivityProvenance] = None,
-        force_persist: bool = False, step_kind: Optional[str] = None, step_tool: Optional[str] = None,
+        force_persist: bool = False, persist: bool = True,
+        step_kind: Optional[str] = None, step_tool: Optional[str] = None,
     ) -> None:
         """Update the last-activity timestamp and description (thread-safe).
 
@@ -77,6 +78,8 @@ class ActivityTrackingMixin:
             # Real progress invalidates a reserved abort claim; an in-flight watchdog interrupt must abandon
             # itself at the final mutation edge.
             self._turn_liveness_abort_claim = None
+        if not persist:
+            return
         if os.environ.get("HERMES_KANBAN_TASK"):
             # Never let the bridge break the loop; this guard covers import-time failures.
             with suppress(Exception):

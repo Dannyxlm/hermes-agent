@@ -523,7 +523,7 @@ class TestConsentConfigRead:
 
     def test_cached_task_is_not_reused_after_consent_revocation(self, tmp_path, monkeypatch):
         import tools.browser_use_cli as bu
-        from tools import browser_session_lifecycle as lifecycle
+        from browser import session_lifecycle as lifecycle
 
         home = str(tmp_path)
         old = {"session_name": "rp_old", "home_key": home,

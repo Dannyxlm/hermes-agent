@@ -29,7 +29,7 @@ from gateway.status_inline_source import (
 from gateway.status_launcher import resolve_cli_launcher_names
 from hermes_constants import (
     _get_platform_default_hermes_home, get_hermes_home, get_process_hermes_home,
-    get_routing_process_hermes_home,
+    get_routing_process_hermes_home, profile_layout_name,
 )
 from hermes_cli._subprocess_compat import pid_exists_stdlib, process_start_time_stdlib
 from gateway.status_lock_dir import unusable_lock_dir, unusable_lock_dir_recovered
@@ -653,8 +653,8 @@ def _record_looks_like_gateway(record: dict[str, Any]) -> bool:
 
 
 def _profile_name_for_home(profile_home: Path) -> Optional[str]:
-    """Profile id for ``<root>/profiles/<name>``; None for the root/default home (bare gateway)."""
-    return profile_home.name if profile_home.parent.name == "profiles" else None
+    """Profile id for ``<root>/profiles/<name>`` (``..`` applied); None for the root/default home (bare gateway)."""
+    return profile_layout_name(profile_home)
 
 
 def profile_flag_value(command: str) -> Optional[str]:

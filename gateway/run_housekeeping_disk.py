@@ -29,7 +29,8 @@ def housekeeping_checkpoint_prune() -> None:
 class CheckpointPruneTick:
     """One worker at a time, without holding up the heartbeat or other chores."""
 
-    def __init__(self) -> None:
+    def __init__(self, runner=None) -> None:
+        self._runner = runner
         self._worker: Thread | None = None
 
     def __call__(self) -> None:
@@ -38,7 +39,10 @@ class CheckpointPruneTick:
             return
         from agent.memory_provider import spawn_context_thread
 
-        self._worker = spawn_context_thread(housekeeping_checkpoint_prune, name="checkpoint-prune")
+        from gateway.run_profile_reconcile import profile_scoped_chore
+
+        prune = profile_scoped_chore(self._runner, housekeeping_checkpoint_prune)
+        self._worker = spawn_context_thread(prune, name="checkpoint-prune")
         self._worker.start()
 
 

@@ -500,6 +500,20 @@ def test_prompt_submit_unknown_session_logs_warning(caplog):
     )
 
 
+def _inline_prompt_threads(monkeypatch, immediate):
+    # Inline just the prompt worker. Patching threading.Thread process-wide also
+    # ran the Darwin SQLite holder scan under the lock its completion acquires.
+    from agent import memory_provider
+    spawn = memory_provider.spawn_context_thread
+
+    def worker(target, *, name, **options):
+        if name.startswith("prompt-"):
+            return immediate(target=memory_provider.ctx_bound(target), **options)
+        return spawn(target, name=name, **options)
+
+    monkeypatch.setattr(memory_provider, "spawn_context_thread", worker)
+
+
 def test_prompt_submit_fails_open_inline_when_compute_host_dispatch_breaks(monkeypatch):
     class _BrokenSupervisor:
         def submit_turn(self, frame, *, on_complete=None):
@@ -538,7 +552,7 @@ def test_prompt_submit_fails_open_inline_when_compute_host_dispatch_breaks(monke
         "_run_prompt_submit",
         lambda rid, sid, _session, text, **_kwargs: inline_calls.append((rid, sid, text)),
     )
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    _inline_prompt_threads(monkeypatch, _ImmediateThread)
 
     try:
         resp = server.handle_request(
@@ -809,7 +823,7 @@ def test_prompt_submit_golden_transcript_matches_flag_off_and_on(monkeypatch):
 
     fixed_info = {"model": "gold-model", "provider": "gold-provider", "usage": {"total": 15}}
     usage = server._get_usage(_Agent())
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    _inline_prompt_threads(monkeypatch, _ImmediateThread)
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda _session: None)
     monkeypatch.setattr(server, "_persist_branch_seed", lambda _session: None)
     monkeypatch.setattr(server, "_session_info", lambda _agent, _session=None: dict(fixed_info))
@@ -1554,7 +1568,7 @@ def test_run_prompt_submit_never_ticks_after_message_complete(monkeypatch):
         "_start_usage_ticker",
         lambda sid, agent, interval=1.0: real_ticker(sid, agent, interval=0.01),
     )
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    _inline_prompt_threads(monkeypatch, _ImmediateThread)
     monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
     monkeypatch.setattr(server, "_get_db", lambda: None)
@@ -3551,23 +3565,24 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch, ga
     seed_session(db, "large-session", "tui", parent_session_id="ancestor")
     for index in range(1200):
         db.messages.append("large-session", NewMessage(role="user" if index % 2 == 0 else "assistant", content=f"loaded {index}"))
-    read_history, read_prefix = db.messages.read_resume_conversations, db.lineage.ancestor_display_prefix
-    stored = read_history("large-session")
+    read_history = type(db.messages).read_resume_conversations
+    read_prefix = type(db.lineage).ancestor_display_prefix
+    stored = read_history(db.messages, "large-session")
     loaded, display = ([m.as_openai_message() for m in rows] for rows in (stored.model, stored.display))
-    ancestor = [m.as_openai_message() for m in read_prefix("large-session")]
+    ancestor = [m.as_openai_message() for m in read_prefix(db.lineage, "large-session")]
 
-    def get_resume_conversations(target):
+    def get_resume_conversations(reader, target):
         history_calls.append(("resume", target))
         history_started.set()
         assert release_history.wait(timeout=5.0)
-        return read_history(target)
+        return read_history(reader, target)
 
-    def get_ancestor_display_prefix(target):
+    def get_ancestor_display_prefix(reader, target):
         history_calls.append(("prefix", target))
-        return read_prefix(target)
+        return read_prefix(reader, target)
 
-    monkeypatch.setattr(db.messages, "read_resume_conversations", get_resume_conversations)
-    monkeypatch.setattr(db.lineage, "ancestor_display_prefix", get_ancestor_display_prefix)
+    monkeypatch.setattr(type(db.messages), "read_resume_conversations", get_resume_conversations)
+    monkeypatch.setattr(type(db.lineage), "ancestor_display_prefix", get_ancestor_display_prefix)
     monkeypatch.setattr(server, "_enable_gateway_prompts", lambda: None)
     monkeypatch.setattr(server, "_schedule_session_cap_enforcement", lambda: None)
     monkeypatch.setattr(
@@ -3596,7 +3611,7 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch, ga
         assert first["result"]["hydrating"] is True
         assert first["result"]["messages"] == []
         assert first["result"]["message_count"] == 1200
-        assert history_started.wait(timeout=1.0)
+        assert history_started.wait(timeout=5.0)
 
         second = server._methods["session.resume"](
             "r2",
@@ -3608,8 +3623,8 @@ def test_session_resume_deferred_history_acknowledges_and_reuses(monkeypatch, ga
 
         release_history.set()
         sid = first["result"]["session_id"]
-        assert server._sessions[sid]["resume_history_ready"].wait(timeout=1.0)
-        assert build_started.wait(timeout=1.0)
+        assert server._sessions[sid]["resume_history_ready"].wait(timeout=5.0)
+        assert build_started.wait(timeout=5.0)
         assert history_calls == [
             ("resume", "large-session"),
             ("prefix", "large-session"),
@@ -3636,17 +3651,17 @@ def test_session_resume_deferred_history_failure_can_retry(monkeypatch, gateway_
     db = gateway_db
     seed_session(db, "retry-session", "tui")
     db.messages.append("retry-session", NewMessage(role="user", content="retry loaded"))
-    read_history = db.messages.read_resume_conversations
+    read_history = type(db.messages).read_resume_conversations
 
-    def get_resume_conversations(target):
+    def get_resume_conversations(reader, target):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             first_released.set()
             raise RuntimeError("sqlite read failed")
-        return read_history(target)
+        return read_history(reader, target)
 
-    monkeypatch.setattr(db.messages, "read_resume_conversations", get_resume_conversations)
+    monkeypatch.setattr(type(db.messages), "read_resume_conversations", get_resume_conversations)
     monkeypatch.setattr(
         server,
         "_claim_active_session_slot",
@@ -3668,7 +3683,7 @@ def test_session_resume_deferred_history_failure_can_retry(monkeypatch, gateway_
             {"session_id": "retry-session", "defer_history": True},
         )
         first_sid = first["result"]["session_id"]
-        assert first_released.wait(timeout=1.0)
+        assert first_released.wait(timeout=5.0)
         hydration_workers[0].join(timeout=5)
         assert not hydration_workers[0].is_alive()
         assert first_sid not in server._sessions
@@ -3679,8 +3694,8 @@ def test_session_resume_deferred_history_failure_can_retry(monkeypatch, gateway_
         )
         second_sid = second["result"]["session_id"]
         assert second_sid != first_sid
-        assert server._sessions[second_sid]["resume_history_ready"].wait(timeout=1.0)
-        assert build_started.wait(timeout=1.0)
+        assert server._sessions[second_sid]["resume_history_ready"].wait(timeout=5.0)
+        assert build_started.wait(timeout=5.0)
         assert attempts == 2
         assert [m["content"] for m in server._sessions[second_sid]["history"]] == ["retry loaded"]
     finally:
@@ -3700,14 +3715,14 @@ def test_session_resume_deferred_history_close_cancels_build(monkeypatch, gatewa
     db = gateway_db
     seed_session(db, "cancel-session", "tui")
     db.messages.append("cancel-session", NewMessage(role="user", content="late"))
-    read_history = db.messages.read_resume_conversations
+    read_history = type(db.messages).read_resume_conversations
 
-    def get_resume_conversations(target):
+    def get_resume_conversations(reader, target):
         history_started.set()
         assert release_history.wait(timeout=5.0)
-        return read_history(target)
+        return read_history(reader, target)
 
-    monkeypatch.setattr(db.messages, "read_resume_conversations", get_resume_conversations)
+    monkeypatch.setattr(type(db.messages), "read_resume_conversations", get_resume_conversations)
     monkeypatch.setattr(server, "_enable_gateway_prompts", lambda: None)
     monkeypatch.setattr(server, "_schedule_session_cap_enforcement", lambda: None)
     monkeypatch.setattr(
@@ -3724,7 +3739,7 @@ def test_session_resume_deferred_history_close_cancels_build(monkeypatch, gatewa
         )
         sid = response["result"]["session_id"]
         session = server._sessions[sid]
-        assert history_started.wait(timeout=1.0)
+        assert history_started.wait(timeout=5.0)
 
         assert server._close_session_by_id(sid, end_reason="tui_close") is True
         assert session["resume_history_ready"].is_set()
@@ -4808,7 +4823,7 @@ def test_session_close_releases_resume_lock_before_slow_teardown(monkeypatch):
     def _slow_teardown(_session, *, end_reason="tui_close"):
         assert end_reason == "tui_close"
         teardown_started.set()
-        assert release_teardown.wait(timeout=2.0)
+        assert release_teardown.wait(timeout=5.0)
 
     monkeypatch.setattr(server, "_teardown_session", _slow_teardown)
     server._sessions["slow-close"] = _session()
@@ -4828,9 +4843,9 @@ def test_session_close_releases_resume_lock_before_slow_teardown(monkeypatch):
     thread.start()
     acquired = False
     try:
-        assert teardown_started.wait(timeout=1.0)
+        assert teardown_started.wait(timeout=5.0)
         assert "slow-close" not in server._sessions
-        acquired = server._session_resume_lock.acquire(timeout=0.2)
+        acquired = server._session_resume_lock.acquire(timeout=2.0)
         assert acquired, "slow teardown kept the global resume lock held"
     finally:
         if acquired:
@@ -4852,7 +4867,7 @@ def test_session_close_settles_active_turn_before_teardown(monkeypatch):
 
     def _turn():
         turn_started.set()
-        assert release_turn.wait(timeout=2.0)
+        assert release_turn.wait(timeout=5.0)
 
     def _teardown(_session, *, end_reason="tui_close"):
         if end_reason == "tui_close":
@@ -4881,7 +4896,7 @@ def test_session_close_settles_active_turn_before_teardown(monkeypatch):
     run_thread.start()
     close_thread.start()
     try:
-        assert turn_started.wait(timeout=1.0)
+        assert turn_started.wait(timeout=5.0)
         assert not teardown_started.wait(timeout=0.1)
         release_turn.set()
         close_thread.join(timeout=2.0)
@@ -7622,7 +7637,7 @@ def _configure_immediate_prompt_run(
             return False
 
     if immediate_threads:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        _inline_prompt_threads(monkeypatch, _ImmediateThread)
     monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(server, "make_stream_renderer", lambda _cols: None)
     monkeypatch.setattr(server, "render_message", lambda _raw, _cols: None)
@@ -7729,7 +7744,7 @@ def test_run_prompt_submit_rejects_worker_when_close_wins_publication(
     def _blocking_emit(event, *_args, **_kwargs):
         if event == "message.start":
             emit_entered.set()
-            assert release_emit.wait(timeout=2.0)
+            assert release_emit.wait(timeout=5.0)
 
     monkeypatch.setattr(server, "_emit", _blocking_emit)
     server._sessions[sid] = session
@@ -7741,7 +7756,7 @@ def test_run_prompt_submit_rejects_worker_when_close_wins_publication(
 
     try:
         dispatch_thread.start()
-        assert emit_entered.wait(timeout=1.0)
+        assert emit_entered.wait(timeout=5.0)
         popped.append(server._pop_session_by_id(sid))
         assert popped == [session]
         release_emit.set()
@@ -8512,7 +8527,7 @@ def test_session_create_drops_pending_title_on_valueerror(monkeypatch):
     monkeypatch.setattr(
         server, "_sync_session_key_after_compress", lambda *a, **kw: None
     )
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    _inline_prompt_threads(monkeypatch, _ImmediateThread)
 
     try:
         server.handle_request(

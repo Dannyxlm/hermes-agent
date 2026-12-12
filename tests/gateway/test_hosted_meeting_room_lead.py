@@ -6,27 +6,34 @@ from pathlib import Path
 import pytest
 
 from gateway import hosted_rooms
+from persistence_assembly import open_persistence, profile_scope
 from tests.gateway.test_hosted_room_lead import MEMBERS, PROFILES, ROOM_ID, _events, _finish, _lead_room, _plan
 
 MEETING = {"kind": "standup", "schedule_local": "08:15", "timezone": "America/Edmonton"}
 
 
-def _create(db: Path, *, meeting: bool, routing: str = "lead") -> None:
+@pytest.fixture
+def db(tmp_path):
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        yield store
+
+
+def _create(db, *, meeting: bool, routing: str = "lead") -> None:
     hosted_rooms.create_room(
-        db, room_id=ROOM_ID, name="Meeting", members=MEMBERS,
+        db, placement="profile", room_id=ROOM_ID, name="Meeting", members=MEMBERS,
         authority_gateway_id=hosted_rooms.local_authority_gateway_id(), meeting=MEETING if meeting else None)
     if routing == "lead":
         _lead_room(db)
 
 
-def _post(db: Path, *, actor: str, text: str, event_id: str) -> int:
+def _post(db, *, actor: str, text: str, event_id: str) -> int:
     return hosted_rooms.append_event(
-        db, room_id=ROOM_ID, event_id=event_id, kind="message.user", actor={"kind": "user", "id": actor},
+        db, placement="profile", room_id=ROOM_ID, event_id=event_id, kind="message.user", actor={"kind": "user", "id": actor},
         payload={"text": text, "thread_id": "main"},
         authority_gateway_id=hosted_rooms.local_authority_gateway_id(), authority_epoch=1)["seq"]
 
 
-def _round(db: Path, seq: int) -> list[str]:
+def _round(db, seq: int) -> list[str]:
     members = []
     for _ in PROFILES:
         decision = _plan(db, seq)
@@ -39,8 +46,7 @@ def _round(db: Path, seq: int) -> list[str]:
     return members
 
 
-def test_owner_in_existing_meeting_main_routes_once_then_only_the_assignee_answers(tmp_path: Path):
-    db = tmp_path / "state.db"
+def test_owner_in_existing_meeting_main_routes_once_then_only_the_assignee_answers(db):
     _create(db, meeting=True)
     previous = _post(db, actor="team-room", text="@everyone prior batch", event_id="prior")
     assert _round(db, previous) == list(PROFILES)
@@ -78,9 +84,8 @@ def test_owner_in_existing_meeting_main_routes_once_then_only_the_assignee_answe
     (False, "lead", "team-room", False, "hello", "lead_routing"),
     (False, "lead", "team-room", True, "hello", "everyone"),
 ])
-def test_routing_boundaries(tmp_path: Path, meeting: bool, routing: str, actor: str,
+def test_routing_boundaries(db, meeting: bool, routing: str, actor: str,
                             prior: bool, text: str, expected: str):
-    db = tmp_path / "state.db"
     _create(db, meeting=meeting, routing=routing)
     if prior:
         seq = _post(db, actor="desktop", text="@everyone previous", event_id="prior")
@@ -118,7 +123,7 @@ def test_canonical_meeting_send_normalizes_main_and_runs_the_leads_assignment(tm
         settings = desktop("default", "groups.context", room_id=ROOM_ID, event_id="lead",
                            purpose="", notes="", routing="lead", lead_member_id="member-ada")
         assert settings["result"]["context"]["routing"] == "lead"
-        db = runner.session_authority.db.db_path
+        db = runner.session_authority.persistence
 
         def settled(event_id):
             return any(e["kind"] == "room.activity" and e["payload"].get("discussion_event_id") == event_id

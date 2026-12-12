@@ -78,9 +78,11 @@ def test_wake_cannot_claim_foreign_unbound_legacy_history(tmp_path, subject_kind
     from gateway.owner_identity import host_owner_subject
     from gateway.session_contract import SessionActor
     from gateway.session_identity import authenticated_subject
-    from gateway.session_local_migration import (bind_native_transport, require_history_claim,
+    from gateway.session_local_migration import (bind_native_transport,
                                                  adopt_legacy_session, unbind_native_transport)
-    from hermes_state import SessionDB
+    from gateway.session_persistence import owner_rule
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.sessions import NewSession
     from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
     subject = (host_owner_subject() if subject_kind == 'host-owner' else
@@ -88,30 +90,40 @@ def test_wake_cannot_claim_foreign_unbound_legacy_history(tmp_path, subject_kind
     actor = SessionActor(subject, str(tmp_path), frozenset({'session:create', 'session:read'}), 'wake')
     identity = {'provider': 'local', 'profile_id': str(tmp_path), 'instance_id': 'fixture',
                 'native_bootstrap': True, 'bootstrap_purpose': 'session-wake'}
-    with SessionDB(tmp_path / 'state.db') as db:
-        db.create_session('foreign', 'cli', user_id='uid:99999999')
-        db.create_session('own', 'tui', user_id=subject)
-        db.create_session('unstamped', 'cli')
-        authority = SimpleNamespace(db=db, profile_id=str(tmp_path), instance_id='fixture')
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        store.sessions.create(NewSession(session_id='foreign', source='cli', user_id='uid:99999999'))
+        store.sessions.create(NewSession(session_id='own', source='tui', user_id=subject))
+        store.sessions.create(NewSession(session_id='unstamped', source='cli'))
+        authority = SimpleNamespace(persistence=store, profile_id=str(tmp_path), instance_id='fixture')
+
+        def claim(sid):
+            return store.bindings.authorize_history(
+                session_id=sid, profile_id=actor.profile_id, subject=actor.subject, may_create=True,
+                native_transport=getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) == actor,
+                wake_transport=getattr(authority, '_wake_legacy_transports', {}).get(actor.transport_id) == actor,
+                owner=owner_rule())
+
         bind_native_transport(authority, actor, identity)
-        with db._read_ctx() as conn:
+        with pytest.raises(RuntimeStoreError, match='permission_denied'):
+            claim('foreign')
+        assert claim('own')
+        if subject_kind == 'host-owner':
+            assert claim('unstamped')
+        else:
             with pytest.raises(RuntimeStoreError, match='permission_denied'):
-                require_history_claim(authority, conn, actor, 'foreign')
-            require_history_claim(authority, conn, actor, 'own')
-            if subject_kind == 'host-owner':
-                require_history_claim(authority, conn, actor, 'unstamped')
-            else:
-                with pytest.raises(RuntimeStoreError, match='permission_denied'):
-                    require_history_claim(authority, conn, actor, 'unstamped')
+                claim('unstamped')
         with pytest.raises(RuntimeStoreError, match='not_found'):
-            adopt_legacy_session(authority, actor, db.get_session('foreign'))
+            adopt_legacy_session(authority, actor, store.sessions.get('foreign'))
         unbind_native_transport(authority, actor)
         with pytest.raises(RuntimeStoreError, match='not_found'):
-            adopt_legacy_session(authority, actor, db.get_session('own'))
+            adopt_legacy_session(authority, actor, store.sessions.get('own'))
         # Interactive native bootstrap still owns the legacy import lane.
         bind_native_transport(authority, actor, {**identity, 'bootstrap_purpose': 'interactive'})
-        with db._read_ctx() as conn:
-            require_history_claim(authority, conn, actor, 'foreign')
+        assert authority._native_legacy_transports[actor.transport_id] == actor
+        assert claim('unstamped')
+        # The native claim gate opens, but final authorization still honors the stored owner.
+        with pytest.raises(RuntimeStoreError, match='permission_denied'):
+            claim('foreign')
 
 
 def test_ticket_atomic_single_use_profile_purpose_expiry_and_capacity(monkeypatch):

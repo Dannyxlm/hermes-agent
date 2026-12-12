@@ -64,7 +64,7 @@ class CredentialPoolAdminMixin:
                 return None
             removed = self._entries.pop(index - 1)
             self._entries = [replace(e, priority=p) for p, e in enumerate(self._entries)]
-            self._persist(removed_ids=[removed.id])
+            self._persist(removed_ids=[removed.id], preserve_disk_order=False)
             if self._current_id == removed.id:
                 self._current_id = None
             return removed
@@ -85,7 +85,7 @@ class CredentialPoolAdminMixin:
             self._entries = sorted(entries, key=lambda e: e.priority)
             # Deliberate operator reorder: bump the ordering generation so stale routine
             # flushes from other live processes cannot write their old order back.
-            self._persist(reorder=True)
+            self._persist(reorder=True, preserve_disk_order=False)
             return self._find(lambda e: e.id == credential_id)
 
     def resolve_target(self, target: Any) -> tuple[Optional[int], Optional[PooledCredential], Optional[str]]:

@@ -1,5 +1,7 @@
 """Hermex live contracts through the public dispatcher on disposable SQLite."""
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -39,6 +41,12 @@ def result(method, **params):
     response = rpc(method, **params)
     assert "result" in response, response
     return response["result"]
+
+
+def _fixture_update(home, sql, args=()):
+    # Seed legacy and deliberately inconsistent rows on a disposable store.
+    with closing(sqlite3.connect(home / "state.db")) as connection, connection:
+        connection.execute(sql, args)
 
 
 def append(home, sid, role, text):
@@ -122,7 +130,7 @@ def test_search_old_assistant_ancestor_and_rewind(live_home):
     with SessionDB(db_path=live_home / "state.db") as db:
         for i in range(130):
             db.append_message("chat", "user", f"filler {i}")
-        db._conn.execute("UPDATE sessions SET end_reason='compression', ended_at=1 WHERE id='chat'")
+        _fixture_update(live_home, "UPDATE sessions SET end_reason='compression', ended_at=1 WHERE id='chat'")
         db.create_session("tip", "desktop", parent_session_id="chat")
         db.append_message("tip", "assistant", "continuation")
     page = result("session.search", query="needle", session_id="tip")
@@ -131,8 +139,7 @@ def test_search_old_assistant_ancestor_and_rewind(live_home):
     window = result("session.messages.window", session_id="tip", message_id=str(target),
                     expected_revision=page["revision"], limit=3)
     assert window["messages"][0]["id"] == target
-    with SessionDB(db_path=live_home / "state.db") as db:
-        db._conn.execute("UPDATE messages SET active=0, compacted=0 WHERE id=?", (target,))
+    _fixture_update(live_home, "UPDATE messages SET active=0, compacted=0 WHERE id=?", (target,))
     assert "error" in rpc("session.messages.window", session_id="tip", message_id=str(target),
                            expected_revision=page["revision"])
     assert not result("session.search", query="needle", session_id="tip")["results"]
@@ -172,8 +179,7 @@ def test_invalid_scope_and_limits_fail_closed(live_home, method, params, code):
 
 
 def test_search_id_and_title_only_results(live_home):
-    with SessionDB(db_path=live_home / "state.db") as db:
-        db._conn.execute("UPDATE sessions SET title='the unusual title' WHERE id='other'")
+    _fixture_update(live_home, "UPDATE sessions SET title='the unusual title' WHERE id='other'")
     for query in ("other", "unusual"):
         page = result("session.search", query=query)
         row = next(r for r in page["results"] if r["session_id"] == "other")
@@ -231,7 +237,7 @@ def test_search_hides_model_only_and_wrong_owner(live_home):
     with SessionDB(db_path=live_home / "state.db") as db:
         db.append_message("chat", "assistant", "needle private scaffold", display_metadata={"model_only": True})
         db.append_message("other", "assistant", "needle foreign owner")
-        db._conn.execute("UPDATE sessions SET profile_name='someone-else' WHERE id='other'")
+        _fixture_update(live_home, "UPDATE sessions SET profile_name='someone-else' WHERE id='other'")
     assert not result("session.search", query="needle")["results"]
     assert "error" in rpc("session.search", query="needle", session_id="other")
 
@@ -313,7 +319,7 @@ def test_legacy_catalog_is_opt_in_and_keeps_the_skill_memo(live_home, monkeypatc
     from agent import skill_commands
     first = result("commands.catalog")
     assert set(first) == {"pairs", "sub", "canon", "commands", "categories", "skills", "skill_count", "warning",
-                          "plugin_commands", "plugin_discovery_error"}
+                          "plugin_commands", "plugin_discovery_error", "plugin_busy_commands", "retired"}
     assert first["plugin_discovery_error"] == ""
     assert isinstance(first["plugin_commands"], dict)
     def unexpected_scan():
@@ -344,9 +350,8 @@ def test_cursor_contains_no_profile_path_or_query(live_home):
 
 
 def test_invalid_lineage_has_target_error_code(live_home):
-    with SessionDB(db_path=live_home / "state.db") as db:
-        db._conn.execute("UPDATE sessions SET parent_session_id='other', end_reason='compression' WHERE id='chat'")
-        db._conn.execute("UPDATE sessions SET parent_session_id='chat', end_reason='compression' WHERE id='other'")
+    _fixture_update(live_home, "UPDATE sessions SET parent_session_id='other', end_reason='compression' WHERE id='chat'")
+    _fixture_update(live_home, "UPDATE sessions SET parent_session_id='chat', end_reason='compression' WHERE id='other'")
     assert rpc("session.search", query="needle", session_id="chat")["error"]["code"] == 4400
 
 
@@ -373,8 +378,8 @@ def test_legacy_tool_call_copies_keep_the_canonical_representative(live_home):
         older = db.append_message("chat", "assistant", "needle original", timestamp=100, tool_calls=calls)
         calls[0]["function"]["arguments"] = "pruned"
         newer = db.append_message("chat", "assistant", "needle carried copy", timestamp=100, tool_calls=calls)
-        db._conn.execute("UPDATE messages SET display_identity=NULL, display_order=NULL WHERE session_id='chat'")
-        db._conn.execute("UPDATE messages SET active=0, compacted=1 WHERE id=?", (older,))
+        _fixture_update(live_home, "UPDATE messages SET display_identity=NULL, display_order=NULL WHERE session_id='chat'")
+        _fixture_update(live_home, "UPDATE messages SET active=0, compacted=1 WHERE id=?", (older,))
     found = result("session.search", query="needle", session_id="chat")
     assert [m["message_id"] for g in found["results"] for m in g["matches"]] == [str(newer)]
     window = result("session.messages.window", session_id="chat", message_id=str(newer),

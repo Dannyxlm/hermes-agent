@@ -37,7 +37,9 @@ def _iso_in(seconds):
     return (datetime.now(UTC) + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# (label, kind, status, body, headers, expected bench seconds)
+# (label, kind, status, body, headers, expected bench seconds). A body or headers naming an instant is a
+# callable rendered when the test runs: rendered at import, the instant ages by however long the rest of the
+# pytest process (collection, earlier files of a pooled batch) takes before this test.
 _PAYLOADS = [
     ("openai bare 429", "transient", 429,
      {"error": {"message": "Rate limit exceeded", "type": "rate_limit_error"}}, None, _SHORT),
@@ -52,7 +54,8 @@ _PAYLOADS = [
      None, _SHORT),
     ("claude window open, bucket reset far out", "transient", 429,
      {"type": "error", "error": {"type": "rate_limit_error", "message": "This request would exceed your account's rate limit."}},
-     {"anthropic-ratelimit-unified-status": "allowed", "anthropic-ratelimit-requests-reset": _iso_in(1800)}, _SHORT),
+     lambda: {"anthropic-ratelimit-unified-status": "allowed", "anthropic-ratelimit-requests-reset": _iso_in(1800)},
+     _SHORT),
     ("openrouter free model, reset after 3s", "window", 429,
      {"error": {"message": "Rate limit exceeded: free-models-per-min (reset after 3s)", "code": 429}}, None, 3),
     ("openrouter metadata.headers X-RateLimit-Reset (ms)", "window", 429,
@@ -117,15 +120,15 @@ def _bench(pool, error, token):
 @pytest.mark.parametrize(("label", "kind", "status", "body", "headers", "seconds"), _PAYLOADS, ids=[p[0] for p in _PAYLOADS])
 def test_real_payload_gets_its_kind_and_bench(tmp_path, monkeypatch, label, kind, status, body, headers, seconds):
     pool = _pool(tmp_path, monkeypatch)
+    body, headers = (value() if callable(value) else value for value in (body, headers))
     now = time.time()
     # Absolute instants (ISO, epoch ms) render here, not at import: a long collection or a loaded
     # host would otherwise spend the tolerance before the test even runs.
-    body = body() if callable(body) else body
     benched = _bench(pool, _ProviderError(status, body, headers), "sk-or-test-key-0000")
 
     assert benched.last_status == "exhausted", label
     assert benched.cooldown_kind == kind, label
-    # Absolute instants are rendered to whole seconds.
+    # Instants (ISO, epoch ms) are rendered to whole seconds.
     assert _exhausted_until(benched) - now == pytest.approx(seconds, abs=15), label
 
 

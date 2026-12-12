@@ -21,7 +21,7 @@ import type {
   DesktopVersionInfo,
   HermesConnection
 } from '@/global'
-import { checkHermesUpdate, getActionStatus, updateHermes } from '@/hermes'
+import { checkHermesUpdate, getActionStatus, setHermesUpdateChannel, updateHermes } from '@/hermes'
 import { translateNow } from '@/i18n'
 import { usesCodexUpdates } from '@/lib/codex-update'
 import { persistString, storedString } from '@/lib/storage'
@@ -55,6 +55,8 @@ import { reconnectGateway } from '@/store/gateway-reconnect'
 import { recordIaAction } from '@/store/ia-metrics'
 import { $notifications, dismissNotification, notify } from '@/store/notifications'
 import { $connection } from '@/store/session'
+import { createUpdateCheckLane, mapBackendCheck as mapStockBackendCheck } from '@/store/updates-backend-check'
+import type { SourceUpdateChannel } from '@/store/updates-channel'
 import type { BackendUpdateCheckResponse, UpdateReceiptSummary } from '@/types/hermes'
 
 /** Keyed per retired-channel revision: a new retirement (or a revision bump on
@@ -746,72 +748,50 @@ export function verifiedManagedBehind(source: DesktopManagedSourceUpdate | undef
   return source.commitsBehind ?? null
 }
 
-function backendRollbackMetadata(res: BackendUpdateCheckResponse) {
-  // Managed releases move through the paired release train, never the stock rollback action.
-  if (res.managed_source) {
-    return { rollback: false, held: undefined, sourceVersion: undefined }
-  }
-
-  return {
-    rollback: Boolean(res.rollback_to),
-    held: res.held ?? undefined,
-    sourceVersion: res.rollback_to || res.source_version || undefined
-  }
-}
-
-function backendTargetSha(
-  res: BackendUpdateCheckResponse,
-  managedBehind: number | null,
-  upstreamHead: DesktopManagedSourceUpdate['upstreamHead'],
-) {
-  if (res.managed_source) return managedBehind !== null ? upstreamHead : undefined
-  return res.update_available ? `backend:${res.current_version}` : undefined
-}
-
 export function mapBackendCheck(res: BackendUpdateCheckResponse): DesktopUpdateStatus {
-  const backendBehind = res.behind === undefined ? 0 : res.behind
-  const checkFailed = !res.managed_source && res.can_apply && res.behind === null
+  if (!res.managed_source) {
+    return mapStockBackendCheck(res)
+  }
+
   const managed = res.managed_source
 
-  const managedSource = managed
-    ? {
-        availability: managed.availability,
-        schemaVersion: managed.schema_version,
-        countBasis: managed.count_basis,
-        stale: managed.stale,
-        statusError: managed.status_error,
-        runningRelease: managed.running_release,
-        releaseId: managed.release_id,
-        hermesVersion: managed.hermes_version,
-        runningSource: managed.running_source,
-        runningUpstreamBase: managed.running_upstream_base,
-        trackedUpstream: managed.tracked_upstream,
-        upstreamHead: managed.upstream_head,
-        commitsBehind: managed.commits_behind,
-        runningSourceIsAncestorOfUpstream: managed.running_source_is_ancestor_of_upstream,
-        localPatchCount: managed.local_patch_count,
-        overlayCount: managed.overlay_count,
-        overlayIds: managed.overlay_ids,
-        carriedCommitCount: managed.carried_commit_count,
-        installMode: managed.install_mode,
-        lastFetchedAt: managed.last_fetched_at,
-        generatedAt: managed.generated_at,
-        ageSeconds: managed.age_seconds,
-        candidateStatus: managed.candidate_status,
-        candidateTargetRevision: managed.candidate_target_revision,
-        candidateTargetIsAncestorOfUpstream: managed.candidate_target_is_ancestor_of_upstream,
-        runningUpstreamBaseIsAncestorOfCandidateTarget: managed.running_upstream_base_is_ancestor_of_candidate_target,
-        candidateTargetCommitsBehind: managed.candidate_target_commits_behind,
-        blockers: managed.blockers,
-        nextAction: managed.next_action,
-        sourceWorktreeClean: managed.source_worktree_clean,
-        sourceRefsRemotelyReachable: managed.source_refs_remotely_reachable,
-        canBuildCandidate: managed.can_build_candidate,
-        candidateRequestAvailable: managed.candidate_request_available,
-        refreshRequestAvailable: managed.refresh_request_available,
-        refreshRequest: managed.refresh_request
-      }
-    : undefined
+  const managedSource = {
+    availability: managed.availability,
+    schemaVersion: managed.schema_version,
+    countBasis: managed.count_basis,
+    stale: managed.stale,
+    statusError: managed.status_error,
+    runningRelease: managed.running_release,
+    releaseId: managed.release_id,
+    hermesVersion: managed.hermes_version,
+    runningSource: managed.running_source,
+    runningUpstreamBase: managed.running_upstream_base,
+    trackedUpstream: managed.tracked_upstream,
+    upstreamHead: managed.upstream_head,
+    commitsBehind: managed.commits_behind,
+    runningSourceIsAncestorOfUpstream: managed.running_source_is_ancestor_of_upstream,
+    localPatchCount: managed.local_patch_count,
+    overlayCount: managed.overlay_count,
+    overlayIds: managed.overlay_ids,
+    carriedCommitCount: managed.carried_commit_count,
+    installMode: managed.install_mode,
+    lastFetchedAt: managed.last_fetched_at,
+    generatedAt: managed.generated_at,
+    ageSeconds: managed.age_seconds,
+    candidateStatus: managed.candidate_status,
+    candidateTargetRevision: managed.candidate_target_revision,
+    candidateTargetIsAncestorOfUpstream: managed.candidate_target_is_ancestor_of_upstream,
+    runningUpstreamBaseIsAncestorOfCandidateTarget: managed.running_upstream_base_is_ancestor_of_candidate_target,
+    candidateTargetCommitsBehind: managed.candidate_target_commits_behind,
+    blockers: managed.blockers,
+    nextAction: managed.next_action,
+    sourceWorktreeClean: managed.source_worktree_clean,
+    sourceRefsRemotelyReachable: managed.source_refs_remotely_reachable,
+    canBuildCandidate: managed.can_build_candidate,
+    candidateRequestAvailable: managed.candidate_request_available,
+    refreshRequestAvailable: managed.refresh_request_available,
+    refreshRequest: managed.refresh_request
+  }
 
   const managedBehind = verifiedManagedBehind(managedSource)
 
@@ -819,24 +799,20 @@ export function mapBackendCheck(res: BackendUpdateCheckResponse): DesktopUpdateS
     managedSource.canBuildCandidate = false
   }
 
+  // Managed immutable runtimes use the paired release train, never the stock
+  // rollback, channel selector or apply paths. Keep the stock display fields.
   return {
-    // A managed immutable runtime cannot apply an update in place, but it does
-    // support the dedicated source-monitor/update-train surface.
-    supported: Boolean(managed) || res.can_apply,
-    error: checkFailed ? 'check-failed' : undefined,
-    message: res.message ?? undefined,
-    updateAvailable: managed ? managedBehind !== null && managedBehind > 0 : res.update_available,
-    behind: managed ? (managedBehind ?? undefined) : backendBehind === null || backendBehind < 0 ? null : backendBehind,
-    ...backendRollbackMetadata(res),
-    aheadOfRelease: typeof res.ahead_of_release === 'boolean' ? res.ahead_of_release : undefined,
-    currentVersion: res.current_version,
-    channel: res.channel?.trim() || undefined,
-    branch: res.branch?.trim() || undefined,
-    latestTag:
-      !managed && res.update_available && res.source_version && !res.rollback_to ? `v${res.source_version}` : undefined,
-    targetSha: backendTargetSha(res, managedBehind, managedSource?.upstreamHead),
-    commits: res.commits,
-    fetchedAt: Date.now(),
+    ...mapStockBackendCheck(res),
+    supported: true,
+    error: undefined,
+    updateAvailable: managedBehind !== null && managedBehind > 0,
+    behind: managedBehind ?? undefined,
+    rollback: false,
+    held: undefined,
+    sourceVersion: undefined,
+    channelSelectable: undefined,
+    latestTag: undefined,
+    targetSha: managedBehind !== null ? managedSource.upstreamHead : undefined,
     managedSource
   }
 }
@@ -850,16 +826,31 @@ export interface UpdateCheckOptions {
 // (if any) clears — set when a check is requested while another is already
 // running for a different target, so that target isn't silently dropped.
 let backendCheckPendingKey: string | undefined
+const backendCheckLane = createUpdateCheckLane()
+const clientCheckLane = createUpdateCheckLane()
 
-export async function checkBackendUpdates({
+function drainPendingBackendCheck(requestKey: string): void {
+  const pendingKey = backendCheckPendingKey
+
+  backendCheckPendingKey = undefined
+
+  // Someone asked for a check for a different (still-active) target while
+  // this one was in flight — run it now instead of leaving that target
+  // showing whatever this request happened to return.
+  if (pendingKey && pendingKey !== requestKey && pendingKey === backendStatusScopeKey()) {
+    void checkBackendUpdates()
+  }
+}
+
+export function checkBackendUpdates({
   force = false
 }: UpdateCheckOptions = {}): Promise<DesktopUpdateStatus | null> {
   if (cloudOwnsUpdates('backend')) {
-    return null
+    return Promise.resolve(null)
   }
 
   if (!isRemoteMode()) {
-    return $backendUpdateStatus.get()
+    return Promise.resolve($backendUpdateStatus.get())
   }
 
   // Bind this request to the full connection identity active when it started
@@ -869,100 +860,88 @@ export async function checkBackendUpdates({
   const requestKey = backendStatusScopeKey()
 
   if ($backendUpdateChecking.get()) {
+    const running = backendCheckLane.inFlight(requestKey)
+
+    if (running) {
+      return running.then(
+        res => res ?? (backendStatusScopeKey() === requestKey ? checkBackendUpdates({ force }) : $backendUpdateStatus.get())
+      )
+    }
     backendCheckPendingKey = requestKey
 
-    return $backendUpdateStatus.get()
+    return Promise.resolve($backendUpdateStatus.get())
   }
 
   $backendUpdateChecking.set(true)
 
-  try {
-    const status = mapBackendCheck(await checkHermesUpdate(force))
-
-    if (backendStatusScopeKey() === requestKey) {
+  return backendCheckLane.runCheck({
+    key: requestKey,
+    stillOnKey: () => backendStatusScopeKey() === requestKey,
+    execute: async () => mapBackendCheck(await checkHermesUpdate(force)),
+    commit: status => {
       $backendUpdateStatus.set(status)
       maybeNotifyUpdateAvailable(status, 'backend')
-    }
-
-    return status
-  } catch (error) {
-    const fallback: DesktopUpdateStatus = {
+    },
+    onError: error => ({
       supported: $backendUpdateStatus.get()?.supported ?? true,
       error: 'check-failed',
       message: error instanceof Error ? error.message : String(error),
       fetchedAt: Date.now()
-    }
-
-    if (backendStatusScopeKey() === requestKey) {
-      $backendUpdateStatus.set(fallback)
-    }
-
-    return fallback
-  } finally {
-    $backendUpdateChecking.set(false)
-
-    const pendingKey = backendCheckPendingKey
-
-    backendCheckPendingKey = undefined
-
-    // Someone asked for a check for a different (still-active) target while
-    // this one was in flight — run it now instead of leaving that target
-    // showing whatever this request happened to return.
-    if (pendingKey && pendingKey !== requestKey && pendingKey === backendStatusScopeKey()) {
-      void checkBackendUpdates()
-    }
-  }
+    }),
+    commitError: fallback => $backendUpdateStatus.set(fallback),
+    readCached: () => $backendUpdateStatus.get(),
+    onSettle: () => {
+      $backendUpdateChecking.set(false)
+      drainPendingBackendCheck(requestKey)
+    },
+    retry: () => checkBackendUpdates({ force })
+  })
 }
 
-export async function checkUpdates({ force = false }: UpdateCheckOptions = {}): Promise<DesktopUpdateStatus | null> {
+export function checkUpdates({ force = false }: UpdateCheckOptions = {}): Promise<DesktopUpdateStatus | null> {
   const bridge = window.hermesDesktop?.updates
 
-  if (!bridge || $updateChecking.get() || cloudOwnsUpdates('client')) {
-    return $updateStatus.get()
+  if (!bridge || cloudOwnsUpdates('client')) {
+    return Promise.resolve($updateStatus.get())
+  }
+  if ($updateChecking.get()) {
+    const running = clientCheckLane.inFlight('client')
+
+    return running ? running.then(res => res ?? checkUpdates({ force })) : Promise.resolve($updateStatus.get())
   }
 
   $updateChecking.set(true)
 
-  try {
-    const checked = await bridge.check({ force })
-    const currentUpstream = $updateStatus.get()?.upstreamTracking
-    const checkedUpstream = checked.upstreamTracking
+  return clientCheckLane.runCheck({
+    key: 'client',
+    stillOnKey: () => true,
+    execute: async () => ({ ...(await bridge.check({ force })) }),
+    commit: status => {
+      status.upstreamTracking = newestUpstreamTracking($updateStatus.get()?.upstreamTracking, status.upstreamTracking)
+      $updateStatus.set(status)
+      if (status.retirement) {
+        maybeNotifyDiscontinued(status.retirement)
+      }
+      maybeNotifyUpdateAvailable(status, 'client')
+      void refreshDesktopVersion()
+    },
+    onError: error => {
+      const previous = $updateStatus.get()
 
-    const upstreamTracking = newestUpstreamTracking(currentUpstream, checkedUpstream)
-
-    const status = {
-      ...checked,
-      upstreamTracking
-    }
-
-    $updateStatus.set(status)
-
-    if (status.retirement) {
-      maybeNotifyDiscontinued(status.retirement)
-    }
-
-    maybeNotifyUpdateAvailable(status, 'client')
-    void refreshDesktopVersion()
-
-    return status
-  } catch (error) {
-    const previous = $updateStatus.get()
-
-    const fallback: DesktopUpdateStatus = {
-      supported: previous?.supported ?? true,
-      branch: previous?.branch,
-      error: 'check-failed',
-      message: error instanceof Error ? error.message : String(error),
-      fetchedAt: Date.now(),
-      upstreamTracking: previous?.upstreamTracking
-    }
-
-    $updateStatus.set(fallback)
-
-    return fallback
-  } finally {
-    $updateChecking.set(false)
-  }
+      return {
+        supported: previous?.supported ?? true,
+        branch: previous?.branch,
+        error: 'check-failed',
+        message: error instanceof Error ? error.message : String(error),
+        fetchedAt: Date.now(),
+        upstreamTracking: previous?.upstreamTracking
+      }
+    },
+    commitError: fallback => $updateStatus.set(fallback),
+    readCached: () => $updateStatus.get(),
+    onSettle: () => $updateChecking.set(false),
+    retry: () => checkUpdates({ force })
+  })
 }
 
 function newestUpstreamTracking(
@@ -1057,68 +1036,69 @@ export async function checkUpstreamTracking(): Promise<DesktopUpstreamTracking |
   }
 }
 
-export type SourceUpdateChannel = 'main' | 'stable'
-
-/** What a source checkout follows, for display; null where a package owns the channel. */
-export type SourceUpdateTrack = { kind: 'stable' } | { kind: 'main' } | { kind: 'branch'; name: string }
-
-export function sourceUpdateTrack(status: DesktopUpdateStatus | null): SourceUpdateTrack | null {
-  if (!status?.supported || (status.mechanism !== 'posix-handoff' && status.mechanism !== 'windows-handoff')) {
-    return null
-  }
-
-  if (status.channel === 'stable') {
-    return { kind: 'stable' }
-  }
-
-  if (status.channel !== undefined || !status.branch) {
-    return null
-  }
-
-  return status.branch === 'main' ? { kind: 'main' } : { kind: 'branch', name: status.branch }
-}
-
-/**
- * The selectable channel of a source checkout, or null where the selector must not
- * appear: packages own their channel, runtimes older than the flag cannot save one,
- * and a custom branch is neither stable releases nor every commit on main.
- */
-export function sourceUpdateChannel(status: DesktopUpdateStatus | null): SourceUpdateChannel | null {
-  const source = status?.mechanism === 'posix-handoff' || status?.mechanism === 'windows-handoff'
-
-  if (!status?.supported || !source || !status.channelSelectable) {
-    return null
-  }
-
-  if (status.channel === 'stable') {
-    return 'stable'
-  }
-
-  return status.channel === undefined && status.branch === 'main' ? 'main' : null
-}
-
 /**
  * Persist the source checkout's channel; the reply is a fresh check against it.
  * An unreachable release still returns a status naming the saved channel.
  */
-export async function setUpdateChannel(channel: SourceUpdateChannel): Promise<DesktopUpdateStatus> {
+export function setUpdateChannel(channel: SourceUpdateChannel): Promise<DesktopUpdateStatus> {
   const setChannel = window.hermesDesktop?.updates?.setChannel
 
   if (!setChannel) {
-    throw new Error('This installation cannot change its update channel.')
+    return Promise.reject(new Error('This installation cannot change its update channel.'))
   }
 
   $updateChecking.set(true)
 
-  try {
-    const status = await setChannel(channel)
-    $updateStatus.set(status)
-    maybeNotifyUpdateAvailable(status, 'client')
+  return clientCheckLane.runSave(
+    'client',
+    async isCurrent => {
+      const status = await setChannel(channel)
 
-    return status
-  } finally {
-    $updateChecking.set(false)
+      if (isCurrent()) {
+        $updateStatus.set(status)
+        maybeNotifyUpdateAvailable(status, 'client')
+      }
+
+      return status
+    },
+    () => $updateStatus.get(),
+    () => $updateChecking.set(false)
+  )
+}
+
+/**
+ * Persist the connected remote/Webapp source backend's channel via
+ * `POST /api/hermes/update/channel`; the reply is a fresh forced check against it.
+ */
+export function setBackendUpdateChannel(
+  channel: SourceUpdateChannel,
+  owner?: ResolvedOwner
+): Promise<DesktopUpdateStatus> {
+  if (cloudOwnsUpdates('backend') || !isRemoteMode()) {
+    return Promise.reject(new Error('This machine cannot change its update channel.'))
   }
+
+  const requestKey = backendStatusScopeKey()
+  $backendUpdateChecking.set(true)
+
+  return backendCheckLane.runSave(
+    requestKey,
+    async isCurrent => {
+      const status = mapBackendCheck(await setHermesUpdateChannel(channel, owner))
+
+      if (backendStatusScopeKey() === requestKey && isCurrent()) {
+        $backendUpdateStatus.set(status)
+        maybeNotifyUpdateAvailable(status, 'backend')
+      }
+
+      return status
+    },
+    () => $backendUpdateStatus.get(),
+    () => {
+      $backendUpdateChecking.set(false)
+      drainPendingBackendCheck(requestKey)
+    }
+  )
 }
 
 const CLOUD_OWNED: DesktopUpdateApplyResult = { ok: false, error: 'cloud-managed' }
@@ -2041,9 +2021,26 @@ function resolveEverythingBackendTarget(options?: ApplyEverythingOptions): Apply
   return { ...options, backendConnectionId, owner, ownerMode }
 }
 
+async function resolveEverythingClientStatus(
+  cachedClientStatus: DesktopUpdateStatus | null,
+  saveGenAtStart: number
+): Promise<DesktopUpdateStatus | null> {
+  const fresh = await checkUpdates({ force: true }).catch((): null => null)
+  const fallback =
+    clientCheckLane.isCacheCurrent() && clientCheckLane.saveGeneration() === saveGenAtStart
+      ? cachedClientStatus
+      : null
+
+  return fresh?.error ? fallback : (fresh ?? fallback)
+}
+
+const snapshotClientCache = (): DesktopUpdateStatus | null =>
+  clientCheckLane.isCacheCurrent() ? $updateStatus.get() : null
+
 async function runEverythingUpdate(options?: ApplyEverythingOptions): Promise<void> {
   $updateEverything.set({ running: true })
-  const cachedClientStatus = $updateStatus.get()
+  const cachedClientStatus = snapshotClientCache()
+  const saveGenAtStart = clientCheckLane.saveGeneration()
   const pinned = resolveEverythingBackendTarget(options)
 
   try {
@@ -2097,8 +2094,7 @@ async function runEverythingUpdate(options?: ApplyEverythingOptions): Promise<vo
     //    leave the app stale — the exact failure this flow exists to prevent.
     //    `checkUpdates()` resolves with an error-status rather than rejecting,
     //    so fall back to the pre-flow snapshot when the live check can't answer.
-    const freshClientStatus = await checkUpdates({ force: true }).catch((): null => null)
-    const clientStatus = freshClientStatus?.error ? cachedClientStatus : (freshClientStatus ?? cachedClientStatus)
+    const clientStatus = await resolveEverythingClientStatus(cachedClientStatus, saveGenAtStart)
 
     if ((clientStatus?.behind ?? 0) > 0 || clientStatus?.updateAvailable) {
       $updateOverlayTarget.set('client')

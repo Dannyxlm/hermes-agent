@@ -4,6 +4,7 @@ import logging
 
 from gateway.platforms.base_log_safety import safe_url_for_log
 from gateway.platforms.base import ssrf_redirect_guard
+from .file_urls import is_slack_file_url, is_slack_signin_redirect
 
 logger = logging.getLogger("plugins.platforms.slack.adapter")
 
@@ -43,7 +44,7 @@ async def _download_slack_file_bytes(
     if not is_safe_url(url):
         raise ValueError(
             f"Blocked unsafe Slack file URL (SSRF protection): {safe_url_for_log(url)}")
-    if not self._is_slack_cdn_url(url):
+    if not is_slack_file_url(url):
         raise ValueError(
             "Blocked non-Slack-CDN file URL (token-exfiltration protection): "
             f"{safe_url_for_log(url)}")
@@ -68,7 +69,11 @@ async def _download_slack_file_bytes(
                         raise ValueError(
                             "Blocked unsafe Slack file redirect (SSRF protection): "
                             f"{safe_url_for_log(target)}")
-                    if not self._is_slack_cdn_url(target):
+                    if not is_slack_file_url(target):
+                        if is_slack_signin_redirect(target):
+                            raise ValueError(
+                                f"Slack returned HTML instead of {html_label} (sign-in redirect); "
+                                "check bot token scopes and file permissions")
                         raise ValueError(
                             "Blocked non-Slack-CDN file redirect (token-exfiltration protection): "
                             f"{safe_url_for_log(target)}")

@@ -559,7 +559,12 @@ def test_commit_sharing_an_mtime_tick_is_still_read(watcher_home):
     finally:
         writer.close()
 
-    assert ("sessions.changed", {}) in events
+    payload, = _event_payloads(events, "sessions.changed")
+    assert payload["profiles"] == ["default"]
+    change, = payload["changes"]
+    assert change["profile"] == "default" and change["session_ids"] == ["s2"]
+    assert not change["full_refresh"]
+
 
 def test_skill_installed_from_another_terminal_broadcasts_skills_changed(watcher_home, monkeypatch):
     """CFG-8: the gateway notices a new skill dir and tells attached clients to refetch

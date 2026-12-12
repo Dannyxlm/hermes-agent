@@ -27,6 +27,8 @@ def isolated_watcher(tmp_path, monkeypatch):
     (home / "skills").mkdir(parents=True)
     (home / "config.yaml").write_text("display: {}\n", encoding="utf-8")
 
+    # This fixture exercises a connected palette. With no listener, the gateway sleeps.
+    monkeypatch.setattr(server, "_stdio_is_rpc_channel", True)
     monkeypatch.setattr(server, "_hermes_home", str(home))
     monkeypatch.setattr(server, "_served_profile_homes", set())
     monkeypatch.setattr(server, "_cfg_cache", None)

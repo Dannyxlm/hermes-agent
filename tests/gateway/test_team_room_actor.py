@@ -32,7 +32,8 @@ async def test_websocket_gate_stamps_only_redeemed_ticket_origin(tmp_path, monke
     from hermes_cli import web_server as web
     tickets = TicketStore('owner', frozenset({str(tmp_path)}))
     ticket = tickets.mint(profile_id=str(tmp_path), subject='fixture', purpose=purpose, scope='host')
-    authority = SimpleNamespace(db=SimpleNamespace(db_path=tmp_path / 'state.db'), profile_id=str(tmp_path), runner=None)
+    authority = SimpleNamespace(persistence=SimpleNamespace(scope=SimpleNamespace(profile_dir=tmp_path.resolve())),
+                                profile_id=str(tmp_path), runner=None)
     runner = SimpleNamespace(_draining=False, session_runtime_descriptor={'state': 'ready'},
                              session_authority=authority, session_ticket_store=tickets)
     seen = []
