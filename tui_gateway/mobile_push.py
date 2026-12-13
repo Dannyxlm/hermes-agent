@@ -1,6 +1,7 @@
 """Process-owned APNs worker; reusable by authenticated Team and Chats adapters."""
 
 import atexit
+import hashlib
 import logging
 import os
 import sqlite3
@@ -15,6 +16,43 @@ from .mobile_push_provider import APNsProvider
 from .mobile_push_store import PushStore
 
 logger = logging.getLogger(__name__)
+
+_PROVIDER_STATUS_MAP = {
+    "accepted": "success",
+    "retry": "transient_failure",
+    "invalid": "invalid_token",
+}
+
+
+def _alert_delivery_audit_fields(job, outcome, *, reason=""):
+    """Content-free per-alert delivery summary: scope hash, valid reply row, flag, provider status."""
+    payload = job.get("payload") if isinstance(job, dict) else None
+    aps = payload.get("aps") if isinstance(payload, dict) else None
+    dest = payload.get("hermex.destination") if isinstance(payload, dict) else None
+    scope_hash = hashlib.sha256(str(job.get("scope") or "").encode("utf-8")).hexdigest()[:16]
+    raw_reply_row = dest.get("reply_row_id") if isinstance(dest, dict) else None
+    reply_row_id = raw_reply_row if type(raw_reply_row) is int and 1 <= raw_reply_row <= 2**63 - 1 else None
+    content_available = bool(isinstance(aps, dict) and aps.get("content-available") == 1)
+    if outcome == "failed":
+        provider_status = "local_failure" if reason == "invalid_channel" else "rejected"
+    else:
+        provider_status = _PROVIDER_STATUS_MAP.get(outcome, "exception")
+    return scope_hash, reply_row_id, content_available, provider_status
+
+
+def _log_alert_delivery(job, outcome, *, reason=""):
+    if not isinstance(job, dict) or job.get("kind") != "alert":
+        return
+    scope_hash, reply_row_id, content_available, provider_status = _alert_delivery_audit_fields(
+        job, outcome, reason=reason,
+    )
+    logger.info(
+        "mobile_push_alert scope=%s reply_row_id=%s content_available=%s provider_status=%s",
+        scope_hash,
+        reply_row_id if reply_row_id is not None else "none",
+        "true" if content_available else "false",
+        provider_status,
+    )
 
 
 class PushService:
@@ -118,8 +156,10 @@ class PushService:
                     result = self.sender.send(job)
                 except Exception:
                     audit_send(self.store.path, job, "exception", sent_at)
+                    _log_alert_delivery(job, "exception")
                     raise
                 audit_send(self.store.path, job, result.outcome, sent_at, reason=result.reason)
+                _log_alert_delivery(job, result.outcome, reason=result.reason)
                 self.store.finish(job, result)
                 count += 1
             return count

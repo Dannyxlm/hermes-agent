@@ -5,12 +5,27 @@ globals at install time (method_ctx.bind_module), so they reference server.py gl
 
 from __future__ import annotations
 
-import logging
-
 import contextlib
+import logging
+import time
+import typing
+from pathlib import Path
 
-from .method_ctx import bind_module
+from .method_ctx import HandlerRegistry, bind_module
 from .store_handles import _is_handle
+from .transport import current_transport
+
+if typing.TYPE_CHECKING:
+    # At runtime bind_module preserves the live session registry and server logger namespace.
+    from tui_gateway import server, session_transports
+
+    _err = server._err
+    _hermes_home = server._hermes_home
+    _sessions = server._sessions
+    _session_transport_contains = session_transports._session_transport_contains
+    logger = server.logger
+
+_registry = HandlerRegistry()
 
 
 @contextlib.contextmanager
@@ -1043,6 +1058,73 @@ def _reattach_refusal(rid, sid: str, session: dict) -> dict | None:
     return None
 
 
+# Trusted client surface attribution from WSTransport.client (derived at WS upgrade by
+# route_metrics.client_label from a bounded product token). Arbitrary self-declared labels
+# are never emitted in lifecycle/resume telemetry logs.
+_TRUSTED_CLIENT_SURFACES = frozenset({"phone", "desktop", "widget"})
+
+
+def _trusted_client_surface(transport) -> str:
+    client = getattr(transport, "client", None)
+    return client if isinstance(client, str) and client in _TRUSTED_CLIENT_SURFACES else "unknown"
+
+
+def _log_session_resume(resume_meta: dict, transport, started: float) -> None:
+    mode = "live" if resume_meta.get("mode") == "live" else "cold"
+    duration_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+    logger.info(
+        "session_resume mode=%s client=%s duration_ms=%.1f",
+        mode,
+        _trusted_client_surface(transport),
+        duration_ms,
+    )
+
+
+@_registry.method("session.stream.snapshot")
+def _snapshot_for_transport(rid, params):
+    from tui_gateway.session_stream_cut import stream_cut
+    sid = params.get("session_id")
+    session = _sessions.get(sid)
+    if not session or not _session_transport_contains(session, current_transport()):
+        return _err(rid, 4400, "session must be attached to this connection")
+    if params.get("profile") is not None:
+        from hermes_cli.profiles import get_profile_dir
+        if Path(get_profile_dir(params["profile"])).resolve() != Path(session.get("profile_home") or _hermes_home).resolve():
+            return _err(rid, 4400, "runtime profile mismatch")
+    from tui_gateway.response_transfers import recovery_reply
+    return recovery_reply(rid, stream_cut(sid, session), sid, params)
+
+
+def _revalidate_resume_auto_continue(sid: str, session: dict, result: dict) -> None:
+    pending = None
+    if session.get("_resume_recovery_pending"):
+        with session["history_lock"]:
+            pending = session.pop("_recovery_auto_continue", None)
+    if pending is not None:
+        # A previous refused recovery may have waited beyond the
+        # marker freshness window. Revalidate before promising a turn.
+        descriptor = _maybe_schedule_auto_continue(sid, session, session["session_key"])
+        if descriptor is not None:
+            result["auto_continue"] = descriptor
+        else:
+            result.pop("auto_continue", None)
+
+
+def _rollback_resume_transport(sid: str | None, session: dict | None, transport, previously_attached: set[int]) -> None:
+    if sid is None or session is None or id(session) in previously_attached:
+        return
+    # Roll back only this new subscription; existing peers and this peer's
+    # previously attached sessions keep their ownership and stream.
+    with _session_resume_lock, _sessions_lock:
+        if _sessions.get(sid) is session:
+            with _session_transport_lock:
+                if not _detach_session_transport(session, transport):
+                    session["transport"] = _detached_ws_transport
+                    session["_ws_orphan_client"] = _trusted_client_surface(transport)
+                    session["_ws_orphan_detached_at"] = time.monotonic()
+                    _schedule_ws_orphan_reap(sid)
+
+
 def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> None:
     """Attach a live peer without displacing existing subscribers (caller holds ``history_lock``).
     Subagent control authority needs no bookkeeping here: it resolves against ``session["transport"]``
@@ -1061,6 +1143,8 @@ def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> Non
     session.setdefault("viewers", {})[transport] = time.time()
     # See #83716.
     if transport is not _detached_ws_transport:
+        session.pop("_ws_orphan_client", None)
+        session.pop("_ws_orphan_detached_at", None)
         _cancel_ws_orphan_reap(sid)  # the client is back — a pending ws-orphan reap must not fire
 
 
@@ -1237,8 +1321,27 @@ def _schedule_ws_orphan_reap(
         if reschedule_delay is not None:
             _schedule_ws_orphan_reap(sid, delay_s=reschedule_delay, _expected_timer=timer)
             return
-        if session is not None and session.get("_client_gone_interrupt_requested"):
-            logger.info("client_gone sid=%s action=reap", sid)
+        if session is not None:
+            interrupted = bool(session.get("_client_gone_interrupt_requested"))
+            if interrupted:
+                logger.info("client_gone sid=%s action=reap", sid)
+            detached_at = session.get("_ws_orphan_detached_at")
+            parked_ms = (
+                max(0.0, (time.monotonic() - detached_at) * 1000.0)
+                if isinstance(detached_at, (int, float))
+                else max(0.0, (time.monotonic() - armed_monotonic) * 1000.0)
+            )
+            raw_client = session.get("_ws_orphan_client")
+            client_surface = raw_client if raw_client in _TRUSTED_CLIENT_SURFACES else "unknown"
+            # Content-free reap audit for every orphan reap (including unattributed non-running
+            # reaps), without session IDs or arbitrary labels.
+            logger.info(
+                "ws_orphan_reap client=%s interrupted=%s grace_s=%.1f parked_ms=%.1f",
+                client_surface,
+                "true" if interrupted else "false",
+                grace_s,
+                parked_ms,
+            )
         _teardown_popped_session(session, end_reason="ws_orphan_reap")
 
     with _sessions_lock:
@@ -1300,6 +1403,8 @@ def _close_sessions_for_transport(transport, *, end_reason: str = "ws_disconnect
                     _rebind_live_transport(sid, current, live[-1])
                 else:
                     current["transport"] = _detached_ws_transport
+                    current["_ws_orphan_client"] = _trusted_client_surface(transport)
+                    current["_ws_orphan_detached_at"] = time.monotonic()
                     current.pop("_client_gone_interrupt_requested", None)
                     current.pop("_client_gone_interrupt_polls", None)
                     should_schedule_reap = True

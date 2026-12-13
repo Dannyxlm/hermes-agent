@@ -5,11 +5,23 @@ helpers (``_sessions``, ``_ok``, ``_err``, ...) bare; module-level helpers are p
 server.py the same way (tests monkeypatching ``server.X`` still intercept)."""
 
 import contextlib
+import time
+import typing
 
 from .method_ctx import HandlerRegistry, bind_module
 from .resume import child_history as _resume_child_history
 from .resume import read_with_retry as _resume_read_with_retry
 from .resume import read_history as _resume_read_history
+
+if typing.TYPE_CHECKING:
+    # At runtime bind_module resolves these against the live server namespace.
+    from tui_gateway import server, session_lifecycle
+
+    _err = server._err
+    _hermes_home = server._hermes_home
+    _log_session_resume = session_lifecycle._log_session_resume
+    _revalidate_resume_auto_continue = session_lifecycle._revalidate_resume_auto_continue
+    _rollback_resume_transport = session_lifecycle._rollback_resume_transport
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -583,6 +595,7 @@ class _Resume:
     omit_info = False
     message_limit: int | None = None
     persistence = None  # the storage handle beside ``db``, released by the handler unless handed on
+    resume_mode: str = "cold"
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
@@ -692,6 +705,7 @@ def _resume_live_unpersisted(ctx: _Resume, live_sid: str, live: dict) -> dict:
     """Reattach a LIVE lazy session with no state.db row yet (every fresh Bot Chat; a 404 here killed messaging
     for never-spoken bots). Attach the transport and cancel the armed orphan-reap Timer (a WS drop may have
     sentinel-parked the record) or it fires against this client."""
+    ctx.resume_mode = "live"
     with _session_resume_lock:
         if (refusal := _reattach_refusal(ctx.rid, live_sid, live)) is not None:
             return refusal
@@ -885,6 +899,7 @@ def _resume_reuse_live(ctx: _Resume, sid: str, session: dict) -> dict:
 
 def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
     """Reuse with _session_resume_lock already held (including the eager double-check)."""
+    ctx.resume_mode = "live"
     if (refusal := _reattach_refusal(ctx.rid, sid, session)) is not None:
         return refusal
     _cancel_ws_orphan_reap(sid)  # unconditionally: the fast path must never race the reap Timer
@@ -1066,33 +1081,23 @@ def _resume_eager(ctx: _Resume) -> dict:
         auto_continue=_maybe_schedule_auto_continue(sid, session, ctx.target) if session else None)
 
 
-@method("session.stream.snapshot")
-def _(rid, params):
-    from tui_gateway.session_stream_cut import stream_cut
-    sid = params.get("session_id")
-    session = _sessions.get(sid)
-    if not session or not _session_transport_contains(session, current_transport()):
-        return _err(rid, 4400, "session must be attached to this connection")
-    if params.get("profile") is not None:
-        from hermes_cli.profiles import get_profile_dir
-        if Path(get_profile_dir(params["profile"])).resolve() != Path(session.get("profile_home") or _hermes_home).resolve():
-            return _err(rid, 4400, "runtime profile mismatch")
-    from tui_gateway.response_transfers import recovery_reply
-    return recovery_reply(rid, stream_cut(sid, session), sid, params)
-
-
 @method("session.resume")
 def _(rid, params: dict) -> dict:
+    from hermes_cli.web_routers.session_delta import apply_rpc_resume_delta, validate_rpc_delta_params
     from tui_gateway.response_transfers import TransferError, transfers
+    if (delta_err := validate_rpc_delta_params(params)) is not None:
+        return _err(rid, 4000, delta_err)
+    started = time.perf_counter()
     transport = current_transport()
     reservation = session = None
     sid = None
+    resume_meta: dict = {}
     previously_attached = {id(record) for record in list(_sessions.values())
                            if _session_transport_contains(record, transport)}
     try:
         if params.get("chunked_response") is True:
             reservation = transfers.reserve(transport)
-        response = _resume_session(rid, params)
+        response = _resume_session(rid, params, _meta=resume_meta)
         result = response.get("result")
         if isinstance(result, dict):
             sid = result.get("session_id")
@@ -1101,40 +1106,26 @@ def _(rid, params: dict) -> dict:
                 if not _flag(params, "omit_info"):
                     from tui_gateway.session_stream_cut import stream_cut
                     result["stream_snapshot"] = stream_cut(sid, session)
-                pending = None
-                if session.get("_resume_recovery_pending"):
-                    with session["history_lock"]:
-                        pending = session.pop("_recovery_auto_continue", None)
-                if pending is not None:
-                    # A previous refused recovery may have waited beyond the
-                    # marker freshness window. Revalidate before promising a turn.
-                    descriptor = _maybe_schedule_auto_continue(sid, session, session["session_key"])
-                    if descriptor is not None:
-                        result["auto_continue"] = descriptor
-                    else:
-                        result.pop("auto_continue", None)
+                _revalidate_resume_auto_continue(sid, session, result)
+                if params.get("have_row_id") is not None:
+                    apply_rpc_resume_delta(result, params, session, default_home=_hermes_home)
                 if reservation is not None:
                     response = _ok(rid, transfers.prepare(result, sid, params.get("profile"), transport,
                                                           reservation=reservation))
                 _commit_resume_recovery(session)
+            elif params.get("have_row_id") is not None:
+                result["delta_status"] = "reset"
+            _log_session_resume(resume_meta, transport, started)
         return response
     except TransferError as exc:
-        if session is not None and id(session) not in previously_attached:
-            # Roll back only this new subscription; existing peers and this peer's
-            # previously attached sessions keep their ownership and stream.
-            with _session_resume_lock, _sessions_lock:
-                if _sessions.get(sid) is session:
-                    with _session_transport_lock:
-                        if not _detach_session_transport(session, transport):
-                            session["transport"] = _detached_ws_transport
-                            _schedule_ws_orphan_reap(sid)
+        _rollback_resume_transport(sid, session, transport, previously_attached)
         return _err(rid, exc.code, str(exc))
     finally:
         if reservation is not None:
             transfers.cancel(reservation)
 
 
-def _resume_session(rid, params: dict) -> dict:
+def _resume_session(rid, params: dict, *, _meta: dict | None = None) -> dict:
     if not (target := params.get("session_id", "")):
         return _err(rid, 4006, "session_id required")
     if params.get("strict_canonical_root_id") is not None:
@@ -1171,6 +1162,8 @@ def _resume_session(rid, params: dict) -> dict:
         return _resume_eager(ctx) if ctx.eager_build else (
             _resume_deferred(ctx) if ctx.defer_history else _resume_cold(ctx))
     finally:
+        if _meta is not None:
+            _meta["mode"] = ctx.resume_mode
         # A dedicated profile store this resume still owns is released here; its handle beside it with it.
         if ctx.owns_db and ctx.db is not None:
             with contextlib.suppress(Exception):

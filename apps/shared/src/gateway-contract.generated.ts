@@ -3257,6 +3257,8 @@ export interface SessionResumeParams {
   limit?: number | null
   message_limit?: number | null
   chunked_response?: boolean
+  have_row_id?: number | null
+  have_cursor?: string | null
 }
 export type SessionResumeWireResult = SessionResumeResult | ResponseTransferResult
 export interface SessionResumeResult {
@@ -3282,6 +3284,11 @@ export interface SessionResumeResult {
   pending_connection?: ConnectionRequestPayload | null
   todo_state?: TodoState | null
   auto_continue?: AutoContinue | null
+  tip_row_id?: number | null
+  reply_row_id?: number | null
+  history_cursor?: string | null
+  delta_status?: 'append' | 'reset' | null
+  delta_rows?: Record<string, unknown>[] | null
 }
 export interface SessionStreamSnapshotResult {
   session_id: string

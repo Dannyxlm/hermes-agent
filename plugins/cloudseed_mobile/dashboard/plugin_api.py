@@ -495,6 +495,9 @@ def flight_recorder_store():
     return recorder.FlightRecorderStore(recorder.default_root())
 
 
+# Versioned paths are an ingest fence: an older receiver has no matching route.
+# Keep both spellings on the same handlers so neither can drift on guards or dedupe.
+@router.post('/flight-recorder/v1/batch')
 @router.post('/flight-recorder/batch')
 def flight_recorder_batch(body: dict = Depends(payload)):
     def run():
@@ -503,12 +506,18 @@ def flight_recorder_batch(body: dict = Depends(payload)):
     return guarded(run)
 
 
+@router.post('/flight-recorder/v1/flag')
 @router.post('/flight-recorder/flag')
 def flight_recorder_flag(body: dict = Depends(payload)):
     def run():
         profile = recorder_profile(body)
         return recorded(lambda: flight_recorder_store().put_flag(profile, recorder.validate_flag(body)))
     return guarded(run)
+
+
+# The socket advertises a hint only if both versioned ingest endpoints are mounted.
+flight_recorder_batch.flight_recorder_extensions = 1
+flight_recorder_flag.flight_recorder_extensions = 1
 
 
 @router.post('/flight-recorder/delete')

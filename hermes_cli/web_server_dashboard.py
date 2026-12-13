@@ -1039,20 +1039,25 @@ def _launch_profile_scope():
         reset_hermes_home_override(token)
 
 
-def _plugin_enable_sets_here() -> tuple[set, set]:
+def _plugin_enable_sets_here(*, strict: bool = False) -> tuple[set, set]:
     """``(plugins.enabled, plugins.disabled)`` of the active profile scope from one cached read-only
     config read: the gates run on the event loop for every plugin request and upgrade."""
     from hermes_cli.config import load_config_readonly
+    from hermes_cli.config_read_errors import FailedConfigRead
     try:
         config = load_config_readonly()
     except Exception:  # health: allow BLE001 -- an unreadable config grants no consent (empty sets), as plugins_cmd reads it
+        if strict:
+            raise
         config = {}
+    if strict and isinstance(config, FailedConfigRead):
+        raise RuntimeError("Current plugin consent is unavailable")
     enabled, disabled = (cfg_get(config, "plugins", key, default=[]) for key in ("enabled", "disabled"))
     return (set(enabled) if isinstance(enabled, list) else set(),
             set(disabled) if isinstance(disabled, list) else set())
 
 
-def _plugin_consent_withheld(plugin: dict[str, Any]) -> bool:
+def _plugin_consent_withheld(plugin: dict[str, Any], *, strict: bool = False) -> bool:
     """Whether a request must not reach ``plugin``'s backend or assets (#46435, GHSA-mcfc-hp25-cjv7).
 
     ``plugin`` is the active scope's own copy (a secondary profile's plugins are discovered under
@@ -1060,7 +1065,7 @@ def _plugin_consent_withheld(plugin: dict[str, Any]) -> bool:
     profile the request acts for decides alone: a native ticket's profile, a ``?profile=``
     selection, else the launch profile (#134889, PLG-3).
     """
-    return _plugin_api_mount_skip_reason(plugin, *_plugin_enable_sets_here()) is not None
+    return _plugin_api_mount_skip_reason(plugin, *_plugin_enable_sets_here(strict=strict)) is not None
 
 
 def _plugin_api_name(scope) -> str:
@@ -1070,20 +1075,25 @@ def _plugin_api_name(scope) -> str:
     return parts[3] if path.startswith("/api/plugins/") and len(parts) >= 4 else ""
 
 
-async def _plugin_api_request_refused(name: str) -> bool:
+async def _plugin_api_request_refused(name: str, *, strict_consent: bool = False) -> bool:
     """The runtime gate for one ``/api/plugins/<name>/`` request, HTTP and WebSocket alike.
 
     :func:`_mount_plugin_api_routes` gates at import time; a plugin disabled while the server runs
     keeps its router mounted until restart, so every request is checked again. An unknown name
-    counts as a user plugin (safe default: refused).
+    counts as a user plugin (safe default: refused). A capability probe uses strict consent:
+    it cannot advertise based on the HTTP gate's empty-set fallback on a config read failure.
     """
     from hermes_cli.web_server import _get_dashboard_plugins
     from hermes_cli.web_server_plugin_profiles import rescanned_plugin, secondary_profile_home
-    plugin = next((p for p in _get_dashboard_plugins() if p.get("name") == name), None)
+    plugins = await asyncio.to_thread(_get_dashboard_plugins) if strict_consent else _get_dashboard_plugins()
+    plugin = next((p for p in plugins if p.get("name") == name), None)
     home = secondary_profile_home()
     if plugin is None and home is not None:  # installed since the last scan (rate-limited per name)
         plugin = await asyncio.to_thread(rescanned_plugin, home, name)  # a disk scan: off the event loop
-    return _plugin_consent_withheld(plugin or {"name": name, "source": "user"})
+    plugin = plugin or {"name": name, "source": "user"}
+    if strict_consent:
+        return await asyncio.to_thread(_plugin_consent_withheld, plugin, strict=True)
+    return _plugin_consent_withheld(plugin)
 
 
 def _webapp_requires_plugin_ticket(ws: WebSocket) -> bool:

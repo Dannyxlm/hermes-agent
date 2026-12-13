@@ -43,6 +43,8 @@ __all__ = [
     "DelegationDelivery",
     "HeldCoverage",
     "HeldMessage",
+    "HistoryDeltaRequest",
+    "HistoryDeltaSnapshot",
     "MarkerPurgeReport",
     "MessageRecord",
     "MessageRepository",
@@ -537,6 +539,35 @@ class MessageRecord:
     codex_reasoning_items: Optional[JsonValue] = None
     codex_message_items: Optional[JsonValue] = None
     message_uid: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryDeltaRequest:
+    """Parameters for one atomic history baseline or bounded append-delta read."""
+
+    session_id: SessionId
+    profile_home: str
+    after_row_id: Optional[int] = None
+    have_cursor: Optional[str] = None
+    max_delta_rows: int = 100
+    baseline_limit: Optional[int] = None
+    include_compacted: bool = True
+    force_reset: bool = False
+    terminal_row_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryDeltaSnapshot:
+    """Atomic history delta/baseline snapshot read from one consistent transaction."""
+
+    found: bool
+    delta_status: Optional[str] = None
+    rows: tuple[dict[str, JsonValue], ...] = ()
+    tip_row_id: Optional[int] = None
+    reply_candidates: tuple[dict[str, JsonValue], ...] = ()
+    history_cursor: Optional[str] = None
+    has_more: bool = False
+    next_cursor: Optional[TranscriptCursor] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1462,4 +1493,8 @@ class MessageRepository(Protocol):
 
     def transcript_cursor_state(self, session_id: SessionId, through_id: MessageId, lineage_ids: Sequence[SessionId]) -> tuple[int, int, int]:
         """``(live rows, inactive rows, transcript revision)`` over ``lineage_ids``: the session's own live rows with id at most ``through_id`` plus every live row of the other segments, every inactive row, and the summed per-session revision. An append to the session moves none of them; a compaction or rewind moves the second, a deletion of a counted row the first, an in-place rewrite of a displayed row (a reaction, a display kind) the third."""
+        ...
+
+    def read_history_delta(self, request: HistoryDeltaRequest) -> HistoryDeltaSnapshot:
+        """Read one atomic baseline or bounded append-delta snapshot with its stateless cursor witness."""
         ...

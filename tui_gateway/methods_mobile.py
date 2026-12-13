@@ -3,6 +3,7 @@
 import contextlib
 
 from .method_ctx import HandlerRegistry, bind_module
+from .transport import current_transport
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -110,6 +111,7 @@ def _mobile_scope(params):
 @_mobile_handler("mobile.capabilities")
 def _(rid, params):
     from .human_input import HUMAN_METHODS, SECURE_METHODS
+    mounted_features = getattr(current_transport(), "mobile_features", ())
     return _ok(rid, {"protocol_version": 1, "family": {"protocol_version": 1}, "methods": list(_MOBILE_METHODS),
         "human_input": {"protocol_version": 1, "methods": sorted(HUMAN_METHODS),
                         "secure_methods": sorted(SECURE_METHODS),
@@ -121,13 +123,13 @@ def _(rid, params):
                      "atomic_stream_snapshot", "rich_stream_snapshot", "display_history", "chunked_recovery",
                      "video_upload", "session_change_cursor", "inbox_silent_push", "push_alert_policy",
                      "push_to_start", "activity_content_v2", "prompt_origin", "attachment_operations",
-                     "read_through", "cards", "location_pulse"],
+                     "read_through", "cards", "location_pulse", *mounted_features],
         "feature_versions": {"rich_stream_snapshot": 1, "inbox_summaries": 2, "widget_inbox": 1,
                              "display_history": 1, "chunked_recovery": 1, "video_upload": 1,
                              "session_change_cursor": 1, "inbox_silent_push": 1,
                              "activity_content": 2, "push_alert_policy": 1, "push_to_start": 1,
                              "artifact_versions": 1, "attachment_operations": 1, "scoped_approval_response": 1,
-                             "cards": 1, "location_pulse": 1},
+                             "cards": 1, "location_pulse": 1, **dict.fromkeys(mounted_features, 1)},
         "max_history_limit": 100, "max_roster_limit": 100, "video_upload": _video_upload_limits()})
 
 

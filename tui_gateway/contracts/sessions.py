@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import Field, RootModel
+from pydantic import Field, RootModel, model_validator
 
 from .base import JsonValue, Params, Result, WireEnum
 from .common import (OpenModel, PendingApproval, ProfileParams, SessionLiveInfo, SessionParams, TranscriptMessage,
@@ -252,10 +252,23 @@ class SessionResumeParams(SessionParams):
     limit: int | None = None
     message_limit: int | None = None
     chunked_response: bool = False
+    # Ava 3.23 F5 bounded history suffix opt-in (0 = empty-baseline metadata only; >=1 = anchor row id).
+    have_row_id: int | None = Field(default=None, strict=True, ge=0, le=9_223_372_036_854_775_807)
+    have_cursor: str | None = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _validate_delta_cursor_pair(self) -> SessionResumeParams:
+        if self.have_cursor is not None and (self.have_row_id is None or self.have_row_id <= 0):
+            raise ValueError("have_cursor requires positive have_row_id")
+        return self
 
 
 class SessionResumeResult(LiveSessionSnapshot):
-    pass
+    tip_row_id: int | None = None
+    reply_row_id: int | None = None
+    history_cursor: str | None = None
+    delta_status: Literal["append", "reset"] | None = None
+    delta_rows: list[dict[str, JsonValue]] | None = None
 
 
 class ResponseTransferDescriptor(Result):
