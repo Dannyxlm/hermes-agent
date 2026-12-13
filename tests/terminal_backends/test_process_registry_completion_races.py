@@ -25,7 +25,7 @@ def _session(sid: str, **fields) -> ProcessSession:
 @pytest.mark.parametrize('consume', ['wait', 'log'])
 def test_consumption_between_snapshot_and_publication_cannot_resurrect_notice(tmp_path, monkeypatch, consume):
     import queue
-    from tools import process_registry_results as results
+    from terminal_backends import process_registry_results as results
     from tools.process_registry_delivery import restore_process_completions
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(module, '_checkpoint_path', lambda: tmp_path / 'processes.json')  # per-call path (0cbf579e63)
@@ -325,7 +325,7 @@ def _poll_sandbox(registry, session, env):
 def test_consumption_is_exact_to_process_start_and_idempotent(monkeypatch, tmp_path):
     from tools.process_registry_delivery import (completion_event, mark_completion_consumed,
                                                  notification_state, restore_process_completions)
-    from tools.process_registry_results import save_completed_result
+    from terminal_backends.process_registry_results import save_completed_result
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     registry = ProcessRegistry()

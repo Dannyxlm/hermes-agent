@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import process_registry as pr
-from tools import process_registry_results as results
+from terminal_backends import process_registry as pr
+from terminal_backends import process_registry_results as results
 
 
 @pytest.mark.parametrize('failure', ['enospc', 'deleted_profile', 'corrupt_receipt', 'file_lock'])
@@ -114,12 +114,12 @@ def test_positive_wait_returns_output_even_while_receipt_lock_is_unavailable(mon
 
 def test_sqlite_launch_write_failure_does_not_block_completion_or_recovery(monkeypatch, tmp_path, caplog):
     import sqlite3
-    from hermes_state_registry import acquire, release_or_close
+    from tests.persistence_sqlite.core._fork_store import SessionDB
     from tools.process_registry_delivery import notification_state
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(pr, '_checkpoint_path', lambda: tmp_path / 'processes.json')
-    db = acquire(tmp_path / 'state.db')
+    db = SessionDB(tmp_path / 'state.db')
     try:
         db.record_launch('process:sqlite', kind='process', launcher_profile='default',
                          launcher_session_id='owner', child_profile='default')
@@ -148,7 +148,7 @@ def test_sqlite_launch_write_failure_does_not_block_completion_or_recovery(monke
         [(notice, text)] = recovered.drain_notifications(session_key='owner')
         assert notice['session_id'] == process.id and 'SQLite failure final output' in text
     finally:
-        release_or_close(db)
+        db.close()
 
 
 @pytest.mark.parametrize('operation', ['wait', 'read_log'])

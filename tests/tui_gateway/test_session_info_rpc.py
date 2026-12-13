@@ -49,7 +49,7 @@ def emitted(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clear_session_yolo():
-    from tools.approval import clear_session
+    from approval.gate import clear_session
 
     yield
     for key in ("session-key", "lazy-key", "worker-key"):
@@ -90,7 +90,7 @@ def test_session_info_is_a_registered_method_with_a_contract(homes, emitted):
 def test_bypass_toggle_readback_confirms_on_then_off(homes, emitted):
     """Hermex setApprovalBypass: config.set yolo (scope=session) then session.info; the readback matches
     the session's real flag both ways, and equals the session.info event config.set pushed."""
-    from tools.approval import is_session_yolo_enabled
+    from approval.gate import is_session_yolo_enabled
 
     with patch.dict(server._sessions, {"sid": _session(_agent())}, clear=False):
         for value, expected in (("1", True), ("0", False)):

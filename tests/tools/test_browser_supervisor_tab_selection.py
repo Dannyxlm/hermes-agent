@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import browser_supervisor as bs
+from browser import supervisor as bs
 
 PROBE = 0.2  # per-call probe bound used in these tests (production: PAGE_PROBE_TIMEOUT_S)
 PASSWORD_PROBE = "!!document.querySelector('input[type=password]')"
@@ -280,7 +280,7 @@ def test_focus_page_picks_the_navigated_login_tab_among_hung_same_origin_tabs(lo
     sup = looped_supervisor(fake)
     res = sup.focus_page("https://www.bestbuy.ca", accept=PASSWORD_PROBE, probe_timeout=30.0, timeout=4.0,
                          prefer_url="https://www.bestbuy.ca/signin?tid=B")
-    assert res == {"ok": True, "url": "https://www.bestbuy.ca/signin?tid=B"}
+    assert res == {"ok": True, "url": "https://www.bestbuy.ca/signin?tid=B", "session_id": "S-mine"}
     assert fake.cancelled_probes == {"S-h1"}
     assert not fake.expired_probes
     assert sup._page_session_id == "S-mine"
@@ -416,7 +416,8 @@ def test_vault_focus_passes_the_navigated_tab_as_prefer_url():
     bs.SUPERVISOR_REGISTRY.note_page("vault-task", "https://www.bestbuy.ca/signin?tid=B")
     try:
         with patch.object(vt, "_ensure_supervisor", return_value=Sup()):
-            assert vt._focus_bound_origin("vault-task", "https://www.bestbuy.ca", "login") == "https://www.bestbuy.ca"
+            checked = vt._focus_bound_origin("vault-task", "https://www.bestbuy.ca", "login")
+            assert checked is not None and checked.origin == "https://www.bestbuy.ca"
     finally:
         bs.SUPERVISOR_REGISTRY.stop("vault-task")
     assert seen == {"origin": "https://www.bestbuy.ca", "accept": vt._TAB_PROBES["login"],
@@ -425,7 +426,8 @@ def test_vault_focus_passes_the_navigated_tab_as_prefer_url():
 
 def test_vault_supervisor_uses_the_session_endpoint_without_a_daemon_round_trip():
     """``get cdp-url`` timed out at 30 s in the busy shared Chrome; a real-profile session already knows it."""
-    from tools import browser_session, browser_vault_tool as vt
+    from browser import session as browser_session
+    from tools import browser_vault_tool as vt
 
     ws = "ws://127.0.0.1:9225/devtools/browser/abc"
     started = {}
@@ -435,7 +437,7 @@ def test_vault_supervisor_uses_the_session_endpoint_without_a_daemon_round_trip(
         return "SUP"
 
     with patch.dict(browser_session._active_sessions, {"ep-task": {"cdp_url": ws}}), \
-            patch("tools.browser_session_cdp.resolve_cdp_override", return_value=ws) as resolve, \
+            patch("browser.session_cdp.resolve_cdp_override", return_value=ws) as resolve, \
             patch.object(bs.SUPERVISOR_REGISTRY, "get_or_start", side_effect=get_or_start):
         assert vt._ensure_supervisor("ep-task") == "SUP"
     resolve.assert_called_once_with(ws)
@@ -444,10 +446,11 @@ def test_vault_supervisor_uses_the_session_endpoint_without_a_daemon_round_trip(
 
 def test_vault_supervisor_still_asks_the_daemon_for_a_local_session():
     """All current sessions carry CDP; an incomplete legacy record must refuse, not spawn a fallback."""
-    from tools import browser_session, browser_vault_tool as vt
+    from browser import session as browser_session
+    from tools import browser_vault_tool as vt
 
     with patch.dict(browser_session._active_sessions, {"local-task": {"session_name": "h_1"}}), \
-            patch("tools.browser_session_cdp.resolve_cdp_override", side_effect=AssertionError("no endpoint")), \
+            patch("browser.session_cdp.resolve_cdp_override", side_effect=AssertionError("no endpoint")), \
             patch.object(bs.SUPERVISOR_REGISTRY, "get_or_start", side_effect=AssertionError("no endpoint")):
         assert vt._ensure_supervisor("local-task") is None
 

@@ -5,21 +5,24 @@ from unittest.mock import Mock
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tui_gateway import server
 
 
 @pytest.fixture
 def resume_store(tmp_path, monkeypatch):
-    db = SessionDB(tmp_path / "state.db")
-    db.create_session("root", source="tui")
-    db.append_message("root", "user", "fixture question")
-    db.append_message("root", "assistant", "fixture answer")
-    db.end_session("root", "compression")
-    db.create_session("tip", source="tui", parent_session_id="root")
-    db.append_message("tip", "user", "fixture continuation")
+    with SessionDB(tmp_path / "state.db") as db:
+        db.create_session("root", source="tui")
+        db.append_message("root", "user", "fixture question")
+        db.append_message("root", "assistant", "fixture answer")
+        db.end_session("root", "compression")
+        db.create_session("tip", source="tui", parent_session_id="root")
+        db.append_message("tip", "user", "fixture continuation")
+    handle = open_persistence(profile_scope(home=tmp_path), eager=True)
     monkeypatch.setattr(server, "_sessions", {})
-    monkeypatch.setattr(server, "_profile_session_db", lambda home: (db, False))
+    monkeypatch.setattr(server, "_db", handle)
+    monkeypatch.setattr(server, "_profile_session_db", lambda home: (handle, False))
     monkeypatch.setattr(server, "_profile_home", lambda profile: None)
     monkeypatch.setattr(server, "_profile_default_cwd", lambda home: str(tmp_path))
     monkeypatch.setattr(server, "_default_session_cwd", lambda: str(tmp_path))
@@ -29,11 +32,11 @@ def resume_store(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_maybe_schedule_auto_continue", lambda *args: None)
     monkeypatch.setattr(server, "_lazy_resume_info", lambda cwd, **kw: {"cwd": cwd, "lazy": True})
     monkeypatch.setattr(server, "_emit", lambda *args: None)
-    yield db
+    yield handle
     for session in server._sessions.values():
         if ready := session.get("resume_history_ready"):
             assert ready.wait(5)
-    db.close()
+    handle.close()
 
 
 def resume(target="tip", **params):
@@ -45,10 +48,20 @@ def resume(target="tip", **params):
     ("tui", True, 0), ("tui", False, 1), ("desktop", True, 0),
 ])
 def test_deferred_open_restores_display_only_when_consumed(resume_store, monkeypatch, source, omit, expected_display_reads):
-    display = Mock(wraps=resume_store.get_resume_conversations)
-    ancestors = Mock(wraps=resume_store.get_ancestor_display_prefix)
-    monkeypatch.setattr(resume_store, "get_resume_conversations", display)
-    monkeypatch.setattr(resume_store, "get_ancestor_display_prefix", ancestors)
+    from persistence.sqlite.conversation import lineage as sqlite_lineage
+    from persistence.sqlite.conversation import messages as sqlite_messages
+    orig_display = sqlite_messages.SQLiteMessageRepository.read_resume_conversations
+    orig_ancestors = sqlite_lineage.SQLiteLineageRepository.ancestor_display_prefix
+    display = Mock()
+    ancestors = Mock()
+    def _wrap_display(self, *args, **kwargs):
+        display(*args, **kwargs)
+        return orig_display(self, *args, **kwargs)
+    def _wrap_ancestors(self, *args, **kwargs):
+        ancestors(*args, **kwargs)
+        return orig_ancestors(self, *args, **kwargs)
+    monkeypatch.setattr(sqlite_messages.SQLiteMessageRepository, "read_resume_conversations", _wrap_display)
+    monkeypatch.setattr(sqlite_lineage.SQLiteLineageRepository, "ancestor_display_prefix", _wrap_ancestors)
     response = resume(source=source, defer_history=True, omit_messages=omit)
     assert "result" in response, response
     session = server._sessions[response["result"]["session_id"]]
@@ -71,7 +84,8 @@ def test_warm_info_does_not_hold_up_another_sessions_resume(resume_store, monkey
     results = {}
     records = {}
     for key in ("first", "second"):
-        resume_store.create_session(key, source="tui")
+        with SessionDB(tmp_path / "state.db") as db:
+            db.create_session(key, source="tui")
         record = server._deferred_session_record(key, cols=80, cwd=str(tmp_path), history=[], lease=None)
         record["agent"] = SimpleNamespace(session_id=key)
         records[key] = record

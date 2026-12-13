@@ -20,7 +20,7 @@ def test_exact_session_wakes_idle_busy_cold_and_rotated(tmp_path, monkeypatch, m
     from cron.session_delivery import deliver_to_session
     from hermes_cli.gateway_client import connect_gateway
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB
 
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700)

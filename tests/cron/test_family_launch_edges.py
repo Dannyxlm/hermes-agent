@@ -5,7 +5,7 @@ from datetime import datetime
 import pytest
 
 from gateway.session_context import scoped_current_session_id
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 
@@ -17,7 +17,7 @@ def writer(db):
 
 
 def test_worker_can_refresh_shared_job_but_not_a_foreign_profile(tmp_path, monkeypatch):
-    from tests.hermes_state.test_runtime_worker_lifecycle import setup_store
+    from tests.persistence_sqlite.core._fork_runtime import setup_store
     from cron import jobs
     import hermes_state_launch_context
     db, store, scope = setup_store(tmp_path)

@@ -6,11 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 
-import tools.delegate_tool as delegate
-import tools.delegate_tool_child_run as child_run
-from tools import async_delegation as ad
-from tools.delegate_tool_dispatch import _Batch, _execute_and_aggregate
-from tools.process_registry import process_registry
+import agent.subagents.spawn as delegate
+import agent.subagents.child_run as child_run
+from agent.subagents import background as ad
+from agent.subagents.batch import _Batch, _execute_and_aggregate
+from terminal_backends.process_registry import process_registry
 
 
 class Child:

@@ -6,7 +6,7 @@ import os
 import pytest
 
 from tools import file_tools
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations import ShellFileOperations
 from tools.registry import registry
 
@@ -102,7 +102,7 @@ def test_partial_warning_survives_exclusion_notice(local_env, tmp_path, monkeypa
 
 @pytest.mark.parametrize("merge_stderr", [False, True])
 def test_native_interrupt_diagnostic_respects_output_stream(local_env, tmp_path, monkeypatch, merge_stderr):
-    from tools import interrupt
+    from tools import context as interrupt
 
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
     monkeypatch.setattr(interrupt, "is_interrupted", lambda: True)

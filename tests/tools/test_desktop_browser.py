@@ -10,7 +10,8 @@ pytest_plugins = ['tests.tui_gateway.test_desktop_door']
 
 class TestDesktopBrowserReconnect:
     def test_handback_reloads_cut_harness_before_next_execution(self, desktop, door, monkeypatch):
-        from tools import browser_use_cli as browser, browser_supervisor
+        from tools import browser_use_cli as browser
+        from browser import supervisor as browser_supervisor
 
         monkeypatch.setattr(browser, '_find_cli', lambda: ['fixture-harness'])
         monkeypatch.setattr(browser, '_base_subprocess_env', lambda: {'BU_CDP_URL': 'http://127.0.0.1:9225'})

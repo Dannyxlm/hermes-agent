@@ -1,7 +1,7 @@
 """Tool-created threads belong in Family, not the paginated human Chats feeds."""
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 
 pytest_plugins = ['tests.hermes_cli.test_profiles_sidebar_scope']
 

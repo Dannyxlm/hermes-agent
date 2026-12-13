@@ -6,8 +6,8 @@ import time
 import pytest
 
 from hermes_constants import get_hermes_home
-from tools import process_registry as pr
-from tools import process_registry_results as results
+from terminal_backends import process_registry as pr
+from terminal_backends import process_registry_results as results
 from tools import thread_state as ts
 from gateway import thread_wake as wake
 from utils import atomic_json_write

@@ -65,7 +65,7 @@ def test_messages_inline_images_false_renders_placeholder(client):
 
 
 def test_display_only_omits_replay_blobs_but_preserves_visible_and_raw_history(client):
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB
     import json
     import os
     with SessionDB(Path(os.environ["HERMES_HOME"]) / "state.db") as db:

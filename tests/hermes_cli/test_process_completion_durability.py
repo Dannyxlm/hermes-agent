@@ -2,9 +2,9 @@
 import queue
 
 from cli import HermesCLI
-from tools import process_registry as pr
+from terminal_backends import process_registry as pr
 from tools.process_registry_delivery import notification_state, restore_process_completions
-from tools.process_registry_notifications import ProcessNotificationBatch
+from agent.completion_notices.rendering import ProcessNotificationBatch
 
 
 def test_legacy_cli_receives_result_once_and_keeps_uncertain_receipt(monkeypatch, tmp_path):

@@ -163,7 +163,7 @@ class TestDesktopAdmission:
 class TestDesktopProducer:
     def test_request_signin_denies_meta_before_publish(self, desktop, monkeypatch):
         from tools import browser_vault_tool as vault
-        from tools import browser_supervisor
+        from browser import supervisor as browser_supervisor
         supervisor = SimpleNamespace(cdp_url='http://127.0.0.1:9225')
         monkeypatch.setattr(browser_supervisor.SUPERVISOR_REGISTRY, 'get', lambda tid: supervisor)
         monkeypatch.setattr(vault, '_current_page_origin', lambda tid: 'https://www.facebook.com')

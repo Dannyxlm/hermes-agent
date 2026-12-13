@@ -46,8 +46,8 @@ def load(tmp_path, monkeypatch):
 
 @pytest.fixture
 def children(monkeypatch):
-    from tools import delegate_tool as dt
-    from tools.delegate_tool_child_run import _SchemaOutcome, _build_result_entry
+    from agent.subagents import spawn as dt
+    from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
     built = []
 
     def build(**kwargs):
@@ -67,7 +67,7 @@ def children(monkeypatch):
 
 
 def _delegate(task):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     parent = types.SimpleNamespace(session_id="bundled-probe", model="parent-model", provider="custom",
                                    tool_progress_callback=None, _delegate_spinner=None, request_overrides={},
                                    _safe_print=lambda line: None)
@@ -75,7 +75,7 @@ def _delegate(task):
 
 
 def _definition():
-    import tools.delegate_tool
+    import agent.subagents.spawn
     from tools.registry import registry
     return registry.get_definitions({"delegate_task"})[0]["function"]
 

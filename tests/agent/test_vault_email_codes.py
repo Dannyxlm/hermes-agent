@@ -413,7 +413,7 @@ class TestMailCliChildEnv:
 
         served = {"HERMES_HOME": "/srv/profiles/b", "PATH": "/usr/bin"}
         calls = []
-        monkeypatch.setattr("tools.environments.local.served_profile_child_env",
+        monkeypatch.setattr("terminal_backends.local.served_profile_child_env",
                             lambda **kw: (calls.append(kw), dict(served))[1])
 
         def fake_run(argv, **kw):
@@ -432,7 +432,7 @@ class TestMailCliChildEnv:
 
         from agent import vault_email_codes
 
-        monkeypatch.setattr("tools.environments.local.served_profile_child_env", lambda **kw: dict(os.environ))
+        monkeypatch.setattr("terminal_backends.local.served_profile_child_env", lambda **kw: dict(os.environ))
         script = 'import sys; sys.stdout.buffer.write(\'{"s": "caf\\u00e9 \\u2713"}\'.encode("utf-8") + b"\\xff")'
         out = vault_email_codes._run_cli([sys.executable, "-c", script])
         assert out == '{"s": "caf\u00e9 \u2713"}\ufffd'
@@ -444,7 +444,7 @@ class TestMailCliChildEnv:
             raise RuntimeError("no profile scope bound")
 
         spawned = []
-        monkeypatch.setattr("tools.environments.local.served_profile_child_env", unscoped)
+        monkeypatch.setattr("terminal_backends.local.served_profile_child_env", unscoped)
         monkeypatch.setattr(vault_email_codes.subprocess, "run", lambda *a, **k: spawned.append(a))
         with pytest.raises(RuntimeError):
             vault_email_codes._run_cli(["mailcli", "gmail"])

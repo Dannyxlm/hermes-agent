@@ -8,7 +8,7 @@ import pytest
 
 from cron import bot_chat_legacy as pending, session_delivery
 from gateway.session_identity import authenticated_subject
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from utils import atomic_json_write
 
 
@@ -71,13 +71,15 @@ def wake_owner(request, tmp_path, monkeypatch):
             peer_subject='uid:1000'))
         assert answer['ok'], answer
         grant = control.ticket_store.redeem(answer['result']['ticket'], profile_id=str(home), purpose=purpose)
+        from persistence_assembly import open_persistence, profile_scope, store_location
         store = SessionStore(home / 'sessions', GatewayConfig())
-        store._db = SessionDB(home / 'state.db')
+        handle = open_persistence(profile_scope(home=home), eager=True)
+        store._persistence = handle
         runner = run.GatewayRunner.__new__(run.GatewayRunner)
-        runner.adapters, runner.session_store, runner._session_db, runner._draining = {}, store, store._db, False
-        authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='test')
-        assert Path(authority.db.db_path) == home / 'state.db'
-        assert authority.db.get_session('chat') is not None
+        runner.adapters, runner.session_store, runner._session_db, runner._draining = {}, store, handle, False
+        authority = await initialize_session_authority(runner, profile_id=str(home), instance_id='test', persistence=handle)
+        assert store_location(authority.persistence.scope) == home / 'state.db'
+        assert authority.persistence.sessions.get('chat') is not None
         authority._schedule = lambda ref: None
         conn = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {
             'provider': 'local', 'user_id': grant['subject'], 'profile_id': grant['profile_id'],
@@ -98,7 +100,7 @@ def wake_owner(request, tmp_path, monkeypatch):
             yield Client()
         finally:
             await conn.close()
-            authority.db.close()
+            authority.persistence.close()
 
     monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint', discover)
     monkeypatch.setattr(gateway_client, 'connect_gateway', connect)

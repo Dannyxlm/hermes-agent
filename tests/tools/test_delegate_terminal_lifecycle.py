@@ -9,8 +9,8 @@ import pytest
 from tests.tools.test_terminal_session_exports import _in_gateway_turn
 from tools import terminal_tool as tt
 from tools import terminal_tool_session_env as snapshots
-from tools.delegate_tool_child_run import _ChildRun
-from tools.delegate_tool_routes import delegated_profile_scope
+from agent.subagents.child_run import _ChildRun
+from agent.subagents.routes import delegated_profile_scope
 
 pytest_plugins = ["tests.tools.test_terminal_session_exports"]
 
@@ -19,7 +19,7 @@ pytest_plugins = ["tests.tools.test_terminal_session_exports"]
 def test_child_resources_close_even_if_terminal_profile_scope_cannot_enter(tmp_path, monkeypatch, deferred):
     from concurrent.futures import Future
     from contextlib import contextmanager
-    from tools import delegate_tool_routes
+    from agent.subagents import routes as delegate_tool_routes
 
     @contextmanager
     def broken_scope(child):
@@ -47,7 +47,7 @@ def test_timeout_reclaims_terminal_state_only_after_worker_exit(
     terminal_sessions, monkeypatch, tmp_path, profile_mode, close_raises,
 ):
     from hermes_constants import get_hermes_home
-    from tools import delegate_tool_child_run
+    from agent.subagents import child_run as delegate_tool_child_run
     from tests.waiting import wait_until
 
     run, _, _ = terminal_sessions
@@ -103,11 +103,11 @@ def test_timeout_reclaims_terminal_state_only_after_worker_exit(
         seen["commissioning_home"] = get_hermes_home()
         run("export-parent", "export HERMES_EXPORT_VALUE=parent")
         state.seed_workspace()
-        from tools.delegate_tool_routes import child_profile_scope
+        from agent.subagents.routes import child_profile_scope
         with child_profile_scope(child):
             key = tt._qualify_task_key("export-a")
             # Routed children do not inherit shell bytes; still verify their owned seed is reclaimed.
-            snapshots.seed_session_environment(key, b"declare -x HERMES_EXPORT_VALUE=child\n")
+            snapshots.seed_session_environment(key, snapshots._SnapshotSeed(b"declare -x HERMES_EXPORT_VALUE=child\n", "", {}))
         result, failure, deferred = state.await_child()
         assert result is None and failure is not None
         assert failure["status"] == "timeout" and deferred

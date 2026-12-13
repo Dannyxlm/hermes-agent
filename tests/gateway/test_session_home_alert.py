@@ -182,7 +182,7 @@ def test_an_explicit_category_overrides_the_status_and_is_validated(tmp_path):
 
 
 def test_bot_mode_protocol_version_bumped_for_needs_you_rule():
-    from tools import bot_mode_probe
+    from bots import roster_probe as bot_mode_probe
     assert bot_mode_probe._BOT_MODE_PROTOCOL_VERSION >= 4
 
 

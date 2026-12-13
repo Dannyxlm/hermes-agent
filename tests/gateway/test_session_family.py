@@ -199,7 +199,7 @@ async def test_resident_execution_is_not_erased_by_an_idle_authority_handle(tmp_
         agent = SimpleNamespace(session_id="child", _session_db=db)
         registry = SimpleNamespace(_active_subagents_lock=threading.Lock(),
             _active_subagents={"child": {"agent": agent, "status": "running"}})
-        monkeypatch.setitem(sys.modules, "tools.delegate_tool_registry", registry)
+        monkeypatch.setitem(sys.modules, "agent.subagents.registry", registry)
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(home), instance_id="resident",
                                     persistence=storage_handle(Path(db.db_path).parent), epoch=begin_runtime_epoch(db, instance_id="resident"))
         authority.sessions["child"] = LiveSession(None, "route")

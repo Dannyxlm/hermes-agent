@@ -3,7 +3,7 @@ import sqlite3
 
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.authority.coordination import SQLiteCoordinationRepository
-from persistence.sqlite.conversation._store import compression, launches, messages, sessions
+from persistence.sqlite.conversation._store import compression, launches, messages, sessions, titles, usage
 from persistence.sqlite.housekeeping.maintenance import SQLiteSessionMaintenance
 
 MEDIA_ROOT = '/nonexistent/native-inputs'
@@ -29,10 +29,18 @@ class SessionDB(StoreHolder):
     get_messages = messages.get_messages
     get_messages_as_conversation = messages.get_messages_as_conversation
     get_resume_conversations = messages.get_resume_conversations
+    get_ancestor_display_prefix = messages.get_ancestor_display_prefix
+    _ensure_display_order = messages._ensure_display_order
     replace_messages = messages.replace_messages
+    get_session_by_title = titles.get_session_by_title
+    update_token_counts = usage.update_token_counts
+    record_auxiliary_usage = usage.record_auxiliary_usage
+    auxiliary_usage_by_task = usage.auxiliary_usage_by_task
+    usage_totals = usage.usage_totals
     record_launch = launches.write_launch
     bind_launch = launches.bind_stored_launch
     finish_launch = launches.finish_stored_launch
+    sync_launch_jobs = launches.sync_stored_launch_jobs
 
     def __enter__(self) -> "SessionDB":
         super().__enter__()

@@ -13,7 +13,7 @@ import pytest
 
 from agent.insights import InsightsEngine
 from agent.insights_usage_cache import _ASSISTANT_CALLS, _TOOL_NAMES, SessionUsageCache
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 
 DAY = 86400
 

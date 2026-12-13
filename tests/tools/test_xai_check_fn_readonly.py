@@ -15,16 +15,16 @@ def test_all_five_xai_availability_checks_are_readonly(tmp_path, monkeypatch):
     def _boom(**_kwargs):
         raise AssertionError("availability check must not call resolve_xai_http_credentials()")
 
-    from tools import xai_http
-    from tools import x_search_tool
+    from hermes_cli import auth_xai as xai_http
+    from plugins.web.xai import x_search as x_search_tool
     import plugins.image_gen.xai as xai_image
 
     monkeypatch.setattr(xai_http, "resolve_xai_http_credentials", _boom)
     monkeypatch.setattr(x_search_tool, "resolve_xai_http_credentials", _boom)
     monkeypatch.setattr(xai_image, "resolve_xai_http_credentials", _boom)
 
-    from tools.transcription_cloud import _has_xai_stt_credentials
-    from tools.tts_streaming import XAIStreamer
+    from speech.transcription.cloud import _has_xai_stt_credentials
+    from speech.synthesis.streaming import XAIStreamer
     from tools.tts_tool import _xai_requirements
 
     # With no credentials on disk or env -> all 5 return False without calling resolver.
@@ -51,10 +51,10 @@ def test_root_xai_grant_offers_tools_in_a_named_profile(tmp_path, monkeypatch):
     from hermes_cli.config import atomic_config_write, load_config
     from hermes_cli.tools_config import _get_platform_tools
     from model_tools import get_tool_definitions
-    from tools.transcription_cloud import _has_xai_stt_credentials
-    from tools.tts_streaming import XAIStreamer
+    from speech.transcription.cloud import _has_xai_stt_credentials
+    from speech.synthesis.streaming import XAIStreamer
     from tools.tts_tool import _xai_requirements
-    from tools.x_search_tool import check_x_search_requirements
+    from plugins.web.xai.x_search import check_x_search_requirements
 
     root = tmp_path / "hermes-root"
     profile = root / "profiles" / "teammate"
@@ -83,7 +83,7 @@ def test_root_xai_grant_offers_tools_in_a_named_profile(tmp_path, monkeypatch):
 
 
 def test_xai_availability_does_not_write_a_corrupt_root_backup(tmp_path, monkeypatch):
-    from tools.xai_http import has_xai_credentials
+    from hermes_cli.auth_xai import has_xai_credentials
 
     profile = tmp_path / "profiles" / "teammate"
     profile.mkdir(parents=True)

@@ -250,7 +250,7 @@ async def test_refused_watch_wake_logs_the_refusal_code(tmp_path, monkeypatch, c
 
 
 def test_live_delivery_forwards_and_echoes_attention(tmp_path, monkeypatch):
-    from tools import bot_live_delivery as live
+    from bots import live_delivery as live
     calls = []
     monkeypatch.setattr(live, 'authority_delivery', lambda home, params: calls.append(params) or {'status': 'queued'})
     owner = dict(profile_home=str(tmp_path), session_id='bot', canonical=True,
@@ -321,7 +321,7 @@ async def test_a_native_wake_cannot_be_attention(tmp_path, monkeypatch):
 def test_the_relay_bridge_refuses_attention(tmp_path, monkeypatch):
     """The cross-connection bridge (``bot_relay.deliver`` on the TUI gateway) carries DMs, never a
     producer's decision: it refuses ``attention`` before dialing the authority."""
-    from tools import bot_live_delivery
+    from bots import live_delivery as bot_live_delivery
     from tui_gateway import server as srv
     home = tmp_path / '.hermes'
     (home / 'profiles' / 'ops').mkdir(parents=True)

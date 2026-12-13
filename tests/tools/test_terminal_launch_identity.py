@@ -6,11 +6,11 @@ import subprocess
 import pytest
 
 from gateway.session_context import clear_session_vars, set_session_vars
-from tools.environments.local import (
+from terminal_backends.local import (
     _make_run_env, _sanitize_subprocess_env, build_subprocess_env, hermes_subprocess_env,
 )
-from tools.environments.base_session_env import _export_dump_excluding_session_vars
-from tools.process_registry import ProcessRegistry
+from terminal_backends.environment_session_env import _export_dump_excluding_session_vars
+from terminal_backends.process_registry import ProcessRegistry
 
 
 @pytest.mark.parametrize("builder", [_make_run_env, ProcessRegistry._spawn_env])

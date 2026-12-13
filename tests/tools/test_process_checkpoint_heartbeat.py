@@ -5,8 +5,8 @@ import time
 
 import pytest
 
-from tools import process_registry as pr
-from tools.process_registry_output_log import output_dir
+from terminal_backends import process_registry as pr
+from terminal_backends.process_registry_output_log import output_dir
 
 
 @pytest.mark.parametrize("log_backed", [False, True])

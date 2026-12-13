@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 import tools.terminal_tool as tt
-from tools.delegate_tool_child_run import _ChildRun
-from tools.environments.local import LocalEnvironment
+from agent.subagents.child_run import _ChildRun
+from terminal_backends.local import LocalEnvironment
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ def terminal_sessions(monkeypatch, tmp_path):
     monkeypatch.setattr(tt, "_container_aliases", {})
     monkeypatch.setattr(tt, "_session_cwd", {})
     monkeypatch.setattr(tt, "_check_all_guards", lambda *a, **kw: {"approved": True})
-    import tools.delegate_tool_child_run as child_run
+    import agent.subagents.child_run as child_run
     monkeypatch.setattr(child_run, "_create_isolated_worktree", lambda *a: None)
     env = LocalEnvironment(cwd=str(tmp_path))
     container_id = tt._resolve_container_task_id("export-parent")
@@ -98,7 +98,7 @@ def _in_gateway_turn(session_key, fn):
     """Run *fn* the way a gateway/cron turn does: approval session key set in a context
     that delegate_task children inherit through copy_context()."""
     import contextvars
-    from tools.approval_context import reset_current_session_key, set_current_session_key
+    from approval.context import reset_current_session_key, set_current_session_key
 
     def _inner():
         token = set_current_session_key(session_key)

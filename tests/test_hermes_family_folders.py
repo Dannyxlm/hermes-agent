@@ -5,7 +5,7 @@ import pytest
 
 from hermes_cli import projects_db as pdb
 from hermes_family import Family, read_profile
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tests.test_hermes_family import NOW, fixture_db, launch, session
 
 

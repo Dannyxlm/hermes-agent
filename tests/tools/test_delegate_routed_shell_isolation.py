@@ -30,12 +30,12 @@ def _sh(command: str, task_id: str) -> str:
 
 @pytest.mark.parametrize("routed", [False, True], ids=["same-profile", "profile-routed"])
 def test_seed_workspace_copies_shell_state_only_within_one_profile(child_env, tmp_path, monkeypatch, routed):
-    from tools import delegate_tool_child_run as child_run
+    from agent.subagents import child_run
     from tools import terminal_tool as tt
     from tools import terminal_tool_session_env as snapshots
-    from tools.delegate_tool_routes import child_profile_scope
+    from agent.subagents.routes import child_profile_scope
     from tools.terminal_tool import terminal_tool
-    from tools.terminal_tool_lifecycle import cleanup_all_environments
+    from terminal_backends.lifecycle import cleanup_all_environments
 
     monkeypatch.setattr(child_run, "_get_worktree_isolation", lambda: False)
     home = tmp_path / "profiles" / "worker"

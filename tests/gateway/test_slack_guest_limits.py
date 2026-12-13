@@ -211,7 +211,7 @@ async def test_configured_image_cap_and_actual_bytes_are_enforced(desk, monkeypa
                                                (None, b"x" * 100, "image/png"),
                                                ("10", b"text data", "text/plain")])
 async def test_guest_download_stream_stops_at_real_byte_limit(desk, monkeypatch, header, body, mime):
-    import tools.url_safety as safety
+    import utils.url_safety as safety
     _, adapter, _ = desk
     closed = []
 
@@ -234,5 +234,5 @@ async def test_guest_download_stream_stops_at_real_byte_limit(desk, monkeypatch,
         transport=httpx.MockTransport(respond)))
     monkeypatch.setattr(adapter, "_resolve_download_token", lambda *a: "offline")
     with pytest.raises(ValueError):
-        await adapter._download_slack_file_bytes("https://files.slack.com/image", max_bytes=20)
+        await adapter._download_slack_file_bytes("https://files.slack.com/files-pri/T1-F1/image.png", max_bytes=20)
     assert closed

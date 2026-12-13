@@ -63,7 +63,7 @@ def test_oneshot_delegation_budget_charges_total_children_then_refuses(oneshot, 
 
 def test_oneshot_oversized_batch_reports_remaining_budget_without_charging(oneshot, monkeypatch):
     from types import SimpleNamespace
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setattr(delegate_tool, "_get_oneshot_max_children", lambda: 2)
     parent = SimpleNamespace(_oneshot_children_spawned=0)

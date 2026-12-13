@@ -197,7 +197,7 @@ def test_running_producer_without_current_target_retries_after_bookkeeping(drain
 @pytest.mark.parametrize("status", ["claimed", "ambiguous", "unknown", "settled", "failed"])
 def test_never_replays_uncertain_or_terminal_records(drain_home, monkeypatch, status):
     from cron import bot_chat_outcome
-    from tools import bot_live_delivery
+    from bots import live_delivery as bot_live_delivery
 
     record = terminal_record(drain_home, status=status)[1]
     save_store(drain_home, [])

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.delegate_tool_child_run import _close_child
+from agent.subagents.child_run import _close_child
 
 
 class _LaunchDB:

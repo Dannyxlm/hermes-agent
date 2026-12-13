@@ -10146,6 +10146,16 @@ def _setup_make_agent_mocks(monkeypatch, cfg):
     monkeypatch.setattr(server, "_agent_cbs", lambda sid: {})
 
 
+class _ImmediateThread:
+    """Runs the target callable synchronously so assertions can follow."""
+
+    def __init__(self, target=None, daemon=None, **_thread_options):
+        self._target = target
+
+    def start(self):
+        self._target()
+
+
 # --- image.attach_bytes / pdf.attach (remote-client byte upload) -------------
 
 # Smallest valid 1x1 PNG, base64-encoded.

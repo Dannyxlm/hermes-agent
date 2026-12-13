@@ -4,7 +4,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import approval, approval_gateway_wait as wait, approval_prompt as prompt
+from approval import gate as approval
+from approval import gateway_wait as wait
+from approval import prompt
 
 
 @pytest.fixture(autouse=True)

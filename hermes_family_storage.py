@@ -139,7 +139,7 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
 
 def read_turn_leases(conn, sessions, columns):
     """One bounded lease read, using the writer's compression-root (not display) walk."""
-    from hermes_state import _compression_lock_holder_process_is_dead
+    from process_identity import holder_process_is_dead
     edge = compression_edge(columns, lease=True)
     leased = set()
     rows = conn.execute(f"""WITH RECURSIVE lineage(sid,id) AS (
@@ -153,7 +153,7 @@ def read_turn_leases(conn, sessions, columns):
         SELECT 1 FROM sessions child JOIN sessions parent ON parent.id=child.parent_session_id
         WHERE child.id=r.id AND {edge})""", (json.dumps(list(sessions)), time.time()))
     for row in rows:
-        if not _compression_lock_holder_process_is_dead(row["holder"]):
+        if not holder_process_is_dead(row["holder"]):
             leased.add(row["sid"])
     for sid, row in sessions.items():
         row["turn_leased"] = sid in leased
