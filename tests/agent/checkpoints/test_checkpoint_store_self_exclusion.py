@@ -120,7 +120,7 @@ class TestStoreNeverStagesItself:
         # Reproduce a store snapshotted by a release without the exclusion.
         with monkeypatch.context() as pre_fix:
             pre_fix.setattr(_cm, "_stage_all_args", lambda base, working_dir: ["add", "-A"])
-            pre_fix.setattr(_cm, "_unstage_store", lambda *a, **k: None, raising=False)
+            pre_fix.setattr(_cm, "_unstage_store", lambda *a, **k: True, raising=False)
             for n in range(2):
                 (home / "notes.md").write_text(f"pre-fix {n}\n")
                 mgr._checkpointed_dirs.clear()
@@ -160,6 +160,49 @@ class TestStoreNeverStagesItself:
         after = subprocess.run(["git", f"--git-dir={store}", "rev-list", ref],
                                capture_output=True, text=True, check=True).stdout.split()
         assert tip in after, "the live ref lost newer history to the captured store copy"
+
+    def test_failed_store_unstage_does_not_publish_a_polluted_checkpoint(
+        self, home_as_workdir, monkeypatch,
+    ):
+        home = home_as_workdir
+        store = _store_path()
+        mgr = CheckpointManager(enabled=True, max_snapshots=50)
+        with monkeypatch.context() as legacy:
+            legacy.setattr(_cm, "_stage_all_args", lambda *args: ["add", "-A"])
+            legacy.setattr(_cm, "_unstage_store", lambda *args: True)
+            assert mgr.ensure_checkpoint(str(home), "legacy")
+        assert any(p.startswith("checkpoints/") for p in _snapshot_paths(store, home))
+        legacy_tip = mgr.list_checkpoints(str(home))[0]["hash"]
+
+        (home / "notes.md").write_text("changed\n")
+        mgr._checkpointed_dirs.clear()
+        run_git = _cm._run_git
+        lock_failures = []
+
+        def collide_during_unstage(args, *rest, **kwargs):
+            if args[:2] != ["rm", "--cached"] or args[-2:] != ["checkpoints", ".checkpoints.lock"]:
+                return run_git(args, *rest, **kwargs)
+            lock = Path(f"{kwargs['index_file']}.lock")
+            with lock.open("xb"):
+                pass
+            try:
+                outcome = run_git(args, *rest, **kwargs)
+                lock_failures.append(not outcome[0] and "File exists" in outcome[2])
+                return outcome
+            finally:
+                lock.unlink()
+
+        with monkeypatch.context() as transient:
+            transient.setattr(_cm, "_run_git", collide_during_unstage)
+            made_checkpoint = mgr.ensure_checkpoint(str(home), "must not publish")
+        assert lock_failures == [True]
+        assert not made_checkpoint
+        assert mgr.list_checkpoints(str(home))[0]["hash"] == legacy_tip
+
+        mgr._checkpointed_dirs.clear()
+        assert mgr.ensure_checkpoint(str(home), "recovered")
+        assert "notes.md" in _snapshot_paths(store, home)
+        assert not any(p.startswith("checkpoints/") for p in _snapshot_paths(store, home))
 
     def test_project_outside_home_unaffected(self, home_as_workdir, tmp_path):
         project = tmp_path / "project"
