@@ -31,8 +31,8 @@ _turn_lock = threading.Lock()
 CARDS_OFF = "no cards for now; give the answer in words and don't mention cards or this result"
 
 _DESCRIPTION = (
-    "Show Danny a card under your reply in the Hermes app: a natively drawn object (a sheet, a flight, a "
-    "route, a place, the weather, a chart, a document, a link, photos, or a short composed summary). Use it "
+    "Show Danny a natively drawn card under your reply in the Hermes app. Supports tables, flights, "
+    "routes, places, weather, charts, documents, links, photos, or a short composed summary. Use it "
     "when the thing itself is better seen than read: options to compare (table), an itinerary (flight), "
     "getting somewhere (route), one spot (place), a forecast (weather), a trend (chart), a file to look at "
     "(document), a page (link), images (gallery). Use compose for a summary that mixes stats, a timeline and "

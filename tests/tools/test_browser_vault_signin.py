@@ -17,7 +17,8 @@ pytest_plugins = ['tests.tui_gateway.test_desktop_door']
 def signin(desktop, monkeypatch, tmp_path):
     from agent.vault_store import VaultStore
     from agent.vault_backends.local import LocalLoginBackend
-    from tools import browser_supervisor, browser_vault_signin
+    from browser import supervisor as browser_supervisor
+    from tools import browser_vault_signin
 
     secret = 'fixture-signin-password-not-real'
     store = VaultStore(tmp_path / 'vault')
@@ -29,17 +30,19 @@ def signin(desktop, monkeypatch, tmp_path):
     monkeypatch.setattr('agent.vault_backends.enabled_backends', lambda: [LocalLoginBackend()])
     page = SimpleNamespace(origin='https://example.com', writes=0)
 
-    def evaluate(expression):
+    def evaluate(expression, **_kw):
         if expression == 'window.location.href':
             return {'ok': True, 'result': page.origin + '/login'}
         if secret in expression:
+            if 'reverted' in expression:
+                return {'ok': True, 'result': {'landed': 1, 'reverted': 0}}
             page.writes += 1
             return {'ok': True, 'result': {'filled': 1}}
         return {'ok': True, 'result': [{'autocomplete': 'current-password', 'formIndex': 0,
                                       'index': 0, 'label': '', 'name': 'password', 'type': 'password'}]}
 
     supervisor = SimpleNamespace(cdp_url='http://127.0.0.1:9225', _page_session_id='page-session',
-                                 evaluate_runtime=evaluate)
+                                 current_page_session=lambda: 'page-session', evaluate_runtime=evaluate)
     monkeypatch.setattr(browser_supervisor.SUPERVISOR_REGISTRY, 'get', lambda tid: supervisor)
     real_request = browser_vault_signin.request_signin
     monkeypatch.setattr(browser_vault_signin, 'request_signin',
@@ -49,7 +52,8 @@ def signin(desktop, monkeypatch, tmp_path):
 
 @pytest.fixture
 def signin_cdp(signin, monkeypatch):
-    from tools import browser_supervisor, browser_session_cdp
+    from browser import supervisor as browser_supervisor
+    from browser import session_cdp as browser_session_cdp
 
     page = SimpleNamespace(target='chrome-target', present=True, commands=[], attached=[], writes=0)
 
@@ -78,7 +82,7 @@ def signin_cdp(signin, monkeypatch):
                 result = {'sessionId': 'rpc-new-session'}
             elif method == 'Runtime.evaluate' and request.get('sessionId') == 'rpc-new-session':
                 expression = params['expression']
-                if signin.secret in expression:
+                if signin.secret in expression and 'reverted' not in expression:
                     page.writes += 1
                 value = signin.supervisor.evaluate_runtime(expression)['result']
                 result = {'result': {'type': 'object', 'value': value}}

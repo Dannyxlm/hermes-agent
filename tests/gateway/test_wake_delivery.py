@@ -278,3 +278,45 @@ def test_watch_self_post_409_permission_denied_drops_without_requeue(tmp_path):
             await runner_srv.cleanup()
 
     asyncio.run(run())
+
+
+def test_completion_delivery_drops_permanent_permission_denied_without_retry(caplog):
+    """Permanent 409 permission_denied in _deliver_completion_notification_scoped logs, drops claims, and returns None."""
+    import logging
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from gateway.wake import WakeNotAccepted
+
+    async def run():
+        gw = GatewayRunner(GatewayConfig())
+        settled = []
+
+        async def preflight(_evt):
+            return gw._CompletionClaim(proceed=True, delegation_id="del-409", claim_id="claim-1")
+
+        async def inject_perm(_text, _evt, **_kw):
+            err = WakeNotAccepted("HTTP 409 permission_denied", reason="permission_denied")
+            err.permanent = True
+            raise err
+
+        async def inject_transient(_text, _evt, **_kw):
+            raise WakeNotAccepted("HTTP 503 busy", reason="runtime_draining")
+
+        gw._preflight_completion_delivery = preflight
+        gw._settle_durable_claim = lambda kind, did, cid: settled.append((kind, did, cid))
+
+        evt = {"type": "watch_match", "session_id": "proc_409", "parent_session_id": "sess_409"}
+        gw._inject_watch_notification = inject_perm
+        with caplog.at_level(logging.WARNING):
+            res_perm = await gw._deliver_completion_notification_scoped("[result]", dict(evt))
+        assert res_perm is None
+        assert settled == [("drop", "del-409", "claim-1")]
+        assert "Dropping completion notification for session proc_409: permanent refusal (permission_denied)" in caplog.text
+
+        settled.clear()
+        gw._inject_watch_notification = inject_transient
+        res_transient = await gw._deliver_completion_notification_scoped("[result]", dict(evt))
+        assert res_transient is False
+        assert settled == [("defer", "del-409", "claim-1")]
+
+    asyncio.run(run())

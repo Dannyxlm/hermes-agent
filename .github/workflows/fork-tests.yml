@@ -21,7 +21,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        path: [tests/agent, tests/hermes_cli, tests/tools, tests/gateway]
+        path:
+          - tests/agent
+          - tests/hermes_cli
+          - tests/tools
+          - tests/gateway
+          - tests/tui_gateway
+          - tests/persistence_sqlite
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -33,12 +39,53 @@ jobs:
           python-version: '3.14'
       - name: Install locked development and test dependencies
         # tests/conftest.py forbids lazy installs. The root all extra omits
-        # platform SDKs, so provision Slack explicitly for the gateway suite.
-        run: uv sync --locked --python 3.14 --extra all --extra slack --group dev --group test --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web
+        # platform SDKs, so provision Slack and keychain explicitly to match upstream tests.yml.
+        run: uv sync --locked --python 3.14 --extra all --extra slack --group dev --group test --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web --extra keychain
       - name: Run isolated test shard
         env:
           HERMES_PYTHON: ${{ github.workspace }}/.venv/bin/python
         run: scripts/run_tests.sh '${{ matrix.path }}' --slice '${{ matrix.shard }}/4' -j 2 -q
+
+  tests-extra:
+    if: github.repository != 'NousResearch/hermes-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: contracts-1
+            cmd: scripts/run_tests.sh tests/contracts --slice 1/2 -j 2 -q
+          - name: contracts-2
+            cmd: scripts/run_tests.sh tests/contracts --slice 2/2 -j 2 -q
+          - name: cron-1
+            cmd: scripts/run_tests.sh tests/cron --slice 1/2 -j 2 -q
+          - name: cron-2
+            cmd: scripts/run_tests.sh tests/cron --slice 2/2 -j 2 -q
+          - name: plugins-1
+            cmd: scripts/run_tests.sh tests/plugins --slice 1/2 -j 2 -q
+          - name: plugins-2
+            cmd: scripts/run_tests.sh tests/plugins --slice 2/2 -j 2 -q
+          - name: advanced-delegation
+            cmd: scripts/run_tests.sh plugins/delegation/advanced-delegation/tests -j 2 -q
+          - name: root-1
+            cmd: scripts/run_tests.sh tests/test_*.py --slice 1/2 -j 2 -q
+          - name: root-2
+            cmd: scripts/run_tests.sh tests/test_*.py --slice 2/2 -j 2 -q
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        with:
+          enable-cache: true
+          python-version: '3.14'
+      - name: Install locked development and test dependencies
+        run: uv sync --locked --python 3.14 --extra all --extra slack --group dev --group test --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra parallel-web --extra keychain
+      - name: Run isolated test suite (${{ matrix.name }})
+        env:
+          HERMES_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: ${{ matrix.cmd }}
 
   ruff:
     if: github.repository != 'NousResearch/hermes-agent'

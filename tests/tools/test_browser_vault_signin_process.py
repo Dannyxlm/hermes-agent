@@ -25,7 +25,8 @@ class TestSavedLoginProcess:
             thread.join(2)
 
     def test_empty_rpc_registry_fills_exact_published_target_once(self, desktop, door, signin, signin_cdp, monkeypatch, caplog):
-        from tools import browser_supervisor, browser_use_cli
+        from browser import supervisor as browser_supervisor
+        from tools import browser_use_cli
         caplog.set_level(10)
         result, done, thread = start_producer(desktop.home)
         state = wait_until(lambda: _Producer._pending(desktop, 'default'))

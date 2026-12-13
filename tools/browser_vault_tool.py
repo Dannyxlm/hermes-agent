@@ -1658,7 +1658,7 @@ def _payment_receipt(payment: dict, decision: str, details: dict, *, filled: boo
 BROWSER_VAULT_SCHEMA: dict[str, Any] = {
     "name": "browser_vault",
     "description": (
-        "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never "
+        "Fill saved login credentials, 2FA codes, cards and addresses on this page. Secrets never "
         "enter the conversation. "
         "Actions: request_signin (Ava Desktop only: publish an owner-choice sign-in card and wait; reason required; never submits); "
         "list (call first: saved logins/cards/addresses as handles; locked password managers appear under `locked`); "

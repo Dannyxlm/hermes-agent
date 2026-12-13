@@ -1294,7 +1294,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         evt = await follow_detached_pin(self, evt)
         identity = self._completion_delivery_identity(evt)
         claim = self._CompletionClaim()
-        accepted = identity_claimed = refused = False
+        accepted = identity_claimed = refused = dropped = False
         try:
             claim = await self._preflight_completion_delivery(evt)
             if not claim.proceed:
@@ -1325,6 +1325,18 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     self._mark_completions_delivered_locked((identity,))
             return True
         except WakeNotAccepted as exc:
+            if exc.permanent and exc.reason in {"permission_denied", "session_deleted"}:
+                # Permanent authorization/deletion refusals will never succeed on retry: log once,
+                # drop any durable claim, and return None (terminal) so watchers do not retry 6x.
+                logger.warning(
+                    "Dropping completion notification for session %s: permanent refusal (%s)",
+                    str(evt.get("session_id") or evt.get("parent_session_id") or "?"),
+                    exc.reason,
+                )
+                from tools.process_registry_delivery import settle_notification
+                settle_notification(evt, "terminal", reason=exc.reason)
+                dropped = True
+                return None
             # A proven-permanent refusal spends its durable attempt, so the row converges to
             # ``dropped`` across restarts too (#141153); any other (restart wait, full FIFO, an owner
             # not yet proven) is refunded and never drops a completion the owner will take later.
@@ -1334,7 +1346,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if identity_claimed and not accepted:
                 with self._completion_delivery_lock:
                     self._completion_deliveries_inflight.discard(identity)
-            operation = "complete" if accepted else "defer" if refused or claim.defer else "release"
+            operation = (
+                "complete" if accepted else
+                "drop" if dropped else
+                "defer" if refused or claim.defer else
+                "release"
+            )
             if claim.claim_id:
                 self._settle_durable_claim(operation, claim.delegation_id, claim.claim_id)
             for sibling, claim_id in sibling_claims:

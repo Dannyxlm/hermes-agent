@@ -43,9 +43,14 @@ class SigninPage:
                     raise RuntimeError('Sign-in CDP request refused')
                 return reply['result']
 
-    def evaluate_runtime(self, expression):
+    def current_page_session(self):
+        return self._page_session_id
+
+    def evaluate_runtime(self, expression, *, session_id=None, await_promise=True):
+        if session_id is not None and session_id != self._page_session_id:
+            return {'ok': False, 'error': 'Sign-in page session changed'}
         result = self.call('Runtime.evaluate', {'expression': expression, 'returnByValue': True,
-                                               'awaitPromise': True}, page=True)
+                                               'awaitPromise': bool(await_promise)}, page=True)
         if result.get('exceptionDetails'):
             return {'ok': False, 'error': 'Sign-in page evaluation refused'}
         return {'ok': True, 'result': result.get('result', {}).get('value')}

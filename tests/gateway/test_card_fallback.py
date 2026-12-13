@@ -99,7 +99,7 @@ async def test_real_card_turn_reaches_a_messaging_chat_as_words(monkeypatch, tmp
     assert reply.startswith(REPLY) and ROUTE_ALT in reply
     assert '{"' not in delivered and "show_card" not in delivered
     # The stored turn keeps the call and its receipt; the words exist only on the way out.
-    stored = real_loop.db.get_messages(real_loop.sid)
+    stored = [m.as_wire_row() for m in real_loop.db.messages.read_transcript(real_loop.sid)]
     assert any(m.get("tool_calls") and "show_card" in json.dumps(m["tool_calls"]) for m in stored)
     assert all(ROUTE_ALT not in (m.get("content") or "") for m in stored if m.get("role") == "assistant")
 

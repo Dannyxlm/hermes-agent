@@ -8,6 +8,8 @@ import sys
 import uuid
 from pathlib import Path
 
+import pytest
+
 from tui_gateway.mobile_push_store import PushStore
 
 
@@ -23,7 +25,9 @@ def test_live_predecessor_writes_all_registration_paths_after_migration(tmp_path
     (package / "__init__.py").write_text("")
     for module in _MODULES:
         shown = subprocess.run(["git", "-C", str(repo), "show", f"1b73f32d:tui_gateway/{module}.py"],
-                               check=True, capture_output=True, text=True)
+                               check=False, capture_output=True, text=True)
+        if shown.returncode:
+            pytest.skip("predecessor 1b73f32d unavailable in this checkout")
         (package / f"{module}.py").write_text(shown.stdout)
     spec = importlib.util.spec_from_file_location(name, package / "__init__.py",
                                                 submodule_search_locations=[str(package), str(repo / "tui_gateway")])

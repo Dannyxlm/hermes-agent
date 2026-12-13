@@ -7,14 +7,15 @@ from unittest.mock import Mock
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tui_gateway import server
 
 
 @pytest.mark.parametrize("prebuilt_agent", [False, True])
 def test_model_switch_persists_before_first_prompt(monkeypatch, tmp_path, prebuilt_agent):
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        monkeypatch.setattr(server, "_get_db", lambda: db)
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as persistence, SessionDB(db_path=tmp_path / "state.db") as db:
+        monkeypatch.setattr(server, "_get_db", lambda: persistence)
         monkeypatch.setattr(server, "_schedule_agent_build", lambda _sid: None)
         monkeypatch.setattr(server, "_schedule_session_cap_enforcement", lambda: None)
         monkeypatch.setattr(server, "_register_session_cwd", lambda _session: None)
@@ -30,7 +31,7 @@ def test_model_switch_persists_before_first_prompt(monkeypatch, tmp_path, prebui
             # the agent opens its DB handle, but its session row is still lazy.
             assert db.get_session(key) is None
             if prebuilt_agent:
-                session["agent"] = SimpleNamespace(_session_db=db, session_id=key)
+                session["agent"] = SimpleNamespace(_session_db=persistence, session_id=key)
 
             server._append_model_switch_marker(session, model="next-model", provider="test-provider")
 
@@ -46,8 +47,8 @@ def test_model_switch_persists_before_first_prompt(monkeypatch, tmp_path, prebui
 
 
 def test_draft_switch_persists_new_runtime_before_marker(monkeypatch, tmp_path):
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        monkeypatch.setattr(server, "_get_db", lambda: db)
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as persistence, SessionDB(db_path=tmp_path / "state.db") as db:
+        monkeypatch.setattr(server, "_get_db", lambda: persistence)
         monkeypatch.setattr(server, "_schedule_agent_build", lambda _sid: None)
         monkeypatch.setattr(server, "_schedule_session_cap_enforcement", lambda: None)
         monkeypatch.setattr(server, "_register_session_cwd", lambda _session: None)
@@ -59,7 +60,7 @@ def test_draft_switch_persists_new_runtime_before_marker(monkeypatch, tmp_path):
         sid = response["result"]["session_id"]
         session = server._sessions[sid]
         key = session["session_key"]
-        agent = SimpleNamespace(_session_db=db, session_id=key, model="old-model", provider="test-provider",
+        agent = SimpleNamespace(_session_db=persistence, session_id=key, model="old-model", provider="test-provider",
                                 requested_provider="test-provider", base_url="", api_mode="chat_completions",
                                 reasoning_config=None, service_tier=None)
 
@@ -86,8 +87,8 @@ def test_draft_switch_persists_new_runtime_before_marker(monkeypatch, tmp_path):
 
 @pytest.fixture
 def draft_switch(monkeypatch, tmp_path):
-    with SessionDB(db_path=tmp_path / "state.db") as db:
-        monkeypatch.setattr(server, "_get_db", lambda: db)
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as persistence, SessionDB(db_path=tmp_path / "state.db") as db:
+        monkeypatch.setattr(server, "_get_db", lambda: persistence)
         for name in ("_schedule_agent_build", "_schedule_session_cap_enforcement", "_register_session_cwd"):
             monkeypatch.setattr(server, name, lambda *_args: None)
         monkeypatch.setattr(server, "_session_default_route", lambda _session: ("old-model", "test-provider"))
@@ -105,7 +106,7 @@ def draft_switch(monkeypatch, tmp_path):
         assert "result" in response, response
         sid = response["result"]["session_id"]
         session = server._sessions[sid]
-        agent = SimpleNamespace(_session_db=db, session_id=session["session_key"], model="old-model",
+        agent = SimpleNamespace(_session_db=persistence, session_id=session["session_key"], model="old-model",
                                 provider="test-provider", requested_provider="test-provider", base_url="",
                                 api_key="", api_mode="chat_completions", reasoning_config=None, service_tier=None)
 
@@ -118,7 +119,7 @@ def draft_switch(monkeypatch, tmp_path):
                        model_override={"model": "old-model", "provider": "test-provider"})
         try:
             assert db.get_session(agent.session_id) is None
-            yield SimpleNamespace(db=db, sid=sid, session=session, agent=agent,
+            yield SimpleNamespace(db=db, persistence=persistence, sid=sid, session=session, agent=agent,
                                   restart=restart, announce=announce, persist_global=persist_global)
         finally:
             server._sessions.pop(sid, None)
@@ -158,7 +159,7 @@ def test_draft_row_disk_full_refuses_switch_without_mutation_and_can_retry(monke
     before_version = draft.session.get("history_version", 0)
     # Inject at the real store seam, not the row helper: its disk-full classifier must re-raise.
     with monkeypatch.context() as failure:
-        failure.setattr(draft.db, "create_session", Mock(side_effect=sqlite3.OperationalError("database or disk is full")))
+        failure.setattr(draft.persistence.sessions, "create", Mock(side_effect=sqlite3.OperationalError("database or disk is full")))
         with pytest.raises(sqlite3.OperationalError, match="database or disk is full"):
             server._apply_model_switch(draft.sid, draft.session, raw, confirm_expensive_model=True, count_switch=False)
         _assert_switch_refused(draft, before_version)

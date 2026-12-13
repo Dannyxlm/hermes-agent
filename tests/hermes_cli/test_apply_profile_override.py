@@ -476,3 +476,31 @@ def test_module_entry_keeps_an_explicit_default_profile_over_the_sticky_one(tmp_
                          env=env, capture_output=True, text=True, timeout=120, check=True).stdout
 
     assert Path(out.strip().splitlines()[-1]).resolve() == (root / "config.yaml").resolve()
+
+
+def test_import_under_pytest_ignores_pytest_dash_p_flag(tmp_path):
+    """Importing hermes_cli.main under pytest -p <plugin> must not parse -p as a Hermes profile."""
+    import subprocess
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    script = (
+        "import sys, types; "
+        "sys.modules.setdefault('pytest', types.ModuleType('pytest')); "
+        "sys.argv = ['pytest', '-p', 'no:cacheprovider']; "
+        "import hermes_cli.main; "
+        "assert sys.argv == ['pytest', '-p', 'no:cacheprovider']"
+    )
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(fake_home),
+        "HERMES_HOME": str(fake_home / ".hermes"),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(Path(__file__).resolve().parents[2]),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
