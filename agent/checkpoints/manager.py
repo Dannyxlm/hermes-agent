@@ -275,7 +275,7 @@ def _exclude_store_args(base: Path, working_dir) -> list[str]:
     return ["--", *(f":(exclude){p}" for p in paths)] if paths else []
 
 
-def _unstage_store(store: Path, working_dir, index_file: Path) -> None:
+def _unstage_store(store: Path, working_dir, index_file: Path) -> bool:
     """Drop the base from an index re-seeded from a checkpoint taken before it was excluded.
 
     An exclude pathspec only stops ``add -A`` from staging new store paths; it leaves
@@ -285,11 +285,13 @@ def _unstage_store(store: Path, working_dir, index_file: Path) -> None:
     copies the old snapshot recorded.
     """
     paths = _store_pathspecs(store.parent, working_dir)
-    if paths:
-        _run_git(
-            ["rm", "--cached", "-r", "-f", "-q", "--ignore-unmatch", "--", *paths],
-            store, working_dir, index_file=index_file,
-        )
+    if not paths:
+        return True
+    ok, _, _ = _run_git(
+        ["rm", "--cached", "-r", "-f", "-q", "--ignore-unmatch", "--", *paths],
+        store, working_dir, index_file=index_file,
+    )
+    return ok
 
 
 def _unstage_excluded(store: Path, working_dir, index_file: Path) -> bool:
@@ -1617,7 +1619,9 @@ class CheckpointManager:
 
         # Drop entries the old tree carries but this build excludes BEFORE staging: ``add -A``
         # re-reads every tracked path, and a locked browser-profile file would fail it each time.
-        _unstage_store(store, working_dir, index_file)
+        if not _unstage_store(store, working_dir, index_file):
+            logger.debug("Checkpoint could not drop the store from the index")
+            return False
         if not _unstage_excluded(store, working_dir, index_file):
             logger.debug("Checkpoint could not drop newly excluded paths from the index")
             return False
