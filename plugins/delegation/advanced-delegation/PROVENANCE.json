@@ -36,7 +36,7 @@
     {
       "file": "tests/test_real_discovery_profile_routes.py",
       "reason": "Mechanical test-only compatibility: v1.0.2 agent.subagents import paths, explicit BOM-tolerant reads, fixture-writer annotations, remove unused noqa/variable; assertions unchanged.",
-      "vendored_sha256": "07e2596221e6c1d53bc5fa6cd853b7637f26974cff7ae6977a2e14faac65208a"
+      "vendored_sha256": "d2808b083d3e800460f0cd62c4e38418718b9673085213966692306dc131ac2b"
     },
     {
       "file": "tests/test_register.py",

@@ -54,6 +54,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: ci
+            cmd: scripts/run_tests.sh tests/ci -j 2 -q
           - name: contracts-1
             cmd: scripts/run_tests.sh tests/contracts --slice 1/2 -j 2 -q
           - name: contracts-2

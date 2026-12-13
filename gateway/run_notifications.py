@@ -1333,9 +1333,17 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     str(evt.get("session_id") or evt.get("parent_session_id") or "?"),
                     exc.reason,
                 )
-                from tools.process_registry_delivery import settle_notification
-                settle_notification(evt, "terminal", reason=exc.reason)
                 dropped = True
+                try:
+                    from tools.process_registry_delivery import settle_notification
+                    settle_notification(evt, "terminal", reason=exc.reason)
+                except ValueError:
+                    logger.warning(
+                        "Could not settle process notification receipt for %s after permanent refusal (%s)",
+                        str(evt.get("session_id") or evt.get("parent_session_id") or "?"),
+                        exc.reason,
+                        exc_info=True,
+                    )
                 return None
             # A proven-permanent refusal spends its durable attempt, so the row converges to
             # ``dropped`` across restarts too (#141153); any other (restart wait, full FIFO, an owner

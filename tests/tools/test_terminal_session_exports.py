@@ -24,7 +24,7 @@ def terminal_sessions(monkeypatch, tmp_path):
     monkeypatch.setattr(tt, "_container_aliases", {})
     monkeypatch.setattr(tt, "_session_cwd", {})
     monkeypatch.setattr(tt, "_check_all_guards", lambda *a, **kw: {"approved": True})
-    import agent.subagents.child_run as child_run
+    from agent.subagents import child_run
     monkeypatch.setattr(child_run, "_create_isolated_worktree", lambda *a: None)
     env = LocalEnvironment(cwd=str(tmp_path))
     container_id = tt._resolve_container_task_id("export-parent")

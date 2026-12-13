@@ -40,6 +40,33 @@ def _seed(conn, delegation_id, *, delivery="pending", state="completed", updated
          json.dumps({"summary": "retained result"})))
 
 
+def test_worker_owned_settlement_preserves_committed_partial_children(tmp_path):
+    from persistence.sqlite.workers._gateway import _child, _complete
+    from tests.persistence_sqlite.core._fork_store import SessionDB
+
+    task = {"is_batch": True, "goals": ["first", "second"], "task_indexes": [3, 7]}
+    child = {"task_index": 3, "status": "completed", "summary": "durable useful work"}
+    event = {"type": "async_delegation", "delegation_id": "worker-partial", "status": "stalled",
+             "completed_at": time.time(), "parent_session_id": "parent", "session_key": "owner",
+             "origin_ui_session_id": "", "origin_session_id": "", "error": "unfinished child"}
+    with SessionDB(tmp_path / "state.db") as db:
+        db.create_session("parent", source="cli")
+        db._write_sql("""INSERT INTO async_delegations
+            (delegation_id,origin_session,parent_session_id,state,dispatched_at,updated_at,
+             task_json,owner_execution_id) VALUES(?,?,?,'running',?,?,?,?)""",
+            ("worker-partial", "owner", "parent", time.time(), time.time(), json.dumps(task), "worker"))
+        db._execute_write(lambda conn: _child(db, conn, "parent",
+            {"delegation_id": "worker-partial", "entry": child}, execution_id="worker"))
+        db._execute_write(lambda conn: _complete(db, conn, "parent",
+            {"event": event, "result": {"status": "stalled"}}, execution_id="worker"))
+        with db._read_ctx() as conn:
+            row = conn.execute("SELECT event_json,result_json FROM async_delegations").fetchone()
+        children = json.loads(row["result_json"]).get("results", [])
+        assert children and children[0] == child, "worker-owned completion erased a committed child"
+        assert children[1]["task_index"] == 7 and children[1]["status"] == "unknown"
+        assert json.loads(row["event_json"])["results"] == children
+
+
 def test_dispatch_prunes_settled_history_without_losing_pending_replay():
     pending_ids = {f"pending-{i}" for i in range(ad._MAX_RETAINED_COMPLETED + 1)}
     now = time.time()

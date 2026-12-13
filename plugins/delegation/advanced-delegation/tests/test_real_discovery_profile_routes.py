@@ -91,7 +91,7 @@ def _parent():
 def _definition():
     from tools.registry import registry
 
-    importlib.import_module("agent.subagents.spawn")  # importing it registers delegate_task
+    importlib.import_module("tools.delegate_task_tool")  # importing it registers delegate_task
     return registry.get_definitions({"delegate_task"})[0]["function"]
 
 

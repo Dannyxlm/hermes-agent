@@ -486,9 +486,9 @@ def test_import_under_pytest_ignores_pytest_dash_p_flag(tmp_path):
     script = (
         "import sys, types; "
         "sys.modules.setdefault('pytest', types.ModuleType('pytest')); "
-        "sys.argv = ['pytest', '-p', 'no:cacheprovider']; "
+        "sys.argv = ['pytest', '-p', 'pytest_live_guard']; "
         "import hermes_cli.main; "
-        "assert sys.argv == ['pytest', '-p', 'no:cacheprovider']"
+        "assert sys.argv == ['pytest', '-p', 'pytest_live_guard']"
     )
     env = {
         "PATH": os.environ.get("PATH", ""),

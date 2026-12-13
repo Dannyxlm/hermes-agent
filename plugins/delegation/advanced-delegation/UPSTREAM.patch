@@ -82,7 +82,7 @@
 +    from agent.subagents import spawn as dt
 @@ -94 +94 @@
 -    importlib.import_module("tools.delegate_tool")  # importing it registers delegate_task
-+    importlib.import_module("agent.subagents.spawn")  # importing it registers delegate_task
++    importlib.import_module("tools.delegate_task_tool")  # importing it registers delegate_task
 @@ -100 +100 @@
 -    from tools.delegate_tool_config import _load_config
 +    from agent.subagents.config import _load_config
