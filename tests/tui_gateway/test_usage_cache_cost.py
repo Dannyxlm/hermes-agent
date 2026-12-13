@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from tui_gateway import server
 from gateway.session_usage import tui_usage, usage_stats
 

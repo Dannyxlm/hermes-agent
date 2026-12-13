@@ -34,8 +34,8 @@ def create_card(options=""):
 def test_cli_card_dispatch_uses_named_memory_budget(board, monkeypatch, options, expected):
     captured = []
     monkeypatch.setenv("INVOCATION_ID", "gateway")
-    monkeypatch.setattr("tools.process_registry._is_supervised_gateway_process", lambda: True)
-    monkeypatch.setattr("tools.process_registry._systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr("gateway.systemd_scope._is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr("gateway.systemd_scope._systemd_run_user_scope_available", lambda: True)
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
     monkeypatch.setattr(dispatch, "_resolve_hermes_argv", lambda: ["hermes"])
 

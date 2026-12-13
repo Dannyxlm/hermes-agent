@@ -225,7 +225,7 @@ def test_a_failed_handoff_leaves_the_foreground_owner_its_group(monkeypatch, tmp
 
 
 def test_local_launch_has_one_authoritative_implementation():
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     from tools.process_registry_launch import ProcessLaunchMixin
 
     assert ProcessRegistry.spawn_local.__qualname__ == 'ProcessRegistry.spawn_local'
@@ -234,7 +234,7 @@ def test_local_launch_has_one_authoritative_implementation():
 
 
 def test_live_local_launch_preserves_process_group_ownership(monkeypatch, tmp_path):
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     calls = _record_calls(monkeypatch)
     registry = ProcessRegistry()

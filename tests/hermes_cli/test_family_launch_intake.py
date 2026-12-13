@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 
 
 @pytest.fixture
@@ -50,8 +50,10 @@ async def test_gateway_launch_intake_clears_tools_environment_and_binds_child(tm
         assert not set(provenance) & os.environ.keys()
         children.append(self.session_id)
         # The real create transaction must persist the launch before any execution.
-        with authority.db._read_ctx() as db:
-            observed.extend(dict(row) for row in db.execute('SELECT * FROM work_launches'))
+        from persistence_assembly import store_location
+        with SessionDB(store_location(authority.persistence.scope), read_only=True) as db:
+            with db._read_ctx() as conn:
+                observed.extend(dict(row) for row in conn.execute('SELECT * FROM work_launches'))
         return 0
 
     monkeypatch.setattr(gateway_chat, 'connect_gateway', connected)
@@ -72,12 +74,12 @@ async def test_gateway_launch_intake_clears_tools_environment_and_binds_child(tm
         assert row['child_session_id'] == children[0]
         assert row['title'] == 'short task'
         assert row['kind'] == 'teammate'
-        child = authority.db.get_session(children[0])
-        assert child['source'] == 'oneshot'
-        assert child['parent_session_id'] is None
+        child = authority.persistence.sessions.get(children[0])
+        assert child.source == 'oneshot'
+        assert child.parent_session_id is None
     finally:
         await conn.close()
-        authority.db.close()
+        authority.persistence.close()
 
 
 def test_cli_flags_are_accepted_and_override_environment(provenance):
@@ -107,19 +109,21 @@ async def test_gateway_create_receipt_records_child_profile_only_and_is_idempote
         sid = result['result']['stored_session_id']
         retry = await conn.dispatch({'id': 2, 'method': 'session.create', 'params': params})
         assert retry['result']['stored_session_id'] == sid
-        with authority.db._read_ctx() as db:
-            rows = [dict(r) for r in db.execute('SELECT * FROM work_launches')]
+        from persistence_assembly import store_location
+        with SessionDB(store_location(authority.persistence.scope), read_only=True) as db:
+            with db._read_ctx() as rconn:
+                rows = [dict(r) for r in rconn.execute('SELECT * FROM work_launches')]
         assert len(rows) == 1
         assert rows[0]['child_session_id'] == sid
         assert rows[0]['launcher_profile'] == 'foreign-profile'
         assert rows[0]['title'] == 'L' * 39 + '…'
-        assert authority.db.get_session(sid)['parent_session_id'] is None
+        assert authority.persistence.sessions.get(sid).parent_session_id is None
         changed = await conn.dispatch({'id': 3, 'method': 'session.create',
                                        'params': dict(params, started_by_session='changed')})
         assert 'error' in changed
     finally:
         await conn.close()
-        authority.db.close()
+        authority.persistence.close()
 
 
 def test_resume_binding_preserves_original_anchor_across_compression(tmp_path):
@@ -152,14 +156,16 @@ async def test_gateway_resume_binds_launch_before_the_next_admitted_turn(tmp_pat
         for request_id in (2, 3):
             result = await conn.dispatch({'id': request_id, 'method': 'session.resume', 'params': fields})
             assert 'result' in result, result
-        with authority.db._read_ctx() as db:
-            rows = [dict(r) for r in db.execute('SELECT * FROM work_launches')]
+        from persistence_assembly import store_location
+        with SessionDB(store_location(authority.persistence.scope), read_only=True) as db:
+            with db._read_ctx() as rconn:
+                rows = [dict(r) for r in rconn.execute('SELECT * FROM work_launches')]
         assert len(rows) == 1
         assert rows[0]['launch_id'] == 'resumed-launch'
         assert rows[0]['child_session_id'] == sid
         assert rows[0]['launcher_session_id'] == 'launcher'
         assert rows[0]['kind'] == 'teammate'
-        assert authority.db.get_session(sid)['parent_session_id'] is None
+        assert authority.persistence.sessions.get(sid).parent_session_id is None
     finally:
         await conn.close()
-        authority.db.close()
+        authority.persistence.close()

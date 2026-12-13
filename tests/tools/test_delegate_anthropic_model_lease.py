@@ -9,7 +9,7 @@ import pytest
 @pytest.mark.parametrize("model, expected", [("claude-opus-5-5", "p0"), ("claude-fable-5-1", "p1"), (None, "p0")])
 def test_child_lease_and_bound_account_agree(tmp_path, monkeypatch, model, expected):
     from agent.credential_pool import load_pool
-    from tools.delegate_tool_child_run import _lease_child_credential
+    from agent.subagents.child_run import _lease_child_credential
 
     home = tmp_path / "hermes"
     home.mkdir()

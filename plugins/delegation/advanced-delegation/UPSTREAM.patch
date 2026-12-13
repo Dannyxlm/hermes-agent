@@ -13,17 +13,15 @@
 +kind: backend
 --- upstream/tests/test_cli.py
 +++ vendored/tests/test_cli.py
-@@ -17,6 +17,6 @@
+@@ -17 +17 @@
 -import curses  # noqa: E402
--
++import curses
+@@ -19 +19 @@
 -import hermes_yaml as yaml  # noqa: E402
--
++import hermes_yaml as yaml
+@@ -21,2 +21,2 @@
 -from advanced_delegation_plugin import cli  # noqa: E402
 -from hermes_cli import auth_model_picker  # noqa: E402
-+import curses
-+
-+import hermes_yaml as yaml
-+
 +from advanced_delegation_plugin import cli
 +from hermes_cli import auth_model_picker
 @@ -122 +122 @@
@@ -53,17 +51,56 @@
 @@ -45 +45 @@
 -    (home / "config.yaml").write_text(yaml.safe_dump(
 +    (home / "config.yaml").write_text(yaml.safe_dump(  # config-writer: ok — disposable upstream test fixture
+@@ -68 +68 @@
+-    from tools import delegate_tool as dt
++    from agent.subagents import spawn as dt
+@@ -91 +91 @@
+-    importlib.import_module("tools.delegate_tool")  # importing it registers delegate_task
++    importlib.import_module("tools.delegate_task_tool")  # importing it registers delegate_task
+@@ -97 +97 @@
+-    from tools.delegate_tool_config import _load_config
++    from agent.subagents.config import _load_config
+@@ -110 +110 @@
+-    from tools.delegate_tool import delegate_task
++    from agent.subagents.spawn import delegate_task
+@@ -132 +132 @@
+-    from tools.delegate_tool import delegate_task
++    from agent.subagents.spawn import delegate_task
+@@ -140 +140 @@
+-    from tools.delegate_tool import delegate_task
++    from agent.subagents.spawn import delegate_task
+@@ -181 +181 @@
+-        from tools.delegate_tool import delegate_task
++        from agent.subagents.spawn import delegate_task
 --- upstream/tests/test_real_discovery_profile_routes.py
 +++ vendored/tests/test_real_discovery_profile_routes.py
 @@ -18 +18 @@
 -import hermes_yaml as yaml  # noqa: E402
 +import hermes_yaml as yaml
-@@ -30 +30 @@
--    (home / "config.yaml").write_text(yaml.safe_dump({
-+    (home / "config.yaml").write_text(yaml.safe_dump({  # config-writer: ok — disposable upstream test fixture
-@@ -47 +47 @@
--    (launch / "config.yaml").write_text(yaml.safe_dump({
-+    (launch / "config.yaml").write_text(yaml.safe_dump({  # config-writer: ok — disposable upstream test fixture
+@@ -71 +71 @@
+-    from tools import delegate_tool as dt
++    from agent.subagents import spawn as dt
+@@ -94 +94 @@
+-    importlib.import_module("tools.delegate_tool")  # importing it registers delegate_task
++    importlib.import_module("tools.delegate_task_tool")  # importing it registers delegate_task
+@@ -100 +100 @@
+-    from tools.delegate_tool_config import _load_config
++    from agent.subagents.config import _load_config
+@@ -112 +112 @@
+-    from tools.delegate_tool import delegate_task
++    from agent.subagents.spawn import delegate_task
+@@ -133 +133 @@
+-    from tools.delegate_tool import delegate_task
++    from agent.subagents.spawn import delegate_task
+@@ -146 +146 @@
+-    from tools.delegate_tool import delegate_task
++    from agent.subagents.spawn import delegate_task
+@@ -160 +160 @@
+-    from tools.delegate_tool import delegate_task
++    from agent.subagents.spawn import delegate_task
+@@ -176 +176 @@
+-    from tools.delegate_tool import delegate_task
++    from agent.subagents.spawn import delegate_task
 --- upstream/tests/test_register.py
 +++ vendored/tests/test_register.py
 @@ -9 +9 @@
@@ -83,12 +120,11 @@
 +                          stdin=subprocess.DEVNULL, check=False)
 --- upstream/tests/test_slash.py
 +++ vendored/tests/test_slash.py
-@@ -16,3 +16,3 @@
+@@ -16 +16 @@
 -import hermes_yaml as yaml  # noqa: E402
--
--from advanced_delegation_plugin import slash  # noqa: E402
 +import hermes_yaml as yaml
-+
+@@ -18 +18 @@
+-from advanced_delegation_plugin import slash  # noqa: E402
 +from advanced_delegation_plugin import slash
 @@ -30 +30 @@
 -    (home / "config.yaml").write_text(yaml.safe_dump({"delegation": delegation}), encoding="utf-8")
@@ -96,52 +132,43 @@
 @@ -34 +34 @@
 -    return yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))["delegation"]
 +    return yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))["delegation"]
-@@ -66 +66 @@
+@@ -51 +51 @@
 -        data = yaml.safe_load((self.home / "config.yaml").read_text(encoding="utf-8")) or {}
 +        data = yaml.safe_load((self.home / "config.yaml").read_text(encoding="utf-8-sig")) or {}
-@@ -68 +68 @@
+@@ -53 +53 @@
 -        (self.home / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
 +        (self.home / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")  # config-writer: ok — disposable upstream test fixture
 --- upstream/tests/test_slash_core.py
 +++ vendored/tests/test_slash_core.py
-@@ -20 +20 @@
+@@ -24 +24 @@
 -import hermes_yaml as yaml  # noqa: E402
 +import hermes_yaml as yaml
-@@ -33 +33 @@
+@@ -40 +40 @@
 -    (home / "config.yaml").write_text(yaml.safe_dump({
 +    (home / "config.yaml").write_text(yaml.safe_dump({  # config-writer: ok — disposable upstream test fixture
-@@ -48 +48 @@
+@@ -53 +53 @@
+-    return yaml.safe_load((home / "config.yaml").read_text())["delegation"]["backend"]
++    return yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))["delegation"]["backend"]
+@@ -58 +58 @@
 -    call = lambda: invoke_plugin_command(handler, args, source=None, session_id=KEY, session_key=KEY,  # noqa: E731
 +    call = lambda: invoke_plugin_command(handler, args, source=None, session_id=KEY, session_key=KEY,
-@@ -68 +68 @@
--    assert yaml.safe_load((home / "config.yaml").read_text())["delegation"]["backend"] == "default"
-+    assert yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))["delegation"]["backend"] == "default"
-@@ -77 +77 @@
--    assert yaml.safe_load((home / "config.yaml").read_text())["delegation"]["backend"] == "default"
-+    assert yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))["delegation"]["backend"] == "default"
-@@ -82 +82 @@
+@@ -89 +89 @@
 -    data = yaml.safe_load((home / "config.yaml").read_text())
 +    data = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))
-@@ -84 +84 @@
+@@ -91 +91 @@
 -    (home / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
 +    (home / "config.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")  # config-writer: ok — disposable upstream test fixture
-@@ -102 +102 @@
--    assert yaml.safe_load((home / "config.yaml").read_text())["delegation"]["backend"] == "default"
-+    assert yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))["delegation"]["backend"] == "default"
 --- upstream/tests/test_slash_host.py
 +++ vendored/tests/test_slash_host.py
-@@ -23 +23 @@
+@@ -24 +24 @@
 -import hermes_yaml as yaml  # noqa: E402
 +import hermes_yaml as yaml
-@@ -37 +37 @@
+@@ -39 +39 @@
 -    (home / "config.yaml").write_text(yaml.safe_dump({
 +    (home / "config.yaml").write_text(yaml.safe_dump({  # config-writer: ok — disposable upstream test fixture
-@@ -61 +61 @@
--    fn, home = hosted
-+    fn, _home = hosted
-@@ -73 +73 @@
--    assert yaml.safe_load((home / "config.yaml").read_text())["delegation"]["backend"] == "model_map"
-+    assert yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))["delegation"]["backend"] == "model_map"
+@@ -62 +62 @@
+-    return yaml.safe_load((home / "config.yaml").read_text())["delegation"]["backend"]
++    return yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8-sig"))["delegation"]["backend"]
 --- upstream/tests/test_store.py
 +++ vendored/tests/test_store.py
 @@ -22 +22 @@

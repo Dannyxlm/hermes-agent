@@ -5,7 +5,7 @@ import pytest
 
 from cron import bot_chat_legacy as pending, executions, jobs, scheduler, session_delivery
 from tests.cron import test_session_delivery_outcome as outcome_fixtures
-from tools import bot_live_delivery as mailbox
+from bots import live_delivery as mailbox
 from utils import atomic_json_write
 
 owner_home = outcome_fixtures.owner_home

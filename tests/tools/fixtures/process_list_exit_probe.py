@@ -10,7 +10,7 @@ import sys
 import time
 
 def _probe(root):
-    import tools.process_registry as module
+    import terminal_backends.process_registry as module
     from tests.waiting import wait_until
 
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER

@@ -1,12 +1,24 @@
 """Delivery-pending results are not completed history until settled or explicitly dropped."""
 
+import contextlib
 import json
 import queue
+import sqlite3
 import time
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
+from persistence_assembly import store_location
+
+
+@contextlib.contextmanager
+def _transaction():
+    with ad._DB_LOCK:
+        with ad._ledger() as store:
+            store.coordination._ledger_write(lambda _conn: None)
+        with contextlib.closing(sqlite3.connect(store_location(ad._scope()))) as conn, conn:
+            yield conn
 
 
 @pytest.fixture(autouse=True)
@@ -29,36 +41,36 @@ def _seed(conn, delegation_id, *, delivery="pending", state="completed", updated
 
 
 def test_worker_owned_settlement_preserves_committed_partial_children(tmp_path):
-    from gateway.session_worker_delegation import _child, _complete
-    from hermes_state import SessionDB
+    from persistence.sqlite.workers._gateway import _child, _complete
+    from tests.persistence_sqlite.core._fork_store import SessionDB
 
-    task = {'is_batch': True, 'goals': ['first', 'second'], 'task_indexes': [3, 7]}
-    child = {'task_index': 3, 'status': 'completed', 'summary': 'durable useful work'}
-    event = {'type': 'async_delegation', 'delegation_id': 'worker-partial', 'status': 'stalled',
-             'completed_at': time.time(), 'parent_session_id': 'parent', 'session_key': 'owner',
-             'origin_ui_session_id': '', 'origin_session_id': '', 'error': 'unfinished child'}
-    with SessionDB(tmp_path / 'state.db') as db:
-        db.create_session('parent', source='cli')
-        db._write_sql('''INSERT INTO async_delegations
+    task = {"is_batch": True, "goals": ["first", "second"], "task_indexes": [3, 7]}
+    child = {"task_index": 3, "status": "completed", "summary": "durable useful work"}
+    event = {"type": "async_delegation", "delegation_id": "worker-partial", "status": "stalled",
+             "completed_at": time.time(), "parent_session_id": "parent", "session_key": "owner",
+             "origin_ui_session_id": "", "origin_session_id": "", "error": "unfinished child"}
+    with SessionDB(tmp_path / "state.db") as db:
+        db.create_session("parent", source="cli")
+        db._write_sql("""INSERT INTO async_delegations
             (delegation_id,origin_session,parent_session_id,state,dispatched_at,updated_at,
-             task_json,owner_execution_id) VALUES(?,?,?,'running',?,?,?,?)''',
-            ('worker-partial', 'owner', 'parent', time.time(), time.time(), json.dumps(task), 'worker'))
-        db._execute_write(lambda conn: _child(db, conn, 'parent',
-            {'delegation_id': 'worker-partial', 'entry': child}, execution_id='worker'))
-        db._execute_write(lambda conn: _complete(db, conn, 'parent',
-            {'event': event, 'result': {'status': 'stalled'}}, execution_id='worker'))
+             task_json,owner_execution_id) VALUES(?,?,?,'running',?,?,?,?)""",
+            ("worker-partial", "owner", "parent", time.time(), time.time(), json.dumps(task), "worker"))
+        db._execute_write(lambda conn: _child(db, conn, "parent",
+            {"delegation_id": "worker-partial", "entry": child}, execution_id="worker"))
+        db._execute_write(lambda conn: _complete(db, conn, "parent",
+            {"event": event, "result": {"status": "stalled"}}, execution_id="worker"))
         with db._read_ctx() as conn:
-            row = conn.execute('SELECT event_json,result_json FROM async_delegations').fetchone()
-        children = json.loads(row['result_json']).get('results', [])
-        assert children and children[0] == child, 'worker-owned completion erased a committed child'
-        assert children[1]['task_index'] == 7 and children[1]['status'] == 'unknown'
-        assert json.loads(row['event_json'])['results'] == children
+            row = conn.execute("SELECT event_json,result_json FROM async_delegations").fetchone()
+        children = json.loads(row["result_json"]).get("results", [])
+        assert children and children[0] == child, "worker-owned completion erased a committed child"
+        assert children[1]["task_index"] == 7 and children[1]["status"] == "unknown"
+        assert json.loads(row["event_json"])["results"] == children
 
 
 def test_dispatch_prunes_settled_history_without_losing_pending_replay():
     pending_ids = {f"pending-{i}" for i in range(ad._MAX_RETAINED_COMPLETED + 1)}
     now = time.time()
-    with ad._transaction() as conn:
+    with _transaction() as conn:
         for delegation_id in pending_ids:
             _seed(conn, delegation_id, updated_at=now - 100)
         for i in range(ad._MAX_RETAINED_COMPLETED + 1):
@@ -68,7 +80,7 @@ def test_dispatch_prunes_settled_history_without_losing_pending_replay():
     # Dispatch is the production retention boundary; completion payloads must remain replayable.
     ad._persist_dispatch({"delegation_id": "next", "dispatched_at": now})
 
-    with ad._transaction() as conn:
+    with _transaction() as conn:
         pending = {row[0] for row in conn.execute(
             "SELECT delegation_id FROM async_delegations WHERE state='completed' AND delivery_state='pending'")}
         history = {row[0] for row in conn.execute(
@@ -86,7 +98,7 @@ def test_dispatch_prunes_settled_history_without_losing_pending_replay():
 def test_pending_overflow_records_drop_before_shedding_delivery(monkeypatch, caplog):
     monkeypatch.setattr(ad, "_MAX_DURABLE_PENDING", 2)
     now = time.time()
-    with ad._transaction() as conn:
+    with _transaction() as conn:
         for i in range(3):
             _seed(conn, f"pending-{i}", updated_at=now + i)
         conn.execute("""UPDATE async_delegations SET delivery_claim='in-flight', delivery_claimed_at=?
@@ -100,7 +112,7 @@ def test_pending_overflow_records_drop_before_shedding_delivery(monkeypatch, cap
     assert dropped["result"]["summary"] == "retained result"
     assert not ad.claim_completion_delivery("pending-0", "late-queued-copy")
     assert not ad.complete_completion_delivery("pending-0", "in-flight")
-    with ad._transaction() as conn:
+    with _transaction() as conn:
         assert conn.execute("""SELECT delivery_claim, delivery_claimed_at FROM async_delegations
                                WHERE delegation_id='pending-0'""").fetchone() == (None, None)
     assert all(ad.get_durable_delegation(f"pending-{i}")["delivery_state"] == "pending" for i in (1, 2))
@@ -112,7 +124,7 @@ def test_pending_overflow_records_drop_before_shedding_delivery(monkeypatch, cap
 
 def test_expired_delivered_and_dropped_history_is_pruned_but_pending_and_live_remain():
     old = time.time() - ad._DURABLE_RETENTION_SECONDS - 1
-    with ad._transaction() as conn:
+    with _transaction() as conn:
         _seed(conn, "old-delivered", delivery="delivered", updated_at=old)
         _seed(conn, "old-dropped", delivery="dropped", updated_at=old)
         _seed(conn, "old-pending", updated_at=old)
@@ -121,7 +133,7 @@ def test_expired_delivered_and_dropped_history_is_pruned_but_pending_and_live_re
 
     ad._prune_durable_records()
 
-    with ad._transaction() as conn:
+    with _transaction() as conn:
         assert {row[0] for row in conn.execute("SELECT delegation_id FROM async_delegations")} == {
             "old-pending", "running", "finalizing"}
 
@@ -129,7 +141,7 @@ def test_expired_delivered_and_dropped_history_is_pruned_but_pending_and_live_re
 @pytest.mark.parametrize('commit_during_finalize', [False, True])
 def test_forced_settlement_preserves_committed_children_on_delivery_and_reload(monkeypatch, commit_during_finalize):
     import threading
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     offered = queue.Queue()
     monkeypatch.setattr(process_registry, 'completion_queue', offered)
@@ -177,7 +189,7 @@ def test_forced_settlement_preserves_committed_children_on_delivery_and_reload(m
 
 
 def test_forced_settlement_with_every_child_recorded_has_no_unknown_children(monkeypatch):
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     offered = queue.Queue()
     monkeypatch.setattr(process_registry, 'completion_queue', offered)
     record = dict(delegation_id='finished-batch', dispatched_at=time.time(), status='running',

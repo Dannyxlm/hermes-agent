@@ -1,8 +1,8 @@
 """Frozen Pay queue deltas retain U1 authority, timing and first settlement."""
 import pytest
 
-from tools import approval
-from tools import approval_gateway_wait as wait
+from approval import gate as approval
+from approval import gateway_wait as wait
 
 
 @pytest.fixture(autouse=True)

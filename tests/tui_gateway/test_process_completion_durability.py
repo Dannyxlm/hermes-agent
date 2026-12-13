@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import process_registry as pr
+from terminal_backends import process_registry as pr
 from tools.process_registry_delivery import notification_state
-from tools.process_registry_notifications import format_process_notification
+from agent.completion_notices.rendering import format_process_notification
 from tui_gateway import server
 
 
@@ -15,7 +15,7 @@ from tui_gateway import server
 def test_batch_preparation_failure_refunds_every_unsubmitted_member(monkeypatch, tmp_path, fault):
     import errno
     from tools import process_registry_delivery as delivery
-    from tools.process_registry_notifications import ProcessNotificationBatch
+    from agent.completion_notices.rendering import ProcessNotificationBatch
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     registry, events = pr.ProcessRegistry(), []
     for name in ('proc_batch_first', 'proc_batch_second'):

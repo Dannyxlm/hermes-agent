@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/NousResearch/hermes-official-plugins",
-  "revision": "b3825d097195b5748585b0491fab48c95d105c19",
+  "revision": "f78b39eff8430e57962c2d59e45a82bae9fe9893",
   "subdirectory": "advanced-delegation",
   "adaptations": [
     {
@@ -30,13 +30,13 @@
     },
     {
       "file": "tests/test_real_discovery_model_map.py",
-      "reason": "Mechanical test-only lint compatibility: explicit BOM-tolerant reads, fixture-writer annotations, remove unused noqa/variable, explicit check=False; assertions unchanged.",
-      "vendored_sha256": "3b1f8cc415a48b606bac6e462ecc90650c3c74303439cc606330e1a99a63f338"
+      "reason": "Mechanical test-only compatibility: v1.0.2 agent.subagents import paths, explicit BOM-tolerant reads, fixture-writer annotations, remove unused noqa/variable; assertions unchanged.",
+      "vendored_sha256": "60a4e77d8b1364ab7d9298d85ecc55125a45d713777d50a7a5770cb8dc6052f7"
     },
     {
       "file": "tests/test_real_discovery_profile_routes.py",
-      "reason": "Mechanical test-only lint compatibility: explicit BOM-tolerant reads, fixture-writer annotations, remove unused noqa/variable, explicit check=False; assertions unchanged.",
-      "vendored_sha256": "d44bc0851fbfe18ee39d6f25404e0c453d2d972b920ec1531e9370a7087ab6c2"
+      "reason": "Mechanical test-only compatibility: v1.0.2 agent.subagents import paths, explicit BOM-tolerant reads, fixture-writer annotations, remove unused noqa/variable; assertions unchanged.",
+      "vendored_sha256": "d2808b083d3e800460f0cd62c4e38418718b9673085213966692306dc131ac2b"
     },
     {
       "file": "tests/test_register.py",
@@ -46,17 +46,17 @@
     {
       "file": "tests/test_slash.py",
       "reason": "Mechanical test-only lint compatibility: explicit BOM-tolerant reads, fixture-writer annotations, remove unused noqa/variable, explicit check=False; assertions unchanged.",
-      "vendored_sha256": "2b240a57b096118b22d4bf9595238dc4d2b8049aead8b702857a2c528419e113"
+      "vendored_sha256": "97936d167cb12e64c8aac8696ab0e19ea16076a3faa84e9bd8e92ef44d826af5"
     },
     {
       "file": "tests/test_slash_core.py",
       "reason": "Mechanical test-only lint compatibility: explicit BOM-tolerant reads, fixture-writer annotations, remove unused noqa/variable, explicit check=False; assertions unchanged.",
-      "vendored_sha256": "9bca61fadd546fc0102ed0e8fcfb1370941eea8501b5db0368703ba73a8eea6e"
+      "vendored_sha256": "6efc1d49f6101ece28dd1e8c5b23b0dec581b7d84f001785addf1c9ad55ad4b2"
     },
     {
       "file": "tests/test_slash_host.py",
       "reason": "Mechanical test-only lint compatibility: explicit BOM-tolerant reads, fixture-writer annotations, remove unused noqa/variable, explicit check=False; assertions unchanged.",
-      "vendored_sha256": "34b89f9a489e763fba25f75719466a2c8a47ac184a62017d71dc85b8025a262b"
+      "vendored_sha256": "6058df0db0d44dba2b6f09b5a6fb09c9b9f3792b3375f420f619ba24e139078a"
     },
     {
       "file": "tests/test_store.py",
@@ -68,14 +68,14 @@
   "sha256": {
     ".gitignore": "350e7767e5d38b9202e44cfeabcb2fbb9d0a684c841f23e39c402154eb08b92a",
     "LICENSE": "5f79d321c17de8ef6e5f34967dc5b484afebeeefd87180890d9741941f6b815f",
-    "README.md": "3cc6755de986f5d8a898614314f8890f737849a96c0b225bf8b5fcc4eda5b2c2",
-    "__init__.py": "02298ad647b86e34484d5bfd26aed89398f25ea23a9d85006e30c3db38b3326f",
+    "README.md": "c20efc16084a0256402202eec00fcb59a7ee41934961ebb2ae42fbc3f2e8b90d",
+    "__init__.py": "d72154713f79c121f5263da5af0b00bd5f8578e3bd0e49f418c873d62da274de",
     "cli.py": "380b5a1caa12e7583c0b7a4c0ee02703ffe4e4d463b645dcb6d45324f6ae3a61",
     "model_map.py": "bdc510f19ff1080ea14c0eda5303b60b31055bfa786c4795032b4d16071acfe9",
     "plugin.yaml": "e8329fa882fe45e9604781196aac04fe600e918765f3436ddf6b81297cf3d9b2",
     "profile_routes.py": "1871bbc8e0bbf037ea0e8757201208370650c80e8c310097e0a012dd34120066",
     "pytest.ini": "94fdc2d545b2d4077a4d70229fd22ba3ccac21d49d1097d2873f76d04e9a3c7a",
-    "slash.py": "3ac665df619458e294a98eeb0922709fdb59fb606033e44bf5eea0fc4ceababc",
+    "slash.py": "8ef93a4eab268ffa9349ce80491f09cd3f27a3122b3a215ce59b3d93329c006f",
     "store.py": "d1a6fc72f0b583da054837dcb8276b62a0fb15b4d5a8eb29ebc478b1f191ea1b",
     "tests/conftest.py": "657e21fbb70fd40b628511752d261290e26773452b246aa314d98597e05e0864",
     "tests/test_cli.py": "51543e23d9dd56555561910d0b54be26ab32872b1b8f575f4034e5465acdd582",
@@ -83,11 +83,11 @@
     "tests/test_old_core.py": "0d4db29427ca186c095aa640457e58b42509818edc5650fd876cd7c9d83a2cd1",
     "tests/test_profile_routes.py": "64101ea7433c67e8b1fcf2bac2bc3416383a33e7174c8f48a6983dd9690f0d92",
     "tests/test_real_discovery_model_map.py": "4483b14f098083315fe9adb70425318f0f6753531848af629fcfdc37867c684c",
-    "tests/test_real_discovery_profile_routes.py": "783ec78fadaec4e87e0354e0a4e981e08e4f2abb8a1e4167e90cb7747d1ab796",
+    "tests/test_real_discovery_profile_routes.py": "5ef575606437ae4008fd31fbbf202ad46c51288cc99058874cbd0d53d6e02c8e",
     "tests/test_register.py": "735c96d01a763caa3d0a2cb6062fe6dead28c3d5329d48df7eec9c851a4e8c69",
-    "tests/test_slash.py": "5880c6cfeb52d356b26efc17f52f6323455433a86101163fc13f24bc5c2c2bc8",
-    "tests/test_slash_core.py": "64c7f2f691be31b14b89176f003a73445be7471427e90cc6a01023fa0ed53786",
-    "tests/test_slash_host.py": "4d96f2114ce1af8ed12d65e71341ddbe88373db9e5a88a7bd15eea07ab5d4ec5",
+    "tests/test_slash.py": "8e5e869f47e69014b26b677d5282a07caf0a38c486d924b05afafd182fdf0d1c",
+    "tests/test_slash_core.py": "129692e0151eb4d43d49c98e8b0f77f54a8ae8e1cb0895fdd8d1e20c77c1be7b",
+    "tests/test_slash_host.py": "6884af80ec7c17e7dead1f2eb7446f9c2a6a78bec0c47cb6ff1a26bb987b1873",
     "tests/test_store.py": "302a109f462a1a1079a4f8a5bc3531ecdf4977add0185f9131fe40e1d5e7d17d"
   },
   "adaptation_patch": "UPSTREAM.patch"

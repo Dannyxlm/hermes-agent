@@ -3,30 +3,21 @@
 import json
 import threading
 
-from tests.tui_gateway.session_db_fakes import EmptyQueueReceipts
 import types
 from pathlib import Path
 
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
 from tests.tui_gateway.test_protocol import _restore_stdout, server as server  # noqa: PLC0414 - pytest fixture
 
 
-def test_session_resume_active_turn_payload_matches_desktop_fixture(server, monkeypatch):
+def test_session_resume_active_turn_payload_matches_desktop_fixture(server, monkeypatch, tmp_path):
     """A live resume serializes the exact timer payload consumed by Desktop."""
     fixture = json.loads(
         (Path(__file__).parents[1] / "fixtures" / "session-resume-active-turn.json").read_text(
             encoding="utf-8-sig"
         )
     )
-
-    class _DB(EmptyQueueReceipts):
-        def get_session(self, session_id):
-            return {"id": session_id}
-
-        def get_session_by_title(self, _title):
-            return None
-
-        def resolve_resume_session_id(self, session_id):
-            return session_id
 
     active_turn = {
         "assistant": "partial answer",
@@ -43,22 +34,24 @@ def test_session_resume_active_turn_payload_matches_desktop_fixture(server, monk
         "running": True,
         "session_key": fixture["session_key"],
     }
-    monkeypatch.setattr(server, "_get_db", lambda: _DB())
-    monkeypatch.setattr(server, "_session_info", lambda _agent, _session=None: fixture["info"])
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as persistence:
+        persistence.sessions.create(NewSession(session_id=fixture["session_key"], source="desktop"))
+        monkeypatch.setattr(server, "_get_db", lambda: persistence)
+        monkeypatch.setattr(server, "_session_info", lambda _agent, _session=None: fixture["info"])
 
-    # JSON round-trip the real RPC envelope: the desktop fixture must stay
-    # faithful to what the gateway actually serializes, not a copied shape.
-    response = json.loads(
-        json.dumps(
-            server.handle_request(
-                {
-                    "id": "resume-running",
-                    "method": "session.resume",
-                    "params": {"session_id": fixture["session_key"]},
-                }
+        # JSON round-trip the real RPC envelope: the desktop fixture must stay
+        # faithful to what the gateway actually serializes, not a copied shape.
+        response = json.loads(
+            json.dumps(
+                server.handle_request(
+                    {
+                        "id": "resume-running",
+                        "method": "session.resume",
+                        "params": {"session_id": fixture["session_key"]},
+                    }
+                )
             )
         )
-    )
     result = response["result"]
 
     assert result["running"] is True

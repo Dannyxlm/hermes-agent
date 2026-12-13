@@ -8,7 +8,7 @@ import time
 import pytest
 
 from hermes_family import Family, read_profile
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 
 
 def _family(path, launch_id, admissions):

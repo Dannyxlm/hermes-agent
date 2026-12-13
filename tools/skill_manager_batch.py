@@ -315,11 +315,11 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         ledger_before, ledger_complete = {}, {}
         with suppress(Exception):
             ledger_before = {nm: skill_ledger.capture_before(pre_dir)
-                             for nm, (pre_dir, _snap, _existed) in snapshots.items()}
+                             for nm, (pre_dir, _snap, _existed, _external) in snapshots.items()}
         with suppress(Exception):
             from hermex_skill_changes import capture_is_complete
             ledger_complete = {nm: capture_is_complete(pre_dir, ledger_before.get(nm))
-                               for nm, (pre_dir, _snap, _existed) in snapshots.items()}
+                               for nm, (pre_dir, _snap, _existed, _external) in snapshots.items()}
         results = []
         rollback_failed = False
         token = _smt._skill_gate_bypass.set(True)

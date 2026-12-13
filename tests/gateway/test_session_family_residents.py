@@ -62,8 +62,8 @@ async def test_multiple_residents_keep_compressed_controls_scoped(reader, monkey
             _scope_stop_pending=False, exit_code=None, command="fixture command", exited_at=None,
             _heartbeat_last=None)
     db._conn.commit()
-    monkeypatch.delitem(sys.modules, "tools.delegate_tool_registry", raising=False)
-    monkeypatch.setitem(sys.modules, "tools.process_registry", SimpleNamespace(process_registry=SimpleNamespace(
+    monkeypatch.delitem(sys.modules, "agent.subagents.registry", raising=False)
+    monkeypatch.setitem(sys.modules, "terminal_backends.process_registry", SimpleNamespace(process_registry=SimpleNamespace(
         _lock=threading.Lock(), _running=processes, _finished={})))
     before = db._conn.total_changes
     params = {"profile": "default", "session_id": "root", "since": 0} if method == "session.family" else {"since": 0}

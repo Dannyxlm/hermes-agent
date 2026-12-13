@@ -30,7 +30,9 @@ async def test_human_cannot_mint_thread_notice_even_with_bot_attribution(tmp_pat
             'queued': True, 'finite': True, 'display_kind': 'internal_notification',
             'turn_author': {'id': 'bot:default', 'name': 'Thread update', 'is_bot': True}}})
         assert reply.get('error', {}).get('message') == 'invalid_params', reply
-        assert authority.db._conn.execute('SELECT count(*) FROM session_admissions').fetchone()[0] == 0
+        from persistence_assembly import store_location
+        with closing(sqlite3.connect(store_location(authority.persistence.scope))) as conn:
+            assert conn.execute('SELECT count(*) FROM session_admissions').fetchone()[0] == 0
     finally:
         await connection.close()
 
@@ -38,7 +40,7 @@ async def test_human_cannot_mint_thread_notice_even_with_bot_attribution(tmp_pat
 def test_real_thread_wake_persists_notice_and_keeps_exact_model_input(tmp_path, monkeypatch):
     from gateway import thread_wake
     from gateway.session_identity import authenticated_subject
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB
     from tests.tools.test_thread_tool import admit, thread as make_thread
 
     root = Path(__file__).resolve().parents[2]

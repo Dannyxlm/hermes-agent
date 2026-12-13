@@ -278,3 +278,98 @@ def test_watch_self_post_409_permission_denied_drops_without_requeue(tmp_path):
             await runner_srv.cleanup()
 
     asyncio.run(run())
+
+
+def test_completion_delivery_drops_permanent_permission_denied_without_retry(caplog):
+    """Permanent 409 permission_denied in _deliver_completion_notification_scoped logs, drops claims, and returns None."""
+    import logging
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from gateway.wake import WakeNotAccepted
+
+    async def run():
+        gw = GatewayRunner(GatewayConfig())
+        settled = []
+
+        async def preflight(_evt):
+            return gw._CompletionClaim(proceed=True, delegation_id="del-409", claim_id="claim-1")
+
+        async def inject_perm(_text, _evt, **_kw):
+            err = WakeNotAccepted("HTTP 409 permission_denied", reason="permission_denied")
+            err.permanent = True
+            raise err
+
+        async def inject_transient(_text, _evt, **_kw):
+            raise WakeNotAccepted("HTTP 503 busy", reason="runtime_draining")
+
+        gw._preflight_completion_delivery = preflight
+        gw._settle_durable_claim = lambda kind, did, cid: settled.append((kind, did, cid))
+
+        evt = {"type": "watch_match", "session_id": "proc_409", "parent_session_id": "sess_409"}
+        gw._inject_watch_notification = inject_perm
+        with caplog.at_level(logging.WARNING):
+            res_perm = await gw._deliver_completion_notification_scoped("[result]", dict(evt))
+        assert res_perm is None
+        assert settled == [("drop", "del-409", "claim-1")]
+        assert "Dropping completion notification for session proc_409: permanent refusal (permission_denied)" in caplog.text
+
+        settled.clear()
+        gw._inject_watch_notification = inject_transient
+        res_transient = await gw._deliver_completion_notification_scoped("[result]", dict(evt))
+        assert res_transient is False
+        assert settled == [("defer", "del-409", "claim-1")]
+
+    asyncio.run(run())
+
+
+def test_completion_delivery_permanent_refusal_settles_receipt_and_survives_value_error(monkeypatch, caplog):
+    """Permanent 409 permission_denied marks process receipt terminal and still drops claims if settle_notification raises ValueError."""
+    import logging
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from gateway.wake import WakeNotAccepted
+    from tools import process_registry_delivery
+
+    async def run():
+        gw = GatewayRunner(GatewayConfig())
+        settled_claims = []
+        receipt_calls = []
+
+        async def preflight(_evt):
+            return gw._CompletionClaim(proceed=True, delegation_id="del-409-r", claim_id="claim-r")
+
+        async def inject_perm(_text, _evt, **_kw):
+            err = WakeNotAccepted("HTTP 409 permission_denied", reason="permission_denied")
+            err.permanent = True
+            raise err
+
+        gw._preflight_completion_delivery = preflight
+        gw._settle_durable_claim = lambda kind, did, cid: settled_claims.append((kind, did, cid))
+        gw._inject_watch_notification = inject_perm
+
+        evt = {"type": "watch_match", "session_id": "proc_409_r", "parent_session_id": "sess_409_r"}
+
+        def ok_settle(ev, status, *, reason=None, **_kw):
+            receipt_calls.append((ev.get("session_id"), status, reason))
+            return True
+
+        monkeypatch.setattr(process_registry_delivery, "settle_notification", ok_settle)
+        res = await gw._deliver_completion_notification_scoped("[result]", dict(evt))
+        assert res is None
+        assert receipt_calls == [("proc_409_r", "terminal", "permission_denied")]
+        assert settled_claims == [("drop", "del-409-r", "claim-r")]
+
+        settled_claims.clear()
+        caplog.clear()
+
+        def bad_settle(_ev, _status, **_kw):
+            raise ValueError("corrupt process result path")
+
+        monkeypatch.setattr(process_registry_delivery, "settle_notification", bad_settle)
+        with caplog.at_level(logging.WARNING):
+            res_err = await gw._deliver_completion_notification_scoped("[result]", dict(evt))
+        assert res_err is None
+        assert settled_claims == [("drop", "del-409-r", "claim-r")]
+        assert "Could not settle process notification receipt for proc_409_r" in caplog.text
+
+    asyncio.run(run())

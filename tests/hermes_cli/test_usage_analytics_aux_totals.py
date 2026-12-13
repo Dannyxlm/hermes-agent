@@ -14,19 +14,21 @@ import time
 import pytest
 
 from hermes_cli.web_routers import analytics as web_server
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 
 
 @pytest.fixture
 def db(tmp_path):
-    return SessionDB(tmp_path / "state.db")
+    handle = SessionDB(tmp_path / "state.db")
+    yield handle
+    handle.close()
 
 
 @pytest.fixture
-def run(monkeypatch, db):
-    monkeypatch.setattr(web_server, "_open_session_db_for_profile", lambda profile, read_only=True: db)
+def run(monkeypatch, tmp_path, db):
+    from persistence_assembly import open_persistence, profile_scope
+    monkeypatch.setattr(web_server, "_open_session_db_for_profile", lambda profile, read_only=True: open_persistence(profile_scope(home=tmp_path)))
     monkeypatch.setattr(web_server, "_usage_cache_for", lambda profile: None)
-    monkeypatch.setattr(db, "close", lambda: None)
     return db
 
 

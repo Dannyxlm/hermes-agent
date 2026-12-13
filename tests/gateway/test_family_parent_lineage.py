@@ -25,9 +25,10 @@ def test_parent_launch_environment_intake(monkeypatch):
 @pytest.mark.asyncio
 async def test_gateway_parent_launch_intake_nests_under_unit(tmp_path, monkeypatch):
     from tests.gateway.test_local_source_labels import _authority
+    from persistence_assembly import store_location
     authority, _ = await _authority(tmp_path, monkeypatch)
     conn = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {"user_id": "cli"}, operator=True)
-    db = authority.db
+    db = SessionDB(store_location(authority.persistence.scope))
     db.create_session("launcher", "cli")
     db.record_launch("unit-launch", kind="process", launcher_profile="default", launcher_session_id="launcher",
                      child_profile="default", backend_ref="systemd:example")
@@ -48,6 +49,7 @@ async def test_gateway_parent_launch_intake_nests_under_unit(tmp_path, monkeypat
     finally:
         await conn.close()
         db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio

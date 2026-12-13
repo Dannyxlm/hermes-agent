@@ -122,26 +122,36 @@ def test_queue_creation_canonical_envelope_and_atomic_scope(monkeypatch):
 
 
 def room(tmp_path, monkeypatch, receipt=None):
+    from persistence_assembly import open_persistence, profile_scope
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
     service = HostedRoomService(SimpleNamespace(_methods={}, _sessions={}, _sessions_lock=threading.Lock()),
-                                db_path=tmp_path / "room.db")
+                                store=store, placement="profile")
     service.local_profiles = lambda: ("default", "ops")
     service.create_room(room_id="room", name="Review", members=[
         {"member_id": "default", "profile": "default", "handle": "hermes"},
         {"member_id": "ops", "profile": "ops", "handle": "ops"}])
     service.send(room_id="room", event_id="input", payload={"text": "@ops inspect", "thread_id": "thread"})
-    task = driver.list_tasks(service.db_path, room_id="room", status="queued")[0]
+    task = driver.list_tasks(service.store, placement=service.placement, room_id="room", status="queued")[0]
     binding = service.bindings()[0]
-    lease = driver.acquire_lease(service.db_path, room_id="room", gateway_id=binding.gateway_id,
+    lease = driver.acquire_lease(service.store, placement=service.placement, room_id="room", gateway_id=binding.gateway_id,
         authority_epoch=binding.authority_epoch, process_generation="test", ttl_seconds=30, clock=time.time)
-    driver.start_task(service.db_path, task["identity"], lease, expected_cancel_generation=0, clock=time.time)
-    task = driver.get_task(service.db_path, task["identity"])
+    driver.start_task(service.store, task["identity"], lease, placement=service.placement, expected_cancel_generation=0, clock=time.time)
+    task = driver.get_task(service.store, task["identity"], placement=service.placement)
     envelope = {"request_id": "exact", "choices": ["once", "deny"], "scoped_approval_response": 1,
                 "request_epoch": "canonical", "request_revision": 1, "expires_at": time.time() + 300}
     service.runtime._report_pending_action(task, session_id="hidden", info={"pending_approval": envelope})
     calls = []
     def approve(**kwargs):
-        calls.append(kwargs)
-        return {"resolved": 1} if receipt is None else receipt
+        from tui_gateway.hosted_room_service import with_current_approval_authority
+        def _record():
+            calls.append(kwargs)
+            return {"resolved": 1} if receipt is None else receipt
+        if kwargs.get("room_store") is not None:
+            return with_current_approval_authority(
+                kwargs["room_store"], kwargs["room_placement"], kwargs["room_id"], kwargs["member_id"],
+                kwargs["task_id"], kwargs["execution_generation"],
+                kwargs["expected_authority_gateway_id"], kwargs["expected_authority_epoch"], _record)
+        return _record()
     service.rpc = SimpleNamespace(approve=approve)
     params = {"member_id": "ops", "task_id": task["identity"].task_id,
         "execution_generation": task["execution_generation"], "choice": "deny", "request_id": "exact",

@@ -307,7 +307,7 @@ def test_unknown_profile_provenance_is_not_an_open_permission(tmp_path):
 
 
 def test_query_bound_with_real_schema_and_hundreds_of_launches(tmp_path):
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB
     from hermes_family import read_profile, Family
     path = tmp_path / "state.db"
     with SessionDB(db_path=path) as db:
@@ -447,8 +447,8 @@ def test_legacy_helper_target_comes_from_delegation_not_session_id(tmp_path, mon
     agent = SimpleNamespace(session_id="stored-child", _session_db=SimpleNamespace(db_path=path))
     registry = SimpleNamespace(_active_subagents_lock=threading.Lock(), _active_subagents={
         "delegate-key": {"subagent_id": "sa-exact", "agent": agent, "status": "running"}})
-    monkeypatch.setitem(sys.modules, "tools.delegate_tool_registry", registry)
-    monkeypatch.delitem(sys.modules, "tools.process_registry", raising=False)
+    monkeypatch.setitem(sys.modules, "agent.subagents.registry", registry)
+    monkeypatch.delitem(sys.modules, "terminal_backends.process_registry", raising=False)
     profiles = {"default": read_profile("default", path)}
     live = resident_signals({"default": tmp_path}, can_stop_helper=lambda agent: True)
     node = Family(profiles, live=live, now=NOW).session_family("default", "root")["nodes"][0]

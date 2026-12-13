@@ -2,7 +2,7 @@
 from datetime import UTC, datetime, timedelta
 
 from cron import jobs, executions
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 
 
 def test_cli_and_tool_job_creator_is_retained_and_next_fire_tracks_saves(tmp_path, monkeypatch):

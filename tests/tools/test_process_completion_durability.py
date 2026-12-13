@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from tools import process_registry as pr
+from terminal_backends import process_registry as pr
 
 
 class Crash(BaseException):
@@ -70,7 +70,7 @@ def _finished(registry, sid, **fields):
 
 
 def test_retention_preserves_pending_and_unknown_obligations(tmp_path, monkeypatch):
-    from tools import process_registry_results as results
+    from terminal_backends import process_registry_results as results
     from tools.process_registry_delivery import notification_state, settle_notification
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setattr(results, 'MAX_RETAINED_RESULTS', 1)
@@ -117,7 +117,7 @@ def test_legacy_handoff_stays_unknown_instead_of_replaying_on_restart(tmp_path, 
     assert recovered.completion_queue.empty(), 'no FIFO can ever reconcile a legacy handoff'
     assert recovered.drain_notifications(session_key='owner') == []
     assert notification_state(event)['status'] == 'unknown'
-    from tools import process_registry_results as results
+    from terminal_backends import process_registry_results as results
     monkeypatch.setattr(results, 'RESULT_RETENTION_SECONDS', -1)
     assert results._result_paths() == [], 'uncertain legacy history must have bounded retention'
 
@@ -175,7 +175,7 @@ def test_saved_result_fences_leftover_running_checkpoint_before_pid_probe(tmp_pa
 def test_unavailable_legacy_receipt_does_not_drop_other_drained_events(tmp_path, monkeypatch, receipt):
     from tools.process_registry_delivery import result_path, settle_notification
     from tools import process_registry_delivery as delivery
-    from tools import process_registry_results as results
+    from terminal_backends import process_registry_results as results
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     registry = pr.ProcessRegistry()
     _, ready = _finished(registry, 'proc_ready')

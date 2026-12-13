@@ -509,7 +509,8 @@ if __name__ == "__main__" and getattr(sys.modules.get("__main__"), "__file__", N
     sys.modules.setdefault("hermes_cli.main", sys.modules["__main__"])
 from hermes_cli.launch_provenance import capture_startup as _capture_launch_startup
 _capture_launch_startup()
-_apply_profile_override()
+if not (__name__ != "__main__" and "pytest" in sys.modules):
+    _apply_profile_override()
 if sys.argv[1:3] == ["gateway", "service-status"]:  # read-only probe: answer before any home writes
     from hermes_cli.gateway_runtime_cli import answer_service_status_early
     answer_service_status_early(sys.argv[1:])

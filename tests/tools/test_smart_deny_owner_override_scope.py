@@ -7,9 +7,11 @@ flagged Smart-DENY, and bulk approval still skips payments.
 
 import pytest
 
-from tools import approval as A
-from tools import approval_context, approval_detection, approval_smart
-from tools.approval_gateway_wait import _ApprovalEntry
+from approval import gate as A
+from approval import context as approval_context
+from approval.detection import patterns as approval_detection
+from approval import smart as approval_smart
+from approval.gateway_wait import _ApprovalEntry
 
 PATTERN = "smart-deny-override-scope"
 

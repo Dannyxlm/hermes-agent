@@ -20,18 +20,21 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_DISABLE_LAZY_INSTALLS', '1')
     monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from persistence_assembly import open_persistence, profile_scope
     from tui_gateway import server
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB
     token = set_hermes_home_override(state)
     monkeypatch.setattr(server, '_hermes_home', state)
+    persistence = open_persistence(profile_scope(home=state), eager=True)
     db = SessionDB(db_path=state / 'state.db')
-    monkeypatch.setattr(server, '_db', db)
+    monkeypatch.setattr(server, '_db', persistence)
     server.git_probe.invalidate()
     try:
         yield server, state, db
     finally:
         server.git_probe.invalidate()
         db.close()
+        persistence.close()
         reset_hermes_home_override(token)
 
 

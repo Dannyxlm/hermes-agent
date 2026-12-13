@@ -170,7 +170,7 @@ class TestEnvSecretValues:
         assert OPAQUE not in redact_sensitive_text(f"v {OPAQUE}")
 
     def test_delegation_live_log_masks_env_value(self, monkeypatch, tmp_path):
-        from tools.delegation_live_log import LiveTranscriptWriter
+        from agent.subagents.live_log import LiveTranscriptWriter
         self._set(monkeypatch, ACME_API_KEY_ALPHA=OPAQUE)
         writer = LiveTranscriptWriter("deleg-test", 0, "goal", root=tmp_path)
         writer.tool_result("terminal", result=f"{{'output': \"{{'X': '{OPAQUE}'}}\"}}")

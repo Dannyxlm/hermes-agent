@@ -6,7 +6,7 @@ import pytest
 
 from cron import bot_chat_legacy as pending, jobs, scheduler_delivery, session_delivery
 from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def owner_home(tmp_path, monkeypatch):
 def native_owner(owner_home, monkeypatch):
     """Exercise the real pending journal and native RPC boundary, never a live gateway."""
     from hermes_cli import gateway_client, gateway_runtime
-    from tools import bot_live_delivery
+    from bots import live_delivery as bot_live_delivery
     import subprocess
 
     home, _db = owner_home

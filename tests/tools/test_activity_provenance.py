@@ -2,12 +2,12 @@
 import subprocess
 import sys
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 
 def test_process_checkpoint_retains_profile_and_conversation(tmp_path, monkeypatch):
     from gateway.session_context import scoped_current_session_id
-    import tools.process_registry as module
+    import terminal_backends.process_registry as module
     registry = ProcessRegistry()
     monkeypatch.setattr(module, '_checkpoint_path', lambda: tmp_path / 'processes.json')
     with scoped_current_session_id('stored'):
@@ -24,7 +24,7 @@ def test_process_checkpoint_retains_profile_and_conversation(tmp_path, monkeypat
 
 
 def test_command_exit_clears_metadata_without_consuming_notification(tmp_path, monkeypatch):
-    import tools.process_registry as module
+    import terminal_backends.process_registry as module
     from tools.process_registry_activity import process_activity_snapshot
     registry = ProcessRegistry()
     monkeypatch.setattr(module, 'process_registry', registry)

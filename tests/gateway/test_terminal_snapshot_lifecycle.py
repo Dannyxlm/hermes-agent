@@ -11,7 +11,7 @@ from gateway.run import GatewayRunner
 from tests.tools.test_terminal_session_exports import _in_gateway_turn
 from tools import terminal_tool as tt
 from tools import terminal_tool_session_env as snapshots
-from tools.delegate_tool_routes import delegated_profile_scope
+from agent.subagents.routes import delegated_profile_scope
 
 pytest_plugins = ["tests.tools.test_terminal_session_exports"]
 
@@ -66,12 +66,12 @@ async def test_native_mutation_reclaims_terminal_conversation_state(terminal_ses
     _in_gateway_turn(route, lambda: run("export-parent", "export HERMES_EXPORT_VALUE=kept; cd previous"))
     key = tt._qualify_task_key(route)
     path = next(Path(entries[key]) for entries in snapshots._snapshots.values() if key in entries)
-    snapshots.seed_session_environment(key, b"declare -x HERMES_EXPORT_VALUE=seed\n")
-    row = authority.db.get_session(ref.session_id)
+    snapshots.seed_session_environment(key, snapshots._SnapshotSeed(b"declare -x HERMES_EXPORT_VALUE=seed\n", "", {}))
+    row = authority.persistence.sessions.get(ref.session_id)
     try:
         await mutate_session(authority, viewer.actor, ref, dict(session_id=ref.session_id,
-            request_id=operation, expected_revision=row["runtime_revision"],
-            expected_generation=row["runtime_generation"], operation=operation, payload={}))
+            request_id=operation, expected_revision=row.runtime_revision,
+            expected_generation=row.runtime_generation, operation=operation, payload={}))
         assert not path.exists()
         assert key not in snapshots._seeds
         assert all(key not in entries for entries in snapshots._snapshots.values())
@@ -187,7 +187,7 @@ def test_conversation_boundary_reclaims_only_owning_profiles_snapshot(terminal_s
             qualified = tt._qualify_task_key(key)
             keys.append(qualified)
             paths.append(next(Path(entries[qualified]) for entries in snapshots._snapshots.values() if qualified in entries))
-            snapshots.seed_session_environment(qualified, b"declare -x HERMES_EXPORT_VALUE=seed\n")
+            snapshots.seed_session_environment(qualified, snapshots._SnapshotSeed(b"declare -x HERMES_EXPORT_VALUE=seed\n", "", {}))
     runner = object.__new__(GatewayRunner)
     runner.session_store = SimpleNamespace(_profile_home_for_key=lambda key: homes[0],
                                            set_session_yolo=lambda *args: None)

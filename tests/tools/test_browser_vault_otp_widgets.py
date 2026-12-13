@@ -182,14 +182,17 @@ class _SharedChrome:
         self.attached = prefer_target if prefer_target in ids else ids[0]
         return {"ok": True, "url": self.tabs[self.attached][0]}
 
-    def evaluate_runtime(self, expression):
+    def current_page_session(self):
+        return f"S-{self.attached}"
+
+    def evaluate_runtime(self, expression, **_kw):
         return {"ok": True, "result": self.tabs[self.attached][0]}
 
 
 @pytest.fixture
 def chrome(monkeypatch):
     from tools import browser_vault_tool as vt
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
 
     holder = {}
     monkeypatch.setattr(vt, "_page_backend", lambda task_id: None)
@@ -218,7 +221,7 @@ class TestDrivenTab:
 
         page = chrome({"pinned": (_PINNED + "/dashboard", False), "crm-other": (_CRM + "/", True),
                        "crm-driven": (_CRM + "/v2/location/x/verify", True)}, attached="pinned", driven="crm-driven")
-        assert vt._bound_page_origin("t-tab", _login(), "otp") == _CRM
+        assert vt._bound_page_origin("t-tab", _login(), "otp").origin == _CRM
         assert page.attached == "crm-driven"
 
     def test_a_driven_tab_the_probe_does_not_recognise_is_still_used(self, chrome):
@@ -226,7 +229,7 @@ class TestDrivenTab:
 
         page = chrome({"pinned": (_PINNED + "/", False), "crm": (_CRM + "/verify", False)},
                       attached="pinned", driven="crm")
-        assert vt._bound_page_origin("t-tab", _login(), "otp") == _CRM
+        assert vt._bound_page_origin("t-tab", _login(), "otp").origin == _CRM
         assert page.attached == "crm"
 
     def test_a_refusal_names_the_driven_tab_not_a_stale_attached_one(self, chrome):
@@ -252,7 +255,7 @@ class TestDrivenTab:
         from tools import browser_vault_tool as vt
 
         page = chrome({"pinned": (_PINNED + "/", False), "crm": (_CRM + "/verify", True)}, attached="pinned")
-        assert vt._bound_page_origin("t-tab", _login(), "otp") == _CRM
+        assert vt._bound_page_origin("t-tab", _login(), "otp").origin == _CRM
         assert page.attached == "crm" and all(c["prefer_target"] is None for c in page.focus_calls)
 
 
@@ -322,10 +325,10 @@ def test_the_real_launcher_records_the_driven_tab(tmp_path):
 
 def test_browser_exec_records_the_driven_tab_for_its_task(tmp_path, monkeypatch):
     """End to end through browser_exec with a stand-in CLI that does what the launcher's recorder does."""
-    from tools import browser_session as bs
-    from tools import browser_supervisor
+    from browser import session as bs
+    from browser import supervisor as browser_supervisor
     from tools import browser_use_cli as bu_cli
-    from tools.browser_supervisor import _SupervisorRegistry
+    from browser.supervisor import _SupervisorRegistry
 
     registry = _SupervisorRegistry()
     monkeypatch.setattr(registry, "get_or_start", lambda task_id, cdp_url, **kw: None)  # no real browser behind it
@@ -333,7 +336,7 @@ def test_browser_exec_records_the_driven_tab_for_its_task(tmp_path, monkeypatch)
     monkeypatch.setattr(bs, "get_session_info", lambda key: {"cdp_url": f"ws://127.0.0.1:47000/devtools/browser/{key}",
                                                              "features": {"local": True}})
     monkeypatch.setattr("hermes_cli.config_effective.load_user_config_effective", lambda: {"browser": {}})
-    monkeypatch.setattr("tools.browser_session_cdp.resolve_cdp_override", lambda url: url)
+    monkeypatch.setattr("browser.session_cdp.resolve_cdp_override", lambda url: url)
     monkeypatch.delenv("BU_NAME", raising=False)
     cli = tmp_path / "browser-use"
     cli.write_text("#!/bin/sh\ncat > /dev/null\n"

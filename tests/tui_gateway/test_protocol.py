@@ -40,6 +40,8 @@ def server(tmp_path):
     # unbound copy whose default sinks drop frames and treat every client as answerable. Likewise a test's
     # ``from tui_gateway.transport import bind_transport`` would bind a fresh module's ContextVar that the
     # server's ``current_transport()`` never reads (first-in-process test sees ``_stdio_transport`` as caller).
+    import approval.gate  # keep approval queue singletons intact across patch.dict teardown
+    import approval.gateway_wait
     import tui_gateway.server_requests
     import tui_gateway.transport
     import hermes_constants  # real get_process_hermes_home: a mocked one put state.db under the cwd (repo)

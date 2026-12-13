@@ -11,7 +11,7 @@ pytestmark = pytest.mark.platforms("linux")
 def test_systemd_poll_does_not_need_a_turn_secret_scope(monkeypatch, fake_systemctl):
     from agent.secret_scope import current_secret_scope, set_multiplex_context, reset_multiplex_context
     from hermes_family_systemd import systemd_signals
-    from tools import env_passthrough
+    from terminal_backends import env_passthrough
     monkeypatch.setattr(env_passthrough, "_allowed_env_vars", set())
     env_passthrough.register_env_passthrough(["UNRELATED_TOOL_KEY"])
     monkeypatch.setenv("UNRELATED_TOOL_KEY", "synthetic-only")

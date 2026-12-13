@@ -5,7 +5,7 @@ import json
 import pytest
 
 from tools import file_tools
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations import ShellFileOperations
 from tools.registry import registry
 

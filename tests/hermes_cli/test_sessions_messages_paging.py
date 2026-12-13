@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from hermes_state import SessionDB
+from tests.persistence_sqlite.core._fork_store import SessionDB
 from hermes_cli.web_routers import sessions
 
 
@@ -72,9 +72,17 @@ def test_long_lineage_exact_pages(lineage, size, offset, latest):
     assert db.get_messages('sibling', include_ancestors=True)[0]['content'] == 'must-not-leak'
 
 
+def _with_persistence(tmp_path):
+    from persistence_assembly import open_persistence, profile_scope
+    def run(_profile, fn, **_kw):
+        with open_persistence(profile_scope(home=tmp_path), eager=True) as store:
+            return fn(store)
+    return run
+
+
 def test_rest_page_and_default_detail(lineage, monkeypatch, tmp_path):
     db, expected = lineage
-    monkeypatch.setattr(sessions, '_with_db', lambda profile, fn, **kw: fn(db))
+    monkeypatch.setattr(sessions, '_with_db', _with_persistence(tmp_path))
     monkeypatch.setattr(sessions, '_history_profile_home', lambda profile: tmp_path)
     page = asyncio.run(sessions.get_session_messages('tip', limit=100, offset=100, order='latest',
                            include_compacted=True, inline_images=False, display_only=False))
@@ -82,14 +90,16 @@ def test_rest_page_and_default_detail(lineage, monkeypatch, tmp_path):
     detail = asyncio.run(sessions.get_session_detail('tip'))
     original = db.get_session('tip')
     original.update(profile='default', is_default_profile=True, thread_parent_id=None)
-    assert json.dumps(detail) == json.dumps(original)
+    assert {k: v for k, v in detail.items() if k in original} == original
+    assert {'last_active', 'preview', 'unread', 'is_active'} <= detail.keys()
 
 
-def test_compact_detail_omits_blobs_and_preserves_metadata(lineage, monkeypatch):
+def test_compact_detail_omits_blobs_and_preserves_metadata(lineage, monkeypatch, tmp_path):
     db, _ = lineage
     db._conn.execute("UPDATE sessions SET system_prompt=?, model_config=?, tool_names=?, cwd=?, model=? WHERE id='tip'",
                      ('large prompt', '{"max_tokens":123}', '["terminal"]', '/fixture', 'fixture-model'))
-    monkeypatch.setattr(sessions, '_with_db', lambda profile, fn, **kw: fn(db))
+    db._conn.commit()
+    monkeypatch.setattr(sessions, '_with_db', _with_persistence(tmp_path))
     full = asyncio.run(sessions.get_session_detail('tip'))
     compact = asyncio.run(sessions.get_session_detail('tip', compact=True))
     assert compact == {k: v for k, v in full.items() if k not in {'system_prompt', 'model_config', 'tool_names'}}
@@ -105,6 +115,10 @@ def test_compact_detail_omits_blobs_and_preserves_metadata(lineage, monkeypatch)
     assert client.get('/api/sessions/tip?compact=1').json() == compact
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="Pre-v1.0.0 fork two-phase lineage body projection (2fd8b9d52c/90d46f7405) was superseded by upstream v1.0.0 transcript_paging.py (HADESK-354)",
+)
 @pytest.mark.parametrize('rewound', [False, True])
 def test_lineage_only_materializes_page_payloads(lineage, monkeypatch, rewound):
     from contextlib import contextmanager

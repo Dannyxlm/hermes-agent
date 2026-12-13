@@ -22,7 +22,7 @@ def test_category_is_read_from_the_raw_output(content, for_failure, category):
 
 
 def _live(monkeypatch, tmp_path, seen, *, echo=True):
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
     def fake_deliver(home, owner, message, *, delivery_id, notification_category="result"):
@@ -59,7 +59,7 @@ def test_a_receipt_with_another_category_is_a_conflict_not_a_delivery(tmp_path, 
 def test_a_deferred_marked_round_drains_as_attention(tmp_path, monkeypatch):
     """A round parked while the gateway was down still pushes when the drain admits it."""
     import cron.bot_chat_legacy as legacy
-    from tools import bot_live_delivery as mailbox
+    from bots import live_delivery as mailbox
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "state.db").write_text("")
