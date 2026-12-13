@@ -119,6 +119,16 @@ def _log_storage_failure(profile, method, session_id, exc: sqlite3.Error | Persi
                    method, _profile_label(profile), shown, exc, exc_info=first)
 
 
+def _success_response(rid, method, result) -> dict:
+    response = {'jsonrpc': '2.0', 'id': rid, 'result': result}
+    if method in ('session.resume', 'session.events.since'):
+        from hermes_cli.route_metrics import rpc_current_start_time, rpc_elapsed_ms
+        elapsed = rpc_elapsed_ms(rpc_current_start_time())
+        if elapsed is not None:
+            response['server_ms'] = elapsed
+    return response
+
+
 # ``session.detach end_reason``: a short snake_case label, stored verbatim as ``sessions.end_reason``.
 _END_REASON = re.compile(r'[a-z][a-z_]{0,31}')
 # Verbs whose param sets are closed and never carried a ``profile`` key.
@@ -467,7 +477,7 @@ class AuthorityConnection:
                         return result.start(self, rid, partial(check_result, contract))
             check_params_accepted(contract, original_params)
             check_result(contract, result)
-            return {'jsonrpc': '2.0', 'id': rid, 'result': result}
+            return _success_response(rid, method, result)
         except AuthorityRefusal as exc:
             _log_refusal(getattr(self.actor, 'profile_id', None), method, exc)
             # A connector refusal keeps the legacy handlers' code and message (gateway/session_connections.py).

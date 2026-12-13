@@ -53,17 +53,18 @@ _BUILD = re.compile(r'[0-9]{1,12}', re.ASCII)
 _OS = re.compile(r'[0-9.]{1,16}', re.ASCII)
 _DEVICE = re.compile(r'[A-Za-z0-9,]{1,32}', re.ASCII)
 _DAY = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', re.ASCII)
+_CANONICAL_UINT = re.compile(r'0|[1-9][0-9]*', re.ASCII)
 _MIN_T = 1_577_836_800_000            # 2020-01-01 UTC, epoch milliseconds
 _MAX_T = 4_102_444_800_000            # 2100-01-01 UTC
 
 OUTCOMES = frozenset({'ok', 'error', 'cancelled', 'timeout'})
-# Closed vocabularies, mirrored from FlightRecorderEvent.swift (round 9 U37, R52-R53). The span
+# Closed vocabularies, mirrored from FlightRecorderEvent.swift (round 9 U37, R52-R53, Ava 3.23 O1). The span
 # names, outcomes and attributes are HermexSmoothness's; the nightly report keys budgets on them.
 SCREENS = frozenset({'inbox', 'chats', 'chat', 'desktop', 'files', 'file_preview', 'settings', 'sign_in',
                      'flag', 'unknown'})
 ERROR_DOMAINS = frozenset({'url', 'posix', 'cocoa', 'transport', 'auth', 'http', 'decoding', 'rpc', 'app'})
-SPAN_NAMES = frozenset({'LaunchInboxContent', 'ResumeInboxContent', 'ChatOpenContent', 'ComposerFocusToSettled',
-                        'TabFirstContent', 'ScrollInteraction', 'app.foreground_fresh',
+SPAN_NAMES = frozenset({'LaunchInboxContent', 'ResumeInboxContent', 'ChatOpenContent', 'ChatReturnToFresh',
+                        'ComposerFocusToSettled', 'TabFirstContent', 'ScrollInteraction', 'app.foreground_fresh',
                         'chat.history_complete', 'chat.send_first_delta', 'NotificationOpenToContent',
                         'NotificationOpenToNewest', 'PushPrewarmTail',
                         'InboxFreshAfterForeground', 'ChatOpenToBody', 'ChatOpenBodyToTranscript',
@@ -71,19 +72,41 @@ SPAN_NAMES = frozenset({'LaunchInboxContent', 'ResumeInboxContent', 'ChatOpenCon
                         'ChatOpenToTranscriptBody', 'ChatOpenToTranscriptAppear', 'ChatOpenToPushEnd',
                         'TabToRootBody', 'TabToRootAppear', 'LaunchToRootMounted',
                         'LaunchToAuthRestored', 'LaunchToSnapshotRestored', 'LaunchToShellAppeared'})
-SPAN_OUTCOMES = frozenset({'ok', 'cancelled', 'abandoned', 'superseded', 'empty_verified', 'no_rows', 'no_keyboard'})
+SPAN_OUTCOMES = frozenset({'ok', 'cancelled', 'abandoned', 'superseded', 'empty_verified', 'no_rows',
+                           'no_keyboard', 'skipped'})
+NET_TYPES = frozenset({'wifi', 'cell', 'none'})
+NETWORK_STATUS = frozenset({'satisfied', 'unsatisfied'})
+NETWORK_IFACES = frozenset({'wifi', 'cell', 'wired', 'other'})
+PREWARM_SKIP_REASONS = frozenset({'active', 'no_content_available', 'not_session', 'locked', 'viewing',
+                                  'sign_out', 'no_server', 'token_expiring', 'token_expired', 'host_not_ready'})
 SPAN_ATTRS = frozenset({'cached', 'editing_begins', 'entry', 'from', 'host_ready', 'inbox_rows', 'keyboard_shown',
                         'keyboard_was_visible', 'loading', 'notice', 'pre_main_ms', 'restored', 'rows',
                         'should_begin_calls', 'state', 'surface', 'to', 'verified_empty',
-                        'will_show_ms', 'did_show_ms', 'kb_anim_ms', 'tail', 'source', 'launch'})
+                        'will_show_ms', 'did_show_ms', 'kb_anim_ms', 'tail', 'source', 'launch',
+                        'door', 'path', 'runtime', 'away_s', 'rows_before', 'rows_after',
+                        'tip_before', 'tip_after', 'tip_server', 'new_rows', 'follow',
+                        'newest_visible', 'net', 'upload_busy', 'reason'})
+_SPAN_BOOL_VALUES = frozenset({'true', 'false'})
 SPAN_ATTR_VALUES = {
     'tail': frozenset({'memory', 'disk', 'none'}),
     # banner..attention_row: NotificationOpenToContent; head/delta: InboxFreshAfterForeground.
     'source': frozenset({'banner', 'live_activity', 'url', 'widget', 'attention_row', 'head', 'delta'}),
     'launch': frozenset({'cold', 'warm', 'foreground'}),
+    'door': frozenset({'foreground', 'tab', 'open', 'banner', 'live_activity', 'widget'}),
+    'path': frozenset({'delta', 'page', 'reuse', 'recut'}),
+    'runtime': frozenset({'same', 'new'}),
+    'follow': frozenset({'owned', 'user'}),
+    'newest_visible': _SPAN_BOOL_VALUES,
+    'net': NET_TYPES,
+    'upload_busy': _SPAN_BOOL_VALUES,
+    'reason': PREWARM_SKIP_REASONS,
 }
+_SPAN_UINT32_ATTRS = frozenset({'away_s', 'rows_before', 'rows_after', 'new_rows'})
+_SPAN_ROW_ID_ATTRS = frozenset({'tip_before', 'tip_after', 'tip_server'})
 BG_TRIGGERS = frozenset({'scheduled', 'silent_push'})
 BG_OUTCOMES = frozenset({'new_data', 'no_data', 'failed', 'expired'})
+BG_FAIL_REASONS = frozenset({'transport', 'auth', 'decode', 'store', 'other'})
+BG_SCHEDULE_OUTCOMES = frozenset({'submitted', 'refused'})
 PUSH_TYPES = frozenset({'alert', 'background', 'live_activity'})
 APP_STATES = frozenset({'active', 'inactive', 'background', 'suspended'})
 TAP_SOURCES = frozenset({'banner', 'live_activity', 'widget', 'attention_row', 'snooze_reminder'})
@@ -133,6 +156,12 @@ def _fail(reason) -> NoReturn:
 def _int(value, low, high):
     if type(value) is not int or not low <= value <= high:
         _fail('integer out of range')
+    return value
+
+
+def _bool(value):
+    if type(value) is not bool:
+        _fail('boolean required')
     return value
 
 
@@ -193,13 +222,22 @@ def _span_attrs(value):
         if key in {'will_show_ms', 'did_show_ms', 'kb_anim_ms'}:
             if not re.fullmatch(r'[0-9]+', attr) or not 0 <= int(attr) <= 600000:
                 _fail('invalid span timing')
+        elif key in _SPAN_UINT32_ATTRS:
+            if not _CANONICAL_UINT.fullmatch(attr) or not 0 <= int(attr) <= 2**31 - 1:
+                _fail('invalid span integer')
+        elif key in _SPAN_ROW_ID_ATTRS:
+            if not _CANONICAL_UINT.fullmatch(attr) or not 0 <= int(attr) <= 2**63 - 1:
+                _fail('invalid span row id')
         elif key in SPAN_ATTR_VALUES:
             _one_of(SPAN_ATTR_VALUES[key])(attr)
     return value
 
 
 _ms = lambda v: _num(v, 0, 3_600_000)
+_int_ms = lambda v: _int(v, 0, 3_600_000)
 _bytes = lambda v: _int(v, 0, 2**31)
+_row_id = lambda v: _int(v, 1, 2**63 - 1)
+_earliest_s = lambda v: _int(v, 0, 31_536_000)
 _code = lambda v: _int(v, -2**31, 2**31)
 _token = lambda v: _match(_TOKEN, v)
 _session = lambda v: _match(_SESSION, v)
@@ -208,14 +246,18 @@ _session = lambda v: _match(_SESSION, v)
 # Mirror of HermesMobile/Diagnostics/FlightRecorderEvent.swift. Adding a key on
 # one side without the other must fail closed (unknown keys are rejected).
 KINDS = {
-    'lifecycle': ({'state': _one_of(LIFECYCLE)}, {}),
+    'lifecycle': ({'state': _one_of(LIFECYCLE)},
+                  {'screen': _one_of(SCREENS), 'session_id': _session}),
     'screen': ({'screen': _one_of(SCREENS)}, {'session_id': _session}),
     'tap': ({'control': _token, 'screen': _one_of(SCREENS)}, {'session_id': _session}),
     'rpc': ({'method': lambda v: _match(_METHOD, v), 'outcome': _one_of(OUTCOMES), 'ms': _ms},
-            {'bytes': _bytes, 'code': _code, 'session_id': _session}),
+            {'bytes': _bytes, 'code': _code, 'session_id': _session,
+             'net': _one_of(NET_TYPES), 'server_ms': _int_ms}),
     'http': ({'route': lambda v: _match(_ROUTE, v), 'verb': _one_of(HTTP_METHODS),
               'outcome': _one_of(OUTCOMES), 'ms': _ms},
-             {'status': lambda v: _int(v, 0, 999), 'bytes': _bytes, 'session_id': _session}),
+             {'status': lambda v: _int(v, 0, 999), 'bytes': _bytes, 'session_id': _session,
+              'net': _one_of(NET_TYPES), 'req_bytes': _bytes, 'queue_ms': _int_ms,
+              'ttfb_ms': _int_ms, 'reused': _bool, 'server_ms': _int_ms}),
     'error': ({'domain': _one_of(ERROR_DOMAINS), 'code': _code},
               {'screen': _one_of(SCREENS), 'context': _token, 'session_id': _session}),
     'span': ({'name': _one_of(SPAN_NAMES), 'outcome': _one_of(SPAN_OUTCOMES), 'ms': _ms},
@@ -224,9 +266,16 @@ KINDS = {
                    {'code': _code}),
     'metrickit': ({'payload_type': _one_of(METRICKIT_TYPES), 'payload': _metrickit_payload}, {}),
     # R53: lane A and E lifecycle events, so they can be verified on the phone.
-    'bg_refresh': ({'trigger': _one_of(BG_TRIGGERS), 'outcome': _one_of(BG_OUTCOMES), 'ms': _ms}, {}),
-    'push': ({'push_type': _one_of(PUSH_TYPES), 'app_state': _one_of(APP_STATES)}, {'session_id': _session}),
-    'push_tap': ({'source': _one_of(TAP_SOURCES), 'outcome': _one_of(TAP_OUTCOMES)}, {'session_id': _session}),
+    'bg_refresh': ({'trigger': _one_of(BG_TRIGGERS), 'outcome': _one_of(BG_OUTCOMES), 'ms': _ms},
+                   {'reason': _one_of(BG_FAIL_REASONS)}),
+    'bg_schedule': ({'outcome': _one_of(BG_SCHEDULE_OUTCOMES)},
+                    {'earliest_s': _earliest_s}),
+    'network': ({'status': _one_of(NETWORK_STATUS), 'expensive': _bool, 'constrained': _bool},
+                {'iface': _one_of(NETWORK_IFACES)}),
+    'push': ({'push_type': _one_of(PUSH_TYPES), 'app_state': _one_of(APP_STATES)},
+             {'session_id': _session, 'reply_row': _row_id, 'content_available': _bool}),
+    'push_tap': ({'source': _one_of(TAP_SOURCES), 'outcome': _one_of(TAP_OUTCOMES)},
+                 {'session_id': _session, 'reply_row': _row_id}),
     'live_activity': ({'action': _one_of(LIVE_ACTIONS), 'origin': _one_of(LIVE_ORIGINS)},
                       {'end_state': _one_of(LIVE_END_STATES), 'session_id': _session,
                        'act': lambda v: _match(_ACT, v)}),
@@ -252,6 +301,8 @@ def validate_event(event):
     for key, check in optional.items():
         if key in event and event[key] is not None:
             event[key] = check(event[key])
+    if kind == 'bg_refresh' and event.get('reason') is not None and event.get('outcome') != 'failed':
+        _fail('bg_refresh reason only valid when outcome is failed')
     return event
 
 

@@ -521,3 +521,9 @@ def test_capabilities_advertises_registered_skill_changes_and_team_activity(mobi
     assert len(methods) == len(set(methods)), "duplicate method names in mobile.capabilities.methods"
     for name in expected:
         assert name in server._methods, f"advertised method {name!r} is not registered"
+
+
+def test_capabilities_omits_extensions_without_a_mounted_http_peer(mobile_home, peer):
+    caps = rpc("mobile.capabilities")["result"]
+    assert {"flight_recorder_extensions", "resume_delta"}.isdisjoint(caps["features"])
+    assert {"flight_recorder_extensions", "resume_delta"}.isdisjoint(caps["feature_versions"])

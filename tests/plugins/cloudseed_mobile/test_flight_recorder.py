@@ -103,6 +103,21 @@ def test_batch_is_stored_privately_with_receipt(client):
     assert mode(root) == mode(root / 'events') == mode(root.parent) == 0o700
 
 
+def test_3221_photo_memory_and_stage_contexts_survive_o1_ingest(client):
+    c, root = client
+    # These invented values exercise the legacy separators/signs, not handset measurements.
+    legacy = [
+        {'kind': 'error', 't': T, 'domain': 'app', 'code': 6, 'context': 'mem:fp123:va9876:ph42:vg321'},
+        {'kind': 'error', 't': T + 1, 'domain': 'app', 'code': 7, 'context': 'vast:l-23:o78:p-9:x45o:1024x768'},
+    ]
+    modern = {'kind': 'network', 't': T + 2, 'status': 'satisfied', 'expensive': False, 'constrained': False}
+    response = c.post(P + '/batch', json=batch(evs=[*legacy, modern], app_build='2000010101'))
+    assert response.status_code == 200, response.text
+    assert response.json()['accepted'] == 3
+    [day] = (root / 'events').iterdir()
+    assert json.loads(day.read_text().splitlines()[-1])['events'] == [*legacy, modern]
+
+
 def test_duplicate_batch_is_idempotent_and_reuse_conflicts(client):
     c, root = client
     first = c.post(P + '/batch', json=batch()).json()
@@ -256,10 +271,11 @@ def r53_events():
     attrs = legacy_span_attrs()
     # Keep legacy event positions stable for the malformed-dimension matrix below.
     names = fr.SPAN_NAMES - {'app.foreground_fresh', 'chat.history_complete', 'chat.send_first_delta',
-                             'NotificationOpenToContent'}
+                             'NotificationOpenToContent', 'ChatReturnToFresh'}
+    legacy_outcomes = fr.SPAN_OUTCOMES - {'skipped'}
     spans = [{'kind': 'span', 't': T + i, 'name': name, 'outcome': outcome, 'ms': 120, 'screen': 'inbox',
               'attrs': attrs}
-             for i, (name, outcome) in enumerate(zip(sorted(names), sorted(fr.SPAN_OUTCOMES)))]
+             for i, (name, outcome) in enumerate(zip(sorted(names), sorted(legacy_outcomes)))]
     return spans + [
         {'kind': 'span', 't': T + 20, 'name': 'ScrollInteraction', 'outcome': 'superseded', 'ms': 3},
         {'kind': 'bg_refresh', 't': T + 21, 'trigger': 'silent_push', 'outcome': 'new_data', 'ms': 812},
@@ -282,13 +298,13 @@ def test_r53_kinds_and_span_dimensions_are_accepted(client):
     [day] = (root / 'events').iterdir()
     stored = json.loads(day.read_text())['events']
     assert {e['kind'] for e in stored} == {'span', 'bg_refresh', 'push', 'push_tap', 'live_activity'}
-    assert {e['outcome'] for e in stored if e['kind'] == 'span'} == fr.SPAN_OUTCOMES
+    assert {e['outcome'] for e in stored if e['kind'] == 'span'} == fr.SPAN_OUTCOMES - {'skipped'}
     assert stored[0]['attrs'] == legacy_span_attrs()
 
 
 def test_allowlists_match_the_app_schema_exactly():
     assert fr.SPAN_NAMES == {'LaunchInboxContent', 'ResumeInboxContent', 'ChatOpenContent',
-                             'ComposerFocusToSettled', 'TabFirstContent', 'ScrollInteraction',
+                             'ChatReturnToFresh', 'ComposerFocusToSettled', 'TabFirstContent', 'ScrollInteraction',
                              'app.foreground_fresh', 'chat.history_complete', 'chat.send_first_delta',
                              'NotificationOpenToContent', 'NotificationOpenToNewest', 'PushPrewarmTail',
                              'InboxFreshAfterForeground', 'ChatOpenToBody',
@@ -297,12 +313,14 @@ def test_allowlists_match_the_app_schema_exactly():
                              'ChatOpenToPushEnd', 'TabToRootBody', 'TabToRootAppear',
                              'LaunchToRootMounted', 'LaunchToAuthRestored',
                              'LaunchToSnapshotRestored', 'LaunchToShellAppeared'}
-    assert fr.SPAN_OUTCOMES == {'ok', 'cancelled', 'abandoned', 'superseded', 'empty_verified', 'no_rows', 'no_keyboard'}
+    assert fr.SPAN_OUTCOMES == {'ok', 'cancelled', 'abandoned', 'superseded', 'empty_verified',
+                                'no_rows', 'no_keyboard', 'skipped'}
     assert fr.SCREENS == {'inbox', 'chats', 'chat', 'desktop', 'files', 'file_preview', 'settings', 'sign_in',
                           'flag', 'unknown'}
     assert fr.ERROR_DOMAINS == {'url', 'posix', 'cocoa', 'transport', 'auth', 'http', 'decoding', 'rpc', 'app'}
     assert set(fr.KINDS) == {'lifecycle', 'screen', 'tap', 'rpc', 'http', 'error', 'span', 'connection',
-                             'metrickit', 'bg_refresh', 'push', 'push_tap', 'live_activity'}
+                             'metrickit', 'bg_refresh', 'bg_schedule', 'network', 'push', 'push_tap',
+                             'live_activity'}
 
 
 @pytest.mark.parametrize('index,mutation', [
@@ -443,3 +461,165 @@ def test_new_span_attrs_reject_invalid_values_without_ingest(client, key, value)
     evs = [{'kind': 'span', 't': T, 'name': 'ChatOpenContent', 'outcome': 'ok', 'ms': 30,
             'attrs': {key: value}}]
     assert_event_dropped(c, root, evs, [])
+
+
+# ---- Ava 3.23 O1: L1-L9 additive closed vocabulary, accept-first ----
+
+def o1_events():
+    return [
+        # L1: ChatReturnToFresh span with closed enums, canonical decimals, string booleans, and session_id
+        {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 412,
+         'screen': 'chat', 'session_id': SESSION,
+         'attrs': {
+             'door': 'foreground', 'path': 'delta', 'runtime': 'same', 'away_s': '180',
+             'tail': 'memory', 'rows_before': '96', 'rows_after': '98',
+             'tip_before': '1040', 'tip_after': '1042', 'tip_server': '1042',
+             'new_rows': '2', 'follow': 'owned', 'newest_visible': 'true',
+             'net': 'cell', 'upload_busy': 'false',
+         }},
+        # L2: session_id on existing spans
+        {'kind': 'span', 't': T + 1, 'name': 'chat.history_complete', 'outcome': 'ok', 'ms': 620,
+         'session_id': SESSION},
+        # L3: push & push_tap native int reply_row and native bool content_available
+        {'kind': 'push', 't': T + 2, 'push_type': 'alert', 'app_state': 'background',
+         'session_id': SESSION, 'reply_row': 1042, 'content_available': True},
+        {'kind': 'push_tap', 't': T + 3, 'source': 'banner', 'outcome': 'opened',
+         'session_id': SESSION, 'reply_row': 1042},
+        # L4: PushPrewarmTail skipped outcome + closed reason
+        {'kind': 'span', 't': T + 4, 'name': 'PushPrewarmTail', 'outcome': 'skipped', 'ms': 0,
+         'session_id': SESSION, 'attrs': {'reason': 'token_expiring'}},
+        # L5: http native int timings/req_bytes, bool reused, closed net
+        {'kind': 'http', 't': T + 5, 'route': '/api/sessions/{session_id}/messages', 'verb': 'GET',
+         'outcome': 'ok', 'ms': 310, 'status': 200, 'bytes': 4096, 'session_id': SESSION,
+         'net': 'wifi', 'req_bytes': 0, 'queue_ms': 12, 'ttfb_ms': 140, 'reused': True, 'server_ms': 38},
+        # L6: rpc closed net + native int server_ms
+        {'kind': 'rpc', 't': T + 6, 'method': 'session.resume', 'outcome': 'ok', 'ms': 220,
+         'bytes': 1280, 'session_id': SESSION, 'net': 'cell', 'server_ms': 45},
+        # L7: network kind (satisfied + unsatisfied with omitted iface)
+        {'kind': 'network', 't': T + 7, 'status': 'satisfied', 'iface': 'cell',
+         'expensive': True, 'constrained': False},
+        {'kind': 'network', 't': T + 8, 'status': 'unsatisfied', 'expensive': False, 'constrained': False},
+        # L8: lifecycle foreground with screen + session_id
+        {'kind': 'lifecycle', 't': T + 9, 'state': 'foreground', 'screen': 'chat', 'session_id': SESSION},
+        # L9: bg_refresh failed reason + bg_schedule kind
+        {'kind': 'bg_refresh', 't': T + 10, 'trigger': 'scheduled', 'outcome': 'failed', 'ms': 7200,
+         'reason': 'transport'},
+        {'kind': 'bg_schedule', 't': T + 11, 'outcome': 'submitted', 'earliest_s': 900},
+        {'kind': 'bg_schedule', 't': T + 12, 'outcome': 'refused'},
+    ]
+
+
+def test_o1_vocabulary_ingests_with_unchanged_envelope_and_preserves_legacy(client):
+    c, root = client
+    evs = o1_events()
+    first = c.post(P + '/batch', json=batch(seq=0, evs=evs))
+    assert first.status_code == 200, first.text
+    assert first.json()['accepted'] == len(evs)
+    assert first.json()['dropped_invalid_events'] == 0
+    assert first.json()['dropped_unknown_spans'] == 0
+    # Legacy 3.22 batch in same store remains accepted without envelope changes.
+    legacy = c.post(P + '/batch', json=batch(seq=1, evs=events()))
+    assert legacy.status_code == 200, legacy.text
+    assert legacy.json()['accepted'] == len(events())
+    [day] = (root / 'events').iterdir()
+    records = [json.loads(line) for line in day.read_text().splitlines()]
+    assert records[0]['events'] == evs
+    assert records[1]['events'] == events()
+
+
+@pytest.mark.parametrize('door', ['foreground', 'tab', 'open', 'banner', 'live_activity', 'widget'])
+@pytest.mark.parametrize('path', ['delta', 'page', 'reuse', 'recut'])
+@pytest.mark.parametrize('runtime', ['same', 'new'])
+def test_o1_chat_return_to_fresh_closed_dimensions(client, door, path, runtime):
+    c, _root = client
+    ev = {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10,
+          'session_id': SESSION,
+          'attrs': {'door': door, 'path': path, 'runtime': runtime, 'away_s': '0',
+                    'tip_before': '0', 'tip_after': str(2**63 - 1), 'tip_server': str(2**63 - 1),
+                    'rows_before': '0', 'rows_after': '100', 'new_rows': '0',
+                    'follow': 'user', 'newest_visible': 'false', 'net': 'none', 'upload_busy': 'true'}}
+    resp = c.post(P + '/batch', json=batch(evs=[ev]))
+    assert resp.status_code == 200 and resp.json()['accepted'] == 1
+
+
+@pytest.mark.parametrize('reason', sorted(fr.PREWARM_SKIP_REASONS))
+def test_o1_prewarm_skip_reasons_accepted(client, reason):
+    c, _root = client
+    ev = {'kind': 'span', 't': T, 'name': 'PushPrewarmTail', 'outcome': 'skipped', 'ms': 0,
+          'session_id': SESSION, 'attrs': {'reason': reason}}
+    resp = c.post(P + '/batch', json=batch(evs=[ev]))
+    assert resp.status_code == 200 and resp.json()['accepted'] == 1
+
+
+@pytest.mark.parametrize('reason', ['transport', 'auth', 'decode', 'store', 'other'])
+def test_o1_bg_refresh_failed_reasons_accepted(client, reason):
+    c, _root = client
+    ev = {'kind': 'bg_refresh', 't': T, 'trigger': 'scheduled', 'outcome': 'failed', 'ms': 500, 'reason': reason}
+    resp = c.post(P + '/batch', json=batch(evs=[ev]))
+    assert resp.status_code == 200 and resp.json()['accepted'] == 1
+
+
+@pytest.mark.parametrize('invalid_event', [
+    # L1 invalid span enums & non-canonical decimals / bounds
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'door': 'deeplink'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'path': 'full'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'runtime': 'cold'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'follow': 'auto'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'newest_visible': 'yes'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'upload_busy': '1'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'net': '5g'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'away_s': '01'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'away_s': '-1'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'away_s': '+5'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'tip_before': '00'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'tip_server': str(2**63)}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'rows_after': str(2**31)}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'new_rows': '1.5'}},
+    # L4 invalid skip reason
+    {'kind': 'span', 't': T, 'name': 'PushPrewarmTail', 'outcome': 'skipped', 'ms': 0, 'attrs': {'reason': 'raw_error'}},
+    # L3 invalid push/push_tap types and bounds (native int/bool only)
+    {'kind': 'push', 't': T, 'push_type': 'alert', 'app_state': 'background', 'reply_row': 0},
+    {'kind': 'push', 't': T, 'push_type': 'alert', 'app_state': 'background', 'reply_row': -5},
+    {'kind': 'push', 't': T, 'push_type': 'alert', 'app_state': 'background', 'reply_row': '1042'},
+    {'kind': 'push', 't': T, 'push_type': 'alert', 'app_state': 'background', 'reply_row': True},
+    {'kind': 'push', 't': T, 'push_type': 'alert', 'app_state': 'background', 'reply_row': 2**63},
+    {'kind': 'push', 't': T, 'push_type': 'alert', 'app_state': 'background', 'content_available': 1},
+    {'kind': 'push', 't': T, 'push_type': 'alert', 'app_state': 'background', 'content_available': 'true'},
+    {'kind': 'push_tap', 't': T, 'source': 'banner', 'outcome': 'opened', 'reply_row': 0},
+    {'kind': 'push_tap', 't': T, 'source': 'banner', 'outcome': 'opened', 'reply_row': 1.5},
+    # L5/L6 invalid http/rpc native wire ints/bools/enums
+    {'kind': 'http', 't': T, 'route': '/api/sessions', 'verb': 'GET', 'outcome': 'ok', 'ms': 10, 'net': 'wired'},
+    {'kind': 'http', 't': T, 'route': '/api/sessions', 'verb': 'GET', 'outcome': 'ok', 'ms': 10, 'req_bytes': -1},
+    {'kind': 'http', 't': T, 'route': '/api/sessions', 'verb': 'GET', 'outcome': 'ok', 'ms': 10, 'queue_ms': 12.5},
+    {'kind': 'http', 't': T, 'route': '/api/sessions', 'verb': 'GET', 'outcome': 'ok', 'ms': 10, 'queue_ms': '12'},
+    {'kind': 'http', 't': T, 'route': '/api/sessions', 'verb': 'GET', 'outcome': 'ok', 'ms': 10, 'ttfb_ms': True},
+    {'kind': 'http', 't': T, 'route': '/api/sessions', 'verb': 'GET', 'outcome': 'ok', 'ms': 10, 'server_ms': -1},
+    {'kind': 'http', 't': T, 'route': '/api/sessions', 'verb': 'GET', 'outcome': 'ok', 'ms': 10, 'reused': 'true'},
+    {'kind': 'rpc', 't': T, 'method': 'session.resume', 'outcome': 'ok', 'ms': 10, 'net': 'ethernet'},
+    {'kind': 'rpc', 't': T, 'method': 'session.resume', 'outcome': 'ok', 'ms': 10, 'server_ms': 12.5},
+    {'kind': 'rpc', 't': T, 'method': 'session.resume', 'outcome': 'ok', 'ms': 10, 'server_ms': 3_600_001},
+    # L7 invalid network event
+    {'kind': 'network', 't': T, 'status': 'online', 'iface': 'wifi', 'expensive': False, 'constrained': False},
+    {'kind': 'network', 't': T, 'status': 'satisfied', 'iface': '5g', 'expensive': False, 'constrained': False},
+    {'kind': 'network', 't': T, 'status': 'satisfied', 'iface': 'wifi', 'expensive': 1, 'constrained': False},
+    {'kind': 'network', 't': T, 'status': 'satisfied', 'iface': 'wifi', 'expensive': False, 'constrained': 'false'},
+    {'kind': 'network', 't': T, 'status': 'satisfied', 'expensive': False},  # missing constrained
+    {'kind': 'network', 't': T, 'status': 'satisfied', 'iface': 'wifi', 'expensive': False, 'constrained': False,
+     'ip': '192.0.2.1'},
+    # L8 invalid lifecycle screen / session_id
+    {'kind': 'lifecycle', 't': T, 'state': 'foreground', 'screen': 'secret_view'},
+    {'kind': 'lifecycle', 't': T, 'state': 'foreground', 'session_id': SENTINEL},
+    # L9 invalid bg_refresh reason (unknown or outside failed) & bg_schedule
+    {'kind': 'bg_refresh', 't': T, 'trigger': 'scheduled', 'outcome': 'failed', 'ms': 10, 'reason': 'NSURLError'},
+    {'kind': 'bg_refresh', 't': T, 'trigger': 'scheduled', 'outcome': 'no_data', 'ms': 10, 'reason': 'transport'},
+    {'kind': 'bg_refresh', 't': T, 'trigger': 'scheduled', 'outcome': 'new_data', 'ms': 10, 'reason': 'other'},
+    {'kind': 'bg_refresh', 't': T, 'trigger': 'scheduled', 'outcome': 'expired', 'ms': 10, 'reason': 'other'},
+    {'kind': 'bg_schedule', 't': T, 'outcome': 'queued'},
+    {'kind': 'bg_schedule', 't': T, 'outcome': 'submitted', 'earliest_s': -1},
+    {'kind': 'bg_schedule', 't': T, 'outcome': 'submitted', 'earliest_s': 900.5},
+    {'kind': 'bg_schedule', 't': T, 'outcome': 'submitted', 'earliest_s': True},
+])
+def test_o1_invalid_fields_drop_only_the_event(client, invalid_event):
+    c, root = client
+    good = events()[0]
+    assert_event_dropped(c, root, [good, invalid_event], [good])

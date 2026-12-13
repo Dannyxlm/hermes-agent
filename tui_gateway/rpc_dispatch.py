@@ -8,6 +8,21 @@ from concurrent.futures import ThreadPoolExecutor
 from .method_ctx import bind_module
 from .methods_projects import _TREE_RPC_METHODS, _tree_pool
 
+# Additive top-level server_ms envelope timing (Ava 3.23 O2/L10). Measures server-side
+# wall time from WS frame arrival (inclusive of server dispatch/pool queue, excluding
+# network) or handler entry when dispatched directly; queue vs handler are logged separately.
+_TIMED_RPC_METHODS = frozenset({"session.resume", "session.events.since"})
+
+
+def _attach_server_ms(response: dict | None, started: float | None) -> dict | None:
+    if started is not None and isinstance(response, dict) and "jsonrpc" in response:
+        from hermes_cli.route_metrics import rpc_elapsed_ms
+
+        elapsed = rpc_elapsed_ms(started)
+        if elapsed is not None:
+            response["server_ms"] = elapsed
+    return response
+
 
 # A winning compaction can park one FIFO head. Keep a second worker available
 # for controls in other chats, independently of slow shared-pool handlers.
@@ -40,28 +55,29 @@ def _handle_admitted_request(req: dict) -> dict | None:
             code, message = contract.params_error or (4000, problem)
             return _err(rid, code, message)
     from hermes_cli.config_backend import ConfigBackendUnavailable, ConfigIgnoredError
-    from hermes_cli.route_metrics import rpc_handler_timing
+    from hermes_cli.route_metrics import rpc_current_start_time, rpc_handler_timing
 
+    timed_started = rpc_current_start_time(fallback_now=True) if method in _TIMED_RPC_METHODS else None
     token = _current_rpc_method.set(method)
     try:
         with rpc_handler_timing():
             response = fn(rid, params)
     except ProfileUnavailableError as exc:
-        return _err(rid, 4064, str(exc))
+        return _attach_server_ms(_err(rid, 4064, str(exc)), timed_started)
     except SessionNotOwned as exc:  # an off-turn transcript writer lost its idle-released chat: nothing written
-        return _session_not_owned_err(rid, exc)
+        return _attach_server_ms(_session_not_owned_err(rid, exc), timed_started)
     except ConfigBackendUnavailable as exc:
         # A SystemExit on purpose (readers must not fall back to defaults), so no ``except
         # Exception`` below catches it: this request still owes its caller one answer.
-        return _err(rid, 4064, str(exc.code))
+        return _attach_server_ms(_err(rid, 4064, str(exc.code)), timed_started)
     except ConfigIgnoredError as exc:
-        return _err(rid, 4001, str(exc))
+        return _attach_server_ms(_err(rid, 4001, str(exc)), timed_started)
     finally:
         _current_rpc_method.reset(token)
     if contract is not None and isinstance(response, dict) and isinstance(response.get("result"), dict):
         _contracts.check_params_accepted(contract, params)
         _contracts.check_result(contract, response["result"])
-    return response
+    return _attach_server_ms(response, timed_started)
 
 
 def _submit_compaction_session_rpc(session: dict, run, on_submit_error):

@@ -118,6 +118,19 @@ def test_notification_open_span_survives_ingest_into_the_report(report, tmp_path
     assert 'NotificationOpenToContent' in report.build_report(tmp_path, DAY, [])
 
 
+def test_chat_return_to_fresh_span_survives_ingest_into_the_report(report, tmp_path):
+    events = [{'kind': 'span', 't': T + i, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': ms,
+               'attrs': {'door': 'foreground', 'path': 'delta', 'runtime': 'same', 'net': 'cell'}}
+              for i, ms in enumerate([120, 240, 480])]
+    store(tmp_path, events)
+    rows = report.span_budgets(report.load_day(tmp_path, DAY)[0])
+    assert 'ChatReturnToFresh' in rows
+    row = rows['ChatReturnToFresh']
+    assert (row['count'], row['p50'], row['p90'], row['max']) == (3, 240, 480, 480)
+    assert row['budget_ms'] is None and row['verdict'] == 'not gated'
+    assert 'ChatReturnToFresh' in report.build_report(tmp_path, DAY, [])
+
+
 def test_slow_span_is_flagged_against_its_budget(report, tmp_path):
     events = [{'kind': 'span', 't': T + i, 'name': 'ChatOpenContent', 'outcome': 'ok', 'ms': ms}
               for i, ms in enumerate([90, 100, 110, 120, 130, 140, 145, 148, 400, 900])]

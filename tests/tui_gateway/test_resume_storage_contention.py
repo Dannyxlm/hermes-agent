@@ -1,5 +1,6 @@
 """Transient transcript contention must not strand a resume (#162062)."""
 
+import threading
 import types
 
 import pytest
@@ -84,7 +85,7 @@ def test_eager_resume_retries_a_contended_read(tmp_path, monkeypatch, contended)
     def init_session(sid, key, agent, history, **_kwargs):
         histories.append(history)
         with server._sessions_lock:
-            server._sessions[sid] = {"agent": agent, "session_key": key}
+            server._sessions[sid] = {"agent": agent, "session_key": key, "history_lock": threading.Lock()}
 
     monkeypatch.setattr(server, "_make_agent", lambda *args, **kwargs: types.SimpleNamespace(
         model="test", close=lambda: None))

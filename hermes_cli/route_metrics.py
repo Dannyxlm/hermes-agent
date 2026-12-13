@@ -152,6 +152,7 @@ METRICS = RouteMetrics()
 # Scope key a middleware sets to the fixed path template of an endpoint it serves itself.
 MIDDLEWARE_ROUTE_KEY = "hermes.route_metrics.template"
 _SUMMARY_INTERVAL_S = 60.0
+SLOW_PHONE_RPC_MS = 500.0
 EVENT_LOOP_LAG_INTERVAL_S = 0.5
 EVENT_LOOP_LAG_WARN_S = 0.75
 EVENT_LOOP_STALL_WARN_S = 5.0
@@ -159,18 +160,45 @@ EVENT_LOOP_LAG_LOG_WINDOW_S = 10.0
 _RPC: ContextVar[_RPCObservation | None] = ContextVar("route_metrics_rpc", default=None)
 _HTTP: ContextVar[_HTTPObservation | None] = ContextVar("route_metrics_http", default=None)
 _CONNECTION: ContextVar[tuple[RouteMetrics, tuple[str, str]] | None] = ContextVar("route_metrics_connection", default=None)
-_ENVELOPE_KEY = re.compile(r'\s*[,\{]\s*"(jsonrpc|id|method|result|error)"\s*:\s*')
+_ENVELOPE_KEY = re.compile(r'\s*[,\{]\s*"(jsonrpc|id|method|result|error|server_ms)"\s*:\s*')
 _DECODER = json.JSONDecoder()
+# Matched phone-relevant REST routes that carry the content-free Server-Timing header.
+_SERVER_TIMING_EXACT = frozenset({
+    "/api/sessions",
+    "/api/profiles",
+    "/api/auth/ws-ticket",
+    "/api/webapp/socket-ticket",
+    "/api/dashboard/plugins",
+})
+_SERVER_TIMING_PREFIXES = (
+    "/api/sessions/",
+    "/api/profiles/",
+    "/api/plugins/cloudseed_mobile/",
+    "/api/mobile/",
+    "/api/media/uploads/",
+)
+
+
+def _server_timing_in_scope(template: str | None) -> bool:
+    if not isinstance(template, str) or not template:
+        return False
+    return template in _SERVER_TIMING_EXACT or template.startswith(_SERVER_TIMING_PREFIXES)
+
+
+def format_server_timing(duration_ms: float) -> str:
+    """Content-free W3C Server-Timing header value with finite nonnegative milliseconds."""
+    ms = duration_ms if isinstance(duration_ms, (int, float)) and math.isfinite(duration_ms) and duration_ms >= 0.0 else 0.0
+    return f"hermes;dur={ms:.2f}"
 
 
 def _response_status(text):
     """Read only the server envelope, never deserialize the potentially huge result.
 
-    serialize_frame preserves envelope insertion order: jsonrpc, id, result/error.
+    serialize_frame preserves envelope insertion order: jsonrpc, id, result/error[, server_ms].
     Events/requests have method instead; their payloads are not scanned or counted.
     """
     offset = 0
-    for _ in range(3):
+    for _ in range(4):
         match = _ENVELOPE_KEY.match(text, offset)
         if not match:
             return None
@@ -214,16 +242,46 @@ class _RPCObservation:
         if status is not None:
             self.finished = True
             now = time.perf_counter()
+            total_ms = max(0.0, (now - self.started) * 1000.0)
             queue_ms = None
             handler_ms = None
             if self.handler_started is not None:
                 queue_ms = max(0.0, (self.handler_started - self.started) * 1000.0)
                 handler_ms = max(0.0, ((self.handler_finished if self.handler_finished is not None else now) - self.handler_started) * 1000.0)
             self.metrics.record((*self.label, status),
-                                max(0.0, (now - self.started) * 1000.0),
+                                total_ms,
                                 len(text) if text.isascii() else len(text.encode("utf-8")),
                                 queue_ms=queue_ms, handler_ms=handler_ms,
                                 **({"submit_ms": self.submit_ms.copy()} if self.submit_ms else {}))
+            if self.label[2] == "phone" and total_ms > SLOW_PHONE_RPC_MS:
+                _LOG.warning(
+                    "slow phone rpc method=%s status=%s total_ms=%.1f queue_ms=%s handler_ms=%s",
+                    self.label[1],
+                    status,
+                    total_ms,
+                    f"{queue_ms:.1f}" if queue_ms is not None else "unknown",
+                    f"{handler_ms:.1f}" if handler_ms is not None else "unknown",
+                )
+
+
+def current_rpc_observation() -> _RPCObservation | None:
+    return _RPC.get()
+
+
+def rpc_current_start_time(*, fallback_now: bool = False) -> float | None:
+    obs = _RPC.get()
+    if obs is not None:
+        return obs.started
+    return time.perf_counter() if fallback_now else None
+
+
+def rpc_elapsed_ms(started: float | None) -> float | None:
+    if started is None:
+        return None
+    elapsed = (time.perf_counter() - started) * 1000.0
+    if not math.isfinite(elapsed):
+        return None
+    return round(max(0.0, elapsed), 2)
 
 
 def rpc_submit_mark(stage=None, start=None):
@@ -503,6 +561,15 @@ class RouteMetricsMiddleware:
             nonlocal status, size
             if message["type"] == "http.response.start":
                 status = message["status"]
+                route = scope.get("route")
+                template = getattr(route, "path", None) or scope.get(MIDDLEWARE_ROUTE_KEY)
+                if status != 401 and _server_timing_in_scope(template):
+                    raw_headers = message.get("headers") or ()
+                    if not any(k.lower() == b"server-timing" for k, _ in raw_headers):
+                        dur_ms = max(0.0, (time.perf_counter() - started) * 1000.0)
+                        headers: list[tuple[bytes, bytes]] = list(raw_headers)
+                        headers.append((b"server-timing", format_server_timing(dur_ms).encode("ascii")))
+                        message = {**message, "headers": headers}
             elif message["type"] == "http.response.body":
                 size += len(message.get("body", b""))
             await send(message)

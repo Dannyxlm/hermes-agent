@@ -34,6 +34,7 @@ BUDGETS = {
     'LaunchInboxContent': ('B2', 300),
     'ResumeInboxContent': ('B4', 250),
     'ChatOpenContent': ('B5', 150),
+    'ChatReturnToFresh': ('ChatReturnToFresh', None),
     'ComposerFocusToSettled': ('B7', 450),
     'TabFirstContent': ('B9', 150),
     'ScrollInteraction': ('B10', None),

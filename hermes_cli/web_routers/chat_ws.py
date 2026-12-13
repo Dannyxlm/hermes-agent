@@ -10,10 +10,12 @@ import contextlib
 import json
 import logging
 import re
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from starlette.routing import Match
 
 from agent.interrupt_scope import InterruptScope, bind_interrupt_scope
 from hermes_cli.active_sessions import ActiveSessionRegistryError, active_session_registry_snapshot
@@ -696,6 +698,50 @@ async def gateway_ws(ws: WebSocket) -> None:
     await _gateway_ws_in_process(ws)
 
 
+def _mounted_http_endpoint(ws: WebSocket, method: str, path: str):
+    """Resolve the first matching route, not the SPA or the plugin hot-mount fallback."""
+    root_path = ws.scope.get("root_path", "")
+    target = {"type": "http", "method": method, "path": root_path + path, "root_path": root_path}
+    for route in getattr(getattr(ws.app, "router", None), "routes", ()):
+        match, child = route.matches(target)
+        if match == Match.FULL:
+            return child.get("endpoint")
+    return None
+
+
+def _mounted_mobile_features(ws: WebSocket) -> tuple[str, ...]:
+    from hermes_cli.web_routers.sessions import get_session_messages
+
+    if _mounted_http_endpoint(ws, "GET", "/api/sessions/capability-check/messages") is get_session_messages:
+        return ("resume_delta",)
+    return ()
+
+
+async def _advertise_flight_recorder(ws: WebSocket, result: dict[str, Any]) -> None:
+    """Hint for the socket's scope, not proof of a subsequent HTTP profile target."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    try:
+        for action in ("batch", "flag"):
+            ingest = _mounted_http_endpoint(ws, "POST", f"/api/plugins/cloudseed_mobile/flight-recorder/v1/{action}")
+            if getattr(ingest, "flight_recorder_extensions", None) != 1:
+                return
+        from hermes_cli.web_server_dashboard import _plugin_api_request_refused
+        from hermes_cli.web_server_plugin_profiles import in_process_router_refused
+
+        async with asyncio.timeout(1):
+            if await _plugin_api_request_refused("cloudseed_mobile", strict_consent=True):
+                return
+            if await asyncio.to_thread(in_process_router_refused, "cloudseed_mobile"):
+                return
+    # health: allow BLE001 -- optional discovery/config must fail closed without logging exception contents
+    except (Exception, ConfigBackendUnavailable):
+        _log.warning("Optional flight recorder availability probe failed")
+        return
+    result["features"].append("flight_recorder_extensions")
+    result["feature_versions"]["flight_recorder_extensions"] = 1
+
+
 async def _gateway_ws_in_process(ws: WebSocket) -> None:
     """Main's path: the in-process dispatcher (or this process's composed authority) answers the socket."""
     from hermes_cli.mcp_startup import start_deferred_mcp_discovery_now
@@ -751,6 +797,9 @@ async def _gateway_ws_in_process(ws: WebSocket) -> None:
         from gateway.session_authorities import owner_scope
         profile_scope = owner_scope(served)
     with profile_scope:
+        if identity is not None:
+            ws.scope["hermes.mounted_mobile_features"] = _mounted_mobile_features(ws)
+            ws.scope["hermes.advertise_flight_recorder"] = partial(_advertise_flight_recorder, ws)
         await handle_ws(
             ws,
             auth_identity=identity,

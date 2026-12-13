@@ -1145,14 +1145,58 @@ async def get_session_messages(
     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
     include_compacted: bool = Query(False), inline_images: Optional[bool] = Query(None),
     display_only: bool = Query(False), source: Optional[str] = Query(None),
-    tool_preview_chars: _ToolPreviewChars = None,
-    before_cursor: Optional[str] = None):
+    tool_preview_chars: _ToolPreviewChars = None, before_cursor: Optional[str] = None,
+    after_row_id: Optional[int] = None, have_cursor: Optional[str] = None,
+    return_cursor: bool = False):
+    from hermes_cli.web_routers.session_delta import (
+        RestHistoryProofUnavailable,
+        read_rest_messages_delta,
+        strip_mobile_display_fields,
+        validate_rest_delta_params,
+    )
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
     mobile_or_display = bool(display_only) or (isinstance(source, str) and source == "mobile")
     effective_inline_images = inline_images if isinstance(inline_images, bool) else (not mobile_or_display)
     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
     parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
+    delta_requested = after_row_id is not None or have_cursor is not None or return_cursor
+    if delta_requested and (parsed_cursor is not None or tool_preview_chars is not None):
+        raise HTTPException(status_code=400, detail="history delta/cursor requires an unmodified latest page")
+    delta_error = validate_rest_delta_params(
+        after_row_id=after_row_id,
+        have_cursor=have_cursor,
+        return_cursor=return_cursor,
+        display_only=bool(display_only),
+        effective_inline_images=effective_inline_images,
+        offset=offset,
+        order=order,
+        limit=limit,
+    )
+    if delta_error is not None:
+        raise HTTPException(status_code=400, detail=delta_error)
+    if delta_requested:
+        try:
+            delta_payload = await read_rest_messages_delta(
+                session_id=session_id,
+                profile=profile,
+                profile_home=_history_profile_home(profile),
+                serving_profile=_serving_profile(profile),
+                limit=limit,
+                include_compacted=include_compacted,
+                after_row_id=after_row_id,
+                have_cursor=have_cursor,
+                with_db=_with_db,
+                resolve_session_id=_resolve_session_id,
+                history_session_id=_history_session_id,
+                on_transcript_pool=_on_transcript_pool,
+            )
+        except RestHistoryProofUnavailable:
+            order = "latest"
+        else:
+            if delta_payload is None:
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            return delta_payload
 
     def _read(store):
         sid = _resolve_session_id(store, session_id)
@@ -1193,12 +1237,7 @@ async def get_session_messages(
         if not effective_inline_images:
             # Phone display decoders do not consume these storage/replay fields, nor the reasoning
             # copies while ``reasoning`` is readable (they fall back to them only when it is blank).
-            for message in projected_messages:
-                for field in ("message_uid", "platform_message_id", "effect_disposition", "finish_reason", "token_count"):
-                    message.pop(field, None)
-                if isinstance(message.get("reasoning"), str) and message["reasoning"].strip():
-                    message.pop("reasoning_content", None)
-                    message.pop("reasoning_details", None)
+            strip_mobile_display_fields(projected_messages)
     pagination = {
         "limit": _limit,
         "offset": offset,
@@ -1215,6 +1254,7 @@ async def get_session_messages(
         "profile": _serving_profile(profile),
         "messages": projected_messages,
         "pagination": pagination,
+        **({"delta_status": "reset"} if after_row_id is not None else {}),
     }
 
 

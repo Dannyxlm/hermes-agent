@@ -13,7 +13,7 @@ from persistence import (
 from persistence.conversation.messages import (
     AnchoredView, AnchoredWindow, BatchAppendProgress, BatchAppendResult, CompactionResult, CompressionCooldown, ConversationMessage,
     ConversationPeer, ConversationRequest, ConversationRevision, CooldownSnapshot, DelegationDelivery,
-    HeldCoverage, HeldMessage, MarkerPurgeReport, MessageRecord, MessageStorageState, NewMessage, PagedMessage, PromptPage,
+    HeldCoverage, HeldMessage, HistoryDeltaRequest, HistoryDeltaSnapshot, MarkerPurgeReport, MessageRecord, MessageStorageState, NewMessage, PagedMessage, PromptPage,
     PrUrlHit, PrunedRowChange, PruneRewriteResult, Reaction, ReadCheck, ReplaceMode, ReplaceResult, ResumeConversations,
     RewindPlan, RowDisposition, RowOutcome, RowStamp, RowUids, SegmentPage, SessionTimeline, TimelineEntry,
     TranscriptPage, TranscriptRead, TranscriptRow, TranscriptView,
@@ -53,7 +53,7 @@ from ._store.tool_preview import get_display_message
 from ._store.transcript_paging import get_messages_page
 from ._store.transcript_repair import _active_logical_message_row, transcript_row_snapshot
 from ._errors import refusals
-from ._store import stored_reads, timeline
+from ._store import history_delta, stored_reads, timeline
 
 __all__ = ["SQLiteMessageRepository"]
 
@@ -882,6 +882,34 @@ class SQLiteMessageRepository:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return stored_reads.transcript_cursor_state(holder, session_id, int(through_id), [str(s) for s in lineage_ids])
+
+    def read_history_delta(self, request: HistoryDeltaRequest) -> HistoryDeltaSnapshot:
+        holder = self._store.holder()
+        with _refusals(holder, request.session_id):
+            raw = history_delta.read_history_delta_snapshot(
+                holder,
+                session_id=str(request.session_id),
+                profile_home=request.profile_home,
+                after_row_id=request.after_row_id,
+                have_cursor=request.have_cursor,
+                max_delta_rows=request.max_delta_rows,
+                baseline_limit=request.baseline_limit,
+                include_compacted=request.include_compacted,
+                force_reset=request.force_reset,
+                terminal_row_ids=request.terminal_row_ids,
+            )
+        if not raw.get("found"):
+            return HistoryDeltaSnapshot(found=False)
+        return HistoryDeltaSnapshot(
+            found=True,
+            delta_status=raw.get("delta_status"),
+            rows=tuple(_transcript_row(row).as_wire_row() for row in raw["rows"]),
+            tip_row_id=raw.get("tip_row_id"),
+            reply_candidates=tuple(raw.get("reply_candidates") or ()),
+            history_cursor=raw.get("history_cursor"),
+            has_more=raw.get("has_more", False),
+            next_cursor=raw.get("next_cursor"),
+        )
 
 
 register_repository("messages", SQLiteMessageRepository)

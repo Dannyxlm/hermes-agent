@@ -23,7 +23,7 @@ from gateway.session_presence import ClientPresence
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
 from tui_gateway.transport import serialize_frame
 from hermes_cli.route_metrics import (
-    client_label, rpc_arrival_time, rpc_dispatch_metrics, rpc_handler_reset, rpc_handler_timing,
+    client_label, current_rpc_observation, rpc_arrival_time, rpc_dispatch_metrics, rpc_handler_reset, rpc_handler_timing,
 )
 
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
@@ -188,6 +188,7 @@ class WSTransport:
         #: ``gateway.capabilities`` says so (``resumed_handshake``) instead of advertising a fold that
         #: would answer -32601.
         self.has_session_authority = False
+        self.mobile_features: tuple[str, ...] = ()
         #: Etag of the skin this socket's ``gateway.ready`` frame carried, so the folded handshake
         #: answers the SAME identity the client compared against (``gateway/session_hello.py``).
         self.skin_etag = ""
@@ -233,13 +234,14 @@ class WSTransport:
         # can never overtake them. The send is scheduled INSIDE the lock so wire order matches buffer
         # order even if the coalesce timer fires on the loop at the same moment.
         from agent.async_utils import safe_schedule_threadsafe
+        rpc_obs = current_rpc_observation()
         with self._token_lock:
             self._pending_tokens.append(line)
             batch, self._pending_tokens = self._pending_tokens, []
             if on_loop:
-                self._loop.create_task(self._safe_send_many(batch))
+                self._loop.create_task(self._safe_send_many(batch, rpc_obs=rpc_obs))
                 return True
-            fut = safe_schedule_threadsafe(self._safe_send_many(batch), self._loop)
+            fut = safe_schedule_threadsafe(self._safe_send_many(batch, rpc_obs=rpc_obs), self._loop)
             if fut is None:
                 self._closed = True
                 return False
@@ -307,7 +309,7 @@ class WSTransport:
         return not self._closed
 
     async def _safe_send_many(self, lines: list[str], *, is_current: Callable[[], bool] | None = None,
-                              unguarded_prefix: int = 0) -> None:
+                              unguarded_prefix: int = 0, rpc_obs: Any = None) -> None:
         """Send one indivisible batch of pre-serialized frames in wire order."""
         async with self._send_lock:
             if self._closed:
@@ -320,6 +322,8 @@ class WSTransport:
                 payload = _sanitize_ws_text(line)
                 try:
                     await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
+                    if rpc_obs is not None:
+                        rpc_obs.sent(payload)
                 except TimeoutError:
                     # The loop is responsive (the timer fired) but the socket never drained: unlike the
                     # loop-stall wait in write(), this is a dead peer. Latch under the writer lock so queued
@@ -619,6 +623,10 @@ class _WSDispatchLanes:
                                  self.peer, req_id, req_method)
                 return
             if resp is not None:
+                if req_method == "mobile.capabilities" and isinstance(result := resp.get("result"), dict):
+                    probe = (getattr(transport.ws, "scope", None) or {}).get("hermes.advertise_flight_recorder")
+                    if probe is not None:
+                        await probe(result)
                 await self.reply(resp, "send_failed_after_response",
                                  "ws response send failed peer=%s id=%s method=%s", self.peer, req_id, req_method)
 
@@ -904,6 +912,11 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         lanes.reads = ws_read_lane.ReadLane(on_authority=authority_connection is not None)
         transport.has_session_authority = authority_connection is not None
         transport.host_scoped = bool(getattr(authority_connection, "host_scoped", False))
+        # Canonical sockets can fall back for mobile.capabilities, but never for session.resume.
+        transport.mobile_features = tuple(
+            feature for feature in (getattr(ws, "scope", None) or {}).get("hermes.mounted_mobile_features", ())
+            if feature != "resume_delta" or authority_connection is None
+        )
         # resolve_skin() is sync I/O + CPU; pooled so the read loop can drain the frontend's initial RPC burst.
         # Published onto server by change_watcher's bind_module at import, which ty cannot see.
         skin_payload, transport.skin_etag, skin_sig = await asyncio.to_thread(
