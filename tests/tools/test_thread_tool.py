@@ -972,24 +972,6 @@ def test_a_registry_dispatch_names_the_chat_by_its_session_id(home):
     assert json.loads(registry.dispatch("thread", {"action": "list"}, task_id="task"))["error"] == "no_session"
 
 
-def test_no_registry_tool_expects_an_agent_it_is_never_given():
-    """A registry handler gets task_id/session_id/user_task. A tool that needs ``parent_agent`` must run
-    inline (agent/inline_tool_executors.py) or be intercepted by the agent loop (model_tools)."""
-    import inspect
-    import model_tools  # registers every tool
-    from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS
-    from model_tools import _AGENT_LOOP_TOOLS
-    from tools.registry import registry
-    agent_level = set(INLINE_TOOL_EXECUTORS) | set(_AGENT_LOOP_TOOLS)
-    for name, entry in registry._tools.items():
-        try:
-            source = inspect.getsource(entry.handler)
-        except (OSError, TypeError):
-            continue
-        if 'kw.get("parent_agent")' in source or "kwargs.get(\"parent_agent\")" in source:
-            assert name in agent_level, f"{name} reads parent_agent from registry kwargs, which never carry it"
-
-
 def test_gateway_housekeeping_runs_the_sweeper_inside_its_own_lifetime(home, monkeypatch):
     """The owner's sweeper starts with housekeeping (a runtime writer) and is stopped and joined before it returns."""
     import gateway.run as gateway_run

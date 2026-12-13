@@ -1,10 +1,7 @@
-"""Canonical quick-consent projection; no sends or live state.
-
-The U6 descriptor integration cases are delivered separately with its predicate
-patch, because this source unit is stacked on U1 rather than the full U6 outbox.
-"""
+"""Canonical quick-consent projection and descriptor allowed_actions; no sends or live state."""
 import pytest
 from tui_gateway.human_input import approval_quick_once, safe_params
+from tui_gateway.mobile_push_attention import descriptor
 
 
 def approval(**overrides):
@@ -12,6 +9,10 @@ def approval(**overrides):
             "request_epoch": "epoch-fixture", "request_revision": 1,
             "choices": ["once", "deny"], "kind": "tool", "tool_name": "read_file",
             "risk": "read_only", **overrides}
+
+
+def actions(params):
+    return descriptor({"id": "srq-fixture", "method": "approval", "params": params})["allowed_actions"]
 
 
 @pytest.mark.parametrize("extra", [
@@ -28,6 +29,8 @@ def test_risk_cannot_acquire_quick_once_before_or_after_projection(extra):
     assert safe.get("quick_once") is False
     assert approval_quick_once(params) is False
     assert approval_quick_once(safe) is False
+    assert "once" not in actions(params)
+    assert "once" not in actions(safe)
 
 
 def test_legacy_missing_risk_and_claimed_eligibility_are_not_proof():
@@ -35,15 +38,18 @@ def test_legacy_missing_risk_and_claimed_eligibility_are_not_proof():
     del params["risk"]
     assert safe_params("approval", params).get("quick_once") is False
     assert approval_quick_once(params) is False
+    assert "once" not in actions(params)
 
 
-def test_explicit_read_only_preserves_positive_eligibility():
+def test_explicit_read_only_preserves_positive_and_deny_suggest():
     params = approval(quick_once=False, destructive=False, sensitive=False)
     safe = safe_params("approval", params)
     assert safe["risk"] == "read_only"
     assert safe["quick_once"] is True
     assert approval_quick_once(params) is True
     assert approval_quick_once(safe) is True
+    assert set(actions(params)) == {"open", "once", "deny", "suggest"}
+    assert actions(params) == actions(safe)
 
 
 @pytest.mark.parametrize("extra,expected", [
@@ -63,6 +69,7 @@ def test_live_registry_frame_snapshot_and_safe_pending_agree(extra, expected):
         projected = safe_params("approval", snapshot["params"])
         assert projected["quick_once"] is expected
         assert approval_quick_once(projected) is expected
+        assert ("once" in actions(projected)) is expected
     finally:
         sr.cancel()
         sr.reset_for_tests()
@@ -72,3 +79,4 @@ def test_private_extras_are_not_copied_to_quick_projection():
     safe = safe_params("approval", approval(private_extra="DUMMY_SECRET_SENTINEL"))
     assert "DUMMY_SECRET_SENTINEL" not in str(safe)
     assert approval_quick_once(safe) is True
+    assert "DUMMY_SECRET_SENTINEL" not in str(actions(safe))
