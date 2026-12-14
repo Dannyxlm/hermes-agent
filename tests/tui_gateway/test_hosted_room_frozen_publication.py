@@ -3,14 +3,17 @@
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from gateway import hosted_room_driver as driver
 from gateway import hosted_rooms as rooms
-from tui_gateway.hosted_room_service import HostedRoomService
+from persistence.gateway.hosted_rooms import TaskConflictError
 from persistence_assembly import open_persistence, profile_scope
+from session_rules.hosted_tasks import normalize_task_payload
+from tui_gateway.hosted_room_service import HostedRoomService
 
 
 @pytest.fixture(name="store")
@@ -21,11 +24,58 @@ def store_fixture(tmp_path):
     handle.close()
 
 
-def service(store):
+def service(store, placement="shared"):
     instance = HostedRoomService(SimpleNamespace(_methods={}, _sessions={},
-                                 _sessions_lock=threading.Lock()), store=store, placement="shared")
+                                 _sessions_lock=threading.Lock()), store=store, placement=placement)
     instance.local_profiles = lambda: ("writer", "reviewer")
     return instance
+
+
+@pytest.mark.parametrize("placement", ["profile", "shared"])
+def test_retained_tasks_recheck_only_unpublished_generations_and_still_validate_payloads(store, monkeypatch, placement):
+    current = service(store, placement)
+    db = current.db_path
+    assert db is not None
+    current.create_room(room_id="room", name="Room", members=[
+        {"member_id": name, "profile": name, "handle": name} for name in current.local_profiles()])
+    room = current._room("room")
+    current._policy_snapshot(room)
+    driver.list_tasks(store, placement=placement, room_id="room")  # initialize the driver
+    _, encoded, digest = normalize_task_payload({"target_profile": "writer", "prompt": "work", "source_event_seq": 1})
+    tasks = [(str(i), str(i), encoded, digest, "deferred", 2, i) for i in range(259)]
+    tasks.extend([("a", "a", encoded, digest, "settled", 3, 260), ("b", "b", encoded, digest, "failed", 1, 261)])
+    tasks.extend([("c", "c", encoded, digest, "settled", 3, 262), ("d", "d", encoded, digest, "failed", 1, 263)])
+    receipts = [(str(i), "turn.deferred", 1 if i in (255, 256) else 2) for i in range(259)]
+    receipts.extend([("a", "turn.cancelled", 0), ("b", "turn.deferred", 1)])
+    receipts.extend([("c", "turn.failed", 0), ("d", "turn.settled", 0)])
+    insert = """INSERT INTO hosted_room_policy_publications(room_id, task_id, kind, execution_generation, seq)
+                VALUES ('room', ?, ?, ?, 2)"""
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany("""INSERT INTO hosted_room_driver_tasks(
+            room_id, task_id, thread_id, turn_id, source_event_seq, payload_json, payload_digest,
+            status, execution_generation, created_at, updated_at)
+            VALUES ('room', ?, ?, 'turn', 1, ?, ?, ?, ?, ?, 1)""", tasks)
+        conn.executemany(insert, receipts)
+    checkpoint = current.policy_checkpoint
+    exists = checkpoint.publication_exists
+    probes = []
+
+    def race(**args):
+        key = args["task_id"]
+        probes.append(key)
+        if key in ("255", "256", "b"):
+            # Another worker indexed the receipt after the batch read.
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute(insert, (key, "turn.failed", 0) if key == "b" else (key, "turn.deferred", 2))
+        return exists(**args)
+
+    monkeypatch.setattr(checkpoint, "publication_exists", race)
+    assert not current._publish_terminal_tasks(room)
+    assert probes == ["255", "256", "b"]
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE hosted_room_driver_tasks SET payload_digest='damaged' WHERE task_id='0'")
+    with pytest.raises(TaskConflictError, match="integrity"):
+        current._publish_terminal_tasks(room)
 
 
 @pytest.mark.parametrize("partial", [False, True])
