@@ -250,7 +250,7 @@ export async function uploadComposerAttachment(
     // session-scoped RPC by translating its runtime id back to the stored session
     // and that session's owner, so the recovered binding must be published first
     // or an off-screen remote / multi-profile retry is rejected as ownerless.
-    { requestGateway, onRecovered }
+    { owner: destination.owner, requestGateway, onRecovered }
   )
 
   if (usedSessionId !== opts.sessionId) {
@@ -717,6 +717,17 @@ export function usePromptActions({
 
   const submitText = useCallback(
     async (rawText: string, options?: SubmitTextOptions) => {
+      // A held first Enter can arrive here after navigation. The ordinary
+      // drift check starts inside submit and cannot see that earlier switch.
+      if (
+        options?.composerScope === null &&
+        !options.storedSessionId &&
+        !options.sessionId &&
+        (selectedStoredSessionIdRef.current || getRoutedStoredSessionId() || activeSessionIdRef.current)
+      ) {
+        return false
+      }
+
       const visibleText = sanitizeComposerInput(rawText).trim()
 
       const attachments = options?.attachments ?? $composerAttachments.get()
@@ -756,7 +767,7 @@ export function usePromptActions({
 
       return await submitPromptText(rawText, options)
     },
-    [copy, executeSlashCommand, submitPromptText]
+    [activeSessionIdRef, copy, executeSlashCommand, getRoutedStoredSessionId, selectedStoredSessionIdRef, submitPromptText]
   )
 
   const transcribeVoiceAudio = useCallback(
@@ -797,7 +808,7 @@ export function usePromptActions({
 
       const currentState = () => updateSessionState(sessionId, state => state, storedSessionId)
       // Stop goes to the owner the turn was submitted to, never the ambient gateway.
-      const stopRequest = captureSubmissionDestination(storedSessionId ?? sessionId, requestGateway).requestGateway
+      const { owner, requestGateway: stopRequest } = captureSubmissionDestination(storedSessionId ?? sessionId, requestGateway)
       // Read the live cache before Stop clears it; journal presence alone never identifies this turn.
       const liveState = currentState()
 
@@ -827,6 +838,7 @@ export function usePromptActions({
               ...executionControl
             }),
           {
+            owner,
             requestGateway: stopRequest,
             onRecovered: recoveredId => {
               updateSessionState(recoveredId, state => state, storedSessionId)

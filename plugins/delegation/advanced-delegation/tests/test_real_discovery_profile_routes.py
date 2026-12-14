@@ -15,7 +15,7 @@ import pytest
 
 pytest.importorskip("agent.delegation_provider", reason="Hermes core without pluggable delegation providers")
 
-import hermes_yaml as yaml
+from hermes_cli.config_backend import write_config_document
 
 PLUGIN = "advanced-delegation"
 PROFILES = [
@@ -27,11 +27,11 @@ PROFILES = [
 def _write_profile(home, *, model, key):
     # A hosted endpoint, so the key must come from the profile's own .env, never the launch env.
     home.mkdir(parents=True, exist_ok=True)
-    (home / "config.yaml").write_text(yaml.safe_dump({
+    write_config_document(home / "config.yaml", {
         "model": {"provider": "custom", "base_url": f"https://{model}.invalid/v1", "default": model,
                   "key_env": "PROFILE_KEY"},
         "agent": {"reasoning_effort": "low"},
-    }), encoding="utf-8")
+    })
     (home / ".env").write_text(f"PROFILE_KEY={key}\n", encoding="utf-8")
 
 
@@ -44,8 +44,8 @@ def _load(tmp_path, monkeypatch, plugin_root, delegation):
     _write_profile(launch / "profiles" / "coder", model="coder-model", key="coder-key")
     shutil.copytree(plugin_root, launch / "plugins" / PLUGIN,
                     ignore=shutil.ignore_patterns("tests", "__pycache__", ".pytest_cache"))
-    (launch / "config.yaml").write_text(yaml.safe_dump({
-        "plugins": {"enabled": [PLUGIN]}, "delegation": delegation}), encoding="utf-8")
+    write_config_document(launch / "config.yaml", {
+        "plugins": {"enabled": [PLUGIN]}, "delegation": delegation})
     monkeypatch.setenv("PROFILE_KEY", "launch-key")  # the launch profile's secret, as after a dotenv load
     empty_bundled = tmp_path / "bundled"
     empty_bundled.mkdir()

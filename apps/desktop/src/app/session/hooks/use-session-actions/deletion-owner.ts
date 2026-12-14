@@ -4,6 +4,7 @@ import { clearLatestSessionMessagesPrefetch } from '@/api/sessions'
 import type { ClientSessionState } from '@/app/types'
 import { purgeInFlightTurnJournals } from '@/lib/inflight-turn-journal'
 import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
+import { draftStorageKey } from '@/store/composer-draft-owner'
 import { clearQueuedPrompts } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
 import { clearSessionGoal } from '@/store/goals'
@@ -180,6 +181,7 @@ function ownerScopedDeletion(
   runtimeIdsForStoredId: (id: string) => Array<string | null | undefined>
 ): SessionDeletion {
   const rowsAtStart = ownerRows()
+  const queueConnection = $connection.get()?.connectionId
   const tilesAtStart = $sessionTiles.get()
   const conflicts = (candidate: SessionOwnerScope) => Boolean(candidate && !sameSessionOwner(owner, candidate))
 
@@ -317,12 +319,12 @@ function ownerScopedDeletion(
     purgeInFlightTurnJournals([...cleanupIds, ...cleanupRuntimeIds])
 
     for (const id of cleanupIds) {
-      clearQueuedPrompts(id)
+      clearQueuedPrompts(id, { target: draftStorageKey(id, owner, queueConnection) })
       prunePreviewTabsForSession(id)
     }
 
     for (const id of cleanupRuntimeIds) {
-      clearQueuedPrompts(id)
+      clearQueuedPrompts(id, { target: draftStorageKey(id, owner, queueConnection) })
       clearSessionControl(id)
     }
 
@@ -362,7 +364,9 @@ function ownerScopedDeletion(
 
 /** Main's delete: the list shows one profile, so a stored id names one session and every
  *  id-keyed cache for it goes. */
-function idScopedDeletion(profile: string | undefined, listed: ListedSession): SessionDeletion {
+function idScopedDeletion(owner: SessionOwnerScope, profile: string | undefined, listed: ListedSession): SessionDeletion {
+  const queueConnection = $connection.get()?.connectionId
+  const queueProfile = owner ?? profile ?? $activeGatewayProfile.get()
   const removeRows = (storedSessionId: string, removed: SessionInfo | undefined): SessionRemoval => {
     const previousPinned = $pinnedSessionIds.get()
     const previousArchived = $archivedSessions.get()
@@ -409,7 +413,7 @@ function idScopedDeletion(profile: string | undefined, listed: ListedSession): S
     // Only after the RPC lands — the optimistic eviction above can roll
     // back, and a rolled-back row must keep its watermark/marker.
     forgetSessionUnread(removedIds, profile)
-    clearQueuedPrompts(storedSessionId)
+    clearQueuedPrompts(storedSessionId, { target: draftStorageKey(storedSessionId, queueProfile, queueConnection) })
     // The journaled in-flight tail holds this session's prompt and tool
     // calls in localStorage; a deleted session must not leave that copy
     // behind to age out on its own. Purge after the RPC lands (same
@@ -427,7 +431,7 @@ function idScopedDeletion(profile: string | undefined, listed: ListedSession): S
     }
 
     if (closingRuntimeId) {
-      clearQueuedPrompts(closingRuntimeId)
+      clearQueuedPrompts(closingRuntimeId, { target: draftStorageKey(closingRuntimeId, queueProfile, queueConnection) })
       clearSessionControl(closingRuntimeId)
     }
 
@@ -468,7 +472,7 @@ const idScopedPolicy: SessionDeletionPolicy = {
     explicit ?? listed ?? $archivedSessions.get().find(session => sessionMatchesStoredId(session, storedId)),
   route: (removed, profile) =>
     removed?.connection_id ? { connectionId: removed.connection_id, profile: removed.profile || 'default' } : profile,
-  owner: (_owner, profile, listed) => idScopedDeletion(profile, listed),
+  owner: idScopedDeletion,
   captureDraft: () => () => true
 }
 

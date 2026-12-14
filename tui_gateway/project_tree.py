@@ -358,6 +358,7 @@ class _FolderIndex:
 
     def __init__(self, projects: list[dict]) -> None:
         self._by_path: dict[str, tuple[dict, int]] = {}
+        self._matches: dict[str, tuple[Optional[dict], int]] = {}
         for project in projects:
             for folder in project.get("folders") or []:
                 segs = _comparison_segments(folder.get("path") or "")
@@ -367,6 +368,13 @@ class _FolderIndex:
 
     def match(self, target: str) -> tuple[Optional[dict], int]:
         """Owning project for ``target`` by longest ancestor folder, + its depth."""
+        if not self._by_path:
+            return None, -1
+        if target not in self._matches:
+            self._matches[target] = self._match(target)
+        return self._matches[target]
+
+    def _match(self, target: str) -> tuple[Optional[dict], int]:
         segs = _comparison_segments(target or "")
         for end in range(len(segs), 0, -1):
             hit = self._by_path.get("/".join(segs[:end]))

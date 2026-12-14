@@ -7,7 +7,9 @@ import type {
   ProfilesResponse
 } from '@/types/hermes'
 
-import { $apiRequestScope, capabilityScoped, hermesApi, type ProfileScope, STARTUP_REQUEST_TIMEOUT_MS } from './client'
+import { PROFILE_EXPORT_TIMEOUT_MS } from '../../../shared/src/desktop-wait-budgets'
+
+import { $apiRequestScope, capabilityScoped, hermesApi, hermesApiAs, type ProfileScope, STARTUP_REQUEST_TIMEOUT_MS } from './client'
 
 export function getProfiles(scope?: ProfileScope): Promise<ProfilesResponse> {
   return hermesApi<ProfilesResponse>({
@@ -130,13 +132,15 @@ export function getProfileSetupCommand(name: string): Promise<ProfileSetupComman
  *  interface overlay) into the archive alongside the profile's own artifacts. */
 export function exportProfileArchive(
   name: string,
-  opts: { extraFiles?: Record<string, string>; output?: string } = {}
+  opts: { connectionId?: null | string; extraFiles?: Record<string, string>; output?: string } = {}
 ): Promise<{ archive: string; ok: boolean }> {
-  return hermesApi<{ archive: string; ok: boolean }>({
+  const { connectionId = $apiRequestScope.get().connectionId } = opts
+
+  return hermesApiAs<{ archive: string; ok: boolean }>({ connectionId, profile: name }, {
     path: `/api/profiles/${encodeURIComponent(name)}/export`,
     method: 'POST',
     body: { extra_files: opts.extraFiles ?? {}, output: opts.output ?? '' },
-    timeoutMs: STARTUP_REQUEST_TIMEOUT_MS
+    timeoutMs: PROFILE_EXPORT_TIMEOUT_MS
   })
 }
 

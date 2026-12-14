@@ -8,7 +8,7 @@ import type {
   GatewayFileSaveDeps,
   GatewayFileSaveResult
 } from './gateway-file-download'
-import { destroyStalledBody, finalizeGatewayDownload, type StallWatchableBody } from './gateway-file-download'
+import { destroyStalledBody, downloadRequest, finalizeGatewayDownload, type StallWatchableBody } from './gateway-file-download'
 import { DEFAULT_FETCH_TIMEOUT_MS, resolveTimeoutMs } from './hardening'
 
 export interface GatewayDownloadOptions {
@@ -50,15 +50,16 @@ export function downloadViaTokenToFile(
   return new Promise((resolve: (result: GatewayFileSaveResult) => void, reject: (error: Error) => void): void => {
     const parsed: URL = downloadUrl(url)
     const client: typeof http | typeof https = parsed.protocol === 'https:' ? https : http
-    const timeoutMs: number = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+    const { body, headers, method, timeoutMs } = downloadRequest(context, resolveTimeoutMs(options.timeoutMs))
 
     const request: http.ClientRequest = client.request(
       parsed,
       {
         agent: downloadAgentFor(parsed.protocol),
-        method: 'GET',
+        method,
         headers: {
           ...options.remoteHeaders,
+          ...headers,
           ...(options.bearer
             ? { Authorization: `Bearer ${options.bearer}` }
             : { 'X-Hermes-Session-Token': token ?? '' })
@@ -93,7 +94,7 @@ export function downloadViaTokenToFile(
     request.setTimeout(timeoutMs, (): void => {
       request.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
     })
-    request.end()
+    request.end(body)
   })
 }
 
@@ -102,11 +103,12 @@ export interface GatewayOauthDownloadRequest {
   on(event: 'error', listener: (error: Error) => void): void
   on(event: 'redirect', listener: (statusCode: number, method: string, redirectUrl: string) => void): void
   abort(): void
-  end(): void
+  end(body?: string): void
 }
 
 export interface GatewayOauthRequestOptions<S> {
-  method: 'GET'
+  method: 'GET' | 'POST'
+  headers?: Record<string, string>
   url: string
   session: S
   useSessionCookies: true
@@ -132,10 +134,11 @@ export function downloadViaOauthSessionToFile<S>(
     }
 
     downloadUrl(url)
-    const timeoutMs: number = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+    const { body, headers, method, timeoutMs } = downloadRequest(context, resolveTimeoutMs(options.timeoutMs))
 
     const request: GatewayOauthDownloadRequest = deps.request({
-      method: 'GET',
+      method,
+      ...(headers && { headers: { ...options.remoteHeaders, ...headers } }),
       url,
       session,
       useSessionCookies: true,
@@ -143,6 +146,7 @@ export function downloadViaOauthSessionToFile<S>(
     })
 
     let settled: boolean = false
+    let archive: GatewayDownloadResponse | undefined
 
     const timer: ReturnType<typeof setTimeout> = setTimeout((): void => {
       if (settled) {
@@ -161,6 +165,7 @@ export function downloadViaOauthSessionToFile<S>(
 
       settled = true
       clearTimeout(timer)
+      if (context.profileArchive) { archive = response }
 
       // Electron net's IncomingMessage is a Readable: bound a stalled body the same way.
       if (typeof (response as Partial<StallWatchableBody>).destroy === 'function') {
@@ -190,6 +195,8 @@ export function downloadViaOauthSessionToFile<S>(
     })
     request.on('error', (error: Error): void => {
       if (settled) {
+        // Once headers have arrived the stream, not the request, owns cleanup.
+        archive?.destroy?.(error)
         return
       }
 
@@ -197,6 +204,6 @@ export function downloadViaOauthSessionToFile<S>(
       clearTimeout(timer)
       reject(error)
     })
-    request.end()
+    request.end(body)
   })
 }

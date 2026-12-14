@@ -27,6 +27,7 @@ import {
 
 import {
   buildNewSessionTileCreate,
+  claimPendingProjectForTile,
   createNewSessionTile,
   preparePendingProjectForCreate,
   settlePendingProjectAfterCreate
@@ -48,7 +49,7 @@ describe('tab create project cleanup', () => {
     const project = createPortalProject(owner, 'A')!.project
     armPortalProjectNewChat(owner, project.id, [], null, { backend: true })
 
-    return preparePendingProjectForCreate(null, 'default')
+    return claimPendingProjectForTile(null, 'default', null)
   }
 
   it('disarms the armed project when the tab create fails', async () => {
@@ -62,12 +63,17 @@ describe('tab create project cleanup', () => {
   })
 
   it('disarms the armed project when building the tab’s create params fails', async () => {
-    armProject()
+    const pendingProject = armProject()
     vi.mocked(desktopSessionCreateParams).mockRejectedValueOnce(new Error('params failed'))
 
-    await expect(buildNewSessionTileCreate('', null, 'default', { claimPendingProject: true }, null, 'sessions')).rejects.toThrow(
-      'params failed'
-    )
+    await expect(
+      buildNewSessionTileCreate('', null, 'default', {
+        explicitCwd: false,
+        legacyProfileIntent: false,
+        pendingProject,
+        workspaceMode: 'sessions'
+      })
+    ).rejects.toThrow('params failed')
     expect($pendingPortalProjectForNewChat.get()).toBeNull()
   })
 
@@ -82,6 +88,23 @@ describe('tab create project cleanup', () => {
 })
 
 describe('settling a chat created from a project new chat', () => {
+  it('files a claimed tab locally when an older gateway drops the project field, leaving a later click alone', async () => {
+    const project = createPortalProject(owner, 'A')!.project
+    armPortalProjectNewChat(owner, project.id, [], null, { backend: true })
+    const pending = claimPendingProjectForTile(null, owner.profile, null)
+    expect($pendingPortalProjectForNewChat.get()).toBeNull()
+    armPortalProjectNewChat(owner, 'next', [], null)
+    const send = vi.fn()
+      .mockRejectedValueOnce(new Error('invalid params for session.create: project_id: unknown field'))
+      .mockResolvedValueOnce({ session_id: 'runtime', stored_session_id: 'stored' })
+    await createNewSessionTile(null, { project_id: pending?.requestedProjectId, request_id: 'same' }, send, pending)
+    expect(send.mock.calls[0][1]).toEqual({ project_id: project.id, request_id: 'same' })
+    expect(send.mock.calls[1][1]).toEqual({ request_id: 'same' })
+    settlePendingProjectAfterCreate(pending, 'stored')
+    expect(agentPortalProjectsFor($portalAgentProjects.get(), owner).sessionProject.stored).toBe(project.id)
+    expect($pendingPortalProjectForNewChat.get()?.projectId).toBe('next')
+  })
+
   it.each([
     ['sent with its project id', true],
     ['filed locally once it lands', false]

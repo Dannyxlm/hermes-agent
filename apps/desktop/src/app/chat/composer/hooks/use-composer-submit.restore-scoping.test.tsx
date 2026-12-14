@@ -8,6 +8,7 @@ import { NEW_CHAT_ROUTE, routeSessionId, sessionRoute } from '@/app/routes'
 import { usePromptActions } from '@/app/session/hooks/use-prompt-actions'
 import { useSessionActions } from '@/app/session/hooks/use-session-actions'
 import { useSessionStateCache } from '@/app/session/hooks/use-session-state-cache'
+import { registry } from '@/contrib/registry'
 import {
   announceNewSessionDraftKey,
   clearSessionDraft,
@@ -16,6 +17,9 @@ import {
   stashSessionDraft,
   takeSessionDraft
 } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
+import { readDraftRetry } from '@/store/composer-draft-retry'
+import { interruptedSendScopes } from '@/store/composer-outbox'
 import { requestGatewayForAgent, requestGatewayForProfile } from '@/store/gateway'
 import { $newChatRoute } from '@/store/profile'
 import {
@@ -31,12 +35,16 @@ import {
   setYoloActive
 } from '@/store/session'
 import { $sessionStates, _resetSessionOwnerHoldsForTests } from '@/store/session-states'
+import { deferred } from '@/test/deferred'
+import { pageStorageKeys } from '@/test/page-storage'
 
-import { composerPlainText } from '../rich-editor'
+import { COMPOSER_AREAS } from '../contrib'
+import { composerPlainText, RICH_INPUT_SLOT } from '../rich-editor'
 import type { ChatBarProps } from '../types'
 
 import { useComposerDraft } from './use-composer-draft'
 import { useComposerSubmit } from './use-composer-submit'
+import { useMiddlewareSubmit } from './use-middleware-submit'
 
 // Substitute the assistant-ui adapter and transport, not the draft DOM,
 // subscription, persistence, creation, submit actions, cache or dispatcher.
@@ -96,6 +104,7 @@ const busyRef = { current: false }
 const getRouteToken = () => `${route ? sessionRoute(route) : NEW_CHAT_ROUTE}::`
 
 interface HarnessProps {
+  middleware?: boolean
   pendingScope?: string
   suspend?: Promise<void>
   onSubmit?: ChatBarProps['onSubmit']
@@ -109,7 +118,7 @@ function PendingNavigation({ suspend }: Pick<HarnessProps, 'suspend'>) {
   return null
 }
 
-function Harness({ pendingScope, suspend, onSubmit }: HarnessProps) {
+function Harness({ middleware, pendingScope, suspend, onSubmit }: HarnessProps) {
   const active = useStore($activeSessionId)
   const selected = useStore($selectedStoredSessionId)
   const attachments = useStore(mainComposerScope.$attachments)
@@ -178,6 +187,7 @@ function Harness({ pendingScope, suspend, onSubmit }: HarnessProps) {
     sessionId: active
   })
 
+  const prepared = useMiddlewareSubmit(actions.submitText)
   const submit = useComposerSubmit({
     ...draft,
     activeQueueSessionKey,
@@ -190,7 +200,7 @@ function Harness({ pendingScope, suspend, onSubmit }: HarnessProps) {
     onCancel: () => {},
     onSteer: actions.redirectPrompt,
     onSteerHidden: actions.injectHiddenPrompt,
-    onSubmit: onSubmit ?? actions.submitText,
+    onSubmit: onSubmit ?? (middleware ? prepared.onSubmit : actions.submitText),
     queueCurrentDraft: () => false,
     queueEdit: null,
     queuedPrompts: [],
@@ -204,7 +214,7 @@ function Harness({ pendingScope, suspend, onSubmit }: HarnessProps) {
 
   return (
     <>
-      <div contentEditable data-testid="editor" ref={draft.editorRef} />
+      <div contentEditable data-slot={RICH_INPUT_SLOT} data-testid="editor" ref={draft.editorRef} />
       <PendingNavigation suspend={suspend} />
     </>
   )
@@ -260,6 +270,8 @@ function seed(props: HarnessProps = {}, initial: 'B' | null = 'B') {
 
 const editorText = () => composerPlainText(handles.draft.editorRef.current!).trim()
 const flushDraft = () => act(() => window.dispatchEvent(new Event('pagehide')))
+const firstOwner = { connectionId: 'connection-first-send', profile: 'default' }
+const firstStored = draftStorageKey('stored-B', firstOwner)
 
 afterEach(() => {
   cleanup()
@@ -269,6 +281,7 @@ afterEach(() => {
   mainComposerScope.clear()
   clearSessionDraft('stored-A')
   clearSessionDraft('stored-B')
+  clearSessionDraft(firstStored)
   clearSessionDraft(null)
   _resetSessionOwnerHintsForTests({ storage: true })
   _resetSessionOwnerHoldsForTests()
@@ -417,7 +430,7 @@ it.each([
     const attachment = { id: 'url-first', kind: 'url' as const, label: 'first reference' }
     stashSessionDraft(null, 'my first question', [attachment])
     stashSessionDraft('stored-A', 'A’s own draft', [])
-    $newChatRoute.set({ connectionId: 'connection-first-send', profile: 'default' })
+    $newChatRoute.set(firstOwner)
     setYoloActive(beforeCreateReturns)
 
     let rejectRequest!: (error: Error) => void
@@ -439,7 +452,7 @@ it.each([
     act(() => handles.submit.submitDraft())
     await waitFor(() => expect(rejectRequest).toBeTypeOf('function'))
     expect(route).toBe('stored-B')
-    expect(handles.draft.draftScopeRef.current).toBe('stored-B')
+    expect(handles.draft.draftScopeRef.current).toBe(firstStored)
     expect(editorText()).toBe('')
     expect(mainComposerScope.$attachments.get()).toEqual([])
     expect(vi.mocked(requestGatewayForAgent).mock.calls.map(([, , method]) => method)).toEqual([
@@ -462,8 +475,9 @@ it.each([
     )
     expect(mainComposerScope.$attachments.get()).toEqual(destination === 'B' ? [attachment] : [])
     flushDraft()
-    expect(takeSessionDraft('stored-B').text.trim()).toBe('my first question')
-    expect(takeSessionDraft('stored-B').attachments).toEqual([attachment])
+    expect(takeSessionDraft(firstStored).text.trim()).toBe('my first question')
+    expect(takeSessionDraft(firstStored).attachments).toEqual([attachment])
+    expect(takeSessionDraft('stored-B').text).toBe('')
     expect(takeSessionDraft('stored-A').text.trim()).toBe('A’s own draft')
     expect(takeSessionDraft(null).text.trim()).toBe(destination === 'B' ? '' : 'another fresh draft')
     act(() => navigate('B'))
@@ -509,6 +523,192 @@ it('does not treat arbitrary navigation during a real create as assignment of th
   act(() => navigate(null))
   expect(editorText()).toBe('unsent first question')
 })
+
+it('journals an unbound tile separately from main, moving only its held intent when create succeeds', async () => {
+  const tile = '__new__:tile:held'
+  let release!: (accepted: boolean) => void
+  let options: Parameters<ChatBarProps['onSubmit']>[1]
+  let sent = ''
+  const onSubmit: ChatBarProps['onSubmit'] = async (text, submission) => {
+    sent = text
+    options = submission
+
+    return new Promise<boolean>(resolve => { release = resolve })
+  }
+
+  stashSessionDraft(null, 'untouched main', [])
+  stashSessionDraft(tile, 'held first turn', [])
+  const rendered = seed({ pendingScope: tile, onSubmit }, null)
+  expect(editorText()).toBe('held first turn')
+  act(() => handles.submit.submitDraft())
+
+  const journal = () => pageStorageKeys()
+    .filter(key => key.startsWith('hermes:composer-outbox:v1:'))
+    .map(key => JSON.parse(window.localStorage.getItem(key)!))
+
+  const id = options?.submission_id
+  expect(id).toBeTruthy()
+  expect(options?.composerScope).toBe(tile)
+  expect(sent.trim()).toBe('held first turn')
+  expect(journal()).toMatchObject([{ scope: tile, retry: { id, text: sent } }])
+
+  act(() => options?.onComposerScopeAssigned?.('stored-B'))
+  expect(journal()).toMatchObject([{ scope: 'stored-B', retry: { id } }])
+  rendered.rerender(view({ pendingScope: 'stored-B', onSubmit }))
+  await act(async () => release(false))
+  expect(editorText()).toBe('held first turn')
+  expect(readDraftRetry('stored-B')?.id).toBe(id)
+  expect(takeSessionDraft(tile).text).toBe('')
+  expect(takeSessionDraft(null).text).toBe('untouched main')
+  expect(journal()).toHaveLength(0)
+})
+
+it.each(['text', 'identical text', 'attachment'])('a late first-send refusal preserves newer %s and keeps the old intent recoverable', async kind => {
+  const tile = '__new__:tile:late'
+  let release!: (accepted: boolean) => void
+  let options: Parameters<ChatBarProps['onSubmit']>[1]
+  const onSubmit = vi.fn<ChatBarProps['onSubmit']>(async (_text, submission) => {
+    options = submission
+
+    return new Promise<boolean>(resolve => { release = resolve })
+  })
+
+  stashSessionDraft(tile, 'first question', [])
+  const rendered = seed({ pendingScope: tile, onSubmit }, null)
+  act(() => handles.submit.submitDraft())
+  act(() => options?.onComposerScopeAssigned?.('stored-B'))
+  rendered.rerender(view({ pendingScope: 'stored-B', onSubmit }))
+
+  const next = kind === 'text' ? 'another question' : kind === 'identical text' ? 'first question' : ''
+  const files = kind === 'attachment' ? [{ id: 'url:next', kind: 'url' as const, label: 'next' }] : []
+  act(() => handles.draft.loadIntoComposer(next, files))
+  await act(async () => release(false))
+
+  expect(editorText()).toBe(next)
+  expect(mainComposerScope.$attachments.get()).toEqual(files)
+  expect(takeSessionDraft('stored-B').text.trim()).toBe(next)
+  expect(takeSessionDraft('stored-B').attachments).toEqual(files)
+  expect(readDraftRetry('stored-B')).toBeUndefined()
+  expect(interruptedSendScopes()).toEqual(['stored-B'])
+  const entry = pageStorageKeys().find(key => key.startsWith('hermes:composer-outbox:v1:'))!
+  expect(JSON.parse(window.localStorage.getItem(entry)!)).toMatchObject({
+    retry: { id: options?.submission_id, text: expect.stringContaining('first question') }
+  })
+  expect(takeSessionDraft(null).text).toBe('')
+  expect(onSubmit).toHaveBeenCalledTimes(1)
+})
+
+it('keeps a refused attachment-only first turn behind newer typing, then offers the original chip and retry ID once', async () => {
+  const tile = '__new__:tile:refused-image'
+  const image = {
+    kind: 'image' as const, id: 'image', occurrenceId: 'one-paste', label: 'photo', previewUrl: 'blob:photo',
+    stagedUpload: { install_id: 'install', path: 'temporary-stage', profile_home: 'profile' }
+  }
+  let release!: (accepted: boolean) => void
+  const onSubmit = vi.fn<ChatBarProps['onSubmit']>()
+    .mockImplementationOnce(() => new Promise<boolean>(resolve => { release = resolve }))
+    .mockResolvedValue(true)
+  stashSessionDraft(tile, '', [image])
+  const rendered = seed({ pendingScope: tile, onSubmit }, null)
+  act(() => handles.submit.submitDraft())
+  const id = onSubmit.mock.calls[0][1]?.submission_id
+  expect(id).toBeTruthy()
+  act(() => handles.draft.loadIntoComposer('newer words', []))
+  await act(async () => release(false))
+  expect(editorText()).toBe('newer words')
+  expect(mainComposerScope.$attachments.get()).toEqual([])
+  expect(interruptedSendScopes()).toEqual([tile])
+  const key = pageStorageKeys().find(id => id.startsWith('hermes:composer-outbox:v1:'))!
+  expect(localStorage.getItem(key)).not.toContain('temporary-stage')
+  expect(localStorage.getItem(key)).not.toContain('blob:photo')
+
+  act(() => handles.draft.clearDraft())
+  rendered.rerender(view({ pendingScope: 'stored-A', onSubmit }))
+  rendered.rerender(view({ pendingScope: tile, onSubmit }))
+  await waitFor(() => expect(mainComposerScope.$attachments.get()).toEqual([image]))
+  expect(readDraftRetry(tile)).toMatchObject({ id, attachmentIds: [image.occurrenceId] })
+  expect(interruptedSendScopes()).toEqual([])
+  expect(onSubmit).toHaveBeenCalledOnce()
+  await act(async () => handles.submit.submitDraft())
+  expect(onSubmit.mock.calls[1][1]).toMatchObject({ attachments: [image], submission_id: id })
+  expect(interruptedSendScopes()).toEqual([])
+})
+
+it.each(['stored', 'owner', 'fresh', 'unchanged', 'second Enter'])(
+  'keeps a main first send on its original draft through a held mention (%s)',
+  async change => {
+    const gate = deferred<void>()
+    const remove = registry.register({
+      id: 'held-primary-mention',
+      area: COMPOSER_AREAS.middleware,
+      data: {
+        handler: async (draft: { text: string }) => {
+          if (draft.text.startsWith('@')) {
+            await gate.promise
+          }
+
+          return draft
+        }
+      }
+    })
+    const key = rotateFreshDraftKey()
+    const text = '@work original question'
+    const chip = { id: 'url-first', kind: 'url' as const, label: 'first reference' }
+    try {
+      stashSessionDraft(key, text, [chip])
+      stashSessionDraft('stored-A', 'A’s own draft', [])
+      $newChatRoute.set(firstOwner)
+      vi.mocked(requestGatewayForProfile).mockResolvedValue({ status: 'streaming' })
+      vi.mocked(requestGatewayForAgent).mockImplementation(async (_connection, _profile, method) =>
+        method === 'session.create'
+          ? { session_id: 'rt-B', stored_session_id: 'stored-B', info: {} }
+          : { status: 'streaming' }
+      )
+      const rendered = seed({ middleware: true, pendingScope: key }, null)
+      act(() => handles.submit.submitDraft())
+      const record = pageStorageKeys().find(k => k.startsWith('hermes:composer-outbox:v1:'))!
+      const id = JSON.parse(localStorage.getItem(record)!).retry.id
+      if (change === 'stored') {
+        act(() => navigate('A'))
+        rendered.rerender(view({ middleware: true }))
+      } else if (change === 'owner') {
+        $newChatRoute.set({ ...firstOwner, connectionId: 'other' })
+      } else if (change === 'fresh') {
+        const next = rotateFreshDraftKey()
+        stashSessionDraft(next, 'other draft', [])
+        rendered.rerender(view({ middleware: true, pendingScope: next }))
+      } else if (change === 'second Enter') {
+        act(() => handles.draft.loadIntoComposer('next question', []))
+        await act(async () => { handles.submit.submitDraft() })
+        expect.soft(requestGatewayForAgent).not.toHaveBeenCalled()
+        expect.soft(editorText()).toBe('next question')
+      }
+      await act(async () => gate.resolve())
+      if (change === 'unchanged' || change === 'second Enter') {
+        await waitFor(() => expect(requestGatewayForAgent).toHaveBeenCalledTimes(2))
+        expect(vi.mocked(requestGatewayForAgent).mock.calls.map(([host, , method]) => [host, method])).toEqual([
+          [firstOwner.connectionId, 'session.create'],
+          [firstOwner.connectionId, 'prompt.submit']
+        ])
+        expect(vi.mocked(requestGatewayForAgent).mock.calls[1][3]).toMatchObject({ submission_id: id, text })
+        if (change === 'second Enter') {
+          expect(editorText()).toBe('next question')
+        }
+        return
+      }
+
+      expect(requestGatewayForProfile).not.toHaveBeenCalled()
+      expect(requestGatewayForAgent).not.toHaveBeenCalled()
+      expect(editorText()).toBe(change === 'stored' ? 'A’s own draft' : change === 'fresh' ? 'other draft' : text)
+      expect(takeSessionDraft(key)).toMatchObject({ text, attachments: [chip] })
+      expect(readDraftRetry(key)?.id).toBe(id)
+      expect(localStorage.getItem(record)).toBeNull()
+    } finally {
+      remove()
+      clearSessionDraft(key)
+    }
+  }
+)
 
 it('sends the first prompt of a chat keyed by its per-lifecycle fresh-draft scope', async () => {
   // The composer keys an unsaved chat by `__new__:<uuid>` (composer/index.tsx

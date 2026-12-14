@@ -18,6 +18,7 @@ const activeGatewayConnectionId = vi.fn<() => null | string>(() => null)
 vi.mock('@/store/gateway', () => ({
   $gateway: atom<unknown>({ id: 'live-socket' }),
   activeGatewayConnectionId,
+  isActivePrimary: () => true,
   activeGatewayProfileKey: () => ensureGatewayForProfile.mock.lastCall?.[0] ?? $activeGatewayProfile.get(),
   ensureGatewayForAgent,
   ensureGatewayForProfile,

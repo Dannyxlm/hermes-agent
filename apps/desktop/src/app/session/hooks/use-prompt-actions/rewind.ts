@@ -38,6 +38,7 @@ import {
   isSessionBusyError,
   isSessionNotFoundError,
   isVisibleUserMessage,
+  promptSubmitFailure,
   readImageForRemoteAttach,
   visibleUserIndexAtOrdinal,
   visibleUserMessageIndices,
@@ -594,7 +595,7 @@ export async function runRewindSubmit(
           continue
         }
 
-        throw error
+        throw promptSubmitFailure(error)
       }
     }
   }

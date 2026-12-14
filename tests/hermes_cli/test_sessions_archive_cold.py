@@ -165,7 +165,7 @@ def test_cold_archive_export_and_compaction_zero_data_loss(tmp_path):
         # Retained active user chat with legacy duplicated reasoning & DeepSeek sentinel
         create_session(db, "user-1", source="cli")
         m_dup = append_message(db, "user-1", "assistant", "u reply", reasoning="legacy-same", reasoning_content="legacy-same")
-        m_sent = append_message(db, "user-1", "assistant", "u sentinel", reasoning=None, reasoning_content="")
+        append_message(db, "user-1", "assistant", "u sentinel", reasoning=None, reasoning_content="")
         # Simulate pre-dedup legacy row
         db._conn.execute(
             "UPDATE messages SET reasoning = 'legacy-same', reasoning_content = 'legacy-same', display_metadata = NULL WHERE id = ?",

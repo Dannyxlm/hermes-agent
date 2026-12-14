@@ -77,6 +77,24 @@ afterEach(() => {
 })
 
 describe('ensureGatewayProfile — switch failure surfaces instead of silent fallback (#81094)', () => {
+  it('does not publish a slow shared descriptor after the primary moves', async () => {
+    const primary = new HermesGateway()
+    await primary.connect('wss://default.invalid/ws')
+    setPrimaryGateway(primary)
+    setPrimaryGatewayConnectionId('first', 'remote')
+    $activeGatewayProfile.set('default')
+    const descriptor = { ...descriptorFor('venture'), connectionId: 'first', sharedPrimary: true }
+    const delayed = Promise.withResolvers<typeof descriptor>()
+    const getConnection = vi.fn(async () => descriptor).mockReturnValueOnce(delayed.promise)
+    installDesktop({ getConnection })
+    const switching = ensureGatewayProfile('venture')
+    await vi.waitFor(() => expect(getConnection).toHaveBeenCalledTimes(2))
+    setPrimaryGatewayConnectionId('second', 'remote')
+    delayed.resolve(descriptor)
+    await expect(switching).rejects.toThrow(/primary gateway/i)
+    expect($activeGatewayProfile.get()).toBe('default')
+  })
+
   it('rejects when the target backend cannot be dialed, instead of resolving silently', async () => {
     const getConnection = vi.fn(async ({ profile }: { profile: string }) => descriptorFor(profile))
     installDesktop({ getConnection })

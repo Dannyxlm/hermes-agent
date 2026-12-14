@@ -40,6 +40,7 @@ import {
   sessionTileOwnerRoute
 } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
+import { sameSessionOwner } from '@/store/session-tile-identity'
 import { flushStreamDeltas } from '@/store/stream-delta-flush'
 import { clearSessionTodos } from '@/store/todos'
 import type { SessionInfo } from '@/types/hermes'
@@ -82,6 +83,7 @@ import {
 import { upsertOptimisticSession } from '../session/hooks/use-session-actions/utils'
 
 import type { ComposerScope } from './composer/scope'
+import { awaitPendingSessionTile, type PendingSessionTile } from './pending-session-tile'
 
 /**
  * List a tile's session in the sidebar/tab strip on its first send.
@@ -140,14 +142,29 @@ export function listTileSessionRow(deps: {
   return true
 }
 
+function tilePromptPreview(text: string, attachments: ComposerAttachment[], options?: SubmitTextOptions) {
+  if (options?.displayKind === 'hidden' || isSlashCommandText(text)) {
+    return ''
+  }
+
+  return [options?.displayText ?? text, ...attachments.map(a => a.label)].filter(Boolean).join('\n')
+}
+
 interface SessionTileActionsArgs {
+  draft?: PendingSessionTile
   requestGateway: GatewayRequester
   runtimeId: string
   scope: ComposerScope
   storedSessionId: string
 }
 
-export function useSessionTileActions({ requestGateway, runtimeId, scope, storedSessionId }: SessionTileActionsArgs) {
+export function useSessionTileActions({
+  draft,
+  requestGateway,
+  runtimeId,
+  scope,
+  storedSessionId
+}: SessionTileActionsArgs) {
   const { t } = useI18n()
   const copy = t.desktop
 
@@ -158,8 +175,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
   // A tile IS its session (see the comment on the useSubmitPrompt call below)
   // A tile owns one stable stored/runtime pair, so seed the shared ownership
   // cache explicitly rather than relying on the primary route cache.
-  const runtimeIdByStoredSessionIdRef = useRef(new Map([[storedSessionId, runtimeId]]))
-  runtimeIdByStoredSessionIdRef.current.set(storedSessionId, runtimeId)
+  const runtimeIdByStoredSessionIdRef = useRef(new Map<string, string>())
+  if (storedSessionId && runtimeId) {
+    runtimeIdByStoredSessionIdRef.current.set(storedSessionId, runtimeId)
+  }
 
   const bindRecoveredRuntime = useCallback((recoveredId: string) => {
     const storedId = storedIdRef.current
@@ -338,28 +357,66 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       const visibleText = rawText.trim()
       const attachments = options?.attachments ?? scope.attachments.$attachments.get()
 
-      listTileSession(visibleText)
+      const binding = draft
+        ? await awaitPendingSessionTile(draft, tilePromptPreview(visibleText, attachments, options))
+        : null
 
-      if (isSlashCommandText(visibleText)) {
-        if (attachments.length) {
-          notify({
-            kind: 'warning',
-            title: copy.slashCommandIgnoredTitle,
-            message: slashWithAttachmentsRefusal(visibleText, copy)
-          })
-
-          return false
-        }
-
-        triggerHaptic('selection')
-        await sessionTileDelegate()?.executeSlash(visibleText, runtimeIdRef.current)
-
-        return true
+      if (draft && !binding) {
+        return false
       }
 
-      return await submitPromptText(rawText, options)
+      try {
+        if (draft && binding) {
+          const tile = $sessionTiles.get().find(candidate => candidate.draftKey === draft.key)
+          const owner = draft.scope.ownerRoute ?? draft.scope.ownerProfile
+          const liveOwner = tile?.ownerRoute ?? tile?.ownerProfile
+
+          if (
+            tile?.storedSessionId !== binding.storedSessionId ||
+            ((owner || liveOwner) && !sameSessionOwner(owner, liveOwner))
+          ) {
+            return false
+          }
+
+          options?.onComposerScopeAssigned?.(binding.storedSessionId)
+
+          if (tile.runtimeId !== binding.runtimeId) {
+            return false
+          }
+
+          storedIdRef.current = binding.storedSessionId
+          runtimeIdRef.current = binding.runtimeId
+          runtimeIdByStoredSessionIdRef.current.set(binding.storedSessionId, binding.runtimeId)
+          options = { ...options, composerScope: binding.storedSessionId }
+        }
+
+        listTileSession(visibleText)
+
+        if (isSlashCommandText(visibleText)) {
+          if (attachments.length) {
+            notify({
+              kind: 'warning',
+              title: copy.slashCommandIgnoredTitle,
+              message: slashWithAttachmentsRefusal(visibleText, copy)
+            })
+
+            return false
+          }
+
+          triggerHaptic('selection')
+          await sessionTileDelegate()?.executeSlash(visibleText, runtimeIdRef.current)
+
+          return true
+        }
+
+        return await submitPromptText(rawText, options)
+      } finally {
+        if (draft && binding) {
+          draft.$phase.set('bound')
+        }
+      }
     },
-    [copy, listTileSession, scope.attachments.$attachments, submitPromptText]
+    [copy, draft, listTileSession, scope.attachments.$attachments, submitPromptText]
   )
 
   const cancelRun = useCallback(async () => {

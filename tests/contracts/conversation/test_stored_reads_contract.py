@@ -6,10 +6,13 @@ Every case runs each registered backend through public operations only.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from persistence.conversation.lineage import CompressionChild
-from persistence.conversation.messages import ConversationRequest, NewMessage, TranscriptView, Watermark
+from persistence.conversation.messages import (
+    ConversationRequest, HistoryDeltaRequest, HistoryDeltaSnapshot, NewMessage, TranscriptRead, TranscriptView, Watermark,
+)
 from persistence.conversation.sessions import NewSession, SessionLineageKind, SessionOrder, SessionQuery, SessionWindow
 from persistence.core.identity import SessionId
 from session_rules.turns import SUMMARY_PREFIX
@@ -79,6 +82,30 @@ def test_a_snapshot_without_a_write_is_consistent(backend, scope_a):
         assert consistent() is True
 
 
+def test_history_baseline_and_reset_page_the_current_profile(backend, scope_a, scope_b):
+    store, ids = _store(backend, scope_a, "q1", "a1", "q2")
+    request = HistoryDeltaRequest(S, scope_a.hermes_home_key, baseline_limit=2)
+    other = backend.open(scope_b)
+    assert other.messages.read_history_delta(replace(request, profile_home=scope_b.hermes_home_key)) == HistoryDeltaSnapshot(found=False)
+    _store(backend, scope_b, "another profile")
+
+    first = store.messages.read_history_delta(request)
+    assert first.found and first.delta_status is None and first.tip_row_id == ids[-1]
+    assert [(row["id"], row["content"]) for row in first.rows] == [(ids[1], "a1"), (ids[2], "q2")]
+    assert first.has_more and first.next_cursor is not None
+    older = store.messages.read_transcript_page(S, TranscriptRead(
+        view=TranscriptView.DISPLAY, latest=True, include_lineage=True, before_cursor=first.next_cursor))
+    assert [row.id for row in older.rows] == ids[:1] and not older.has_more
+
+    tip = store.messages.append(S, NewMessage(role="assistant", content="a2", timestamp=ts(3)))
+    retry = replace(request, after_row_id=ids[-1], have_cursor=first.history_cursor, force_reset=True)
+    reset = store.messages.read_history_delta(retry)
+    assert reset.delta_status == "reset" and reset.tip_row_id == tip and reset.has_more
+    assert [row["content"] for row in reset.rows] == ["q2", "a2"]
+    metadata = store.messages.read_history_delta(replace(retry, baseline_limit=None, have_cursor=None, force_reset=False))
+    assert (metadata.delta_status, metadata.tip_row_id, metadata.rows, metadata.history_cursor) == ("reset", tip, (), None)
+
+
 # ── the display index ──
 
 def test_a_fresh_segment_has_its_whole_display_index(backend, scope_a):
@@ -114,6 +141,11 @@ def test_a_carried_copy_keeps_its_original_durable_id_and_slot(backend, scope_a)
     summary = NewMessage(role="user", content=f"{SUMMARY_PREFIX}\nthe first turn", timestamp=ts(10))
     carried = [NewMessage(role="user", content="q2", timestamp=ts(2)), NewMessage(role="assistant", content="a2", timestamp=ts(3))]
     store.messages.compact(S, [summary, *carried], watermark=Watermark(last_active=ids[-1]), carried_tail_count=2)
+    request = HistoryDeltaRequest(S, scope_a.hermes_home_key, baseline_limit=10)
+    display = store.messages.read_history_delta(request)
+    active = store.messages.read_history_delta(replace(request, include_compacted=False))
+    assert [row["content"] for row in display.rows][:2] == ["q1", "a1"]
+    assert [row["content"] for row in active.rows] == [summary.content, "q2", "a2"]
     page = store.messages.transcript_segment_page(S, latest=False, after=first.edge, count=5)
     assert _texts(page)[-1] == "a2" and "q2" not in _texts(page)
     assert page.messages[-1].durable_id == ids[3]
@@ -133,6 +165,8 @@ def test_display_generations_read_the_lineage_as_a_resume_shows_it(backend, scop
     assert lineage == (S, child)
     generations = store.messages.display_generations(child, lineage)
     assert [(m.message.role, m.message.content, m.message.row_id) for m in generations] == _display(store, child, lineage=True)
+    baseline = store.messages.read_history_delta(HistoryDeltaRequest(child, scope_a.hermes_home_key, baseline_limit=10))
+    assert [row["content"] for row in baseline.rows] == [m.message.content for m in generations]
     durable = {m.message.content: m.durable_id for m in generations}
     assert (durable["q2"], durable["a2"]) == (ids[2], ids[3])
     assert all(m.position == m.durable_id for m in generations)

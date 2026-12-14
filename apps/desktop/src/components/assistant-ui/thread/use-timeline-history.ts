@@ -1,14 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { sessionHistoryOwner } from '@/app/chat/session-history-owner'
 import { useSessionView } from '@/app/chat/session-view'
 import { sessionCreatedThisRun } from '@/app/session/hooks/use-session-actions/created-this-run'
 import { useStoreSelector } from '@/lib/use-session-slice'
-import { $activeGatewayProfile } from '@/store/profile'
-import { $connection } from '@/store/session'
-import { transcriptTailState } from '@/store/transcript-tail'
 
 import { cachedTimelineIndex, fetchTimelineIndex, type TimelineIndex, timelineIndexKey } from './timeline-index'
+import { useTranscriptWindow } from './transcript-window'
 
 /** A bounded metadata page after paint; more titles load only on explicit demand. */
 export function useTimelineHistory() {
@@ -16,26 +13,16 @@ export function useTimelineHistory() {
   const storedId = useStoreSelector(view.$storedId, id => id)
   const runtimeId = useStoreSelector(view.$runtimeId, id => id)
 
-  const connectionId = useStoreSelector(
-    $connection,
-    connection => connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')
-  )
-
-  const activeProfile = useStoreSelector($activeGatewayProfile, profile => profile)
-
-  const { ownerRoute: owner, ambiguous } = sessionHistoryOwner(storedId, runtimeId)
-
-  const scope = owner
-    ? { connectionId: owner.connectionId, profile: owner.targetProfile || owner.profile }
-    : (transcriptTailState(storedId)?.profile ?? { connectionId, profile: activeProfile })
-
-  const key = timelineIndexKey(storedId ?? '', scope)
+  const { historyScope: scope } = useTranscriptWindow()
+  const key = storedId && scope != null ? timelineIndexKey(storedId, scope) : null
+  const active = useRef({ key, scope })
+  active.current = { key, scope }
   const [index, setIndex] = useState<{ key: string; value: TimelineIndex } | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
 
   const loadMore = useCallback(
     async (beyondRowId?: number) => {
-      if (!storedId || ambiguous) {
+      if (!storedId || !key || active.current.key !== key) {
         return
       }
 
@@ -47,23 +34,25 @@ export function useTimelineHistory() {
       }
 
       try {
-        const value = await fetchTimelineIndex(storedId, scope, beyondRowId)
+        const value = await fetchTimelineIndex(storedId, active.current.scope, beyondRowId)
 
-        if (view.$storedId.get() === storedId && view.$runtimeId.get() === runtimeId) {
+        if (active.current.key === key && view.$storedId.get() === storedId && view.$runtimeId.get() === runtimeId) {
           setIndex({ key, value })
           setFailed(null)
         }
       } catch {
         // Old backends keep the loaded rail and their explicit Show earlier path.
-        setFailed(key)
+        if (active.current.key === key) {
+          setFailed(key)
+        }
       }
       // Owner is represented by key; do not restart on object identity alone.
     },
-    [ambiguous, key, storedId, runtimeId, view]
+    [key, storedId, runtimeId, view]
   )
 
   useEffect(() => {
-    if (!storedId) {
+    if (!key) {
       return
     }
 
@@ -72,9 +61,9 @@ export function useTimelineHistory() {
     }, 200)
 
     return () => window.clearTimeout(timer)
-  }, [loadMore, storedId])
+  }, [loadMore, key])
 
-  const value = index?.key === key ? index.value : cachedTimelineIndex(key)
+  const value = key === null ? undefined : index?.key === key ? index.value : cachedTimelineIndex(key)
 
   // The newest persisted prompt in the live tail — a scalar, so streaming
   // deltas never re-run this. Each new turn moves it once.
@@ -107,5 +96,5 @@ export function useTimelineHistory() {
     void loadMore(newestPromptRowId)
   }, [stale, failed, key, loadMore, newestPromptRowId])
 
-  return { ...value, failed: ambiguous || failed === key, loadMore }
+  return { ...value, failed: !key || failed === key, loadMore }
 }

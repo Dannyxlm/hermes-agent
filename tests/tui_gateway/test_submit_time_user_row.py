@@ -57,14 +57,9 @@ def test_submit_ack_binds_the_written_row_even_if_worker_consumes_staging(monkey
     sid, key = _desktop_session(monkeypatch, db)
     session = server._sessions[sid]
 
-    class InlineThread:
-        def __init__(self, target, **kwargs):
-            self.target = target
+    from tests.tui_gateway.test_tui_gateway_server import _inline_prompt_threads
+    _inline_prompt_threads(monkeypatch)
 
-        def start(self):
-            self.target()
-
-    monkeypatch.setattr(server.threading, "Thread", InlineThread)
     monkeypatch.setattr(server, "_start_agent_build", lambda *args: None)
     monkeypatch.setattr(server, "_restart_completed_failed_agent_build", lambda *args: False)
     monkeypatch.setattr(server, "_run_after_agent_ready", lambda *args, **kwargs: session.pop("_submit_user_row", None))

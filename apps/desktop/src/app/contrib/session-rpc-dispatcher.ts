@@ -36,7 +36,7 @@ import type { MutableRefObject } from 'react'
 import { resolveSessionOwner } from '@/app/session/hooks/use-session-actions/utils'
 import type { ClientSessionState } from '@/app/types'
 import { isSessionGoneForBackgroundPolling } from '@/store/runtime-gone'
-import { knownSessionOwner, ownerLookupSessionRows, requestSessionResume, sessionOwnerAmbiguous } from '@/store/session'
+import { getSessionOwnerHint, knownSessionOwner, ownerLookupSessionRows, requestSessionResume, sessionOwnerAmbiguous } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { assertSessionOwnerResolved, SessionOwnerResolutionError } from '@/store/session-owner-resolution'
 import { requestForSessionProfile, type SessionOwnerScope } from '@/store/session-request-router'
@@ -61,6 +61,12 @@ export interface SessionRpcDispatcherDeps {
 /** The owner the dispatcher routes a session RPC to from what is known now, before any probe.
  *  Read-only, so a caller that must not dial can ask where a request would go. */
 export function sessionRpcOwner(routingSessionId: null | string, paramSessionId?: string): SessionOwnerScope {
+  if (!routingSessionId) { return undefined }
+  const row = knownSessionOwner(ownerLookupSessionRows(), routingSessionId)
+  // Routed creates can receive an ambient, untagged row before the first
+  // refresh. Never let an explicit multiplex sibling displace its target,
+  // or let a single old hint choose among conflicting rows.
+  const hint = typeof row === 'string' ? getSessionOwnerHint(routingSessionId) : undefined
   return resolveSessionRpcOwner({
     // An owner an inbound runtime event already proved for THIS session (#97511):
     // the exact (connectionId, profile) of the socket that delivered its
@@ -71,12 +77,8 @@ export function sessionRpcOwner(routingSessionId: null | string, paramSessionId?
       runtimeSessionOwner(storedSessionId) ??
       (paramSessionId && paramSessionId !== storedSessionId ? runtimeSessionOwner(paramSessionId) : undefined),
     routingSessionId,
-    sessionOwnerHint: storedSessionId => {
-      const resolved = knownSessionOwner(ownerLookupSessionRows(), storedSessionId)
-
-      return resolved && typeof resolved === 'object' ? resolved : undefined
-    },
-    sessionRowOwner: storedSessionId => knownSessionOwner(ownerLookupSessionRows(), storedSessionId),
+    sessionOwnerHint: () => hint?.targetProfile ? undefined : hint,
+    sessionRowOwner: () => row,
     tileOwnerRoute: sessionTileOwnerRoute
   })
 }

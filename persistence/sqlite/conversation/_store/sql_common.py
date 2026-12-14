@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import json
+from typing import Sequence
+
 from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
 from persistence.sqlite._schema_ddl import (
     _BRANCH_CHILD_SQL, _RESET_CHILD_SQL, _non_continuation_child_sql, _sql_json_extract, _sql_literal,
@@ -241,6 +244,17 @@ def _source_match_clause(sources, local_created_sources=None) -> tuple[str, list
 # < 3.32, 32766 after); a bulk prune of a cron-heavy store bound tens of thousands of ids into one list and
 # died with "too many SQL variables". Every IN-list over session ids goes through ``_id_chunks``.
 _SQL_IN_CHUNK = 900
+
+
+def _lineage_bindings(ids: Sequence[str]) -> tuple[str, tuple[str, ...]]:
+    """SQL and arguments for one IN-list. Cursor proofs use the same lineage three times.
+
+    Keep the indexed short-list queries and bind long histories as a single array.
+    Splitting a history into separate reads loses global order and snapshot consistency.
+    """
+    if len(ids) <= _SQL_IN_CHUNK // 3:
+        return _placeholders(ids), tuple(ids)
+    return "SELECT value FROM json_each(?)", (json.dumps(ids),)
 
 
 def _id_chunks(ids, size: int = _SQL_IN_CHUNK):

@@ -143,11 +143,15 @@ export function installBrowserDesktopBridge(): boolean {
       await relays.gateways()
     }
 
+    const read = (request.method || 'GET').toUpperCase() === 'GET'
+    const record =
+      relays && read && owner !== LOCAL_CONNECTION_ID && request.path === '/api/profiles' && !request.profile
+        ? relays.recordProfileSource(owner)
+        : null
     const response = await browserApi<T>(bootstrapFor(owner), request)
+    record?.(response)
 
-    return (request.method || 'GET').toUpperCase() === 'GET'
-      ? (tagRegistrySessionResponse(request.path, response, owner) as T)
-      : response
+    return read ? (tagRegistrySessionResponse(request.path, response, owner) as T) : response
   }
 
   const currentProfile = () => $connection.get()?.profile?.trim() || windowProfileOverride()

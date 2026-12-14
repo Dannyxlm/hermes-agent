@@ -11,6 +11,7 @@ Leaves read facade-owned state (``_lock``, queues, denial breaker) back through 
 call time; sibling-defined names are imported from their defining module.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import importlib
@@ -128,6 +129,13 @@ def _denial_breaker_addendum(session_key: str) -> str:
 # instead of only hearing "denied". Ported from qwibitai/nanoclaw#2832.
 _gateway_queues: dict[str, list] = {}        # session_key → [_ApprovalEntry, …]
 _gateway_notify_cbs: dict[str, object] = {}  # session_key → callable(approval_data)
+
+
+@contextmanager
+def gateway_notify_slot(session_key: str):
+    """Guard a short routing check and update together. Never perform delivery under this lock."""
+    with _lock:
+        yield _gateway_notify_cbs.get(session_key)
 
 
 def register_gateway_notify(session_key: str, cb) -> None:

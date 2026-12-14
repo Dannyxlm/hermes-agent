@@ -403,13 +403,10 @@ def _project_tree_row(entry) -> dict:
         "project_id": s.project_id}
 
 
-def _project_tree_inputs(
-    persistence, session_limit: int | None, *, include_discovered: bool, include_pinned: bool = False,
-    include_preview: bool = True,
-) -> tuple[list[dict], list[dict], list[dict], str | None]:
-    """Gather (sessions, projects, discovered_repos, active_id) for build_tree.
-    ``include_discovered`` is the zero-session-repo overview tier; drill-in skips it (and
-    the distinct-cwd scan + git probes) on that per-turn path."""
+def _project_tree_rows(
+    persistence, session_limit: int | None, *, include_pinned: bool = False, include_preview: bool = True,
+) -> list[dict]:
+    """Rank only the store's rows. Project assignment and path policy follow separately."""
     # compact_rows: selecting the system-prompt blob only to drop it costs tens of MB of reads.
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
     query = SessionQuery(
@@ -430,11 +427,27 @@ def _project_tree_inputs(
     else:
         rows = persistence.sessions.list_sessions(query, window, compact_rows=True, include_preview=include_preview)
         sessions = [_project_tree_row(row) for row in rows]
+    return sessions
+
+
+def _project_tree_inputs(
+    persistence, session_limit: int | None, *, include_discovered: bool, include_pinned: bool = False,
+    include_preview: bool = True, ranked_sessions: list[dict] | None = None,
+) -> tuple[list[dict], list[dict], list[dict], str | None]:
+    """Gather (sessions, projects, discovered_repos, active_id) for build_tree.
+    ``include_discovered`` is the zero-session-repo overview tier; drill-in skips it (and
+    the distinct-cwd scan + git probes) on that per-turn path."""
+    sessions = ranked_sessions
+    if sessions is None:
+        sessions = _project_tree_rows(
+            persistence, session_limit, include_pinned=include_pinned, include_preview=include_preview)
+
     # Parallel-warm the git cache so build_tree's resolver doesn't cold-probe each cwd in turn.
     git_probe.warm_roots(s["cwd"] for s in sessions if s.get("cwd"))
     from hermes_cli import projects_db as pdb
-    policy = _repo_discovery_policy()
-    policy_key = _repo_discovery_policy_key(policy)
+    if include_discovered:
+        policy = _repo_discovery_policy()
+        policy_key = _repo_discovery_policy_key(policy)
     with pdb.connect_closing() as conn:
         if include_discovered:
             pdb.reconcile_discovered_repos_policy(
@@ -517,25 +530,29 @@ def _build_project_tree(
     db, *, preview_limit: int, hydrate: bool, session_limit: int | None, include_discovered: bool, persistence=None,
     only_project_id: str | None = None, include_pinned: bool = False, include_lane_counts: bool = False,
     collect_sessions: dict | None = None, fetched_count_out: list[int] | None = None, include_preview: bool = True,
+    ranked_sessions: list[dict] | None = None, excluded_paths: tuple[str, ...] | None = None,
 ) -> tuple[dict, str | None]:
     """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
     from tui_gateway import project_tree
-    with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as persistence:
+    needs_reader = ranked_sessions is None or include_discovered
+    reader = _persistence_for(db) if needs_reader and persistence is None else contextlib.nullcontext(persistence)
+    with reader as persistence:
         sessions, projects, discovered, active_id = _project_tree_inputs(
             persistence, session_limit, include_discovered=include_discovered, include_pinned=include_pinned,
-            include_preview=include_preview)
+            include_preview=include_preview, ranked_sessions=ranked_sessions)
     if fetched_count_out is not None:
         fetched_count_out[:] = [len(sessions)]
     # build_tree also resolves declared project folders and discovered roots — warm them too.
     git_probe.warm_roots(
         [str(f.get("path") or "") for p in projects for f in (p.get("folders") or [])]
         + [str(r.get("root") or "") for r in discovered])
-    is_excluded = _project_path_excluder(_repo_discovery_policy()["exclude_paths"])
+    exclusions = _repo_discovery_policy()["exclude_paths"] if excluded_paths is None else list(excluded_paths)
+    is_excluded = _project_path_excluder(exclusions)
     tree = project_tree.build_tree(
-        projects, sessions, discovered, git_probe.resolve, preview_limit=preview_limit,
+        projects, sessions, discovered, _per_build_memo(git_probe.resolve), preview_limit=preview_limit,
         hydrate=hydrate, is_junk_root=_per_build_memo(_is_repo_junk),
         is_junk_cwd=_per_build_memo(_is_session_cwd_junk), exists=_per_build_memo(os.path.isdir),
-        is_excluded_path=is_excluded,
+        is_excluded_path=_per_build_memo(is_excluded),
         only_project_id=only_project_id, include_lane_counts=include_lane_counts,
         collect_sessions=collect_sessions)
     return tree, active_id

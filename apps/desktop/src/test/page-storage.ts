@@ -11,3 +11,10 @@ export function pageStorage(): Storage {
     ? storage
     : (Object.getPrototypeOf(storage) as Storage)
 }
+
+/** The in-memory shim keeps entries in a Map, so Object.keys only sees its methods. */
+export function pageStorageKeys(): string[] {
+  const storage = window.localStorage
+
+  return Array.from({ length: storage.length }, (_, index) => storage.key(index)!)
+}

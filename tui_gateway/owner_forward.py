@@ -27,6 +27,8 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Any
 
+from hermes_cli.route_metrics import rpc_info_mark, rpc_info_stage
+
 logger = logging.getLogger(__name__)
 
 #: Ledger states a forwarded prompt may wait behind: they end on their own.
@@ -237,7 +239,10 @@ class _Relay:
                     "pending_submissions": pending_submissions(self.session), "owner_connected": False})
 
 
-def blocking_unknown(session: dict, refusal=None) -> list[dict]:
+_UNCHECKED_LEDGER = object()
+
+
+def blocking_unknown(session: dict, refusal=_UNCHECKED_LEDGER) -> list[dict]:
     """Refresh the ledger's exact barrier through the profile-bound owner's receipt RPC.
 
     A local ledger ID is only a lookup hint, never control authority. No attach (which would
@@ -252,9 +257,12 @@ def blocking_unknown(session: dict, refusal=None) -> list[dict]:
     from pydantic import ValidationError
     from websockets.exceptions import WebSocketException
 
-    refusal = refusal if refusal is not None else server._canonical_ledger_refusal(session)
+    if refusal is _UNCHECKED_LEDGER:
+        refusal = server._canonical_ledger_refusal(session)
     aid = getattr(refusal, 'ledger_admission_id', None)
+    waiting = rpc_info_mark()
     with session['history_lock']:
+        rpc_info_mark("lock_wait", waiting)
         records = session.get('_forwarded_admissions', {})
         for old in [key for key, row in records.items() if row.get('observed_only')]:
             del records[old]
@@ -264,16 +272,19 @@ def blocking_unknown(session: dict, refusal=None) -> list[dict]:
     target = str(session['session_key'])
 
     async def refresh():
-        endpoint = discover_owner(home)
-        async with connect_owner(home, endpoint) as client:
-            receipt = await client.rpc('prompt.receipt', session_id=target, admission_id=aid)
+        with rpc_info_stage("owner_receipt"):
+            endpoint = discover_owner(home)
+            async with connect_owner(home, endpoint) as client:
+                receipt = await client.rpc('prompt.receipt', session_id=target, admission_id=aid)
         if (receipt.get('admission_id') != aid or receipt.get('ref') != {
                 'session_id': target, 'profile_id': endpoint.profile_id}):
             raise AuthorityRefusal('profile_mismatch')
         shaped = BlockingUnknownAdmission.model_validate({
             key: receipt.get(key, [] if key == 'controls' else None) for key in (
                 'admission_id', 'ref', 'status', 'execution_generation', 'controls')}).model_dump()
+        waiting = rpc_info_mark()
         with session['history_lock']:
+            rpc_info_mark("lock_wait", waiting)
             records = session.setdefault('_forwarded_admissions', {})
             if aid not in records:
                 records[aid] = {'home': home, 'endpoint': endpoint, 'target': target,
@@ -308,7 +319,9 @@ def cached_blocking_unknown(session: dict) -> list[dict]:
 def pending_submissions(session: dict) -> list[dict]:
     """Session-owned identity, not relay-owned state: safe to read after socket loss."""
     controls = {"queued": ["cancel"], "started": ["interrupt"], "unknown": ["resolve_unknown"]}
+    waiting = rpc_info_mark()
     with session["history_lock"]:
+        rpc_info_mark("lock_wait", waiting)
         return [{"admission_id": aid, "status": r["receipt"]["status"], "user": r["user"],
                  "input_id": r["input_id"], "execution_generation": r["receipt"].get("execution_generation"),
                  "controls": controls[r["receipt"]["status"]]}

@@ -134,8 +134,12 @@ class TestProfileScopedSkills:
         monkeypatch.setenv("HERMES_HOME", str(isolated_profiles["default"]))
         assert not skill_usage.is_locked("dir-name")
 
+        from unittest.mock import Mock
+        load = Mock(wraps=skill_usage.load_usage)
+        monkeypatch.setattr(skill_usage, "load_usage", load)
         rows = client.get("/api/skills", params={"profile": "worker_alpha"}).json()
         assert {r["name"]: r["locked"] for r in rows} == {"worker-skill": False, "shown-name": True}
+        load.assert_called_once()
 
         resp = client.put("/api/skills/lock", params={"profile": "worker_alpha"},
                           json={"name": "shown-name", "locked": False})

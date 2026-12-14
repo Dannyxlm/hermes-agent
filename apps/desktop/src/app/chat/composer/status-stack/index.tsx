@@ -27,6 +27,7 @@ import {
   type StatusGroup,
   stopBackgroundProcess
 } from '@/store/composer-status'
+import { afterFirstPrompt } from '@/store/first-prompt'
 import { $freeTierRoute, $freeTierStatus, freeTierStripPending } from '@/store/free-tier'
 import { $interfaceMode, shownInMode, type Tiered } from '@/store/interface-mode'
 import { $previewStatusBySession, dismissPreviewArtifact } from '@/store/preview-status'
@@ -202,7 +203,7 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
 
   useEffect(() => {
     if (sessionId) {
-      void refreshSessionControl(sessionId)
+      return afterFirstPrompt(sessionId, () => void refreshSessionControl(sessionId))
     }
   }, [sessionId])
 

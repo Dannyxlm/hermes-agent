@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo } from 'react'
 
 import type { ArtifactRecord } from '@/app/artifacts/artifact-utils'
 import type { IndexedChat } from '@/app/artifacts/item-index-snapshot'
+import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $activeConnectionId } from '@/store/connections'
 import { $itemIndex, ownerIndex, ownerItems, ownerKeyOf, peekOwnerIndex, refreshItemIndex } from '@/store/item-index'
 
@@ -25,15 +26,20 @@ export interface ItemIndexView {
 export function useItemIndex({ autoRefresh = true }: { autoRefresh?: boolean } = {}): ItemIndexView {
   const owner = ownerKeyOf(useStore($activeConnectionId))
   const index = useStore($itemIndex)[owner] ?? peekOwnerIndex(owner)
+  const visible = usePaneVisible()
 
   useEffect(() => {
     ownerIndex(owner)
 
-    if (!autoRefresh) {
+    if (!autoRefresh || !visible) {
       return
     }
 
     const refreshIfStale = () => {
+      if (document.visibilityState === 'hidden') {
+        return
+      }
+
       const checkedAt = ownerIndex(owner).snapshot.checkedAt
 
       if (checkedAt === null || Date.now() - checkedAt > STALE_AFTER_MS) {
@@ -43,9 +49,13 @@ export function useItemIndex({ autoRefresh = true }: { autoRefresh?: boolean } =
 
     refreshIfStale()
     window.addEventListener('focus', refreshIfStale)
+    document.addEventListener('visibilitychange', refreshIfStale)
 
-    return () => window.removeEventListener('focus', refreshIfStale)
-  }, [autoRefresh, owner])
+    return () => {
+      window.removeEventListener('focus', refreshIfStale)
+      document.removeEventListener('visibilitychange', refreshIfStale)
+    }
+  }, [autoRefresh, owner, visible])
 
   const items = useMemo(() => ownerItems(index.snapshot), [index.snapshot])
   const refresh = useCallback(() => refreshItemIndex(), [])

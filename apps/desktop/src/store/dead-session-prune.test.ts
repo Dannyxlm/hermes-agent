@@ -17,7 +17,8 @@ vi.mock('@/hermes', async importOriginal => {
 })
 
 import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
-import { interruptedSendScopes } from '@/store/composer-outbox'
+import { draftStorageKey } from '@/store/composer-draft-owner'
+import { interruptedSendScopes, journalOutgoingSend } from '@/store/composer-outbox'
 import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts } from '@/store/composer-queue'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $pinnedSessionIds } from '@/store/layout'
@@ -82,6 +83,30 @@ afterEach(() => {
 })
 
 describe('__runDeadSessionPrunePass', () => {
+  it('pins tagged draft probes and never clears another gateway’s same-id draft or outbox', async () => {
+    const owner = { connectionId: 'rig', profile: 'work' }
+    const first = draftStorageKey('collision', owner)
+    const second = draftStorageKey('collision', { ...owner, connectionId: 'other' })
+    try {
+      for (const scope of [first, second]) {
+        stashSessionDraft(scope, 'draft', [])
+        journalOutgoingSend(scope, { id: 'held', text: 'unsent', attachmentIds: [] }).defer()
+      }
+      getSessionMock.mockRejectedValue(notFound())
+      await __runDeadSessionPrunePass()
+      expect(getSessionMock).not.toHaveBeenCalled()
+      setSessionOwnerHint('collision', owner)
+      await __runDeadSessionPrunePass()
+      expect(getSessionMock).toHaveBeenCalledExactlyOnceWith('collision', owner)
+      expect(takeSessionDraft(first).text).toBe('')
+      expect(takeSessionDraft(second).text).toBe('draft')
+      expect(interruptedSendScopes()).toEqual([second])
+    } finally {
+      clearSessionDraft(first)
+      clearSessionDraft(second)
+    }
+  })
+
   it('preserves restart references for a readable non-ambient worker without an owner hint, but still prunes an exactly owned dead id', async () => {
     const actual = await vi.importActual<typeof HermesModule>('@/hermes')
     getSessionMock.mockImplementation(actual.getSession)

@@ -2,9 +2,9 @@
 
 Keeps at most one bounded snapshot slot per ``(profile_home, profile_name)`` so consecutive
 ``Load older`` requests walk a stable page set without repeating DB reads or git probes. Every
-cursor also carries the anchor chat's exact keyset ``(last_active, session_id)``, so even after
-snapshot eviction, TTL expiry, gateway restart, or a new chat arriving mid-scroll, the next page
-resumes strictly after the anchor chat with zero duplicates and zero skipped rows.
+cursor also carries the anchor chat's exact keyset ``(last_active, session_id)``. While a
+cursor's order is retained, replies can move chats without skipping them. After eviction,
+expiry or a restart, resume from the keyset in the current order.
 """
 
 from __future__ import annotations
@@ -12,22 +12,30 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
 import os
+from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any, Callable
 
+from hermes_cli.sqlite_safe_read import sqlite_data_version_token
 from hermes_constants import get_hermes_home
+from persistence.core.health import StorageState
+from persistence_assembly import open_long_read, profile_scope, storage_health, store_home_key, store_location
 from tui_gateway.project_tree import session_order_key, stamp_profile
 
 DEFAULT_PAGE_SIZE = 25
 MAX_PAGE_SIZE = 200
 MAX_CACHED_PROFILES = 32
 SNAPSHOT_TTL_SECONDS = 120.0
+# A drill-in immediately following the overview can reuse its ranking. A
+# later open must recheck filesystem placement even without a SQLite write.
+_FIRST_PAGE_TTL_SECONDS = 5.0
 _CURSOR_VERSION = 1
 
 
@@ -44,15 +52,44 @@ class ParsedCursor:
 
 
 @dataclass(frozen=True)
+class _CursorOrder:
+    created_at: float
+    snapshot_id: str
+    keys: tuple[tuple[float, str], ...]
+
+
+@dataclass(frozen=True)
 class _ProjectEntry:
     full_node: dict[str, Any]
     ordered_sessions: list[dict[str, Any]]
     snapshot_id: str
+    prior_order: _CursorOrder | None = None
+
+    def retained(self, cursor: ParsedCursor, now: float) -> _CursorOrder | None:
+        prior = self.prior_order
+        if prior and prior.snapshot_id == cursor.snapshot_id and now - prior.created_at < SNAPSHOT_TTL_SECONDS:
+            return prior
+        return None
+
+
+@dataclass(frozen=True)
+class _Generation:
+    epoch: int
+    revision: tuple
+    sessions: tuple
+    projects: tuple
+    discovery: str
+
+    def same_stores(self, other: _Generation) -> bool:
+        # Only the first part of a data_version token identifies the backing file.
+        return (self.epoch, self.sessions[0], self.projects[0]) == (other.epoch, other.sessions[0], other.projects[0])
 
 
 @dataclass(frozen=True)
 class _SnapshotData:
     created_at: float
+    generation: _Generation | None
+    active_id: str | None
     session_limit: int | None
     truncated: bool
     projects: dict[str, _ProjectEntry]
@@ -63,7 +100,7 @@ def _project_snapshot_id(
     full_node: dict[str, Any],
     ordered_sessions: list[dict[str, Any]],
 ) -> str:
-    """Deterministic per-project content hash so unchanged projects keep byte-identical
+    """Deterministic per-project ordering hash so unchanged projects keep byte-identical
     ``nextCursor`` across tree refreshes (preserving ``replaceEqualDeep`` identity on Desktop)."""
     h = hashlib.sha256()
     h.update(project_id.encode("utf-8"))
@@ -81,12 +118,15 @@ class _ProfileSlot:
 
 
 _SNAPSHOT_LOCK = threading.Lock()
+_SNAPSHOT_EPOCH = 0
 _SNAPSHOTS: OrderedDict[tuple[str, str], _ProfileSlot] = OrderedDict()
 
 
 def clear_snapshots() -> None:
     """Drop all cached paging snapshots (tests and explicit cache resets)."""
+    global _SNAPSHOT_EPOCH
     with _SNAPSHOT_LOCK:
+        _SNAPSHOT_EPOCH += 1
         _SNAPSHOTS.clear()
 
 
@@ -150,19 +190,51 @@ def _profile_key(profile_home: str, profile_name: str) -> tuple[str, str]:
     return (resolved, profile_name or "default")
 
 
+def _generation(home: str) -> _Generation | None:
+    """The cursor is an ordering anchor, not proof the rows still have the same contents."""
+    from tui_gateway import server
+
+    scope = profile_scope(home=Path(home))
+    location = store_location(scope)
+    if location is None or storage_health(scope).storage_state() != StorageState.OK:
+        return None
+    # Both tokens include file identity and probe generation. Session projection
+    # revisions alone omit costs, ordering timestamps and message-only edits.
+    sessions = sqlite_data_version_token(location)
+    projects = sqlite_data_version_token(Path(home) / "projects.db")
+    if sessions is None or projects is None:
+        return None
+    # The dashboard is optional. Its process-local counters only change once
+    # this module is loaded. Don't import FastAPI on the TUI's hot path.
+    cache = sys.modules.get("hermes_cli.web_routers.profile_sessions_cache")
+    revision = getattr(cache, "projects_tree_revision", None)
+    return _Generation(
+        _SNAPSHOT_EPOCH, revision((home,)) if revision else (), sessions, projects,
+        server._repo_discovery_policy_key(server._repo_discovery_policy()),
+    )
+
+
 def _store_snapshot(
     key: tuple[str, str],
     snapshot: _SnapshotData,
     *,
     is_tree: bool,
 ) -> None:
+    generation = snapshot.generation
+    if generation is None or generation != _generation(key[0]):
+        return
     with _SNAPSHOT_LOCK:
+        if generation.epoch != _SNAPSHOT_EPOCH or time.monotonic() - snapshot.created_at >= SNAPSHOT_TTL_SECONDS:
+            return
         slot = _SNAPSHOTS.get(key)
         if slot is None:
             slot = _ProfileSlot()
             _SNAPSHOTS[key] = slot
         else:
             _SNAPSHOTS.move_to_end(key)
+            current = slot.tree if is_tree else slot.active_project
+            if current is not None and current.created_at >= snapshot.created_at:
+                return
         if is_tree:
             slot.tree = snapshot
         else:
@@ -174,29 +246,63 @@ def _store_snapshot(
 def _lookup_snapshot(
     key: tuple[str, str],
     project_id: str,
-    snapshot_id: str,
+    cursor: ParsedCursor | None,
     requested_session_limit: int | None,
-) -> tuple[_ProjectEntry, str] | None:
+    generation: _Generation | None,
+) -> _SnapshotData | None:
     now = time.monotonic()
     with _SNAPSHOT_LOCK:
         slot = _SNAPSHOTS.get(key)
-        if slot is None:
+        if slot is None or generation is None or generation.epoch != _SNAPSHOT_EPOCH:
             return None
         _SNAPSHOTS.move_to_end(key)
-        for snap in (slot.active_project, slot.tree):
-            if snap is None:
+        candidates = [s for s in (slot.active_project, slot.tree) if s is not None]
+        for snap in sorted(candidates, key=lambda s: s.created_at, reverse=True):
+            if snap.generation != generation or now - snap.created_at >= SNAPSHOT_TTL_SECONDS:
                 continue
-            if (now - snap.created_at) > SNAPSHOT_TTL_SECONDS:
-                continue
-            if snap.truncated and (
-                requested_session_limit is None
-                or (snap.session_limit is not None and requested_session_limit > snap.session_limit)
-            ):
+            if snap.session_limit != requested_session_limit:
                 continue
             entry = snap.projects.get(project_id)
-            if entry is not None and entry.snapshot_id == snapshot_id:
-                return entry, entry.snapshot_id
+            if entry is None:
+                if snap is slot.tree and not snap.truncated:
+                    return None  # a newer complete overview no longer contains the project
+                continue
+            if cursor is not None:
+                return snap if entry.snapshot_id == cursor.snapshot_id or entry.retained(cursor, now) else None
+            # Discovery-only nodes have no drill-in, and Home / auto buckets
+            # depend on current filesystem placement. Never infer completeness.
+            if (now - snap.created_at >= _FIRST_PAGE_TTL_SECONDS or snap.truncated
+                    or entry.full_node.get("isAuto") or entry.full_node.get("isNoProject")):
+                return None
+            return snap
         return None
+
+
+def _retain_cursor_order(key: tuple[str, str], snapshot: _SnapshotData, cursor: ParsedCursor) -> _SnapshotData:
+    """Keep at most one previous ordering on a refreshed drill-in, never its row contents."""
+    entry = snapshot.projects.get(cursor.project_id)
+    generation = snapshot.generation
+    if entry is None or generation is None or cursor.snapshot_id == entry.snapshot_id:
+        return snapshot
+    with _SNAPSHOT_LOCK:
+        slot = _SNAPSHOTS.get(key)
+        candidates = (slot.active_project, slot.tree) if slot else ()
+    now = time.monotonic()
+    for old in candidates:
+        if old is None or old.generation is None or old.session_limit != snapshot.session_limit:
+            continue
+        if now - old.created_at >= SNAPSHOT_TTL_SECONDS or not generation.same_stores(old.generation):
+            continue
+        previous = old.projects.get(cursor.project_id)
+        if previous is None:
+            continue
+        order = previous.retained(cursor, now)
+        if previous.snapshot_id == cursor.snapshot_id:
+            order = _CursorOrder(old.created_at, cursor.snapshot_id,
+                                 tuple(map(session_order_key, previous.ordered_sessions)))
+        if order is not None:
+            return replace(snapshot, projects={cursor.project_id: replace(entry, prior_order=order)})
+    return snapshot
 
 
 def _session_matches_ids(session: dict[str, Any], target_ids: set[str]) -> bool:
@@ -216,6 +322,9 @@ def _session_matches_ids(session: dict[str, Any], target_ids: set[str]) -> bool:
 
 def _copy_session_row(session: dict[str, Any], running_ids: set[str]) -> dict[str, Any]:
     row = dict(session)
+    # Pages share the ranked rows, including the aliases used by shelf matching.
+    if isinstance(aliases := row.get("_lineage_ids"), list):
+        row["_lineage_ids"] = aliases.copy()
     if _session_matches_ids(row, running_ids):
         row["is_active"] = True
     return row
@@ -223,7 +332,7 @@ def _copy_session_row(session: dict[str, Any], running_ids: set[str]) -> dict[st
 
 def _collect_shelf_sessions(
     ordered_sessions: list[dict[str, Any]],
-    page_ids: set[str],
+    page_ids: dict[str, int],
     pinned_ids: set[str],
     running_ids: set[str],
 ) -> list[dict[str, Any]]:
@@ -239,6 +348,25 @@ def _collect_shelf_sessions(
     return shelf
 
 
+def _page_window(project_id: str, ordered_sessions: list[dict], cursor: ParsedCursor | None,
+                 snapshot_id: str, limit: int, prior_order: _CursorOrder | None) -> tuple[list[dict], str | None]:
+    eligible = ordered_sessions
+    if cursor is not None:
+        anchor = (cursor.last_active, cursor.session_id)
+        if prior_order is not None:
+            current = {row["id"]: row for row in ordered_sessions}
+            keys = [k for k in prior_order.keys if k < anchor and k[1] in current]
+            rows = [current[sid] for _, sid in keys[:limit]]
+            if len(keys) <= limit:
+                return rows, None
+            # The row closing this page can itself have moved above the previous anchor.
+            timestamp, sid = keys[limit - 1]
+            return rows, encode_cursor(project_id, {"last_active": timestamp, "id": sid}, prior_order.snapshot_id)
+        eligible = [s for s in ordered_sessions if session_order_key(s) < anchor]
+    rows = eligible[:limit]
+    return rows, encode_cursor(project_id, rows[-1], snapshot_id) if len(eligible) > limit else None
+
+
 def slice_project_page(
     full_node: dict[str, Any],
     ordered_sessions: list[dict[str, Any]],
@@ -249,24 +377,15 @@ def slice_project_page(
     pinned_ids: set[str],
     running_ids: set[str],
     hydrate_lanes: bool,
+    prior_order: _CursorOrder | None = None,
 ) -> dict[str, Any]:
     """Produce one paged ``ProjectTreeNode`` dict without mutating ``full_node``."""
-    if cursor is None:
-        eligible = ordered_sessions
-    else:
-        anchor = (cursor.last_active, cursor.session_id)
-        eligible = [s for s in ordered_sessions if session_order_key(s) < anchor]
-
-    page_rows = [_copy_session_row(s, running_ids) for s in eligible[:limit]]
-    has_more = len(eligible) > limit
-    next_cursor = (
-        encode_cursor(full_node["id"], page_rows[-1], snapshot_id)
-        if (has_more and page_rows)
-        else None
-    )
-    page_id_set = {s["id"] for s in page_rows if s.get("id")}
+    selected, next_cursor = _page_window(full_node["id"], ordered_sessions, cursor, snapshot_id, limit, prior_order)
+    page_rows = [_copy_session_row(s, running_ids) for s in selected]
+    has_more = next_cursor is not None
+    positions = {row["id"]: i for i, row in enumerate(page_rows) if row.get("id")}
     shelf_rows = (
-        _collect_shelf_sessions(ordered_sessions, page_id_set, pinned_ids, running_ids)
+        _collect_shelf_sessions(ordered_sessions, positions, pinned_ids, running_ids)
         if cursor is None
         else []
     )
@@ -283,12 +402,14 @@ def slice_project_page(
                 "isKanban": bool(group.get("isKanban", False)),
                 "isGit": bool(group.get("isGit", True)),
                 "sessions": (
-                    [_copy_session_row(s, running_ids) for s in group.get("sessions") or [] if s.get("id") in page_id_set]
+                    [_copy_session_row(s, running_ids) for s in group.get("sessions") or [] if s.get("id") in positions]
                     if hydrate_lanes
                     else []
                 ),
                 "sessionCount": int(group.get("sessionCount", len(group.get("sessions") or []))),
             }
+            if prior_order is not None:
+                group_copy["sessions"].sort(key=lambda row: positions[row["id"]])
             groups.append(group_copy)
         repos.append({
             "id": repo["id"],
@@ -383,59 +504,96 @@ def _hydrate_node_previews(
                 ]
 
 
-def build_paged_tree(
-    build_fn: Callable[..., tuple[dict[str, Any], str | None]],
-    *,
-    profile_home: str,
-    profile_name: str,
-    per_project_limit: int,
-    session_limit: int | None = None,
-    pinned_ids: Any = None,
-    running_ids: set[str] | None = None,
-    fetch_previews: Callable[[list[str]], dict[str, str]] | None = None,
-) -> tuple[dict[str, Any], str | None]:
-    """Run one authoritative hydrated build, cache one bounded snapshot per profile, and slice
-    every project to its newest ``per_project_limit`` chats + shelf + cursor."""
-    limit = clamp_page_size(per_project_limit)
-    pinned_set = _normalize_id_set(pinned_ids)
-    running_set = set(running_ids or ())
+def _rank_projects(
+    reader: Any, generation: _Generation | None, session_limit: int | None, project_id: str | None,
+) -> _SnapshotData:
+    from tui_gateway import server
+
+    started = time.monotonic()
     collected: dict[str, list[dict[str, Any]]] = {}
     fetched_count = [0]
-    tree, active_id = build_fn(
+    tree, active_id = server._build_project_tree(
+        reader,
         preview_limit=0,
         hydrate=True,
         session_limit=session_limit,
-        include_discovered=True,
+        include_discovered=project_id is None,
+        only_project_id=project_id,
         include_pinned=True,
         include_lane_counts=True,
-        include_preview=fetch_previews is None,
+        include_preview=False,
         collect_sessions=collected,
         fetched_count_out=fetched_count,
     )
-
     entries: dict[str, _ProjectEntry] = {}
     for node in tree["projects"]:
         pid = node["id"]
         ordered = collected.get(pid, [])
-        entries[pid] = _ProjectEntry(
-            full_node=node,
-            ordered_sessions=ordered,
-            snapshot_id=_project_snapshot_id(pid, node, ordered),
-        )
+        entries[pid] = _ProjectEntry(node, ordered, _project_snapshot_id(pid, node, ordered))
 
-    snapshot = _SnapshotData(
-        created_at=time.monotonic(),
+    return _SnapshotData(
+        created_at=started,
+        generation=generation,
+        active_id=active_id,
         session_limit=session_limit,
         truncated=session_limit is not None and fetched_count[0] >= session_limit,
         projects=entries,
     )
-    _store_snapshot(_profile_key(profile_home, profile_name), snapshot, is_tree=True)
 
+
+@contextlib.contextmanager
+def _paged_read(
+    db: Any, key: tuple[str, str], session_limit: int | None,
+    project_id: str | None = None, cursor: ParsedCursor | None = None,
+):
+    """Queue only the immutable ranking. Acquire no long reader while waiting.
+
+    Keep the leader's reader open for its own previews. Followers borrow their
+    own reader after the shared ranking, so no handle crosses a thread boundary.
+    """
+    from tui_gateway import server
+
+    if store_home_key(db) != os.path.normcase(key[0]):
+        raise ValueError("project store does not belong to the requested profile")
+    generation = _generation(key[0])
+    hit = _lookup_snapshot(key, project_id, cursor, session_limit, generation) if project_id else None
+    with contextlib.ExitStack() as stack:
+        reader = None
+
+        def build():
+            nonlocal reader
+            reader = stack.enter_context(open_long_read(db))
+            return _rank_projects(reader, generation, session_limit, project_id)
+
+        # An unreadable token disables reuse, but still goes through the build cap.
+        flight = ("paged", key, project_id, session_limit, generation or object())
+        snapshot = hit or server._coalesced_tree_build(flight, build)
+        if cursor is not None and hit is None:
+            snapshot = _retain_cursor_order(key, snapshot, cursor)
+        if reader is None:
+            reader = stack.enter_context(open_long_read(db))
+        yield snapshot, reader
+    if hit is None:
+        _store_snapshot(key, snapshot, is_tree=project_id is None)
+
+
+def build_paged_tree(
+    snapshot: _SnapshotData,
+    *,
+    profile_name: str,
+    per_project_limit: int,
+    pinned_ids: Any = None,
+    running_ids: set[str] | None = None,
+    fetch_previews: Callable[[list[str]], dict[str, str]] | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Project caller-specific pages from the shared, fully hydrated lanes."""
+    limit = clamp_page_size(per_project_limit)
+    pinned_set = _normalize_id_set(pinned_ids)
+    running_set = set(running_ids or ())
     paged_projects: list[dict[str, Any]] = []
     scoped_ids: list[str] = []
     seen_scoped: set[str] = set()
-    for node in tree["projects"]:
-        entry = entries[node["id"]]
+    for entry in snapshot.projects.values():
         sliced = slice_project_page(
             entry.full_node,
             entry.ordered_sessions,
@@ -461,74 +619,30 @@ def build_paged_tree(
 
     _hydrate_node_previews(paged_projects, fetch_previews)
     stamp_profile(paged_projects, profile_name)
-    return {"projects": paged_projects, "scoped_session_ids": scoped_ids}, active_id
+    return {"projects": paged_projects, "scoped_session_ids": scoped_ids}, snapshot.active_id
 
 
 def build_paged_project_sessions(
-    build_fn: Callable[..., tuple[dict[str, Any], str | None]],
+    entry: _ProjectEntry,
     *,
-    profile_home: str,
     profile_name: str,
-    project_id: str,
     limit: int | None,
-    cursor: str | None,
-    session_limit: int | None = None,
+    cursor: ParsedCursor | None,
     pinned_ids: Any = None,
     running_ids: set[str] | None = None,
     fetch_previews: Callable[[list[str]], dict[str, str]] | None = None,
-) -> dict[str, Any] | None:
-    """Return one cursor-paged hydrated ``ProjectTreeNode`` for ``project_id`` (or None)."""
-    page_size = clamp_page_size(limit)
-    parsed_cursor = decode_cursor(cursor, project_id) if cursor is not None else None
-    pinned_set = _normalize_id_set(pinned_ids)
-    running_set = set(running_ids or ())
-    key = _profile_key(profile_home, profile_name)
-
-    entry: _ProjectEntry | None = None
-    snapshot_id = ""
-    if parsed_cursor is not None:
-        hit = _lookup_snapshot(key, project_id, parsed_cursor.snapshot_id, session_limit)
-        if hit is not None:
-            entry, snapshot_id = hit
-
-    if entry is None:
-        collected: dict[str, list[dict[str, Any]]] = {}
-        fetched_count = [0]
-        tree, _active = build_fn(
-            preview_limit=0,
-            hydrate=True,
-            session_limit=session_limit,
-            include_discovered=False,
-            only_project_id=project_id,
-            include_pinned=True,
-            include_lane_counts=True,
-            include_preview=fetch_previews is None,
-            collect_sessions=collected,
-            fetched_count_out=fetched_count,
-        )
-        full_node = next(iter(tree["projects"]), None)
-        if full_node is None:
-            return None
-        ordered = collected.get(project_id, [])
-        snapshot_id = _project_snapshot_id(project_id, full_node, ordered)
-        entry = _ProjectEntry(full_node=full_node, ordered_sessions=ordered, snapshot_id=snapshot_id)
-        snapshot = _SnapshotData(
-            created_at=time.monotonic(),
-            session_limit=session_limit,
-            truncated=session_limit is not None and fetched_count[0] >= session_limit,
-            projects={project_id: entry},
-        )
-        _store_snapshot(key, snapshot, is_tree=False)
-
+) -> dict[str, Any]:
+    """Materialize just the requested lanes, keeping the cached rows untouched."""
     sliced = slice_project_page(
         entry.full_node,
         entry.ordered_sessions,
-        limit=page_size,
-        cursor=parsed_cursor,
-        snapshot_id=snapshot_id,
-        pinned_ids=pinned_set,
-        running_ids=running_set,
+        limit=clamp_page_size(limit),
+        cursor=cursor,
+        snapshot_id=entry.snapshot_id,
+        pinned_ids=_normalize_id_set(pinned_ids),
+        running_ids=set(running_ids or ()),
         hydrate_lanes=True,
+        prior_order=entry.retained(cursor, time.monotonic()) if cursor else None,
     )
     _hydrate_node_previews([sliced], fetch_previews)
     stamp_profile([sliced], profile_name)
@@ -567,13 +681,6 @@ def running_session_ids_for_home(profile_home: str, db: Any = None) -> set[str]:
     return running
 
 
-def _server_build_project_tree(server_mod: Any) -> Callable[..., tuple[dict[str, Any], str | None]]:
-    fn = getattr(server_mod, "_build_project_tree", None)
-    if fn is None:
-        raise RuntimeError("_build_project_tree not registered on tui_gateway.server")
-    return fn
-
-
 def _fetch_previews_for_db(server_mod: Any, db: Any, session_ids: list[str]) -> dict[str, str]:
     from persistence.core.identity import SessionId
 
@@ -591,27 +698,21 @@ def handle_projects_tree_paged(rid: Any, params: dict[str, Any], db: Any) -> dic
 
     profile_name = server._response_profile_name(params.get("profile"))
     profile_home = str(get_hermes_home())
-    build_tree = _server_build_project_tree(server)
+    key = _profile_key(profile_home, profile_name)
+    page_size = int(params["per_project_limit"])
     raw_session_limit = params.get("session_limit")
     session_limit = int(raw_session_limit) if raw_session_limit is not None else None
-    tree, active_id = build_paged_tree(
-        lambda **kw: build_tree(db, **kw),
-        profile_home=profile_home,
-        profile_name=profile_name,
-        per_project_limit=int(params["per_project_limit"]),
-        session_limit=session_limit,
-        pinned_ids=params.get("pinned_ids"),
-        running_ids=running_session_ids_for_home(profile_home, db=db),
-        fetch_previews=lambda sids: _fetch_previews_for_db(server, db, sids),
-    )
-    return server._ok(
-        rid,
-        {
-            "projects": tree["projects"],
-            "active_id": active_id,
-            "scoped_session_ids": tree["scoped_session_ids"],
-        },
-    )
+    with _paged_read(db, key, session_limit) as (snapshot, reader):
+        tree, active_id = build_paged_tree(
+            snapshot,
+            profile_name=profile_name,
+            per_project_limit=page_size,
+            pinned_ids=params.get("pinned_ids"),
+            running_ids=running_session_ids_for_home(profile_home, db=reader),
+            fetch_previews=lambda sids: _fetch_previews_for_db(server, reader, sids),
+        )
+    return server._ok(rid, {"projects": tree["projects"], "active_id": active_id,
+                            "scoped_session_ids": tree["scoped_session_ids"]})
 
 
 def handle_project_sessions_paged(
@@ -622,22 +723,25 @@ def handle_project_sessions_paged(
 
     profile_name = server._response_profile_name(params.get("profile"))
     profile_home = str(get_hermes_home())
-    build_tree = _server_build_project_tree(server)
+    key = _profile_key(profile_home, profile_name)
     raw_session_limit = params.get("session_limit")
     session_limit = int(raw_session_limit) if raw_session_limit is not None else None
+    raw_cursor = params.get("cursor")
     try:
-        node = build_paged_project_sessions(
-            lambda **kw: build_tree(db, **kw),
-            profile_home=profile_home,
-            profile_name=profile_name,
-            project_id=project_id,
-            limit=params.get("limit"),
-            cursor=params.get("cursor"),
-            session_limit=session_limit,
-            pinned_ids=params.get("pinned_ids"),
-            running_ids=running_session_ids_for_home(profile_home, db=db),
-            fetch_previews=lambda sids: _fetch_previews_for_db(server, db, sids),
-        )
+        cursor = decode_cursor(raw_cursor, project_id) if raw_cursor is not None else None
     except InvalidCursorError as exc:
         return server._err(rid, 5063, str(exc))
+    with _paged_read(db, key, session_limit, project_id, cursor) as (snapshot, reader):
+        entry = snapshot.projects.get(project_id)
+        if entry is None:
+            return server._ok(rid, {"project": None})
+        node = build_paged_project_sessions(
+            entry,
+            profile_name=profile_name,
+            limit=params.get("limit"),
+            cursor=cursor,
+            pinned_ids=params.get("pinned_ids"),
+            running_ids=running_session_ids_for_home(profile_home, db=reader),
+            fetch_previews=lambda sids: _fetch_previews_for_db(server, reader, sids),
+        )
     return server._ok(rid, {"project": node})

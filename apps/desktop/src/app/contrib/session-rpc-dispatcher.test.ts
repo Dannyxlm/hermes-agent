@@ -204,6 +204,48 @@ describe('createSessionRpcDispatcher: exact owner rungs', () => {
     })
   })
 
+  it('keeps the matching multiplex route when another target shares its visible alias', async () => {
+    setSessions([makeSessionInfo({ id: 'stored-omar', profile: 'reviewer', connection_id: 'box' })])
+    for (const targetProfile of ['reviewer', 'other']) {
+      setSessionOwnerHint('stored-omar', { connectionId: 'box', profile: 'alias', targetProfile })
+    }
+    await dispatcher().request('session.activate', { session_id: 'rt-omar' })
+    expect(gatewayMocks.requestGatewayForAgent).toHaveBeenCalledWith('box', 'alias', 'session.activate',
+      { session_id: 'rt-omar', profile: 'reviewer' }, undefined, undefined, { targetProfile: 'reviewer' })
+  })
+
+  it('keeps a different explicit target from stealing an untagged original', async () => {
+    setSessions([makeSessionInfo({ id: 'stored-omar', profile: 'default' })])
+    setSessionOwnerHint('stored-omar', { connectionId: 'box', profile: 'alias', targetProfile: 'reviewer' })
+    await dispatcher().request('session.activate', { session_id: 'rt-omar' })
+    expect(gatewayMocks.requestGatewayForProfile).toHaveBeenCalledWith('default', 'session.activate', { session_id: 'rt-omar' }, undefined, undefined)
+    expect(gatewayMocks.requestGatewayForAgent).not.toHaveBeenCalled()
+  })
+
+  it('a stale hint cannot override a tagged connection', async () => {
+    setSessions([makeSessionInfo({ id: 'stored-omar', profile: 'reviewer', connection_id: 'box' })])
+    setSessionOwnerHint('stored-omar', { connectionId: 'old', profile: 'omar' })
+    await dispatcher().request('session.activate', { session_id: 'rt-omar' })
+    expect(gatewayMocks.requestGatewayForAgent).toHaveBeenCalledWith('box', 'reviewer', 'session.activate', { session_id: 'rt-omar' })
+  })
+
+  it.each(['rows', 'hints'])('does not probe or dispatch when colliding %s lack an exact winner', async kind => {
+    const session = { id: 'stored-omar', profile: 'default' }
+    setSessionOwnerHint(session.id, { connectionId: 'box', profile: 'omar' })
+    if (kind === 'rows') {
+      setSessions(['box', 'other'].map(connection_id => makeSessionInfo({ ...session, connection_id })))
+    } else {
+      setSessions([makeSessionInfo(session)])
+      setSessionOwnerHint(session.id, { connectionId: 'other', profile: 'omar' })
+    }
+    const { ambientRequest, request } = dispatcher()
+    await expect(request('session.interrupt', { session_id: 'rt-omar' })).rejects.toSatisfy(isSessionOwnerResolutionError)
+    expect(probe.resolveSessionOwner).not.toHaveBeenCalled()
+    expect(gatewayMocks.requestGatewayForAgent).not.toHaveBeenCalled()
+    expect(gatewayMocks.requestGatewayForProfile).not.toHaveBeenCalled()
+    expect(ambientRequest).not.toHaveBeenCalled()
+  })
+
   it('resolves owners from the cron and messaging sidebar slices, not just recents (cron approval.respond)', async () => {
     // A scheduler-minted cron session has no tile, no hint, and no row in
     // $sessions — its row lives in the sidebar's cron slice. The row rung must

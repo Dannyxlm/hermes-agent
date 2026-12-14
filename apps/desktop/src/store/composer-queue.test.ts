@@ -2,9 +2,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $composerAttachments, addComposerAttachment, type ComposerAttachment, mainComposerScope } from './composer'
+import { draftStorageKey } from './composer-draft-owner'
 import {
   $parkedQueueSessions,
   $queuedPromptsBySession,
+  clearQueuedPromptDrainFailures,
   clearQueuedPrompts,
   dequeueQueuedPrompt,
   enqueueQueuedPrompt,
@@ -12,19 +14,25 @@ import {
   getQueuedPrompts,
   isQueueParked,
   migrateQueuedPrompts,
+  noteQueuedPromptDrainFailure,
   parkQueuedPrompts,
   promoteQueuedPrompt,
+  queuedForDraft,
+  queueDraftKey,
   queuedSubmissionId,
+  queueRetryKey,
   reconcileOwnerQueueHold,
   removeQueuedPrompt,
   resetFrozenQueuedTransportsForTests,
   resolveQueuedPromptTransport,
+  restoreQueuedPrompt,
   shouldAutoDrain,
   simulateComposerQueueReloadForTests,
   unparkQueuedPrompts,
   updateQueuedPrompt,
   updateQueuedPromptText
 } from './composer-queue'
+import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from './session'
 
 const SESSION_KEY = 'session-abc'
 const QUEUE_STORAGE_KEY = 'hermes.desktop.composerQueue.v1'
@@ -219,6 +227,96 @@ describe('migrateQueuedPrompts', () => {
     expect(getQueuedPrompts('rt-new').map(e => e.text)).toEqual(['stranded'])
     // The dead key is dropped from the store entirely.
     expect($queuedPromptsBySession.get()['rt-old']).toBeUndefined()
+  })
+
+  it('binds fresh local rows to the effective target and migrates only that owner on a later rotation', () => {
+    const tile = '__new__:tile:owner-test'
+    const first = { connectionId: 'mux', profile: 'alias', targetProfile: 'alpha' }
+    const second = { ...first, targetProfile: 'beta' }
+    const key = 'collision'
+    const destination = draftStorageKey(key, first)
+    enqueueQueuedPrompt(tile, { attachments: [], text: 'first' })
+    migrateQueuedPrompts(tile, key, destination)
+    enqueueQueuedPrompt(key, { attachments: [], text: 'second', localDraftKey: draftStorageKey(key, second) })
+    simulateComposerQueueReloadForTests()
+    const [a, b] = getQueuedPrompts(key)
+    expect(queuedForDraft(a, draftStorageKey(key, { connectionId: 'mux', profile: 'alpha' }))).toBe(true)
+    expect(queuedForDraft(a, draftStorageKey(key, second))).toBe(false)
+    expect(queuedForDraft(b, destination)).toBe(false)
+    expect(queuedForDraft(a, draftStorageKey(key, { ...first, connectionId: 'other' }))).toBe(false)
+    expect(migrateQueuedPrompts(key, 'root', draftStorageKey('root', first))).toBe(true)
+    expect(getQueuedPrompts(key)).toEqual([b])
+    expect(getQueuedPrompts('root')).toEqual([{ ...a, localDraftKey: draftStorageKey('root', first) }])
+  })
+
+  it('does not infer an owner for an old untagged row when two profiles claim its id', () => {
+    const old = { id: 'legacy', text: 'kept', attachments: [], queuedAt: 1 }
+    window.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({ [SESSION_KEY]: [old] }))
+    simulateComposerQueueReloadForTests()
+    try {
+      expect(queuedForDraft(old, queueDraftKey(SESSION_KEY))).toBe(true)
+      setSessionOwnerHint(SESSION_KEY, { connectionId: 'mux', profile: 'alias', targetProfile: 'alpha' })
+      setSessionOwnerHint(SESSION_KEY, { connectionId: 'mux', profile: 'alias', targetProfile: 'beta' })
+      expect(queuedForDraft(old, queueDraftKey(SESSION_KEY))).toBe(false)
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([old])
+    } finally {
+      _resetSessionOwnerHintsForTests({ storage: true })
+    }
+  })
+
+  it('leaves foreign and unassigned rows in place during reorder, edit, remove and clear', () => {
+    const owner = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+    const otherKey = draftStorageKey(SESSION_KEY, { ...owner, targetProfile: 'beta' })
+    try {
+      setSessionOwnerHint(SESSION_KEY, owner)
+      const foreign = enqueueQueuedPrompt(SESSION_KEY, { id: 'shared', localDraftKey: otherKey, text: 'beta', attachments: [attachment('b')] })!
+      const a = enqueueQueuedPrompt(SESSION_KEY, { id: 'shared', text: 'first', attachments: [] })!
+      const held = enqueueQueuedPrompt(SESSION_KEY, { text: 'held', attachments: [], localDraftKey: null })!
+      const b = enqueueQueuedPrompt(SESSION_KEY, { text: 'last', attachments: [] })!
+      expect(queueRetryKey(foreign)).not.toBe(queueRetryKey(a))
+      noteQueuedPromptDrainFailure(SESSION_KEY, a.id, a)
+      expect(getQueuedPrompts(SESSION_KEY).map(row => row.drainFailures)).toEqual([undefined, 1, undefined, undefined])
+      clearQueuedPromptDrainFailures(SESSION_KEY, a.id)
+      expect(promoteQueuedPrompt(SESSION_KEY, held.id)).toBe(false)
+      expect(promoteQueuedPrompt(SESSION_KEY, b.id)).toBe(true)
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([foreign, b, held, a])
+      expect(updateQueuedPromptText(SESSION_KEY, held.id, 'wrong')).toBe(false)
+      expect(updateQueuedPromptText(SESSION_KEY, a.id, 'changed')).toBe(true)
+      expect(removeQueuedPrompt(SESSION_KEY, a.id, { expected: a })).toBe(false)
+      expect(removeQueuedPrompt(SESSION_KEY, a.id)).toBe(true)
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([foreign, b, held])
+      clearQueuedPrompts(SESSION_KEY)
+      simulateComposerQueueReloadForTests()
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([foreign, held])
+      clearQueuedPrompts(SESSION_KEY, { verifiedDead: true })
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([foreign, held])
+    } finally {
+      _resetSessionOwnerHintsForTests({ storage: true })
+    }
+  })
+
+  it('claims one old row once and retires only the original send after switching to a same-id twin', () => {
+    const owner = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+    const other = { ...owner, targetProfile: 'beta' }
+    const old = { id: 'legacy', text: 'kept', attachments: [attachment('keep')], queuedAt: 1 }
+    window.localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify({ [SESSION_KEY]: [old] }))
+    simulateComposerQueueReloadForTests()
+    try {
+      setSessionOwnerHint(SESSION_KEY, owner)
+      const target = draftStorageKey(SESSION_KEY, owner)
+      expect(restoreQueuedPrompt(SESSION_KEY, old, target)).toBe(true)
+      simulateComposerQueueReloadForTests()
+      const restored = getQueuedPrompts(SESSION_KEY)[0]!
+      expect(restored).toEqual({ ...old, localDraftKey: target, manualOnly: true })
+      _resetSessionOwnerHintsForTests({ storage: true })
+      setSessionOwnerHint(SESSION_KEY, other)
+      expect(restoreQueuedPrompt(SESSION_KEY, old, draftStorageKey(SESSION_KEY, other))).toBe(false)
+      const twin = enqueueQueuedPrompt(SESSION_KEY, { id: old.id, text: 'other', attachments: [] })!
+      expect(removeQueuedPrompt(SESSION_KEY, old.id, { expected: restored })).toBe(true)
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([twin])
+    } finally {
+      _resetSessionOwnerHintsForTests({ storage: true })
+    }
   })
 
   it('appends after existing target entries (FIFO preserved)', () => {
@@ -472,6 +570,18 @@ describe('composer queue terminal payload persistence', () => {
     resetFrozenQueuedTransportsForTests()
   })
 
+  it('never reuses a namesake terminal selection from another owner', () => {
+    const row = { id: 'shared', attachments: [], text: TERMINAL_CHIP_DRAFT }
+    const first = enqueueQueuedPrompt(SESSION_KEY, { ...row, frozenTransport: SELECTION_A_TRANSPORT })!
+    const other = enqueueQueuedPrompt(SESSION_KEY, { ...row, localDraftKey: draftStorageKey(SESSION_KEY, 'beta'),
+      frozenTransport: 'selection B' })!
+    expect(resolveQueuedPromptTransport(first)).toMatchObject({ ok: true, transportText: SELECTION_A_TRANSPORT })
+    expect(removeQueuedPrompt(SESSION_KEY, first.id, { expected: first })).toBe(true)
+    expect(resolveQueuedPromptTransport(other)).toMatchObject({ ok: true, transportText: 'selection B' })
+    simulateComposerQueueReloadForTests()
+    expect(resolveQueuedPromptTransport(getQueuedPrompts(SESSION_KEY)[0])).toMatchObject({ ok: false })
+  })
+
   it('does not persist frozen terminal CONTENTS into hermes.desktop.composerQueue.v1', () => {
     const entry = enqueueQueuedPrompt(SESSION_KEY, {
       attachments: [],
@@ -481,7 +591,7 @@ describe('composer queue terminal payload persistence', () => {
     })
 
     expect(entry).not.toBeNull()
-    expect(getFrozenQueuedTransport(entry!.id)).toBe(SELECTION_A_TRANSPORT)
+    expect(getFrozenQueuedTransport(entry!)).toBe(SELECTION_A_TRANSPORT)
 
     const raw = String(window.localStorage.getItem(QUEUE_STORAGE_KEY))
 
@@ -508,7 +618,7 @@ describe('composer queue terminal payload persistence', () => {
     expect(restored).toBeDefined()
     expect(restored!.id).toBe(entry!.id)
     expect(restored!.text).toBe(TERMINAL_CHIP_DRAFT)
-    expect(getFrozenQueuedTransport(restored!.id)).toBeUndefined()
+    expect(getFrozenQueuedTransport(restored!)).toBeUndefined()
 
     const resolved = resolveQueuedPromptTransport(restored!)
 
@@ -562,15 +672,15 @@ describe('composer queue terminal payload persistence', () => {
       frozenTransport: '```terminal\nother\n```\n\nsecond'
     })
 
-    expect(getFrozenQueuedTransport(first!.id)).toBeDefined()
+    expect(getFrozenQueuedTransport(first!)).toBeDefined()
     expect(removeQueuedPrompt(SESSION_KEY, first!.id)).toBe(true)
-    expect(getFrozenQueuedTransport(first!.id)).toBeUndefined()
-    expect(getFrozenQueuedTransport(second!.id)).toBeDefined()
+    expect(getFrozenQueuedTransport(first!)).toBeUndefined()
+    expect(getFrozenQueuedTransport(second!)).toBeDefined()
 
     const dequeued = dequeueQueuedPrompt(SESSION_KEY)
 
     expect(dequeued?.id).toBe(second!.id)
-    expect(getFrozenQueuedTransport(second!.id)).toBeUndefined()
+    expect(getFrozenQueuedTransport(second!)).toBeUndefined()
 
     const third = enqueueQueuedPrompt(SESSION_KEY, {
       attachments: [],
@@ -581,7 +691,7 @@ describe('composer queue terminal payload persistence', () => {
 
     clearQueuedPrompts(SESSION_KEY)
 
-    expect(getFrozenQueuedTransport(third!.id)).toBeUndefined()
+    expect(getFrozenQueuedTransport(third!)).toBeUndefined()
     expect(getQueuedPrompts(SESSION_KEY)).toEqual([])
   })
 
@@ -597,12 +707,12 @@ describe('composer queue terminal payload persistence', () => {
 
     expect(migrateQueuedPrompts('rt-old', 'rt-new')).toBe(true)
     expect(entry!.id).toBe(getQueuedPrompts('rt-new')[0]?.id)
-    expect(getFrozenQueuedTransport(entry!.id)).toBe(SELECTION_A_TRANSPORT)
+    expect(getFrozenQueuedTransport(entry!)).toBe(SELECTION_A_TRANSPORT)
 
     const later = getQueuedPrompts('rt-new')[1]!
 
     expect(promoteQueuedPrompt('rt-new', later.id)).toBe(true)
-    expect(getFrozenQueuedTransport(entry!.id)).toBe(SELECTION_A_TRANSPORT)
+    expect(getFrozenQueuedTransport(entry!)).toBe(SELECTION_A_TRANSPORT)
 
     const replacement = '```terminal\nselection B after edit\n```\n\nlook at'
 
@@ -613,7 +723,9 @@ describe('composer queue terminal payload persistence', () => {
         frozenTransport: replacement
       })
     ).toBe(true)
-    expect(getFrozenQueuedTransport(entry!.id)).toBe(replacement)
+    const edited = getQueuedPrompts('rt-new').find(row => row.id === entry!.id)!
+    expect(getFrozenQueuedTransport(entry!)).toBeUndefined()
+    expect(getFrozenQueuedTransport(edited)).toBe(replacement)
     expect(String(window.localStorage.getItem(QUEUE_STORAGE_KEY))).not.toContain('selection B after edit')
 
     expect(
@@ -622,6 +734,6 @@ describe('composer queue terminal payload persistence', () => {
         frozenTransport: null
       })
     ).toBe(true)
-    expect(getFrozenQueuedTransport(entry!.id)).toBeUndefined()
+    expect(getFrozenQueuedTransport(edited)).toBeUndefined()
   })
 })

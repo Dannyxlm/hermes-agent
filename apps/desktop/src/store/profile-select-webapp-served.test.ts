@@ -2,16 +2,18 @@
 import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { setApiRequestConnection, setApiRequestProfile } from '@/api/client'
 import { installBrowserDesktopBridge } from '@/lib/browser-desktop-bridge'
 import { UnservedProfileError } from '@/lib/browser-served-profiles'
 import {
   $gateway,
   activeGatewayProfileKey,
+  ensureGatewayForProfile,
   requestGatewayForAgent,
   setPrimaryGateway,
   setPrimaryGatewayConnectionId
 } from '@/store/gateway'
-import { $activeGatewayProfile, ensureGatewayAgent, ensureGatewayProfile, openGatewayAgent } from '@/store/profile'
+import { $activeGatewayProfile, $gatewaySwapTarget, ensureGatewayAgent, ensureGatewayProfile, openGatewayAgent } from '@/store/profile'
 import { $connection } from '@/store/session'
 import { clearWebappSession, seedWebappSession } from '@/test/webapp-session'
 
@@ -103,6 +105,43 @@ afterEach(() => {
 })
 
 describe('selecting a profile in a Webapp tab', () => {
+  it('keeps the same open primary on a chat click without announcing a switch or replacing the descriptor', async () => {
+    const { primary } = await openTab({ profiles: ['default'], served: ['default'] })
+    setPrimaryGatewayConnectionId(LOCAL_CONNECTION_ID, 'remote', 'default')
+    await ensureGatewayForProfile('default')
+    expect($gateway.get()).toBe(primary)
+    const original = await win.hermesDesktop!.getConnection()
+    $connection.set(original)
+    $activeGatewayProfile.set('default')
+    setApiRequestProfile('default')
+    const swaps = vi.fn()
+    const stop = $gatewaySwapTarget.listen(swaps)
+    const resolve = vi.spyOn(win.hermesDesktop!, 'getConnectionFor')
+    try {
+      await ensureGatewayAgent(LOCAL_CONNECTION_ID, 'default')
+      expect($gateway.get()).toBe(primary)
+      expect(swaps).not.toHaveBeenCalled()
+      expect(resolve).not.toHaveBeenCalled()
+      expect($connection.get()).toBe(original)
+
+      // A source picker owns a commit handoff even if its public coordinates match.
+      const beforeActivate = vi.fn(() => true)
+      await ensureGatewayAgent(LOCAL_CONNECTION_ID, 'default', { beforeActivate })
+      expect(beforeActivate).toHaveBeenCalledOnce()
+      expect(resolve).toHaveBeenCalledOnce()
+      expect(swaps).toHaveBeenCalled()
+
+      // Identity alone is insufficient if REST still points at a different owner.
+      setApiRequestConnection('other')
+      await ensureGatewayAgent(LOCAL_CONNECTION_ID, 'default')
+      expect(resolve).toHaveBeenCalledTimes(2)
+    } finally {
+      stop()
+      setApiRequestConnection(LOCAL_CONNECTION_ID)
+      $connection.set(null)
+    }
+  })
+
   it('rides the tab socket for a profile created since the last inventory read', async () => {
     const gateway: Gateway = { profiles: ['default', 'solo'], served: ['default'] }
     const { primary } = await openTab(gateway)

@@ -60,7 +60,7 @@ def test_load_picker_context_coerces_numeric_yaml_provider():
             }
         },
     )
-    with patch("hermes_cli.config.load_config", return_value=cfg):
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
         ctx = load_picker_context()
     assert ctx.current_provider == "2070"
     assert isinstance(ctx.current_provider, str)
@@ -68,6 +68,30 @@ def test_load_picker_context_coerces_numeric_yaml_provider():
     assert all(isinstance(k, str) for k in ctx.user_providers)
     assert ctx.current_model == "Qwen3.5-9B-Q4_K_M.gguf"
     assert ctx.current_base_url == "http://192.168.1.10:8082/v1"
+
+
+def test_picker_context_owns_its_nested_config_and_skips_unrelated_sections():
+    class Unrelated:
+        def __deepcopy__(self, memo):
+            raise AssertionError("copied unrelated settings")
+
+    cfg = _cfg(
+        providers={"one": {"base_url": "https://one.invalid", "models": {"m": {"label": "original"}}}},
+        custom_providers=[{"name": "two", "base_url": "https://two.invalid", "models": {"n": {"label": "original"}}}],
+    )
+    cfg["model_catalog"] = {"excluded_providers": ["three"]}
+    cfg["terminal"] = Unrelated()
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        first = load_picker_context()
+        expected = load_picker_context()
+        first.user_providers["one"]["models"]["m"]["label"] = "changed"
+        first.custom_providers[0]["models"]["n"]["label"] = "changed"
+        assert first.excluded_providers is not None
+        first.excluded_providers.append("one")
+        assert load_picker_context() == expected
+    assert cfg["providers"]["one"]["models"]["m"]["label"] == "original"
+    assert cfg["custom_providers"][0]["models"]["n"]["label"] == "original"
+    assert cfg["model_catalog"]["excluded_providers"] == ["three"]
 
 
 # ─── with_overrides ────────────────────────────────────────────────────
@@ -464,7 +488,7 @@ def test_end_to_end_with_real_context_no_credentials_leak(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", canary)
     monkeypatch.setenv("ANTHROPIC_API_KEY", canary)
     cfg = _cfg(model={"provider": "openrouter"})
-    with patch("hermes_cli.config.load_config", return_value=cfg):
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
         ctx = load_picker_context()
     payload = build_models_payload(
         ctx, include_unconfigured=True, picker_hints=True,

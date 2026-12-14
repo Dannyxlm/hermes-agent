@@ -2,11 +2,12 @@
 import { atom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { DesktopConnectionsRegistry, DesktopRegistryConnection } from '@/global'
+import type { DesktopRegistryConnection } from '@/global'
 import { $defaultProfileRoute, setDefaultProfile } from '@/store/default-profile'
 import { $connection, workspaceCwdForNewSession } from '@/store/session'
 import { dropTilesForProfile } from '@/store/session-states'
 import { providePortalPresentation } from '@/store/shell-presentation'
+import { MINI, registryWith, SSH_BOX } from '@/test/webapp-saved-gateways'
 import { clearWebappSession, seedWebappSession } from '@/test/webapp-session'
 import { browserOpensWebappWindows, stubBroadcastChannels } from '@/test/webapp-windows'
 
@@ -25,45 +26,6 @@ type RelayWindow = Window & {
 }
 
 const win = window as unknown as RelayWindow
-
-const LOCAL: DesktopRegistryConnection = {
-  id: 'local',
-  kind: 'local',
-  label: 'Hub',
-  tokenPreview: null,
-  tokenSet: false
-}
-
-const MINI: DesktopRegistryConnection = {
-  authMode: 'token',
-  headerNames: [],
-  id: 'mini',
-  kind: 'remote',
-  label: 'Mini',
-  tokenPreview: '...abcdef',
-  tokenSet: true,
-  url: 'https://mini.example.ts.net'
-}
-
-const SSH_BOX: DesktopRegistryConnection = {
-  host: 'box.example',
-  id: 'box',
-  kind: 'ssh',
-  label: 'Work Box',
-  port: 2222,
-  tokenPreview: null,
-  tokenSet: false,
-  user: 'operator'
-}
-
-const registryWith = (rows: DesktopRegistryConnection[]): DesktopConnectionsRegistry => ({
-  connections: [LOCAL, ...rows],
-  lastUsed: 'local',
-  launchMode: 'primary',
-  primary: 'local',
-  secureTokenStorage: true,
-  version: 2
-})
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' }, status })
@@ -1138,6 +1100,41 @@ describe('saved SSH machines in the Webapp', () => {
     expect(
       requests.some(req => req.path === '/hermes/api/relay/mini/api/profiles/sessions/sidebar' && req.background)
     ).toBe(true)
+  })
+
+  it.each([false, true])('keeps the requested live row ahead of newer archived pins (saved gateway %s)', async saved => {
+    vi.stubGlobal('fetch', vi.fn(async (url: URL) => {
+      if (url.pathname === '/hermes/api/gateway-connections') {
+        return json(registryWith(saved ? [MINI] : []))
+      }
+
+      if (!url.pathname.endsWith('/api/profiles/sessions')) {
+        return json({})
+      }
+
+      const remote = url.pathname.includes('/relay/mini/')
+      const rows = (remote ? [5, 3] : [6, 4]).map(last_active => ({
+        id: String(last_active), last_active, profile: 'default'
+      }))
+      const pin = { archived: true, id: 'same', last_active: remote ? 9 : 10, pinned: true, profile: 'default' }
+      const start = Number(url.searchParams.get('offset') || 0)
+      const end = start + Number(url.searchParams.get('limit'))
+
+      return json({ sessions: [...rows.slice(start, end), pin], total: rows.length })
+    }))
+    const desktop = install()
+    const page = (offset: number) => desktop.api<{ sessions: Array<{ connection_id: string; id: string }>; total: number }>({
+      path: `/api/profiles/sessions?limit=1&offset=${offset}&profile=all`
+    })
+    const ids = (rows: Array<{ connection_id: string; id: string }>) => rows.map(row => `${row.connection_id}:${row.id}`)
+    const pins = saved ? ['local:same', 'mini:same'] : ['local:same']
+
+    // Cold local reads merge a prefix. A warm single gateway receives the offset directly.
+    const cold = await page(1)
+    expect(cold.total).toBe(saved ? 4 : 2)
+    expect(ids(cold.sessions)).toEqual([saved ? 'mini:5' : 'local:4', ...pins])
+    expect(ids((await page(1)).sessions)).toEqual(ids(cold.sessions))
+    expect(ids((await page(0)).sessions)).toEqual([...(saved ? ['local:6', 'mini:5'] : ['local:6']), ...pins])
   })
 
   it('excludes non-archived pinned backfill rows when merging archived=only pages across gateways', async () => {

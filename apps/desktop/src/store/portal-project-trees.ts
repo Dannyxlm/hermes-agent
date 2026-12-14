@@ -53,7 +53,8 @@ function carryHydratedSessions(previous: SidebarProjectTree, next: SidebarProjec
 export function setPortalProjectTrees(
   owner: AgentSidebarOwner,
   nodes: readonly SidebarProjectTree[],
-  hydrated = false
+  hydrated = false,
+  newer?: ReadonlySet<string>
 ): void {
   const ownerKey = agentSidebarKey(owner)
   const current = $portalProjectTrees.get()
@@ -87,6 +88,12 @@ export function setPortalProjectTrees(
     }
 
     const prior = previous[node.id]
+    if (newer?.has(node.id)) {
+      if (prior) {
+        next[node.id] = prior
+      }
+      continue
+    }
     next[node.id] = prior?.hydrated
       ? { hydrated: true, node: carryHydratedSessions(prior.node, node) }
       : { hydrated: false, node }

@@ -7,6 +7,7 @@ import pytest
 import storage_limits
 from hermes_cli.session_export import to_legacy_export_dict
 from persistence.core.errors import ExportTooLarge
+from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.api_content import set_latest_user_api_content
 from persistence.sqlite.conversation._store.compression import publish_compression_child
 from persistence.sqlite.conversation._store.core import SessionResumeTooLargeError
@@ -41,6 +42,25 @@ def db(store):
 def _resume_count(db, session_id, *, tip_only=False):
     """The rows a resume would load: the resume guard's count under a limit no test reaches."""
     return assert_resume_safe(db, session_id, max_messages=1_000_000, tip_only=tip_only)
+
+
+def test_read_only_lineage_checks_each_parent_once_without_resolving_prompt_payloads(db):
+    create_session(db, "parent", source="tui")
+    end_session(db, "parent", "compression")
+    create_session(db, "branch", source="tui", parent_session_id="parent", model_config={"_branched_from": "parent"})
+    end_session(db, "branch", "compression")
+    create_session(db, "tip", source="tui", parent_session_id="branch", model_config={"_branched_from": "parent"})
+    reader = StoreHolder(db.db_path, read_only=True)
+    try:
+        statements = []
+        with reader._read_ctx() as conn:
+            conn.set_trace_callback(statements.append)
+        assert _resume_lineage_ids(reader, "tip") == _resume_lineage_ids(db, "tip") == ["branch", "tip"]
+        reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        assert len(reads) == 2
+        assert all("system_prompts" not in sql and "session_activity_steps" not in sql for sql in reads)
+    finally:
+        reader.close()
 
 
 # =========================================================================

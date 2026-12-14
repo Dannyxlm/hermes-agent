@@ -5,10 +5,17 @@ onto server.py's globals (method_ctx.bind_module) and reference them bare."""
 from __future__ import annotations
 
 import contextlib
+import typing
 
 from utils import is_truthy_value
 
 from .method_ctx import bind_module
+
+if typing.TYPE_CHECKING:
+    from tui_gateway import session_registry
+
+    _register_session_notify = session_registry._register_session_notify
+    _unregister_session_notify = session_registry._unregister_session_notify
 
 
 def _tui_compression_config_signature(cfg: dict | None) -> tuple:
@@ -345,13 +352,12 @@ def _sync_session_key_after_compress(
     # Even if the approval module fails to import, anchor session_key on the continuation id.
     session["session_key"] = new_session_id
     with contextlib.suppress(Exception):
-        from approval import gate as approval
         with contextlib.suppress(Exception):
-            approval.unregister_gateway_notify(old_key)
+            _unregister_session_notify(old_key, session)
         from approval.yolo import transfer_session_yolo
         transfer_session_yolo(old_key, new_session_id)
         with contextlib.suppress(Exception):
-            approval.register_gateway_notify(new_session_id, lambda data: _emit_approval_request(sid, data))
+            _register_session_notify(sid, new_session_id, agent)
     # Invalidate any in-flight ``_drain_queued_prompt`` claim taken under the pre-rotation key: a raced
     # drain must not dispatch on the continuation (its envelope is restored to the queue).
     session["_queued_prompt_generation"] = int(session.get("_queued_prompt_generation", 0)) + 1

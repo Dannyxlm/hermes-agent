@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextvars import copy_context
 import json
 import os
 from pathlib import Path
 import sqlite3
+import threading
 
 import pytest
 
@@ -13,7 +16,7 @@ from hermes_constants import reset_hermes_home_override, set_hermes_home_overrid
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
-from tui_gateway import server
+from tui_gateway import project_tree_paging, server
 from tui_gateway.project_tree_paging import encode_cursor
 
 
@@ -132,6 +135,243 @@ def _serve_home(home: Path):
 def test_client_capabilities_advertises_project_sessions_paging():
     result = _ok_rpc("client.capabilities", {"server_requests": True})
     assert result.get("project_sessions_paging") is True
+
+
+@pytest.fixture
+def paging_project(tmp_path, monkeypatch):
+    home, repo = tmp_path / "launch", tmp_path / "repo"
+    home.mkdir()
+    (repo / ".git").mkdir(parents=True)
+    _bind_profiles(monkeypatch, tmp_path, {"default": home})
+    with _serve_home(home):
+        pid = _ok_rpc("projects.create", {"name": "Sample", "folders": [str(repo)]})["project"]["id"]
+        ids = _seed_chats(home, 6, cwd=str(repo), project_id=pid, git_repo_root=str(repo))
+        _ok_rpc("projects.tree", {"preview_limit": 1})  # initialize discovery policy
+        builds = []
+        build = server._build_project_tree
+
+        def count(reader, **kwargs):
+            builds.append((reader.scope.hermes_home_key, kwargs.get("only_project_id"), kwargs["session_limit"]))
+            return build(reader, **kwargs)
+
+        monkeypatch.setattr(server, "_build_project_tree", count)
+        yield home, pid, ids, builds
+
+
+def _lane_rows(project):
+    return [row for repo in project["repos"] for group in repo["groups"] for row in group["sessions"]]
+
+
+@pytest.mark.parametrize("late_tree", [False, True], ids=["older-active-project", "older-tree-finishes-last"])
+def test_paged_rename_never_resurrects_an_older_title(paging_project, monkeypatch, late_tree):
+    """Membership, ordering and cursor are identical before and after a title-only edit."""
+    from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+
+    home, pid, ids, builds = paging_project
+    marker = ids[-1]
+    params = {"project_id": pid, "limit": 3}
+    started, release = threading.Event(), threading.Event()
+    publish = project_tree_paging._store_snapshot
+
+    def delay_first(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            assert release.wait(30)
+        return publish(*args, **kwargs)
+
+    def overview():
+        return _ok_rpc("projects.tree", {"per_project_limit": 3, "pinned_ids": [marker]})["projects"][0]
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            if late_tree:
+                monkeypatch.setattr(project_tree_paging, "_store_snapshot", delay_first)
+                pending = worker.submit(copy_context().run, overview)
+                assert started.wait(10)
+            else:
+                old = _ok_rpc("projects.project_sessions", params)["project"]
+            with open_persistence(profile_scope(home=home)) as db:
+                raw_holder(db)._execute_write(
+                    lambda conn: conn.execute("UPDATE sessions SET title='Renamed' WHERE id=?", (marker,)))
+            invalidate_profile_cache(home)
+            refreshed = overview()
+            assert refreshed["shelfSessions"][0]["title"] == "Renamed"
+        finally:
+            release.set()
+        if late_tree:
+            old = pending.result(timeout=10)
+        assert old["nextCursor"] == refreshed["nextCursor"]
+    page = _ok_rpc("projects.project_sessions", {**params, "cursor": refreshed["nextCursor"]})["project"]
+    assert [row["id"] for row in _lane_rows(page)] == ids[3:]
+    assert _lane_rows(page)[-1]["title"] == "Renamed"
+    assert len(builds) == 2  # late publication cannot even evict the usable, newer snapshot
+
+
+def test_paged_first_page_reuses_only_a_current_complete_project(paging_project):
+    """A warm explicit project needs fresh decorations, not another full profile scan."""
+    home, pid, ids, builds = paging_project
+    params = {"project_id": pid, "limit": 2}
+    tree = _ok_rpc("projects.tree", {"per_project_limit": 3, "pinned_ids": [ids[-1]]})["projects"][0]
+    page = _ok_rpc("projects.project_sessions", {**params, "pinned_ids": [ids[-2]]})["project"]
+    assert tree["shelfSessions"][0]["id"] == ids[-1]
+    assert [row["id"] for row in _lane_rows(page)] == ids[:2]
+    assert [row["id"] for row in page["shelfSessions"]] == [ids[-2]]
+    assert len(builds) == 1
+
+    # A narrower explicit scan must not silently inherit the full overview window.
+    narrow = _ok_rpc("projects.project_sessions", {**params, "session_limit": 3})["project"]
+    assert narrow["sessionCount"] == 3
+    assert len(builds) == 2
+
+    # Cross-connection writes with no watcher or in-process invalidation.
+    with open_persistence(profile_scope(home=home)) as db:
+        raw_holder(db)._execute_write(
+            lambda conn: conn.execute("UPDATE sessions SET archived=1 WHERE id=?", (ids[0],)))
+    refreshed = _ok_rpc("projects.project_sessions", params)["project"]
+    assert [row["id"] for row in _lane_rows(refreshed)] == ids[1:3]
+    assert refreshed["sessionCount"] == 5
+    assert len(builds) == 3
+    _ok_rpc("projects.update", {"id": pid, "name": "New label"})
+    tail = _ok_rpc("projects.project_sessions", {**params, "cursor": refreshed["nextCursor"]})["project"]
+    assert tail["label"] == "New label"
+    assert [row["id"] for row in _lane_rows(tail)] == ids[3:5]
+    assert len(builds) == 4
+
+
+@pytest.mark.parametrize("from_tree", [False, True], ids=["drill-in", "overview"])
+def test_cursor_keeps_promoted_unseen_chat_and_refreshes_contents(paging_project, from_tree):
+    home, pid, ids, _ = paging_project
+    params = {"project_id": pid, "limit": 2}
+    if from_tree:
+        head = _ok_rpc("projects.tree", {"per_project_limit": 2})["projects"][0]
+    else:
+        head = _ok_rpc("projects.project_sessions", params)["project"]
+    assert head["sessionIds"] == ids[:2]
+
+    # A reply from another client moves the last row of page two above our
+    # anchor. Another unseen chat leaves the project listing entirely.
+    with open_persistence(profile_scope(home=home)) as db:
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET last_activity_at=?, title=? WHERE id=?",
+            (1_700_100_000.0, "New activity", ids[3])))
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET archived=1 WHERE id=?", (ids[4],)))
+
+    middle = _ok_rpc("projects.project_sessions", {**params, "cursor": head["nextCursor"]})["project"]
+    assert middle["sessionIds"] == ids[2:4]
+    assert [row["id"] for row in _lane_rows(middle)] == ids[2:4]
+    assert middle["sessionCount"] == 5
+    promoted = next(row for row in _lane_rows(middle) if row["id"] == ids[3])
+    assert promoted["title"] == "New activity"
+    assert promoted["last_active"] == 1_700_100_000.0
+    assert middle["hasMore"] and middle["nextCursor"]
+    tail = _ok_rpc("projects.project_sessions", {**params, "cursor": middle["nextCursor"]})["project"]
+    assert tail["sessionIds"] == ids[5:]
+    assert not tail["hasMore"] and tail["nextCursor"] is None
+    refreshed = _ok_rpc("projects.project_sessions", params)["project"]
+    assert refreshed["sessionIds"] == [ids[3], ids[0]]
+
+
+def test_new_first_page_rechecks_git_while_cursor_retains_its_snapshot(paging_project, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from tui_gateway import git_probe
+
+    _, pid, ids, builds = paging_project
+    params = {"project_id": pid, "limit": 2}
+    tick = project_tree_paging.time.monotonic()
+    monkeypatch.setattr(project_tree_paging, "time", SimpleNamespace(monotonic=lambda: tick))
+    monkeypatch.setattr(git_probe, "resolve", lambda cwd: None)
+    page = _ok_rpc("projects.project_sessions", params)["project"]
+    assert page["repos"][0]["groups"][0]["label"] == "main"
+
+    # A linked checkout can appear with no change to state.db or projects.db.
+    tick += 31
+    monkeypatch.setattr(git_probe, "resolve", lambda cwd: {
+        "repo_root": str(tmp_path / "parent"), "worktree_root": str(tmp_path / "repo"), "is_main": False})
+    tail = _ok_rpc("projects.project_sessions", {**params, "cursor": page["nextCursor"]})["project"]
+    assert [row["id"] for row in _lane_rows(tail)] == ids[2:4]
+    assert len(builds) == 1
+    refreshed = _ok_rpc("projects.project_sessions", params)["project"]
+    assert refreshed["repos"][0]["groups"][0]["label"] == "repo"
+    assert len(builds) == 2
+
+
+def test_queued_paged_requests_share_only_equivalent_rankings(paging_project, monkeypatch, tmp_path):
+    from tests.fixtures.storage_holder import long_reads_held
+
+    home, _, ids, builds = paging_project
+    coder = tmp_path / "coder"
+    coder.mkdir()
+    _bind_profiles(monkeypatch, tmp_path, {"default": home, "coder": coder})
+    target = str(tmp_path / "repo")
+    pid = _ok_rpc("projects.create", {"name": "Other", "profile": "coder", "folders": [target]})["project"]["id"]
+    other_ids = _seed_chats(coder, 4, cwd=target, prefix="other", project_id=pid, git_repo_root=target)
+    shapes = [{"per_project_limit": size, "pinned_ids": [ids[-size]]} for size in (1, 2, 3)]
+    shapes += [{"per_project_limit": 3, "session_limit": 2}, {"per_project_limit": 3, "profile": "coder"}]
+    queued = threading.Event()
+    gate = server._TREE_BUILD_LOCK
+
+    class ObserveQueue:
+        arrivals = 0
+
+        def __enter__(self):
+            gate.acquire()
+
+        def __exit__(self, *exc):
+            self.arrivals += 1
+            if self.arrivals == len(shapes):
+                queued.set()
+            gate.release()
+
+    monkeypatch.setattr(server, "_TREE_BUILD_LOCK", ObserveQueue())
+    with ThreadPoolExecutor(max_workers=len(shapes)) as pool:
+        for _ in range(server._TREE_BUILD_CAP):
+            server._TREE_BUILD_SLOTS.acquire()
+        try:
+            requests = [pool.submit(copy_context().run, _ok_rpc, "projects.tree", shape) for shape in shapes]
+            assert queued.wait(10)
+            assert not builds
+            assert long_reads_held(server._get_db()) == 0
+        finally:
+            for _ in range(server._TREE_BUILD_CAP):
+                server._TREE_BUILD_SLOTS.release()
+        for size, future in enumerate(requests[:3], 1):
+            node = future.result(timeout=10)["projects"][0]
+            assert [row["id"] for row in node["previewSessions"]] == ids[:size]
+            assert [row["id"] for row in node["shelfSessions"]] == [ids[-size]]
+            assert node["shelfSessions"][0]["preview"] == f"message body for {ids[-size]}"
+        limited, other = (future.result(timeout=10)["projects"][0] for future in requests[3:])
+        assert limited["sessionCount"] == 2
+        assert [row["id"] for row in limited["previewSessions"]] == ids[:2]
+        assert [row["id"] for row in other["previewSessions"]] == other_ids[:3]
+        assert all(row["profile"] == "coder" for row in other["previewSessions"])
+    assert len(builds) == 3
+    assert set(builds) == {(os.path.normcase(str(home)), None, limit) for limit in (None, 2)} | {
+        (os.path.normcase(str(coder)), None, None)}
+    assert long_reads_held(server._get_db()) == 0
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, CancelledError])
+def test_failed_paged_rank_releases_reader_and_never_seeds_cache(paging_project, monkeypatch, failure):
+    from tests.fixtures.storage_holder import long_reads_held
+
+    _, pid, ids, builds = paging_project
+    build = server._build_project_tree
+
+    def interrupt(*args, **kwargs):
+        build(*args, **kwargs)
+        raise failure("rank interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "_build_project_tree", interrupt)
+        assert _rpc("projects.tree", {"per_project_limit": 2})["error"]["code"] == 5061
+    assert long_reads_held(server._get_db()) == 0
+    assert not server._TREE_BUILDS
+    params = {"project_id": pid, "limit": 2}
+    assert _ok_rpc("projects.project_sessions", params)["project"]["sessionIds"] == ids[:2]
+    assert len(builds) == 2
+    assert _ok_rpc("projects.project_sessions", params)["project"]["sessionIds"] == ids[:2]
+    assert len(builds) == 2
 
 
 def test_projects_tree_paged_returns_25_chats_exact_total_cursor_and_shrinks_payload(monkeypatch, tmp_path):
@@ -727,3 +967,23 @@ def test_off_page_compressed_conversation_skips_tip_preview_scan_until_paged(mon
         ]
         p2_rows = [s for r in p2["repos"] for g in r["groups"] for s in g["sessions"]]
         assert next(s for s in p2_rows if s["id"] == "comp-tip")["preview"] == "compressed tip preview body"
+
+
+def test_mutating_a_paged_lineage_cannot_add_a_shelf_row_on_the_next_request(paging_project):
+    home, pid, ids, builds = paging_project
+    root, tip = ids[-1], ids[-2]
+
+    def compress(conn):
+        conn.execute("UPDATE sessions SET ended_at=started_at+1, end_reason='compression' WHERE id=?", (root,))
+        conn.execute("UPDATE sessions SET parent_session_id=? WHERE id=?", (root, tip))
+
+    with open_persistence(profile_scope(home=home)) as db:
+        raw_holder(db)._execute_write(compress)
+    params = {"project_id": pid, "limit": len(ids)}
+    first = _ok_rpc("projects.project_sessions", params)["project"]
+    row = next(row for row in _lane_rows(first) if row["id"] == tip)
+    assert root in row["_lineage_ids"]
+    row["_lineage_ids"].append("caller-edit")
+    again = _ok_rpc("projects.project_sessions", {**params, "limit": 1, "pinned_ids": ["caller-edit"]})["project"]
+    assert again["shelfSessions"] == []
+    assert len(builds) == 1

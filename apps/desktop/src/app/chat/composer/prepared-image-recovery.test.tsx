@@ -3,10 +3,39 @@ import { afterEach, expect, test, vi } from 'vitest'
 
 import { preparedSubmissionKey, writePreparedSubmission } from '@/app/session/hooks/use-prompt-actions/prepared-submissions'
 import { captureSubmissionDestination } from '@/app/session/hooks/use-prompt-actions/submission-destination'
+import * as sessionStates from '@/store/session-states'
 
 import { PreparedImageRecovery } from './prepared-image-recovery'
 
-afterEach(() => { localStorage.clear() })
+afterEach(() => { vi.restoreAllMocks(); localStorage.clear() })
+
+test('two profiles behind one dial alias recover only their own images, including a switch just before click', async () => {
+  const request = vi.fn()
+  const restore = vi.fn()
+  const a = { connectionId: 'host', profile: 'front', targetProfile: 'writer' }
+  const b = { ...a, targetProfile: 'artist' }
+  const owner = vi.spyOn(sessionStates, 'knownOwnerForSession').mockReturnValue(a)
+  const renderRecovery = () => <PreparedImageRecovery occupied={false} onRestore={restore} request={request} sessionKey="same" />
+
+  for (const route of [a, b]) {
+    const label = route.targetProfile
+    const attachments = [{ id: label, label, kind: 'image' as const }]
+    const key = preparedSubmissionKey('same', captureSubmissionDestination('same', request, { owner: route }), label, attachments)
+    await writePreparedSubmission(key, { id: label, attachments, owner: route, text: label, params: {} })
+  }
+
+  const view = render(renderRecovery())
+  expect(await screen.findByText('writer')).toBeTruthy()
+  expect(screen.queryByText('artist')).toBeNull()
+  owner.mockReturnValue(b)
+  fireEvent.click(screen.getByRole('button'))
+  expect(restore).not.toHaveBeenCalled()
+  view.rerender(renderRecovery())
+  expect(screen.queryByText('writer')).toBeNull()
+  expect(await screen.findByText('artist')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button'))
+  expect(restore).toHaveBeenCalledExactlyOnceWith('artist', [expect.objectContaining({ id: 'artist' })], 'artist')
+})
 
 test('reopened composer offers exact image occurrence only for its original destination', async () => {
   const request = vi.fn()

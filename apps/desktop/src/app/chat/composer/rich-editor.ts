@@ -480,7 +480,9 @@ export function rangeBeforeCaret(editor: HTMLElement, length: number): Range | n
  *  `fragment`, leaving the caret after it. Returns whether it ran. Spans split
  *  text nodes (see rangeBeforeCaret) — a token typed around existing chips
  *  still commits in place instead of falling back to a full re-render. */
-export function replaceBeforeCaret(editor: HTMLElement, length: number, fragment: DocumentFragment) {
+export function replaceBeforeCaret(
+  editor: HTMLElement, length: number, fragment: DocumentFragment, beforeEdit?: () => void
+) {
   const range = rangeBeforeCaret(editor, length)
 
   if (!range) {
@@ -489,6 +491,7 @@ export function replaceBeforeCaret(editor: HTMLElement, length: number, fragment
 
   const tail = fragment.lastChild
 
+  beforeEdit?.()
   range.deleteContents()
   range.insertNode(fragment)
 
@@ -517,7 +520,7 @@ export function replaceBeforeCaret(editor: HTMLElement, length: number, fragment
  *  between zero-length text nodes. Reading those as content made the caret look
  *  like it was after plain text; the delete declined and Chromium's own
  *  backspace bounced between the leftovers instead of removing the chip. */
-export function deleteChipBeforeCaret(editor: HTMLElement): boolean {
+export function deleteChipBeforeCaret(editor: HTMLElement, beforeEdit?: () => void): boolean {
   const hit = composerSelectionRange(editor)
 
   if (!hit || !hit.range.collapsed) {
@@ -542,6 +545,7 @@ export function deleteChipBeforeCaret(editor: HTMLElement): boolean {
   }
 
   const after = meaningfulNextSibling(chip)
+  beforeEdit?.()
   chip.remove()
 
   // Drop the auto-inserted trailing space; keep any real following text.
@@ -573,13 +577,14 @@ export function deleteChipBeforeCaret(editor: HTMLElement): boolean {
 
 /** Remove a non-collapsed selection in-editor. Skips collapsed carets so word/
  *  line delete (Opt/Cmd+Backspace) stays native. Returns whether anything ran. */
-export function deleteSelectionInEditor(editor: HTMLElement) {
+export function deleteSelectionInEditor(editor: HTMLElement, beforeEdit?: () => void) {
   const hit = composerSelectionRange(editor)
 
   if (!hit || hit.range.collapsed) {
     return false
   }
 
+  beforeEdit?.()
   hit.range.deleteContents()
   hit.range.collapse(true)
   hit.selection.removeAllRanges()

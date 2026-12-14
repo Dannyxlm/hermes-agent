@@ -54,8 +54,8 @@ describe('useMessageStream delta flush scheduling', () => {
 
   afterEach(() => {
     cleanup()
-    vi.useRealTimers()
     vi.restoreAllMocks()
+    vi.useRealTimers()
   })
 
   it('flushes streaming text on a bounded timer while the window is unfocused', async () => {
@@ -75,29 +75,34 @@ describe('useMessageStream delta flush scheduling', () => {
 
   it('flushes queued text immediately when a hidden window becomes visible', () => {
     vi.mocked(performance.now).mockReturnValue(0)
+    const visibility = vi.spyOn(globalThis.document, 'visibilityState', 'get').mockReturnValue('hidden')
     mountStream()
+    const schedule = vi.spyOn(globalThis, 'setTimeout')
+    const cancel = vi.spyOn(globalThis, 'clearTimeout')
 
     act(() => stream.appendDelta(SID, 'caught up on focus'))
     expect(assistantText()).toBe('')
     expect(vi.getTimerCount()).toBe(1)
 
-    Object.defineProperty(globalThis.document, 'visibilityState', {
-      configurable: true,
-      value: 'visible'
-    })
-
+    // Visibility also schedules independent repository refreshes. Only the
+    // timer for the pending stream flush must be cancelled by this event.
+    expect(schedule).toHaveBeenCalledTimes(1)
+    const flushTimer = schedule.mock.results[0]!.value
+    visibility.mockReturnValue('visible')
     act(() => globalThis.document.dispatchEvent(new Event('visibilitychange')))
 
     expect(assistantText()).toBe('caught up on focus')
-    expect(vi.getTimerCount()).toBe(0)
+    expect(cancel).toHaveBeenCalledWith(flushTimer)
+    const writes = updateSessionState.mock.calls.length
+    act(() => {
+      vi.advanceTimersByTime(400)
+    })
+    expect(updateSessionState).toHaveBeenCalledTimes(writes)
   })
 
   it('flushes queued text on focus when visibility remains visible', () => {
     vi.mocked(performance.now).mockReturnValue(0)
-    Object.defineProperty(globalThis.document, 'visibilityState', {
-      configurable: true,
-      value: 'visible'
-    })
+    vi.spyOn(globalThis.document, 'visibilityState', 'get').mockReturnValue('visible')
     mountStream()
 
     act(() => stream.appendDelta(SID, 'focused without visibility change'))

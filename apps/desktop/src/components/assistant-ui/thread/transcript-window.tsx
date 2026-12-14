@@ -1,8 +1,11 @@
 import { createContext, type ReactNode, useContext, useMemo } from 'react'
 
+import type { ProfileScope } from '@/api/client'
 import type { ChatMessage } from '@/lib/chat-messages'
 
 export interface TranscriptWindowValue {
+  /** Timeline and row jumps must address the same owner. A null scope disables remote history. */
+  historyScope?: ProfileScope
   /** Store holds older messages the runtime window has not materialized. */
   olderAvailable: boolean
   /** Direct row addressing replaces only the display page; null means no jump. */
@@ -22,6 +25,7 @@ export interface TranscriptWindowValue {
 }
 
 const DEFAULT_TRANSCRIPT_WINDOW: Required<TranscriptWindowValue> = {
+  historyScope: null,
   olderAvailable: false,
   expandWindow: () => {},
   expandNewerWindow: async () => false,

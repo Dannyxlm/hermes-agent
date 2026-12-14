@@ -57,7 +57,7 @@ import { deferred } from '../../../test/deferred'
 import { FakeWebSocket } from '../../../test/fake-gateway-socket'
 
 import { takeGatewaySurvivor } from './gateway-hmr-survivor'
-import { primaryRuntimeConnectionId, useGatewayBoot } from './use-gateway-boot'
+import { useGatewayBoot } from './use-gateway-boot'
 
 vi.mock(import('@/store/notifications'), async importOriginal => ({
   ...(await importOriginal()),
@@ -83,20 +83,6 @@ let connectionApplied: null | (() => void) = null
 let powerResume: null | (() => void) = null
 let backendExit: null | ((payload?: unknown) => void) = null
 
-describe('primaryRuntimeConnectionId', () => {
-  it('uses the registry identity when the primary connection has one', () => {
-    expect(primaryRuntimeConnectionId({ connectionId: ' tower ', mode: 'remote' })).toBe('tower')
-  })
-
-  it('uses the stable local identity for an app-managed backend', () => {
-    expect(primaryRuntimeConnectionId({ mode: 'local' })).toBe('local')
-  })
-
-  it('returns null for an unknown remote identity so the caller falls back to live-connection scoping', () => {
-    expect(primaryRuntimeConnectionId({ mode: 'remote' })).toBeNull()
-  })
-})
-
 const primaryConn = {
   authMode: 'token' as 'oauth' | 'token',
   baseUrl: 'https://vps.example.com',
@@ -121,6 +107,16 @@ function fakeDesktop() {
   let bootProgressHandler: ((payload: Record<string, unknown>) => void) | null = null
 
   return {
+    api: vi.fn(async ({ path }: { path: string }): Promise<unknown> => {
+      if (path === '/api/profiles/active') {
+        return { active: 'default', current: 'default' }
+      }
+      if (path === '/api/profiles') {
+        return { profiles: [{ is_default: true, name: 'default' }] }
+      }
+
+      throw new Error(`Unexpected gateway boot request: ${path}`)
+    }),
     getConnection: vi.fn(async (profile?: null | string) => {
       const key = (profile ?? '').trim()
 

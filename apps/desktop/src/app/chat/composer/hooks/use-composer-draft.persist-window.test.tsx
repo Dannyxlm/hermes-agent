@@ -2,7 +2,9 @@ import { act, cleanup, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { clearSessionDraft, mainComposerScope, stashSessionDraft, takeSessionDraft } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
 import { DRAFT_STASH_STORAGE_KEY } from '@/store/composer-draft-stash'
+import { forgetSessionOwnerHint, setSessionOwnerHint } from '@/store/session'
 
 import { TYPING_STORE_IDLE_MS } from '../composer-store-writer'
 import { DRAFT_PERSIST_DEBOUNCE_MS, type QueueEditState } from '../composer-utils'
@@ -124,6 +126,29 @@ describe('useComposerDraft — the draft stash window starts at the keystroke', 
     window.dispatchEvent(new Event('beforeunload'))
 
     expect(takeSessionDraft(SCOPE).text).toBe('hello closing')
+  })
+
+  it.each(['beforeunload', 'pagehide'])('preserves the scoped draft behind a queue edit on %s', event => {
+    const owner = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+    const key = draftStorageKey(SCOPE, owner)
+    setSessionOwnerHint(SCOPE, owner)
+    stashSessionDraft(key, 'unsent draft', [])
+    try {
+      const { getByTestId, rerender } = render(<Harness />)
+      const editor = getByTestId('editor')
+      expect(editor.textContent).toBe('unsent draft')
+      queueEditRef.current = { sessionKey: SCOPE, entryId: 'queued', draft: 'unsent draft', attachments: [] }
+      rerender(<Harness />)
+      act(() => draft.loadIntoComposer('edited queued message', []))
+      expect(editor.textContent).toBe('edited queued message')
+      window.dispatchEvent(new Event(event))
+      expect(takeSessionDraft(key).text).toBe('unsent draft')
+    } finally {
+      cleanup()
+      queueEditRef.current = null
+      forgetSessionOwnerHint(SCOPE, owner)
+      clearSessionDraft(key)
+    }
   })
 
   it('does not write a draft another window sent back when this untouched window closes', () => {

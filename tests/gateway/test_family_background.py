@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.session_controls import AuthorityConnection
+from hermes_family import read_profile
+from persistence_assembly import close_stores_under, store_location
 from tests.gateway.test_local_source_labels import _authority
 
 
@@ -17,12 +19,11 @@ async def test_shared_owner_background_records_bound_session_before_run(tmp_path
     done, seen = threading.Event(), []
 
     def build(authority, policy, live, task_id, **kw):
-        with authority.db._read_ctx() as conn:
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            assert 'work_launches' in tables
-            row = conn.execute('SELECT * FROM work_launches WHERE child_session_id=?', (task_id,)).fetchone()
-            assert row is not None
-            seen.append(dict(row))
+        path = store_location(authority.persistence.scope)
+        assert path is not None
+        launches = read_profile("default", path).launches
+        row, = [item for item in launches if item["child_session_id"] == task_id]
+        seen.append(row)
         return SimpleNamespace(run_conversation=lambda **kw: {'completed': True, 'final_response': 'ok'}, close=lambda: done.set())
 
     monkeypatch.setattr(side, '_side_agent', build)
@@ -39,7 +40,8 @@ async def test_shared_owner_background_records_bound_session_before_run(tmp_path
         assert seen[0]['child_session_id'] == task
         assert seen[0]['kind'] == 'background'
         assert seen[0]['title'] == 'background task'
-        assert authority.db.get_session(task)['parent_session_id'] is None
+        child = authority.persistence.sessions.get(task)
+        assert child is not None and child.parent_session_id is None
     finally:
         await connection.close()
-        authority.db.close()
+        close_stores_under(authority.persistence.scope.profile_dir)

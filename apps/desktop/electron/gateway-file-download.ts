@@ -16,11 +16,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 
+import { PROFILE_EXPORT_TIMEOUT_MS } from '../../shared/src/desktop-wait-budgets'
+import { completeProfileArchive, isProfileArchiveResponse } from '../../shared/src/profile-archive-path'
+
 // Minimal shape of the response objects we consume. Both Node's
 // http.IncomingMessage and Electron net's IncomingMessage satisfy it.
 export interface ReadableLike {
   on(event: 'data', listener: (chunk: Buffer | Uint8Array | string) => void): unknown
-  on(event: 'end', listener: () => void): unknown
+  on(event: 'end' | 'close' | 'aborted', listener: () => void): unknown
   on(event: 'error', listener: (err: Error) => void): unknown
   pause?: () => void
   resume?: () => void
@@ -57,9 +60,9 @@ export interface PumpDeps {
 // streaming save and the data-URL fallback in main.ts, and exercised directly
 // by the real-filesystem tests so the guarantees are proven against node:fs,
 // not only against fakes.
-export function fsPumpDeps(): PumpDeps {
+export function fsPumpDeps(mode?: number): PumpDeps {
   return {
-    createWriteStream: tempPath => fs.createWriteStream(tempPath, { flags: 'wx' }),
+    createWriteStream: tempPath => fs.createWriteStream(tempPath, { flags: 'wx', mode }),
     rename: (fromPath, toPath) => fs.promises.rename(fromPath, toPath),
     unlink: tempPath => fs.promises.unlink(tempPath)
   }
@@ -180,11 +183,15 @@ export function downloadTempPath(destPath: string): string {
 // the returned promise rejects. (Opening `destPath` directly truncated it on the
 // spot and the error path then unlinked it, destroying a pre-existing file the
 // user had chosen to overwrite; #96597.)
-export function pumpStreamToFile(res: ReadableLike, destPath: string, deps: PumpDeps): Promise<void> {
+export function pumpStreamToFile(
+  res: ReadableLike, destPath: string, deps: PumpDeps, archiveLength?: string | null
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const tempPath = (deps.tempPathFor ?? downloadTempPath)(destPath)
     const ws = deps.createWriteStream(tempPath)
     let failed = false
+    let ended = false
+    let received = 0
 
     // Ownership gate. An exclusive open can fail BEFORE this pump has created
     // anything at `tempPath` (EEXIST on a collision, EACCES, a missing parent);
@@ -283,6 +290,13 @@ export function pumpStreamToFile(res: ReadableLike, destPath: string, deps: Pump
 
     ws.on('error', fail)
     res.on('error', fail)
+    // Some transports report a premature close without an error. Only end
+    // authorizes replacement, and close normally follows a successful end.
+    const interrupted = () => {
+      if (!ended) { fail(new Error('Incomplete download.')) }
+    }
+    res.on('aborted', interrupted)
+    res.on('close', interrupted)
 
     res.on('data', chunk => {
       if (failed) {
@@ -290,6 +304,7 @@ export function pumpStreamToFile(res: ReadableLike, destPath: string, deps: Pump
       }
 
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+      received += buffer.length
       const ok = ws.write(buffer)
 
       // Backpressure: pause the source until the file stream drains so we never
@@ -305,10 +320,16 @@ export function pumpStreamToFile(res: ReadableLike, destPath: string, deps: Pump
     })
 
     res.on('end', () => {
-      if (failed) {
+      if (failed || ended) {
         return
       }
 
+      ended = true
+      if (archiveLength !== undefined && !completeProfileArchive(received, archiveLength)) {
+        fail(new Error('Incomplete profile archive.'))
+
+        return
+      }
       finish()
     })
   })
@@ -407,6 +428,22 @@ export function gatewayFilePath(rawPath: unknown): string {
 export interface GatewayFileSaveContext {
   fallbackName: string
   suggested: string
+  /** Constructed by main after a native profile save dialog. The destination never goes on the wire. */
+  profileArchive?: { destination: string; body: string }
+}
+
+/** Profile archives are built before headers arrive. Keep ordinary downloads on the GET budget. */
+export function downloadRequest(context: GatewayFileSaveContext, timeoutMs: number) {
+  if (context.profileArchive) {
+    return {
+      method: 'POST' as const,
+      headers: { 'Content-Type': 'application/json' },
+      body: context.profileArchive.body,
+      timeoutMs: PROFILE_EXPORT_TIMEOUT_MS
+    }
+  }
+
+  return { method: 'GET' as const, timeoutMs }
 }
 
 export interface GatewaySaveDialogResult {
@@ -418,12 +455,14 @@ export interface GatewayFileSaveResult {
   canceled?: boolean
   path?: string
   saved: boolean
+  unsupported?: boolean
 }
 
 export interface GatewaySaveDialogOptions {
   defaultPath: string
   filters?: SaveDialogFilter[]
   title: string
+  properties?: Array<'createDirectory' | 'showOverwriteConfirmation'>
 }
 
 export interface GatewayFileSaveDeps {
@@ -496,17 +535,32 @@ export async function finalizeGatewayDownload(
     responseError = error
   })
 
+  // Some older gateways answer a missing route with the SPA's HTML and HTTP 200.
+  let archiveLength: string | null | undefined
+  if (context.profileArchive) {
+    const type = String(response.headers['content-type'] ?? response.headers['Content-Type'] ?? '')
+    if (!isProfileArchiveResponse(statusCode, type)) {
+      abort()
+
+      return { saved: false, unsupported: true }
+    }
+    const length = response.headers['content-length'] ?? response.headers['Content-Length']
+    archiveLength = length === undefined ? null : String(length)
+  }
+
   const disposition: string | string[] | undefined =
     response.headers['content-disposition'] || response.headers['Content-Disposition']
 
   const filename: string = filenameFromContentDisposition(disposition) || context.suggested || context.fallbackName
 
   try {
-    const result: GatewaySaveDialogResult = await deps.showSaveDialog({
-      defaultPath: filename,
-      filters: saveDialogFilters(filename),
-      title: 'Save File'
-    })
+    const result: GatewaySaveDialogResult = context.profileArchive
+      ? { filePath: context.profileArchive.destination, canceled: false }
+      : await deps.showSaveDialog({
+          defaultPath: filename,
+          filters: saveDialogFilters(filename),
+          title: 'Save File'
+        })
 
     if (result.canceled || !result.filePath) {
       abort()
@@ -518,7 +572,9 @@ export async function finalizeGatewayDownload(
       throw responseError
     }
 
-    await pumpStreamToFile(response, result.filePath, deps.pump ?? fsPumpDeps())
+    await pumpStreamToFile(
+      response, result.filePath, deps.pump ?? fsPumpDeps(context.profileArchive ? 0o600 : undefined), archiveLength
+    )
 
     return { path: result.filePath, saved: true }
   } catch (error) {
@@ -549,6 +605,8 @@ function readGatewayErrorText(response: ReadableLike): Promise<string> {
 
     response.on('end', finish)
     response.on('error', finish)
+    response.on('aborted', finish)
+    response.on('close', finish)
   })
 }
 

@@ -88,6 +88,15 @@ test('mergePerConnectionSessionWindow caps each connection independently and pre
   )
 })
 
+test('archived pins backfill after each host gets its live window, even with shared ids', () => {
+  const pins = ['local', 'remote'].map(connection_id => ({
+    connection_id, id: 'pin', profile: 'default', archived: true, pinned: true
+  }))
+  const live = ['local', 'remote'].map(connection_id => ({ connection_id, id: 'live', profile: 'default' }))
+
+  assert.deepEqual(mergePerConnectionSessionWindow([...pins, ...live], 1), [...live, ...pins])
+})
+
 test('tagPrimarySessionRows stamps primary connection_id onto primary aggregate errors when pinned to a remote gateway', () => {
   const payload = {
     errors: [{ error: 'database is locked', profile: 'laptop' }],

@@ -117,24 +117,42 @@ describe('rail page preloading', () => {
     // And the data those pages lay out from, so they paint final rows instead of placeholders.
     expect(nested.agentOverview).toHaveBeenCalled()
     expect(nested.capabilities).toHaveBeenCalled()
-    expect(nested.artifacts).toHaveBeenCalled()
+    // Library's chunk is warm, but its item index reads chat transcripts: that waits for Library.
+    expect(nested.artifacts).not.toHaveBeenCalled()
   })
 
-  // Classic has no rail: like main, it loads a page and its reads (the artifact index fetches every
-  // recent transcript) only when the page opens.
+  it('warms Library on rail hover or focus without reading its item index', async () => {
+    vi.resetModules()
+    const { ArtifactsView: Library, preloadRailPage } = await import('./page-views')
+
+    preloadRailPage('artifacts')
+    await act(async () => {
+      await vi.dynamicImportSettled()
+    })
+
+    render(
+      <Suspense fallback={<p>fallback</p>}>
+        <Library />
+      </Suspense>
+    )
+
+    expect(screen.getByRole('heading', { name: 'Library' })).toBeTruthy()
+    expect(nested.artifacts).not.toHaveBeenCalled()
+  })
+
+  // Classic has no rail: like main, it loads a page and its reads only when the page opens.
   it('warms nothing at launch in classic, and starts once the window flips to the redesign', async () => {
     $shellChoice.set(false)
     const stop = preloadRailPagesInRedesign()
     await drainIdle()
 
-    expect(nested.artifacts).not.toHaveBeenCalled()
     expect(nested.directory).not.toHaveBeenCalled()
 
     $shellChoice.set(true)
     await drainIdle()
     stop()
 
-    expect(nested.artifacts).toHaveBeenCalled()
+    expect(nested.directory).toHaveBeenCalled()
   })
 
   it('stops warming when the shell unmounts', async () => {

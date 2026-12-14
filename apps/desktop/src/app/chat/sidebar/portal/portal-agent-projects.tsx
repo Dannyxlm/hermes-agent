@@ -46,6 +46,7 @@ import {
 import { $portalProjectImporting, importLegacyPortalProjectMemberships } from '@/store/portal-projects-import'
 import { fetchLocalPortalProjectSessions } from '@/store/portal-projects-local'
 import {
+  $pendingPortalProjectCounts,
   addPortalProjectFolderSynced,
   deletePortalProjectSynced,
   fetchPortalProjectSessions,
@@ -89,7 +90,7 @@ const DRAGGING = 'opacity-60'
 interface ProjectRowProps {
   agent: SimplifiedAgent
   allAgentSessionIds: readonly string[]
-  count: number
+  count: number | null
   failed: boolean
   gatewayOpen: boolean
   hydrated: boolean
@@ -257,7 +258,7 @@ function PortalProjectMenu(props: PortalProjectMenuProps) {
 interface ProjectRowHeaderProps {
   checkTruncation: (node: HTMLSpanElement | null) => void
   collapsedLive: ReturnType<typeof useCollapsedLiveSummary>
-  count: number
+  count: number | null
   draft: string
   onCancelRename: () => void
   onCommitRename: () => void
@@ -397,7 +398,7 @@ function ProjectRowHeader({
         slotKey={`project:${project.id}`}
         summary={collapsedLive.summary}
       />
-      <span className="portal-project-count">{count}</span>
+      {count !== null && <span className="portal-project-count">{count}</span>}
       <ChevronRight aria-hidden className="portal-project-chevron" />
     </button>
   )
@@ -770,6 +771,15 @@ export interface PortalAgentProjectsProps {
   renderChats: (sessions: SessionInfo[], worktreeTags?: PortalWorktreeTags) => ReactNode
 }
 
+function visibleProjectCount(
+  project: PortalProject,
+  count: number,
+  hydrated?: boolean,
+  pending?: ReadonlySet<string>
+): number | null {
+  return project.backend && count === 0 && !hydrated && pending?.has(project.id) ? null : count
+}
+
 /** Projects nested inside an expanded agent block, above its loose chats (Figma 1701:9935). */
 export function PortalAgentProjects({
   agent,
@@ -804,6 +814,7 @@ export function PortalAgentProjects({
   const [dragProject, setDragProject] = useState<null | string>(null)
   const [dropTarget, setDropTarget] = useState<null | string>(null)
   const ownerKey = agentSidebarKey(owner)
+  const pendingCounts = useStoreSelector($pendingPortalProjectCounts, pending => pending[ownerKey])
   const ordered = sortPortalProjects(activePortalProjects(projects), projectOrder[ownerKey])
   const keys = ordered.map(project => project.id)
   const reorderable = keys.length > 1
@@ -950,7 +961,7 @@ export function PortalAgentProjects({
           <PortalProjectRow
             agent={agent}
             allAgentSessionIds={allAgentSessionIds}
-            count={count}
+            count={visibleProjectCount(project, count, projectHydrated?.get(project.id), pendingCounts)}
             dragging={order.dragging}
             dropHover={order.dropHover}
             failed={projectFailed?.get(project.id) ?? false}

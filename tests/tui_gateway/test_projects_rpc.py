@@ -54,6 +54,37 @@ def _fast_git_probe(monkeypatch):
 
 
 
+def test_warm_roots_skips_cached_paths_and_reprobes_expired_misses(monkeypatch, tmp_path):
+    from tui_gateway import git_probe
+
+    now = [100.0]
+    monkeypatch.setattr(git_probe, "time", type("Clock", (), {"monotonic": lambda: now[0]}))
+    repo, other = tmp_path / "repo", tmp_path / "other"
+    (repo / ".git").mkdir(parents=True)
+    other.mkdir()
+    paths = [str(repo), str(other)]
+    git_probe.warm_roots(paths)
+    looked_up = []
+    resolve = git_probe.resolve
+
+    def record(cwd):
+        looked_up.append(cwd)
+        return resolve(cwd)
+
+    monkeypatch.setattr(git_probe, "resolve", record)
+    git_probe.warm_roots(paths)
+    assert looked_up == []
+    (other / ".git").mkdir()
+    now[0] += git_probe._NEG_TTL + 1
+    git_probe.warm_roots(paths)
+    assert looked_up == [str(other)]
+    assert git_probe.repo_root(str(other)) == str(other)
+    git_probe.invalidate()
+    looked_up.clear()
+    git_probe.warm_roots(paths)
+    assert sorted(looked_up) == sorted(paths)
+
+
 def test_repo_root_cache_does_not_freeze_a_not_yet_repo(monkeypatch):
     # We `git init` a new project's folder on first worktree; the cache must not
     # have frozen the pre-init "" result, or the main lane mislabels by basename.

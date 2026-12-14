@@ -1,4 +1,5 @@
 """Bounded, cached systemd metadata. Call only from Family's blocking snapshot workers."""
+from concurrent.futures import Future
 import os
 import re
 import subprocess
@@ -6,15 +7,18 @@ import threading
 import time
 
 _PROPERTIES = "Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,Description"
+_PROBE_TIMEOUT = 2
+_SIGNAL_TTL = 2
 _cache = {}
+_pending = {}
 _cache_lock = threading.Lock()
 
 
 def _read_units(units, env):
     try:
         result = subprocess.run(["systemctl", "show", "--property=" + _PROPERTIES, "--", *units],
-                                env=env, capture_output=True, text=True, timeout=2, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+                                env=env, capture_output=True, text=True, timeout=_PROBE_TIMEOUT, check=False)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return {}
     signals = {}
     for block in result.stdout.split("\n\n"):
@@ -40,6 +44,50 @@ def _read_units(units, env):
     return signals
 
 
+def _sample_units(units, env):
+    """Reserve misses together, then let independent batches run concurrently."""
+    manager = (env.get("PATH", os.defpath), env.get("DBUS_SYSTEM_BUS_ADDRESS"), env.get("SYSTEMD_BUS_ADDRESS"))
+    samples, owned, waiting = {}, {}, {}
+    deadline = time.monotonic() + _PROBE_TIMEOUT
+    with _cache_lock:
+        now = time.monotonic()
+        for key in list(_cache):
+            if _cache[key][0] <= now:
+                del _cache[key]
+        for unit in units:
+            key = manager, unit
+            if key in _cache:
+                samples[unit] = _cache[key]
+            elif key in _pending:
+                waiting[unit] = _pending[key]
+            else:
+                owned[unit] = _pending[key] = Future()
+
+    if owned:
+        try:
+            signals = _read_units(list(owned), env)
+            expires = time.monotonic() + _SIGNAL_TTL
+            for unit in owned:
+                samples[unit] = (expires, signals.get(unit) or signals.get(unit + ".service") or {})
+        finally:
+            with _cache_lock:
+                for unit in owned:
+                    del _pending[manager, unit]
+                    if unit in samples:
+                        _cache[manager, unit] = samples[unit]
+            for unit, future in owned.items():
+                future.set_result(samples.get(unit, (0, {})))
+    # The deadline covers the whole poll, even if the caller shares only
+    # part of another batch. A stalled probe never extends a previous signal.
+    for unit, future in waiting.items():
+        try:
+            samples[unit] = future.result(timeout=max(0, deadline - time.monotonic()))
+        except TimeoutError:
+            continue
+    now = time.monotonic()
+    return {unit: signal for unit, (expires, signal) in samples.items() if signal and expires > now}
+
+
 def systemd_signals(profiles):
     refs = sorted({(profile, row["backend_ref"]) for profile, snapshot in profiles.items()
                    for row in snapshot.launches if row["kind"] == "process" and row.get("finished_at") is None
@@ -48,19 +96,5 @@ def systemd_signals(profiles):
     if not refs:
         return {}
     from terminal_backends.local import hermes_subprocess_env
-    env = hermes_subprocess_env()
-    path = env.get("PATH", os.defpath)
-    units = sorted({ref[8:] for _, ref in refs})
-    # Coalesce concurrent phone/desktop polls, including missing/timed-out systemctl results.
-    with _cache_lock:
-        now = time.monotonic()
-        for key in list(_cache):
-            if _cache[key][0] <= now:
-                del _cache[key]
-        missing = [u for u in units if (path, u) not in _cache]
-        if missing:
-            signals = _read_units(missing, env)
-            expires = time.monotonic() + 2
-            for unit in missing:
-                _cache[(path, unit)] = (expires, signals.get(unit) or signals.get(unit + ".service") or {})
-        return {(p, ref): dict(_cache[(path, ref[8:])][1]) for p, ref in refs if _cache[(path, ref[8:])][1]}
+    signals = _sample_units(sorted({ref[8:] for _, ref in refs}), hermes_subprocess_env())
+    return {(p, ref): dict(signals[ref[8:]]) for p, ref in refs if ref[8:] in signals}

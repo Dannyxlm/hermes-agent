@@ -1,13 +1,14 @@
 import { randomUuid } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
-import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { useI18n } from '@/i18n'
+import { type Translations, useI18n } from '@/i18n'
 import { isSlashCommandText } from '@/lib/chat-runtime'
 import { slashWithAttachmentsRefusal } from '@/lib/desktop-slash-commands'
 import { triggerHaptic } from '@/lib/haptics'
 import { useSessionSlice } from '@/lib/use-session-slice'
 import { type ComposerAttachment, freezeComposerTransportPayload, isFreshDraftScope } from '@/store/composer'
+import { draftAddress } from '@/store/composer-draft-owner'
 import { resetBrowseState } from '@/store/composer-input-history'
 import {
   $parkedQueueSessions,
@@ -15,21 +16,29 @@ import {
   clearQueuedPromptDrainFailures,
   enqueueQueuedPrompt,
   getQueuedPrompts,
+  isQueueParked,
   isSteerableEntry,
   MAX_AUTO_DRAIN_ATTEMPTS,
   migrateQueuedPrompts,
   promoteQueuedPrompt,
+  queueCardForDraft,
+  queuedForDraft,
   type QueuedPromptEntry,
+  queueDraftKey,
   queuedSubmissionId,
+  queueParkVersion,
+  queueRetryKey,
   removeQueuedPrompt,
   removeSentQueuedPrompt,
   resolveQueuedPromptTransport,
+  restoreQueuedPrompt,
   serverOwnsComposerQueue,
   shouldAutoDrain,
   unparkQueuedPrompts,
   updateQueuedPrompt,
   withQueueDrainClaim
 } from '@/store/composer-queue'
+import { confirmInScope } from '@/store/confirm'
 import { activeGateway } from '@/store/gateway'
 import { notify } from '@/store/notifications'
 import { isReplyPaused, useReplyPaused } from '@/store/paused-replies'
@@ -81,6 +90,22 @@ export function freezeQueuedDraftText(
 // creates the session; a stored chat's queue drains into that chat.
 const queueDrainTarget = (queueKey: string, runtimeSessionId: null | string) =>
   isFreshDraftScope(queueKey) ? {} : { sessionId: runtimeSessionId, storedSessionId: queueKey }
+
+/** Edits, cursor navigation and new queue entries must freeze the same payload.
+ * A slash command with attachments would otherwise be rejected on every drain. */
+function prepareQueuedDraft(text: string, attachments: readonly ComposerAttachment[], t: Translations) {
+  if (isSlashCommandText(text) && attachments.length) {
+    notify({
+      kind: 'warning',
+      title: t.desktop.slashCommandIgnoredTitle,
+      message: slashWithAttachmentsRefusal(text, t.desktop)
+    })
+
+    return null
+  }
+
+  return freezeQueuedDraftText(text, t.composer)
+}
 
 interface UseComposerQueueArgs {
   activeQueueSessionKey: string | null
@@ -163,13 +188,20 @@ export function useComposerQueue({
   // Per-session slice (edge): re-renders only when THIS session's queue changes,
   // not on cross-session queue churn (the plain atom's map ref changes on every
   // write; the keyed array does not).
-  const queuedPrompts = useSessionSlice($queuedPromptsBySession, activeQueueSessionKey)
+  const rows = useSessionSlice($queuedPromptsBySession, activeQueueSessionKey)
+  const ownerKey = activeQueueSessionKey && rows.length
+    ? queueDraftKey(activeQueueSessionKey, sessionId)
+    : null
+  const queuedPrompts = useMemo(
+    () => rows.filter(entry => queueCardForDraft(entry, ownerKey)),
+    [rows, ownerKey]
+  )
 
   // Parked = the user explicitly halted this session (Stop/Esc) while prompts
   // were queued. The map is tiny (only halted sessions) so a plain subscribe
   // is fine; the auto-drain effect below reads it as a gate.
   const parkedSessions = useStore($parkedQueueSessions)
-  const queueParked = Boolean(activeQueueSessionKey && parkedSessions[activeQueueSessionKey])
+  const queueParked = Boolean(ownerKey && parkedSessions[ownerKey])
   const sessionsLoading = useStore($sessionsLoading)
   const replyPaused = useReplyPaused(activeQueueSessionKey, sessionId)
 
@@ -212,10 +244,37 @@ export function useComposerQueue({
 
   const currentQueueKeyRef = useRef(activeQueueSessionKey)
   currentQueueKeyRef.current = activeQueueSessionKey
+  // No payload or preview reaches the view until the destination has been
+  // confirmed. Already-owned rows from a different profile stay invisible.
+  const unassigned = rows.filter(row => !row.serverStatus && row.localDraftKey == null && !queuedForDraft(row, ownerKey))
+  const first = unassigned[0]
+  const queueRecovery = first ? {
+    count: unassigned.length,
+    restore: ownerKey && activeQueueSessionKey && !sessionLoading && !backendSwitching ? async () => {
+      const owner = draftAddress(ownerKey)?.owner
+      const accepted = await confirmInScope({
+        title: t.composer.queueStuckTitle,
+        description: t.composer.queuedPaused(1),
+        confirmLabel: t.zones.restore,
+        details: [
+          { label: t.sidebar.filter.profile, value: owner?.profile ?? 'default' },
+          ...(owner?.connectionId ? [{ label: t.shell.gatewayMenu.connectionLabel, value: owner.connectionId }] : [])
+        ]
+      })
+
+      if (accepted && currentQueueKeyRef.current === activeQueueSessionKey) {
+        restoreQueuedPrompt(activeQueueSessionKey, first, ownerKey, sessionId)
+      }
+    } : undefined
+  } : undefined
   const prevQueueKeyRef = useRef(activeQueueSessionKey)
   const drainingQueueRef = useRef(false)
   const drainFailuresRef = useRef(new Map<string, number>())
   const [drainRetryTick, setDrainRetryTick] = useState(0)
+
+  const editOwner = useRef<string | null>(null)
+  const sameEditOwner = () => !editOwner.current || (activeQueueSessionKey &&
+    editOwner.current === queueDraftKey(activeQueueSessionKey, sessionId))
 
   const beginQueuedEdit = (entry: QueuedPromptEntry) => {
     // A server row is editable only when its owner serves `replace` for it.
@@ -223,6 +282,9 @@ export function useComposerQueue({
       return
     }
 
+    const target = queueDraftKey(activeQueueSessionKey, sessionId)
+    if (!queueCardForDraft(entry, target)) { return }
+    editOwner.current = target
     serverEditRef.current = entry.serverStatus ? entry.id : null
     setQueueEditSnapshot({
       attachments: cloneAttachments(attachments),
@@ -241,7 +303,7 @@ export function useComposerQueue({
   // saving the in-progress edit on each step. Stepping newer past the last
   // entry exits edit mode and restores the pre-edit draft.
   const stepQueuedEdit = (direction: -1 | 1) => {
-    if (!queueEdit) {
+    if (!queueEdit || !sameEditOwner()) {
       return false
     }
 
@@ -257,9 +319,7 @@ export function useComposerQueue({
       return index >= 0 // at the oldest: swallow; missing entry: let it fall through
     }
 
-    const frozen = draftRef.current.trim()
-      ? freezeQueuedDraftText(draftRef.current, t.composer)
-      : { text: draftRef.current }
+    const frozen = prepareQueuedDraft(draftRef.current, attachments, t)
 
     if (!frozen) {
       return true
@@ -289,7 +349,7 @@ export function useComposerQueue({
   }
 
   const exitQueuedEdit = (action: 'cancel' | 'save'): boolean => {
-    if (!queueEdit) {
+    if (!queueEdit || !sameEditOwner()) {
       return false
     }
 
@@ -304,17 +364,7 @@ export function useComposerQueue({
       // Editing a queued entry into a slash-command + attachment combo would
       // produce an undrainable entry (submitText rejects it on every attempt).
       // Refuse the save so the queue can never hold an entry that livelocks.
-      if (isSlashCommandText(text) && next.length) {
-        notify({
-          kind: 'warning',
-          title: t.desktop.slashCommandIgnoredTitle,
-          message: slashWithAttachmentsRefusal(text, t.desktop)
-        })
-
-        return false
-      }
-
-      const frozen = text.trim() ? freezeQueuedDraftText(text, t.composer) : { text }
+      const frozen = prepareQueuedDraft(text, next, t)
 
       if (!frozen) {
         return false
@@ -433,23 +483,7 @@ export function useComposerQueue({
       return false
     }
 
-    // Slash commands cannot ride alongside attachments — the drain path would
-    // reject the entry on every attempt (submitText warns + returns false) and
-    // the queue would livelock. Refuse to enqueue it in the first place.
-    if (isSlashCommandText(text) && attachments.length) {
-      notify({
-        kind: 'warning',
-        title: t.desktop.slashCommandIgnoredTitle,
-        message: slashWithAttachmentsRefusal(text, t.desktop)
-      })
-
-      return false
-    }
-
-    // Freeze `@terminal:` chips at enqueue. Persist the chip form; keep the
-    // fenced selection in the runtime map so drain never re-resolves the live
-    // label map and localStorage never stores terminal CONTENTS (#77078).
-    const frozen = text.trim() ? freezeQueuedDraftText(text, t.composer) : { text }
+    const frozen = prepareQueuedDraft(text, attachments, t)
 
     if (!frozen) {
       return false
@@ -508,14 +542,14 @@ export function useComposerQueue({
     triggerHaptic('selection')
 
     return true
-  }, [activeQueueSessionKey, attachments, clearDraft, draftRef, scope.attachments, onSubmit, replyPaused, sessionId, t.composer, t.desktop])
+  }, [activeQueueSessionKey, attachments, clearDraft, draftRef, scope.attachments, onSubmit, replyPaused, sessionId, t])
 
   // All queue drain paths share one lock + send-then-remove sequence.
   // `pickEntry` lets each caller choose head, by-id, or skip-edited, from the
   // queue as it stands inside the cross-window claim. Resolves null when there
   // is nothing to send: another window already sent the picked entry.
   const runDrain = useCallback(
-    async (pickEntry: (entries: QueuedPromptEntry[]) => QueuedPromptEntry | undefined): Promise<boolean | null> => {
+    async (pickEntry: (entries: QueuedPromptEntry[]) => QueuedPromptEntry | undefined, manual = false): Promise<boolean | null> => {
       // Held while the profile's backend is away on purpose: sent now, it would land on a backend going away.
       if (sessionLoading || backendSwitching || drainingQueueRef.current || !activeQueueSessionKey) {
         return false
@@ -523,13 +557,18 @@ export function useComposerQueue({
 
       const drainQueueSessionKey = activeQueueSessionKey
       const drainRuntimeSessionId = sessionId ?? null
+      const capturedOwner = queueDraftKey(drainQueueSessionKey, drainRuntimeSessionId)
+      const resumeVersion = manual ? queueParkVersion(capturedOwner) : 0
 
       drainingQueueRef.current = true
 
       try {
         return await withQueueDrainClaim(drainQueueSessionKey, async queue => {
           // Server-owned rows already sit in the gateway FIFO; never re-send them.
-          const entry = pickEntry(queue.filter(candidate => !candidate.serverStatus))
+          // A claim can wait behind another window while the active owner changes.
+          const current = queueDraftKey(drainQueueSessionKey, drainRuntimeSessionId)
+          if (current !== capturedOwner || queueParkVersion(current) !== resumeVersion) { return null }
+          const entry = pickEntry(queue.filter(candidate => (manual || !candidate.manualOnly) && queuedForDraft(candidate, current)))
 
           if (!entry) {
             return null
@@ -543,7 +582,7 @@ export function useComposerQueue({
               title: t.composer.terminalSelectionMissingTitle,
               message: t.composer.queuedTerminalSelectionExpiredBody
             })
-            drainFailuresRef.current.set(entry.id, MAX_AUTO_DRAIN_ATTEMPTS)
+            drainFailuresRef.current.set(queueRetryKey(entry), MAX_AUTO_DRAIN_ATTEMPTS)
 
             return false
           }
@@ -554,6 +593,7 @@ export function useComposerQueue({
               ...(resolved.displayText ? { displayText: resolved.displayText } : {}),
               ...(entry.displayKind ? { displayKind: entry.displayKind } : {}),
               fromQueue: true,
+              ...(manual && { manualQueueSend: true }),
               submission_id: queuedSubmissionId(entry),
               ...queueDrainTarget(drainQueueSessionKey, drainRuntimeSessionId)
             })
@@ -563,15 +603,11 @@ export function useComposerQueue({
             return false
           }
 
-          drainFailuresRef.current.delete(entry.id)
+          drainFailuresRef.current.delete(queueRetryKey(entry))
           // Submit now owns the blob: previews (optimistic bubble); do not revoke.
-          removeSentQueuedPrompt(drainQueueSessionKey, entry.id, { retainPreviewUrls: true })
+          removeSentQueuedPrompt(drainQueueSessionKey, entry.id, { retainPreviewUrls: true, expected: entry })
           resetBrowseState(drainRuntimeSessionId)
-          // A successful drain means the queue is flowing again — lift any park
-          // so the remaining entries follow. Manual drains (Enter on an empty
-          // composer, the per-row send arrow) are exactly the resume gestures a
-          // parked queue waits for; the auto path only reaches here unparked.
-          unparkQueuedPrompts(drainQueueSessionKey)
+          if (manual) { unparkQueuedPrompts(drainQueueSessionKey, capturedOwner, resumeVersion) }
 
           return true
         })
@@ -586,7 +622,7 @@ export function useComposerQueue({
     (entries: QueuedPromptEntry[]) => {
       const skip = queueEditRef.current?.entryId
 
-      return entries.find(e => !e.serverStatus && e.id !== skip)
+      return entries.find(e => !e.serverStatus && !e.manualOnly && e.id !== skip)
     },
     [queueEditRef] // reads the edit id off a ref so the lock-holder always sees the latest
   )
@@ -594,7 +630,7 @@ export function useComposerQueue({
   // A message held for a paused reply's continuation goes once that has completed (the auto-drain below),
   // not on an empty Enter in between.
   const drainNextQueued = useCallback(
-    async () => !replyPaused && (await runDrain(pickDrainHead)) === true,
+    async () => !replyPaused && (await runDrain(pickDrainHead, true)) === true,
     [pickDrainHead, replyPaused, runDrain]
   )
 
@@ -605,6 +641,10 @@ export function useComposerQueue({
         return false
       }
 
+      const target = queueDraftKey(activeQueueSessionKey, sessionId)
+      const entry = getQueuedPrompts(activeQueueSessionKey).find(candidate => candidate.id === id && queuedForDraft(candidate, target))
+      if (!entry || (busy && entry.manualOnly)) { return false }
+
       if (busy) {
         // Promote to the head, then interrupt. The gateway always emits a
         // settle (message.complete + session.info running:false) when the
@@ -612,7 +652,7 @@ export function useComposerQueue({
         // Unpark first: this interrupt exists to REACH the queue, so the
         // settle drain must flow — unlike a Stop/Esc halt, which parks.
         promoteQueuedPrompt(activeQueueSessionKey, id)
-        unparkQueuedPrompts(activeQueueSessionKey)
+        unparkQueuedPrompts(activeQueueSessionKey, target)
         triggerHaptic('selection')
         void Promise.resolve(onCancel())
 
@@ -621,14 +661,14 @@ export function useComposerQueue({
 
       // A manual send clears the auto-drain backoff so a stuck entry the user
       // taps gets a fresh attempt (and re-enables auto-retry on success).
-      drainFailuresRef.current.delete(id)
+      drainFailuresRef.current.delete(queueRetryKey(entry))
       // Same for the persisted budget the background drain keeps on the
       // entry (#98015) — a user gesture is fresh intent, not a replay.
       clearQueuedPromptDrainFailures(activeQueueSessionKey, id)
 
-      return runDrain(entries => entries.find(e => e.id === id))
+      return runDrain(entries => entries.find(e => e.id === id), true)
     },
-    [activeQueueSessionKey, backendSwitching, busy, onCancel, queueEdit, runDrain, sessionLoading]
+    [activeQueueSessionKey, backendSwitching, busy, onCancel, queueEdit, runDrain, sessionId, sessionLoading]
   )
 
   // Deliver a queued entry as a mid-turn redirect — the queue-panel sibling of
@@ -651,7 +691,8 @@ export function useComposerQueue({
         return false
       }
 
-      const entry = getQueuedPrompts(activeQueueSessionKey).find(e => e.id === id)
+      const target = queueDraftKey(activeQueueSessionKey, sessionId)
+      const entry = getQueuedPrompts(activeQueueSessionKey).find(e => e.id === id && queuedForDraft(e, target))
 
       if (!entry || !isSteerableEntry(entry)) {
         return false
@@ -671,6 +712,7 @@ export function useComposerQueue({
 
       triggerHaptic('submit')
 
+      const resumeVersion = queueParkVersion(target)
       const accepted = await Promise.resolve(onSteer(resolved.transportText))
 
       // Rejected (turn already settling, gateway said no): leave the entry
@@ -680,15 +722,15 @@ export function useComposerQueue({
         return false
       }
 
-      drainFailuresRef.current.delete(id)
-      removeQueuedPrompt(activeQueueSessionKey, id)
+      drainFailuresRef.current.delete(queueRetryKey(entry))
+      removeQueuedPrompt(activeQueueSessionKey, id, { expected: entry })
       // A steer is the same "keep it moving" intent as a manual send — a park
       // from an earlier Stop must not hold back what's left of the queue.
-      unparkQueuedPrompts(activeQueueSessionKey)
+      unparkQueuedPrompts(activeQueueSessionKey, target, resumeVersion)
 
       return true
     },
-    [activeQueueSessionKey, backendSwitching, busy, onSteer, queueEditRef, sessionLoading, t.composer]
+    [activeQueueSessionKey, backendSwitching, busy, onSteer, queueEditRef, sessionId, sessionLoading, t.composer]
   )
 
   // A message held for a paused reply's continuation (store/paused-replies.ts) stays queued until that has
@@ -720,28 +762,33 @@ export function useComposerQueue({
         return false
       }
 
-      const entry = activeQueueSessionKey ? getQueuedPrompts(activeQueueSessionKey).find(e => e.id === id) : undefined
-      if (!busy || !entry || entry.displayKind || entry.displayText || !isSteerableEntry(entry)) {
+      if (!activeQueueSessionKey || !ownerKey || queueDraftKey(activeQueueSessionKey, sessionId) !== ownerKey) { return false }
+      const entry = getQueuedPrompts(activeQueueSessionKey).find(e => e.id === id && queuedForDraft(e, ownerKey))
+      if (!entry || entry.manualOnly) { return false }
+      if (!busy || entry.displayKind || entry.displayText || !isSteerableEntry(entry)) {
         return sendQueuedUnlessPaused(id)
       }
 
       // A repeat Enter mid-steer must not interrupt the turn about to take it.
-      if (steeringIdsRef.current.has(id)) {
+      const resumeVersion = queueParkVersion(ownerKey)
+      const claim = queueRetryKey(entry)
+      if (steeringIdsRef.current.has(claim)) {
         return true
       }
 
-      steeringIdsRef.current.add(id)
-      const steered = await steerQueuedUnlessPaused(id).finally(() => steeringIdsRef.current.delete(id))
+      steeringIdsRef.current.add(claim)
+      const steered = await steerQueuedUnlessPaused(id).finally(() => steeringIdsRef.current.delete(claim))
 
       // Settled while we asked: the idle auto-drain already owns the entry.
       return (
         steered ||
         (busyRef.current &&
-          getQueuedPrompts(activeQueueSessionKey!).some(e => e.id === id) &&
+          queueDraftKey(activeQueueSessionKey, sessionId) === ownerKey && queueParkVersion(ownerKey) === resumeVersion &&
+          getQueuedPrompts(activeQueueSessionKey).some(e => queueRetryKey(e) === claim && queuedForDraft(e, ownerKey)) &&
           sendQueuedUnlessPaused(id))
       )
     },
-    [activeQueueSessionKey, busy, sendQueuedUnlessPaused, sessionLoading, steerQueuedUnlessPaused]
+    [activeQueueSessionKey, busy, ownerKey, sendQueuedUnlessPaused, sessionId, sessionLoading, steerQueuedUnlessPaused]
   )
 
   // Edge-independent auto-drain: send the head whenever the session is idle and
@@ -757,7 +804,7 @@ export function useComposerQueue({
 
     const entry = pickDrainHead(queuedPrompts)
 
-    if (!entry || (drainFailuresRef.current.get(entry.id) ?? 0) >= MAX_AUTO_DRAIN_ATTEMPTS) {
+    if (!entry || (drainFailuresRef.current.get(queueRetryKey(entry)) ?? 0) >= MAX_AUTO_DRAIN_ATTEMPTS) {
       return
     }
 
@@ -765,12 +812,12 @@ export function useComposerQueue({
     let retryTimer: ReturnType<typeof setTimeout> | undefined
 
     const onFail = () => {
-      if (cancelled) {
+      if (cancelled || isQueueParked(activeQueueSessionKey)) {
         return
       }
 
-      const fails = (drainFailuresRef.current.get(entry.id) ?? 0) + 1
-      drainFailuresRef.current.set(entry.id, fails)
+      const fails = (drainFailuresRef.current.get(queueRetryKey(entry)) ?? 0) + 1
+      drainFailuresRef.current.set(queueRetryKey(entry), fails)
 
       if (fails >= MAX_AUTO_DRAIN_ATTEMPTS) {
         notify({
@@ -852,7 +899,7 @@ export function useComposerQueue({
       return
     }
 
-    if (queueEdit.sessionKey === activeQueueSessionKey) {
+    if (queueEdit.sessionKey === activeQueueSessionKey && sameEditOwner()) {
       // A server row the owner started (or retired) is no longer editable.
       if (editingQueuedPrompt && (!editingQueuedPrompt.serverStatus || editingQueuedPrompt.serverStatus === 'queued')) {
         return
@@ -876,7 +923,7 @@ export function useComposerQueue({
     }
 
     setQueueEditSnapshot(null)
-  }, [activeQueueSessionKey, editingQueuedPrompt, queueEdit, setQueueEditSnapshot]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeQueueSessionKey, editingQueuedPrompt, ownerKey, queueEdit, setQueueEditSnapshot]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return {
     beginQueuedEdit,
@@ -884,9 +931,11 @@ export function useComposerQueue({
     drainNextQueued,
     editingQueuedPrompt,
     exitQueuedEdit,
+    hasQueueContent: queuedPrompts.length > 0 || unassigned.length > 0,
     queueCurrentDraft,
     queueEdit,
     queueParked,
+    queueRecovery,
     queuedPrompts,
     sendQueuedNow: sendQueuedUnlessPaused,
     steerQueuedNow: steerQueuedUnlessPaused,

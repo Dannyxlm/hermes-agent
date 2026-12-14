@@ -8,7 +8,7 @@ import { createSessionRpcDispatcher } from '@/app/contrib/session-rpc-dispatcher
 import { prepareDefaultNewSession } from '@/app/session/new-session-route'
 import { getSession } from '@/hermes'
 import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
-import { $defaultProfileRoute } from '@/store/default-profile'
+import { $defaultProfileRoute, clearProfilePick } from '@/store/default-profile'
 import {
   activeGateway,
   activeGatewayConnectionId,
@@ -46,7 +46,7 @@ import {
   setSelectedStoredSessionId,
   setSessions
 } from '@/store/session'
-import { foregroundSessionScopes } from '@/store/session-states'
+import { $sessionTiles, discardSessionTile, foregroundSessionScopes } from '@/store/session-states'
 import { deferred } from '@/test/deferred'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -264,6 +264,7 @@ interface HarnessHandle {
   busyRef: { current: boolean }
   bindings: () => { runtimeForStored: null | string; storedForRuntime: null | string }
   createSession: () => Promise<string | null>
+  openTile: () => Promise<void>
   submitText: (text: string, options?: SubmitTextOptions) => Promise<boolean>
   updateSessionState: (
     sessionId: string,
@@ -353,7 +354,7 @@ function Harness({
   })
 
   const { submitText } = promptActions
-  const { createBackendSessionForSend } = sessionActions
+  const { createBackendSessionForSend, openNewSessionTile } = sessionActions
 
   useEffect(() => {
     onReady({
@@ -363,6 +364,7 @@ function Harness({
         storedForRuntime: cache.sessionStateByRuntimeIdRef.current.get(mintedRuntimeId)?.storedSessionId ?? null
       }),
       createSession: () => act(async () => createBackendSessionForSend()) as Promise<string | null>,
+      openTile: () => openNewSessionTile('center'),
       submitText: (...args) => act(async () => submitText(...args)) as Promise<boolean>,
       updateSessionState: cache.updateSessionState as HarnessHandle['updateSessionState']
     })
@@ -372,6 +374,7 @@ function Harness({
     cache.updateSessionState,
     onReady,
     createBackendSessionForSend,
+    openNewSessionTile,
     submitText
   ])
 
@@ -587,6 +590,44 @@ describe('profile rail: a fresh Omar chat keeps its exact registry owner across 
       }
     }
   )
+
+  it('switches a new tab to the saved profile-only socket even from a registry source serving the same name', async () => {
+    const primary = makePrimary()
+    setPrimaryGateway(primary as never, 'default')
+    await ensureGatewayAgent(SOURCE_ID, 'omar')
+    const previous = activeGateway()
+    ownerPort = V1_PORT
+    clearProfilePick()
+    $defaultProfileRoute.set({ connectionId: null, profile: 'omar' })
+    const dial = deferred<void>()
+    const descriptor = vi.mocked(window.hermesDesktop!.getConnection)
+    const original = descriptor.getMockImplementation()!
+    descriptor.mockImplementation(async profile => {
+      await dial.promise
+
+      return original(profile)
+    })
+    const ambient = vi.fn(async (method: string, params?: Record<string, unknown>) =>
+      (activeGateway() as unknown as MockGateway).request(method, params)
+    )
+    let handle: HarnessHandle | null = null
+    render(<Harness ambientRequest={ambient} onReady={h => (handle = h)} />)
+    await waitFor(() => expect(handle).not.toBeNull())
+    const opening = handle!.openTile()
+    try {
+      expect(activeGatewayConnectionId()).toBe(SOURCE_ID)
+      expect(runtimeOwner).toBeNull()
+      dial.resolve()
+      await act(() => opening)
+      expect(activeGatewayConnectionId()).toBeNull()
+      expect(activeGateway()).not.toBe(previous)
+      expect(runtimeOwner).toBe(activeGateway())
+      expect($sessionTiles.get()).toContainEqual(expect.objectContaining({ storedSessionId: mintedStoredId }))
+    } finally {
+      dial.resolve()
+      discardSessionTile(mintedStoredId)
+    }
+  })
 
   it('dials homelab::omar when boot published homelab on the active primary gateway', async () => {
     const primary = makePrimary()

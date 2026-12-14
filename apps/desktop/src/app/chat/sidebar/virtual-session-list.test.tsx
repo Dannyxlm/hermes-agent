@@ -1,4 +1,4 @@
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { SessionInfo } from '@/hermes'
@@ -18,7 +18,7 @@ let estimateSize: (index: number) => number = () => 0
 
 const stableVirtualizer = {
   measure: (...args: []) => measureSpy(...args),
-  getVirtualItems: () => [],
+  getVirtualItems: vi.fn<() => Array<{ index: number; start: number }>>(() => []),
   getTotalSize: () => 0,
   measureElement: vi.fn()
 }
@@ -32,7 +32,10 @@ vi.mock('@tanstack/react-virtual', () => ({
 }))
 
 vi.mock('./chrome', () => ({ SidebarDateDivider: () => null }))
-vi.mock('./session-row', () => ({ SidebarSessionRow: () => null }))
+vi.mock('./session-row', () => ({
+  SidebarSessionRow: ({ onToggleUnread }: { onToggleUnread: () => void }) =>
+    <button onClick={onToggleUnread} type="button">Toggle unread</button>
+}))
 
 vi.mock('@/i18n', () => ({
   useI18n: () => ({ t: { sidebar: { dateDivider: {} } } })
@@ -71,6 +74,19 @@ describe('VirtualSessionList row measurement', () => {
 
   afterEach(() => {
     cleanup()
+  })
+
+  it('forwards the clicked twin row to the virtualized unread toggle', () => {
+    const toggle = vi.fn()
+    const first = { ...session('same'), connection_id: 'a' }
+    const second = { ...first, connection_id: 'b' }
+    stableVirtualizer.getVirtualItems.mockReturnValueOnce([{ index: 1, start: 0 }])
+    renderList({
+      rows: [first, second].map(item => ({ kind: 'session', entry: { session: item } })),
+      onToggleUnread: toggle
+    })
+    fireEvent.click(screen.getByText('Toggle unread'))
+    expect(toggle).toHaveBeenCalledWith('same', second)
   })
 
   it('re-measures when the density changes', () => {

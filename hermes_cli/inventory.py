@@ -40,10 +40,15 @@ class ConfigContext:
 
 def load_picker_context() -> ConfigContext:
     """Load the disk-config snapshot every consumer needs."""
+    from copy import deepcopy
+
     from hermes_cli.config import (
-        coerce_provider_id, get_compatible_custom_providers, load_config, stringify_provider_map,
+        coerce_provider_id, get_compatible_custom_providers, load_config_readonly, stringify_provider_map,
     )
-    cfg = load_config()
+    # The picker runs even on a warm model.options hit. Copy its mutable slices, not every
+    # unrelated default. Normalization and callers must never mutate the shared config.
+    cfg = load_config_readonly()
+    providers = deepcopy({k: cfg[k] for k in ("providers", "custom_providers") if k in cfg})
     model_cfg = cfg.get("model", {})
     if isinstance(model_cfg, dict):
         # YAML parses unquoted scalars as int (`provider: 2070`); keep strings so picker/options
@@ -56,9 +61,9 @@ def load_picker_context() -> ConfigContext:
     excluded = cfg.get("model_catalog", {}).get("excluded_providers") or []
     return ConfigContext(
         current_provider=current_provider, current_model=current_model, current_base_url=current_base_url,
-        user_providers=stringify_provider_map(cfg.get("providers")),
-        custom_providers=get_compatible_custom_providers(cfg),
-        excluded_providers=excluded if isinstance(excluded, list) else [],
+        user_providers=stringify_provider_map(providers.get("providers")),
+        custom_providers=get_compatible_custom_providers(providers),
+        excluded_providers=deepcopy(excluded) if isinstance(excluded, list) else [],
     )
 
 

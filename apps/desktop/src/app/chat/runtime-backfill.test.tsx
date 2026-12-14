@@ -1,5 +1,6 @@
 import { act, render } from '@testing-library/react'
 import { atom } from 'nanostores'
+import { Profiler } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { stubThreadEnvironment } from '@/components/assistant-ui/test-utils'
@@ -35,6 +36,40 @@ beforeEach(() => {
 })
 
 describe('runtime older-page expansion', () => {
+  it('keeps an unrelated chat’s history refresh out of this runtime', () => {
+    const onRender = vi.fn()
+    const view = {
+      ...PRIMARY_SESSION_VIEW,
+      $messages: atom([message('tail')]),
+      $runtimeId: atom<string | null>('runtime'),
+      $storedId: atom<string | null>('stored')
+    }
+
+    render(
+      <SessionViewProvider value={view}>
+        <Profiler id="chat" onRender={onRender}>
+          <ChatRuntimeBoundary
+            busy={false}
+            onCancel={() => {}}
+            onEdit={async () => {}}
+            onReload={async () => {}}
+            onThreadMessagesChange={() => {}}
+            suppressMessages={false}
+          >
+            <div />
+          </ChatRuntimeBoundary>
+        </Profiler>
+      </SessionViewProvider>
+    )
+    const page = { messages: [], pagination: { limit: 120, offset: 0, order: 'latest' as const, returned: 0 } }
+
+    onRender.mockClear()
+    act(() => recordTranscriptTail('other', page))
+    expect(onRender).not.toHaveBeenCalled()
+    act(() => recordTranscriptTail('stored', page))
+    expect(onRender).toHaveBeenCalled()
+  })
+
   it.each([true, false])(
     'captures only a page that adds history, after its network wait (adds rows: %s)',
     async addsRows => {

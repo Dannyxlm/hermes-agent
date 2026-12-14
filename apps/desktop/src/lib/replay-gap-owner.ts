@@ -1,6 +1,20 @@
 import type { GatewayEvent } from '@hermes/shared'
 
+import { canonicalOwnerProfile, recordCanonicalOwner } from '@/api/canonical-protocol'
 import type { SessionOwnerScope } from '@/store/session-request-router'
+
+/** Spreading an event to stamp its route loses the adapter's attachment identity. */
+export function preserveReplayOwner(original: GatewayEvent, scoped: GatewayEvent): GatewayEvent {
+  if (original.type === 'session.replay_gap') {
+    const backend = canonicalOwnerProfile(original)
+
+    if (backend) {
+      recordCanonicalOwner(scoped, backend)
+    }
+  }
+
+  return scoped
+}
 
 /** Normalized source tags of a gateway event: the registry connection whose
  *  socket delivered it ('' for the untagged local primary) and its profile. */
@@ -10,10 +24,18 @@ export interface GatewayEventSource {
 }
 
 export function gatewayEventSource(event: Pick<GatewayEvent, 'connectionId' | 'profile'>): GatewayEventSource {
-  return {
+  const backendProfile = canonicalOwnerProfile(event)
+
+  const source = {
     connectionId: event.connectionId?.trim() || '',
-    profile: event.profile?.trim() || 'default'
+    profile: (backendProfile ?? event.profile)?.trim() || 'default'
   }
+
+  if (backendProfile) {
+    recordCanonicalOwner(source, backendProfile)
+  }
+
+  return source
 }
 
 /**
@@ -34,5 +56,9 @@ export function eventSourceMatchesOwner(source: GatewayEventSource, owner: Sessi
     return !source.connectionId && source.profile === (owner.trim() || 'default')
   }
 
-  return source.connectionId === owner.connectionId.trim() && source.profile === (owner.profile.trim() || 'default')
+  // A canonical attachment identifies the backend profile. A legacy socket identifies
+  // the Desktop route. Accepting both names would also admit an alias-named sibling.
+  const profile = canonicalOwnerProfile(source) ? owner.targetProfile ?? owner.profile : owner.profile
+
+  return source.connectionId === owner.connectionId.trim() && source.profile === (profile.trim() || 'default')
 }

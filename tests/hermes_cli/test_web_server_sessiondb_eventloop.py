@@ -85,7 +85,7 @@ class _ReadStore(_ReadDB):
             summary=lambda sid: hit(None), store_owner=lambda: hit("default"),
             search_by_id=lambda q, **_kw: hit((_entry(preview="hello", session_id="sess-1", started_at=1.0),)))
         self.messages = SimpleNamespace(count_all=lambda: hit(7))
-        self.lineage = SimpleNamespace(tip=lambda sid: hit(sid))
+        self.lineage = SimpleNamespace(tip=lambda sid: hit(sid), thread_parents=lambda _ids: hit({}))
         self.search = SimpleNamespace(search_messages=lambda *_a, **_kw: hit(()))
 
     def _bound_store(self):

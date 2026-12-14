@@ -29,7 +29,8 @@ def loaded_rows(monkeypatch):
         def execute(self, sql, parameters=(), /):
             return self.cursor(factory=Cursor).execute(sql, parameters)
     def connect(*args, **kwargs):
-        return original(*args, **dict(kwargs, factory=Connection))
+        kwargs.pop("factory", None)
+        return original(*args, factory=Connection, **kwargs)
     monkeypatch.setattr(sqlite3, "connect", connect)
     return rows
 
@@ -44,7 +45,7 @@ def reader(tmp_path, monkeypatch):
     monkeypatch.setattr("hermes_cli.profiles._get_default_hermes_home", lambda: home)
     with SessionDB(db_path=home / "state.db") as db:
         db.create_session("root", source="test")
-        db._conn.executescript(LAUNCH_DDL)
+        db.connection.executescript(LAUNCH_DDL)
         authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(home), instance_id="review",
                                     persistence=storage_handle(Path(db.db_path).parent), epoch=begin_runtime_epoch(db, instance_id="review"))
         connection = AuthorityConnection(authority, object(), {"user_id": "owner", "profile_scope": "host"})
@@ -102,7 +103,7 @@ async def test_root_poll_does_not_load_unrelated_history(reader, loaded_rows):
         result = await family(connection)
         assert "result" in result, result
         assert [n["session_id"] for n in result["result"]["nodes"]] == ["child"]
-        assert len(loaded_rows) <= 6, len(loaded_rows)
+        assert 0 < len(loaded_rows) <= 6, len(loaded_rows)
     finally:
         await connection.close()
 
@@ -143,7 +144,7 @@ async def test_overview_loads_only_live_and_recent_launch_rows(reader, loaded_ro
         result = await connection.dispatch({"id": 1, "method": "family.overview", "params": {"since": NOW - 3600}})
         assert "result" in result, result
         assert [n["session_id"] for n in result["result"]["failed"]] == ["recent"]
-        assert len(loaded_rows) <= 4, len(loaded_rows)
+        assert 0 < len(loaded_rows) <= 4, len(loaded_rows)
     finally:
         await connection.close()
 
@@ -155,11 +156,12 @@ async def test_unreached_sibling_does_not_open_a_metadata_snapshot(reader, tmp_p
     home = tmp_path / "iris"
     home.mkdir()
     with SessionDB(db_path=home / "state.db") as foreign:
-        foreign._conn.executescript(LAUNCH_DDL)
+        foreign.connection.executescript(LAUNCH_DDL)
         foreign.create_session("unrelated", source="test")
-        launch(foreign._conn, "unrelated", profile="iris", launcher="different-chat")
-        foreign._conn.commit()
-        sibling = SimpleNamespace(authority=SimpleNamespace(db=foreign, profile_id=str(home), sessions={}), actor=connection.actor)
+        launch(foreign.connection, "unrelated", profile="iris", launcher="different-chat")
+        foreign.connection.commit()
+        sibling = SimpleNamespace(authority=SimpleNamespace(
+            persistence=storage_handle(home), profile_id=str(home), sessions={}), actor=connection.actor)
         monkeypatch.setattr(module, "_connections", lambda _: ({"default": connection, "iris": sibling}, []))
         original, loaded = module.read_profile, []
         def counted(profile, *args, **kwargs):

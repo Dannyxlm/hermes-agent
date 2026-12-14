@@ -745,15 +745,18 @@ class HostedRoomService:
         return self.policy_checkpoint.snapshot(
             room_id=str(room["room_id"]), latest_seq=int(room["latest_seq"]))
 
+    def _unpublished_terminal_tasks(self, room_id: str) -> Iterator[Mapping[str, Any]]:
+        # Keep the driver's full payload integrity checks, including previously published tasks.
+        for status in _TERMINAL_STATUSES:
+            tasks = driver.list_tasks(self.store, placement=self.placement, room_id=room_id, status=status)
+            if tasks:
+                yield from self.policy_checkpoint.unpublished(room_id=room_id, status=status, tasks=tasks)
+
     def _publish_terminal_tasks(self, room: Mapping[str, Any]) -> bool:
         changed, room_id, local_profiles = False, str(room["room_id"]), self.room_profiles(room)
         cursor = int(room["latest_seq"])
-        for task in self._list_tasks(room_id, _TERMINAL_STATUSES):
+        for task in self._unpublished_terminal_tasks(room_id):
             status, execution_generation = task["status"], int(task["execution_generation"])
-            if self.policy_checkpoint.publication_exists(
-                room_id=room_id, task_id=task["identity"].task_id, status=status,
-                execution_generation=execution_generation):
-                continue
             task_events = self.policy_checkpoint.events_for_task(
                 room_id=room_id, source_event_seq=int(task["payload"]["source_event_seq"]),
                 input_context=task["payload"].get("input_context"), task_id=task["identity"].task_id)

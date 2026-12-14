@@ -650,6 +650,15 @@ describe('useComposerActions oversized paste rejection', () => {
     await expect(result.current.attachPastedText('x'.repeat(2_000))).resolves.toBe(false)
     expect(add).not.toHaveBeenCalled()
   })
+
+  it('never attaches a saved text chip after the editor switched owners', async () => {
+    const { add, result } = renderWithSave(async () => '/tmp/composer-pastes/test.txt')
+    let active = true
+    const saving = result.current.attachPastedText('x'.repeat(4_000), () => active)
+    active = false
+    await expect(saving).resolves.toBe(false)
+    expect(add).not.toHaveBeenCalled()
+  })
 })
 
 describe('attachImagePath thumbnail separation', () => {

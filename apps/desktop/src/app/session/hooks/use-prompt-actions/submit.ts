@@ -1,6 +1,7 @@
 import { JsonRpcGatewayError, type PromptSubmitResult, randomUuid } from '@hermes/shared'
 import { type MutableRefObject, useCallback } from 'react'
 
+import { acceptedSubmitRuntime } from '@/api/client'
 import { getSession, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { translateNow, type Translations } from '@/i18n'
 import { type ChatMessage, finalizeInterruptedMessages, textPart } from '@/lib/chat-messages'
@@ -22,7 +23,8 @@ import {
   patchMainComposerAttachmentOccurrence,
   revokeDiscardedAttachmentPreviews
 } from '@/store/composer'
-import { queuePausedOnLostTurn, serverOwnsComposerQueue } from '@/store/composer-queue'
+import { parkQueuedPrompts, queuePausedOnLostTurn, serverOwnsComposerQueue } from '@/store/composer-queue'
+import { finishFirstPrompt } from '@/store/first-prompt'
 import { $hudMode } from '@/store/hud'
 import { noteSentMessage } from '@/store/ia-first-result'
 import { noteDesktopChatSession } from '@/store/native-notifications'
@@ -40,7 +42,7 @@ import {
   setMessages,
   touchSessionActivity
 } from '@/store/session'
-import { captureSessionControlScope } from '@/store/session-control-scope'
+import { captureSessionControlScope, sessionControlOwnerKey } from '@/store/session-control-scope'
 import { recordSessionSubmitScope } from '@/store/session-live-source'
 import { profileScopeForSessionOwner } from '@/store/session-request-router'
 import { $sessionStates, $sessionTiles } from '@/store/session-states'
@@ -51,20 +53,26 @@ import { cronRunWriteGateApplies, refreshCronRunWriteGate } from '../../../cron/
 import type { ClientSessionState } from '../../../types'
 import { routeTargetFromToken, sessionContextDrift } from '../session-context-drift'
 import type { CreateBackendSessionForSend } from '../use-session-actions/create-overrides'
-import { resolveSessionOwner, resolveSessionProfile } from '../use-session-actions/utils'
+import { resolveSessionOwner } from '../use-session-actions/utils'
 
+import { queuedSendKey, resolvePreparedRetry } from './prepared-submission-retry'
 import {
-  adoptPreparedSubmission,
-  type PreparedSubmission,
   preparedSubmissionKey,
   preparedSubmissionSlot,
   removePreparedSubmission,
   writePreparedSubmission
 } from './prepared-submissions'
-import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
+import {
+  captureResumeTarget,
+  registerRecoveredRuntime,
+  resolveResumeTarget,
+  singleFlightSessionResume,
+  takeRecoveredRuntime
+} from './single-flight-resume'
 import { captureSubmissionDestination, destinationAfterCreate, sameAuthorityPublishedOwner } from './submission-destination'
 import {
   acquireSubmitInFlight,
+  dispatchRefused,
   type GatewayRequest,
   inlineErrorMessage,
   isAdmittedSubmissionConflict,
@@ -72,9 +80,11 @@ import {
   isProviderSetupError,
   isSessionBusyError,
   isSessionNotFoundError,
+  isSessionOwnerBusyError,
   isTargetSessionBusy,
   isVoiceStoppedReceipt,
   ownershipErrorSurface,
+  promptSubmitFailure,
   refusalDroppedImages,
   releaseSubmitInFlight,
   SessionRecoveryAborted,
@@ -370,6 +380,35 @@ function noteAcceptedPromptSubmit(receiptSessionId: string): void {
   noteSentMessage(sentFrom?.workspaceMode ?? 'sessions')
 }
 
+// Cold canonical attach resolves a physical segment to its logical runtime. Move only this send's
+// placeholder, without replacing a live turn or a completed owner's newer answer.
+function moveAttachedInput(
+  update: SubmitPromptDeps['updateSessionState'], from: string, to: string, stored: string,
+  submissionId: string, receipt: SubmitReceipt, hidden: boolean
+) {
+  const source = $sessionStates.get()[from]
+  const bubble = source?.messages.find(row => row.id === `user-${submissionId}`)
+  if (!source || source.storedSessionId !== stored || (!bubble && !hidden) || source.turnLive || source.streamId) { return }
+
+  update(from, state => state !== source ? state : {
+    ...state, messages: state.messages.filter(row => row !== bubble), busy: false, awaitingResponse: false, turnStartedAt: null
+  })
+  if (receipt.status !== 'started' && receipt.status !== 'queued' && receipt.status !== 'unknown') { return }
+
+  update(to, state => {
+    const liveAdmission = state.streamExecutionControl?.admission_id ?? state.turnAdmissionId
+    if ((state.turnLive && liveAdmission !== receipt.admission_id) || state.streamId || state.sawAssistantPayload ||
+        state.messages.some(row => row.id === bubble?.id || row.submissionId === submissionId)) { return state }
+    const messages = state.messages.length ? (bubble ? [...state.messages, bubble] : state.messages) : source.messages
+
+    // The lost admission remains visible until the user resolves it. No new turn will run.
+    if (receipt.status === 'unknown') { return { ...state, messages } }
+    if (state.turnLive) { return { ...state, messages, turnAnchorId: messages.at(-1)?.id ?? null } }
+
+    return { ...state, messages, busy: true, awaitingResponse: true, interrupted: false, turnStartedAt: source.turnStartedAt }
+  }, $sessionStates.get()[to]?.storedSessionId ?? stored)
+}
+
 export function useSubmitPrompt(deps: SubmitPromptDeps) {
   const {
     activeSessionIdRef,
@@ -636,34 +675,16 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         )
 
       let startingRouteToken = getRouteToken()
-      let retained: PreparedSubmission | undefined
-      let retainedKey: string | undefined
+      const queueKey = () => queuedSendKey(targetStoredSessionId ?? sessionId, options)
+      const retry = options?.submission_id
+        ? await resolvePreparedRetry({
+            options, intent: retryKeyForTarget, destination: captured, request: ambientRequestGateway,
+            queueKey, routeUnchanged: () => startingRouteToken === getRouteToken(), title: copy.promptFailed
+          })
+        : undefined
 
-      try {
-        // Only an explicit retry (the caller names the uncertain send's identity) reuses a
-        // retained entry; a new message with the same text is a new turn.
-        const adopted = options?.submission_id
-          ? await adoptPreparedSubmission(retryKeyForTarget(), options.submission_id)
-          : undefined
-
-        retained = adopted?.entry
-        retainedKey = adopted?.key
-
-        // A legacy send has no deduplication identity. After an ambiguous ACK
-        // even an upgraded server cannot safely admit it under the saved ID, so
-        // the retry is refused once, visibly, and the entry is retired: sending
-        // the words again afterwards is the user's informed new turn.
-        if (retained?.legacyAttempted && retainedKey) {
-          await removePreparedSubmission(retainedKey, retained.id).catch(error => console.warn('[prepared-submission-retire]', error))
-          notify({ kind: 'warning', title: copy.promptFailed, message: translateNow('promptNotices.legacySendUnconfirmed') })
-
-          return false
-        }
-      } catch (err) {
-        notifyError(err, copy.promptFailed)
-
-        return false
-      }
+      if (retry === false) { return false }
+      const retained = retry?.entry
 
       let destination = retained
         ? captureSubmissionDestination(targetStoredSessionId ?? sessionId, ambientRequestGateway, retained)
@@ -725,7 +746,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         return false
       }
 
-      const releaseSubmitLock = () => releaseSubmitInFlight(submitLockKey, submitLock)
+      const releaseSubmitLock = () => {
+        releaseSubmitInFlight(submitLockKey, submitLock)
+        finishFirstPrompt(sessionId)
+      }
 
       const optimisticId = `user-${submissionId}`
 
@@ -940,6 +964,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // Resolves to the adopted runtime id (null when not adopted yet), or
       // false when the submit must stop.
       const resumeRoutedStoredSession = async (routedId: string): Promise<false | null | string> => {
+        const capturedTarget = captureResumeTarget(routedId, destination.owner)
         try {
           await resumeStoredSession(routedId)
         } catch {
@@ -957,7 +982,13 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           const publishedRuntimeId = getRuntimeIdForStoredSession(routedId)
 
           if (publishedRuntimeId) {
-            registerRecoveredRuntime(routedId, publishedRuntimeId)
+            // The foreground resolver can discover a non-ambient owner.
+            // Never cache an unproven runtime under whichever profile was active.
+            const published = captureResumeTarget(publishedRuntimeId)
+            const target = published.profile ? published : capturedTarget
+            if (target.profile) {
+              registerRecoveredRuntime(routedId, publishedRuntimeId, target.scope)
+            }
           }
 
           return abortForSessionSwitch(null)
@@ -1001,7 +1032,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // conversation; only a genuine new-chat draft may create a new session.
       // Resolves to the rebound runtime id, or false when the submit must stop.
       const resumeTargetStoredSession = async (storedId: string): Promise<false | string> => {
-        const verdictScope = captureSessionControlScope(storedId, destination.owner)
         let resumedSessionId: null | string = null
 
         try {
@@ -1009,20 +1039,21 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           // profile is live would fork the conversation into the wrong DB (#67603).
           // A runtime a previous drift-aborted recovery already minted for this
           // exact stored session is reused instead of resuming again.
-          const cachedRuntimeId = takeRecoveredRuntime(storedId)
+          const { scope: verdictScope, profile: resumeProfile } = await resolveResumeTarget(
+            storedId, captureResumeTarget(storedId, destination.owner)
+          )
+          const cachedRuntimeId = takeRecoveredRuntime(storedId, undefined, verdictScope)
 
           const resumed: Pick<SessionResumeResult, 'session_id' | 'writable' | 'info'> = cachedRuntimeId
             ? { session_id: cachedRuntimeId }
             : await singleFlightSessionResume(storedId, async () => {
-                const resumeProfile = await resolveSessionProfile(storedId)
-
                 return requestGateway<Pick<SessionResumeResult, 'session_id' | 'writable' | 'info'>>('session.resume', {
                   session_id: storedId,
                   source: 'desktop',
                   omit_messages: true,
                   ...(resumeProfile ? { profile: resumeProfile } : {})
                 })
-              })
+              }, { controlScope: verdictScope })
 
           recordSessionWriteVerdict(storedId, resumed.writable ?? resumed.info?.writable, verdictScope)
           const resumeDrift = sessionDriftReason()
@@ -1033,7 +1064,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // Keep the freshly-bound runtime findable for the next action on
             // this stored session instead of stranding it for the reaper.
             if (resumed?.session_id) {
-              registerRecoveredRuntime(storedId, resumed.session_id)
+              registerRecoveredRuntime(storedId, resumed.session_id, verdictScope)
             }
 
             return abortForSessionSwitch(resumedSessionId)
@@ -1236,7 +1267,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           id: submissionId,
           text,
           displayText: options?.displayText
-        })
+        }, submissionControlScope)
 
         const imageAttachments = syncedAttachments
           .filter(attachment => attachment.kind === 'image' && attachment.mime)
@@ -1278,7 +1309,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           params: submitParams(liveSessionId)
         }
 
-        const retryKey = retainedKey ?? (await preparedSubmissionSlot(retryKeyForTarget()))
+        const retryKey = retry?.key ?? (await preparedSubmissionSlot(retryKeyForTarget()))
         await writePreparedSubmission(retryKey, prepared)
 
         if (sessionDriftReason()) {
@@ -1300,8 +1331,28 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // target only: a drain must never recover into the chat on screen.
         const recoverStoredSessionId = targetStoredSessionId
 
+        const adoptAttachedRuntime = (requested: string, live: string, receipt: SubmitReceipt) => {
+          if (live === requested || !recoverStoredSessionId || queueAdmission) { return }
+
+          // A late acknowledgement may arrive after the tab or either route changed owners.
+          const owner = sessionControlOwnerKey(submissionControlScope)
+          if ([requested, live].some(id => sessionControlOwnerKey(captureSessionControlScope(id)) !== owner)) { return }
+
+          if (activeSessionIdRef.current === requested && targetIsCurrentView()) {
+            if (onRuntimeRecovered) {
+              onRuntimeRecovered(live)
+            } else {
+              activeSessionIdRef.current = live
+              setActiveSessionId(live)
+            }
+          }
+
+          recordSessionSubmitScope(live, destination.source)
+          moveAttachedInput(updateSessionState, requested, live, recoverStoredSessionId, submissionId, receipt, options?.displayKind === 'hidden')
+        }
+
         try {
-          const { result, sessionId: receiptSessionId } = await withSessionNotFoundResume<SubmitReceipt>(
+          const { result, sessionId: requestedSessionId } = await withSessionNotFoundResume<SubmitReceipt>(
             sessionId,
             recoverStoredSessionId,
             liveId =>
@@ -1331,7 +1382,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                   // safe to retry identityless. Never downgrade on a timeout, malformed
                   // ACK or an ambiguous retry.
                   if (!isPreAdmissionRefusal(error) || prepared.legacyAttempted) {
-                    throw error
+                    throw promptSubmitFailure(error)
                   }
 
                   prepared.legacyAttempted = true
@@ -1347,15 +1398,17 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                       PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
                     )
                   } catch (legacyError) {
-                    // "session not found" is refused before admission: nothing ran under this identityless
-                    // send, so the stale-runtime recovery below may offer it again on the recovered runtime
-                    // (a queued message drained right after its backend restarted).
-                    if (isSessionNotFoundError(legacyError)) {
+                    const failure = promptSubmitFailure(legacyError)
+                    // A missing or busy session, or an explicit refusal, did not dispatch this send.
+                    if (isSessionNotFoundError(failure) || dispatchRefused(failure) || isSessionOwnerBusyError(failure) ||
+                        (failure instanceof JsonRpcGatewayError && failure.code === 4009)) {
                       prepared.legacyAttempted = false
                       await writePreparedSubmission(retryKey, prepared)
+                    } else if (options?.fromQueue) {
+                      parkQueuedPrompts(queueKey())
                     }
 
-                    throw legacyError
+                    throw failure
                   }
 
                   legacyAccepted = true
@@ -1365,6 +1418,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               }),
             {
               requestGateway,
+              owner: destination.owner,
               driftReason: sessionDriftReason,
               onRecovered: recoveredId => {
                 if (onRuntimeRecovered) {
@@ -1421,7 +1475,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                 text,
                 displayText: options?.displayText,
                 status: result.status
-              })
+              }, submissionControlScope)
 
               // Queued is also the initial receipt for an idle session's first
               // turn. Keep its input and any start event that raced this ACK;
@@ -1486,6 +1540,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             return true
           }
 
+          const receiptSessionId = acceptedSubmitRuntime(result, requestedSessionId)
           if (!applySubmitReceipt(result, receiptSessionId)) {
             return false
           }
@@ -1493,6 +1548,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           acceptedRuntimeSessionId = receiptSessionId
           acceptedByServer = true
           noteAcceptedPromptSubmit(receiptSessionId)
+          adoptAttachedRuntime(requestedSessionId, receiptSessionId, result)
         } catch (firstErr) {
           if (firstErr instanceof SessionRecoveryAborted) {
             console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })

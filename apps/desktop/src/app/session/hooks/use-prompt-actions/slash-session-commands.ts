@@ -4,7 +4,7 @@ import type { ClientSessionState, SessionRedirectResponse } from '@/app/types'
 import { runtimeTranslations } from '@/i18n/runtime'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { setComposerDraft } from '@/store/composer'
-import { enqueueQueuedPrompt, getQueuedPrompts, serverOwnsComposerQueue } from '@/store/composer-queue'
+import { enqueueQueuedPrompt, getQueuedPrompts, queueCardForDraft, queueDraftKey, serverOwnsComposerQueue } from '@/store/composer-queue'
 import { $sessions, resolveComposerSessionKey } from '@/store/session'
 import { $sessionStates } from '@/store/session-states'
 import { flushStreamDeltas } from '@/store/stream-delta-flush'
@@ -406,7 +406,9 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
       const text = ctx.arg.trim()
 
       if (!text) {
-        const count = getQueuedPrompts(queueKeyFor(out)).length
+        const key = queueKeyFor(out)
+        const owner = queueDraftKey(key, out.sessionId)
+        const count = getQueuedPrompts(key).filter(entry => queueCardForDraft(entry, owner)).length
 
         return out.render(count === 1 ? copy().countOne('1') : copy().countOther(String(count)))
       }

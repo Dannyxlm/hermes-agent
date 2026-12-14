@@ -38,10 +38,10 @@ const defaultConfigClient: I18nConfigClient = {
       return Promise.resolve({ ok: true })
     }
 
-    // No explicit scope: saveHermesConfig resolves the record's captured read
-    // origin itself (resolveConfigWriteScope), and withConfigDisplayLanguage
-    // retains that origin onto the derived record.
-    return saveHermesConfig(config, undefined, { preserveLanguage: true })
+    // Keep the read's owner without echoing unrelated fields that could have changed since the GET.
+    const patch = retainConfigReadOrigin({ display: { language: getConfigDisplayLanguage(config) } }, config)
+
+    return saveHermesConfig(patch, undefined, { preserveLanguage: true })
   }
 }
 

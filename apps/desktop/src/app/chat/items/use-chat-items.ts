@@ -2,8 +2,9 @@ import { useStore } from '@nanostores/react'
 import { useEffect, useMemo } from 'react'
 
 import type { ArtifactRecord as IndexedItem } from '@/app/artifacts/artifact-utils'
-import type { IndexedChat } from '@/app/artifacts/item-index-snapshot'
+import { chatKey, type IndexedChat } from '@/app/artifacts/item-index-snapshot'
 import { useAgentRoutines } from '@/app/routines/routines-by-agent'
+import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import type { CronJob } from '@/hermes'
 import { $artifactRegistry, type ArtifactRecord } from '@/store/artifacts'
 import { $activeConnectionId } from '@/store/connections'
@@ -38,38 +39,80 @@ export function useChatItems(sessionId: null | string, owner: ChatOwner): ChatIt
   const index = useStore($itemIndex)[indexOwner] ?? peekOwnerIndex(indexOwner)
   const registry = useStore($artifactRegistry)
   const routines = useAgentRoutines(owner)
+  const visible = usePaneVisible()
   const { row } = owner
 
   useEffect(() => {
-    if (row) {
-      void ensureChatIndexed(row, indexOwner)
+    if (!row || !visible) {
+      return
     }
-  }, [indexOwner, row])
+
+    // Activity-only ticks can otherwise page the whole transcript in a hidden window.
+    let reader: AbortController | undefined
+
+    const sync = () => {
+      if (document.visibilityState === 'hidden') {
+        reader?.abort()
+        reader = undefined
+      } else if (!reader) {
+        reader = new AbortController()
+        void ensureChatIndexed(row, indexOwner, reader.signal)
+      }
+    }
+
+    document.addEventListener('visibilitychange', sync)
+    sync()
+
+    return () => {
+      document.removeEventListener('visibilitychange', sync)
+      reader?.abort()
+    }
+  }, [indexOwner, row, visible])
 
   const own = useMemo(() => {
     if (!sessionId) {
       return NONE
     }
 
-    // Unknown (undefined) matches by id alone. A known owner is compared as the index stores it, where
-    // a row with no profile is the default's.
-    const profile = owner.profile ?? (row ? row.profile : undefined)
-
-    const chat = Object.values(index.snapshot.chats).find(
-      entry => entry.sessionId === sessionId && (profile === undefined || entry.profile === (profile || 'default'))
-    )
-
+    const profile = owner.targetProfile ?? owner.profile ?? (row ? row.profile || 'default' : undefined)
+    const id = row?.id ?? sessionId
+    const chats = index.snapshot.chats
+    const chat =
+      profile !== undefined
+        ? chats[chatKey(indexOwner, profile, id)]
+        : uniqueChat(chats, indexOwner, id, owner.needsQualifiedItems)
     const items = chat?.items ?? []
-    const artifacts = [...(registry[sessionId] ?? [])].sort((left, right) => right.updatedAt - left.updatedAt)
+    const artifacts = owner.needsQualifiedItems
+      ? []
+      : [...(registry[sessionId] ?? [])].sort((left, right) => right.updatedAt - left.updatedAt)
     const files = items.filter(item => item.kind !== 'link')
     const links = items.filter(item => item.kind === 'link')
 
     return { artifacts, files, links, chat }
-  }, [index.snapshot.chats, owner.profile, registry, row, sessionId])
+  }, [
+    index.snapshot.chats,
+    indexOwner,
+    owner.profile,
+    owner.targetProfile,
+    owner.needsQualifiedItems,
+    registry,
+    row,
+    sessionId
+  ])
 
   return {
     ...own,
     routines,
     total: own.artifacts.length + own.files.length + own.links.length + routines.length
   }
+}
+
+function uniqueChat(chats: Record<string, IndexedChat>, owner: string, id: string, ambiguous?: boolean) {
+  if (ambiguous) {
+    return undefined
+  }
+
+  const found = Object.values(chats).filter(entry => entry.connectionId === owner && entry.sessionId === id)
+
+  return found.length === 1 ? found[0] : undefined
 }

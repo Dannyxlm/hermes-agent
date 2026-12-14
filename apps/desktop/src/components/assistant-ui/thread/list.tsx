@@ -56,7 +56,7 @@ import { BranchForkMarker, spliceBranchForkMarker, useThreadBranchFork } from '.
 import { threadJumpAnimation } from './jump-scroll'
 import { responseMessageRole, ResponseMessages } from './response-group'
 import { transcriptIdentitySignature, TranscriptRowKeys, TranscriptRowKeysContext } from './row-keys'
-import { holdSessionSwitching } from './session-switching'
+import { holdLoadingSwitch, holdSessionSwitching } from './session-switching'
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
@@ -1677,7 +1677,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       return
     }
 
-    return holdSessionSwitching(scrollRef.current)
+    return holdLoadingSwitch(scrollRef.current)
   }, [paneVisible, scrollRef, sessionLoading])
 
   // A thread can mount with a run already active, without a runStart event.

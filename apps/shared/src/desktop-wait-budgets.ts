@@ -27,3 +27,7 @@ export const SOURCE_SWITCH_DIAL_TIMEOUT_MS = 135_000
  * ticket mint (src/store/gateway.ts, electron/oauth-rest-request.ts). A background read never waits.
  */
 export const CLOUD_WAKE_TIMEOUT_MS = 120_000
+
+/** Profile export builds the archive before returning headers. Allow the web worker's
+ *  3600-second build budget plus a minute for the gateway to report its own result. */
+export const PROFILE_EXPORT_TIMEOUT_MS = 3_660_000

@@ -2,7 +2,6 @@ import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
 
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import { createHermesCloudRuntime, lateCloudTokenRoute, registerHermesCloudIpc } from './hermes-cloud-runtime'
-import type { GatewayEndpoint } from './local-gateway'
 import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, localGatewayDial, nativeGatewayHttpHeaders, registerRemoteGatewayTickets, restartLocalGatewayBehind, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
@@ -58,7 +57,6 @@ import {
   packagedReleaseChannel
 } from './app-version'
 import { installApplicationMenuAfterFirstWindow } from './application-menu-startup'
-import { joinBackendApiUrl } from './backend-api-url'
 import { stopBackendChild as stopBackendChildImpl, waitForBackendExit } from './backend-child'
 import {
   execText,
@@ -167,7 +165,6 @@ import {
   profileRemoteOverride,
   type ProfileRouteOptions,
   profileSshOverride,
-  type RegistryBackendRequestScope,
   resolveAuthMode,
   resolveProfileApiRequest,
   resolveProfileBackendRoute,
@@ -273,16 +270,19 @@ import { createFirstRunSetupGate, type LocalSetupKind } from './first-run-setup-
 import { registerFsIpc } from './fs-ipc'
 import { directoryExists, fileExists } from './fs-probes'
 import { createDesktopGatewayConnectionsStore } from './gateway-connections-store'
-import { downloadViaTokenToFile as downloadViaNativeGatewayToFile } from './gateway-download-transport'
 import type {
   GatewayFileSaveContext,
-  GatewayFileSaveDeps,
   GatewayFileSaveResult,
   GatewaySaveDialogOptions,
   GatewaySaveDialogResult
 } from './gateway-file-download'
-import { finalizeGatewayDownload, gatewayFilePath, gatewayFileRequestPaths, resolveGatewayFileBackend, saveGatewayDownload } from './gateway-file-download'
-import { downloadViaOauthSessionToFile, downloadViaTokenToFile } from './gateway-file-download-transport'
+import {
+  gatewayFilePath,
+  gatewayFileRequestPaths,
+  resolveGatewayFileBackend,
+  saveGatewayDownload
+} from './gateway-file-download'
+import { type GatewayFileConnection, transferGatewayFile } from './gateway-file-transfer'
 import { registerLocalGatewayService } from './gateway-service'
 import { stopGatewayBeforeUpdate } from './gateway-stop-before-update'
 import { resolveGatewayVersion } from './gateway-version'
@@ -468,6 +468,7 @@ import { PrimaryProfilePin, resolveLaunchProfile } from './primary-profile-pin'
 import { connectPrimaryRemote } from './primary-remote-startup'
 import { applyDesktopIdentity, PRODUCT_IDENTITY } from './product-identity'
 import { invalidateLocalGatewayRoute, sendProfileApiRequest } from './profile-api-redial'
+import { saveProfileArchive } from './profile-archive'
 import { registerProfileBackendIpc } from './profile-backend-ipc'
 import {
   assertLocalProfileCanStart,
@@ -497,6 +498,7 @@ import {
   type RegistrySessionSource,
   remoteOwnerRoutePath,
   remoteProfileQueryScope,
+  sessionWindowOptions,
   settleRemoteProfileSessions,
   shouldIncludeLocalRegistrySessionSource,
   tagPrimaryAggregateRows,
@@ -7615,13 +7617,6 @@ function isSavedCloudConnectionUrl(baseUrl) {
 const ensureNativeAccessToken: (baseUrl: string, options?: NativeAccessTokenOptions) => Promise<string | null> =
   nativeAccessTokenCoordinator.ensure
 
-interface GatewayFileConnection extends RegistryBackendRequestScope {
-  gatewayEndpoint?: GatewayEndpoint
-  authMode?: 'oauth' | 'token' | 'native'
-  baseUrl: string
-  token?: null | string
-}
-
 interface GatewayFileSavePayload {
   sessionId?: string
   connectionId?: unknown
@@ -7665,51 +7660,28 @@ async function saveGatewayFile(payload: GatewayFileSavePayload = {}): Promise<Ga
     payload.downloadPath
   )
 
-  const deps: GatewayFileSaveDeps = {
-    showSaveDialog: (options: GatewaySaveDialogOptions): Promise<GatewaySaveDialogResult> =>
-      mainWindow ? dialog.showSaveDialog(mainWindow, options) : dialog.showSaveDialog(options)
-  }
-
   return saveGatewayDownload(requestPaths, ctx, {
-    ...deps,
-    download: async (requestPath: string, context: GatewayFileSaveContext): Promise<GatewayFileSaveResult> => {
-      const url: string = joinBackendApiUrl(connection.baseUrl, requestPath)
-
-      if (connection.authMode === 'oauth') {
-        return requestWithOauthFallback(connection.baseUrl, {
-          ensureNativeAccessToken,
-          requestWithBearer: (bearer: string): Promise<GatewayFileSaveResult> =>
-            downloadViaTokenToFile(url, null, context, deps, { bearer, remoteHeaders: headersForRemoteRequest(url) }),
-          requestWithCookie: (): Promise<GatewayFileSaveResult> =>
-            downloadViaOauthSessionToFile<Session>(url, context, {
-              ...deps,
-              getSession: getOauthSessionForUrl,
-              request: electronNet.request
-            })
-        })
-      }
-
-      // A canonical local gateway authenticates with its native descriptor
-      // headers; that transport also retries the connection phase and refuses
-      // redirects so a one-use grant never reaches a new target.
-      if (connection.gatewayEndpoint) {
-        return downloadViaNativeGatewayToFile(
-          url,
-          connection.token ?? null,
-          context,
-          (
-            response: http.IncomingMessage,
-            _statusCode: number,
-            _headers: http.IncomingHttpHeaders,
-            transport: { abort: () => void }
-          ): Promise<GatewayFileSaveResult> => finalizeGatewayDownload(response, context, transport.abort, deps),
-          { gatewayDescriptor: connection }
-        )
-      }
-
-      return downloadViaTokenToFile(url, connection.token ?? null, context, deps, { remoteHeaders: headersForRemoteRequest(url) })
-    },
+    showSaveDialog: showGatewaySaveDialog,
+    download: (requestPath, context) => downloadGatewayFile(connection, requestPath, context),
     readDataUrl: (requestPath: string): Promise<string> => readGatewayFileDataUrl(connection, requestPath)
+  })
+}
+
+function showGatewaySaveDialog(options: GatewaySaveDialogOptions): Promise<GatewaySaveDialogResult> {
+  return mainWindow ? dialog.showSaveDialog(mainWindow, options) : dialog.showSaveDialog(options)
+}
+
+function downloadGatewayFile(
+  connection: GatewayFileConnection,
+  requestPath: string,
+  context: GatewayFileSaveContext
+): Promise<GatewayFileSaveResult> {
+  return transferGatewayFile<Session>(connection, requestPath, context, {
+    ensureNativeAccessToken,
+    getSession: getOauthSessionForUrl,
+    headersForRemoteRequest,
+    request: options => electronNet.request(options),
+    showSaveDialog: showGatewaySaveDialog
   })
 }
 
@@ -15430,11 +15402,13 @@ async function mergeRemoteProfileSessions(searchParams, remoteProfiles, registry
     remoteSessionList(name, remoteParams)
   )
 
+  const windowOptions = sessionWindowOptions(searchParams)
   const { total: remoteTotal, errors: remoteErrors } = applyRemoteProfileSessionOutcomes(
     remoteOutcomes,
     merged,
     profileTotals,
-    total
+    total,
+    windowOptions
   )
 
   total = remoteTotal
@@ -15455,9 +15429,13 @@ async function mergeRemoteProfileSessions(searchParams, remoteProfiles, registry
 
   const recency = s => s?.[order] ?? s?.started_at ?? 0
   merged.sort((a, b) => recency(b) - recency(a))
-  const archivedOnly = searchParams.get('archived') === 'only'
-
-  return { ...composeUnifiedSessionResponse(base, merged, offset, limit, total, profileTotals, remoteErrors, { archivedOnly, perConnectionWindow: !archivedOnly && offset === 0 }), uncovered_connections: uncoveredRegistryConnections(readDesktopConnectionsRegistry().connections, answered) }
+  return {
+    ...composeUnifiedSessionResponse(base, merged, offset, limit, total, profileTotals, remoteErrors, {
+      ...windowOptions,
+      perConnectionWindow: true
+    }),
+    uncovered_connections: uncoveredRegistryConnections(readDesktopConnectionsRegistry().connections, answered)
+  }
 }
 
 // Every CONNECTED registry gateway as a session source (see the module); never dials.
@@ -15971,6 +15949,14 @@ registerSaveDialogIpc(ipcMain, {
 })
 
 ipcMain.handle('hermes:saveGatewayFile', (_event, payload) => saveGatewayFile(payload))
+
+ipcMain.handle('hermes:profile:saveArchive', (_event, payload) => saveProfileArchive<GatewayFileConnection>(payload, {
+  ensureLegacy: ensureBackend,
+  ensureRegistry: ensureRegistryBackend,
+  showSaveDialog: showGatewaySaveDialog,
+  postLocal: fetchJsonForBackend,
+  download: downloadGatewayFile
+}))
 
 ipcMain.handle('hermes:saveImageFromUrl', (_event, url) => saveImageFromUrl(String(url || '')))
 

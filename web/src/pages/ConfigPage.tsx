@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState, useMemo } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo } from "react";
+import { diffConfig } from "@hermes/shared";
 import {
   Code,
   Download,
@@ -36,7 +37,7 @@ import {
   FileOutput,
   RefreshCw,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, getManagementProfile } from "@/lib/api";
 import { getNestedValue, setNestedValue } from "@/lib/nested";
 import { useToast } from "@nous-research/ui/hooks/use-toast";
 import { Toast } from "@nous-research/ui/ui/components/toast";
@@ -104,6 +105,16 @@ function CategoryIcon({
 
 export default function ConfigPage() {
   const [config, setConfig] = useState<Record<string, unknown> | null>(null);
+  // ProfileKeyedRoutes remounts this form on a switch. Keep each write and its
+  // follow-up reads with the original owner, even if they finish after the switch.
+  const [profile] = useState(getManagementProfile);
+  // An unnamed request would inherit a newly selected profile while this form unmounts.
+  const lostImplicitOwner = () => !profile && !!getManagementProfile();
+  const baseline = useRef<Record<string, unknown>>({});
+  const loadForm = useCallback((record: Record<string, unknown>) => {
+    baseline.current = record;
+    setConfig(record);
+  }, []);
   const [schema, setSchema] = useState<Record<
     string,
     Record<string, unknown>
@@ -164,8 +175,8 @@ export default function ConfigPage() {
 
   useEffect(() => {
     api
-      .getConfig()
-      .then(setConfig)
+      .getConfig(profile)
+      .then(loadForm)
       .catch(() => {});
     api
       .getSchema()
@@ -192,7 +203,7 @@ export default function ConfigPage() {
     // config_path is machine-global (the dashboard's own profile) — wrong
     // header under the global profile switcher, so it's only a fallback.
     api
-      .getConfigRaw()
+      .getConfigRaw(profile)
       .then((resp) => {
         if (resp.path) setConfigPath(resp.path);
       })
@@ -201,7 +212,7 @@ export default function ConfigPage() {
       .getStatus()
       .then((resp) => setConfigPath((prev) => prev ?? resp.config_path))
       .catch(() => {});
-  }, []);
+  }, [loadForm, profile]);
 
   // Set active category when categories load
   useEffect(() => {
@@ -215,12 +226,12 @@ export default function ConfigPage() {
     if (yamlMode) {
       setYamlLoading(true);
       api
-        .getConfigRaw()
+        .getConfigRaw(profile)
         .then((resp) => setYamlText(resp.yaml))
         .catch(() => showToast(t.config.failedToLoadRaw, "error"))
         .finally(() => setYamlLoading(false));
     }
-  }, [yamlMode]);
+  }, [yamlMode, profile]);
 
   /* ---- Categories ---- */
   const categories = useMemo(() => {
@@ -278,10 +289,14 @@ export default function ConfigPage() {
 
   /* ---- Handlers ---- */
   const handleSave = async () => {
-    if (!config) return;
+    if (!config || lostImplicitOwner()) return;
     setSaving(true);
     try {
-      await api.saveConfig(config);
+      const previous = baseline.current;
+      const patch = diffConfig(previous, config);
+      if (Object.keys(patch).length) await api.saveConfig(patch, profile);
+      // Keep edits made during the request and a subsequent import or YAML reload.
+      if (baseline.current === previous) baseline.current = config;
       showToast(t.config.configSaved, "success");
     } catch (e) {
       showToast(`${t.config.failedToSave}: ${errorMessage(e)}`, "error");
@@ -291,13 +306,15 @@ export default function ConfigPage() {
   };
 
   const handleYamlSave = async () => {
+    if (lostImplicitOwner()) return;
     setYamlSaving(true);
     try {
-      await api.saveConfigRaw(yamlText);
+      await api.saveConfigRaw(yamlText, profile);
+      if (getManagementProfile() !== profile) return;
       showToast(t.config.yamlConfigSaved, "success");
       api
-        .getConfig()
-        .then(setConfig)
+        .getConfig(profile)
+        .then(loadForm)
         .catch(() => {});
     } catch (e) {
       showToast(`${t.config.failedToSaveYaml}: ${errorMessage(e)}`, "error");
@@ -358,6 +375,8 @@ export default function ConfigPage() {
     reader.onload = () => {
       try {
         const imported = JSON.parse(reader.result as string);
+        // An explicit import requests every supplied value, including matches with the old form.
+        baseline.current = {};
         setConfig(imported);
         showToast(t.config.configImported, "success");
       } catch {

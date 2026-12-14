@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { deleteSession, type SessionInfo } from '@/hermes'
 import { textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { clearQueuedPrompts, enqueueQueuedPrompt, getQueuedPrompts } from '@/store/composer-queue'
+import { draftStorageKey } from '@/store/composer-draft-owner'
+import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts } from '@/store/composer-queue'
 import { $backgroundStatusBySession } from '@/store/composer-status'
 import { requestGatewayForAgent } from '@/store/gateway'
 import { $pinnedSessionIds } from '@/store/layout'
@@ -171,8 +172,10 @@ afterEach(() => {
   setActiveSessionId(null)
   setSelectedStoredSessionId(null)
   setMessages([])
-  clearQueuedPrompts(id)
-  clearQueuedPrompts(runtimeId)
+  // Production clear is deliberately scoped to a single owner. Reset the
+  // complete synthetic store here, including any twin retained by the case.
+  window.localStorage.removeItem('hermes.desktop.composerQueue.v1')
+  $queuedPromptsBySession.set({})
   $backgroundStatusBySession.set({})
   $pinnedSessionIds.set([])
   $removedSessionIds.set(new Set())
@@ -520,6 +523,15 @@ describe('classic shell deletes by id, as main does', () => {
     expect($activeSessionId.get()).toBe(runtimeId)
     expect($removedSessionIds.get().has(id)).toBe(false)
   })
+})
+
+it('preserves a queued twin and unresolved local row when deleting a listed chat', async () => {
+  setSessions([row(ownerA)])
+  const view = mountDeletion(ownerA)
+  const other = enqueueQueuedPrompt(id, { text: 'other', attachments: [], localDraftKey: draftStorageKey(id, ownerB) })
+  const unresolved = enqueueQueuedPrompt(id, { text: 'unassigned', attachments: [], localDraftKey: null })
+  await act(() => view.result.current.removeSession(id))
+  expect(getQueuedPrompts(id)).toEqual([other, unresolved])
 })
 
 it('sweeps every tail scope in the redesign when no twin claims the id', async () => {

@@ -59,7 +59,6 @@ import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
   $hydrationSyncProfile,
-  $profiles,
   ensureGatewayAgent,
   ensureGatewayProfile,
   freshSessionServed,
@@ -98,6 +97,7 @@ import {
   focusWorkspaceOwnerSessionTile,
   sessionTileDelegate
 } from '@/store/session-states'
+import { $sidebarLoading } from '@/store/sidebar-loading'
 import { runGatewayRestart } from '@/store/system-actions'
 import { redialWindowMachineForUserOpen } from '@/store/window-machine-redial'
 import type { PaginatedSessions, UsageStats } from '@/types/hermes'
@@ -119,6 +119,7 @@ import {
   pluginRouteStillRegistered,
   requestPluginProfile
 } from './profile-request'
+import { rosterInventory, routeProfiles } from './roster-inventory'
 import { sessionsHost } from './sessions'
 import { desktopSettings } from './settings'
 import { spellcheckHost } from './spellcheck'
@@ -604,6 +605,8 @@ export const host = {
     /** True while the Portal Overview side-panel tab is open and visible. */
     overviewOpen: readonlyAtom<boolean>($overviewPaneVisible),
     profile: readonlyAtom<string>($activeGatewayProfile),
+    /** Active session list or project tree is loading. Defer background reconciliation only. */
+    sidebarLoading: readonlyAtom<boolean>($sidebarLoading),
     /** Window geometry ({ width, height, narrow }). */
     viewport: readonlyAtom<ViewportRect>($viewport)
   },
@@ -778,6 +781,8 @@ export const host = {
 
     return roster()
   },
+
+  rosterInventory,
 
   /** Pre-dial an agent's socket on ITS source — the (connection, profile)
    *  analogue of warmProfile. Fire-and-forget, same semantics, same guarded
@@ -1306,16 +1311,7 @@ export const host = {
       throw new Error('Hermes Desktop connection routing unavailable')
     }
 
-    let profiles = $profiles.get()
-
-    try {
-      profiles = await refreshProfiles()
-    } catch {
-      // Route inventory is a read: a transient backend failure falls back to
-      // the last cache. Electron always adds the primary Desktop profile.
-    }
-
-    return getProfileRoutes(profiles.map(profile => profile.name))
+    return getProfileRoutes((await routeProfiles()).names)
   },
 
   /** Gateway JSON-RPC through a credential-free route descriptor without

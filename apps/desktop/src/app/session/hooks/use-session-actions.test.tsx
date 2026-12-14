@@ -118,12 +118,8 @@ import { pinnedOwnerCount, pinnedStoredSessionIdsForOwner, releaseStoredSessionP
 import { applySessionInfoStatePatch, sessionInfoStatePatch } from './use-message-stream/utils'
 import { captureSteeringSession } from './use-prompt-actions/steering-session'
 import { useSessionActions } from './use-session-actions'
-import {
-  createPersistedDisplayTranscriptProvenance,
-  suppressTranscriptForView,
-  transcriptRowContentKey
-} from './use-session-actions/transcript-provenance'
-import type { TranscriptViewCutoff } from './use-session-actions/transcript-provenance'
+import { ResumeHarness, storedSession } from './use-session-actions-harness'
+import { createPersistedDisplayTranscriptProvenance } from './use-session-actions/transcript-provenance'
 import { useSessionStateCache } from './use-session-state-cache'
 
 vi.mock('@/hermes', async importOriginal => ({
@@ -134,7 +130,8 @@ vi.mock('@/hermes', async importOriginal => ({
   getLatestSessionMessages: vi.fn(),
   listAllProfileSessions: vi.fn(),
   setApiRequestProfile: vi.fn(),
-  setSessionArchived: vi.fn()
+  setSessionArchived: vi.fn(),
+  setSessionUnreadRemote: vi.fn().mockResolvedValue({ ok: true })
 }))
 
 vi.mock('@/store/profile', async importOriginal => ({
@@ -164,6 +161,15 @@ vi.mock('@/components/pane-shell/tree/store', async importOriginal => ({
 
 const RUNTIME_SESSION_ID = 'rt-new-001'
 
+// A successful activation publishes the selected profile before the hook sends session.create.
+function mockProfileLandingOnce() {
+  vi.mocked(ensureGatewayProfile).mockImplementationOnce(async profile => {
+    if (profile) {
+      $activeGatewayProfile.set(profile)
+    }
+  })
+}
+
 type HarnessHandle = Pick<
   ReturnType<typeof useSessionActions>,
   | 'archiveSession'
@@ -175,25 +181,6 @@ type HarnessHandle = Pick<
   | 'startFreshSessionDraft'
 > &
   Pick<ReturnType<typeof useSessionActions>, 'submitTextToNewSession'>
-
-function storedSession(overrides: Partial<SessionInfo> = {}): SessionInfo {
-  return {
-    ended_at: null,
-    id: 'stored-1',
-    input_tokens: 0,
-    is_active: false,
-    last_active: 1,
-    message_count: 0,
-    model: null,
-    output_tokens: 0,
-    preview: null,
-    source: 'desktop',
-    started_at: 1,
-    title: 'stored',
-    tool_call_count: 0,
-    ...overrides
-  }
-}
 
 function Harness({
   activeSessionId = null,
@@ -1507,6 +1494,7 @@ describe('createBackendSessionForSend profile routing', () => {
   })
 
   it('honours an explicit per-profile "+" selection', async () => {
+    mockProfileLandingOnce()
     const params = await createWith(() => {
       $activeGatewayProfile.set('coder')
       $newChatProfile.set('analyst')
@@ -1619,7 +1607,7 @@ describe('createBackendSessionForSend profile routing', () => {
       undefined,
       // #105104 / #105390: first send on a fresh chat is a user gesture; the
       // create dial must not queue behind background roster hydration.
-      { spawnPriority: 'foreground' }
+      { spawnPriority: 'foreground', targetProfile: 'backend-default' }
     )
     expect(retainGatewayForAgent).toHaveBeenCalledWith('source-a', 'default', { spawnPriority: 'foreground' })
     expect(ambientRequest).not.toHaveBeenCalledWith('session.create', expect.anything())
@@ -1708,95 +1696,6 @@ describe('createBackendSessionForSend profile routing', () => {
 // hook must (a) not throw out of the fallback (which stranded the loader), and
 // (b) arm $resumeFailedSessionId so use-route-resume can retry. A resume that
 // succeeds must NOT leave the flag armed.
-function ResumeHarness({
-  onStateUpdate,
-  onViewSync,
-  onReady,
-  getRouteToken = () => 'token',
-  requestGateway,
-  runtimeIdByStoredSessionIdRef,
-  selectedStoredSessionId = null,
-  sessionStateByRuntimeIdRef
-}: {
-  getRouteToken?: () => string
-  onStateUpdate?: (sessionId: string, state: ClientSessionState) => void
-  onViewSync?: (sessionId: string, state: ClientSessionState) => void
-  onReady: (
-    resume: (
-      storedSessionId: string,
-      replaceRoute?: boolean,
-      ownerRoute?: SessionProfileRoute,
-      options?: { authoritativeSnapshot?: boolean }
-    ) => Promise<unknown>
-  ) => void
-  requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
-  runtimeIdByStoredSessionIdRef?: MutableRefObject<Map<string, string>>
-  selectedStoredSessionId?: string | null
-  sessionStateByRuntimeIdRef?: MutableRefObject<Map<string, ClientSessionState>>
-}) {
-  const ref = <T,>(value: T): MutableRefObject<T> => ({ current: value })
-  const runtimeMapRef = runtimeIdByStoredSessionIdRef ?? ref(new Map<string, string>())
-  const stateMapRef = sessionStateByRuntimeIdRef ?? ref(new Map<string, ClientSessionState>())
-  // Stand in for the real hook's gate: without it this stub would publish the
-  // unproven warm cache before REST authority lands. Kept here (not per-test)
-  // so every resume through this harness sees one shared suppression policy.
-  const heldCutoffsByRuntimeIdRef = ref(new Map<string, TranscriptViewCutoff>())
-
-  const actions = useSessionActions({
-    activeSessionId: null,
-    activeSessionIdRef: ref<string | null>(null),
-    busyRef: ref(false),
-    creatingSessionRef: ref(false),
-    ensureSessionState: () => ({}) as ClientSessionState,
-    getRouteToken,
-    getRoutedStoredSessionId: () => null,
-    navigate: vi.fn() as never,
-    requestGateway,
-    resetViewSync: vi.fn(),
-    routedSessionId: null,
-    runtimeIdByStoredSessionIdRef: runtimeMapRef,
-    selectedStoredSessionId,
-    selectedStoredSessionIdRef: ref<string | null>(selectedStoredSessionId),
-    sessionStateByRuntimeIdRef: stateMapRef,
-    holdSessionTranscriptView: runtimeId => {
-      const rows = stateMapRef.current.get(runtimeId)?.messages ?? []
-
-      const cutoff: TranscriptViewCutoff = {
-        cutoffIds: new Set(rows.map(message => message.id)),
-        cutoffKeys: new Set(rows.map(transcriptRowContentKey))
-      }
-
-      heldCutoffsByRuntimeIdRef.current.set(runtimeId, cutoff)
-
-      return () => {
-        heldCutoffsByRuntimeIdRef.current.delete(runtimeId)
-      }
-    },
-    syncSessionStateToView: (sessionId, state) => {
-      const cutoff = heldCutoffsByRuntimeIdRef.current.get(sessionId) ?? null
-
-      onViewSync?.(sessionId, suppressTranscriptForView(state, cutoff))
-    },
-    updateSessionState: (sessionId, updater, storedSessionId) => {
-      // Full default shape (not a bare {} cast) so seeded/derived fields like
-      // turnStartedAt behave as in production state updates.
-      const current = stateMapRef.current.get(sessionId) ?? createClientSessionState(storedSessionId ?? null)
-      const next = updater(current)
-
-      stateMapRef.current.set(sessionId, next)
-      onStateUpdate?.(sessionId, next)
-
-      return next
-    }
-  })
-
-  useEffect(() => {
-    onReady(actions.resumeSession)
-  }, [actions.resumeSession, onReady])
-
-  return null
-}
-
 function ResumeTimerHarness({
   onReady,
   requestGateway
@@ -3709,6 +3608,30 @@ describe('branchStoredSession desktop source tagging', () => {
     expect(requestGateway).not.toHaveBeenCalledWith('session.branch', expect.anything())
   })
 
+  it('reads and branches a loaded tile on its backend alias', async () => {
+    const owner = { connectionId: 'lab', profile: 'office', targetProfile: 'research' }
+    const requestGateway = vi.fn(async () => ({}) as never)
+    vi.mocked(getAllSessionMessages).mockResolvedValueOnce({ messages: [], session_id: 'tile-parent' } as never)
+    vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({ session_id: 'branch-live', stored_session_id: 'branch-id' })
+    let branch!: ReturnType<typeof useSessionActions>['branchLoadedSession']
+    render(<BranchHarness onLoadedReady={fn => (branch = fn)} onReady={() => undefined} requestGateway={requestGateway} />)
+
+    await expect(branch({
+      busy: false,
+      messageId: 'first',
+      messages: [{ id: 'first', role: 'user', parts: [{ type: 'text', text: 'question' }] }],
+      owner,
+      runtimeId: 'tile-live',
+      storedSessionId: 'tile-parent'
+    })).resolves.toBe(true)
+    expect(getAllSessionMessages).toHaveBeenCalledWith('tile-parent', { connectionId: 'lab', profile: 'research' })
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      'lab', 'office', 'session.branch', expect.objectContaining({ session_id: 'tile-live', profile: 'research' }),
+      undefined, undefined, { targetProfile: 'research' }
+    )
+    expect(requestGateway).not.toHaveBeenCalled()
+  })
+
   it('branches a loaded tile transcript through the clicked message', async () => {
     const requestGateway = vi.fn(async (method: string) => {
       if (method === 'session.branch') {
@@ -3989,7 +3912,7 @@ describe('resumeSession warm-cache mapping integrity', () => {
     vi.restoreAllMocks()
   })
 
-  it('does not reclaim the foreground when route intent changes during a gateway dial', async () => {
+  it.each(['ready', 'rejected'])('does not reclaim the foreground after navigating away during a dial (%s)', async result => {
     const gatewayReady = deferred<void>()
     vi.mocked(ensureGatewayProfile).mockReturnValueOnce(gatewayReady.promise)
     setSessions([storedSession({ id: 'stored-dial', profile: 'work' })])
@@ -4000,7 +3923,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
     render(
       <ResumeHarness getRouteToken={() => token} onReady={ready => (resume = ready)} requestGateway={requestGateway} />
     )
-    const pending = resume('stored-dial', true)
+    let pending!: ReturnType<typeof resume>
+    act(() => { pending = resume('stored-dial', true) })
     await waitFor(() => expect(ensureGatewayProfile).toHaveBeenCalledWith('work'))
     token = 'route-B'
 
@@ -4008,9 +3932,17 @@ describe('resumeSession warm-cache mapping integrity', () => {
       { id: 'new-intent', role: 'assistant' as const, parts: [{ type: 'text' as const, text: 'new route' }] }
     ]
 
-    setMessages(foreground)
-    gatewayReady.resolve()
-    await pending
+    await act(async () => {
+      setMessages(foreground)
+      if (result === 'rejected') {
+        gatewayReady.reject(new Error('old dial'))
+        await expect(pending).rejects.toThrow('old dial')
+      } else {
+        gatewayReady.resolve()
+        await pending
+      }
+    })
+    expect($resumeFailedSessionId.get()).toBeNull()
     expect($messages.get()).toBe(foreground)
     expect(requestGateway).not.toHaveBeenCalled()
   })
@@ -4319,14 +4251,16 @@ describe('resumeSession warm-cache mapping integrity', () => {
     )
     await waitFor(() => expect(resume).not.toBeNull())
 
-    await resume!('stored-warm', true, ownerRoute)
-    await resume!('stored-legacy', true, ownerRoute)
-    await resume!('stored-cold', true, ownerRoute)
-    await resume!('stored-cold', true, {
-      connectionId: 'source-b',
-      mode: 'remote',
-      profile: 'default',
-      targetProfile: 'backend-b'
+    await act(async () => {
+      await resume!('stored-warm', true, ownerRoute)
+      await resume!('stored-legacy', true, ownerRoute)
+      await resume!('stored-cold', true, ownerRoute)
+      await resume!('stored-cold', true, {
+        connectionId: 'source-b',
+        mode: 'remote',
+        profile: 'default',
+        targetProfile: 'backend-b'
+      })
     })
 
     const restScope = { connectionId: 'source-a', profile: 'backend-default' }
@@ -4343,21 +4277,27 @@ describe('resumeSession warm-cache mapping integrity', () => {
       { connectionId: 'source-b', profile: 'backend-b' },
       { handoff: 'consume' }
     )
-    expect(requestGatewayForAgent).toHaveBeenCalledWith(
-      'source-a',
-      'default',
-      'session.activate',
-      expect.objectContaining({ session_id: 'runtime-warm' })
-    )
-    expect(requestGatewayForAgent).toHaveBeenCalledWith('source-a', 'default', 'session.usage', {
-      session_id: 'runtime-legacy'
-    })
-    expect(requestGatewayForAgent).toHaveBeenCalledWith(
-      'source-a',
-      'default',
-      'session.resume',
-      expect.objectContaining({ session_id: 'stored-cold' })
-    )
+    // The multiplexing transport scopes its own envelope. Assert both the
+    // request payload and the exact target passed through that dispatcher.
+    for (const [connection, targetProfile, method, session_id] of [
+      ['source-a', 'backend-default', 'session.activate', 'runtime-warm'],
+      ['source-a', 'backend-default', 'session.activate', 'runtime-legacy'],
+      ['source-a', 'backend-default', 'session.usage', 'runtime-legacy'],
+      ['source-a', 'backend-default', 'session.resume', 'stored-cold'],
+      ['source-b', 'backend-b', 'session.resume', 'stored-cold']
+    ]) {
+      expect(requestGatewayForAgent).toHaveBeenCalledWith(
+        connection,
+        'default',
+        method,
+        method === 'session.usage'
+          ? { session_id, profile: targetProfile }
+          : expect.objectContaining({ session_id, profile: targetProfile }),
+        undefined,
+        undefined,
+        { targetProfile }
+      )
+    }
     expect(ambientRequest).not.toHaveBeenCalled()
   })
 
@@ -6393,6 +6333,7 @@ describe('openNewSessionTile workspace target', () => {
   })
 
   it('keeps an unlisted named local legacy-profile tile owned by its bare profile', async () => {
+    mockProfileLandingOnce()
     const storedSessionId = 'stored-unlisted-omar'
     setConnection({ mode: 'local' } as never)
     $profiles.set([{ name: 'default' }, { name: 'omar' }] as never)
@@ -6440,6 +6381,7 @@ describe('openNewSessionTile workspace target', () => {
   })
 
   it('records the draft profile owner when tab-strip create omits profile', async () => {
+    mockProfileLandingOnce()
     const storedSessionId = 'stored-unlisted-draft-omar'
     setConnection({ mode: 'local' } as never)
     $profiles.set([{ name: 'default' }, { name: 'omar' }] as never)

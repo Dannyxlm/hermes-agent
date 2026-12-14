@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException
 from hermes_cli.web_deps import late
 from hermes_cli.web_models import DelegationBackendSelect, DelegationModelMapUpdate, DelegationProfileRoutesUpdate
 from hermes_cli.web_routers._common import (
-    _profile_scope, config_write_scope, is_redacted_credential_preview, redacted_credential_preview,
+    _profile_scope, config_write_scope, is_redacted_credential_preview, on_profile_pool, redacted_credential_preview,
 )
 
 router = APIRouter()
@@ -113,7 +113,7 @@ async def get_delegation_routing(profile: Optional[str] = None):
                 "profiles": _profile_names(),
             }
 
-    return await asyncio.to_thread(_read)
+    return await on_profile_pool(_read)
 
 
 @router.put("/api/delegation/backend")

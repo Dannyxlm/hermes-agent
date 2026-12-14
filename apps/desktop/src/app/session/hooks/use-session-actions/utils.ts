@@ -19,7 +19,6 @@ import { isLiveTailReplyId } from '@/lib/spoken-reply'
 import { requestDesktopOnboardingForCredentialWarning } from '@/store/onboarding'
 import { reconcileSessionControlInfo } from '@/store/pending-submissions'
 import { $activeGatewayProfile, $profiles, normalizeProfileKey } from '@/store/profile'
-import { allProjectTreeSessions } from '@/store/project-tree'
 import {
   $cronSessions,
   $currentCwd,
@@ -103,6 +102,9 @@ export {
   chatPartsEquivalent,
   chatReactionsEquivalent
 } from './message-equivalence'
+import { cachedSessionRow } from './cached-session-row'
+
+export { cachedSessionRow }
 export { busyChangedDuringResume, goneSessionVerdict, isSessionGoneError, resolveResumedBusy } from './resume-verdicts'
 
 function withAppendedText(message: ChatMessage, suffix: string): ChatMessage {
@@ -1853,33 +1855,6 @@ function upsertResolvedSession(
   setSessions(target === 'sessions' ? prepend : evict)
   setMessagingSessions(target === 'messaging' ? prepend : evict)
   setCronSessions(target === 'cron' ? prepend : evict)
-}
-
-// Every session row reachable through the profile-scoped project tree —
-// preview rows on a collapsed project plus the drill-in lane rows. These are
-// the only rows guaranteed to name their owning profile (the gateway stamps
-// the request scope onto them), so owner resolution has to see them.
-function projectTreeSessions(): SessionInfo[] {
-  return allProjectTreeSessions()
-}
-
-// The best cached row for a stored id, across every list that can hold one.
-// "Best" means self-describing: the same conversation can appear both as an
-// ownerless legacy Recents copy and as a profile-stamped project-tree row, and
-// picking the ownerless one throws away the only routing information we have.
-export function cachedSessionRow(storedSessionId: string, ownerRoute?: SessionProfileRoute): SessionInfo | undefined {
-  const candidates = [
-    ...ownerLookupSessionRows(),
-    ...projectTreeSessions()
-  ].filter(session => sessionMatchesStoredId(session, storedSessionId) && (!ownerRoute ||
-    ((session.connection_id ?? ambientOwnerConnectionId()) === ownerRoute.connectionId &&
-      normalizeProfileKey(session.profile) === normalizeProfileKey(ownerRoute.profile))))
-
-  return (
-    candidates.find(session => session.connection_id?.trim()) ??
-    candidates.find(session => session.profile?.trim()) ??
-    candidates[0]
-  )
 }
 
 export type StoredSessionProbe = { status: 'found'; session: SessionInfo } | { status: 'gone' | 'inconclusive' }

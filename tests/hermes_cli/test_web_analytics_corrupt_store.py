@@ -109,7 +109,7 @@ def test_corrupt_store_as_status_maps_replaced_store_errors_to_503_without_fix_n
     assert (info.value.status_code, info.value.detail["error"]) == (503, "state_db_deleted_wal")
 
     monkeypatch.setattr(sessions, "_session_db_path_for_profile", lambda profile: db_path)
-    retired = SimpleNamespace(sessions=SimpleNamespace(list_sessions=_retired_listing), close=lambda: None)
+    retired = SimpleNamespace(scope=store.scope, sessions=SimpleNamespace(listing_rows=_retired_listing), close=lambda: None)
     monkeypatch.setattr(sessions, "_open_session_db_for_profile", lambda profile, read_only: retired)
     app = FastAPI()
     app.include_router(sessions.list_router)

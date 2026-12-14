@@ -9,6 +9,7 @@ import asyncio
 import collections
 import contextlib
 import concurrent.futures
+import contextvars
 import json
 import logging
 import socket
@@ -30,6 +31,18 @@ from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allo
 from tui_gateway import ws_read_lane
 
 _log = logging.getLogger(__name__)
+
+# Settings reads and other unrelated work can occupy every default worker. Reserve two
+# threads for authenticated handshakes so a cold first-client MCP start leaves room for
+# another connection's skin reads. Keep heartbeat writes independent of both.
+_ws_setup_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="ws-setup")
+
+
+async def run_ws_setup(fn: Callable, *args: Any) -> Any:
+    """Run blocking work before gateway.ready, carrying the ticket's profile just like to_thread."""
+    return await asyncio.get_running_loop().run_in_executor(
+        _ws_setup_pool, contextvars.copy_context().run, fn, *args)
+
 
 # Scale-to-zero: tell the (separate) gateway process a dashboard/desktop/TUI client is attached via
 # the mtime of a marker file it reads in its idle predicate (gateway/scale_to_zero.py). Clients ping
@@ -450,6 +463,16 @@ async def _dispatch_request(authority_connection: Any, req: Any, req_method: Any
                         else (asyncio.to_thread, {}))
     with serving_local_desktop(getattr(transport, "desktop_local", False)):
         if authority_connection is None:
+            if req_method == "image.attach_bytes" and ws_read_lane.staged_photo_session(req):
+                # Opted-in compaction can put even an inline handler on its session FIFO.
+                # The worker writes its own success or error. Observe completion without
+                # bubbling cancellation into the FIFO or writing the reply a second time.
+                queued = []
+                reply = await blocking(server.dispatch, req, transport, on_queued=queued.append)
+                if queued:
+                    finished = asyncio.wrap_future(queued[0])
+                    await asyncio.shield(asyncio.gather(finished, return_exceptions=True))
+                return reply
             return await blocking(server.dispatch, req, transport, **legacy)
         with rpc_handler_timing():
             resp = await authority_connection.dispatch(req)
@@ -539,6 +562,7 @@ class _WSDispatchLanes:
     * read lane (``ws_read_lane.READ_METHODS``): read-only projections beside the serial lane, bounded
       per socket by ``ws_read_lane.ReadLane`` (set once the socket knows whether an authority serves it);
     * held lanes: frames waiting for a profile's start, one task per start.
+    * one staged photo per legacy socket, joined before any dependent frame or disconnect.
 
     A reply that cannot be written sets ``send_failed`` (ends the reader). A reader park past
     ``_WS_READER_PARK_DEADLINE_S`` trips the watchdog, which sets the permanent ``lane_stalled`` flag
@@ -560,6 +584,7 @@ class _WSDispatchLanes:
         self.dispatcher: asyncio.Task | None = None
         self.control_dispatcher: asyncio.Task | None = None
         self.active_serial_req: tuple[Any, Any] | None = None
+        self.photo: tuple[str, asyncio.Task] | None = None
         self.active_control_req: tuple[Any, Any] | None = None
         self.reads: ws_read_lane.ReadLane | None = None
         # Reader arrival time per queued frame (route_metrics' queue-wait measure), keyed by id(req).
@@ -636,12 +661,13 @@ class _WSDispatchLanes:
         self.dispatcher = asyncio.create_task(self._dispatch_loop())
         self.control_dispatcher = asyncio.create_task(self._dispatch_control_loop())
 
-    async def _dispatch_read(self, req: Any) -> None:
+    async def _dispatch_concurrent(self, req: Any, *, read: bool) -> None:
         try:
-            await self.dispatch_one(req, read=True)
+            await self.dispatch_one(req, read=read)
+            if self.transport is not None and self.transport.closed:
+                self._fail()  # A worker wrote its own response and the socket failed.
         except _SendFailed:
-            # A failed response ends the reader even from the read lane, never by cancelling the
-            # serial lane's in-flight handler.
+            # End the reader without cancelling the serial lane's in-flight handler.
             self._fail()
 
     async def _dispatch_after_start(self, key: str, started: asyncio.Event) -> None:
@@ -720,8 +746,20 @@ class _WSDispatchLanes:
                 if read:
                     self.reads.withdraw()  # its profile's hold lane bounds it now, in order with that lane
                 continue
+            if self.photo is not None:
+                owner, task = self.photo
+                if task.done() or not ws_read_lane.independent_of_photo(req, owner):
+                    await task
+                    self.photo = None
+                    if self.send_failed.done():
+                        return
+            # Keep the ordinary dispatcher (and its transport/owner checks). Only opt-in legacy
+            # uploads can overlap other work. A second upload always joins the first above.
+            if self.authority_connection is None and (owner := ws_read_lane.staged_photo_session(req)):
+                self.photo = owner, asyncio.create_task(self._dispatch_concurrent(req, read=False))
+                continue
             if read:
-                self.reads.start(req["method"], partial(self._dispatch_read, req))
+                self.reads.start(req["method"], partial(self._dispatch_concurrent, req, read=True))
                 continue
             self.active_serial_req = (req_id, req_method)
             try:
@@ -742,7 +780,7 @@ class _WSDispatchLanes:
                 await self.dispatch_one(req)
             except _SendFailed:
                 # A control reply that cannot be written ends the reader exactly as the serial
-                # lane's or a read-lane failure does (see ``_dispatch_read``).
+                # lane's or a read-lane failure does (see ``_dispatch_concurrent``).
                 # Without the signal the read loop stays parked in ``receive_text()`` behind a dead
                 # dispatcher, and later control frames pile up in a queue nothing drains.
                 self._fail()
@@ -843,6 +881,8 @@ class _WSDispatchLanes:
         shutting_down = stalled or _cancelling()
         await self._end_dispatcher(stalled)
         await self._end_control(stalled)
+        if self.photo is not None:
+            await _settle({self.photo[1]}, cancel=shutting_down or _cancelling(), bounded=stalled)
         if self.reads is not None:
             # Reads that never started are dropped (their client is gone); started ones finish
             # unless the connection is shutting down or a lane stalled.
@@ -919,7 +959,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         )
         # resolve_skin() is sync I/O + CPU; pooled so the read loop can drain the frontend's initial RPC burst.
         # Published onto server by change_watcher's bind_module at import, which ty cannot see.
-        skin_payload, transport.skin_etag, skin_sig = await asyncio.to_thread(
+        skin_payload, transport.skin_etag, skin_sig = await run_ws_setup(
             server.resolve_skin_snapshot)  # ty: ignore[missing-attribute]
         # change_events: this backend broadcasts pet/cron/sessions.changed, so clients can demote legacy
         # polls to backstops. replay_epoch lets reconnecting clients detect a backend restart and reset
@@ -938,7 +978,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             # of a sibling that went back to the stock one while it was away. ``skin_sig`` seeds this
             # scope home's watcher baseline from the same snapshot as ``skin``: a switch after it is
             # sent on the next tick, and one it already carries is never repeated.
-            ready_payload["profile_skins"] = await asyncio.to_thread(
+            ready_payload["profile_skins"] = await run_ws_setup(
                 server.resolve_served_profile_skins, skin_sig)  # ty: ignore[missing-attribute]
         ready_ok = await transport.write_async({
             "jsonrpc": "2.0", "method": "event",

@@ -24,15 +24,16 @@ import asyncio
 import contextlib
 import http.cookiejar
 import logging
+import re
 import threading
 import urllib.parse
 import weakref
 from typing import Optional
 
+import anyio
 import httpx
 from fastapi import APIRouter, HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse, StreamingResponse
-from starlette.background import BackgroundTask
 
 from hermes_cli import webapp_relay_target as reach
 from hermes_cli.web_server_session_relay import _reason_text
@@ -183,6 +184,42 @@ def _relayed_location(value: str, gateway_url: str, base: str) -> Optional[str]:
     return f"{base}{_without_dot_segments(value[:end])}{value[end:]}"
 
 
+async def _send_archive_download(request: Request, client: httpx.AsyncClient, url: str,
+                                 headers: dict[str, str]) -> httpx.Response:
+    """Release the remote export slot if a tab closes before the first response byte."""
+    drained = asyncio.Event()
+
+    async def body():
+        async for chunk in request.stream():
+            yield chunk
+        drained.set()
+
+    async def disconnected():
+        await drained.wait()  # never compete with request.stream() for an ASGI body chunk
+        while (await request.receive())["type"] != "http.disconnect":
+            continue
+
+    upstream = client.build_request("POST", url, headers=headers, content=body())
+    sent = asyncio.create_task(client.send(upstream, stream=True))
+    closed = asyncio.create_task(disconnected())
+    try:
+        await asyncio.wait((sent, closed), return_when=asyncio.FIRST_COMPLETED)
+        closed.cancel()
+        await asyncio.gather(closed, return_exceptions=True)
+        if not closed.cancelled():
+            closed.result()
+            raise HTTPException(499, "Download cancelled.")
+        return sent.result()  # transfer the open response to StreamingResponse
+    except BaseException:
+        sent.cancel()
+        closed.cancel()
+        with anyio.CancelScope(shield=True):
+            response, _ = await asyncio.gather(sent, closed, return_exceptions=True)
+            if isinstance(response, httpx.Response):  # headers raced disconnect
+                await response.aclose()
+        raise
+
+
 async def _send(request: Request, row: reach.Target, method: str, target: str, headers: dict[str, str],
                 has_body: bool) -> tuple[reach.Target, httpx.Response]:
     """Send the request to *row*; a sign-in the remote answers 401 to earns one forced refresh and
@@ -190,6 +227,8 @@ async def _send(request: Request, row: reach.Target, method: str, target: str, h
     client = relay_client(request.app.state)
 
     async def once(to: reach.Target) -> httpx.Response:
+        if method == "POST" and re.fullmatch(r"/api/profiles/[^/]+/export/download", target.partition("?")[0]):
+            return await _send_archive_download(request, client, f"{to.base_url}{target}", {**headers, **to.headers})
         upstream = client.build_request(method, f"{to.base_url}{target}", headers={**headers, **to.headers},
                                         content=request.stream() if has_body else None)
         return await client.send(upstream, stream=True)
@@ -214,6 +253,21 @@ RELAY_REFUSAL_HEADER = "X-Hermes-Relay-Refusal"
 def _refusal(error: str, connection_id: str, detail: str, status: int, **extra: str) -> JSONResponse:
     return JSONResponse({"error": error, "connection_id": connection_id, "detail": detail, **extra},
                         status_code=status, headers={RELAY_REFUSAL_HEADER: error})
+
+
+class _RelayStream(StreamingResponse):
+    """Close the gateway stream even if the browser send fails before Starlette runs background tasks."""
+
+    def __init__(self, upstream: httpx.Response, headers: dict[str, str]):
+        super().__init__(upstream.aiter_raw(), status_code=upstream.status_code, headers=headers)
+        self._upstream = upstream
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._upstream.aclose()
 
 
 @router.api_route(_PREFIX + "{connection_id}/{path:path}", methods=_METHODS)
@@ -262,8 +316,7 @@ async def relay_http(request: Request, connection_id: str, path: str):
             return _refusal("relay_redirect", connection_id, f"{row.label} redirected outside itself.", 502)
         out["Location"] = location
     out.update(_RESPONSE_POLICY)
-    return StreamingResponse(response.aiter_raw(), status_code=response.status_code, headers=out,
-                             background=BackgroundTask(response.aclose))
+    return _RelayStream(response, out)
 
 
 # ---- Sockets ----------------------------------------------------------------------------------

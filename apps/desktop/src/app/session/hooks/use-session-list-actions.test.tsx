@@ -175,6 +175,26 @@ afterEach(() => {
 })
 
 describe('workspace-only sidebar refresh', () => {
+  it('publishes a changed chat count without new usage and preserves unchanged profile totals', async () => {
+    setSessionProfilesUsage({ default: { cost_usd: 1, sessions: 2, tokens: 10 } })
+    listSidebarSessions.mockImplementation(async () => ({
+      ...sidebar({ sessions: [] }),
+      recents: { sessions: [row('live')], profiles_usage: { default: { cost_usd: 1, sessions: 1, tokens: 10 } } }
+    }))
+    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
+
+    await act(async () => {
+      await result.current.refreshSessions()
+    })
+    const totals = $sessionProfilesUsage.get()
+    expect(totals.default?.sessions).toBe(1)
+
+    await act(async () => {
+      await result.current.refreshSessions()
+    })
+    expect($sessionProfilesUsage.get()).toBe(totals)
+  })
+
   it.each(['cwd', 'git_repo_root', 'git_branch'] as const)(
     'publishes %s changes to all slices without another message or a session click',
     async field => {

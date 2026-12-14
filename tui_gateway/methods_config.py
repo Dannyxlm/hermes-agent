@@ -153,10 +153,8 @@ def _(rid, params: dict) -> dict:
         if db is None:
             return _ok(rid, {"projects": [], "active_id": None, "scoped_session_ids": []})
         if params.get("per_project_limit") is not None:
-            from persistence_assembly import open_long_read
             from tui_gateway.project_tree_paging import handle_projects_tree_paged
-            with open_long_read(db) as reader:
-                return handle_projects_tree_paged(rid, params, reader)
+            return handle_projects_tree_paged(rid, params, db)
         tree, active_id = _stamped_project_tree(
             db, params, preview_limit=int(params.get("preview_limit") or 3), hydrate=False,
             session_limit=int(params.get("session_limit") or 2000), include_discovered=True)
@@ -174,10 +172,8 @@ def _(rid, params: dict) -> dict:
         if db is None:
             return _ok(rid, {"project": None})
         if params.get("limit") is not None or params.get("cursor") is not None:
-            from persistence_assembly import open_long_read
             from tui_gateway.project_tree_paging import handle_project_sessions_paged
-            with open_long_read(db) as reader:
-                return handle_project_sessions_paged(rid, params, reader, project_id)
+            return handle_project_sessions_paged(rid, params, db, project_id)
         # Drill-in only needs the entered project: skip the zero-session discovery tier.
         tree, _active = _stamped_project_tree(
             db, params, preview_limit=0, hydrate=True,

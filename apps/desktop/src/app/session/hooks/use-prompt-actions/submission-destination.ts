@@ -1,3 +1,4 @@
+import { effectiveRouteProfile } from '@/lib/route-owner'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $connection } from '@/store/session'
 import {
@@ -114,6 +115,24 @@ export function destinationAfterCreate(
   return sessionRpcNeedsProfileRoute(owner) ? captureSubmissionDestination(sessionId, request, { owner }) : destination
 }
 
+// A retry may hold a previously captured dispatcher. Read the live owner even
+// then, including the server-side profile behind a shared socket alias.
+function matchingLiveDestination(
+  destination: SubmissionDestination,
+  sessionId: null | string | undefined,
+  request: GatewayRequest
+): SubmissionDestination | undefined {
+  const live = captureSubmissionDestination(sessionId, request, { owner: knownOwnerForSession(sessionId) })
+  const target = effectiveRouteProfile(destination.owner, destination.source.profile)
+
+  return live.scopeKey === destination.scopeKey && effectiveRouteProfile(live.owner, live.source.profile) === target
+    ? live : undefined
+}
+
+export function submissionDestinationUnchanged(destination: SubmissionDestination, sessionId: string, request: GatewayRequest) {
+  return Boolean(matchingLiveDestination(destination, sessionId, request))
+}
+
 /** A draft created outside this submit (slash kickoff) had no owner at entry.
  * Journal its published route only if it is the SAME captured authority. */
 export function sameAuthorityPublishedOwner(
@@ -121,7 +140,5 @@ export function sameAuthorityPublishedOwner(
   sessionId: null | string | undefined,
   request: GatewayRequest
 ): SessionOwnerScope {
-  const published = captureSubmissionDestination(sessionId, request, { owner: knownOwnerForSession(sessionId) })
-
-  return published.scopeKey === destination.scopeKey ? published.owner : undefined
+  return matchingLiveDestination(destination, sessionId, request)?.owner
 }

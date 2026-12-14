@@ -3,6 +3,7 @@ counters, through the compression and message store functions."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import Mapping, Optional, Sequence
 
@@ -135,7 +136,26 @@ class SQLiteLineageRepository:
         with refusals(holder):
             if not include_continuations:
                 return launches.ancestor_thread_parents(holder, profile, list(session_ids))
-            lineages = {sid: self.lineage(sid) for sid in session_ids}
+            # A root with neither a parent nor a compression handoff has exactly one
+            # segment. Prove those IDs with one narrow query, without loading any prompts.
+            direct = holder._read_all("""
+                SELECT s.id FROM json_each(?) requested CROSS JOIN sessions s ON s.id=requested.value
+                WHERE s.parent_session_id IS NULL AND COALESCE(s.end_reason, '') != 'compression'
+            """, (json.dumps(list(session_ids)),))
+            wanted = set(session_ids)
+            lineages: dict[SessionId, tuple[SessionId, ...]] = {}
+            for row in direct:
+                sid = SessionId(row["id"])
+                lineages[sid] = (sid,)
+            for sid in session_ids:
+                if sid not in lineages:
+                    # Only reuse members of the selected path in this read. A stale
+                    # sibling may itself be absent from the path it selects.
+                    chain = self.lineage(sid)
+                    lineages[sid] = chain
+                    for member in chain:
+                        if member in wanted:
+                            lineages.setdefault(member, chain)
             return launches.thread_parents(holder, profile, lineages)
 
     def chain(self, session_id: SessionId) -> tuple[SessionId, ...]:

@@ -51,6 +51,7 @@ export {
   type Rgb,
   toHex
 } from './color'
+export { diffConfig } from './config-patch'
 export {
   createCronTriggerController,
   type CronTriggerController,

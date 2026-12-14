@@ -1,3 +1,4 @@
+import { jsonRpcErrorFromFrame } from '@hermes/shared'
 import { cleanup } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
@@ -26,6 +27,28 @@ beforeEach(() => {
 })
 
 afterEach(cleanup)
+
+it.each([
+  jsonRpcErrorFromFrame({ code: 5019, message: 'dispatch failed', data: { dispatch_refused: true, delivery_uncertain: false } }),
+  jsonRpcErrorFromFrame({ code: 4090, message: 'nothing sent', data: { reason: 'SESSION_OWNER_BUSY' } }),
+  jsonRpcErrorFromFrame({ code: 4009, message: 'subagent still running' })
+])('a confirmed refusal leaves the legacy send available for a deliberate retry after %s', async failure => {
+  let writes = 0
+  const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+    if (method !== 'prompt.submit') { return {} as never }
+    if (params?.submission_id) { throw jsonRpcErrorFromFrame({ code: 4094, message: 'capability refused' }) }
+    if (++writes === 1) { throw failure }
+
+    return { status: 'streaming' } as never
+  })
+  let handle: HarnessHandle | null = null
+  await actRender(<Harness onReady={h => (handle = h)} rawAdmissionReceipts refreshSessions={async () => undefined} requestGateway={requestGateway} />)
+  const options = { submission_id: 'worker-refused' }
+  expect(await handle!.submitText('refused once', options)).toBe(false)
+  expect(writes).toBe(1)
+  expect(await handle!.submitText('refused once', options)).toBe(true)
+  expect(writes).toBe(2)
+})
 
 // A message held in the queue while its profile's backend restarts (use-composer-submit) drains the
 // moment the backend is back, still naming the chat's runtime id from before the restart: the new

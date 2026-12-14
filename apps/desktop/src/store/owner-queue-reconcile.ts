@@ -6,16 +6,20 @@ import { mapPool } from '@/lib/pool'
 import { stableArray } from '@/lib/stable-array'
 import type { SessionResumeResult } from '@/types/hermes'
 
-import { $queuedPromptsBySession, isLostQueueEntry, serverOwnsComposerQueue } from './composer-queue'
+import { $queuedPromptsBySession, queueCardForDraft, queueDraftKey, queuePausedOnLostTurn, serverOwnsComposerQueue } from './composer-queue'
 import { journaledPendingSessions, reconcileRuntimeInfoPending } from './pending-submissions'
-import { $connection, $gatewayState, $selectedStoredSessionId, $sessions, resolveComposerSessionKey } from './session'
+import { $activeGatewayProfile } from './profile'
+import { $connection, $gatewayState, $selectedStoredSessionId, $sessionOwnerHintsVersion, $sessions, resolveComposerSessionKey } from './session'
+import { captureSessionControlScope, sessionControlOwnerKey, type SessionControlScope } from './session-control-scope'
 import { knownOwnerForSession, ownerConnectionMode, requestForOwnedSession } from './session-states'
 
 type GatewayRequest = <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
 
 // A queue card or journal entry the owner has to settle: everything but a local-only card.
-const holdsOwnerWork = (key: string): boolean =>
-  ($queuedPromptsBySession.get()[key] ?? []).some(entry => Boolean(entry.serverStatus))
+const holdsOwnerWork = (key: string): boolean => {
+  const target = queueDraftKey(key)
+  return ($queuedPromptsBySession.get()[key] ?? []).some(entry => Boolean(entry.serverStatus) && queueCardForDraft(entry, target))
+}
 
 /** Sessions whose queue on this machine still names owner-held work: a send queued behind a
  *  running turn, or the lost turn that paused it. */
@@ -34,26 +38,37 @@ export function sessionsWithOwnerWork(): string[] {
 // Reads in flight at once: an open edge after a restart can find many chats with owner work.
 const RECONCILE_CONCURRENCY = 4
 
-async function reconcileOne(request: GatewayRequest, key: string): Promise<void> {
+async function reconcileOne(request: GatewayRequest, key: string, scope: SessionControlScope): Promise<void> {
+  // A worker may have waited for a pool slot. Do not join a namesake's
+  // flight, even when both owners use a local canonical gateway.
   const owner = knownOwnerForSession(key)
-  const profile = owner ? (typeof owner === 'string' ? owner : owner.profile) : undefined
+  const expected = sessionControlOwnerKey(scope)
+  if (sessionControlOwnerKey(captureSessionControlScope(key, owner)) !== expected) { return }
 
   const snapshot = await singleFlightSessionResume(
     key,
-    () =>
-      requestForOwnedSession<SessionResumeResult>(
+    () => {
+      // Single-flight defers the call. A cold legacy resume can start a
+      // model turn, so check the actual route at dispatch too.
+      const live = knownOwnerForSession(key)
+      if (sessionControlOwnerKey(captureSessionControlScope(key, live)) !== expected ||
+          !ownerRouteIsLocal(key) || !serverOwnsComposerQueue(key)) {
+        throw new Error('Queue owner changed before background resume')
+      }
+      return requestForOwnedSession<SessionResumeResult>(
         key,
         request,
         'session.resume',
-        primaryResumeParams(key, false, undefined, profile)
-      ),
+        primaryResumeParams(key, false, undefined, live ? scope.profile : undefined)
+      )
+    },
     { scope: owner }
   ).catch(() => null)
 
   const info = snapshot?.info
 
   if (info && Array.isArray(info.pending_submissions)) {
-    reconcileRuntimeInfoPending(info.stored_session_id ?? key, info)
+    reconcileRuntimeInfoPending(info.stored_session_id ?? key, info, scope)
   }
 }
 
@@ -87,12 +102,11 @@ export async function reconcileOwnerQueues(request: GatewayRequest): Promise<voi
   const sessions = $sessions.get()
   const selected = resolveComposerSessionKey($selectedStoredSessionId.get(), sessions)
 
-  const queue = sessionsWithOwnerWork().filter(
-    key =>
-      resolveComposerSessionKey(key, sessions) !== selected && serverOwnsComposerQueue(key) && ownerRouteIsLocal(key)
-  )
+  const queue = sessionsWithOwnerWork().flatMap(key =>
+    resolveComposerSessionKey(key, sessions) !== selected && serverOwnsComposerQueue(key) && ownerRouteIsLocal(key)
+      ? [{ key, scope: captureSessionControlScope(key) }] : [])
 
-  await mapPool(queue, RECONCILE_CONCURRENCY, key => reconcileOne(request, key))
+  await mapPool(queue, RECONCILE_CONCURRENCY, ({ key, scope }) => reconcileOne(request, key, scope))
 }
 
 // One read per edge into an open gateway (first boot, relaunch, owner restart), taken once the
@@ -120,10 +134,10 @@ let pausedIds: readonly string[] = []
 /** Sessions whose owner FIFO is paused behind a turn it lost in a restart: the queue holds an
  *  `unknown` card that only the user's Discard resolves, so the session needs the user. */
 export const $pausedQueueSessionIds = computed(
-  $queuedPromptsBySession,
+  [$queuedPromptsBySession, $connection, $activeGatewayProfile, $sessionOwnerHintsVersion, $sessions],
   queues =>
     (pausedIds = stableArray(
       pausedIds,
-      Object.keys(queues).filter(key => queues[key]?.some(isLostQueueEntry))
+      Object.keys(queues).filter(queuePausedOnLostTurn)
     ))
 )

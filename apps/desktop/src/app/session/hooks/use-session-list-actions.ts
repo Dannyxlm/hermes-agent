@@ -800,11 +800,8 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
             sessionProfile,
             snapshot
           })
-          // "Is there another page?" instead of an exact total: the backend
-          // reports which profiles filled their window, which costs nothing on
-          // top of the rows it already read (the old exact totals ran a COUNT(*)
-          // per profile DB on every refresh). Reference-stable when unchanged so
-          // the sidebar's group memos don't recompute per refresh.
+          // A profile can lose rows at the merged cutoff even when its own page was short.
+          // Keep unchanged flags stable so the sidebar's group memos survive refreshes.
           setSessionProfilesTruncated(prev => {
             const next = keepFailedProfileMeta(prev, recents.profiles_truncated ?? {}, primaryRecentsErrors)
             const prevKeys = Object.keys(prev)
@@ -813,15 +810,17 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
               ? prev
               : next
           })
-          // Same identity gate: these totals only move when a session bills, and
-          // a fresh object every refresh would repaint every profile header.
+          // Archiving a chat changes the visible count without changing spend.
           setSessionProfilesUsage(prev => {
             const next = keepFailedProfileMeta(prev, recents.profiles_usage ?? {}, primaryRecentsErrors)
             const prevKeys = Object.keys(prev)
 
             return prevKeys.length === Object.keys(next).length &&
               prevKeys.every(
-                key => prev[key]?.tokens === next[key]?.tokens && prev[key]?.cost_usd === next[key]?.cost_usd
+                key =>
+                  prev[key]?.tokens === next[key]?.tokens &&
+                  prev[key]?.cost_usd === next[key]?.cost_usd &&
+                  prev[key]?.sessions === next[key]?.sessions
               )
               ? prev
               : next

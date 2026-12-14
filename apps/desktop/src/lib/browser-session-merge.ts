@@ -7,8 +7,10 @@ import { browserApi, type BrowserBootstrap } from '@/lib/browser-transport'
 import {
   buildSidebarSessionSliceParams,
   isNotFoundApiError,
-  mergePerConnectionSessionWindow,
   mergeProfileSessionWindow,
+  sessionWindowMember,
+  type SessionWindowOptions,
+  sessionWindowOptions,
   tagRegistrySessionResponse
 } from '../../electron/profile-session-routing'
 
@@ -68,12 +70,11 @@ function sortSessionRows(rows: SessionRecord[], order: string): SessionRecord[] 
   return [...rows].sort((a, b) => rowTimestamp(b, order) - rowTimestamp(a, order))
 }
 
-function sumTotals(payloads: SessionSlicePayload[]): number {
+function sumTotals(payloads: SessionSlicePayload[], options: SessionWindowOptions): number {
   let sum = 0
 
   for (const payload of payloads) {
-    const raw = Number(payload?.total)
-    sum += Number.isFinite(raw) && raw >= 0 ? raw : rowsOf(payload).length
+    sum += nonNegativeTotal(payload) ?? rowsOf(payload).filter(row => sessionWindowMember(row, options)).length
   }
 
   return sum
@@ -196,7 +197,7 @@ function mergeSlice(
   expectedConnections: readonly string[],
   limit: number,
   order: string,
-  options: { archivedOnly?: boolean; offset?: number } = {}
+  options: SessionWindowOptions & { offset?: number } = {}
 ): SessionSlicePayload {
   const allSources = [primarySource, ...secondarySources]
   const answered = new Set<string>()
@@ -216,12 +217,7 @@ function mergeSlice(
     .filter((slice): slice is SessionSlicePayload => Boolean(slice))
   const combined = sortSessionRows(allPayloads.flatMap(rowsOf), order)
   const offset = options.offset ?? 0
-  const rows = options.archivedOnly ? combined.filter(row => Boolean(row.archived)) : combined
-  const sessions = options.archivedOnly
-    ? rows.slice(offset, offset + limit)
-    : offset > 0
-      ? mergeProfileSessionWindow(rows, offset, limit)
-      : mergePerConnectionSessionWindow(rows, limit)
+  const sessions = mergeProfileSessionWindow(combined, offset, limit, { ...options, perConnectionWindow: true })
 
   const primaryFailureErrors = isWholeSliceFailure(primarySource.payload, primarySource.topErrors)
     ? stampSliceErrors(sliceErrors(primarySource.payload), primarySource.connectionId)
@@ -233,7 +229,7 @@ function mergeSlice(
     ...(mergedErrors.length > 0 ? { errors: mergedErrors } : {}),
     profile_totals: mergeProfileTotals(allPayloads),
     sessions,
-    total: sumTotals(allPayloads),
+    total: sumTotals(allPayloads, options),
     uncovered_connections: expectedConnections.filter(id => !answered.has(id))
   }
 }
@@ -523,7 +519,9 @@ async function deepenSidebarRecents(
       ...recents,
       profiles_truncated: {
         ...truncated,
-        ...Object.fromEntries([...read].map(([profile, rows]) => [profile, rows.length >= want]))
+        ...Object.fromEntries([...read].map(([profile, rows]) => [
+          profile, rows.filter(row => sessionWindowMember(row)).length >= want
+        ]))
       },
       sessions: sortSessionRows([...kept, ...[...read.values()].flat()], 'recent')
     }
@@ -534,8 +532,8 @@ function deriveProfilesTruncated(rows: SessionRecord[], cap: number): Record<str
   const counts = new Map<string, number>()
 
   for (const row of rows) {
-    const key = (typeof row.profile === 'string' && row.profile.trim()) || 'default'
-    counts.set(key, (counts.get(key) ?? 0) + 1)
+    const key = rowProfile(row)
+    counts.set(key, (counts.get(key) ?? 0) + (sessionWindowMember(row) ? 1 : 0))
   }
 
   return Object.fromEntries([...counts].map(([name, count]) => [name, count >= cap]))
@@ -690,10 +688,18 @@ function mergeSidebarGatewayResponses(
   }
 }
 
+/** Webapp Archived returns only archived sessions, including in a pinned pop-out. */
+function browserWindowOptions(searchParams: URLSearchParams): SessionWindowOptions {
+  const options = sessionWindowOptions(searchParams)
+
+  return options.archivedOnly ? { ...options, omitOppositePins: true } : options
+}
+
 function sliceSingleGatewayResponse(
   response: unknown,
   pathname: string,
-  searchParams: URLSearchParams
+  searchParams: URLSearchParams,
+  fromPrefix = false
 ): unknown {
   if (pathname !== '/api/profiles/sessions' || !response || typeof response !== 'object') {
     return response
@@ -702,16 +708,19 @@ function sliceSingleGatewayResponse(
   const limit = Math.max(1, Number(searchParams.get('limit')) || 20)
   const offset = Math.max(0, Number(searchParams.get('offset')) || 0)
 
-  if (offset === 0) {
-    return response
+  const payload = response as SessionSlicePayload
+  const options = browserWindowOptions(searchParams)
+
+  if (!fromPrefix || offset === 0) {
+    // The gateway already applied offset. Never advance the cursor twice.
+    return options.omitOppositePins
+      ? { ...payload, sessions: rowsOf(payload).filter(row => sessionWindowMember(row, options)) }
+      : response
   }
 
-  const payload = response as SessionSlicePayload
   const order = (searchParams.get('order') || 'recent').trim() || 'recent'
-  const archivedOnly = (searchParams.get('archived') || '').trim() === 'only'
   const sorted = sortSessionRows(rowsOf(payload), order)
-  const rows = archivedOnly ? sorted.filter(row => Boolean(row.archived)) : sorted
-  const sessions = archivedOnly ? rows.slice(offset, offset + limit) : mergeProfileSessionWindow(rows, offset, limit)
+  const sessions = mergeProfileSessionWindow(sorted, offset, limit, options)
 
   return {
     ...payload,
@@ -732,7 +741,6 @@ function mergeFlatGatewayResponses(
   const limit = Math.max(1, Number(searchParams.get('limit')) || 20)
   const offset = Math.max(0, Number(searchParams.get('offset')) || 0)
   const order = (searchParams.get('order') || 'recent').trim() || 'recent'
-  const archivedOnly = (searchParams.get('archived') || '').trim() === 'only'
 
   return mergeSlice(
     {
@@ -747,7 +755,7 @@ function mergeFlatGatewayResponses(
     expectedConnections,
     limit,
     order,
-    { archivedOnly, offset }
+    { ...browserWindowOptions(searchParams), offset }
   )
 }
 
@@ -769,21 +777,7 @@ async function fetchPinnedGatewaySessions<T>(
   })
   const tagged = tagRegistrySessionResponse(request.path, raw, owner)
 
-  if (
-    parsed.pathname === '/api/profiles/sessions' &&
-    (parsed.searchParams.get('archived') || '').trim() === 'only' &&
-    tagged &&
-    typeof tagged === 'object'
-  ) {
-    const payload = tagged as SessionSlicePayload
-
-    return {
-      ...payload,
-      sessions: rowsOf(payload).filter(row => Boolean(row.archived))
-    } as T
-  }
-
-  return tagged as T
+  return sliceSingleGatewayResponse(tagged, parsed.pathname, parsed.searchParams) as T
 }
 
 export async function fetchMergedBrowserSessions<T>(
@@ -834,7 +828,7 @@ export async function fetchMergedBrowserSessions<T>(
       throw primaryResult.error
     }
 
-    return primaryResult.response as T
+    return sliceSingleGatewayResponse(primaryResult.response, parsed.pathname, parsed.searchParams) as T
   }
 
   // On a cold local load, start the primary read immediately without waiting
@@ -852,10 +846,8 @@ export async function fetchMergedBrowserSessions<T>(
       throw primaryResult.error
     }
 
-    return (
-      eagerLocalPrimary
-        ? sliceSingleGatewayResponse(primaryResult.response, parsed.pathname, parsed.searchParams)
-        : primaryResult.response
+    return sliceSingleGatewayResponse(
+      primaryResult.response, parsed.pathname, parsed.searchParams, Boolean(eagerLocalPrimary)
     ) as T
   }
 

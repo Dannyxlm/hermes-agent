@@ -35,6 +35,7 @@ import type {
 export {}
 
 export type DesktopMachineProfile = MachineProfile
+export type CurrentProfileList = (connectionId: string) => { name: string }[] | undefined
 
 declare global {
   interface Window {
@@ -86,6 +87,14 @@ declare global {
       }) => Promise<string>
       // Union agent roster across every registered connection.
       getAgentRoster?: () => Promise<DesktopAgentRoster>
+      // Browser-only. Resolve routes and the union roster against one installed list.
+      getRosterInventory?: (
+        profiles: string[],
+        current: CurrentProfileList
+      ) => Promise<{
+        routes: DesktopPluginProfileRoute[]
+        agents: () => Promise<DesktopAgentRoster>
+      }>
       // Credential-free routes across the union connection registry. The
       // optional profile list is used only by the single-local v1 fallback;
       // endpoint and auth material never crosses the IPC boundary.
@@ -341,6 +350,13 @@ declare global {
         // backend under the new HERMES_HOME (reloads the window). Pass null to
         // clear the preference.
         set: (name: string | null) => Promise<DesktopActiveProfile>
+        /** Native dialog and archive transfer. Only main sees the chosen destination before the save. */
+        saveArchive?: (request: DesktopProfileRoute & { desktopJson: string; title: string }) => Promise<{
+          saved: boolean
+          path?: string
+          unsupported?: boolean
+          canceled?: boolean
+        }>
         // Browser host only: stream a profile archive from the gateway and trigger a browser download.
         downloadArchive?: (
           name: string,

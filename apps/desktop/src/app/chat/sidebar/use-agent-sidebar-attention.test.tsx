@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import type { CronJob } from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import { sessionListRowKey } from '@/lib/session-list-membership'
 import { $clarifyRequests } from '@/store/clarify'
 import { beginCronJobsRequest, commitCronJobsRequest, setCronJobs } from '@/store/cron'
 import { $liveWorkRoster, setLiveWorkRosterSource } from '@/store/live-work-roster'
@@ -84,6 +85,17 @@ it('uses sibling chats and clears pending input without borrowing a same-name ga
   act(() => $sessionStates.set({ runtime: createClientSessionState('sibling') }))
   expect(result.current.get('gateway-b')?.kind).toBe('unread')
   expect(result.current.has('gateway-a')).toBe(false)
+})
+
+it('applies a pending read only to its owner when a stale page lists both twins as unread', () => {
+  const rows = agents.map(agent =>
+    makeSessionInfo({ id: 'shared', profile: 'research', connection_id: agent.connectionId!, unread: true })
+  )
+  $sessions.set(rows)
+  $unreadWriteGuard.set(new Map([[sessionListRowKey(rows[0]!), { at: 0, pending: true, value: false }]]))
+  const { result } = renderHook(() => useAgentSidebarAttention(agents, rows))
+  expect(result.current.has('gateway-a')).toBe(false)
+  expect(result.current.get('gateway-b')).toMatchObject({ kind: 'unread', session: rows[1] })
 })
 
 it('rejects ambiguous bare ids, but retains an event-proven prompt owner and source session route', () => {

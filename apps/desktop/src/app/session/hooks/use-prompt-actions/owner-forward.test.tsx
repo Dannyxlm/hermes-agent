@@ -1,4 +1,4 @@
-import { JsonRpcGatewayError } from '@hermes/shared'
+import { jsonRpcErrorFromFrame, JsonRpcGatewayError } from '@hermes/shared'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -110,6 +110,36 @@ describe('usePromptActions gateway-owner queue (#140385)', () => {
     expect(await handle!.submitText('continue here')).toBe(false)
     const bubble = (latest?.messages as { errorSurface?: Record<string, unknown> }[] | undefined)?.at(-1)
     expect(bubble?.errorSurface).toEqual({ layer: 'gateway', code: 'SESSION_OWNER_BUSY', retryable: true })
+  })
+
+  it('an unconfirmed worker dispatch carries no Retry even if its detail resembles a stale session', async () => {
+    let latest: Record<string, unknown> | undefined
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'prompt.submit') {
+        throw jsonRpcErrorFromFrame({
+          code: 5019,
+          message: 'compute-host dispatch failed: session not found',
+          data: { delivery_uncertain: true, dispatch_refused: false }
+        })
+      }
+
+      return { session_id: 'unexpected' } as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onSeedState={next => { latest = next }}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+      />
+    )
+    expect(await handle!.submitText('submitted once')).toBe(false)
+    const bubble = (latest?.messages as { error?: string; errorSurface?: ErrorSurface }[] | undefined)?.at(-1)
+    expect(bubble?.error).toBe(en.promptNotices.legacySendUnconfirmed)
+    expect(errorCardOffers(bubble?.errorSurface, 'retry')).toBe(false)
+    expect(requestGateway.mock.calls.map(([method]) => method)).toEqual(['prompt.submit'])
   })
 
   it('turns an unconfirmed forward into a card without Retry: the owner may already hold it', async () => {

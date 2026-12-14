@@ -17,6 +17,7 @@ from persistence.conversation.messages import (
     TOOL_PREVIEW_ENVELOPE_FAMILIES,
     WHOLE_CARD_TOOL_NAMES,
 )
+from persistence.sqlite.conversation._store.sql_common import _lineage_bindings
 
 def _sql_in_list(names: Sequence[str], *, named_prefix: Optional[str] = None) -> tuple[str, dict[str, Any] | list[Any]]:
     if named_prefix is not None:
@@ -205,13 +206,13 @@ def fetch_rows_by_ids_with_preview(
     conn,
     row_ids: Sequence[int],
     *,
-    tool_preview_chars: int,
+    tool_preview_chars: Optional[int],
     extra_whole_tool_names: frozenset[str],
 ) -> list[Any]:
-    """Fetch *row_ids* in order with SQL tool-output preview slicing applied."""
+    """Fetch *row_ids* in order, with SQL preview slicing only when requested."""
     if not row_ids:
         return []
-    cols_sql, preview_params = build_tool_preview_select(
+    cols_sql, preview_params = ("*", []) if tool_preview_chars is None else build_tool_preview_select(
         conn, "messages", limit=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names)
     selected: dict[int, Any] = {}
     for start in range(0, len(row_ids), 900):
@@ -275,11 +276,11 @@ def get_display_message(
     session_ids = _resume_lineage_ids(holder, session_id) if include_ancestors else [session_id]
     if not session_ids:
         return None
-    placeholders = ", ".join("?" for _ in session_ids)
+    placeholders, params = _lineage_bindings(session_ids)
     row = holder._read_one(
         f"SELECT * FROM messages WHERE id = ? AND session_id IN ({placeholders})"
         f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}",
-        [message_id, *session_ids],
+        [message_id, *params],
     )
     if row is None:
         return None

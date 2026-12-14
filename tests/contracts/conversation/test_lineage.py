@@ -215,6 +215,13 @@ def test_lineage_is_root_first_chain_order_from_any_segment(backend, scope_a):
         assert store_a.lineage.lineage(sid) == expected
 
 
+def test_resume_keeps_the_original_root_after_a_hundred_rotations(backend, scope_a):
+    store = backend.open(scope_a)
+    ids = tuple(SessionId(f"long-{i}") for i in range(105))
+    _chain(backend, scope_a, *ids)
+    assert store.lineage.resume_lineage_ids(ids[-1]) == ids
+
+
 def test_lineage_of_a_fork_child_is_itself_and_a_fork_starts_its_own_lineage(backend, scope_a):
     store_a = backend.open(scope_a)
     _chain(backend, scope_a, "lin-lf-root", "lin-lf-tip")

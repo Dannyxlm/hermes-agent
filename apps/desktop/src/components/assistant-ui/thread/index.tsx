@@ -5,6 +5,7 @@ import { createContext, memo, useCallback, useContext, useMemo, useRef, useState
 
 import { ChatEmptySlot } from '@/components/assistant-ui/chat-empty-slot'
 import { AssistantMessage } from '@/components/assistant-ui/thread/assistant-message'
+import { bindChatEmptyOwner } from '@/components/assistant-ui/thread/empty-host'
 import { ThreadMessageList } from '@/components/assistant-ui/thread/list'
 import { BackgroundResumeNotice, CenteredThreadSpinner } from '@/components/assistant-ui/thread/status'
 import { SystemMessage } from '@/components/assistant-ui/thread/system-message'
@@ -13,7 +14,7 @@ import { useTranscriptWindow } from '@/components/assistant-ui/thread/transcript
 import { type RestoreMessageTarget } from '@/components/assistant-ui/thread/types'
 import { useDelayedLoading } from '@/components/assistant-ui/thread/use-delayed-loading'
 import { UserEditComposer } from '@/components/assistant-ui/thread/user-edit-composer'
-import { UserMessage } from '@/components/assistant-ui/thread/user-message'
+import { USER_BUBBLE_BASE_CLASS, UserMessage } from '@/components/assistant-ui/thread/user-message'
 import { Intro, type IntroProps } from '@/components/chat/intro'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import type { HermesGateway } from '@/hermes'
@@ -45,6 +46,7 @@ interface ThreadProps {
   gateway?: HermesGateway | null
   intro?: IntroProps
   loading?: ThreadLoadingState
+  pendingPrompt?: string
   onBranchInNewChat?: (messageId: string) => void
   onCancel?: () => Promise<void> | void
   onDismissError?: (messageId: string) => void
@@ -70,6 +72,7 @@ export const Thread = memo(function Thread({
   gateway = null,
   intro,
   loading,
+  pendingPrompt,
   onBranchInNewChat,
   onCancel,
   onDismissError,
@@ -193,10 +196,23 @@ export const Thread = memo(function Thread({
   const emptyBody =
     loading === 'session' ? null : intro ? <Intro {...intro} /> : sessionId ? <ChatEmptySlot sessionId={sessionId} /> : null
 
-  const emptyPlaceholder = emptyBody ? (
+  // Before a tile has a runtime, show its journaled send without creating
+  // transcript rows, edit actions, persistence events or a second submission.
+  const emptyPlaceholder = pendingPrompt ? (
+    <div className="min-w-0 self-start space-y-2" data-slot="pending-first-message">
+      <div
+        className={`${USER_BUBBLE_BASE_CLASS} whitespace-pre-wrap break-words border-(--ui-stroke-tertiary) text-[length:var(--conversation-text-font-size)] leading-(--dt-line-height) text-foreground/95`}
+        dir="auto"
+      >
+        {pendingPrompt}
+      </div>
+      <div className="text-xs text-(--ui-text-secondary)" role="status">{copy.loadingSession}</div>
+    </div>
+  ) : emptyBody ? (
     <div
       className="flex min-h-0 w-full flex-col items-center justify-center pt-[var(--composer-measured-height)]"
       data-chat-empty-host={intro ? undefined : ''}
+      ref={intro ? undefined : bindChatEmptyOwner}
     >
       {emptyBody}
     </div>

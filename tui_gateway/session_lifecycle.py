@@ -17,12 +17,14 @@ from .transport import current_transport
 
 if typing.TYPE_CHECKING:
     # At runtime bind_module preserves the live session registry and server logger namespace.
-    from tui_gateway import server, session_transports
+    from tui_gateway import server, session_registry, session_transports, session_workdir
 
     _err = server._err
     _hermes_home = server._hermes_home
     _sessions = server._sessions
+    _session_db = session_workdir._session_db
     _session_transport_contains = session_transports._session_transport_contains
+    _unregister_session_notify = session_registry._unregister_session_notify
     logger = server.logger
 
 _registry = HandlerRegistry()
@@ -194,7 +196,7 @@ def _prioritized_ledger_status(persistence, key):
     return persistence.runtime.pending_ledger_status(key), None
 
 
-def _canonical_ledger_refusal(session: dict):
+def _canonical_ledger_refusal(session: dict, *, db_scope=None):
     """Refusal when the gateway's durable ledger still holds work for this stored session, else None.
 
     The registry lease only fences other legacy backends. A session a gateway once owned can carry
@@ -216,7 +218,7 @@ def _canonical_ledger_refusal(session: dict):
         status = None
     try:
         if status is None:
-            with _session_db(session) as db, _persistence_for(db) as persistence:
+            with (db_scope if db_scope is not None else _session_db(session)) as db, _persistence_for(db) as persistence:
                 if persistence is not None:
                     status, admission_id = _prioritized_ledger_status(persistence, key)
         if status is None and session.get("_unsettled_local_queue"):
@@ -665,7 +667,7 @@ def _announce_session_reclaimed(session: dict, end_reason: str) -> None:
         logger.debug("session.reclaimed broadcast failed", exc_info=True)
 
 
-def _announce_cancelled_gateway_approvals(session: dict, reason: str, *, session_id: str = "") -> None:
+def _announce_cancelled_gateway_approvals(session: dict, reason: str, *, session_id: str = "", teardown: bool = False) -> None:
     """Tell connected clients pending gateway approvals are being dropped (interrupt/reap/teardown, #106678).
 
     Broadcast, not session-targeted: reap/interrupt run on timer threads with no live transport or contextvar,
@@ -677,8 +679,11 @@ def _announce_cancelled_gateway_approvals(session: dict, reason: str, *, session
     if not session_key:
         return
     try:
-        from approval.gate import list_gateway_approvals
-        pending = list_gateway_approvals(session_key)
+        from approval.gate import gateway_notify_slot, list_gateway_approvals
+        with gateway_notify_slot(session_key) as current:
+            if teardown and (session.get("_lease_taken_over") or current is not session.get("_gateway_notify_cb")):
+                return
+            pending = list_gateway_approvals(session_key)
     except Exception:
         logger.debug("list_gateway_approvals failed", exc_info=True)
         return
@@ -707,12 +712,11 @@ def _teardown_session(session: dict | None, *, end_reason: str = "tui_close") ->
     with contextlib.suppress(Exception):
         # Same user-visible hole as the interrupt's deny-resolve (#106678): a pending prompt
         # popped by unregister must not just vanish from every surface without a notice.
-        _announce_cancelled_gateway_approvals(session, end_reason)
+        _announce_cancelled_gateway_approvals(session, end_reason, teardown=True)
     with contextlib.suppress(Exception):
-        from approval.gate import unregister_gateway_notify
         # One approval callback per key: after a takeover it is the new runtime's registration.
         if (key := session.get("session_key")) and not session.get("_lease_taken_over"):
-            unregister_gateway_notify(key)
+            _unregister_session_notify(key, session)
     # agent.close() → shutdown_memory_provider reads the provider's config/credentials at call time; same
     # scope rule as _finalize_session (every caller here is an unscoped reaper/atexit/pool thread).
     with contextlib.suppress(Exception), _session_profile_runtime_scope(session):
@@ -969,24 +973,57 @@ def _interrupt_session_turn(
     return use_compute_host
 
 
+@contextlib.contextmanager
+def _control_ledger(session):
+    """Reuse the owner's handle for the next local read only after a clear ledger.
+
+    Without another live reference, closing and reopening here tears down and rebuilds
+    the whole profile store. Open lazily inside the existing refusal/error boundary.
+    Release before a possible owner RPC and retry failed opens for the receipt read.
+    """
+    from hermes_cli.route_metrics import rpc_info_stage
+
+    with contextlib.ExitStack() as handles:
+        db = None
+
+        @contextlib.contextmanager
+        def ledger_db():
+            nonlocal db
+            db = handles.enter_context(_session_db(session))
+            yield db
+
+        with rpc_info_stage("ledger"):
+            refusal = _canonical_ledger_refusal(session, db_scope=ledger_db())
+        if refusal is None and _is_handle(db):
+            yield refusal, db
+            return
+    yield refusal, None
+
+
 def _session_control_info(session):
     """Receipt projection shared by cold and warm resume; no replay or transcript inference."""
     import sqlite3
+    from hermes_cli.route_metrics import rpc_info_mark, rpc_info_stage
     from persistence.core.errors import STORE_FAILURES
     from tui_gateway.local_queue_receipts import snapshot
     from tui_gateway.owner_forward import blocking_unknown, pending_submissions
     from tui_gateway.store_handles import borrow_persistence
 
-    info = {"pending_submissions": pending_submissions(session), "blocking_unknown": blocking_unknown(session)}
-    lineage = {session['session_key']}
-    try:
-        with _session_db(session) as db, borrow_persistence(db) as persistence:
-            if persistence is not None:
-                lineage.update(persistence.lineage.lineage(session['session_key']))
-                info["queue_receipts"] = snapshot(persistence, session["session_key"], _sessions)
-    except (OSError, RuntimeError, sqlite3.Error, *STORE_FAILURES):
-        logger.warning('Local queue receipt projection unavailable', exc_info=True)
+    info = {"pending_submissions": pending_submissions(session)}
+    with _control_ledger(session) as (refusal, shared_db):
+        info["blocking_unknown"] = blocking_unknown(session, refusal)
+        lineage = {session['session_key']}
+        try:
+            receipts_db = contextlib.nullcontext(shared_db) if shared_db is not None else _session_db(session)
+            with rpc_info_stage("queue_receipts"), receipts_db as db, borrow_persistence(db) as persistence:
+                if persistence is not None:
+                    lineage.update(persistence.lineage.lineage(session['session_key']))
+                    info["queue_receipts"] = snapshot(persistence, session["session_key"], _sessions)
+        except (OSError, RuntimeError, sqlite3.Error, *STORE_FAILURES):
+            logger.warning('Local queue receipt projection unavailable', exc_info=True)
+    waiting = rpc_info_mark()
     with session['history_lock']:
+        rpc_info_mark("lock_wait", waiting)
         unresolved = [{**envelope['_queue_receipt'], 'status': 'unknown', 'outcome': None}
                       for envelope in session.get('_unsettled_local_queue', {}).values()
                       if envelope['_queue_receipt']['session_id'] in lineage]

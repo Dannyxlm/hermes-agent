@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, expect, test, vi } from 'vitest'
 
 import { applyRuntimeInfo } from '@/app/session/hooks/use-session-actions/utils'
@@ -150,4 +151,23 @@ test('a stale callback from a former connection cannot discard a newly served sa
   const request = vi.fn(async () => ({}))
   await expect(discardLostPrompt('ui-runtime', 'chat', 'lost', request as never, 4, old)).rejects.toThrow()
   expect(request).not.toHaveBeenCalled()
+})
+
+test('Discard resolves the active connection’s barrier even when its twin appears first', async () => {
+  $connection.set({ connectionId: 'A' } as never)
+  applyRuntimeInfo({ stored_session_id: 'chat', blocking_unknown: [barrier] })
+  $connection.set({ connectionId: 'B' } as never)
+  const second = { ...barrier, execution_generation: 7 }
+  applyRuntimeInfo({ stored_session_id: 'chat', blocking_unknown: [second] })
+  const entries = getQueuedPrompts('chat')
+  expect(entries.map(entry => entry.observedUnknown?.scope.connectionId)).toEqual(['A', 'B'])
+  const request = vi.fn(async (method: string) => method === 'prompt.resolve_unknown'
+    ? { ...second, status: 'terminal' }
+    : { stored_session_id: 'chat', blocking_unknown: [] })
+
+  await discardLostPrompt('ui-runtime', 'chat', 'lost', request as never, 7, entries[1])
+  expect(request).toHaveBeenCalledWith('prompt.resolve_unknown', {
+    session_id: 'ui-runtime', admission_id: 'lost', execution_generation: 7
+  })
+  expect(getQueuedPrompts('chat')).toEqual([entries[0]])
 })

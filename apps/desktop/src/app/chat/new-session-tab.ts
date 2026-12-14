@@ -5,12 +5,6 @@ import { frontUntouchedDraftTab } from './reuse-draft-tab'
 
 type OpenNewSessionTile = ReturnType<typeof useSessionActions>['openNewSessionTile']
 
-// The draft tab only exists once session.create answers, so until then the
-// reuse check cannot see it. Clicks meanwhile belong to that pending draft
-// (the create fronts it when it lands) rather than each starting a twin. The
-// latch is per window, like the tab strip, and clears on success or failure.
-let pendingDraftCreate: null | Promise<void> = null
-
 /**
  * The tab-strip "+" and ⌘T: open a new session as its own tab (stacked into
  * the workspace zone) WITHOUT polluting the session list. Created
@@ -31,6 +25,10 @@ export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void 
   const workspaceNewSessionTarget = $workspaceNewSessionTarget.get()
 
   if ($workspaceMode.get() === 'bots' && workspaceNewSessionTarget?.kind === 'route' && workspaceOwnerKey) {
+    if (frontUntouchedDraftTab({ route: workspaceNewSessionTarget.route, workspaceOwnerKey })) {
+      return
+    }
+
     void openNewSessionTile('center', {
       listed: false,
       route: workspaceNewSessionTarget.route,
@@ -44,15 +42,9 @@ export function openNewSessionTab(openNewSessionTile: OpenNewSessionTile): void 
     return
   }
 
-  if (pendingDraftCreate || frontUntouchedDraftTab()) {
+  if (frontUntouchedDraftTab()) {
     return
   }
 
-  const create = openNewSessionTile('center', { listed: false }).finally(() => {
-    if (pendingDraftCreate === create) {
-      pendingDraftCreate = null
-    }
-  })
-
-  pendingDraftCreate = create
+  void openNewSessionTile('center', { listed: false })
 }

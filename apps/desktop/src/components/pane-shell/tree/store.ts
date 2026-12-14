@@ -553,7 +553,7 @@ export const isHideOnlyPane = (paneId: string): boolean =>
  *  Chat surfaces only: this gates where a session may DOCK (drops, ⌘T's "+"),
  *  not which zones the generic tab verbs serve — that's `isMainStripPane`. */
 export const isSessionStripPane = (paneId: string): boolean =>
-  paneId === 'workspace' || paneId.startsWith('session-tile:')
+  paneId === 'workspace' || paneId.startsWith('session-tile:') || paneId.startsWith('session-draft:')
 
 /** Any MAIN-placement tile's pane — a session, a page, a preview. The zones
  *  these stack into are real tab strips, so the generic tab verbs (⌘W, ⌃Tab)

@@ -34,7 +34,7 @@ afterEach(() => {
 })
 
 it('copies version context without applying or claiming the request was sent', async () => {
-  const writeClipboard = vi.fn().mockResolvedValue(undefined)
+  const writeClipboard = vi.fn().mockResolvedValue(true)
   const apply = vi.fn()
   window.hermesDesktop = { writeClipboard, updates: { apply } } as unknown as Window['hermesDesktop']
   render(<CodexUpdateHandoff status={status} />)
@@ -47,7 +47,7 @@ it('copies version context without applying or claiming the request was sent', a
 })
 
 it('reports a clipboard failure and lets the user retry without a false success', async () => {
-  const writeClipboard = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(undefined)
+  const writeClipboard = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValue(true)
   window.hermesDesktop = { writeClipboard } as unknown as Window['hermesDesktop']
   render(<CodexUpdateHandoff status={status} />)
   fireEvent.click(screen.getByRole('button', { name: en.updates.codexUpdateAction }))

@@ -1,11 +1,24 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { interruptedSessionTabs } from '@/app/chat/pending-session-recovery'
+import { $pendingSessionTiles, closePendingSessionTile } from '@/app/chat/pending-session-tile'
 import { newSessionSplitTarget } from '@/app/chat/sidebar/simplified-new-session-model'
 import type { DesktopProfileRoute } from '@/global'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
 import { $defaultProfileRoute, setDefaultProfile } from '@/store/default-profile'
-import { requestGatewayForAgent } from '@/store/gateway'
+import { activeGatewayConnectionId, requestGatewayForAgent } from '@/store/gateway'
+import { setNewSessionTitle } from '@/store/new-session-title'
+import {
+  $pendingPortalProjectForNewChat,
+  $portalAgentProjects,
+  agentPortalProjectsFor,
+  armPortalProjectNewChat,
+  claimPendingPortalProjectSession,
+  createPortalProject
+} from '@/store/portal-projects'
 import {
   $activeGatewayProfile,
   $newChatConnectionId,
@@ -16,6 +29,7 @@ import {
   ensureGatewayAgent,
   ensureGatewayProfile,
   newSessionInAgent,
+  pinLegacyNewChatProfile,
   resolveNewChatOwnerRoute
 } from '@/store/profile'
 import { $projectScope, ALL_PROJECTS } from '@/store/project-scope'
@@ -32,9 +46,11 @@ import {
   setSessions
 } from '@/store/session'
 import { $sessionTiles } from '@/store/session-states'
+import { deferred } from '@/test/deferred'
 
 import { useSlashCommand } from './use-prompt-actions/slash'
 import { useSessionActions } from './use-session-actions'
+import { buildSendSessionCreate } from './use-session-actions/pending-project-create'
 
 vi.mock('@/store/profile', async original => ({
   ...(await original<Record<string, unknown>>()),
@@ -46,7 +62,8 @@ vi.mock('@/store/gateway', async original => ({
   activeGatewayConnectionId: vi.fn(() => 'previous'),
   ensureGatewayForAgent: vi.fn(async () => true),
   requestGatewayForAgent: vi.fn(),
-  retainGatewayForAgent: vi.fn(async () => () => undefined)
+  retainGatewayForAgent: vi.fn(async () => () => undefined),
+  retainGatewayForSessionTurn: vi.fn(async () => () => undefined)
 }))
 
 // Routed session.create dials are user gestures (send / "New session"), so the
@@ -102,6 +119,13 @@ function mountSlashCommand(startFreshSessionDraft: () => void, routedStoredSessi
 }
 
 beforeEach(() => {
+  vi.mocked(activeGatewayConnectionId).mockReturnValue('previous')
+  vi.mocked(ensureGatewayProfile).mockImplementation(async (profile, options) => {
+    if (options?.forceLegacyRoute && profile) {
+      $activeGatewayProfile.set(profile)
+      vi.mocked(activeGatewayConnectionId).mockReturnValue(null)
+    }
+  })
   _resetSessionOwnerHintsForTests()
   $defaultProfileRoute.set(null)
   $newChatRoute.set({ connectionId: 'previous', profile: 'other' })
@@ -133,6 +157,11 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  for (const draft of $pendingSessionTiles.get()) {
+    closePendingSessionTile(draft.key)
+  }
+  $pendingPortalProjectForNewChat.set(null)
+  setNewSessionTitle(null)
   applyConfiguredDefaultProjectDir('')
   window.history.replaceState(null, '', '/')
   $defaultProfileRoute.set(null)
@@ -150,6 +179,230 @@ afterEach(() => {
 })
 
 describe('generic new session default routing', () => {
+  it('keeps a new chat title on the backend alias that accepted the create', async () => {
+    const { result, requestGateway } = mountActions()
+    $newChatRoute.set({ connectionId: 'lab', profile: 'office', targetProfile: 'research' })
+    $newChatProfile.set('office')
+    setNewSessionTitle('weekly plan')
+
+    await act(() => result.current.createBackendSessionForSend('hello'))
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      'lab', 'office', 'session.title', { session_id: 'created', title: 'weekly plan', profile: 'research' },
+      undefined, undefined, { targetProfile: 'research' }
+    )
+  })
+
+  it('keeps Quick Entry create, prompt and optimistic row on the same backend alias after a host switch', async () => {
+    const { result, requestGateway } = mountActions()
+    const owner = { connectionId: 'lab', profile: 'office', targetProfile: 'research' }
+    $newChatRoute.set(owner)
+    $newChatProfile.set(owner.profile)
+    vi.mocked(requestGatewayForAgent).mockImplementationOnce(async () => {
+      vi.mocked(activeGatewayConnectionId).mockReturnValue('replacement')
+      $newChatRoute.set({ ...owner, connectionId: 'replacement' })
+      return { session_id: 'quick', stored_session_id: 'quick-id', info: {} }
+    }).mockResolvedValueOnce({ status: 'complete' })
+
+    await act(() => result.current.submitTextToNewSession('hello'))
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      'lab', 'office', 'session.create', expect.objectContaining({ profile: 'research' }),
+      undefined, undefined, { spawnPriority: 'foreground', targetProfile: 'research' }
+    )
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      'lab', 'office', 'prompt.submit', { session_id: 'quick', text: 'hello', profile: 'research' },
+      undefined, undefined, { targetProfile: 'research' }
+    )
+    expect(getSessionOwnerHint('quick-id')).toEqual(owner)
+    expect($sessions.get().find(row => row.id === 'quick-id')).toMatchObject({
+      connection_id: 'lab', profile: 'research'
+    })
+  })
+
+  it.each(['primary', 'Quick Entry'])('refuses a lost legacy activation before dispatch on %s', async action => {
+    const { result, requestGateway } = mountActions()
+    pinLegacyNewChatProfile('personal')
+    vi.mocked(ensureGatewayProfile).mockImplementationOnce(async () => {
+      vi.mocked(activeGatewayConnectionId).mockReturnValue(null)
+      $activeGatewayProfile.set('different')
+    })
+
+    const send = action === 'primary' ? result.current.createBackendSessionForSend() :
+      result.current.submitTextToNewSession('hello')
+    await expect(send).rejects.toThrow()
+    expect(ensureGatewayProfile).toHaveBeenCalledWith('personal', { forceLegacyRoute: true })
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect(requestGatewayForAgent).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['primary', 'success'], ['primary', 'compatibility retry'],
+    ['Quick Entry', 'success'], ['Quick Entry', 'compatibility retry']
+  ])('refuses a replacement legacy host on %s after create %s', async (action, response) => {
+    const { result, requestGateway, navigate } = mountActions()
+    applyConfiguredDefaultProjectDir('/folder')
+    pinLegacyNewChatProfile('personal')
+    requestGateway.mockImplementationOnce(async () => {
+      vi.mocked(activeGatewayConnectionId).mockReturnValue('replacement')
+      if (response === 'compatibility retry') {
+        throw new Error('invalid params for session.create: cwd_explicit: unknown field')
+      }
+      return { session_id: 'old-runtime', stored_session_id: 'old-stored', info: {} } as never
+    })
+
+    const send = action === 'primary' ? result.current.createBackendSessionForSend() :
+      result.current.submitTextToNewSession('hello')
+    await expect(send).rejects.toThrow()
+    expect(requestGateway).toHaveBeenCalledWith('session.create', expect.objectContaining({
+      cwd_explicit: expect.any(Boolean), profile: 'personal'
+    }))
+    expect(requestGateway).toHaveBeenCalledTimes(1)
+    expect(requestGatewayForAgent).not.toHaveBeenCalled()
+    expect($sessions.get()).toEqual([])
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it.each(['saved', 'explicit'])('pins the legacy source across blocked %s create and retry', async kind => {
+    const { result, requestGateway } = mountActions()
+    const dial = deferred()
+    const owner = { connectionId: null, profile: 'personal' }
+    await act(() => setDefaultProfile(owner))
+    vi.mocked(ensureGatewayProfile).mockImplementationOnce(async () => {
+      await dial.promise
+      $activeGatewayProfile.set(owner.profile)
+      vi.mocked(activeGatewayConnectionId).mockReturnValue(null)
+    })
+    const id = `ambient-${kind}`
+    requestGateway.mockRejectedValueOnce(new Error('temporarily unavailable'))
+      .mockResolvedValueOnce({ session_id: `rt-${kind}`, stored_session_id: id, info: {} } as never)
+    const target = kind === 'saved' ? undefined : { profile: owner.profile, route: null }
+    const open = result.current.openNewSessionTile('center', target)
+    const tile = $pendingSessionTiles.get()[0]
+    expect(tile.profile).toBe(owner.profile)
+    expect(requestGateway).not.toHaveBeenCalled()
+    await act(async () => {
+      dial.resolve()
+      await open
+    })
+    expect(requestGateway).toHaveBeenCalledWith('session.create', expect.objectContaining({ profile: owner.profile }))
+    expect(tile.$phase.get()).toBe('failed')
+    expect(interruptedSessionTabs()).toMatchObject([owner])
+    await act(async () => tile.retry())
+    expect(requestGateway).toHaveBeenCalledTimes(2)
+    expect(requestGateway.mock.calls[1]).toEqual(requestGateway.mock.calls[0])
+    expect($sessionTiles.get()).toContainEqual(expect.objectContaining({ storedSessionId: id }))
+    expect(interruptedSessionTabs()).toEqual([])
+  })
+
+  it.each(['held', 'failed'])('retains the draft and frozen request across a reload with a %s profile activation', async outcome => {
+    const first = mountActions()
+    const dial = deferred()
+    const oldProjects = $portalAgentProjects.get()
+    const owner = { connectionId: null, profile: 'personal' }
+    const { project } = createPortalProject(owner, 'Local notes')!
+    armPortalProjectNewChat(owner, project.id, [], null, { backend: false })
+    vi.mocked(ensureGatewayProfile).mockImplementationOnce(() => dial.promise)
+    const opening = first.result.current.openNewSessionTile('center', {
+      ...newSessionSplitTarget(owner), claimPendingProject: true, cwd: '/initial'
+    })
+    const { key } = $pendingSessionTiles.get()[0]
+    const stored = `activation-${outcome}`
+    const destination = draftStorageKey(stored, 'personal')
+    stashSessionDraft(key, 'still typing', [])
+    try {
+      await act(async () => {
+        if (outcome === 'failed') {
+          dial.reject(new Error('timed out'))
+          await opening
+        }
+      })
+      const [held] = interruptedSessionTabs()
+      expect(held).toMatchObject({ key, connectionId: 'previous', params: { profile: 'personal', cwd: '/initial' } })
+      expect(JSON.stringify(held)).not.toContain('still typing')
+
+      cleanup()
+      $pendingSessionTiles.set([])
+      vi.mocked(activeGatewayConnectionId).mockReturnValue('replacement')
+      const next = mountActions()
+      const tile = $pendingSessionTiles.get()[0]
+      expect(tile.key).toBe(key)
+      expect(tile.$phase.get()).toBe('interrupted')
+      expect(takeSessionDraft(tile.key).text).toBe('still typing')
+      await act(async () => tile.retry())
+      expect(next.requestGateway).not.toHaveBeenCalled()
+      expect(tile.$phase.get()).toBe('failed')
+
+      vi.mocked(activeGatewayConnectionId).mockReturnValue('previous')
+      next.requestGateway.mockResolvedValueOnce({ session_id: 'recovered', stored_session_id: stored, info: {} } as never)
+      await act(async () => tile.retry())
+      expect(next.requestGateway).toHaveBeenCalledExactlyOnceWith('session.create', held.params)
+      expect(takeSessionDraft(destination).text).toBe('still typing')
+      expect(agentPortalProjectsFor($portalAgentProjects.get(), owner).sessionProject[stored]).toBe(project.id)
+      expect(interruptedSessionTabs()).toEqual([])
+    } finally {
+      dial.resolve()
+      await opening
+      $portalAgentProjects.set(oldProjects)
+      clearSessionDraft(key)
+      clearSessionDraft(destination)
+    }
+    expect(first.requestGateway).not.toHaveBeenCalled()
+  })
+
+  it.each(['profile', 'host'])('refuses a different %s that won the legacy tile activation', async moved => {
+    const { result, requestGateway } = mountActions()
+    if (moved === 'profile') {vi.mocked(activeGatewayConnectionId).mockReturnValue(null)}
+    vi.mocked(ensureGatewayProfile).mockImplementationOnce(async () => {
+      $activeGatewayProfile.set(moved === 'profile' ? 'wrong' : 'personal')
+      vi.mocked(activeGatewayConnectionId).mockReturnValue(moved === 'profile' ? null : 'replacement')
+    })
+    await act(() => result.current.openNewSessionTile('center', { profile: 'personal', route: null }))
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect($pendingSessionTiles.get()[0].$phase.get()).toBe('failed')
+    // Retain only the original editor and pre-activation source, never the losing landing.
+    expect(interruptedSessionTabs()).toMatchObject([{
+      connectionId: moved === 'profile' ? null : 'previous',
+      activating: 'legacy',
+      params: { profile: 'personal' }
+    }])
+  })
+
+  it.each([true, false])('only the tab owns its project during creation and after close (backend %s)', async backend => {
+    const { result } = mountActions()
+    const owner = { connectionId: 'previous', profile: 'other' }
+    const pending = deferred<{ session_id: string; stored_session_id: string; info: object }>()
+    vi.mocked(requestGatewayForAgent).mockReturnValueOnce(pending.promise)
+    armPortalProjectNewChat(owner, 'project-a', [], null, { backend })
+    const open = result.current.openNewSessionTile('center', { route: owner, claimPendingProject: true })
+    const draft = $pendingSessionTiles.get()[0]
+    try {
+      const primary = await buildSendSessionCreate('', owner, owner.profile, false, 'primary')
+      expect(primary.params).not.toHaveProperty('project_id')
+      expect(primary.pendingProject.pending).toBeNull()
+      expect(claimPendingPortalProjectSession(owner, 'unrelated')).toBe(false)
+      closePendingSessionTile(draft.key)
+      expect($pendingPortalProjectForNewChat.get()).toBeNull()
+    } finally {
+      pending.resolve({ session_id: 'project-runtime', stored_session_id: 'project-saved', info: {} })
+      await open
+    }
+  })
+
+  it('never resends a rejected create field through the gateway that replaced the draft owner', async () => {
+    const { result, requestGateway } = mountActions()
+    requestGateway.mockImplementationOnce(async () => {
+      vi.mocked(activeGatewayConnectionId).mockReturnValue('replacement')
+      throw new Error('invalid params for session.create: cwd_explicit: unknown field')
+    })
+    await act(() => result.current.openNewSessionTile('center', { cwd: '/folder', profile: 'personal', route: null }))
+    const draft = $pendingSessionTiles.get()[0]
+    expect(draft.$phase.get()).toBe('failed')
+    await act(async () => draft.retry())
+    expect(requestGateway).toHaveBeenCalledTimes(1)
+    expect(requestGatewayForAgent).not.toHaveBeenCalled()
+  })
+
   it.each(
     [
       { name: 'primary window control', query: '/' },

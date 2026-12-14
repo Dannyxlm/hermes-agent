@@ -7,7 +7,7 @@ history every poll.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
 
 from persistence.gateway.hosted_rooms import HostedPlacement, PolicySnapshot
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 
 MAX_ACTIVE_POLICY_EVENTS = 64
+_PUBLICATION_BATCH = 256
 
 
 class HostedRoomPolicyCheckpoint:
@@ -41,6 +42,23 @@ class HostedRoomPolicyCheckpoint:
         return self.store.hosted_room_policy.publication_exists(
             placement=self.placement, room_id=room_id, task_id=task_id, status=status,
             execution_generation=execution_generation, max_active_events=self.max_active_events)
+
+    def unpublished(self, *, room_id: str, status: str,
+                    tasks: Sequence[Mapping[str, Any]]) -> Iterator[Mapping[str, Any]]:
+        """Skip proven hits in order. Recheck every miss at publication time in case another worker won."""
+        batch = getattr(self.store.hosted_room_policy, "published_task_ids", None)
+        for start in range(0, len(tasks), _PUBLICATION_BATCH):
+            group = tasks[start:start + _PUBLICATION_BATCH]
+            published = frozenset()
+            if callable(batch) and len(group) > 1:
+                published = batch(
+                    placement=self.placement, room_id=room_id, status=status, max_active_events=self.max_active_events,
+                    generations={task["identity"].task_id: int(task["execution_generation"]) for task in group})
+            for task in group:
+                task_id = task["identity"].task_id
+                if task_id not in published and not self.publication_exists(
+                    room_id=room_id, task_id=task_id, status=status, execution_generation=int(task["execution_generation"])):
+                    yield task
 
     def events_for_task(self, *, room_id: str, source_event_seq: int,
                         input_context: Mapping[str, Any] | None = None,

@@ -1,12 +1,13 @@
 import { LOCAL_CONNECTION_ID, registryBackendScopeKey } from '@hermes/shared'
 import { atom, batch, computed } from 'nanostores'
 
+import { getApiRequestConnection, getApiRequestProfile } from '@/api/client'
 import type { HermesConnection } from '@/global'
 import { getProfiles, hermesApi, setApiRequestProfile, STARTUP_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { browserDraftOwnerFromHash } from '@/lib/browser-session-url'
 import { hostHas } from '@/lib/host-capabilities'
 import { persistStore } from '@/lib/persist-store'
-import { initialGatewayProfile } from '@/lib/platform'
+import { initialGatewayProfile, isBrowserHostedDesktop } from '@/lib/platform'
 import { sortByProfileOrder as sortProfilesByOrder } from '@/lib/profile-order'
 import { invalidateProfileScopedQueries } from '@/lib/query-client'
 import {
@@ -30,13 +31,17 @@ import {
 } from '@/store/draft-url-sync'
 import {
   $gateway,
+  activeGateway,
   activeGatewayConnectionId,
   activeGatewayProfileKey,
   ensureGatewayForAgent,
   ensureGatewayForProfile,
+  isActivePrimary,
   openGatewayForAgent,
   openGatewayForProfile
 } from '@/store/gateway'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import { matchesPrimarySource } from '@/store/gateway-shared-route'
 import { notifyError } from '@/store/notifications'
 import { notifyRemoteOverrideAuthFailure } from '@/store/profile-remote-override'
 import { dismissProfileSwitchFailure, invalidateProfileSwitch, trackProfileSwitch } from '@/store/profile-switch-state'
@@ -784,7 +789,10 @@ export async function ensureGatewayProfile(
     const descriptor = $connection.get()
 
     return Boolean(
-      descriptor && descriptor.sharedPrimary === true && normalizeProfileKey(descriptor.profile) === target
+      descriptor?.sharedPrimary &&
+        normalizeProfileKey(descriptor.profile) === target &&
+        isActivePrimary() &&
+        matchesPrimarySource(descriptor, $primaryGatewayRoute.get().connectionId)
     )
   }
 
@@ -819,7 +827,18 @@ export async function ensureGatewayProfile(
     // syncConnectionToActiveProfile await left a window where $gateway
     // already targeted the new backend while $connection still described the
     // previous one, and remote-aware paths announced the wrong mode (#46651).
+    const source = $primaryGatewayRoute.get().connectionId
     const [connection] = await Promise.all([resolveConnectionForProfile(target), ensureGatewayForProfile(target)])
+
+    // The descriptor can settle after the route did, across a connection apply.
+    if (
+      connection?.sharedPrimary &&
+      (!isActivePrimary() ||
+        source !== $primaryGatewayRoute.get().connectionId ||
+        !matchesPrimarySource(connection, source))
+    ) {
+      throw new Error('The primary gateway changed while switching profiles. Try again.')
+    }
 
     // ONE publication frame. batch() defers Nanostores' notifications to the
     // end of the callback, so the profile pointer and the connection
@@ -875,6 +894,36 @@ export async function ensureGatewayProfile(
 // getConnection (the local pool). Same best-effort, fail-open contract as
 // resolveConnectionForProfile: a failed lookup resolves null and keeps the
 // previous descriptor.
+/** Reopening a chat on the published primary must not signal a workspace change.
+ * A named secondary, even a multiplexed one, still needs the full routing decision.
+ * Only a web tab's own launch connection can start without a registry descriptor. */
+function alreadyOnPrimary(connection: string, profile: string): boolean {
+  const descriptor = $connection.get()
+  const primary = $primaryGatewayRoute.get()
+  if (
+    descriptor?.connectionId !== connection ||
+    descriptor.sharedPrimary ||
+    descriptor.mode !== primary.mode ||
+    (primary.targetProfile ?? profile) !== (descriptor.backendProfile ?? profile) ||
+    $gateway.get()?.connectionState !== 'open' ||
+    $activeGatewayProfile.get() !== profile ||
+    !(descriptor.registryScoped ||
+      (connection === LOCAL_CONNECTION_ID && isBrowserHostedDesktop() && profile === initialGatewayProfile()))
+  ) {
+    return false
+  }
+
+  return (
+    normalizeProfileKey(descriptor.profile ?? initialGatewayProfile()) === profile &&
+    primary.connectionId === connection &&
+    isActivePrimary() &&
+    activeGateway() === $gateway.get() &&
+    activeGatewayProfileKey() === profile &&
+    getApiRequestConnection() === connection &&
+    getApiRequestProfile() === profile
+  )
+}
+
 async function resolveConnectionForAgent(connectionId: string, profile: string): Promise<HermesConnection | null> {
   const getConnectionFor = window.hermesDesktop?.getConnectionFor
 
@@ -1012,12 +1061,15 @@ export async function ensureGatewayAgent(
     return
   }
 
-  suppressFailureDismissOnSwap = preserveFailureRetry === true
-
-  try {
-    $gatewaySwapTarget.set(target)
-  } finally {
-    suppressFailureDismissOnSwap = false
+  const keepPrimary = !beforeActivate && !signal && !preserveFailureRetry && !rejectIfNotActivated &&
+    alreadyOnPrimary(connection, target)
+  if (!keepPrimary) {
+    suppressFailureDismissOnSwap = preserveFailureRetry === true
+    try {
+      $gatewaySwapTarget.set(target)
+    } finally {
+      suppressFailureDismissOnSwap = false
+    }
   }
 
   const activationWork = (async () => {
@@ -1042,7 +1094,10 @@ export async function ensureGatewayAgent(
       ? ensureGatewayForAgent(connection, target, { signal })
       : ensureGatewayForAgent(connection, target)
 
-    const [descriptor, activated] = await Promise.all([resolveConnectionForAgent(connection, target), activation])
+    // Keep activation ordering, cancellation and the served-agent refresh. A stale
+    // descriptor or route after that refresh still takes the normal lookup path.
+    const lookup = keepPrimary && alreadyOnPrimary(connection, target) ? null : resolveConnectionForAgent(connection, target)
+    const [descriptor, activated] = await Promise.all([lookup, activation])
 
     if (signal?.aborted) {
       return

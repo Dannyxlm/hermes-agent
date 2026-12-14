@@ -55,7 +55,9 @@ it('reads and persists the owning profile through A → B → A and restart', as
     const key = request.profile || 'default'
 
     if (request.method === 'PUT') {
-      configs[key] = structuredClone((request.body as { config: HermesConfigRecord }).config)
+      const { config } = request.body as { config: { display: HermesConfigRecord } }
+      // A concurrent edit between the fresh read and PUT. The server merges supplied keys.
+      configs[key] = { display: { skin: 'refreshed', ...config.display } }
 
       return { ok: true }
     }
@@ -75,7 +77,14 @@ it('reads and persists the owning profile through A → B → A and restart', as
   act(() => route('coder'))
   await waitFor(() => expect(screen.getByTestId('locale').textContent).toBe('zh'))
   fireEvent.click(screen.getByText('Japanese'))
-  await waitFor(() => expect(configs.coder.display).toEqual({ language: 'ja', skin: 'mono' }))
+  await waitFor(() => expect(configs.coder.display).toEqual({ language: 'ja', skin: 'refreshed' }))
+  expect(api).toHaveBeenCalledWith(
+    expect.objectContaining({
+      method: 'PUT',
+      path: '/api/config?preserve_language=true',
+      body: { config: { display: { language: 'ja' } } }
+    })
+  )
   act(() => route('default'))
   await waitFor(() => expect(screen.getByTestId('locale').textContent).toBe('en'))
   act(() => route('coder'))

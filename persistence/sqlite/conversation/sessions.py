@@ -804,6 +804,22 @@ class SQLiteSessionRepository:
                 f"SELECT profile_name FROM sessions WHERE id IN ({','.join('?' for _ in family)})", family)
         return bool(owners) and all(row["profile_name"] in (None, owner) for row in owners)
 
+    def session_ids_match_owner(self, session_ids: Sequence[SessionId], owner: str) -> bool:
+        # A history page needs only owner stamps. Avoid resolving each ancestor's
+        # system prompt, tool list, model config and activity just to check it.
+        ids = tuple(dict.fromkeys(session_ids))
+        if not ids:
+            return False
+        holder = self._store.holder()
+        with refusals(holder):
+            if len(ids) == 1:
+                rows = holder._read_all("SELECT profile_name FROM sessions WHERE id = ?", ids)
+            else:
+                rows = holder._read_all(
+                    "SELECT profile_name FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(ids),))
+        return len(rows) == len(ids) and all(row["profile_name"] in (None, owner) for row in rows)
+
     def owns_session(self, session_id: SessionId) -> bool:
         holder = self._store.holder()
         owner = _own_profile_name(holder)

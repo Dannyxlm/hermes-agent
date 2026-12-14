@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 
-import { CanonicalDesktopProtocol, slashMutation } from './canonical-protocol'
+import { CanonicalDesktopProtocol, observeCanonicalAdmissions, slashMutation } from './canonical-protocol'
 
 test('sibling routes survive every rebuilt control and compression follow-up', async () => {
   const protocol = new CanonicalDesktopProtocol()
@@ -109,6 +109,27 @@ test('a voice_stopped prompt.submit reply is a settled no-admission receipt, nev
   const receipt = protocol.result('prompt.submit', params, { voice_stopped: true, extra: 'dropped' })
   expect(receipt).toEqual({ voice_stopped: true, session_id: 's', submission_id: params.submission_id })
   expect(() => protocol.result('prompt.submit', params, { voice_stopped: false })).toThrow('destination')
+})
+
+test.each([
+  { admission_id: '' },
+  { admission_id: '   ' },
+  { status: undefined },
+  { status: 'processing' },
+  { voice_stopped: true }
+])('malformed receipts never acknowledge a send or suppress unread activity · %j', invalid => {
+  const protocol = new CanonicalDesktopProtocol()
+  const observe = vi.fn()
+  const unsubscribe = observeCanonicalAdmissions(observe)
+
+  try {
+    const params = { session_id: 's', submission_id: 'input' }
+    const receipt = { admission_id: 'a', ref: { session_id: 's' }, status: 'started', ...invalid }
+    expect(() => protocol.result('prompt.submit', params, receipt)).toThrow('receipt')
+    expect(observe).not.toHaveBeenCalled()
+  } finally {
+    unsubscribe()
+  }
 })
 
 test('canonical receipts preserve admission identity and replay restores fenced controls', () => {

@@ -767,8 +767,8 @@ describe('JsonRpcGatewayClient event-seq tracking + replay resume', () => {
 
   it('drops the watermark and signals a replay gap when the server cannot replay the window', async () => {
     const client = makeClient()
-    const gaps: string[] = []
-    client.on('session.replay_gap', event => { gaps.push(String(event.session_id)) })
+    const gap = vi.fn()
+    client.on('session.replay_gap', gap)
     const first = client.connect('ws://x')
     let sock = sockets[sockets.length - 1]
     sock.open()
@@ -798,7 +798,10 @@ describe('JsonRpcGatewayClient event-seq tracking + replay resume', () => {
     await vi.waitFor(() => {
       expect(client.getSeqWatermarks()).toEqual({ fine: 4 })
     })
-    expect(gaps).toEqual(['gone'])
+    // The lost cursor identifies the owner. The response describes its new window.
+    expect(gap).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      session_id: 'gone', replay_epoch: 'e1', payload: { replay_epoch: 'e2', latest_seq: 40 }
+    }))
     client.close()
   })
 })
@@ -891,8 +894,8 @@ describe('JsonRpcGatewayClient cursor retirement', () => {
 
   it('keeps a bounded set of cursors; a retired one announces its gap instead of vanishing', async () => {
     const client = makeClient()
-    const gaps: string[] = []
-    client.on('session.replay_gap', event => gaps.push(String(event.session_id)))
+    const gap = vi.fn()
+    client.on('session.replay_gap', gap)
     const first = client.connect('ws://x')
     const sock = sockets[sockets.length - 1]
     sock.open()
@@ -909,7 +912,9 @@ describe('JsonRpcGatewayClient cursor retirement', () => {
     expect(Object.keys(cursors)).toHaveLength(REPLAY_CURSOR_MAX)
     expect(cursors).toHaveProperty('s0')
     expect(cursors).not.toHaveProperty('s1')
-    expect(gaps).toEqual(['s1'])
+    expect(gap).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      session_id: 's1', replay_epoch: 'e1', payload: { replay_epoch: 'e1', latest_seq: 1 }
+    }))
     expect((client as unknown as { replayEpochBySession: Map<string, string> }).replayEpochBySession.size).toBe(REPLAY_CURSOR_MAX)
     client.close()
   })

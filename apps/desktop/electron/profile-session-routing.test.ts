@@ -19,12 +19,12 @@ import {
   isAllProfilesSessionListRequest,
   isRemoteSessionOwnerRequest,
   isRemoteSessionRequestPath,
-  mergeProfileSessionWindow,
   mergeRegistrySessionRows,
   pathWithRemoteOwnerScope,
   primaryAggregateConnectionId,
   remoteOwnerRoutePath,
   remoteProfileQueryScope,
+  sessionWindowOptions,
   settleRemoteProfileSessions,
   shouldIncludeLocalRegistrySessionSource,
   spliceRegistrySessionRows,
@@ -269,7 +269,9 @@ test('a primary aggregate supplies the full prefix before Desktop applies a late
     { prefixForMerge: true }
   )
 
-  const merged = composeUnifiedSessionResponse(base, base.sessions, 400, 200, base.total, base.profile_totals, [])
+  const merged = composeUnifiedSessionResponse(
+    base, base.sessions, 400, 200, base.total, base.profile_totals, [], sessionWindowOptions(params)
+  )
 
   assert.deepEqual(
     merged.sessions.map((row: any) => row.id),
@@ -452,19 +454,6 @@ test('remote paging treats malformed totals as unknown instead of truncating the
     assert.equal(result.sessions.length, 250)
     assert.equal(result.total, 250)
   }
-})
-
-test('merged profile windows retain pinned rows outside the recency window', () => {
-  const rows = [
-    { id: 'recent-default', profile: 'default', pinned: false },
-    { id: 'shared-id', profile: 'default', pinned: false },
-    { id: 'recent-remote', profile: 'remote-work', pinned: false },
-    { id: 'shared-id', profile: 'remote-work', pinned: true },
-    { id: 'old-remote', profile: 'remote-work', pinned: true },
-    { id: 'old-unpinned', profile: 'remote-work', pinned: false }
-  ]
-
-  assert.deepEqual(mergeProfileSessionWindow(rows, 0, 3), [rows[0], rows[1], rows[2], rows[3], rows[4]])
 })
 
 test('a deep primary prefix keeps a later page scan error instead of reporting a complete read', async () => {

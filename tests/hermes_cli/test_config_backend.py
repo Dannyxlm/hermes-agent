@@ -104,6 +104,28 @@ class TestRemoteBackendShape:
             assert callable(getattr(RemoteBackend, member, None)), member
 
 
+class TestConfigChangeVersion:
+    def test_comparison_uses_the_selected_nonfile_backend(self, home, monkeypatch):
+        from unittest.mock import Mock
+
+        backend = Mock()
+        backend.version.return_value = ("etag", 3)
+        backend.cache_version.return_value = ("etag", 3, 7)
+        monkeypatch.setattr(cb, "get_config_backend", lambda: backend)
+        assert cb.config_change_version(home / "config.yaml") == ("etag", 3, 7)
+        backend.cache_version.assert_called_once_with(home, ("etag", 3))
+
+    def test_comparison_on_frozen_worker_never_opens_profile_bytes(self, home, monkeypatch):
+        from agent import safe_worker_policy
+        from utils import files
+
+        path = home / "config.yaml"
+        path.write_text("model: {}\n", encoding="utf-8")
+        monkeypatch.setattr(safe_worker_policy, "worker_config_snapshot", dict)
+        monkeypatch.setattr(files, "_file_digest", lambda p: pytest.fail("frozen worker read file"))
+        assert cb.config_change_version(path) == (*cb.config_version(path), "")
+
+
 class TestFileBackend:
 
     def test_missing(self, home):

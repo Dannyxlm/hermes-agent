@@ -4,16 +4,16 @@ import type { ClientSessionState } from '@/app/types'
 import type { SessionRuntimeInfo } from '@/types/hermes'
 
 import { noteListedSubmissions } from './admitted-submissions'
+import { draftAddress, draftStorageKey } from './composer-draft-owner'
 import {
-  getQueuedPrompts,
+  projectSessionQueue,
+  queueCardForDraft,
   type QueuedPromptEntry,
   queuedSubmissionId,
-  reconcileOwnerQueueHold,
-  writeSessionQueue
+  reconcileOwnerQueueHold
 } from './composer-queue'
 import { recordSessionWriteVerdict } from './read-only-transcript'
-import { $sessions, resolveComposerSessionKey } from './session'
-import { captureSessionControlScope, sessionControlKey, sessionControlOwnerKey, type SessionControlScope } from './session-control-scope'
+import { captureSessionControlScope, sessionControlKey, sessionControlLineage, sessionControlOwnerKey, type SessionControlScope } from './session-control-scope'
 import type { SessionOwnerScope } from './session-request-router'
 
 // One localStorage key per (session, admission). Every Desktop window of the origin shares this
@@ -27,6 +27,7 @@ interface PendingSubmission {
   id: string
   text: string
   displayText?: string
+  displayKind?: 'hidden'
   status?: string
   /** Where in the session's event order the owner last listed this admission as pending. */
   seen?: PendingSnapshotFence
@@ -60,13 +61,16 @@ const parse = <T>(raw: null | string, fallback: T): T => {
 }
 
 /** Every tracked/observed pending submission of one session, keyed by id. */
-export function readPendingSubmissions(session: string): Record<string, PendingSubmission> {
+function readEntries(session: string): Record<string, PendingSubmission> {
   const entries: Record<string, PendingSubmission> = { ...parse(window.localStorage.getItem(LEGACY_KEY), {} as Record<string, Record<string, PendingSubmission>>)[session] }
+
+  const prefix = `${ENTRY_PREFIX}[${JSON.stringify(session)},`
 
   for (let index = 0; index < window.localStorage.length; index += 1) {
     const key = window.localStorage.key(index)
 
-    if (!key?.startsWith(ENTRY_PREFIX)) { continue }
+    // Queue snapshots run on the renderer. Foreign keys never need their payloads read or parsed.
+    if (!key?.startsWith(prefix)) { continue }
     const [owner, id] = parse(key.slice(ENTRY_PREFIX.length), [] as unknown[])
     const entry = parse<null | PendingSubmission>(window.localStorage.getItem(key), null)
 
@@ -78,6 +82,12 @@ export function readPendingSubmissions(session: string): Record<string, PendingS
 
 /** Sessions the journal still holds an unsettled admission for (queued, started or unknown when
  *  last observed): the ones whose owner may have moved on while no window was watching. */
+const draftFor = (session: string, scope: SessionControlScope) => draftStorageKey(session, scope.profile, scope.connectionId)
+
+export function readPendingSubmissions(session: string, scope = captureSessionControlScope(session)) {
+  return readEntries(draftFor(session, scope))
+}
+
 export function journaledPendingSessions(): string[] {
   const sessions = new Set<string>()
   const unsettled = (entry: null | PendingSubmission | undefined) => Boolean(entry?.status && entry.status !== 'retired' && !entry.observedUnknown)
@@ -95,7 +105,12 @@ export function journaledPendingSessions(): string[] {
     if (typeof owner === 'string' && unsettled(parse<null | PendingSubmission>(window.localStorage.getItem(key), null))) { sessions.add(owner) }
   }
 
-  return [...sessions]
+  // Never put a renderer storage key on the wire. A foreign owner will
+  // reconcile its own cards when its connection is available again.
+  return [...sessions].flatMap(key => {
+    const sid = draftAddress(key)?.sessionId
+    return sid && draftFor(sid, captureSessionControlScope(sid)) === key ? [sid] : []
+  })
 }
 
 /** One admission's record without enumerating the journal: its v2 key, else the legacy blob. */
@@ -110,7 +125,7 @@ function writeEntries(session: string, before: Record<string, PendingSubmission>
   }
 
   for (const [id, entry] of Object.entries(after)) {
-    if (JSON.stringify(before[id]) !== JSON.stringify(entry)) { window.localStorage.setItem(entryKey(session, id), JSON.stringify(entry)) }
+    if (before[id] !== entry && JSON.stringify(before[id]) !== JSON.stringify(entry)) { window.localStorage.setItem(entryKey(session, id), JSON.stringify(entry)) }
   }
 
   // Upgrade: once this session's entries live in v2 keys, drop its slice of the legacy blob.
@@ -133,7 +148,7 @@ const STATUS_RANK: Record<string, number> = { queued: 0, started: 1, unknown: 2,
 
 // The one journal identity for tracking and reconciliation: the key the queue panel reads. After
 // compression that is the lineage root, not the tip a submit targets or the runtime reports.
-const journalKey = (storedId: string) => resolveComposerSessionKey(storedId, $sessions.get()) ?? storedId
+const journalKey = (storedId: string, scope: SessionControlScope) => draftFor(sessionControlLineage(storedId, scope), scope)
 
 const rank = (entry: PendingSubmission) => STATUS_RANK[entry.status ?? ''] ?? -1
 
@@ -144,7 +159,7 @@ const laterFence = (a?: PendingSnapshotFence, b?: PendingSnapshotFence) =>
 /** Two records of one admission as one: the stronger status (the newer on a tie), the text and
  *  display text either knows, and the later fence. A retirement stays bare. */
 function mergeReceipt(held: PendingSubmission | undefined, next: PendingSubmission): PendingSubmission {
-  if (!held) {
+  if (!held || (held.controlsOwnerKey && held.controlsOwnerKey !== next.controlsOwnerKey)) {
     return next
   }
 
@@ -168,13 +183,13 @@ function mergeReceipt(held: PendingSubmission | undefined, next: PendingSubmissi
 /** Fold a journal kept under `from` into `to` once `from` resolves there (a tip journaled before
  *  its lineage row loaded), so its status, display text and fences keep guarding the card. */
 function adoptJournal(from: string, to: string): void {
-  const stray = from === to ? {} : readPendingSubmissions(from)
+  const stray = from === to ? {} : readEntries(from)
 
   if (!Object.keys(stray).length) {
     return
   }
 
-  const before = readPendingSubmissions(to)
+  const before = readEntries(to)
   const merged = { ...before }
 
   for (const [id, entry] of Object.entries(stray)) {
@@ -191,20 +206,19 @@ function adoptJournal(from: string, to: string): void {
 const adoptedLineages = new Set<string>()
 
 // Not an outbox: an uncertain accepted input must never be replayed automatically.
-export function trackPendingSubmission(storedId: string, entry: PendingSubmission): void {
-  const key = journalKey(storedId)
-  const lineage = JSON.stringify([storedId, key])
-
-  if (storedId !== key && !adoptedLineages.has(lineage)) {
-    adoptJournal(storedId, key)
+export function trackPendingSubmission(storedId: string, entry: PendingSubmission, scope = captureSessionControlScope(storedId)): void {
+  const from = draftFor(storedId, scope)
+  const key = journalKey(storedId, scope)
+  const lineage = JSON.stringify([from, key])
+  if (from !== key && !adoptedLineages.has(lineage)) {
+    adoptJournal(from, key)
     adoptedLineages.add(lineage)
   }
-
   const held = readPendingSubmission(key, entry.id)
-  window.localStorage.setItem(entryKey(key, entry.id), JSON.stringify(mergeReceipt(held, entry)))
+  const owned = { ...entry, controlsOwnerKey: sessionControlOwnerKey(scope) }
+  window.localStorage.setItem(entryKey(key, entry.id), JSON.stringify(mergeReceipt(held, owned)))
 }
 
-// Array.isArray narrows `unknown` to `any[]`; the helpers keep that wire shape.
 type RawReceipts = any[]
 
 // Retired identities are remembered per session only as long as a late snapshot can matter.
@@ -216,6 +230,9 @@ const isStale = (raw: { admission_id: string; status: string }, known: Record<st
 function staleReceiptControls(entry: PendingSubmission, ownerKey: string): string[] {
   return entry.controlsOwnerKey === ownerKey ? entry.controls ?? [] : []
 }
+
+const sameOwnerPayload = (entry: PendingSubmission | undefined, ownerKey: string) =>
+  entry?.controlsOwnerKey && entry.controlsOwnerKey !== ownerKey ? undefined : entry
 
 function collectReceipts(value: RawReceipts, known: Record<string, PendingSubmission>, ownerKey: string) {
   const receipts = new Map<string, PendingSubmission>()
@@ -243,10 +260,16 @@ function collectReceipts(value: RawReceipts, known: Record<string, PendingSubmis
     const controls = stale ? staleReceiptControls(known[id], ownerKey) : raw.controls
     const executionGeneration = stale ? known[id].executionGeneration : raw.execution_generation
 
+    const previous = sameOwnerPayload(known[id], ownerKey)
+    const input = typeof raw.input_id === 'string' ? sameOwnerPayload(known[raw.input_id], ownerKey) : undefined
+    // Canonical admission ids are assigned by the owner. Only the matching input knows the typed
+    // slash command. Carry its label, never its controls or receipt state, across that id change.
     receipts.set(id, {
-      ...known[id],
+      ...previous,
       id,
-      text: typeof raw.user === 'string' ? raw.user : (known[id]?.text ?? ''),
+      displayText: previous?.displayText ?? (input?.text === raw.user ? input?.displayText : undefined),
+      displayKind: raw.display_kind === 'hidden' ? 'hidden' : previous?.displayKind,
+      text: typeof raw.user === 'string' ? raw.user : (previous?.text ?? ''),
       status,
       executionGeneration: typeof executionGeneration === 'number' ? executionGeneration : undefined,
       controls: Array.isArray(controls) ? controls.filter((c: unknown) => typeof c === 'string') : undefined,
@@ -269,7 +292,8 @@ function projectQueue(
   current: QueuedPromptEntry[],
   receipts: Map<string, PendingSubmission>,
   admissionByInput: Map<string, string>,
-  stillPending: Set<string>
+  stillPending: Set<string>,
+  draft: string
 ): QueuedPromptEntry[] {
   // The owner lists its admissions in FIFO order: a card it lists is shown in that order, so an
   // admission back in its queue place (a steer that never reached the turn) is not shown last.
@@ -277,20 +301,28 @@ function projectQueue(
   const next: QueuedPromptEntry[] = []
 
   for (const entry of current) {
-    if (entry.observedUnknown) { next.push(entry); receipts.delete(entry.id);
-
- continue }
+    if (!queueCardForDraft(entry, draft)) {
+      next.push(entry)
+      continue
+    }
+    if (entry.observedUnknown) {
+      next.push(entry)
+      receipts.delete(entry.id)
+      continue
+    }
 
     const submissionId = queuedSubmissionId(entry)
     const receipt = receipts.get(admissionByInput.get(submissionId) ?? submissionId)
 
     if (receipt) {
       if (receipt.status !== 'started' || receipt.controls?.includes('interrupt')) {
-        next.push({ ...entry, id: receipt.id, submissionId, serverStatus: receipt.status, serverControls: receipt.controls, serverExecutionGeneration: receipt.executionGeneration })
+        next.push({ ...entry, id: receipt.id, submissionId, localDraftKey: draft, manualOnly: undefined,
+          displayText: entry.displayText ?? receipt.displayText, displayKind: receipt.displayKind ?? entry.displayKind,
+          serverStatus: receipt.status, serverControls: receipt.controls, serverExecutionGeneration: receipt.executionGeneration })
       }
 
       receipts.delete(receipt.id)
-    } else if (entry.observedUnknown || entry.queueReceipt || !entry.serverStatus || stillPending.has(entry.id)) {
+    } else if (entry.queueReceipt || !entry.serverStatus || stillPending.has(entry.id)) {
       next.push(entry)
     }
   }
@@ -299,8 +331,10 @@ function projectQueue(
     if (receipt.status !== 'started' || receipt.controls?.includes('interrupt')) {
       next.push({
         id: receipt.id,
+        localDraftKey: draft,
         text: receipt.text,
         displayText: receipt.displayText,
+        displayKind: receipt.displayKind,
         attachments: [],
         queuedAt: Date.now(),
         serverStatus: receipt.status,
@@ -310,12 +344,13 @@ function projectQueue(
     }
   }
 
-  return inOwnerOrder(next, order)
+  return inOwnerOrder(next, order, draft)
 }
 
 /** Listed cards take the owner's order among the slots they hold; every other card keeps its slot. */
-function inOwnerOrder(entries: QueuedPromptEntry[], order: Map<string, number>): QueuedPromptEntry[] {
-  const slots = entries.flatMap((entry, index) => (order.has(entry.id) ? [index] : []))
+function inOwnerOrder(entries: QueuedPromptEntry[], order: Map<string, number>, draft: string): QueuedPromptEntry[] {
+  const slots = entries.flatMap((entry, index) =>
+    entry.localDraftKey === draft && entry.serverStatus && order.has(entry.id) ? [index] : [])
   const listed = slots.map(index => entries[index]).sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
   const next = [...entries]
 
@@ -326,13 +361,16 @@ function inOwnerOrder(entries: QueuedPromptEntry[], order: Map<string, number>):
   return next
 }
 
-function updateKnownReceipts(known: Record<string, PendingSubmission>, value: RawReceipts, ownerKey: string, fence?: PendingSnapshotFence): void {
+function retireMissingReceipts(known: Record<string, PendingSubmission>, value: RawReceipts,
+  ownerKey: string, fence?: PendingSnapshotFence): void {
+  const listed = new Set(value.map(raw => raw?.admission_id))
+
   // Only observed server records may be retired by their later absence. The retirement is kept
   // (text dropped) so a stale snapshot that still lists the admission cannot resurrect its card.
   for (const [id, entry] of Object.entries(known)) {
-    if (entry.status && entry.status !== 'retired' && !value.some(raw => raw?.admission_id === id) &&
+    if (entry.status && entry.status !== 'retired' && sameOwnerPayload(entry, ownerKey) && !listed.has(id) &&
         !predates(fence, entry.seen)) {
-      known[id] = { id, text: '', status: 'retired' }
+      known[id] = { id, text: '', status: 'retired', controlsOwnerKey: ownerKey }
     }
   }
 
@@ -341,13 +379,21 @@ function updateKnownReceipts(known: Record<string, PendingSubmission>, value: Ra
   for (const id of retired.slice(0, Math.max(0, retired.length - RETIRED_MEMORY))) {
     delete known[id]
   }
+}
+
+function updateKnownReceipts(known: Record<string, PendingSubmission>, value: RawReceipts, receipts: Map<string, PendingSubmission>,
+  ownerKey: string, fence?: PendingSnapshotFence): void {
+  retireMissingReceipts(known, value, ownerKey, fence)
 
   for (const raw of value) {
     if (typeof raw?.admission_id === 'string' && !isStale(raw, known)) {
-      const previous = known[raw.admission_id]
+      const previous = sameOwnerPayload(known[raw.admission_id], ownerKey)
+      const receipt = receipts.get(raw.admission_id)
 
       known[raw.admission_id] = {
         ...previous,
+        displayText: receipt?.displayText ?? previous?.displayText,
+        displayKind: receipt?.displayKind ?? previous?.displayKind,
         id: raw.admission_id,
         text: raw.user ?? previous?.text ?? '',
         // A steer in transfer reads `started` but can still go back to its queue place: it never
@@ -379,66 +425,64 @@ export function reconcilePendingSubmissions(
 
   // Project onto the key the queue panel reads: only snapshots projected there can retire a card
   // shown there. Receipts journaled under the tip before the lineage was known move along.
-  const key = journalKey(storedId)
-  adoptJournal(storedId, key)
-  noteListedSubmissions(key, value.flatMap(raw => (typeof raw?.input_id === 'string' ? [raw.input_id] : [])))
+  const key = sessionControlLineage(storedId, scope)
+  const draft = draftFor(key, scope)
+  adoptJournal(draftFor(storedId, scope), draft)
+  noteListedSubmissions(draft, value.flatMap(raw => (typeof raw?.input_id === 'string' ? [raw.input_id] : [])))
 
-  const before = readPendingSubmissions(key)
+  const before = readEntries(draft)
   const known = { ...before }
   const ownerKey = sessionControlOwnerKey(scope)
   // The owner-verified barrier slice (including revoked grants and terminal acknowledgements)
   // wins over the same admission's ordinary pending row, even in a stale concurrent resume.
-  const observed = readPendingSubmissions(sessionControlKey(storedId, scope))
-  const pending = value.filter(raw => !observed[raw?.admission_id]?.observedUnknown)
+  const controlKey = sessionControlKey(storedId, scope)
+  const pending = value.filter(raw => typeof raw?.admission_id !== 'string' ||
+    !readPendingSubmission(controlKey, raw.admission_id)?.observedUnknown)
   const { receipts, admissionByInput } = collectReceipts(pending, known, ownerKey)
 
   const stillPending = new Set(Object.values(known).filter(entry =>
     entry.status && entry.status !== 'retired' && predates(fence, entry.seen) &&
     !value.some(raw => raw?.admission_id === entry.id)).map(entry => entry.id))
 
-  const current = getQueuedPrompts(key)
-  const next = projectQueue(current, receipts, admissionByInput, stillPending)
+  updateKnownReceipts(known, pending, receipts, ownerKey, fence)
+  writeEntries(draft, before, known)
 
-  updateKnownReceipts(known, pending, ownerKey, fence)
-  writeEntries(key, before, known)
-
-  if (JSON.stringify(current) !== JSON.stringify(next)) {
-    writeSessionQueue(key, next)
-  }
-
-  reconcileQueueHold(key, held, fence)
+  projectSessionQueue(key, current => projectQueue(current, receipts, admissionByInput, stillPending, draft))
+  reconcileQueueHold(key, draft, held, fence)
 }
 
 // The newest snapshot fence each queue's hold was read from: the hold has no per-row fence, so a
 // delayed older snapshot must not lift (or set) the pause a newer one reported.
 const holdFences = new Map<string, PendingSnapshotFence>()
 
-function reconcileQueueHold(key: string, held: unknown, fence?: PendingSnapshotFence): void {
-  if (typeof held !== 'boolean' || predates(fence, holdFences.get(key))) {
+function reconcileQueueHold(key: string, draft: string, held: unknown, fence?: PendingSnapshotFence): void {
+  if (typeof held !== 'boolean' || predates(fence, holdFences.get(draft))) {
     return
   }
 
   if (fence) {
-    holdFences.set(key, fence)
+    holdFences.set(draft, fence)
   }
 
-  reconcileOwnerQueueHold(key, held)
+  reconcileOwnerQueueHold(key, held, draft)
 }
 
 /** Project a runtime info snapshot's pending set (and its queue hold) onto `storedId`'s queue. */
-export function reconcileRuntimeInfoPending(storedId: string, info: SessionRuntimeInfo): void {
+export function reconcileRuntimeInfoPending(storedId: string, info: SessionRuntimeInfo, scope?: SessionControlScope): void {
   reconcilePendingSubmissions(
     storedId,
     info.pending_submissions,
     pendingSnapshotFence(info.replay_epoch, info.last_sequence),
-    info.queue_held
+    info.queue_held,
+    scope
   )
 }
 
 /** Only a served capability for the exact execution observed on the live stream may target Stop. */
 export function pendingExecutionControl(storedId: string, live: ClientSessionState['streamExecutionControl']): { admission_id: string; execution_generation: number } | undefined {
-  if (!live || live.ownerKey !== sessionControlOwnerKey(captureSessionControlScope(storedId))) { return undefined }
-  const known = readPendingSubmission(journalKey(storedId), live.admission_id)
+  const scope = captureSessionControlScope(storedId)
+  if (!live || live.ownerKey !== sessionControlOwnerKey(scope)) { return undefined }
+  const known = readPendingSubmission(journalKey(storedId, scope), live.admission_id)
 
   return known?.status === 'started' && known.controlsOwnerKey === live.ownerKey && known.controls?.includes('interrupt') && known.executionGeneration === live.execution_generation
     ? { admission_id: live.admission_id, execution_generation: live.execution_generation } : undefined
@@ -460,7 +504,7 @@ export function acknowledgeLocalQueueReceipt(entry: QueuedPromptEntry): void {
   const receipt = entry.queueReceipt
 
   if (!receipt?.ownerKey || receipt.status === 'queued') { return }
-  const before = readPendingSubmissions(receipt.ownerKey)
+  const before = readEntries(receipt.ownerKey)
   const after = { ...before }
   delete after[entry.id]
   after[entry.id] = { id: entry.id, text: '', status: 'retired', localReceiptAcknowledgement: receipt }
@@ -475,24 +519,31 @@ function isLocalQueueReceiptAcknowledged(id: string, receipt: NonNullable<Queued
   return Boolean(acknowledged && (receipt.status === 'queued' || JSON.stringify(acknowledged) === JSON.stringify(receipt)))
 }
 
-function localQueueReceiptMatches(raw: RawReceipts[number], key: string): boolean {
+function localQueueReceiptMatches(raw: RawReceipts[number], key: string, scope: SessionControlScope): boolean {
   return Boolean(raw && typeof raw.input_id === 'string' && typeof raw.session_id === 'string' &&
-    journalKey(raw.session_id) === key && ['queued', 'transferred', 'terminal', 'unknown'].includes(raw.status))
+    sessionControlLineage(raw.session_id, scope) === key && ['queued', 'transferred', 'terminal', 'unknown'].includes(raw.status))
 }
 
 /** Durable local-queue dispositions are observations, never an outbox to drain. */
 export function reconcileLocalQueueReceipts(storedId: string, value: unknown, scope: SessionControlScope = captureSessionControlScope(storedId)): void {
   if (!Array.isArray(value)) { return }
-  const key = journalKey(storedId)
+  const key = sessionControlLineage(storedId, scope)
   const ownerKey = sessionControlKey(storedId, scope)
-  let next = getQueuedPrompts(key)
+  const draft = draftStorageKey(key, scope.profile, scope.connectionId)
+  if (value.length) {
+    projectSessionQueue(key, current => projectLocalReceipts(current, value, key, ownerKey, draft, scope))
+  }
+}
+
+function projectLocalReceipts(current: QueuedPromptEntry[], value: RawReceipts, key: string, ownerKey: string, draft: string, scope: SessionControlScope) {
+  let next = [...current]
 
   for (const raw of value) {
-    if (!localQueueReceiptMatches(raw, key)) { continue }
+    if (!localQueueReceiptMatches(raw, key, scope)) { continue }
 
     const id = `local-queue:${raw.input_id}`
-    const held = next.find(entry => entry.id === id)
-    next = next.filter(entry => entry.id !== id)
+    const held = next.find(entry => entry.id === id && entry.queueReceipt?.ownerKey === ownerKey)
+    if (held) { next = next.filter(entry => entry !== held) }
 
     // A delayed queue/transfer heartbeat cannot undo the restart's cancellation or uncertainty.
     if (held?.queueReceipt && held.queueReceipt.ownerKey === ownerKey && held.queueReceipt.status !== 'queued' &&
@@ -509,11 +560,11 @@ export function reconcileLocalQueueReceipts(storedId: string, value: unknown, sc
       ...(typeof raw.reason === 'string' ? { reason: raw.reason } : {}), ownerKey }
 
     if (isLocalQueueReceiptAcknowledged(id, queueReceipt)) { continue }
-    next.push({ id, text: typeof raw.user === 'string' ? raw.user : '', attachments: [],
+    next.push({ id, localDraftKey: draft, text: typeof raw.user === 'string' ? raw.user : '', attachments: [],
       queuedAt: held?.queuedAt ?? Date.now(), serverStatus: `local_${status}`, serverControls: [], queueReceipt })
   }
 
-  if (JSON.stringify(next) !== JSON.stringify(getQueuedPrompts(key))) { writeSessionQueue(key, next) }
+  return next
 }
 
 /** Validate the exact owner reference independently of the admission's scalar metadata. */
@@ -564,7 +615,7 @@ export function retireObservedUnknown(storedId: string, entry: QueuedPromptEntry
   const receipt = result as Record<string, unknown>
   const scope = entry.observedUnknown.scope
   const ownerKey = sessionControlKey(storedId, scope)
-  const before = readPendingSubmissions(ownerKey)
+  const before = readEntries(ownerKey)
   const held = before[entry.id]
   const ref = blockingUnknownRef(receipt.ref, storedId, scope)
 
@@ -574,7 +625,7 @@ export function retireObservedUnknown(storedId: string, entry: QueuedPromptEntry
       held?.observedUnknown?.ref.profile_id !== ref.ref.profile_id || held.executionGeneration !== entry.serverExecutionGeneration) { return false }
 
   writeEntries(ownerKey, before, { ...before, [entry.id]: { ...held, status: 'retired', controls: [], submittedInput: undefined } })
-  writeSessionQueue(journalKey(storedId), getQueuedPrompts(journalKey(storedId)).filter(current =>
+  projectSessionQueue(sessionControlLineage(storedId, scope), queue => queue.filter(current =>
     !current.observedUnknown || current.id !== entry.id || current.serverExecutionGeneration !== entry.serverExecutionGeneration ||
     sessionControlOwnerKey(current.observedUnknown.scope) !== sessionControlOwnerKey(scope)))
 
@@ -613,9 +664,10 @@ function mergeBlockingUnknownReceipt(held: PendingSubmission | undefined, receip
   return { ...receipt, submittedInput, ...(fence ? { seen: fence } : {}) }
 }
 
-function projectBlockingUnknownQueue(current: QueuedPromptEntry[], after: Record<string, PendingSubmission>, scope: SessionControlScope): QueuedPromptEntry[] {
-  const next = current.filter(entry => !after[entry.id]?.observedUnknown &&
-    (!entry.observedUnknown || sessionControlOwnerKey(entry.observedUnknown.scope) !== sessionControlOwnerKey(scope)))
+function projectBlockingUnknownQueue(current: QueuedPromptEntry[], after: Record<string, PendingSubmission>, scope: SessionControlScope, draft: string): QueuedPromptEntry[] {
+  const next = current.filter(entry => entry.observedUnknown
+    ? sessionControlOwnerKey(entry.observedUnknown.scope) !== sessionControlOwnerKey(scope)
+    : !entry.serverStatus || !after[entry.id]?.observedUnknown || !queueCardForDraft(entry, draft))
 
   for (const receipt of Object.values(after)) {
     if (!receipt.observedUnknown || receipt.status !== 'unknown') { continue }
@@ -629,9 +681,9 @@ function projectBlockingUnknownQueue(current: QueuedPromptEntry[], after: Record
 /** Observed barriers use the existing journal, in a route-owned slice separate from submitted inputs. */
 export function reconcileBlockingUnknown(storedId: string, value: unknown, scope = captureSessionControlScope(storedId), fence?: PendingSnapshotFence, complete = true, ownerInfo?: Pick<SessionRuntimeInfo, 'profile_id' | 'profile_name'>): void {
   if (!Array.isArray(value) || sessionControlOwnerKey(scope) !== sessionControlOwnerKey(captureSessionControlScope(storedId))) { return }
-  const key = journalKey(storedId)
+  const key = sessionControlLineage(storedId, scope)
   const ownerKey = sessionControlKey(storedId, scope)
-  const before = readPendingSubmissions(ownerKey)
+  const before = readEntries(ownerKey)
   const after = { ...before }
 
   if (typeof ownerInfo?.profile_name === 'string' && ownerInfo.profile_name !== scope.profile) { return }
@@ -642,17 +694,16 @@ export function reconcileBlockingUnknown(storedId: string, value: unknown, scope
       receipt.observedUnknown?.ref.profile_id !== ownerInfo.profile_id))) { return }
 
   revokeUnlistedBlockingUnknown(after, complete ? receipts : null, fence)
-  const current = getQueuedPrompts(key)
-
-  for (const receipt of receipts) {
-    if (!receipt) { continue }
-    after[receipt.id] = mergeBlockingUnknownReceipt(before[receipt.id], receipt, current, fence)
-  }
-
-  writeEntries(ownerKey, before, after)
-  const next = projectBlockingUnknownQueue(current, after, scope)
-
-  if (JSON.stringify(current) !== JSON.stringify(next)) { writeSessionQueue(key, next) }
+  const draft = draftFor(key, scope)
+  projectSessionQueue(key, current => {
+    const own = current.filter(entry => queueCardForDraft(entry, draft))
+    for (const receipt of receipts) {
+      if (!receipt) { continue }
+      after[receipt.id] = mergeBlockingUnknownReceipt(before[receipt.id], receipt, own, fence)
+    }
+    writeEntries(ownerKey, before, after)
+    return projectBlockingUnknownQueue(current, after, scope, draft)
+  })
 }
 
 /** The fence of a canonical frame or snapshot, when it carries a usable one. */

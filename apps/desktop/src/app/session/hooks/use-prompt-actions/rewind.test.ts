@@ -1,7 +1,8 @@
-import { JsonRpcGatewayError } from '@hermes/shared'
+import { jsonRpcErrorFromFrame, JsonRpcGatewayError } from '@hermes/shared'
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 
 import { hermesApi } from '@/api/client'
+import { en } from '@/i18n/en'
 import { type ChatMessage, finalizeInterruptedMessages, textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { readDesktopFileDataUrl } from '@/lib/desktop-fs'
@@ -41,7 +42,7 @@ vi.mock('@/lib/desktop-fs', async importOriginal => ({
 // unit test does not have: a bare resume is the behavior under test.
 vi.mock('../use-session-actions/utils', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  resolveSessionProfile: vi.fn(async () => undefined)
+  resolveSessionOwner: vi.fn(async () => undefined)
 }))
 
 const row = (id: string, role: ChatMessage['role'], text: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
@@ -846,6 +847,18 @@ describe('runRewindSubmit durable-address discipline (#87059)', () => {
         confirmDeep
       )
     ).rejects.toBe(failure)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('never interrupts or repeats an unconfirmed rewind even if its detail says session busy', async () => {
+    const failure = jsonRpcErrorFromFrame({
+      code: 5019,
+      message: 'compute-host dispatch failed: session busy',
+      data: { dispatch_refused: false, delivery_uncertain: true }
+    })
+    const request = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue({})
+    await expect(runRewindSubmit(request as never, 'sid', 'edited', 1, undefined, false, undefined, 13))
+      .rejects.toThrow(en.promptNotices.legacySendUnconfirmed)
     expect(request).toHaveBeenCalledTimes(1)
   })
 

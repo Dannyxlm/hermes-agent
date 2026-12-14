@@ -475,6 +475,22 @@ def config_cache_version(config_path: PathLike) -> tuple[Any, ...]:
     return backend.cache_version(home, version)
 
 
+def config_change_version(config_path: PathLike) -> tuple[Any, ...]:
+    """Signature for comparing two reads across a long operation.
+
+    A parse cache can tolerate a miss when a recent write ages out of the
+    digest window. A change detector must only report a real difference.
+    Keep frozen workers stat-only and respect non-file backends' own tokens.
+    """
+    backend, home = _route(config_path)
+    if isinstance(backend, FileBackend):
+        from agent.safe_worker_policy import worker_config_snapshot
+        if worker_config_snapshot() is None:
+            from utils import file_cache_version
+            return file_cache_version(backend.config_path(home), always_digest=True)
+    return backend.cache_version(home, backend.version(home))
+
+
 def config_cache_version_or_none(config_path: PathLike) -> Optional[tuple[Any, ...]]:
     """:func:`config_cache_version`, or None when the config is absent or cannot be read."""
     try:

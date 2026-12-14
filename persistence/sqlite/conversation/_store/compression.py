@@ -6,7 +6,7 @@ import json
 import logging
 import sqlite3
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from persistence.sqlite._state.common import _BOUNDARY_END_REASONS, _ended_by_compression, is_automatic_end_reason
 from persistence.sqlite._schema_ddl import _RESET_CHILD_SQL, _non_continuation_child_sql, _sql_json_extract
 from persistence.sqlite.conversation._store.core import _session_row_dict
@@ -35,17 +35,19 @@ _WORKER_PARENT_SQL = ("((COALESCE(parent.created_source, '') = 'subagent' OR COA
 # A chat's continuation is never a row its subagent created; a worker's own segments continue each other
 # (compression copies ``created_source`` from the parent, so a subagent parent's continuation is one too).
 _SUBAGENT_CHILD_CLAUSE = f"AND NOT (NOT {_WORKER_PARENT_SQL} AND {_DELEGATE_CHILD_SQL.format(a='child')})"
+# The thread reader follows every eligible edge for wake ownership, but only the selected edge for delivery.
+_CONTINUATION_WHERE_SQL = f"""parent.end_reason = 'compression'
+                      AND COALESCE({_sql_json_extract('child.model_config', '$._branched_from')}, '') != parent.id
+                      AND COALESCE({_sql_json_extract('child.model_config', '$._delegate_from')}, '') != parent.id
+                      AND NOT ({_RESET_CHILD_SQL.format(a='child')})
+                      AND COALESCE(child.source, '') != 'tool'
+                      {_SUBAGENT_CHILD_CLAUSE}"""
 _CHAIN_STEP_SQL = f"""
                     SELECT child.id
                     FROM sessions parent
                     JOIN sessions child ON child.parent_session_id = parent.id
                     WHERE parent.id = ?
-                      AND parent.end_reason = 'compression'
-                      AND COALESCE({_sql_json_extract('child.model_config', '$._branched_from')}, '') != parent.id
-                      AND COALESCE({_sql_json_extract('child.model_config', '$._delegate_from')}, '') != parent.id
-                      AND NOT ({_RESET_CHILD_SQL.format(a='child')})
-                      AND COALESCE(child.source, '') != 'tool'
-                      {_SUBAGENT_CHILD_CLAUSE}
+                      AND {_CONTINUATION_WHERE_SQL}
                     ORDER BY
                       CASE
                         WHEN child.end_reason = 'compression' THEN 0
@@ -739,6 +741,41 @@ def get_compression_tip(holder: ReadHolder, session_id: str) -> Optional[str]:
 def _compression_tip_on(holder: StoreHolder, conn, session_id: str) -> str:
     path = _compression_lineage_on(holder, conn, session_id)
     return path[-1] if path else session_id
+
+
+def verified_resume_chain(
+    holder: ReadHolder, session_id: str, session: Optional[dict[str, Any]],
+    read_parent: Callable[[str], Optional[dict[str, Any]]],
+) -> tuple[str, ...]:
+    """One read per ancestor. A branch, reset, delegate or tool is a different conversation."""
+    chain = [session_id]
+    seen = {session_id}
+    current = session
+    while current:
+        parent_id = current.get("parent_session_id")
+        if not parent_id or parent_id in seen or _is_explicit_fork_child_row(holder, current, include_reset=True):
+            break
+        parent = read_parent(parent_id)
+        if not parent or parent.get("end_reason") != "compression":
+            break
+        # The root anchors earlier-page cursors. Never slide it forward on each rotation.
+        if len(chain) >= _CHAIN_CAP:
+            raise RuntimeError("Compression lineage exceeds the safe depth limit")
+        seen.add(parent_id)
+        chain.append(parent_id)
+        current = parent
+    return tuple(reversed(chain))
+
+
+def resume_chain_on_conn(
+    holder: ReadHolder, conn: sqlite3.Connection, session_id: str, session: Optional[dict[str, Any]] = None,
+) -> tuple[str, ...]:
+    """Read the same snapshot as the history proof. Raw rows work for legacy schemas too."""
+    def read(sid: str):
+        row = conn.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        return dict(row) if row is not None else None
+
+    return verified_resume_chain(holder, session_id, read(session_id) if session is None else session, read)
 
 
 def _is_compression_child_row(holder: ReadHolder, child: dict[str, Any]) -> bool:

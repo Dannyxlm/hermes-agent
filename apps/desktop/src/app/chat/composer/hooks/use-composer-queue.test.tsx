@@ -15,10 +15,11 @@ import {
   resetFrozenQueuedTransportsForTests,
   simulateComposerQueueReloadForTests
 } from '@/store/composer-queue'
+import { $confirmRequest, settleConfirm } from '@/store/confirm'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import { endReplyPause, markReplyPaused } from '@/store/paused-replies'
 import { reconcilePendingSubmissions } from '@/store/pending-submissions'
-import { $connection, $sessions, setSessionsLoading } from '@/store/session'
+import { $connection, $sessions, _resetSessionOwnerHintsForTests, setSessionOwnerHint, setSessionsLoading } from '@/store/session'
 import type { SessionInfo } from '@/types/hermes'
 
 import type { QueueEditState } from '../composer-utils'
@@ -116,6 +117,117 @@ describe('useComposerQueue park integration', () => {
     setSessionsLoading(true)
   })
 
+  it('confirms the destination without showing the message and restores paused until explicit Send', async () => {
+    const owner = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+    try {
+      setSessionOwnerHint(SESSION_KEY, owner)
+      const entry = enqueueQueuedPrompt(SESSION_KEY, { text: 'private body', attachments: [], localDraftKey: null })!
+      const onSteer = vi.fn(async () => true)
+      const { hook, onSubmit, onCancel } = renderQueueHook({ onSteer })
+      expect(hook.result.current.queuedPrompts).toEqual([])
+      expect(hook.result.current.queueRecovery?.count).toBe(1)
+      act(() => { void hook.result.current.queueRecovery?.restore?.() })
+      const modal = JSON.stringify($confirmRequest.get())
+      expect(modal).toContain('alpha')
+      expect(modal).toContain('mux')
+      expect(modal).not.toContain(entry.text)
+      await act(async () => { settleConfirm(true) })
+      act(() => { simulateComposerQueueReloadForTests() })
+      expect(hook.result.current.queueRecovery).toBeUndefined()
+      expect(hook.result.current.queuedPrompts).toMatchObject([{ id: entry.id, manualOnly: true }])
+      await act(async () => { expect(await hook.result.current.drainNextQueued()).toBe(false) })
+      hook.rerender({ busy: true })
+      await act(async () => {
+        expect(await hook.result.current.steerQueuedNow(entry.id)).toBe(false)
+        expect(await hook.result.current.deliverQueuedNow(entry.id)).toBe(false)
+        expect(await hook.result.current.sendQueuedNow(entry.id)).toBe(false)
+      })
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(onSteer).not.toHaveBeenCalled()
+      expect(onCancel).not.toHaveBeenCalled()
+      hook.rerender({ busy: false })
+      await act(async () => { expect(await hook.result.current.sendQueuedNow(entry.id)).toBe(true) })
+      expect(onSubmit).toHaveBeenCalledExactlyOnceWith(entry.text, expect.objectContaining({ submission_id: entry.id }))
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([])
+    } finally {
+      settleConfirm(false)
+      _resetSessionOwnerHintsForTests({ storage: true })
+    }
+  })
+
+  it('leaves an unassigned prompt untouched on cancel or a profile switch during confirmation', async () => {
+    const owner = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+    try {
+      setSessionOwnerHint(SESSION_KEY, owner)
+      const entry = enqueueQueuedPrompt(SESSION_KEY, { text: 'private body', attachments: [], localDraftKey: null })!
+      const { hook, onSubmit } = renderQueueHook()
+      act(() => { void hook.result.current.queueRecovery?.restore?.() })
+      await act(async () => { settleConfirm(false) })
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([entry])
+      act(() => { void hook.result.current.queueRecovery?.restore?.() })
+      _resetSessionOwnerHintsForTests({ storage: true })
+      setSessionOwnerHint(SESSION_KEY, { ...owner, targetProfile: 'beta' })
+      await act(async () => { settleConfirm(true) })
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([entry])
+      expect(onSubmit).not.toHaveBeenCalled()
+    } finally {
+      settleConfirm(false)
+      _resetSessionOwnerHintsForTests({ storage: true })
+    }
+  })
+
+  it('hides a promoted pending card on an effective target switch even when the visible alias stays the same', () => {
+    const owner = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+    try {
+      setSessionOwnerHint(SESSION_KEY, owner)
+      const local = enqueueQueuedPrompt(SESSION_KEY, { text: 'alpha only', attachments: [] })!
+      reconcilePendingSubmissions(SESSION_KEY, [{ admission_id: 'admitted', input_id: local.id, status: 'queued' }])
+      const { hook, onSubmit } = renderQueueHook({ busy: true })
+      expect(hook.result.current.queuedPrompts).toMatchObject([{ text: 'alpha only', serverStatus: 'queued' }])
+      _resetSessionOwnerHintsForTests({ storage: true })
+      setSessionOwnerHint(SESSION_KEY, { ...owner, targetProfile: 'beta' })
+      hook.rerender({ busy: false })
+      expect(hook.result.current.queuedPrompts).toEqual([])
+      expect(hook.result.current.queueRecovery).toBeUndefined()
+      expect(onSubmit).not.toHaveBeenCalled()
+    } finally {
+      _resetSessionOwnerHintsForTests({ storage: true })
+    }
+  })
+
+  it('never sends, steers or interrupts for a local row from a different multiplex target', async () => {
+    const a = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+    try {
+      setSessionOwnerHint(SESSION_KEY, a)
+      const entry = enqueueQueuedPrompt(SESSION_KEY, { text: 'alpha only', attachments: [] })!
+      const onSteer = vi.fn(async () => true)
+      const { hook, onCancel, onSubmit } = renderQueueHook({ busy: true, onSteer })
+      const stale = hook.result.current
+      expect(stale.queuedPrompts).toEqual([entry])
+      _resetSessionOwnerHintsForTests({ storage: true })
+      setSessionOwnerHint(SESSION_KEY, { ...a, targetProfile: 'beta' })
+      await act(async () => {
+        expect(await stale.steerQueuedNow(entry.id)).toBe(false)
+        expect(await stale.sendQueuedNow(entry.id)).toBe(false)
+        expect(await stale.deliverQueuedNow(entry.id)).toBe(false)
+      })
+      hook.rerender({ busy: false })
+      expect(hook.result.current.queuedPrompts).toEqual([])
+      await act(async () => { expect(await hook.result.current.drainNextQueued()).toBe(false) })
+      expect(onCancel).not.toHaveBeenCalled()
+      expect(onSteer).not.toHaveBeenCalled()
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(getQueuedPrompts(SESSION_KEY)).toEqual([entry])
+      _resetSessionOwnerHintsForTests({ storage: true })
+      setSessionOwnerHint(SESSION_KEY, a)
+      hook.rerender({ busy: false })
+      await waitFor(() => expect(getQueuedPrompts(SESSION_KEY)).toEqual([]))
+      expect(onSubmit).toHaveBeenCalledExactlyOnceWith('alpha only', expect.objectContaining({ submission_id: entry.id }))
+    } finally {
+      _resetSessionOwnerHintsForTests({ storage: true })
+    }
+  })
+
   it('admits native Queue through submit and retains an uncertain draft without a local replay', async () => {
     $connection.set({ mode: 'local', wsUrl: 'ws://localhost/api/ws?native_dial=unminted' } as HermesConnection)
     const draftRef = { current: 'durable queue' }
@@ -185,6 +297,7 @@ describe('useComposerQueue park integration', () => {
 
       for (const [, options] of onSubmit.mock.calls) {
         expect(options).toMatchObject({ submission_id: entry.id })
+        expect(options).not.toHaveProperty('manualQueueSend')
       }
 
       await act(async () => {
@@ -196,6 +309,7 @@ describe('useComposerQueue park integration', () => {
       await act(async () => {
         await hook.result.current.sendQueuedNow(entry.id)
       })
+      expect(onSubmit.mock.lastCall?.[1]).toMatchObject({ manualQueueSend: true, submission_id: entry.id })
       expect(getQueuedPrompts(SESSION_KEY)).toEqual([])
     } finally {
       vi.useRealTimers()
@@ -223,6 +337,48 @@ describe('useComposerQueue park integration', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('does not submit when Stop arrives while waiting for the cross-window claim', async () => {
+    const gate = deferred()
+    const request = vi.fn((_key: string, run: () => Promise<unknown>) => gate.promise.then(run))
+    Object.defineProperty(window.navigator, 'locks', { configurable: true, value: { request } })
+    try {
+      enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'wait' })
+      const { onSubmit } = renderQueueHook()
+      expect(request).toHaveBeenCalledOnce()
+      await act(async () => {
+        parkQueuedPrompts(SESSION_KEY)
+        gate.resolve(true)
+        await gate.promise
+      })
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(1)
+    } finally {
+      delete (window.navigator as { locks?: unknown }).locks
+    }
+  })
+
+  it.each([false, true])('a delayed acknowledgement cannot undo a newer Stop (manual %s)', async manual => {
+    enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'first' })
+    enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'second' })
+    if (manual) { parkQueuedPrompts(SESSION_KEY) }
+    const gate = deferred()
+    const { hook, onSubmit } = renderQueueHook({ busy: !manual })
+    onSubmit.mockImplementationOnce(async () => (await gate.promise) === true)
+    await act(async () => {
+      if (manual) { void hook.result.current.drainNextQueued() }
+      else { hook.rerender({ busy: false }) }
+    })
+    expect(onSubmit).toHaveBeenCalledOnce()
+    await act(async () => {
+      parkQueuedPrompts(SESSION_KEY)
+      gate.resolve(true)
+      await gate.promise
+    })
+    expect(isQueueParked(SESSION_KEY)).toBe(true)
+    expect(onSubmit).toHaveBeenCalledOnce()
+    expect(getQueuedPrompts(SESSION_KEY).map(row => row.text)).toEqual(['second'])
   })
 
   it('auto-drains an unparked queue once idle', async () => {
@@ -473,7 +629,7 @@ describe('useComposerQueue park integration', () => {
     const target = getQueuedPrompts(SESSION_KEY).find(e => e.id !== first!.id)!
 
     act(() => {
-      hook.result.current.sendQueuedNow(target.id)
+      expect(hook.result.current.sendQueuedNow(target.id)).toBe(true)
     })
 
     // The interrupt fired and the park lifted — this interrupt exists to reach
@@ -602,6 +758,31 @@ describe('useComposerQueue park integration', () => {
       expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(0)
     })
 
+    it('does not interrupt a different owner while a same-id steer is pending', async () => {
+      const owner = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+      try {
+        setSessionOwnerHint(SESSION_KEY, owner)
+        const row = { id: 'shared', text: 'A', attachments: [] }
+        enqueueQueuedPrompt(SESSION_KEY, row)
+        const pending = deferred()
+        const onSteer = vi.fn(async () => (await pending.promise) === true)
+        const { hook, onCancel } = renderQueueHook({ busy: true, onSteer })
+        await act(async () => {
+          const delivery = hook.result.current.deliverQueuedNow(row.id)
+          expect(onSteer).toHaveBeenCalledOnce()
+          _resetSessionOwnerHintsForTests({ storage: true })
+          setSessionOwnerHint(SESSION_KEY, { ...owner, targetProfile: 'beta' })
+          enqueueQueuedPrompt(SESSION_KEY, { ...row, text: 'B' })
+          pending.resolve(false)
+          expect(await delivery).toBe(false)
+        })
+        expect(onCancel).not.toHaveBeenCalled()
+        expect(getQueuedPrompts(SESSION_KEY).map(e => e.text)).toEqual(['A', 'B'])
+      } finally {
+        _resetSessionOwnerHintsForTests({ storage: true })
+      }
+    })
+
     it('falls back to send-now (interrupt) when the live turn refuses the steer', async () => {
       const other = enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'older' })!
       const entry = enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'refused' })!
@@ -677,7 +858,7 @@ describe('useComposerQueue park integration', () => {
     expect(queued[0]?.text).toBe('look at @terminal:`zsh:23-58`')
     expect(queued[0]?.displayText).toBe('look at @terminal:`zsh:23-58`')
     expect(queued[0]?.text).not.toContain('selection A')
-    expect(getFrozenQueuedTransport(queued[0]!.id)).toContain('selection A')
+    expect(getFrozenQueuedTransport(queued[0]!)).toContain('selection A')
     expect(draftRef.current).toBe('')
 
     setComposerTerminalSelection('zsh:23-58', 'selection B from another tab')

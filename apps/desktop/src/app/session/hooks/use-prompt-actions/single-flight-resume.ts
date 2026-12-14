@@ -1,7 +1,11 @@
-import { ambientOwnerConnectionId, type ProfileScope } from '@/api/client'
+import { ambientOwnerConnectionId } from '@/api/client'
+import { normalizeProfileKey } from '@/store/profile'
+import { captureSessionControlScope, type SessionControlScope } from '@/store/session-control-scope'
+import type { SessionOwnerScope } from '@/store/session-request-router'
+import { knownOwnerForSession } from '@/store/session-states'
 
 /**
- * Single-flight guard for `session.resume`, keyed by backend connection + STORED id.
+ * Single-flight guard for `session.resume`, keyed by connection + backend profile + stored id.
  *
  * After sleep/wake or a reconnect, many independent surfaces discover the same
  * dead runtime at once — submit recovery, slash/rewind recovery, tile resumes,
@@ -10,22 +14,58 @@ import { ambientOwnerConnectionId, type ProfileScope } from '@/api/client'
  * the losers become orphans for the reaper (#91276 storm).
  *
  * Module-level so EVERY call site in the window shares one in-flight promise
- * per stored id, no matter which hook instance it lives in. All participating
+ * per owner and stored id, no matter which hook instance it lives in. All participating
  * callers resolve to a `session.resume`-shaped response (an object carrying
  * `session_id`); joiners receive whatever the winning call returns.
  *
- * The key is the CONNECTION, not the profile: a stored id is unique within one
- * backend's state.db but two registry backends can hold the same id, so their
- * flights must stay apart. Callers that pass no scope (submit/rewind recovery,
- * the route resolver) dial the ambient socket, as does a bare-profile owner, so
- * both fold onto the ambient connection and still coalesce with a scoped
- * foreground resume of the same runtime under any profile.
+ * Multiplexed connections serve several independent state databases. A route
+ * alias shares its target profile's flight. Two targets with the same stored
+ * id must never adopt one another's response. Capture before any request can
+ * yield, including the request that discovers a stale runtime.
  */
+export function captureResumeScope(storedId: string, owner?: SessionOwnerScope): SessionControlScope {
+  const scope = captureSessionControlScope(storedId, owner)
 
-function flightConnectionId(scope?: ProfileScope): string {
-  const explicit = scope && typeof scope === 'object' ? (scope.connectionId ?? '').trim() : ''
+  return { ...scope, connectionId: scope.connectionId ?? ambientOwnerConnectionId() ?? null }
+}
 
-  return explicit || ambientOwnerConnectionId() || ''
+function resumeKey(storedId: string, scope: SessionControlScope) {
+  return JSON.stringify([scope.connectionId, scope.profile, storedId])
+}
+
+/** Capture the source before the request that may discover a dead runtime.
+ * An ambient profile is only a fallback, not a proven owner. */
+export function captureResumeTarget(storedId: string, owner: SessionOwnerScope = knownOwnerForSession(storedId)) {
+  const scope = captureResumeScope(storedId, owner)
+
+  return { scope, profile: owner ? scope.profile : undefined }
+}
+
+/** Resolve a miss before consulting either cache. A REST probe can find a
+ * different profile or an exact registry route. A bare profile must keep
+ * the original source even if the active gateway moved during the probe. */
+export async function resolveResumeTarget(
+  storedId: string,
+  captured: ReturnType<typeof captureResumeTarget>,
+  lookup?: (storedId: string) => Promise<SessionOwnerScope>
+) {
+  if (captured.profile) {
+    return captured
+  }
+
+  // Lazy to avoid a module initialization cycle with the foreground resume path.
+  const resolveOwner = lookup ?? (await import('../use-session-actions/utils')).resolveSessionOwner
+  const owner = await resolveOwner(storedId)
+
+  if (!owner) {
+    return captured
+  }
+
+  const scope = typeof owner === 'string'
+    ? { ...captured.scope, profile: normalizeProfileKey(owner) }
+    : captureResumeScope(storedId, owner)
+
+  return { scope, profile: scope.profile }
 }
 
 interface SessionResumeFlight {
@@ -38,9 +78,9 @@ const _inFlightResumeByStoredSessionId = new Map<string, SessionResumeFlight>()
 export function singleFlightSessionResume<T>(
   storedSessionId: string,
   run: () => Promise<T>,
-  options?: { requiresMessages?: boolean; scope?: ProfileScope }
+  options?: { requiresMessages?: boolean; scope?: SessionOwnerScope; controlScope?: SessionControlScope }
 ): Promise<T> {
-  const flightKey = JSON.stringify([flightConnectionId(options?.scope), storedSessionId])
+  const flightKey = resumeKey(storedSessionId, options?.controlScope ?? captureResumeScope(storedSessionId, options?.scope))
   const existing = _inFlightResumeByStoredSessionId.get(flightKey)
 
   if (existing && (!options?.requiresMessages || existing.includesMessages)) {
@@ -86,9 +126,13 @@ export function singleFlightSessionResume<T>(
  */
 const _recoveredRuntimeByStoredSessionId = new Map<string, string>()
 
-export function registerRecoveredRuntime(storedSessionId: string, runtimeId: string): void {
+export function registerRecoveredRuntime(
+  storedSessionId: string,
+  runtimeId: string,
+  scope = captureResumeScope(storedSessionId)
+): void {
   if (storedSessionId && runtimeId) {
-    _recoveredRuntimeByStoredSessionId.set(storedSessionId, runtimeId)
+    _recoveredRuntimeByStoredSessionId.set(resumeKey(storedSessionId, scope), runtimeId)
   }
 }
 
@@ -98,14 +142,19 @@ export function registerRecoveredRuntime(storedSessionId: string, runtimeId: str
  * bounded retry, never a loop. `deadRuntimeId` skips (and drops) the entry
  * when the caller already knows that exact runtime is dead.
  */
-export function takeRecoveredRuntime(storedSessionId: string, deadRuntimeId?: null | string): string | undefined {
-  const cached = _recoveredRuntimeByStoredSessionId.get(storedSessionId)
+export function takeRecoveredRuntime(
+  storedSessionId: string,
+  deadRuntimeId?: null | string,
+  scope = captureResumeScope(storedSessionId)
+): string | undefined {
+  const key = resumeKey(storedSessionId, scope)
+  const cached = _recoveredRuntimeByStoredSessionId.get(key)
 
   if (cached === undefined) {
     return undefined
   }
 
-  _recoveredRuntimeByStoredSessionId.delete(storedSessionId)
+  _recoveredRuntimeByStoredSessionId.delete(key)
 
   return deadRuntimeId && cached === deadRuntimeId ? undefined : cached
 }

@@ -1,6 +1,6 @@
 {
   "schema_version": "cloudseed-hermes-publication.v1",
-  "release_id": "hermes-20261212-750c82d",
+  "release_id": "hermes-20261214-750c82d",
   "official_repository": "NousResearch/hermes-agent",
   "official_branch": "main",
   "official_revision": "750c82d8c6ea29fe0d431cd71d4baef86692eb64",
@@ -10,7 +10,9 @@
   "desktop_install_mode": "managed-publication",
   "desktop_self_update_allowed": true,
   "overlay_transition": {
-    "added": [],
+    "added": [
+      "responsive-chat"
+    ],
     "retained": [
       "bundled-advanced-delegation",
       "codex-ephemeral-context",

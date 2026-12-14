@@ -86,6 +86,14 @@ class _RootCache:
             self._neg.clear()
             self._inflight.clear()
 
+    def needs_probe(self, paths: set[str]) -> list[str]:
+        """Skip thread startup for both known checkouts and recent misses."""
+        with self._lock:
+            now = time.monotonic()
+            return [path for path in paths
+                    if (path not in self._roots and self._neg.get(path, 0) <= now)
+                    or (path in self._roots and f"common:{path}" not in self._roots)]
+
     def resolve(self, key: str, probe) -> str:
         while True:
             with self._lock:
@@ -163,7 +171,7 @@ def resolve(cwd: str) -> dict | None:
 def warm_roots(cwds: Iterable[str], max_workers: int = _WARM_WORKERS) -> None:
     """Pre-resolve many cwds' roots in parallel (bounded) so a cold first paint
     doesn't serialize one git spawn per session cwd; results land in the cache."""
-    pending = sorted({(cwd or "").strip() for cwd in cwds} - {""})
+    pending = sorted(_cache.needs_probe({(cwd or "").strip() for cwd in cwds} - {""}))
     if len(pending) == 1:
         resolve(pending[0])
     elif pending:

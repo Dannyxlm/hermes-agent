@@ -10,10 +10,13 @@ import type { SessionInfo } from '@/hermes'
 import { SidebarSessionsSection } from './sessions-section'
 
 vi.mock('./session-row', () => ({
-  SidebarSessionRow: ({ onArchive, session }: { onArchive: () => void; session: SessionInfo }) => (
-    <button onClick={onArchive} type="button">
-      {`archive-verb-${session.id}`}
-    </button>
+  SidebarSessionRow: ({ onArchive, onToggleUnread, session }: {
+    onArchive: () => void; onToggleUnread: () => void; session: SessionInfo
+  }) => (
+    <>
+      <button onClick={onArchive} type="button">{`archive-verb-${session.id}`}</button>
+      <button onClick={onToggleUnread} type="button">{`toggle-${session.connection_id}`}</button>
+    </>
   )
 }))
 
@@ -53,6 +56,30 @@ const searchHit = {
 } as SessionInfo
 
 describe('SidebarSessionsSection archive verb', () => {
+  it('passes the clicked gateway row to an unread toggle', () => {
+    const toggle = vi.fn()
+    const noop = vi.fn()
+    const row = { ...searchHit, connection_id: 'only-this-host', profile: 'work', archived: false }
+    render(
+      <SidebarSessionsSection
+        activeSessionId={null}
+        emptyState={null}
+        label="Chats"
+        onArchiveSession={noop}
+        onDeleteSession={noop}
+        onResumeSession={noop}
+        onToggle={noop}
+        onTogglePin={noop}
+        onToggleUnread={toggle}
+        open
+        pinned={false}
+        sessions={[row]}
+      />
+    )
+    fireEvent.click(screen.getByText('toggle-only-this-host'))
+    expect(toggle).toHaveBeenCalledWith(row.id, row)
+  })
+
   it('hands the clicked row, with its archived flag, to the archive handler', () => {
     const onArchiveSession = vi.fn()
     const noop = vi.fn()

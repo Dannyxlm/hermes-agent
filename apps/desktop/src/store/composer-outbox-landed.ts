@@ -3,6 +3,7 @@ import type { SessionMessage } from '@/types/hermes'
 
 import { listedSubmissions } from './admitted-submissions'
 import { isFreshDraftScope } from './composer'
+import { draftAddress } from './composer-draft-owner'
 
 // A window can close after the backend admitted a send but before the submit ack came back. Its
 // outbox entry then outlives a send that DID land: re-offering it as the draft would show the words
@@ -41,8 +42,14 @@ const predates = (message: SessionMessage, sentAt: number) =>
  *  failed read, a scope that is not a stored session yet, or an exhausted search answers false: the
  *  entry is then re-offered as the draft, so an unknown outcome can show the words twice but never
  *  lose them. */
-export async function sendLanded(scope: string, submissionId: string, sentAt?: number): Promise<boolean> {
-  if (!scope || isFreshDraftScope(scope)) {
+export async function sendLanded(
+  scope: string,
+  submissionId: string,
+  sentAt?: number,
+  current: () => boolean = () => true
+): Promise<boolean> {
+  const address = draftAddress(scope)
+  if (!scope || !address || isFreshDraftScope(address.sessionId) || !current()) {
     return false
   }
 
@@ -52,12 +59,21 @@ export async function sendLanded(scope: string, submissionId: string, sentAt?: n
 
   try {
     for (let page = 0; page < MAX_PAGES; page += 1) {
-      const { messages, pagination } = await getSessionMessages(
-        scope,
-        undefined,
+      if (!current()) {
+        return false
+      }
+
+      const { messages, pagination, profile, session_id } = await getSessionMessages(
+        address.sessionId,
+        address.owner,
         { includeCompacted: true, limit: PAGE, offset: page * PAGE, order: 'latest' },
         { passive: true }
       )
+
+      if ((profile && address.owner?.connectionId && profile !== address.owner.profile) ||
+          (session_id && session_id !== address.sessionId)) {
+        return false
+      }
 
       if (messages.some(message => message.role === 'user' && submissionOf(message) === submissionId)) {
         return true

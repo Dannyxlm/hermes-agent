@@ -64,15 +64,18 @@ export function useSystemResourcesStatusbarItem(): StatusbarItem {
     }
 
     let cancelled = false
+    let inFlight = false
     let timer: number | null = null
 
     const poll = async () => {
       // Hidden window = nobody watching; resume on visibilitychange instead of
       // burning a backend spawn per 5s tick in the background (#120262).
-      if (typeof document !== 'undefined' && document.hidden) {
+      // Restoring a window during the read must not start a second timer chain.
+      if (inFlight || (typeof document !== 'undefined' && document.hidden)) {
         return
       }
 
+      inFlight = true
       try {
         const next = await getLocalHardware()
 
@@ -83,6 +86,8 @@ export function useSystemResourcesStatusbarItem(): StatusbarItem {
         if (!cancelled) {
           setHardware(null)
         }
+      } finally {
+        inFlight = false
       }
 
       if (!cancelled) {

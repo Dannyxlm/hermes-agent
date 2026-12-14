@@ -131,7 +131,7 @@ def test_busy_lead_waits_then_owner_idle_prompts_delivery(home, owner, settlemen
         else:
             # Worker RPC commits before wake_after_worker; exercise that exact idle callback.
             from gateway.session_results import retain_result
-            retain_result(settlement.db, epoch=settlement.epoch, row=lead,
+            retain_result(settlement.persistence, epoch=settlement.epoch, row=lead,
                           result={'result': {'final_response': 'idle'}})
             monkeypatch.setattr(settlement, '_schedule', lambda ref: None)
             settlement.wake_after_worker('parent')
@@ -143,9 +143,11 @@ def test_disabled_hint_recovers_periodically_and_restart_keeps_pending(home, own
     row = claimed(settlement, 'child')
     owner.update_outcome = None
     monkeypatch.setattr(wake, 'hint', lambda *args, **kwargs: None)
-    with running(home, monkeypatch, interval=0.05) as (_, passed, _):
+    from tests.waiting import wait_until
+    with running(home, monkeypatch, interval=0.05):
         complete(settlement, row)
-        assert passed.wait(3)
+        # A periodic pass may have finished before the commit. Wait for the actual notice.
+        wait_until(owner.submits, timeout=3, what="periodic thread update")
         assert len(owner.submits()) == 1
         assert not ts.delivered(home, row['admission_id'], 'done')
     from tests.tools.test_thread_tool import settle
@@ -312,6 +314,228 @@ def idle_leads(authority, count=10, prefix='idle'):
         authority.db.create_session(sid, 'tui')
         thread(authority.db, sid + '-child', launcher=sid)
     return ids
+
+
+def test_periodic_discovery_opens_each_store_once_and_isolates_same_named_leads(home, monkeypatch):
+    """Two served profiles, same lead IDs, and a third store holding their children."""
+    from collections import Counter
+    from hermes_cli.sqlite_safe_read import has_live_connection
+
+    homes = {'default': home, 'iris': home / 'profiles' / 'iris', 'child': home / 'profiles' / 'child'}
+    homes['child'].mkdir()
+    monkeypatch.setattr(ts, 'homes', lambda: homes)
+    with _db(homes['child']) as db:
+        for profile in ('default', 'iris'):
+            with _db(homes[profile]) as parent:
+                for lead in ('shared', profile):
+                    parent.create_session(lead, 'tui', user_id=DANNY)
+                    sid = f'{profile}-{lead}'
+                    db.create_session(sid, 'tui', user_id=DANNY)
+                    db.record_launch(launch_id=f'thread:{sid}', kind='lane', launcher_profile=profile,
+                                     launcher_session_id=lead, child_profile='child')
+                    db.bind_launch(f'thread:{sid}', child_session_id=sid)
+
+    opens, discoveries, visited = Counter(), Counter(), []
+    original, deliver = ts.reader, wake.deliver
+
+    @contextlib.contextmanager
+    def observe(path):
+        def statement(sql):
+            if 'WITH RECURSIVE' in sql.upper() and 'work_launches' in sql:
+                discoveries[path] += 1
+
+        with original(path) as conn:
+            opens[path] += 1
+            conn.set_trace_callback(statement)
+            yield conn
+            assert not conn.in_transaction
+
+    def visit(path, profile, lead, **kwargs):
+        visited.append((path, profile, lead))
+        return deliver(path, profile, lead, **kwargs)
+
+    monkeypatch.setattr(ts, 'reader', observe)
+    monkeypatch.setattr(wake, 'deliver', visit)
+    sweeper = wake.Sweeper(lambda: [home, homes['iris']])
+    assert sweeper.sweep() == 0 and not sweeper._retry
+    assert visited == [(homes[profile], profile, lead) for profile in ('default', 'iris')
+                       for lead in (profile, 'shared')]
+    assert opens == Counter(homes.values())
+    assert discoveries == Counter(homes.values())
+    assert all(not has_live_connection(path / 'state.db') for path in homes.values())
+
+
+def test_running_sibling_title_survives_same_id_in_another_profile(home, owner):
+    from tests.tools.test_thread_tool import admit
+
+    with _db(home) as db:
+        thread(db, 'same')
+        admit(db, 'same', 'finished', 'terminal', 'completed', reply='finished here')
+    with _db(home / 'profiles' / 'iris') as db:
+        db.create_session('same', 'tui', user_id=DANNY)
+        db.record_launch(launch_id='thread:peer', kind='lane', launcher_profile='default',
+                         launcher_session_id='parent', child_profile='iris', title='Iris sibling')
+        db.bind_launch('thread:peer', child_session_id='same')
+        admit(db, 'same', 'busy', 'started')
+    assert wake.Sweeper(lambda: [home]).sweep() == 1
+    (update,) = owner.submits()
+    assert 'finished here' in update['text'] and 'Still working: Iris sibling.' in update['text']
+
+
+def test_missing_child_profile_never_borrows_the_launchers_same_named_chat(home, monkeypatch):
+    from tests.tools.test_thread_tool import admit
+
+    with _db(home) as db:
+        thread(db, 'child')
+        admit(db, 'child', 'local-result', 'terminal', 'completed', reply='local result')
+    monkeypatch.setattr(ts, 'homes', lambda: {'default': home})
+    stale = [{'child_profile': 'retired', 'child_session_id': 'child'}]
+    assert ts.wake_state(home, 'default', ['parent'], launch_rows=stale) == ([], 0)
+
+
+def test_periodic_pass_skips_removed_lead_home_instead_of_assuming_default(home, monkeypatch):
+    from tests.tools.test_thread_tool import admit
+
+    retired = home / 'profiles' / 'retired'
+    retired.mkdir()
+    with _db(retired) as db:
+        db.create_session('parent', 'tui', user_id=DANNY)
+    with _db(home) as db:
+        thread(db, 'child')
+        admit(db, 'child', 'local-result', 'terminal', 'completed', reply='default only')
+    attempts = []
+    monkeypatch.setattr(ts, 'homes', lambda: {'default': home})
+    monkeypatch.setattr(wake, '_submit', lambda *args: attempts.append(args[0]) or True)
+    assert wake.Sweeper(lambda: [retired]).sweep() == 0
+    assert attempts == []
+    assert not ts._marker_dir(retired).exists()
+
+
+@pytest.mark.parametrize('targeted', [False, True])
+@pytest.mark.parametrize('change', ['lease', 'unserved'])
+def test_lost_ownership_during_child_read_defers_claim(home, owner, monkeypatch, targeted, change):
+    from tests.tools.test_thread_tool import admit
+
+    with _db(home) as db:
+        thread(db, 'child')
+        admit(db, 'child', 'finished', 'terminal', 'completed', reply='ready')
+    original = ts.wake_state
+    served = [home]
+
+    def race(*args, **kwargs):
+        state = original(*args, **kwargs)
+        if state[0]:
+            monkeypatch.setattr(ts, 'wake_state', original)
+            if change == 'unserved':
+                served.clear()
+            else:
+                with _db(home) as writer:
+                    writer._write_sql('INSERT INTO session_turn_leases VALUES (?,?,?,?)',
+                                      ('parent', 'new-turn', time.time(), time.time() + 60))
+        return state
+
+    monkeypatch.setattr(ts, 'wake_state', race)
+    sweeper = wake.Sweeper(lambda: served)
+    if targeted:
+        wake.hint(str(home), 'child')
+        assert sweeper.targeted() == 0
+    else:
+        assert sweeper.sweep() == 0
+    assert not sweeper._retry and owner.submits() == []
+    assert not list(ts._marker_dir(home).glob('*.claim'))
+    if change == 'unserved':
+        served.append(home)
+    else:
+        with _db(home) as db:
+            db._write_sql('DELETE FROM session_turn_leases WHERE conversation_id=?', ('parent',))
+    assert sweeper.sweep() == 1
+    assert sweeper.sweep() == 0
+    assert len(owner.submits()) == 1 and ts.delivered(home, 'finished', 'done')
+
+
+@pytest.mark.platforms('posix')
+def test_replacing_profile_store_after_discovery_cannot_submit_old_results(home, owner, monkeypatch, tmp_path):
+    """POSIX allows directory replacement while a reader still holds the old file."""
+    from tests.tools.test_thread_tool import admit
+
+    with _db(home) as db:
+        thread(db, 'child')
+        admit(db, 'child', 'finished', 'terminal', 'completed', reply='old result')
+    spare = tmp_path / 'new'
+    spare.mkdir()
+    with _db(spare) as db:
+        db.create_session('parent', 'tui', user_id=DANNY)
+    deliver = wake.deliver
+    invoked = []
+
+    def replace(*args, **kwargs):
+        home.rename(tmp_path / 'original')
+        spare.rename(home)
+        invoked.append(True)
+        return deliver(*args, **kwargs)
+
+    monkeypatch.setattr(wake, 'deliver', replace)
+    sweeper = wake.Sweeper(lambda: [home])
+    assert sweeper.sweep() == 0 and invoked
+    assert not sweeper._retry and owner.submits() == []
+    assert not ts._marker_dir(home).exists()
+
+
+@pytest.mark.platforms('posix')
+@pytest.mark.parametrize('targeted', [False, True])
+@pytest.mark.parametrize('after', ['launch', 'close'])
+def test_replaced_store_never_pairs_old_launch_and_new_result(home, owner, monkeypatch, tmp_path, targeted, after):
+    """A profile restore can keep every name and id while changing who launched the child."""
+    from tests.tools.test_thread_tool import admit
+
+    spare = tmp_path / 'new'
+    spare.mkdir()
+    with _db(home) as db:
+        thread(db, 'child')
+        admit(db, 'child', 'old', 'terminal', 'completed', reply='old answer')
+    with _db(spare) as db:
+        for sid in ('parent', 'other'):
+            db.create_session(sid, 'tui', user_id=DANNY)
+        thread(db, 'child', launcher='other')
+        admit(db, 'child', 'new', 'terminal', 'completed', reply='new answer')
+    monkeypatch.setattr(ts, 'homes', lambda: {'default': home})
+    original, read = ts.wake_state, ts.reader
+    closing = False
+
+    def swap():
+        home.rename(tmp_path / 'original')
+        spare.rename(home)
+
+    def race(*args, **kwargs):
+        nonlocal closing
+        monkeypatch.setattr(ts, 'wake_state', original)
+        if after == 'launch':
+            swap()
+        state = original(*args, **kwargs)
+        closing = after == 'close'
+        return state
+
+    @contextlib.contextmanager
+    def reader(path):
+        with read(path) as conn:
+            yield conn
+        if closing and spare.exists():
+            swap()
+
+    monkeypatch.setattr(ts, 'reader', reader)
+    monkeypatch.setattr(ts, 'wake_state', race)
+    sweeper = wake.Sweeper(lambda: [home])
+    if targeted:
+        wake.hint(str(home), 'parent')
+        assert sweeper.targeted() == 0
+    else:
+        assert sweeper.sweep() == 0
+    assert not spare.exists() and not sweeper._retry
+    assert not owner.submits() and not ts._marker_dir(home).exists()
+    assert sweeper.sweep() == 1
+    (update,) = owner.submits()
+    assert update['session_id'] == 'other' and 'new answer' in update['text']
+    assert 'old answer' not in update['text']
 
 
 def test_targeted_completion_skips_full_rescan(home, owner, settlement, monkeypatch):

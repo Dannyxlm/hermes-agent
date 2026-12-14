@@ -65,7 +65,7 @@ def _run_scripted(store, *, idle: list[bool], woken: list[bool], maintain=None) 
         runtime._idle_tick = next(passes)
 
     runtime._run_cycle = scripted_cycle
-    wake = runtime._wake = _ScriptedWake(runtime, woken)
+    wake = runtime._supervisor_wake = _ScriptedWake(runtime, woken)
     runtime._worker_loop()
     return wake.waits
 
@@ -88,7 +88,7 @@ def test_a_wakeup_ends_the_idle_backoff_on_the_real_supervisor(store):
     runtime = HostedRoomRuntime(
         store=store, placement="profile", rooms=list, rpc=_IdleRPC(), turn_lock=_idle_turn_lock,
         poll_interval_seconds=1.0, idle_poll_backoff_max_seconds=4.0)
-    wake = runtime._wake = _ScriptedWake(runtime, [False, False, True, False, False])
+    wake = runtime._supervisor_wake = _ScriptedWake(runtime, [False, False, True, False, False])
     runtime.start()
     wait_until(lambda: not runtime._thread.is_alive(), timeout=10, what="the supervisor exited")
     assert wake.waits == [1.0, 2.0, 4.0, 1.0, 2.0]

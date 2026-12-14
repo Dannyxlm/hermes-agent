@@ -55,6 +55,7 @@ beforeEach(() => {
   resetSidebarBatchCapability()
   vi.mocked(client.ambientOwnerConnectionId).mockReturnValue('prometheus')
   vi.mocked(client.capabilityScoped).mockImplementation(scope => {
+    if (typeof scope === 'string' && scope.trim()) {return { profile: scope.trim() }}
     if (typeof scope !== 'object' || !scope) {return {}}
 
     return {
@@ -64,11 +65,6 @@ beforeEach(() => {
   })
   vi.mocked(client.getApiRequestConnection).mockReturnValue('prometheus')
   vi.mocked(client.getApiRequestProfile).mockReturnValue(null)
-  // Session writes scope through the same helper as reads: a named owner is
-  // its own scope, an unnamed one is the ambient (empty) scope.
-  vi.mocked(client.capabilityScoped).mockImplementation(scope =>
-    typeof scope === 'string' && scope.trim() ? { profile: scope.trim() } : {}
-  )
 })
 
 describe('immutable list source ownership', () => {

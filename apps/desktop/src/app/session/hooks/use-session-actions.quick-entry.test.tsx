@@ -11,7 +11,7 @@ import {
   setNativeNotifyKind
 } from '@/store/native-notifications'
 import { __resetNativeNotifyBaselineForTests } from '@/store/notify-baseline'
-import { $newChatProfile, $newChatRoute } from '@/store/profile'
+import { $activeGatewayProfile, $newChatProfile, $newChatRoute } from '@/store/profile'
 import { $projectScope, ALL_PROJECTS } from '@/store/project-scope'
 import { $projectTree } from '@/store/projects'
 import { $currentCwdExplicit, applyConfiguredDefaultProjectDir, setSessions } from '@/store/session'
@@ -35,7 +35,9 @@ vi.mock('@/hermes', async importOriginal => ({
 vi.mock('@/store/profile', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   ensureGatewayAgent: vi.fn().mockResolvedValue(undefined),
-  ensureGatewayProfile: vi.fn().mockResolvedValue(undefined)
+  ensureGatewayProfile: vi.fn(async (profile?: null | string) => {
+    if (profile) {$activeGatewayProfile.set(profile)}
+  })
 }))
 
 vi.mock('@/store/gateway', async importOriginal => {
@@ -98,6 +100,7 @@ describe('Quick Entry gateway compatibility', () => {
   afterEach(() => {
     cleanup()
     applyConfiguredDefaultProjectDir(null)
+    $activeGatewayProfile.set('default')
     $newChatProfile.set(null)
     $newChatRoute.set(null)
     $projectScope.set(ALL_PROJECTS)

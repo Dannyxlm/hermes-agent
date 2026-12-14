@@ -100,6 +100,66 @@ def reader(home: Path):
         conn.close()
 
 
+class WakeReaders:
+    """Borrow tracked, read-only handles on one sweep thread. Never pool a transaction.
+
+    The next SELECT must see intervening commits. Release the batch on replacement,
+    on a failed read, before entering owner RPCs and at the end of this sweep.
+    """
+
+    def __init__(self):
+        self.homes = homes()
+        self._stack = contextlib.ExitStack()
+        self._stores = {}
+        # A launch may outlive the connection that read it, including across close().
+        self._identities = {}
+
+    def close(self):
+        self._stores.clear()
+        self._stack.close()
+
+    def release_for_delivery(self) -> bool:
+        """Give back all probes before a claim or RPC. Defer on replacement."""
+        self.close()
+        try:
+            return self.homes == homes() and all(
+                os.path.samestat(identity, (home / "state.db").stat())
+                for home, identity in self._identities.items())
+        except FileNotFoundError:
+            return False
+
+    @contextlib.contextmanager
+    def read(self, home: Path):
+        path = home / "state.db"
+        try:
+            current = path.stat()
+        except FileNotFoundError:
+            if home in self._stores:
+                self.close()
+            yield None
+            return
+        if not os.path.samestat(self._identities.setdefault(home, current), current):
+            self.close()
+            yield None  # never join one store's launch to another's result
+            return
+        conn = self._stores.get(home)
+        if conn is not None and conn.in_transaction:
+            self.close()
+            conn = None
+        if conn is None:
+            conn = self._stack.enter_context(reader(home))
+            if conn is not None:
+                if not os.path.samestat(current, path.stat()):
+                    self.close()
+                    raise sqlite3.OperationalError("thread store replaced during open")
+                self._stores[home] = conn
+        try:
+            yield conn
+        except sqlite3.Error:
+            self.close()
+            raise
+
+
 def _marks(ids) -> str:
     return ",".join("?" * len(ids))
 
@@ -127,11 +187,13 @@ def launches(conn, launcher_profile: str, launcher_ids, since: float = 0) -> lis
         raise
 
 
-def threads_of(launcher_profile: str, launcher_ids, since: float = 0) -> list[dict]:
+def threads_of(launcher_profile: str, launcher_ids, since: float = 0, *, readers: WakeReaders | None = None) -> list[dict]:
     """Every thread these sessions opened (since a time), across all profiles (each store holds its own children)."""
     found = []
-    for profile, home in homes().items():
-        with reader(home) as conn:
+    locations = readers.homes if readers else homes()
+    read = readers.read if readers else reader
+    for profile, home in locations.items():
+        with read(home) as conn:
             if conn is not None:
                 found += [row for row in launches(conn, launcher_profile, launcher_ids, since)
                           if row["child_profile"] == profile]
@@ -286,16 +348,24 @@ def prune_markers(home: Path, now: float | None = None) -> None:
 
 
 def wake_state(launcher_home: Path, launcher_profile: str, launcher_ids, now: float | None = None,
-               launch_rows: list[dict] | None = None):
+               launch_rows: list[dict] | None = None, *, readers: WakeReaders | None = None):
     """The wake's whole read: (results to hand back, how many tool-sent turns are still queued or running)."""
     now = time.time() if now is None else now
     out, working = [], 0
     by_profile = {}
-    rows_src = threads_of(launcher_profile, launcher_ids, since=now - WAKE_LAUNCH_WINDOW_S) if launch_rows is None else launch_rows
+    rows_src = threads_of(launcher_profile, launcher_ids, since=now - WAKE_LAUNCH_WINDOW_S,
+                          readers=readers) if launch_rows is None else launch_rows
     for row in rows_src:
         by_profile.setdefault(row["child_profile"], []).append(row)
+    children = readers.homes if readers else homes()
+    read = readers.read if readers else reader
     for profile, rows in by_profile.items():
-        with reader(homes().get(profile, launcher_home)) as conn:
+        # A profile may disappear between launch lookup and delivery. Never
+        # read a same-named local chat in place of the missing child.
+        home = children.get(profile)
+        if home is None:
+            continue
+        with read(home) as conn:
             if conn is None:
                 continue
             for launch in rows:

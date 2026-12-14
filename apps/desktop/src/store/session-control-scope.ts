@@ -27,12 +27,14 @@ export function sessionControlScopeForEvent(event: GatewayEvent): SessionControl
 export const sessionControlOwnerKey = (scope: SessionControlScope): string => JSON.stringify([scope.connectionId, scope.profile])
 
 /** Resolve tip/root only among rows belonging to this route, never a same-id foreign twin. */
-export function sessionControlKey(storedId: string, scope = captureSessionControlScope(storedId)): string {
+export function sessionControlLineage(storedId: string, scope: SessionControlScope): string {
   const rows = $sessions.get().filter(row =>
     (!row.connection_id || row.connection_id === scope.connectionId) &&
     (!row.profile || normalizeProfileKey(row.profile) === scope.profile))
 
-  const lineage = resolveComposerSessionKey(storedId, rows) ?? storedId
+  return resolveComposerSessionKey(storedId, rows) ?? storedId
+}
 
-  return JSON.stringify([scope.connectionId, scope.profile, lineage])
+export function sessionControlKey(storedId: string, scope = captureSessionControlScope(storedId)): string {
+  return JSON.stringify([scope.connectionId, scope.profile, sessionControlLineage(storedId, scope)])
 }

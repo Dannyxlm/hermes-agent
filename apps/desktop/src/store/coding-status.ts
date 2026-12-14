@@ -268,10 +268,17 @@ interface RepoStatusRefreshRequest {
 // pile-up.
 const seqByCwd = new Map<string, number>()
 const pendingByCwd = new Map<string, RepoStatusRefreshRequest>()
+// A later automatic refresh can supersede an explicit read in the same drain.
+// Honor that caller even if the rail disappears before dispatch.
+const explicitCwds = new Set<string>()
 let repoStatusRefreshInFlight: Promise<void> | null = null
 let repoStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null
 const scheduledCwds = new Set<string>()
 let scheduledAllTargets = false
+
+const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+const needsAutomaticRefresh = (target: string) =>
+  !isHidden() && (registeredCwds.has(target) || target === normalizeCwd($currentCwd.get()))
 
 // A result only lands while it is still the newest request for ITS cwd. The
 // debounce below deliberately delays the next probe; without this live check,
@@ -307,6 +314,11 @@ async function loadWorktrees(target: string, seq: number): Promise<void> {
  * rather than showing stale data.
  */
 async function runRepoStatusRefresh({ probe, seq, target }: RepoStatusRefreshRequest): Promise<void> {
+  // A slow preceding status can outlive both a tile and the visible tab.
+  if (!explicitCwds.has(target) && !needsAutomaticRefresh(target)) {
+    return
+  }
+
   try {
     const status = await probe(target)
 
@@ -319,10 +331,10 @@ async function runRepoStatusRefresh({ probe, seq, target }: RepoStatusRefreshReq
     setRepoStatusEntry(target, status)
 
     // Worktrees only matter inside a repo; clear them otherwise.
-    if (status) {
-      void loadWorktrees(target, seq)
-    } else {
+    if (!status) {
       setRepoWorktreesEntry(target, EMPTY_WORKTREES)
+    } else if (explicitCwds.has(target) || needsAutomaticRefresh(target)) {
+      void loadWorktrees(target, seq)
     }
   } catch {
     if (isCurrentSeq(target, seq)) {
@@ -338,6 +350,10 @@ async function drainRepoStatusRefreshes(): Promise<void> {
 
     pendingByCwd.delete(target)
     await runRepoStatusRefresh(request)
+
+    if (!pendingByCwd.has(target)) {
+      explicitCwds.delete(target)
+    }
   }
 
   // This reset is synchronous with the final empty-queue check. A refresh
@@ -348,6 +364,10 @@ async function drainRepoStatusRefreshes(): Promise<void> {
 }
 
 export function refreshRepoStatus(cwd?: null | string): Promise<void> {
+  return enqueueRepoStatus(cwd, true)
+}
+
+function enqueueRepoStatus(cwd: null | string | undefined, explicit: boolean): Promise<void> {
   const target = normalizeCwd(cwd ?? $currentCwd.get())
   const probe = desktopGit()?.repoStatus
 
@@ -356,6 +376,7 @@ export function refreshRepoStatus(cwd?: null | string): Promise<void> {
     // every entry so no rail shows stale local status, and invalidate any
     // in-flight probe results.
     pendingByCwd.clear()
+    explicitCwds.clear()
     seqByCwd.clear()
     $repoStatusByCwd.set({})
     $repoWorktreesByCwd.set({})
@@ -371,6 +392,10 @@ export function refreshRepoStatus(cwd?: null | string): Promise<void> {
   }
 
   const seq = (seqByCwd.get(target) ?? 0) + 1
+
+  if (explicit) {
+    explicitCwds.add(target)
+  }
 
   seqByCwd.set(target, seq)
   pendingByCwd.set(target, { probe, seq, target })
@@ -417,6 +442,11 @@ export async function refreshAllRepoStatuses(): Promise<void> {
 // on-screen worktree (turn settle, window focus — the tree may have changed
 // under any of them).
 function scheduleRepoStatusRefresh(cwd?: null | string): void {
+  // A single visibility return will recompute the complete live set.
+  if (isHidden()) {
+    return
+  }
+
   if (cwd === undefined) {
     scheduledAllTargets = true
   } else {
@@ -445,7 +475,9 @@ function scheduleRepoStatusRefresh(cwd?: null | string): void {
     scheduledAllTargets = false
 
     for (const target of targets) {
-      void refreshRepoStatus(target)
+      if (needsAutomaticRefresh(target)) {
+        void enqueueRepoStatus(target, false)
+      }
     }
   }, REPO_STATUS_REFRESH_DEBOUNCE_MS)
 }
@@ -494,6 +526,10 @@ if (typeof window !== 'undefined') {
   window.addEventListener('focus', () => scheduleRepoStatusRefresh())
 }
 
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => scheduleRepoStatusRefresh())
+}
+
 /** Test-only: drop in-flight / pending / registered state so cases don't leak. */
 export function _resetCodingStatusForTests(): void {
   if (repoStatusRefreshTimer) {
@@ -504,6 +540,7 @@ export function _resetCodingStatusForTests(): void {
   scheduledCwds.clear()
   scheduledAllTargets = false
   pendingByCwd.clear()
+  explicitCwds.clear()
   seqByCwd.clear()
   registeredCwds.clear()
   repoStatusRefreshInFlight = null

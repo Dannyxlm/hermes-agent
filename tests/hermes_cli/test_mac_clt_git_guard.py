@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,21 @@ def _link_bash(bin_dir: Path) -> None:
     target = bin_dir / "bash"
     if not target.exists():
         target.symlink_to(bash)
+
+
+def _git_for_fake_clt() -> str | None:
+    """Resolve the backing tool before a fake DEVELOPER_DIR redirects Apple's git shim."""
+    git = shutil.which("git")
+    if sys.platform != "darwin" or not git or os.path.realpath(git) != git_resolver.APPLE_GIT_STUB:
+        return git
+    proc = subprocess.run(
+        ["/usr/bin/xcode-select", "-p"],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False, timeout=2,
+    )
+    if proc.returncode or not proc.stdout.strip():
+        return None
+    backing = Path(proc.stdout.strip()) / "usr" / "bin" / "git"
+    return str(backing) if backing.is_file() and os.access(backing, os.X_OK) else None
 
 
 def _init_repo(repo: Path, branch: str = "feature/clt-guard") -> Path:
@@ -498,7 +514,7 @@ def test_working_apple_git_returns_branch_and_ordered_safe_directories(tmp_path,
     from hermes_cli import doctor_tools
     from tui_gateway import git_probe
 
-    real_git = shutil.which("git")
+    real_git = _git_for_fake_clt()
     assert real_git is not None
     repo = _init_repo(tmp_path / "repo", branch="feature/apple-clt-ok")
     system_cfg, global_cfg = _make_safe_directory_configs(tmp_path)
@@ -551,7 +567,7 @@ def test_custom_homebrew_git_with_clt_absent_works_normally(tmp_path, monkeypatc
     from hermes_cli import doctor_tools
     from tui_gateway import git_probe
 
-    real_git = shutil.which("git")
+    real_git = _git_for_fake_clt()
     assert real_git is not None
     repo = _init_repo(tmp_path / "repo", branch="feature/homebrew-git")
     system_cfg, global_cfg = _make_safe_directory_configs(tmp_path)
@@ -706,18 +722,9 @@ def test_macos_native_custom_git_works_with_absent_clt(tmp_path, monkeypatch, ca
     from hermes_cli import doctor_tools
     from tui_gateway import git_probe
 
-    real_git = shutil.which("git")
+    real_git = _git_for_fake_clt()
     if real_git is None:
-        pytest.skip("git not installed")
-    if os.path.realpath(real_git) == "/usr/bin/git":
-        proc = subprocess.run(
-            ["/usr/bin/xcode-select", "-p"],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False, timeout=2,
-        )
-        backing = Path(proc.stdout.strip()) / "usr" / "bin" / "git"
-        if not backing.is_file():
-            pytest.skip("no working git binary on host")
-        real_git = str(backing)
+        pytest.skip("no working git binary on host")
 
     repo = _init_repo(tmp_path / "repo", branch="feature/mac-custom")
     system_cfg, global_cfg = _make_safe_directory_configs(tmp_path)
@@ -750,8 +757,6 @@ def test_subprocess_compat_imports_in_cold_bootstrap_and_git_guard_degrades_open
     _subprocess_compat, and the git guard degrades open: without the resolver it refuses nothing,
     so source_check's direct git reads still run. (bounded_probe_run itself needs psutil, which
     -S leaves out, so a probe through it proves nothing here.)"""
-    import sys
-
     repo_root = Path(__file__).resolve().parents[2]
     cold_root = tmp_path / "cold"
     cold_root.mkdir()

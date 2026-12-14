@@ -9,10 +9,11 @@
  * along; the desktop import applies it so the receiving user gets the whole
  * look — theme, layout, skills — as a ready-to-use profile.
  *
- * Paths, not bytes, cross the renderer↔backend boundary: the native save/open
- * dialogs and the backend share the filesystem for local and pooled backends.
+ * Electron owns the save dialog. A local gateway can publish an exact .tar.gz
+ * path. All other names and remote archives stream through the main process.
  */
 
+import { getApiRequestConnection } from '@/api/client'
 import { isLayoutNode, normalize } from '@/components/pane-shell/tree/model'
 import { $layoutTree, markActivePreset, persistTree } from '@/components/pane-shell/tree/store'
 import { exportProfileArchive, importProfileArchive } from '@/hermes'
@@ -25,6 +26,8 @@ import { BUILTIN_THEMES } from '@/themes/presets'
 import type { DesktopTheme } from '@/themes/types'
 import { $userThemes, installUserTheme, resolveTheme } from '@/themes/user-themes'
 import type { ProfileDesktopOverlay } from '@/types/hermes'
+
+import { isExactProfileExportPath } from '../../../shared/src/profile-archive-path'
 
 import { notify, notifyError } from './notifications'
 import {
@@ -72,10 +75,11 @@ export function buildDesktopOverlay(profile: string): ProfileDesktopOverlay {
 
 /** Export `profile` (backend archive + desktop overlay) to `output` (or the
  *  backend's staging dir when omitted). Returns the archive path. */
-export async function exportProfileBundle(profile: string, output?: string): Promise<string> {
+export async function exportProfileBundle(profile: string, output?: string, connectionId?: null | string): Promise<string> {
   const overlay = buildDesktopOverlay(profile)
 
   const { archive } = await exportProfileArchive(profile, {
+    connectionId,
     extraFiles: { [DESKTOP_OVERLAY_FILENAME]: JSON.stringify(overlay, null, 2) },
     output
   })
@@ -196,57 +200,60 @@ export async function runExportProfileFlow(
   options?: { connectionId?: null | string }
 ): Promise<null | string> {
   const target = normalizeProfileKey(profile ?? activeProfileKey())
+  // Explicit null selects the legacy route. An omitted owner follows the active
+  // connection at the click, even if another machine becomes active while saving.
+  const { connectionId = getApiRequestConnection() } = options ?? {}
+  const save = window.hermesDesktop?.profile?.saveArchive
   const pick = window.hermesDesktop?.selectSavePath
-
-  if (!pick) {
-    const download = window.hermesDesktop?.profile?.downloadArchive
-
-    if (!download) {
-      notifyError(new Error(translateNow('profiles.exportNeedsHost', target)), translateNow('profiles.failedExport'))
-
-      return null
-    }
-
-    try {
-      const overlay = buildDesktopOverlay(target)
-      const { filename } = await download(target, {
-        ...(options?.connectionId ? { connectionId: options.connectionId } : {}),
-        extraFiles: { [DESKTOP_OVERLAY_FILENAME]: JSON.stringify(overlay, null, 2) }
-      })
-      notify({ kind: 'success', title: translateNow('profiles.exported'), message: filename })
-
-      return filename
-    } catch (error) {
-      if (isUnsupportedDownloadRouteError(error)) {
-        notifyError(new Error(translateNow('profiles.exportNeedsHost', target)), translateNow('profiles.failedExport'))
-      } else {
-        notifyError(error, translateNow('profiles.failedExport'))
-      }
-
-      return null
-    }
-  }
-
-  const output = await pick({
-    title: translateNow('profiles.exportProfile'),
-    defaultPath: `${target}.tar.gz`,
-    filters: ARCHIVE_FILTERS
-  })
-
-  if (!output) {
-    return null
-  }
+  const download = window.hermesDesktop?.profile?.downloadArchive
+  const title = translateNow('profiles.exportProfile')
+  const unsupported = () => new Error(translateNow('profiles.exportNeedsHost', target))
 
   try {
-    const archive = await exportProfileBundle(target, output)
+    let archive: string
+
+    if (save) {
+      const desktopJson = JSON.stringify(buildDesktopOverlay(target), null, 2)
+      const result = await save({ profile: target, connectionId, desktopJson, title })
+      if (result.unsupported) {throw unsupported()}
+      if (!result.saved || !result.path) {return null}
+      archive = result.path
+    } else if (pick) {
+      // Older native hosts only know how to hand a local path to a local gateway.
+      if (!await legacyLocal(target, connectionId)) {throw unsupported()}
+      const output = await pick({ title, defaultPath: `${target}.tar.gz`, filters: ARCHIVE_FILTERS })
+      if (!output) {return null}
+      if (!isExactProfileExportPath(output) || !await legacyLocal(target, connectionId)) {throw unsupported()}
+      archive = await exportProfileBundle(target, output, connectionId)
+    } else if (download) {
+      const result = await download(target, {
+        ...(connectionId ? { connectionId } : {}),
+        extraFiles: { [DESKTOP_OVERLAY_FILENAME]: JSON.stringify(buildDesktopOverlay(target), null, 2) }
+      })
+      archive = result.filename
+    } else {
+      throw unsupported()
+    }
     notify({ kind: 'success', title: translateNow('profiles.exported'), message: archive })
 
     return archive
   } catch (error) {
-    notifyError(error, translateNow('profiles.failedExport'))
+    notifyError(isUnsupportedDownloadRouteError(error) ? unsupported() : error, translateNow('profiles.failedExport'))
 
     return null
   }
+}
+
+// Per-profile config alone misses the global remote. Check the resolved
+// destination again after the asynchronous dialog, including the local registry route.
+async function legacyLocal(profile: string, connectionId: string | null): Promise<boolean> {
+  if (connectionId !== null && connectionId !== 'local') {return false}
+  const host = window.hermesDesktop
+  const owner = connectionId
+    ? await host?.getConnectionFor?.({ connectionId, profile })
+    : await host?.getConnection?.(profile)
+
+  return owner?.mode === 'local'
 }
 
 /** Pick an archive and import it as a new profile; lands the user in it on a

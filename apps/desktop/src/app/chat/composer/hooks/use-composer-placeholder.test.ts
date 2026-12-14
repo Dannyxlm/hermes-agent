@@ -10,7 +10,7 @@ import { $guidanceLedger } from '@/store/guidance-ledger'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $shellChoice } from '@/store/shell-variant'
 
-import { useComposerPlaceholder } from './use-composer-placeholder'
+import { useComposerAvailability, useComposerPlaceholder } from './use-composer-placeholder'
 
 const starters: readonly string[] = en.composer.newSessionPlaceholders
 const followUps: readonly string[] = en.composer.followUpPlaceholders
@@ -35,6 +35,17 @@ afterEach(() => {
   $guidanceLedger.set({})
   resetBackendTransitionsForTests()
   $activeGatewayProfile.set('default')
+})
+
+it('lets a second draft be typed while holding its send until the first gets its own session', () => {
+  const { result, rerender } = renderHook(
+    (waiting: boolean) => useComposerAvailability(false, fresh, null, 'default', waiting),
+    { initialProps: true }
+  )
+
+  expect(result.current).toMatchObject({ disabled: true, inputDisabled: false })
+  rerender(false)
+  expect(result.current).toMatchObject({ disabled: false, inputDisabled: false })
 })
 
 it('re-rolls to a follow-up as soon as the landing routes to an existing chat, before its runtime binds', () => {

@@ -468,6 +468,54 @@ describe('mergeSessionPage', () => {
     expect(merged.find(row => row.id === 'tip')?.connection_id).toBeUndefined()
   })
 
+  it.each(['same tip', 'same root', 'competing aliases'])(
+    'keeps both gateway owners and never copies their metadata onto an ambiguous untagged row (%s)',
+    conflict => {
+      const twins = ['rig', 'local'].map(connection_id => session({
+        connection_id,
+        profile: 'work',
+        id: conflict === 'same tip' ? 'shared' : connection_id,
+        _lineage_root_id: conflict === 'same root' ? 'root' : null,
+        title: connection_id,
+        last_active: 10
+      }))
+      const incoming = session({
+        profile: 'work',
+        id: conflict === 'same tip' ? 'shared' : 'new',
+        _lineage_root_id: conflict === 'same root' ? 'root' : null,
+        _lineage_ids: conflict === 'competing aliases' ? ['local', 'rig', 'new'] : [],
+        last_active: 1
+      })
+
+      const merged = mergeSessionPage(twins, [incoming], twins.map(sessionPinId))
+      expect(merged).toEqual([...twins, incoming])
+      expect(merged.at(-1)).toBe(incoming)
+      expect(mergeSessionPage(twins, [incoming], [])).toEqual([incoming])
+    }
+  )
+
+  it('treats a prior middle segment on another host as conflicting owner evidence', () => {
+    const local = session({ connection_id: 'local', id: 'middle', title: 'Local' })
+    const remote = session({ connection_id: 'rig', id: 'old', _lineage_ids: ['root', 'middle', 'old'] })
+    const repaired = session({ id: 'new', _lineage_ids: ['middle', 'new'] })
+
+    expect(mergeSessionPage([local, remote], [repaired], ['middle', 'old'])).toEqual([local, remote, repaired])
+    expect(mergeSessionPage([remote], [repaired], ['old'])).toEqual([{ ...repaired, connection_id: 'rig' }])
+    expect(mergeSessionPage([local, remote], [{ ...repaired, connection_id: 'rig' }], ['middle', 'old']))
+      .toEqual([local, { ...repaired, connection_id: 'rig' }])
+  })
+
+  it('carries only a unique owner through a tip rotation and retires its old row', () => {
+    const old = session({
+      connection_id: 'rig', id: 'old', _lineage_root_id: 'root', profile: 'work', title: 'Rig', last_active: 10
+    })
+    const tip = session({ id: 'new', _lineage_root_id: 'root', profile: 'work', last_active: 1 })
+
+    expect(mergeSessionPage([old], [tip], ['root'])).toEqual([
+      { ...tip, connection_id: 'rig', title: 'Rig', last_active: 10 }
+    ])
+  })
+
   it('carries the owning connection onto a row that comes back untagged (local registry source)', () => {
     // A `local` registry source's rows are served by the primary aggregate as
     // plain local rows: the unified-list splice tags only non-local sources.

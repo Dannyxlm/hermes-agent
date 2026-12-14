@@ -12,8 +12,8 @@ Both are pure functions of the files they read, so while those files have not mo
 nothing to recompute: an idle fleet re-derived identical rows every five seconds for every bot.
 
 Signatures carry each file's ``(mtime_ns, size, inode)`` so atomic DB replacement invalidates
-alongside ordinary commits. Fresh/racy files are neither memoized nor coalesced: another
-commit can hide behind the same timestamp while an earlier read is still in flight.
+alongside ordinary commits. Recent SQLite files also require a tracked commit token so a
+same-tick write cannot join the previous commit's in-flight read.
 
 Only DERIVED values live here. The raw readers keep their uncached contract: ``_read_profile_yaml``
 is also used by the ui_meta CAS writer, which reads that document, mutates it and writes it back, and
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copy
 from concurrent.futures import Future
+from contextvars import ContextVar
 from pathlib import Path
 import threading
 from typing import Any, Callable, Optional
@@ -45,21 +46,39 @@ _MAX_ENTRIES = 512
 _LOCK = threading.Lock()
 _FLIGHTS: dict[tuple, Future] = {}
 _GENERATION = 0
+_READ_COMPLETE: ContextVar[bool | None] = ContextVar("roster_read_complete", default=None)
 
-_STORE_FILES = ("state.db", "state.db-wal")
 
-
-def _file_parts(path: Path, *, with_inode: bool = False) -> Optional[tuple]:
+def _file_parts(path: Path) -> Optional[tuple]:
     try:
         stat = path.stat()
-    except OSError:
+    except FileNotFoundError:
         return None
-    return (path.name, stat.st_mtime_ns, stat.st_size) + ((stat.st_ino,) if with_inode else ())
+    return (path.name, stat.st_mtime_ns, stat.st_size, stat.st_dev, stat.st_ino)
 
 
-def _cached(cache: dict, key: str, signature: Optional[tuple], compute: Callable[[], dict],
+def mark_read_incomplete() -> None:
+    """A best-effort field fell back. Share this result only with the current poll's waiters."""
+    if _READ_COMPLETE.get():
+        _READ_COMPLETE.set(False)
+
+
+def _read_fields(cache: dict, compute: Callable[[], dict]) -> tuple[dict, bool]:
+    # None is a legitimate value for every session field. Track swallowed
+    # errors within this one read without putting status flags on wire rows.
+    token = _READ_COMPLETE.set(True)
+    try:
+        fields = compute()
+        unavailable = cache is _MOBILE_BOT_CANONICAL_CACHE and "unavailable_reason" in fields
+        return fields, _READ_COMPLETE.get() is True and not unavailable
+    finally:
+        _READ_COMPLETE.reset(token)
+
+
+def _cached(cache: dict, key: str | tuple, version: Callable[[], Optional[tuple]], compute: Callable[[], dict],
             copier: Callable[[dict], dict]) -> dict[str, Any]:
-    """Coalesce settled reads. Fresh/racy stores cannot prove two polls saw the same commit."""
+    """Share one read of a known revision. A late result must not evict a newer one."""
+    signature = version()
     if signature is None:
         return compute()
     with _LOCK:
@@ -73,13 +92,15 @@ def _cached(cache: dict, key: str, signature: Optional[tuple], compute: Callable
             future = _FLIGHTS[flight_key] = Future()
     if valid_hit:
         return copier(hit[1])
+    assert future is not None  # Every miss either owns a flight or joined one.
     if not leader:
         return copier(future.result())
     try:
-        fields = compute()
+        fields, complete = _read_fields(cache, compute)
         snapshot = copier(fields)
+        stable = complete and generation == _GENERATION and signature == version()
         with _LOCK:
-            if signature is not None and generation == _GENERATION:
+            if stable and generation == _GENERATION:
                 if len(cache) >= _MAX_ENTRIES:
                     cache.clear()
                 cache[key] = (signature, snapshot)
@@ -105,32 +126,23 @@ def _wal_change_token(db_path: Path) -> Optional[tuple]:
 
 
 def store_signature(profile_path: str | Path) -> Optional[tuple]:
-    """``(name, mtime_ns, size, inode)`` per store file, or None when absent/racy.
-
-    The pair the change watcher already trusts for ``sessions.changed``. None too while a file's
-    mtime is fresh enough that a same-tick, same-size WAL rewrite could still hide behind it —
-    unless only ``state.db-wal`` is fresh and SQLite's ``PRAGMA data_version`` provides a
-    lock-safe commit token that changes on every SQLite commit.
-    """
+    """Only coalesce recent main-file or WAL reads when SQLite identifies the commit."""
     base = Path(profile_path)
-    parts = [p for p in (_file_parts(base / name, with_inode=True) for name in _STORE_FILES) if p is not None]
-    # Our own read-only open creates an EMPTY -wal sidecar on a store that never had one; it
-    # carries no frames, so it must not read as "the store moved" on the very next poll.
-    parts = [p for p in parts if not (p[0].endswith("-wal") and p[2] == 0)]
-    if not parts:
-        from hermes_cli.sqlite_safe_read import close_data_version_probes
-        close_data_version_probes(base / "state.db")
+    path = base / "state.db"
+    try:
+        main = _file_parts(path)
+        if main is None:
+            from hermes_cli.sqlite_safe_read import close_data_version_probes
+            close_data_version_probes(path)
+            return None
+        wal = _file_parts(base / "state.db-wal")
+    except OSError:
+        # An unreadable WAL cannot be treated as an absent one.
         return None
-    db_part = next((p for p in parts if p[0] == "state.db"), None)
-    if db_part is None:
-        from hermes_cli.sqlite_safe_read import close_data_version_probes
-        close_data_version_probes(base / "state.db")
-        return None
-    if mtime_is_racy(db_part[1]):
-        return None
-    wal_part = next((p for p in parts if p[0] == "state.db-wal"), None)
-    if wal_part is not None and mtime_is_racy(wal_part[1]):
-        token = _wal_change_token(base / "state.db")
+    # Empty journals created by readers carry no new frames.
+    parts = [main, wal] if wal is not None and wal[2] else [main]
+    if any(mtime_is_racy(part[1]) for part in parts):
+        token = _wal_change_token(path)
         if token is None:
             return None
         parts.append(("data_version", token))
@@ -138,19 +150,22 @@ def store_signature(profile_path: str | Path) -> Optional[tuple]:
 
 
 def profile_yaml_signature(profile_dir: str | Path) -> Optional[tuple]:
-    """``(name, mtime_ns, size, inode)`` of the profile's ``profile.yaml``, or None when absent."""
-    return _file_parts(Path(profile_dir) / "profile.yaml", with_inode=True)
+    """File identity and modification stamp of the profile's UI metadata."""
+    try:
+        return _file_parts(Path(profile_dir) / "profile.yaml")
+    except OSError:
+        return None
 
 
 def cached_session_fields(profile_path: str | Path, compute: Callable[[], dict]) -> dict[str, Any]:
     """``compute()``'s fields, reused while the profile's session store has not moved."""
-    return _cached(_SESSION_CACHE, str(profile_path), store_signature(profile_path), compute, copy.deepcopy)
+    return _cached(_SESSION_CACHE, str(profile_path), lambda: store_signature(profile_path), compute, copy.deepcopy)
 
 
 def cached_reader_session_fields(profile_path: str | Path, reader: tuple,
                                  compute: Callable[[], dict]) -> dict[str, Any]:
     """``cached_session_fields`` for fields that also depend on *reader*, a hashable principal key."""
-    return _cached(_READER_SESSION_CACHE, (str(profile_path), reader), store_signature(profile_path),
+    return _cached(_READER_SESSION_CACHE, (str(profile_path), reader), lambda: store_signature(profile_path),
                    compute, copy.deepcopy)
 
 
@@ -159,13 +174,13 @@ def cached_ui_meta_fields(profile_dir: str | Path, compute: Callable[[], dict]) 
 
     Copied deeply: ``ui_meta`` is a nested mapping the caller hands to a client.
     """
-    return _cached(_UI_META_CACHE, str(profile_dir), profile_yaml_signature(profile_dir),
+    return _cached(_UI_META_CACHE, str(profile_dir), lambda: profile_yaml_signature(profile_dir),
                    compute, copy.deepcopy)
 
 
 def cached_mobile_bot_canonical(profile_path: str | Path, compute: Callable[[], dict]) -> dict[str, Any]:
     """``compute()``'s canonical Bot Chat fields for ``mobile.bots``, reused while state.db has not moved."""
-    return _cached(_MOBILE_BOT_CANONICAL_CACHE, str(profile_path), store_signature(profile_path),
+    return _cached(_MOBILE_BOT_CANONICAL_CACHE, str(profile_path), lambda: store_signature(profile_path),
                    compute, copy.deepcopy)
 
 

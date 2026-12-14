@@ -118,6 +118,7 @@ vi.mock('@/i18n', () => ({
           export: 'Export',
           hideTabBar: 'Hide tab bar',
           markRead: 'Mark as read',
+          markUnread: 'Mark as unread',
           pin: 'Pin',
           rename: 'Rename',
           renameDesc: 'Leave empty to clear.',
@@ -130,7 +131,7 @@ vi.mock('@/i18n', () => ({
           untitledPlaceholder: 'Untitled'
         }
       },
-      zones: { closeAll: 'Close all', closeOthers: 'Close others', closeToRight: 'Close to the right' }
+      zones: { reload: 'Reload', closeAll: 'Close all', closeOthers: 'Close others', closeToRight: 'Close to the right' }
     }
   })
 }))
@@ -245,6 +246,7 @@ describe('SessionActionsMenu', () => {
 
     expect(items[0]).toBe(openInNewTab)
     expect(items[1]).toBe(screen.getByRole('menuitem', { name: 'New window' }))
+    expect(items[2]).toBe(screen.getByRole('menuitem', { name: 'Family' }))
     expect(openInNewTab.getAttribute('aria-disabled')).toBeNull()
     expect(within(openInNewTab).queryByText('Already open')).toBeNull()
 

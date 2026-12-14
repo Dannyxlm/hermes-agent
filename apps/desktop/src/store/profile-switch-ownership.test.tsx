@@ -257,7 +257,7 @@ describe('switch assurances follow the send owner', () => {
     await act(async () => { await sendDraft(ambient) })
     expect(fixture.requestAgent).toHaveBeenCalledWith(
       'homelab', 'gateway', 'session.create', expect.objectContaining({ profile: 'writer' }),
-      undefined, undefined, { spawnPriority: 'foreground' }
+      undefined, undefined, { spawnPriority: 'foreground', targetProfile: 'writer' }
     )
     expect(ambient).not.toHaveBeenCalled()
 
@@ -274,7 +274,8 @@ describe('switch assurances follow the send owner', () => {
     vi.useRealTimers()
     await requestForSessionProfile(knownOwnerForSession('stored-existing'), ambient, 'prompt.submit', { session_id: 'runtime', profile: 'shared' })
     expect(fixture.requestAgent).toHaveBeenLastCalledWith(
-      'other-host', 'shared', 'prompt.submit', expect.objectContaining({ profile: 'ops' })
+      'other-host', 'shared', 'prompt.submit', expect.objectContaining({ profile: 'ops' }),
+      undefined, undefined, { targetProfile: 'ops' }
     )
   })
 

@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import gzip
 import io
 import json
+import os
+import signal
 import tarfile
 import tempfile
+import threading
 from pathlib import Path
 
 import httpx
@@ -119,6 +124,113 @@ def test_export_download_streams_valid_targz_with_overlay_and_cleans_temp_dir(en
 
 
 @pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores read-only modes")
+@pytest.mark.parametrize("name", ["default", "work"])
+@pytest.mark.parametrize("mode", [0o444, 0o555])
+def test_export_download_scrubs_read_only_staged_text_and_preserves_source(env, name, mode):
+    home = env["hermes_home"]
+    profile = home if name == "default" else _seed_named_profile(home, name)
+    file = profile / "skills" / "demo" / "SKILL.md"
+    file.parent.mkdir(parents=True)
+    marker = json.dumps({"encoding": "plain", "value": "demo-label"})
+    file.write_text(marker, encoding="utf-8")
+    file.chmod(mode)
+    link = file.with_name("linked.md")
+    link.symlink_to(file)
+
+    resp = env["client"].post(f"/api/profiles/{name}/export/download", json={})
+    assert resp.status_code == 200
+    assert file.read_text(encoding="utf-8") == marker
+    assert file.stat().st_mode & 0o777 == mode
+    assert link.is_symlink() and link.resolve() == file.resolve()
+    with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as tf:
+        for leaf in ("SKILL.md", "linked.md"):
+            member = tf.getmember(f"{name}/skills/demo/{leaf}")
+            assert member.isfile()
+            if leaf == "SKILL.md":
+                assert member.mode & 0o777 == mode
+            assert json.loads(tf.extractfile(member).read()) == {"encoding": "plain", "value": "***"}
+    assert list(env["export_tmp"].iterdir()) == []
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores read-only modes")
+def test_export_download_replaces_only_the_staged_read_only_overlay(env):
+    path = env["hermes_home"] / "desktop.json"
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(0o444)
+    overlay = {"version": 1}
+    resp = env["client"].post("/api/profiles/default/export/download",
+                              json={"extra_files": {"desktop.json": json.dumps(overlay)}})
+    assert resp.status_code == 200
+    assert path.read_text(encoding="utf-8") == "{}"
+    assert path.stat().st_mode & 0o777 == 0o444
+    with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as tf:
+        member = tf.getmember("default/desktop.json")
+        assert member.isfile() and member.mode & 0o777 == 0o444
+        assert json.loads(tf.extractfile(member).read()) == overlay
+    assert list(env["export_tmp"].iterdir()) == []
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores read-only modes")
+@pytest.mark.parametrize("name", ["default", "work"])
+def test_export_download_handles_nested_read_only_skills(env, name):
+    profile = env["hermes_home"] if name == "default" else _seed_named_profile(env["hermes_home"], name)
+    folder = profile / "skills" / "pack"
+    locked = folder / "locked"
+    locked.mkdir(parents=True)
+    path = locked / "SKILL.md"
+    marker = json.dumps({"encoding": "plain", "value": "demo-label"})
+    path.write_text(marker, encoding="utf-8")
+    path.chmod(0o444)
+    link = locked / "reference.md"
+    link.symlink_to(path)
+    locked.chmod(0o555)
+    folder.chmod(0o555)
+    try:
+        resp = env["client"].post(f"/api/profiles/{name}/export/download", json={})
+        assert resp.status_code == 200
+        with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as archive:
+            group = f"{name}/skills/pack/locked"
+            assert archive.getmember(group).mode & 0o777 == 0o555
+            assert archive.getmember(f"{group}/SKILL.md").mode & 0o777 == 0o444
+            for leaf in ("SKILL.md", "reference.md"):
+                item = archive.getmember(f"{group}/{leaf}")
+                assert item.isfile()
+                assert json.loads(archive.extractfile(item).read()) == {"encoding": "plain", "value": "***"}
+        assert path.read_text(encoding="utf-8") == marker
+        assert path.stat().st_mode & 0o777 == 0o444
+        assert locked.stat().st_mode & 0o777 == folder.stat().st_mode & 0o777 == 0o555
+        assert link.is_symlink() and link.resolve() == path
+        assert list(env["export_tmp"].iterdir()) == []
+    finally:
+        folder.chmod(0o755)
+        locked.chmod(0o755)
+
+
+@pytest.mark.platforms("posix")
+def test_export_download_refuses_if_read_only_stage_cannot_be_scrubbed(env):
+    locked = env["hermes_home"] / "skills" / "locked"
+    locked.mkdir(parents=True)
+    path = locked / "SKILL.md"
+    # The worker cannot mask unreadable text, even when its private copy is writable.
+    marker = b"unreadable\xff"
+    path.write_bytes(marker)
+    path.chmod(0o444)
+    locked.chmod(0o555)
+    try:
+        resp = env["client"].post("/api/profiles/default/export/download", json={})
+        assert resp.status_code == 500
+        assert "application/gzip" not in resp.headers.get("content-type", "")
+        assert path.read_bytes() == marker
+        assert path.stat().st_mode & 0o777 == 0o444
+        assert list(env["export_tmp"].iterdir()) == []
+    finally:
+        locked.chmod(0o755)
+
+
+@pytest.mark.platforms("posix")
 def test_export_download_extra_files_replaces_symlink_and_rejects_symlinked_parent(env, tmp_path):
     profile_dir = _seed_named_profile(env["hermes_home"], "work")
     outside_file = tmp_path / "live-target.json"
@@ -172,6 +284,103 @@ def test_export_download_ignores_client_output_path_and_preserves_json_export(en
     assert json_resp.status_code == 200, json_resp.text
     assert json_resp.json() == {"ok": True, "archive": str(host_out)}
     assert host_out.is_file()
+
+
+@pytest.mark.parametrize("label", ["Work", "Default"])
+@pytest.mark.parametrize("managed", [False, True])
+def test_desktop_export_accepts_title_cased_profiles(env, tmp_path, label, managed):
+    _seed_named_profile(env["hermes_home"])
+    output = tmp_path / "chosen.tar.gz"
+    response = env["client"].post(f"/api/profiles/{label}/export", json={} if managed else {"output": str(output)})
+    assert response.status_code == 200
+    archive = Path(response.json()["archive"])
+    if managed:
+        assert archive.parent == env["hermes_home"] / "profile-exports"
+    else:
+        assert archive == output
+    assert f"{label.lower()}/SOUL.md" in _extract_members(archive.read_bytes())
+
+
+def test_browser_export_requires_canonical_profile_name(env):
+    _seed_named_profile(env["hermes_home"])
+    response = env["client"].post("/api/profiles/Work/export/download", json={})
+    assert response.status_code == 400
+    assert not list(env["export_tmp"].iterdir())
+
+
+def test_desktop_export_reports_invalid_managed_destination(env, monkeypatch):
+    from hermes_cli import profiles
+
+    _seed_named_profile(env["hermes_home"])
+
+    def refuse(name):
+        raise ValueError("Choose another destination")
+
+    monkeypatch.setattr(profiles, "get_profile_export_path", refuse)
+    response = env["client"].post("/api/profiles/work/export", json={})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Choose another destination"
+    assert not list(env["export_tmp"].iterdir())
+
+
+@pytest.mark.parametrize("cross_volume", [False, True])
+def test_desktop_export_rechecks_owner_after_resolving_destination(env, monkeypatch, tmp_path, cross_volume):
+    from hermes_cli import profiles
+
+    work = _seed_named_profile(env["hermes_home"])
+    destination = tmp_path / "archives" / "previous.tar.gz"
+    destination.parent.mkdir()
+    destination.write_bytes(b"previous")
+    replace = os.replace
+
+    def switch_owner():
+        work.rename(work.with_name("parked"))
+        _seed_named_profile(env["hermes_home"])
+
+    def lookup(name):
+        if not cross_volume:
+            switch_owner()
+        return destination
+
+    def rename(source, target):
+        if Path(target) == destination and Path(source).parent != destination.parent:
+            switch_owner()
+            raise OSError(errno.EXDEV, "Different volume")
+        return replace(source, target)
+
+    monkeypatch.setattr(profiles, "get_profile_export_path", lookup)
+    if cross_volume:
+        monkeypatch.setattr(os, "replace", rename)
+    response = env["client"].post("/api/profiles/work/export", json={})
+    assert response.status_code == 409
+    assert destination.read_bytes() == b"previous"
+    assert list(destination.parent.iterdir()) == [destination]
+    assert not list(env["export_tmp"].iterdir())
+
+
+def test_export_aborts_inside_a_large_tar_member_on_supervisor_loss(env, monkeypatch, tmp_path):
+    from hermes_cli import profiles
+    from hermes_cli.profiles_export_scrub import WebExport
+
+    work = _seed_named_profile(env["hermes_home"])
+    size = 2 * 1024**2
+    (work / "payload.bin").write_bytes(b"x" * size)
+    destination = tmp_path / "export.tar.gz"
+    compressed_input = 0
+    write = gzip.GzipFile.write
+
+    def compress(stream, data):
+        nonlocal compressed_input
+        compressed_input += len(data)
+        return write(stream, data)
+
+    monkeypatch.setattr(gzip.GzipFile, "write", compress)
+    web = WebExport(lambda text: text, 3 * size, lambda: compressed_input >= size // 4)
+    with pytest.raises(RuntimeError, match="supervisor exited"):
+        profiles.export_profile("work", str(destination), web=web)
+    assert size // 4 <= compressed_input < size
+    assert not destination.exists()
+    assert not list(env["export_tmp"].iterdir())
 
 
 def test_export_download_default_profile_respects_root_allowlist(env):
@@ -283,7 +492,10 @@ def test_export_download_requires_auth_header_and_rejects_query_token(env):
     assert list(env["export_tmp"].iterdir()) == []
 
 
-def test_export_download_binds_target_profile_secret_scope(env):
+@pytest.mark.parametrize("download", [True, False])
+def test_export_download_binds_target_profile_secret_scope(env, download, tmp_path):
+    from agent.redact_vault_values import register_vault_redaction_value, clear_vault_redaction_values
+    from hermes_cli.web_server_profiles import _hermes_home_scope
     from agent.redact_secret_sources import (
         SECRET_SOURCES_ORIGIN,
         publish_secret_source_values,
@@ -292,8 +504,13 @@ def test_export_download_binds_target_profile_secret_scope(env):
     work_dir = _seed_named_profile(env["hermes_home"], "work")
     work_secret = "opaque-work-vault-token-7777"
     default_secret = "opaque-default-vault-token-8888"
+    env_marker = "t8QJr13mMX7xyDm8N5K8vY2r"
+    vault_marker = "test entry supplied in memory"
+    with _hermes_home_scope(work_dir):
+        register_vault_redaction_value(vault_marker)
+    (work_dir / ".env").write_text(f"WORK_API_KEY={env_marker}\n", encoding="utf-8")
     (work_dir / "notes.md").write_text(
-        f"work={work_secret}\nother={default_secret}\n",
+        f"work={work_secret}\nother={default_secret}\nnote {env_marker}\n{vault_marker}\n",
         encoding="utf-8",
     )
 
@@ -308,14 +525,214 @@ def test_export_download_binds_target_profile_secret_scope(env):
         origin=SECRET_SOURCES_ORIGIN,
     )
     try:
-        resp = env["client"].post("/api/profiles/work/export/download", json={})
+        destination = tmp_path / "work.tgz"
+        path = "/api/profiles/work/export" + ("/download" if download else "")
+        resp = env["client"].post(path, json={"output": str(destination)})
         assert resp.status_code == 200, resp.text
-        notes = _extract_members(resp.content)["work/notes.md"].decode("utf-8")
+        if not download:
+            assert resp.json()["archive"] == str(tmp_path / "work.tar.gz")
+        raw = resp.content if download else (tmp_path / "work.tar.gz").read_bytes()
+        notes = _extract_members(raw)["work/notes.md"].decode("utf-8")
         assert work_secret not in notes
+        assert env_marker not in notes
+        assert vault_marker not in notes
         assert default_secret in notes
     finally:
+        with _hermes_home_scope(work_dir):
+            clear_vault_redaction_values()
         publish_secret_source_values(work_dir, {}, origin=SECRET_SOURCES_ORIGIN)
         publish_secret_source_values(env["hermes_home"], {}, origin=SECRET_SOURCES_ORIGIN)
+
+
+def test_export_refuses_incomplete_policy_without_publishing(env, monkeypatch, tmp_path):
+    from agent import redact
+
+    _seed_named_profile(env["hermes_home"])
+    destination = tmp_path / "old.tar.gz"
+    destination.write_bytes(b"previous")
+    monkeypatch.setattr(redact, "_collect_env_secret_values", lambda _scope: None)
+    for path in ("/api/profiles/work/export", "/api/profiles/work/export/download"):
+        resp = env["client"].post(path, json={"output": str(destination)})
+        assert resp.status_code == 503
+        assert "gzip" not in resp.headers["content-type"]
+    assert destination.read_bytes() == b"previous"
+    assert not list(env["export_tmp"].iterdir())
+
+
+def test_export_refuses_unavailable_external_source_without_fetching_it(env, monkeypatch):
+    from hermes_cli import env_loader
+
+    work = _seed_named_profile(env["hermes_home"])
+    (work / "config.yaml").write_text("secrets:\n  fixture:\n    enabled: true\n", encoding="utf-8")
+    monkeypatch.setattr(env_loader, "hydrate_profile_secret_sources",
+                        lambda *_: pytest.fail("Export must not trigger external lookups"))
+    resp = env["client"].post("/api/profiles/work/export/download", json={})
+    assert resp.status_code == 503
+    assert not list(env["export_tmp"].iterdir())
+
+
+@pytest.mark.parametrize("profile", ["default", "work"])
+@pytest.mark.parametrize("state", ["failed", "absent", "changed"])
+def test_export_requires_a_complete_current_source_snapshot(env, monkeypatch, profile, state):
+    from agent.redact_secret_sources import publish_secret_source_values
+    from agent.secret_sources import registry
+    from agent.secret_sources.base import FetchResult, SecretSource
+    from hermes_cli import env_loader
+
+    home = env["hermes_home"]
+    if profile != "default":
+        home = _seed_named_profile(home)
+    config = home / "config.yaml"
+    initial = "secrets:\n  primary:\n    enabled: true\n  second:\n    enabled: true\n    map: old\n"
+    config.write_text(initial, encoding="utf-8")
+    calls = []
+
+    class Fixture(SecretSource):
+        def __init__(self, name):
+            self.name = self.label = name
+
+        def fetch(self, cfg, home_path):
+            calls.append(self.name)
+            if self.name == "second" and state == "failed":
+                return FetchResult(error="synthetic fixture offline")
+            name = f"EXPORT_{self.name.upper()}_TOKEN"
+            return FetchResult(secrets={name: "fixture-" + cfg.get("map", "primary") + "-42"})
+
+    sources = [Fixture("primary")]
+    if state != "absent":
+        sources.append(Fixture("second"))
+    monkeypatch.setattr(registry, "list_sources", lambda **_: sources)
+    for key in ("EXPORT_PRIMARY_TOKEN", "EXPORT_SECOND_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    load = (env_loader._apply_external_secret_sources if profile == "default"
+            else env_loader.hydrate_profile_secret_sources)
+    url = f"/api/profiles/{profile}/export/download"
+    try:
+        load(home)
+        assert env_loader.get_secret_source_values(home)
+        if state == "changed":
+            config.write_text(initial.replace("old", "new-mapping"), encoding="utf-8")
+        before = list(calls)
+        response = env["client"].post(url, json={})
+        assert response.status_code == 503
+        assert calls == before
+        assert not list(env["export_tmp"].iterdir())
+        if state == "absent":
+            sources.append(Fixture("second"))
+        state = "healthy"
+        env_loader.reset_secret_source_cache(home)
+        assert env["client"].post(url, json={}).status_code == 503
+        load(home)
+        marker = env_loader.get_secret_source_values(home)["EXPORT_SECOND_TOKEN"]
+        (home / "SOUL.md").write_text("notes " + marker, encoding="utf-8")
+        config.write_text(config.read_text(encoding="utf-8") + "model: {}\n", encoding="utf-8")
+        before = list(calls)
+        response = env["client"].post(url, json={})
+        assert response.status_code == 200
+        notes = _extract_members(response.content)[f"{profile}/SOUL.md"]
+        assert notes.startswith(b"notes ") and marker.encode() not in notes
+        assert calls == before
+    finally:
+        env_loader.reset_secret_source_cache(home)
+        publish_secret_source_values(home, {})
+        for key in ("EXPORT_PRIMARY_TOKEN", "EXPORT_SECOND_TOKEN"):
+            os.environ.pop(key, None)
+
+
+@pytest.mark.parametrize("normal_release", [False, True])
+def test_worker_reclaims_archive_on_supervisor_eof_and_after_final_ack(env, normal_release):
+    from starlette.requests import Request
+    from hermes_cli.profile_export import server
+
+    _seed_named_profile(env["hermes_home"])
+    request = Request({"type": "http", "app": env["app"], "method": "POST",
+                       "path": "/api/profiles/work/export/download", "query_string": b"",
+                       "headers": [(env["token_header"].lower().encode(), env["token"].encode())]})
+    target = server._target(request, "work")
+    with tempfile.TemporaryDirectory(prefix="hermes-profile-export-") as scratch:
+        root = Path(scratch).resolve()
+        worker = server._start(target, root)
+        try:
+            server._build(worker, target.payload({}))
+            assert "work/SOUL.md" in _extract_members((root / "profile.tar.gz").read_bytes())
+            if normal_release:
+                worker.stdin.write(b"K")
+            worker.stdin.close()  # EOF is also what an abrupt supervisor exit sends
+            assert worker.wait(timeout=10) == 0
+            assert not root.exists()
+        finally:
+            server._stop(worker, False)
+
+
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_export_compares_config_bytes_across_timestamp_window(env, monkeypatch, rewrite):
+    """A recent write ages out of the parse cache's digest window during a long export."""
+    import utils
+    from utils import files
+    from hermes_cli.profile_export import server
+
+    path = _seed_named_profile(env["hermes_home"]) / "config.yaml"
+    path.write_text("model: a\n", encoding="utf-8")
+    fixed = files.file_signature(path.stat())
+    real_signature = files.file_signature
+
+    def coarse_clock(st):
+        return fixed if st.st_ino == fixed[2] else real_signature(st)
+
+    monkeypatch.setattr(utils, "file_signature", coarse_clock)
+    monkeypatch.setattr(files, "file_signature", coarse_clock)
+    monkeypatch.setattr(files, "mtime_is_racy", lambda _: True)
+    build = server._build
+
+    def after_copy(process, payload):
+        build(process, payload)
+        if rewrite:
+            path.write_text("model: b\n", encoding="utf-8")
+        monkeypatch.setattr(files, "mtime_is_racy", lambda _: False)
+
+    monkeypatch.setattr(server, "_build", after_copy)
+    response = env["client"].post("/api/profiles/work/export/download", json={})
+    assert response.status_code == (409 if rewrite else 200)
+    assert not list(env["export_tmp"].iterdir())
+
+
+@pytest.mark.parametrize("change", ["owner", "authorization", "policy", "config", "size"])
+def test_export_revalidates_before_publishing(env, tmp_path, monkeypatch, change):
+    from hermes_cli.profile_export import server
+    from hermes_cli import web_server
+    from agent.redact_secret_sources import publish_secret_source_values
+
+    work = _seed_named_profile(env["hermes_home"])
+    destination = tmp_path / "old.tar.gz"
+    destination.write_bytes(b"previous")
+    build = server._build
+
+    def replace_owner():
+        work.rename(work.with_name("parked"))
+        _seed_named_profile(env["hermes_home"])
+
+    def build_then_change(process, payload):
+        build(process, payload)
+        changes = {
+            "owner": replace_owner,
+            "policy": lambda: publish_secret_source_values(work, {"TEAM_TOKEN": "extra-late-mask-value-42"}),
+            "config": lambda: (work / "config.yaml").write_text("model: {}\n", encoding="utf-8"),
+            "authorization": lambda: monkeypatch.setattr(web_server, "_SESSION_TOKEN", "different-session"),
+        }
+        if change in changes:
+            changes[change]()
+
+    if change == "size":
+        monkeypatch.setattr(server, "_MAX_BYTES", 4)
+    monkeypatch.setattr(server, "_build", build_then_change)
+    try:
+        resp = env["client"].post("/api/profiles/work/export", json={"output": str(destination)})
+        assert resp.status_code == {"owner": 409, "authorization": 401, "policy": 409,
+                                    "config": 409, "size": 413}[change]
+        assert destination.read_bytes() == b"previous"
+        assert not list(env["export_tmp"].iterdir())
+    finally:
+        publish_secret_source_values(work, {})
 
 
 def test_export_download_enforces_native_http_profile_scope(env, monkeypatch):
@@ -353,57 +770,207 @@ def test_export_download_enforces_native_http_profile_scope(env, monkeypatch):
     assert list(env["export_tmp"].iterdir()) == []
 
 
-def test_export_download_cleans_temp_dir_on_mid_stream_disconnect(env):
+async def _download(env, peer_gone, send):
+    body_sent = False
+
+    async def receive():
+        nonlocal body_sent
+        if not body_sent:
+            body_sent = True
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+        await peer_gone.wait()
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/profiles/work/export/download",
+        "raw_path": b"/api/profiles/work/export/download",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1:9119"),
+            (b"content-type", b"application/json"),
+            (b"content-length", b"2"),
+            (env["token_header"].lower().encode("ascii"), env["token"].encode("ascii")),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 9119),
+    }
+    await env["app"](scope, receive, send)
+
+
+@pytest.mark.asyncio
+async def test_export_download_cleans_temp_dir_on_mid_stream_disconnect(env):
     _seed_named_profile(env["hermes_home"], "work")
     (env["hermes_home"] / "profiles" / "work" / "payload.bin").write_bytes(b"A" * 200_000)
+    sent_status: list[int] = []
+    sent_chunks = 0
+    peer_gone = asyncio.Event()
 
-    async def run_aborted_request():
-        body = b"{}"
-        body_sent = False
+    async def send(message):
+        nonlocal sent_chunks
+        if message["type"] == "http.response.start":
+            sent_status.append(message["status"])
+        elif message["type"] == "http.response.body":
+            sent_chunks += 1
+            peer_gone.set()
+            raise ConnectionResetError("client disconnected mid-stream")
 
-        async def receive():
-            nonlocal body_sent
-            if not body_sent:
-                body_sent = True
-                return {"type": "http.request", "body": body, "more_body": False}
-            return {"type": "http.disconnect"}
-
-        sent_status: list[int] = []
-        sent_chunks = 0
-
-        async def send(message):
-            nonlocal sent_chunks
-            if message["type"] == "http.response.start":
-                sent_status.append(message["status"])
-            elif message["type"] == "http.response.body":
-                sent_chunks += 1
-                raise ConnectionResetError("client disconnected mid-stream")
-
-        scope = {
-            "type": "http",
-            "asgi": {"version": "3.0", "spec_version": "2.4"},
-            "http_version": "1.1",
-            "method": "POST",
-            "scheme": "http",
-            "path": "/api/profiles/work/export/download",
-            "raw_path": b"/api/profiles/work/export/download",
-            "query_string": b"",
-            "headers": [
-                (b"host", b"127.0.0.1:9119"),
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode("ascii")),
-                (env["token_header"].lower().encode("ascii"), env["token"].encode("ascii")),
-            ],
-            "client": ("127.0.0.1", 12345),
-            "server": ("127.0.0.1", 9119),
-        }
-        with pytest.raises(ConnectionResetError):
-            await env["app"](scope, receive, send)
-        assert sent_status == [200]
-        assert sent_chunks == 1
-
-    asyncio.run(run_aborted_request())
+    with pytest.raises(ConnectionResetError):
+        await _download(env, peer_gone, send)
+    assert sent_status == [200]
+    assert sent_chunks == 1
     assert list(env["export_tmp"].iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["disconnect", "timeout"])
+async def test_stalled_download_releases_worker_and_allows_retry(env, monkeypatch, outcome):
+    from hermes_cli.profile_export import server
+    from tests.waiting import async_wait_until
+
+    profile = _seed_named_profile(env["hermes_home"])
+    # Exceed the middleware's body buffers so FileResponse actually blocks.
+    (profile / "payload.bin").write_bytes(os.urandom(2 * 1024**2))
+    peer_gone, sending = asyncio.Event(), asyncio.Event()
+    if outcome == "timeout":
+        monkeypatch.setattr(server, "_SEND_IDLE_SECONDS", 0.5, raising=False)
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            sending.set()
+            await asyncio.Event().wait()
+
+    job = asyncio.create_task(_download(env, peer_gone, send))
+    try:
+        await asyncio.wait_for(sending.wait(), 15)
+        assert any(env["export_tmp"].iterdir())
+        if outcome == "disconnect":
+            peer_gone.set()
+        await async_wait_until(lambda: not server._slot.locked(), timeout=5, what="export slot released")
+        assert not list(env["export_tmp"].iterdir())
+        response = await asyncio.to_thread(env["client"].post, "/api/profiles/work/export/download", json={})
+        assert response.status_code == 200
+        assert "work/SOUL.md" in _extract_members(response.content)
+    finally:
+        job.cancel()
+        await asyncio.gather(job, return_exceptions=True)
+    assert not list(env["export_tmp"].iterdir())
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_slow_worker_launch_reaps_before_slot_reopens(env, monkeypatch):
+    from hermes_cli.profile_export import server
+
+    _seed_named_profile(env["hermes_home"])
+    loop = asyncio.get_running_loop()
+    on_loop = threading.get_ident()
+    entered = asyncio.Event()
+    release = threading.Event()
+    launched = []
+    start = server._start
+
+    def pause(target, root):
+        launched.append(threading.get_ident())
+        loop.call_soon_threadsafe(entered.set)
+        if launched[0] != on_loop:
+            assert release.wait(10)
+        process = start(target, root)
+        launched.append(process)
+        return process
+
+    async def send(message):
+        pytest.fail("no response after cancellation")
+
+    monkeypatch.setattr(server, "_start", pause)
+    job = asyncio.create_task(_download(env, asyncio.Event(), send))
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        job.cancel()
+    finally:
+        release.set()
+        await asyncio.gather(job, return_exceptions=True)
+    assert launched[0] != on_loop
+    assert job.cancelled()
+    assert launched[1].returncode is not None
+    assert not server._slot.locked()
+    assert not list(env["export_tmp"].iterdir())
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["disconnect", "cancel", "crash", "deadline"])
+async def test_export_reaps_real_worker_and_releases_slot(env, monkeypatch, outcome):
+    from hermes_cli.profile_export import server
+
+    profile = _seed_named_profile(env["hermes_home"])
+    original = (profile / "config.yaml").read_bytes()
+    other = _seed_named_profile(env["hermes_home"], "other")
+    destination = other / "expected-untouched.tar.gz"
+    destination.write_bytes(b"previous")
+    start = server._start
+    worker_ready = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    peer_gone = asyncio.Event()
+    sent_status = []
+
+    def pause(target, root):
+        # Stop the actual disposable interpreter before it receives input. Cancellation must
+        # reap even a worker that cannot execute a Python signal handler or a finally block.
+        process = start(target, root)
+        process.send_signal(signal.SIGSTOP)
+        loop.call_soon_threadsafe(worker_ready.put_nowait, process)
+        return process
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            sent_status.append(message["status"])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "_start", pause)
+        if outcome == "deadline":
+            patch.setattr(server, "_MAX_SECONDS", 0)
+        job = asyncio.create_task(_download(env, peer_gone, send))
+        process = await asyncio.wait_for(worker_ready.get(), 10)
+        try:
+            if outcome == "disconnect":
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=env["app"]),
+                                             base_url="http://127.0.0.1:9119") as client:
+                    for name in ("work", "other"):
+                        busy = await asyncio.wait_for(client.post(
+                            f"/api/profiles/{name}/export", headers={env["token_header"]: env["token"]},
+                            json={"output": str(destination)}), 10)
+                        assert busy.status_code == 429
+                peer_gone.set()
+            elif outcome == "cancel":
+                job.cancel()
+            elif outcome == "crash":
+                process.kill()
+            if outcome == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(job, 10)
+                assert not sent_status
+            else:
+                await asyncio.wait_for(job, 10)
+                assert sent_status == [{"disconnect": 499, "crash": 500, "deadline": 504}[outcome]]
+            assert process.returncode is not None
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await asyncio.to_thread(process.wait)
+            if not job.done():
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+    assert (profile / "config.yaml").read_bytes() == original
+    assert destination.read_bytes() == b"previous"
+    assert not list(env["export_tmp"].iterdir())
+    response = await asyncio.to_thread(env["client"].post, "/api/profiles/work/export/download", json={})
+    assert response.status_code == 200
+    assert "work/SOUL.md" in _extract_members(response.content)
+    assert not list(env["export_tmp"].iterdir())
 
 
 def test_export_download_streams_through_webapp_relay_proxy(env, monkeypatch):

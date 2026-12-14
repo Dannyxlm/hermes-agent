@@ -46,7 +46,7 @@ import { readJson, readKey, writeJson, writeKey } from '@/lib/storage'
 import type { SessionInfo, SessionMessage } from '@/types/hermes'
 
 import { $activeConnectionId } from './connections'
-import { $removedSessionIds } from './session-removal'
+import { $removedSessionIds, tombstoneRowIds } from './session-removal'
 
 /** The recent chats the index follows (Figma 1163:17707: "Data: 30 latest chats"). */
 export const INDEXED_CHAT_WINDOW = 30
@@ -186,6 +186,13 @@ export function forgetItemIndexOwner(connectionId: string): void {
   const owner = ownerKeyOf(connectionId)
   const timer = pendingPersists.get(owner)
 
+  inFlight.delete(owner)
+  for (const [id, scan] of scans) {
+    if (scan.owner === owner || scan.row.connection_id === owner) {
+      scans.delete(id)
+    }
+  }
+
   if (timer) {
     clearTimeout(timer)
     pendingPersists.delete(owner)
@@ -206,6 +213,12 @@ export function forgetItemIndexOwner(connectionId: string): void {
 export function removeIndexedChats(sessionIds: Iterable<string>): void {
   const ids = new Set(sessionIds)
   const now = Date.now()
+
+  for (const [id, scan] of scans) {
+    if (tombstoneRowIds(scan.row).some(target => ids.has(target))) {
+      scans.delete(id)
+    }
+  }
 
   for (const owner of Object.keys($itemIndex.get())) {
     const { snapshot } = ownerIndex(owner)
@@ -239,6 +252,13 @@ function installListeners(): void {
   listenersInstalled = true
 
   $removedSessionIds.listen(ids => removeIndexedChats(ids))
+  $activeConnectionId.listen(() => {
+    for (const [id, scan] of scans) {
+      if (!scan.row.connection_id) {
+        scans.delete(id)
+      }
+    }
+  })
 
   window.addEventListener('storage', event => {
     const owner = event.key?.startsWith(KEY_PREFIX) ? event.key.slice(KEY_PREFIX.length) : null
@@ -258,6 +278,18 @@ function installListeners(): void {
 
 const inFlight = new Map<string, Promise<void>>()
 
+interface ChatScan {
+  owner: string
+  row: SessionInfo
+  request: number
+  /** No set means an explicit read or the Library needs the whole result. */
+  readers?: Set<AbortSignal>
+  done: Promise<ArtifactLoadFailure[]>
+}
+
+const scans = new Map<string, ChatScan>()
+let requestId = 0
+
 function chatFromRow(owner: string, row: SessionInfo): Pick<IndexedChat, 'connectionId' | 'key' | 'profile'> {
   const connectionId = ownerKeyOf(row.connection_id ?? owner)
   const profile = row.profile || 'default'
@@ -267,13 +299,18 @@ function chatFromRow(owner: string, row: SessionInfo): Pick<IndexedChat, 'connec
 
 /** Read one chat's transcript into its records, pinned to the connection its row names (an
  *  unstamped row keeps the ambient route, as every other session read does). */
-async function readChat(row: SessionInfo) {
+async function readChat(row: SessionInfo, current: () => boolean) {
   const profile = row.profile || 'default'
   const scope = row.connection_id ? { connectionId: row.connection_id, profile } : profile
 
-  return loadArtifactsForSessions([row], (session, page) =>
-    getSessionMessages(session.id, scope, { ...page, includeCompacted: true, order: 'oldest' })
-  )
+  return loadArtifactsForSessions([row], (session, page) => {
+    // An unpinned page must never continue on a new machine.
+    if (!current()) {
+      throw new Error('Item index read superseded')
+    }
+
+    return getSessionMessages(session.id, scope, { ...page, includeCompacted: true, order: 'oldest' })
+  })
 }
 
 const lastActiveMs = (row: SessionInfo) => (row.last_active ?? 0) * 1000
@@ -290,17 +327,144 @@ function indexedFromRow(owner: string, row: SessionInfo, items: ArtifactRecord[]
   }
 }
 
+function joinScan(scan: ChatScan, reader?: AbortSignal) {
+  const readers = scan.readers
+
+  if (!reader) {
+    scan.readers = undefined
+  } else if (readers && !readers.has(reader)) {
+    readers.add(reader)
+    reader.addEventListener('abort', () => readers.delete(reader), { once: true })
+  }
+
+  return scan.done
+}
+
+/** Overview, Items and Library can all ask for the same long transcript. Share one complete
+ *  scan and collapse changes during that read to the last requested row. */
+function indexChat(owner: string, row: SessionInfo, request = ++requestId, reader?: AbortSignal): Promise<ArtifactLoadFailure[]> {
+  const { key } = chatFromRow(owner, row)
+  const id = `${owner}\u0000${key}`
+  const running = scans.get(id)
+
+  if (running) {
+    // A slow Library list can predate the pane request it is joining.
+    if (request > running.request) {
+      running.row = row
+      running.request = request
+    }
+
+    return joinScan(running, reader)
+  }
+
+  if (ownerIndex(owner).snapshot.chats[key]?.marker === sessionMarker(row)) {
+    return Promise.resolve([])
+  }
+
+  const scan: ChatScan = {
+    owner,
+    row,
+    request,
+    readers: new Set(),
+    done: Promise.resolve().then(() => runScan(id, key, scan))
+  }
+
+  scans.set(id, scan)
+
+  return joinScan(scan, reader)
+}
+
+async function runScan(id: string, key: string, scan: ChatScan): Promise<ArtifactLoadFailure[]> {
+  const { owner } = scan
+  const current = () => scans.get(id) === scan
+  const wanted = () => current() && (!scan.readers || scan.readers.size > 0)
+
+  if (!current()) {
+    return []
+  }
+
+  const before = ownerIndex(owner).snapshot
+  const prior = before.chats[key]
+
+  try {
+    while (wanted()) {
+      const { row } = scan
+      const marker = sessionMarker(row)
+
+      if (
+        (!row.connection_id && activeItemIndexOwner() !== owner) ||
+        tombstoneRowIds(row).some(target => $removedSessionIds.get().has(target)) ||
+        prior?.marker === marker
+      ) {
+        break
+      }
+
+      const requested = () => marker === sessionMarker(scan.row) && row.connection_id === scan.row.connection_id
+      let superseded = false
+      const result = await readChat(row, () => {
+        // Check at page boundaries. A shared consumer may still need the current request.
+        superseded = !wanted() || !requested()
+
+        return !superseded
+      })
+
+      if (!wanted()) {
+        break
+      }
+
+      if (superseded || !requested()) {
+        continue
+      }
+
+      if (result.failures.length) {
+        return result.failures
+      }
+
+      const snapshot = ownerIndex(owner).snapshot
+      const held = snapshot.chats[key]
+
+      // Honor a removal or a newer completed read from another window.
+      if (snapshot.removed[key] !== before.removed[key] || (held?.marker ?? null) !== (prior?.marker ?? null)) {
+        break
+      }
+
+      const chat = indexedFromRow(owner, scan.row, result.artifacts, marker)
+
+      if (held && held !== prior) {
+        // Only items that arrived during this read augment the authoritative transcript.
+        const known = new Set(prior?.items.map(item => item.id))
+
+        chat.items = mergeChatItems(chat.items, held.items.filter(item => !known.has(item.id)))
+      }
+
+      setSnapshot(owner, state => ({ ...state, chats: { ...state.chats, [key]: chat } }))
+      break
+    }
+
+    return []
+  } finally {
+    if (current()) {
+      scans.delete(id)
+    }
+  }
+}
+
 /** Profiles the list could not read this time keep their chats rather than losing them. */
 function failedProfiles(errors: undefined | Array<{ profile: string }>): Set<string> {
   return new Set((errors ?? []).map(error => error.profile || 'default'))
 }
 
-async function runRefresh(owner: string): Promise<void> {
-  const stillOwner = () => activeItemIndexOwner() === owner
-
-  setOwner(owner, { refreshing: true })
+async function runRefresh(owner: string, isCurrent: () => boolean, request: number): Promise<void> {
+  const stillOwner = () => isCurrent() && activeItemIndexOwner() === owner
+  let outcome: Partial<OwnerIndex> = {}
 
   try {
+    if (!stillOwner()) {
+      return
+    }
+
+    setOwner(owner, { refreshing: true })
+    const before = ownerIndex(owner).snapshot
     const list = await listAllProfileSessions(INDEXED_CHAT_WINDOW, 1)
 
     if (!stillOwner()) {
@@ -330,7 +494,11 @@ async function runRefresh(owner: string): Promise<void> {
         const held = chats[key]
         const title = artifactSessionTitle(row)
 
-        if (held && (held.title !== title || held.lastActive !== lastActiveMs(row))) {
+        if (!held || held.marker !== before.chats[key]?.marker) {
+          continue
+        }
+
+        if (held.title !== title || held.lastActive !== lastActiveMs(row)) {
           chats[key] = {
             ...held,
             title,
@@ -344,36 +512,32 @@ async function runRefresh(owner: string): Promise<void> {
       return { ...current, chats, removed, checkedAt: now }
     })
 
-    const stale = rows.filter(
-      row => ownerIndex(owner).snapshot.chats[chatFromRow(owner, row).key]?.marker !== sessionMarker(row)
-    )
-
     const failures: ArtifactLoadFailure[] = []
 
-    for (const row of stale) {
+    for (const row of rows) {
       // A switch of machine mid-refresh stops reading: later reads would dial the new one.
       if (!stillOwner()) {
         return
       }
 
-      const result = await readChat(row)
+      const key = chatFromRow(owner, row).key
+      const snapshot = ownerIndex(owner).snapshot
 
-      failures.push(...result.failures)
+      const unchanged = (snapshot.chats[key]?.marker ?? null) === (before.chats[key]?.marker ?? null)
 
-      if (!result.failures.length) {
-        setSnapshot(owner, current => {
-          const chat = indexedFromRow(owner, row, result.artifacts, sessionMarker(row))
-
-          return { ...current, chats: { ...current.chats, [chat.key]: chat } }
-        })
+      if (unchanged && snapshot.removed[key] === before.removed[key]) {
+        failures.push(...(await indexChat(owner, row, request)))
       }
     }
 
-    setOwner(owner, { error: null, failures })
+    outcome = { error: null, failures }
   } catch (error) {
-    setOwner(owner, { error })
+    outcome = { error }
   } finally {
-    setOwner(owner, { refreshing: false })
+    if (isCurrent()) {
+      inFlight.delete(owner)
+      setOwner(owner, { ...outcome, refreshing: false })
+    }
   }
 }
 
@@ -390,7 +554,8 @@ export function refreshItemIndex(): Promise<void> {
     return running
   }
 
-  const run = runRefresh(owner).finally(() => inFlight.delete(owner))
+  const request = ++requestId
+  const run: Promise<void> = Promise.resolve().then(() => runRefresh(owner, () => inFlight.get(owner) === run, request))
 
   inFlight.set(owner, run)
 
@@ -399,25 +564,10 @@ export function refreshItemIndex(): Promise<void> {
 
 /** Index one chat now (the items panel opened on a chat outside the Library's window, or one the
  *  index has not read yet) into `owner`'s index. A no-op when its marker is current. */
-export async function ensureChatIndexed(row: SessionInfo, owner = activeItemIndexOwner()): Promise<void> {
-  const key = chatFromRow(owner, row).key
-
-  if (ownerIndex(owner).snapshot.chats[key]?.marker === sessionMarker(row)) {
-    return
+export async function ensureChatIndexed(row: SessionInfo, owner = activeItemIndexOwner(), reader?: AbortSignal): Promise<void> {
+  if (!reader?.aborted) {
+    await indexChat(owner, row, undefined, reader)
   }
-
-  const result = await readChat(row)
-
-  // An unpinned read went to whichever machine was in front; keep it only if that is still `owner`.
-  if (result.failures.length || (!row.connection_id && activeItemIndexOwner() !== owner)) {
-    return
-  }
-
-  setSnapshot(owner, current => {
-    const chat = indexedFromRow(owner, row, result.artifacts, sessionMarker(row))
-
-    return { ...current, chats: { ...current.chats, [chat.key]: chat } }
-  })
 }
 
 // ── Live recording ─────────────────────────────────────────────────────────
@@ -429,14 +579,15 @@ export interface LiveChatRef {
   title?: string
 }
 
-/** Records the streamed messages of a chat into its owner's index (no transcript read). The chat's
- *  entry is found by id first, so a profile the event could not name still lands on its row. */
+/** Records the streamed messages of a chat into its owner's index. A named profile must never
+ *  inherit the items of a namesake chat on another profile. */
 export function recordChatMessages(chat: LiveChatRef, messages: SessionMessage[]): void {
   const owner = ownerKeyOf(chat.connectionId)
   const chats = ownerIndex(owner).snapshot.chats
 
-  const held =
-    Object.values(chats).find(entry => entry.sessionId === chat.sessionId && entry.connectionId === owner) ?? null
+  const held = chat.profile
+    ? chats[chatKey(owner, chat.profile, chat.sessionId)]
+    : Object.values(chats).find(entry => entry.sessionId === chat.sessionId && entry.connectionId === owner)
 
   const profile = held?.profile ?? (chat.profile || 'default')
   const title = held?.title ?? chat.title ?? ''
@@ -511,6 +662,7 @@ export function _resetItemIndexForTests(): void {
   }
 
   pendingPersists.clear()
+  scans.clear()
   inFlight.clear()
   hydrated.clear()
   $itemIndex.set({})

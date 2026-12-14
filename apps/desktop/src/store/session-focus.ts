@@ -1,7 +1,7 @@
 import { atom, computed } from 'nanostores'
 
 import { findGroup, findGroupOfPane } from '@/components/pane-shell/tree/model'
-import { $activeTreeGroup, $layoutTree } from '@/components/pane-shell/tree/store'
+import { $activeTreeGroup, $layoutTree, isSessionStripPane } from '@/components/pane-shell/tree/store'
 import { $workspaceMode } from '@/components/pane-shell/workspace-scope'
 
 import { $selectedStoredSessionId } from './session'
@@ -11,7 +11,8 @@ import { isRegisteredToolPanelPane } from './tool-panel-panes'
 export const TILE_PANE_PREFIX = 'session-tile:'
 const PLUGIN_PANE_PREFIX = 'plugin-workspace:'
 
-const isChatPane = (paneId?: string): boolean => paneId === 'workspace' || Boolean(paneId?.startsWith(TILE_PANE_PREFIX))
+const isChatPane = (paneId?: string): boolean => Boolean(paneId && isSessionStripPane(paneId))
+const isTilePane = (paneId?: string): boolean => paneId !== 'workspace' && isChatPane(paneId)
 
 // Chrome can own keyboard focus, but working in it (navigating the sessions
 // list, browsing Files, typing in Terminal) must not replace the chat being
@@ -73,7 +74,7 @@ export const $focusedTreePaneId = computed(
           : findGroupOfPane(tree, 'workspace')?.active
     }
 
-    if (active?.startsWith(TILE_PANE_PREFIX)) {
+    if (isTilePane(active)) {
       return active
     }
 
@@ -82,7 +83,7 @@ export const $focusedTreePaneId = computed(
     if (workspaceMode === 'bots' && tree) {
       const mainActive = findGroupOfPane(tree, 'workspace')?.active
 
-      if (mainActive?.startsWith(TILE_PANE_PREFIX)) {
+      if (isTilePane(mainActive)) {
         return mainActive
       }
     }
@@ -92,18 +93,20 @@ export const $focusedTreePaneId = computed(
 )
 
 /** The stored id of the session the user is working in: a focused
- *  `session-tile:<storedId>` pane IS that session, anything else falls back to
- *  the route-driven primary selection.
+ *  `session-tile:<storedId>` pane IS that session. A draft has no session yet.
+ *  Everything else falls back to the route-driven primary selection.
  *
  *  Lives HERE, not in session-states.ts, because low-level stores (the preview
  *  rail) need it and session-states imports them — defining it there made
  *  `session-states` ⇄ `preview` a load cycle. The inputs (the layout tree and
  *  the primary selection) are both leaf stores, so every consumer can share one
  *  derivation without dragging session-states in. */
-export const $focusedSessionIsTile = computed($focusedTreePaneId, active =>
-  Boolean(active?.startsWith(TILE_PANE_PREFIX))
-)
+export const $focusedSessionIsTile = computed($focusedTreePaneId, isTilePane)
 
 export const $focusedStoredSessionId = computed([$focusedTreePaneId, $selectedStoredSessionId], (active, selected) =>
-  active?.startsWith(TILE_PANE_PREFIX) ? active.slice(TILE_PANE_PREFIX.length) : selected
+  active?.startsWith(TILE_PANE_PREFIX)
+    ? active.slice(TILE_PANE_PREFIX.length)
+    : active?.startsWith('session-draft:')
+      ? null
+      : selected
 )

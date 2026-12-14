@@ -1,9 +1,28 @@
 import type { GatewayRequest } from '@/app/session/hooks/use-prompt-actions/utils'
-import { getQueuedPrompts, ownerHoldsQueueOf, unparkQueuedPrompts } from '@/store/composer-queue'
-import type { QueuedPromptEntry } from '@/store/composer-queue'
+import { getQueuedPrompts, ownerHoldsQueueOf, queueCardForDraft, type QueuedPromptEntry, queueDraftKey, queueParkVersion, unparkQueuedPrompts } from '@/store/composer-queue'
 import { observedUnknownMatches, reconcileBlockingUnknown, retireObservedUnknown } from '@/store/pending-submissions'
 import { captureSessionControlScope, sessionControlKey, sessionControlOwnerKey, type SessionControlScope } from '@/store/session-control-scope'
 import { requestForOwnedSession } from '@/store/session-states'
+
+function currentLostPrompt(
+  queueSessionKey: string,
+  admissionId: string,
+  owner: string | null,
+  expectedEntry?: QueuedPromptEntry
+) {
+  const candidates = getQueuedPrompts(queueSessionKey).filter(row => row.id === admissionId)
+  const entry = candidates.find(row => row.serverStatus === 'unknown' && queueCardForDraft(row, owner) &&
+    observedUnknownMatches(queueSessionKey, row))
+
+  // Protocol callers may have no card. A click must still match the exact
+  // owner and execution displayed when that card was rendered.
+  if (!owner || (candidates.length && !entry) || (expectedEntry && (
+    !entry || expectedEntry.id !== admissionId || !queueCardForDraft(expectedEntry, owner) ||
+    expectedEntry.serverExecutionGeneration !== entry.serverExecutionGeneration))) {
+    throw new Error('Queue owner or generation changed. Refresh the session.')
+  }
+  return entry
+}
 
 export async function discardLostPrompt(
   sessionId: string | null | undefined,
@@ -13,7 +32,8 @@ export async function discardLostPrompt(
   executionGeneration?: number,
   expectedEntry?: QueuedPromptEntry
 ): Promise<unknown> {
-  const entry = getQueuedPrompts(queueSessionKey).find(row => row.id === admissionId)
+  const owner = queueDraftKey(queueSessionKey, sessionId)
+  const entry = currentLostPrompt(queueSessionKey, admissionId, owner, expectedEntry)
   const scope = captureSessionControlScope(queueSessionKey)
 
   if (expectedEntry?.observedUnknown && (!entry?.observedUnknown ||
@@ -36,6 +56,7 @@ export async function discardLostPrompt(
   })
 
   if (entry?.observedUnknown && retireObservedUnknown(queueSessionKey, entry, result) &&
+      queueDraftKey(queueSessionKey, sessionId) === owner &&
       sessionControlOwnerKey(scope) === sessionControlOwnerKey(captureSessionControlScope(queueSessionKey))) {
     await refreshUnknownBarriers(targetSessionId, queueSessionKey, request, scope)
   }
@@ -99,11 +120,15 @@ export async function resumeParkedQueue(
   queueSessionKey: string,
   request: GatewayRequest | undefined
 ): Promise<void> {
+  const owner = queueDraftKey(queueSessionKey, sessionId)
+  if (!owner) { throw new Error('Queue owner changed; refresh the session') }
+
+  const resumeVersion = queueParkVersion(owner)
   if (request && ownerHoldsQueueOf(queueSessionKey)) {
     await resumeHeldQueue(sessionId, queueSessionKey, request)
   }
 
-  unparkQueuedPrompts(queueSessionKey)
+  unparkQueuedPrompts(queueSessionKey, owner, resumeVersion)
 }
 
 /** Withdraw a server-queued admission. The authority settles every waiter and its pending fanout

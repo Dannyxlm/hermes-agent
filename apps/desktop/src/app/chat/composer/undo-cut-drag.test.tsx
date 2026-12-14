@@ -115,6 +115,54 @@ async function dropText(editor: HTMLElement, dragged: string) {
   })
 }
 
+describe('main composer undo with native editing events', () => {
+  it('banks one pre-edit snapshot for a burst with spaces and collapsed Backspace', async () => {
+    const editor = await openComposer()
+    const original = editor.textContent!
+    const copies = vi.spyOn(Range.prototype, 'cloneContents')
+
+    try {
+      for (const key of ['x', ' ', 'y', 'Backspace']) {
+        const before = editor.textContent!
+        select(editor, before.length, before.length)
+        fireEvent.keyDown(editor, { key })
+        const inputType = key === 'Backspace' ? 'deleteContentBackward' : 'insertText'
+        fireEvent(editor, new InputEvent('beforeinput', { bubbles: true, inputType }))
+        editor.textContent = key === 'Backspace' ? before.slice(0, -1) : before + key
+        fireEvent.input(editor, { inputType })
+      }
+
+      expect(editor.textContent).toBe(original + 'x ')
+      expect(copies).toHaveBeenCalledTimes(1)
+      await undo(editor)
+      expect(editor.textContent).toBe(original)
+      fireEvent.keyDown(editor, { key: 'z', metaKey: true, shiftKey: true })
+      expect(editor.textContent).toBe(original + 'x ')
+    } finally {
+      copies.mockRestore()
+    }
+  })
+
+  it('restores the pre-composition draft without intermediate IME text', async () => {
+    const editor = await openComposer()
+    const original = editor.textContent!
+    select(editor, original.length, original.length)
+    fireEvent.compositionStart(editor)
+    for (const text of ['に', '日本']) {
+      fireEvent(editor, new InputEvent('beforeinput', {
+        bubbles: true, data: text, inputType: 'insertCompositionText', isComposing: true
+      }))
+      editor.textContent = original + text
+      fireEvent.input(editor)
+    }
+    fireEvent.compositionEnd(editor, { data: '日本' })
+    await undo(editor)
+    expect(editor.textContent).toBe(original)
+    fireEvent.keyDown(editor, { key: 'z', metaKey: true, shiftKey: true })
+    expect(editor.textContent).toBe(original + '日本')
+  })
+})
+
 describe('main composer undo — cut and drag coverage', () => {
   it('undo restores text removed by a cut', async () => {
     const editor = await openComposer()

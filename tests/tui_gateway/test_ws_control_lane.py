@@ -67,7 +67,8 @@ def rig(monkeypatch):
             table[method] = ev
         return ev
 
-    async def dispatch(authority, req, method, transport):
+    async def dispatch(authority, req, method, transport, *, read=False):
+        assert not read, "these controls and mutations must stay off the read pool"
         log.append(f"start:{method}")
         event_for(started, method).set()
         gate = gates.get(method)

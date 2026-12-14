@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
@@ -20,7 +21,7 @@ from starlette.testclient import TestClient
 def stores(tmp_path, monkeypatch):
     from hermes_cli import profiles
     from hermes_constants import get_hermes_home
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     root = get_hermes_home()
@@ -38,13 +39,13 @@ def stores(tmp_path, monkeypatch):
     for sid, timestamp in (("first", 900), ("other", 800), ("older", 700)):
         db.create_session(sid, source="desktop")
         db.append_message(session_id=sid, role="user", content="héllo " + sid)
-        db._conn.execute("UPDATE sessions SET started_at=?, last_activity_at=? WHERE id=?",
+        db.connection.execute("UPDATE sessions SET started_at=?, last_activity_at=? WHERE id=?",
                          (timestamp, timestamp, sid))
-        db._conn.execute("UPDATE messages SET timestamp=? WHERE session_id=?", (timestamp, sid))
+        db.connection.execute("UPDATE messages SET timestamp=? WHERE session_id=?", (timestamp, sid))
     db.create_session("child", source="subagent", parent_session_id="first",
                       model_config={"_delegate_from": "first"})
     db.append_message(session_id="child", role="user", content="child preview")
-    db._conn.commit()
+    db.connection.commit()
     db.close()
     with sqlite3.connect(home / "state.db") as conn:
         conn.execute("PRAGMA journal_mode=DELETE")
@@ -57,7 +58,7 @@ def route(request, stores):
 
     sidebar = request.param == "sidebar"
     path = "/api/profiles/sessions" + ("/sidebar" if sidebar else "")
-    handler = profiles.get_profiles_sessions_sidebar if sidebar else profiles.get_profiles_sessions
+    handler = profiles._sidebar_sessions_payload if sidebar else profiles._profile_sessions_payload
     params = ({"recents_profile": stores.name, "recents_limit": 1,
                "recents_exclude": "cron,subagent"} if sidebar else
               {"profile": stores.name, "limit": 1, "exclude_sources": "cron,subagent"})
@@ -71,8 +72,15 @@ def route(request, stores):
 
 
 def _get(route, *, raw=False, **overrides):
-    response = (route.oracle if raw else route.client).get(
-        route.path, params={**route.params, **overrides})
+    params = {**route.params, **overrides}
+    if raw:
+        # The oracle should neither consume nor invalidate the cache under test.
+        from hermes_cli.web_routers import profiles
+        with patch.object(profiles, "_sidebar_profile_cache_get", return_value=None), \
+                patch.object(profiles, "_sidebar_profile_cache_put"):
+            response = route.oracle.get(route.path, params=params)
+    else:
+        response = (route.oracle if raw else route.client).get(route.path, params=params)
     assert response.status_code == 200, response.text
     return response
 
@@ -89,7 +97,7 @@ def _sql(stores, statement, values=()):
 
 def _mutate(stores, mutation, monkeypatch):
     from hermes_cli.config import atomic_config_write
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB
 
     db_actions = {
         "archive": ("set_session_archived", ("first", True), {}),
@@ -169,6 +177,26 @@ def test_next_call_observes_mutation(route, stores, mutation, monkeypatch):
         assert [row["id"] for row in _rows(route, changed)] == ["other"]
 
 
+def test_listing_does_not_cache_a_transient_policy_under_another_key(route, stores, monkeypatch):
+    from hermes_cli import session_listing
+
+    # The normal and locked cache checks agree. A separate third read inside
+    # the builder used to omit delegates, then publish those rows under True.
+    calls = 0
+
+    def visibility(home):
+        nonlocal calls
+        assert home == stores.home
+        calls += 1
+        return calls != 3
+
+    monkeypatch.setattr(session_listing, "show_subagent_sessions", visibility)
+    params = {"recents_limit" if route.sidebar else "limit": 10}
+    for _ in range(2):
+        rows = _rows(route, _get(route, **params))
+        assert {row["id"] for row in rows} == {"child", "first", "other", "older"}
+
+
 def test_unchanged_request_skips_reads_and_serialization(route, stores, monkeypatch):
     from hermes_cli.web_routers import profiles
     from starlette.responses import JSONResponse
@@ -190,7 +218,7 @@ def test_unchanged_request_skips_reads_and_serialization(route, stores, monkeypa
 
 @pytest.mark.parametrize("change", ["missing", "create", "replace", "roster_add", "roster_rename", "roster_remove"])
 def test_store_and_roster_identity_changes(route, stores, change):
-    from hermes_state import SessionDB
+    from tests.persistence_sqlite.core._fork_store import SessionDB
 
     if change.startswith("roster"):
         route.params.update({"recents_profile": "all"} if route.sidebar else {"profile": "all"})
@@ -346,6 +374,46 @@ def test_all_returned_activity_deadlines_are_observed(route, stores):
     assert all(row["is_active"] for row in _rows(route, _get(route)))
 
 
+def test_a_descheduled_reader_does_not_flush_warm_responses(route, stores, monkeypatch):
+    """Thread scheduling is not a wall clock rollback."""
+    from hermes_cli.web_routers import profile_sessions_cache as cache, profiles
+
+    warm = _get(route)
+    entered, release = threading.Event(), threading.Event()
+    lookup = cache._ResponseBytesCache.get
+
+    def delayed(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(cache._ResponseBytesCache, "get", delayed)
+    with patch.object(profiles, "_hydrate_profile_windows", wraps=profiles._hydrate_profile_windows) as hydrate, \
+            ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(_get, route)
+        try:
+            assert entered.wait(10)
+            stores.clock[0] += 0.1
+            assert _get(route).content == warm.content
+        finally:
+            release.set()
+        assert first.result(10).content == warm.content
+        hydrate.assert_not_called()
+
+
+def test_slow_path_resolution_does_not_hold_the_revision_lock(monkeypatch, tmp_path):
+    from hermes_cli.web_routers import profile_sessions_cache as cache
+
+    def resolve(home):
+        assert not cache._REVISION_LOCK.locked()
+        return str(home)
+
+    monkeypatch.setattr(cache, "_norm_home", resolve)
+    cache.invalidate_profile_cache(tmp_path)
+    cache.invalidate_projects_tree_cache(tmp_path)
+
+
 def test_build_race_is_not_published_as_stable(route, stores, monkeypatch):
     from hermes_cli.web_routers import profiles
 
@@ -374,12 +442,12 @@ def test_single_flight_rechecks_after_waiting(route, stores, monkeypatch, mutate
     entered = threading.Event()
     checked = threading.Event()
     release = threading.Event()
-    tag = profiles._tag_rows
-    tags = []
+    hydrate = profiles._hydrate_profile_windows
+    hydrations = []
 
-    def blocked_tag(*args, **kwargs):
-        rows = tag(*args, **kwargs)
-        tags.append(rows)
+    def blocked_hydration(*args, **kwargs):
+        rows = hydrate(*args, **kwargs)
+        hydrations.append(rows)
         if not entered.is_set():
             entered.set()
             assert release.wait(30)
@@ -394,7 +462,7 @@ def test_single_flight_rechecks_after_waiting(route, stores, monkeypatch, mutate
             checked.set()
         return targets
 
-    monkeypatch.setattr(profiles, "_tag_rows", blocked_tag)
+    monkeypatch.setattr(profiles, "_hydrate_profile_windows", blocked_hydration)
     monkeypatch.setattr(profiles, seam, checked_targets)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(_get, route)
@@ -411,7 +479,47 @@ def test_single_flight_rechecks_after_waiting(route, stores, monkeypatch, mutate
         assert _rows(route, second_response)[0]["title"] == "while waiting"
     else:
         assert first_response.content == second_response.content
-        assert len(tags) == (3 if route.sidebar else 1)
+        assert len(hydrations) == 1
+
+
+@pytest.mark.parametrize("elapsed,builds", [(6, 1), (31, 2)])
+def test_queued_request_shares_only_until_hard_expiry(route, stores, monkeypatch, elapsed, builds):
+    """One waiter actually reaches the generation lock while the first read is in progress."""
+    from hermes_cli.web_routers import profile_sessions_cache as cache, profiles
+
+    entered = threading.Event()
+    joined = threading.Event()
+    finish = threading.Event()
+    original = profiles._hydrate_profile_windows
+    lock = cache._ResponseBytesCache.refresh_lock
+    hydrations = []
+
+    def mark_waiter(self, args):
+        result = lock(self, args)
+        if result.locked():
+            joined.set()
+        return result
+
+    def stall(*args, **kwargs):
+        hydrations.append(True)
+        if not entered.is_set():
+            entered.set()
+            assert finish.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cache._ResponseBytesCache, "refresh_lock", mark_waiter)
+    monkeypatch.setattr(profiles, "_hydrate_profile_windows", stall)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(_get, route)
+        assert entered.wait(10)
+        second = pool.submit(_get, route)
+        try:
+            assert joined.wait(10)
+            stores.clock[0] += elapsed
+        finally:
+            finish.set()
+        assert first.result(10).content == second.result(10).content
+    assert len(hydrations) == builds
 
 
 @pytest.mark.parametrize("budget", ["entries", "bytes", "oversized"])
@@ -457,7 +565,7 @@ def test_bound_arguments_separate_flat_wire_responses(stores, params):
     app = FastAPI()
     app.include_router(profiles.sessions_router)
     raw = FastAPI()
-    raw.add_api_route("/api/profiles/sessions", inspect.unwrap(profiles.get_profiles_sessions))
+    raw.add_api_route("/api/profiles/sessions", inspect.unwrap(profiles._profile_sessions_payload))
     with TestClient(app) as client, TestClient(raw) as oracle:
         query = {"profile": stores.name}
         assert client.get("/api/profiles/sessions", params=query).status_code == 200
@@ -470,10 +578,10 @@ def test_bound_arguments_separate_flat_wire_responses(stores, params):
 def test_all_profile_refresh_does_not_block_a_single_profile(monkeypatch):
     from hermes_cli.web_routers import profile_sessions_cache as module
     entered, release = threading.Event(), threading.Event()
-    monkeypatch.setattr(module, '_dependencies', lambda args, listing: tuple(args.items()))
+    monkeypatch.setattr(module, '_dependencies', lambda args, listing: module.ListingSnapshot(tuple(args.items()), (), None, ()))
 
     @module.profile_sessions_response_cache('sessions')
-    def listing(profile, full=False, archived='exclude', order='recent'):
+    def listing(profile, full=False, archived='exclude', order='recent', *, snapshot=None):
         if profile == 'all':
             entered.set()
             assert release.wait(10)

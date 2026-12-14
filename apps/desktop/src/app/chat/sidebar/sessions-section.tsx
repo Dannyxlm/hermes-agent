@@ -18,6 +18,7 @@ import {
   type SidebarListRow,
   toSessionRows
 } from '@/lib/session-date-groups'
+import { sessionListRowKey } from '@/lib/session-list-membership'
 import { sessionBucketLabel } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import {
@@ -30,6 +31,7 @@ import {
 import type { AgentProfileRoute } from '@/store/profile'
 import { sessionPinId } from '@/store/session'
 import { $sessionDotStateById, hasLiveTurn } from '@/store/session-dot-state'
+import { sessionUnread } from '@/store/session-unread-remote'
 
 import { SIDEBAR_FOCUS_VISIBLE, SidebarDateDivider, SidebarSectionMeta } from './chrome'
 import { GatewayProfileGroups } from './gateway-groups'
@@ -125,7 +127,7 @@ interface SidebarSessionsSectionProps {
   onArchiveSession: (sessionId: string, session?: SessionInfo) => void
   onBranchSession?: (sessionId: string, profile?: string, session?: SessionInfo) => void
   onTogglePin: (sessionId: string) => void
-  onToggleUnread: (sessionId: string) => void
+  onToggleUnread: (sessionId: string, session: SessionInfo) => void
   onNewSessionInWorkspace?: (path: null | string, owner?: AgentProfileRoute) => void
   /** Create a new session as a tile at a drop target (drag from a project "+"). */
   onNewSessionSplit?: NewSessionSplitHandler
@@ -299,21 +301,20 @@ export function SidebarSessionsSection({
         onBranch: onBranchSession ? () => onBranchSession(session.id, session.profile, session) : undefined,
         onDelete: () => onDeleteSession(session.id, session),
         onPin: () => onTogglePin(sessionPinId(session)),
-        onToggleUnread: () => onToggleUnread(session.id),
+        onToggleUnread: () => onToggleUnread(session.id, session),
         onResume: () => onResumeSession(session.id, session),
         reorderable: draggable && !branchStem,
         session,
         showProfile: showProfileTags,
-        unread: session.unread === true
+        unread: sessionUnread(session)
       }
 
-      // Key by (profile, id): twins with the same stored id in two profiles
-      // are distinct rows (#92454) — a bare-id key makes React misattribute
-      // one twin's rendered state to the other.
+      // A menu must remain attached to its row across reorders, even for
+      // same-profile clones on two gateways.
       return draggable && !branchStem ? (
-        <SortableSidebarSessionRow key={`${session.profile ?? ''}::${session.id}`} {...rowProps} />
+        <SortableSidebarSessionRow key={sessionListRowKey(session)} {...rowProps} />
       ) : (
-        <SidebarSessionRow key={`${session.profile ?? ''}::${session.id}`} {...rowProps} />
+        <SidebarSessionRow key={sessionListRowKey(session)} {...rowProps} />
       )
     },
     [

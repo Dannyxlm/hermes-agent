@@ -79,6 +79,36 @@ def is_read(req: Any) -> bool:
     return isinstance(req, dict) and req.get("method") in READ_METHODS
 
 
+def _named(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def staged_photo_session(req: Any) -> str | None:
+    """An operation receipt is isolated from the mutable legacy attachment queue."""
+    if not isinstance(req, dict) or req.get("method") != "image.attach_bytes":
+        return None
+    params = req.get("params")
+    from tui_gateway.attachment_operations import valid_operation_id
+    if isinstance(params, dict) and valid_operation_id(params.get("operation_id")) and _named(params.get("session_id")):
+        return params["session_id"].strip()
+    return None
+
+
+def independent_of_photo(req: Any, owner: str) -> bool:
+    """Only independent foreground work may pass staging. Unknown dependencies still wait."""
+    if not isinstance(req, dict) or not isinstance(params := req.get("params", {}), dict):
+        return False
+    method, sid = req.get("method"), params.get("session_id")
+    if method == "session.create":
+        return sid is None and params.get("parent_session_id") is None and _named(params.get("idempotency_key"))
+    if not is_read(req):
+        return False
+    if method == "session.info":
+        return _named(sid) and sid.strip() != owner
+    return sid is None and method in ("mobile.capabilities", "profiles.list", "projects.list",
+                                      "family.overview", "model.options")
+
+
 async def run_blocking(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     """``asyncio.to_thread`` on the read pool: the caller's context (transport, profile scope, the
     route-metrics observation) carries into the worker."""

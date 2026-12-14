@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
 import { changeNoticeOwnerKey, normalizeChangeConnectionId } from '@/store/change-notice-keys'
@@ -14,10 +14,12 @@ import {
 import { observePortalBackendSessionsSupport } from '@/store/portal-projects'
 import { syncPortalAgentProjects } from '@/store/portal-projects-sync'
 import { $projects } from '@/store/projects'
+import { $sidebarLoading } from '@/store/sidebar-loading'
 
 import { agentKey, agentOwner } from '../use-simplified-agents'
 
 const LIVE_TICK_COALESCE_MS = 800
+const BACKGROUND_OWNERS_PER_GATEWAY = 2
 
 export interface PortalSyncAgentRef {
   connectionId: null | string
@@ -116,8 +118,7 @@ export function selectPortalOwnersForSyncQueue(
 
     const normConn = normalizeChangeConnectionId(owner.connectionId)
     const ownerKey = changeNoticeOwnerKey(owner.connectionId, owner.profile)
-    const needsSync =
-      queue.unscoped || queue.unscopedConnections.has(normConn) || queue.owners.has(ownerKey)
+    const needsSync = queue.unscoped || queue.unscopedConnections.has(normConn) || queue.owners.has(ownerKey)
 
     if (needsSync) {
       seen.add(key)
@@ -126,6 +127,106 @@ export function selectPortalOwnersForSyncQueue(
   }
 
   return targets
+}
+
+/** Each owner requests both projects.list and projects.tree. Limit only
+ *  background refreshes, independently per source, across roster changes. */
+function createPortalRefreshQueue() {
+  let open = false
+  let selected = ''
+  let scheduled = new Set<string>()
+  let visible = new Set<string>()
+  const pending = new Map<string, AgentSidebarOwner>()
+  const running = new Map<string, Set<string>>()
+
+  const drain = () => {
+    if (!open) {
+      return
+    }
+
+    for (const [key, owner] of pending) {
+      const source = owner.connectionId || 'local'
+      const active = running.get(source) ?? new Set<string>()
+      const background = active.size - Number(active.has(selected))
+      if (active.has(key) || (key !== selected && ($sidebarLoading.get() || background >= BACKGROUND_OWNERS_PER_GATEWAY))) {
+        continue
+      }
+
+      pending.delete(key)
+      active.add(key)
+      running.set(source, active)
+      const done = () => {
+        if (running.get(source) !== active) {
+          return
+        }
+        active.delete(key)
+        if (!active.size) {
+          running.delete(source)
+        }
+        drain()
+      }
+      void syncPortalAgentProjects(owner).then(done, done)
+    }
+  }
+
+  return {
+    connect() {
+      open = true
+      const stop = $sidebarLoading.listen(drain)
+
+      return () => {
+        open = false
+        stop()
+        running.clear()
+        scheduled.clear()
+        visible.clear()
+        pending.clear()
+      }
+    },
+    select(owner: AgentSidebarOwner) {
+      const key = agentSidebarKey(owner)
+      // The active project's separate list reader also publishes $projects
+      // for this notice. Its echo must not start a second Portal refresh.
+      if (key === selected && scheduled.has(key) && visible.has(key)) {
+        return
+      }
+      selected = key
+      if (!running.get(owner.connectionId || 'local')?.has(key)) {
+        pending.set(key, owner)
+      }
+      drain()
+    },
+    roster(agents: readonly PortalSyncAgentRef[]) {
+      const next = new Set<string>()
+      for (const agent of agents) {
+        const owner = agentOwner(agent)
+        const key = agentSidebarKey(owner)
+        if (key !== selected && !next.has(key) && (!visible.has(key) || pending.has(key))) {
+          pending.set(key, owner)
+        }
+        next.add(key)
+      }
+      for (const key of pending.keys()) {
+        if (!next.has(key)) {
+          pending.delete(key)
+        }
+      }
+      visible = next
+      drain()
+    },
+    scheduled(owners: AgentSidebarOwner[]) {
+      scheduled = new Set(owners.map(agentSidebarKey))
+    },
+    changed(owners: AgentSidebarOwner[]) {
+      scheduled.clear()
+      // A notice that arrived during an older read must get one fresh pass
+      // after it finishes. Joining the older promise loses the new revision.
+      for (const owner of owners) {
+        pending.set(agentSidebarKey(owner), owner)
+      }
+      drain()
+    }
+  }
 }
 
 /** Sync backend `projects.db` records into `$portalAgentProjects` for every visible agent and
@@ -139,9 +240,15 @@ export function useSyncPortalBackendProjects(
   activeProfile: string
 ) {
   const activeBackendProjects = useStore($projects)
-  const agentSyncKeys = agents.map(agent => agentSidebarKey(agentOwner(agent))).join('|')
+  const [refresh] = useState(createPortalRefreshQueue)
   const agentsRef = useRef(agents)
   agentsRef.current = agents
+
+  useEffect(() => {
+    if (gatewayState === 'open') {
+      return refresh.connect()
+    }
+  }, [gatewayState, refresh])
 
   useEffect(() => {
     for (const agent of agents) {
@@ -159,18 +266,15 @@ export function useSyncPortalBackendProjects(
       return
     }
 
-    const seen = new Set<string>()
+    // A selection always bypasses the background limit.
+    refresh.select({ connectionId: activeConnection, profile: activeProfile || 'default' })
+  }, [activeBackendProjects, activeConnection, activeProfile, gatewayState, refresh])
 
-    for (const agent of agentsRef.current) {
-      const owner = agentOwner(agent)
-      const key = agentSidebarKey(owner)
-
-      if (!seen.has(key)) {
-        seen.add(key)
-        void syncPortalAgentProjects(owner)
-      }
+  useEffect(() => {
+    if (gatewayState === 'open') {
+      refresh.roster(agents)
     }
-  }, [agentSyncKeys, gatewayState])
+  }, [agents, gatewayState, refresh])
 
   useEffect(() => {
     if (gatewayState !== 'open') {
@@ -185,12 +289,15 @@ export function useSyncPortalBackendProjects(
       const queue = pendingQueue
       pendingQueue = createPortalProjectSyncQueue()
 
-      for (const owner of selectPortalOwnersForSyncQueue(agentsRef.current, queue)) {
-        void syncPortalAgentProjects(owner)
-      }
+      refresh.changed(selectPortalOwnersForSyncQueue(agentsRef.current, queue))
     }
 
     const schedule = () => {
+      const owners = selectPortalOwnersForSyncQueue(agentsRef.current, pendingQueue)
+      if (!owners.length) {
+        return
+      }
+      refresh.scheduled(owners)
       if (timer === null) {
         timer = window.setTimeout(flush, LIVE_TICK_COALESCE_MS)
       }
@@ -201,10 +308,7 @@ export function useSyncPortalBackendProjects(
         return
       }
 
-      if (
-        recordSessionsNoticeForPortalSync(pendingQueue, sessionsChangeNoticeForTick(tick)) &&
-        selectPortalOwnersForSyncQueue(agentsRef.current, pendingQueue).length > 0
-      ) {
+      if (recordSessionsNoticeForPortalSync(pendingQueue, sessionsChangeNoticeForTick(tick))) {
         schedule()
       }
     })
@@ -214,10 +318,7 @@ export function useSyncPortalBackendProjects(
         return
       }
 
-      if (
-        recordProjectsNoticeForPortalSync(pendingQueue, projectsChangeNoticeForTick(tick)) &&
-        selectPortalOwnersForSyncQueue(agentsRef.current, pendingQueue).length > 0
-      ) {
+      if (recordProjectsNoticeForPortalSync(pendingQueue, projectsChangeNoticeForTick(tick))) {
         schedule()
       }
     })
@@ -230,13 +331,5 @@ export function useSyncPortalBackendProjects(
         window.clearTimeout(timer)
       }
     }
-  }, [gatewayState])
-
-  useEffect(() => {
-    if (gatewayState !== 'open') {
-      return
-    }
-
-    void syncPortalAgentProjects({ connectionId: activeConnection ?? null, profile: activeProfile || 'default' })
-  }, [activeBackendProjects, activeConnection, activeProfile, gatewayState])
+  }, [gatewayState, refresh])
 }

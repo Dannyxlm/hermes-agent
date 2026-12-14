@@ -5,9 +5,96 @@ the bodies close over server.py globals through ``method_ctx.bind_module`` exact
 publication still runs from the parent's ``register()``.
 """
 
+import contextlib
+import threading
+import time
+import typing
+import weakref
+
 from .method_ctx import HandlerRegistry, bind_module
 
+if typing.TYPE_CHECKING:
+    # Installed by bind_module into the same namespace as methods_session.
+    from tui_gateway import methods_session, model_switch, server, session_registry, session_workdir
+
+    _ok = server._ok
+    logger = server.logger
+    _sessions = server._sessions
+    _sessions_lock = server._sessions_lock
+    _SavedBranch = server._SavedBranch
+    _idempotency_keys = server._idempotency_keys
+    _IDEMPOTENCY_KEY_TTL = server._IDEMPOTENCY_KEY_TTL
+    _session_info = server._session_info
+    _init_session = session_registry._init_session
+    _unregister_session_notify = session_registry._unregister_session_notify
+    _session_cwd = session_workdir._session_cwd
+    _str_param = methods_session._str_param
+    _launch_home = server._launch_home
+    current_transport = server.current_transport
+    Path = server.Path
+    _session_profile_runtime_scope = model_switch._session_profile_runtime_scope
+
 _registry = HandlerRegistry()
+_SESSION_RETRY_GATES = weakref.WeakValueDictionary()
+
+
+def _session_retry_key(params: dict, profile_home, parent_id: str | None) -> tuple[str, str, str, str] | None:
+    """A retry can change verb or connection. Two logins can share the same machine owner."""
+    key = _str_param(params, "idempotency_key")
+    if not key:
+        return None
+    from gateway.session_identity import authenticated_principal_digest, is_authenticated_identity
+    identity = getattr(current_transport(), "auth_identity", None)
+    caller = authenticated_principal_digest(identity) if isinstance(identity, dict) and is_authenticated_identity(identity) else ""
+    return str(Path(profile_home or _launch_home()).resolve()), parent_id or "", caller, key
+
+
+@contextlib.contextmanager
+def _session_retry(key):
+    """Serialize first attempts through seed/build. Wait outside the registry and parent locks.
+
+    The callers own the only strong references to a gate. Exiting on an error or cancellation
+    releases the waiter to recheck the registry. Each verb still builds its own reply.
+    """
+    if key is None:
+        yield None
+        return
+    with _sessions_lock:
+        gate = _SESSION_RETRY_GATES.get(key)
+        if gate is None:
+            gate = _SESSION_RETRY_GATES[key] = threading.Lock()
+    with gate:
+        with _sessions_lock:
+            now = time.time()
+            expired = [k for k, (_, ts) in _idempotency_keys.items() if now - ts > _IDEMPOTENCY_KEY_TTL]
+            for k in expired:
+                _idempotency_keys.pop(k, None)
+            target, _ = _idempotency_keys.get(key, (None, 0.0))
+            if isinstance(target, _SavedBranch):
+                _idempotency_keys[key] = (target, now)
+                existing = target
+            elif target is not None and (child := _sessions.get(target)) is not None:
+                _idempotency_keys[key] = (target, now)
+                existing = target, child
+            else:
+                _idempotency_keys.pop(key, None)
+                existing = None
+        if existing is None:
+            yield None
+            return
+    yield existing
+
+
+def _publish_session_retry(key, sid, *, title=None):
+    """Only a registered child that finished its seed/build can answer a retry."""
+    if key is None:
+        return
+    with _sessions_lock:
+        if (child := _sessions.get(sid)) is not None:
+            _idempotency_keys[key] = (sid, time.time())
+            if title is not None:
+                child["branch_title"] = title
+
 
 # ── session.branch ───────────────────────────────────────────────────
 def _branch_title(db, parent_key: str) -> str:
@@ -24,6 +111,23 @@ def _visible_branch_history(messages) -> list:
             and _coerce_message_text(message.get("content")).strip()]
 
 
+def _rollback_branch_registration(sid: str, key: str, agent) -> None:
+    """Drop our incomplete registration before releasing the build scope. Never end the saved row."""
+    with _sessions_lock:
+        child = _sessions.get(sid)
+        if (not child or child.get("agent") is not agent or child.get("session_key") != key
+                or child.get("running") or child.get("inflight_turn") or child.get("active_session_lease")):
+            return
+        _sessions.pop(sid)
+    if (stop := child.get("_notif_stop")) is not None:
+        stop.set()
+    with contextlib.suppress(Exception):
+        if not child.get("_lease_taken_over"):
+            _unregister_session_notify(key, child)
+    with contextlib.suppress(Exception):
+        agent.close()
+
+
 def _build_branch_agent(session: dict, new_sid: str, new_key: str, history: list, source: str):
     """Build + register the branched agent in the parent's profile; the DEDICATED db handle is ours until
     ``_transfer_db_to_agent`` (released here on failure)."""
@@ -38,9 +142,13 @@ def _build_branch_agent(session: dict, new_sid: str, new_key: str, history: list
                                            cwd_override=_session_cwd(session),
                                            context_cwd_is_launch_artifact=_context_cwd_is_launch_artifact(session),
                                            auth_user_id=parent_user_id)
-            _init_session(new_sid, new_key, agent, list(history), cols=session.get("cols", 80),
-                          cwd=_session_cwd(session), session_db=branch_db, source=source, profile_home=parent_home,
-                          explicit_cwd=bool(session.get("explicit_cwd")))
+            try:
+                _init_session(new_sid, new_key, agent, list(history), cols=session.get("cols", 80),
+                              cwd=_session_cwd(session), session_db=branch_db, source=source, profile_home=parent_home,
+                              explicit_cwd=bool(session.get("explicit_cwd")))
+            except BaseException:
+                _rollback_branch_registration(new_sid, new_key, agent)
+                raise
             _transfer_db_to_agent(agent, branch_db)
             branch_owns_db, branch_persistence = False, None
         if new_sid in _sessions:
@@ -86,21 +194,18 @@ def _branch_source_history(db, session: dict, old_key: str) -> list:
 
 
 def _branch_live(rid, params: dict, session: dict, *, omit_messages: bool = False) -> dict:
-    # Idempotency (#65410, same registry as session.create): a client retrying a
-    # branch whose first response was lost gets the SAME child, not a duplicate.
-    idem_key = _str_param(params, "idempotency_key") or None
-    if idem_key is not None:
-        with _sessions_lock:
-            now_gc = time.time()
-            existing_sid, ts = _idempotency_keys.get(idem_key, (None, 0.0))
-            if existing_sid is not None and existing_sid in _sessions:
-                if now_gc - ts <= _IDEMPOTENCY_KEY_TTL:
-                    # Refresh the TTL so back-to-back retries don't age out mid-flight.
-                    _idempotency_keys[idem_key] = (existing_sid, now_gc)
-                    return _ok(rid, _branch_idempotent_hit(existing_sid, _sessions[existing_sid], omit_messages))
-                _idempotency_keys.pop(idem_key, None)
-            # Stale key (child closed) or first attempt: fall through to a fresh
-            # branch, which re-registers the key below.
+    idem_key = _session_retry_key(params, session.get("profile_home"), session.get("session_key"))
+    with _session_retry(idem_key) as existing:
+        if existing is None:
+            return _branch_live_once(rid, params, session, idem_key, omit_messages=omit_messages)
+    if isinstance(existing, _SavedBranch):
+        return existing.error(rid)
+    existing_sid, child = existing
+    with _session_profile_runtime_scope(child, hydrate_secrets=False):
+        return _ok(rid, _branch_idempotent_hit(existing_sid, child, omit_messages))
+
+
+def _branch_live_once(rid, params: dict, session: dict, idem_key, *, omit_messages: bool) -> dict:
     # Write into the parent's profile-scoped state.db; the launch handle would orphan rows.
     with _session_db(session) as db:
         if db is None:
@@ -122,20 +227,25 @@ def _branch_live(rid, params: dict, session: dict, *, omit_messages: bool = Fals
                             title_source="user" if params.get("name") else "derived",
                             user_id=_session_auth_user_id(session))
         except Exception as e:
+            logger.debug("Failed to persist the branch child", exc_info=True)
             return _err(rid, 5008, f"branch failed: {e}")
     try:
         agent = _build_branch_agent(session, new_sid, new_key, history, source)
-    except Exception as e:
-        return _err(rid, 5000, f"agent init failed on branch: {e}")
-    if idem_key is not None:
-        with _sessions_lock:
-            _idempotency_keys[idem_key] = (new_sid, time.time())
-            # The fresh reply's title, so an idempotent hit answers the SAME one
-            # without a DB round-trip.
-            if new_sid in _sessions:
-                _sessions[new_sid]["branch_title"] = title
+    except BaseException as exc:
+        # A retry must not copy the transcript again, even if initialization was cancelled.
+        saved = _SavedBranch(new_key)
+        if idem_key is not None:
+            with _sessions_lock:
+                _idempotency_keys[idem_key] = (saved, time.time())
+        if not isinstance(exc, Exception):
+            raise
+        logger.debug("Failed to initialize the persisted branch agent", exc_info=True)
+        return saved.error(rid)
+    _publish_session_retry(idem_key, new_sid, title=title)
+    with _session_profile_runtime_scope(session, hydrate_secrets=False):
+        info = _session_info(agent, _sessions.get(new_sid))
     response = {"session_id": new_sid, "stored_session_id": new_key, "title": title, "parent": old_key,
-                "message_count": len(history), "info": _session_info(agent, _sessions.get(new_sid))}
+                "message_count": len(history), "info": info}
     if omit_messages:
         response["messages_omitted"] = True
     else:

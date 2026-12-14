@@ -19,6 +19,7 @@ import {
 } from '@/lib/desktop-slash-commands'
 import { $slashCompletionsEpoch, cachedSlashCompletion, hasCachedSlashCompletion } from '@/lib/slash-completion-cache'
 import { normalize } from '@/lib/text'
+import { afterFirstPrompt } from '@/store/first-prompt'
 import { onboardingChatStore } from '@/store/onboarding-session'
 import { $sessions } from '@/store/session'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
@@ -105,17 +106,17 @@ export function useSlashCompletions(options: {
       return
     }
 
-    const { catalogKey, owner } = keysFor()
+    return afterFirstPrompt(sessionId, () => {
+      const { catalogKey, owner } = keysFor()
 
-    void cachedSlashCompletion(catalogKey, () =>
-      requestCompletion<CommandsCatalogLike>(gateway, owner, 'commands.catalog', sessionParams)
-    )
-      .then(catalog => {
-        filterDesktopCommandsCatalog(catalog, sessionId)
-      })
-      .catch(() => {
-        // Next keystroke retries; don't block the composer on a warm-up miss.
-      })
+      void cachedSlashCompletion(catalogKey, () =>
+        requestCompletion<CommandsCatalogLike>(gateway, owner, 'commands.catalog', sessionParams)
+      )
+        .then(catalog => {
+          filterDesktopCommandsCatalog(catalog, sessionId)
+        })
+        .catch(() => undefined)
+    })
   }, [gateway, epoch, keysFor, sessionId, sessionParams])
 
   const fetcher = useCallback(

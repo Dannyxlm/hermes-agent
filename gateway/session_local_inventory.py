@@ -22,6 +22,7 @@ import sys
 import time
 from pathlib import Path
 
+from hermes_cli.route_metrics import rpc_info_stage
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -67,17 +68,13 @@ def _policy_tools(policy, config):
 
 def _project(cwd):
     """``tui_gateway/server.py::_project_info_for_cwd``: the named project owning *cwd*, or None."""
-    if not str(cwd or "").strip():
-        return None
     from hermes_cli import projects_db as pdb
     try:
-        with pdb.connect_closing() as conn:
-            project = pdb.project_for_path(conn, cwd)
+        with rpc_info_stage("projects_db"):
+            return pdb.project_status_for_cwd(cwd)
     except Exception:  # health: allow BLE001 -- main's resolver: an unreadable projects.db names no project
         logger.debug("failed to resolve project for cwd", exc_info=True)
         return None
-    return None if project is None else {
-        "id": project.id, "slug": project.slug, "name": project.name, "primary_path": project.primary_path}
 
 
 def _cli_startup_notices(enabled):
@@ -241,7 +238,8 @@ def volatile_inventory(cwd) -> dict:
         from hermes_cli.banner import get_update_result
         from hermes_cli.config import recommended_update_command
         _start_update_prefetch()
-        fields["update_behind"] = get_update_result(timeout=0.5)
+        # A later snapshot will pick up a pending passive check, just like the legacy TUI.
+        fields["update_behind"] = get_update_result(timeout=0.0)
         fields["update_command"] = recommended_update_command()
     return fields
 
@@ -285,7 +283,7 @@ def session_inventory(authority, policy, agent, cwd):
             else:
                 from hermes_cli.banner import get_available_skills
                 info["skills"] = get_available_skills()
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception), rpc_info_stage("mcp"):
             from tools.mcp.manager import get_mcp_status
             info["mcp_servers"] = get_mcp_status()
     with contextlib.suppress(Exception):

@@ -1247,6 +1247,7 @@ export function TreeGroup({
           ) : (
             inlinePanes.map(paneId => {
               const pane = paneFor(paneId)
+              const body = paneChrome(pane).stableBody
               const isActive = paneId === activeId && !node.minimized
 
               return (
@@ -1257,7 +1258,7 @@ export function TreeGroup({
                     !isActive && 'pointer-events-none invisible opacity-0'
                   )}
                   inert={!isActive || undefined}
-                  key={paneId}
+                  key={body?.key ?? paneId}
                   {...hiddenPaneProps(!isActive)}
                 >
                   {pane?.render ? (
@@ -1274,7 +1275,7 @@ export function TreeGroup({
                       >
                         <PaneVisibleContext.Provider value={parentVisible && isActive}>
                           <ContribBoundary id={pane.id} key={paneEpochs[paneId] ?? 0}>
-                            <ContribRender render={pane.render} />
+                            {body ? body.node : <ContribRender render={pane.render} />}
                           </ContribBoundary>
                         </PaneVisibleContext.Provider>
                       </PaneLifecycleContext.Provider>

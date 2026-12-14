@@ -501,6 +501,23 @@ class SQLiteHostedRoomPolicyRepository:
             self._sync(placement, room_id=room_id, latest_seq=latest_seq)
             return self._files._hosted_read(placement, _read)
 
+    def published_task_ids(self, *, placement: HostedPlacement, room_id: str, status: str,
+                           generations: Mapping[str, int], max_active_events: int = MAX_ACTIVE_POLICY_EVENTS) -> frozenset[str]:
+        """Probe one batch of validated task ids against the publication primary key."""
+        match = ("p.kind='turn.deferred' AND p.execution_generation=wanted.value" if status == "deferred"
+                 else "p.kind IN ('turn.settled', 'turn.failed', 'turn.cancelled')")
+
+        def _read(conn: sqlite3.Connection) -> frozenset[str]:
+            rows = conn.execute(f"""SELECT wanted.key FROM json_each(?) AS wanted WHERE EXISTS (
+                    SELECT 1 FROM hosted_room_policy_publications p
+                    WHERE p.room_id=? AND p.task_id=wanted.key AND {match})""",
+                (compact_json(generations), room_id))
+            return frozenset(row[0] for row in rows)
+
+        with translated():
+            self._prepare(placement, max_active_events)
+            return self._files._hosted_read(placement, _read)
+
     def publication_exists(self, *, placement: HostedPlacement, room_id: str, task_id: str, status: str,
                            execution_generation: int, max_active_events: int = MAX_ACTIVE_POLICY_EVENTS) -> bool:
         """Return whether one exact driver outcome is already in the room log."""

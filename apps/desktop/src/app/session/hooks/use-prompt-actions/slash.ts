@@ -276,7 +276,8 @@ export function useSlashCommand(deps: SlashCommandDeps) {
                   options?.attachments ?? $composerAttachments.get(),
                   retryOptions
                 ),
-                options.submission_id
+                options.submission_id,
+                destination
               )
             )?.entry
           : undefined
@@ -314,6 +315,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           createSession: () => createBackendSessionForSend(preview),
           explicitRuntimeId: sessionHint,
           getRuntimeIdForStoredSession,
+          owner: destination.owner,
           requestGateway,
           routedStoredSessionId: initialRoutedId,
           selectedStoredSessionId: initialSelectedId
@@ -726,6 +728,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               storedSessionId,
               liveId => requestGateway('session.interrupt', { session_id: liveId }),
               {
+                owner: destination.owner,
                 requestGateway,
                 onRecovered: recoveredId => {
                   if (activeSessionIdRef.current === initialSessionId) {
@@ -910,6 +913,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
                   SESSION_COMPRESS_TIMEOUT_MS
                 ),
               {
+                owner: destination.owner,
                 requestGateway,
                 onRecovered: recoveredId => {
                   // Move the in-flight claim onto the live id so the coalesce

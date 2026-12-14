@@ -1,5 +1,6 @@
 import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import { observeElementResize } from '@/hooks/use-resize-observer'
 import type { Translations } from '@/i18n'
 import type { InterfaceMode } from '@/store/interface-mode'
 import type { SessionDotState } from '@/store/session-dot-state'
@@ -82,10 +83,27 @@ interface PendingReveal {
  *  when the trailing status label shrinks (HADESK-284 § 2). */
 export function useTitleRevealMask() {
   const titleRef = useRef<HTMLSpanElement | null>(null)
-  // The title's width as of the row's last commit. The label calls `onTransitionStart` from a layout
-  // effect of the commit that already laid out its new, shorter text, so the title has widened by then;
-  // the width to reveal from is this record, taken before the label changed.
+  // A status change needs the width before the label shrank. ResizeObserver delivers
+  // after layout, so the child's transition reads the preceding width, even on resize.
   const committedWidthRef = useRef(0)
+  const attachTitle = useCallback((title: HTMLSpanElement | null) => {
+    titleRef.current = title
+
+    if (!title) {
+      return
+    }
+
+    const stop = observeElementResize(title, ([entry]) => {
+      if (entry?.target === titleRef.current) {
+        committedWidthRef.current = Math.round(entry.contentRect.width)
+      }
+    })
+
+    return () => {
+      stop?.()
+      titleRef.current = null
+    }
+  }, [])
   const [pending, setPending] = useState<PendingReveal | null>(null)
   const [reveal, setReveal] = useState<RevealState | null>(null)
 
@@ -115,10 +133,11 @@ export function useTitleRevealMask() {
     }
   }, [pending])
 
-  // Runs after the label's layout effects (children first), so a transition starting in this commit has
-  // already read the previous commit's width.
+  // Only older environments need to measure the title on every commit.
   useLayoutEffect(() => {
-    committedWidthRef.current = titleRef.current?.clientWidth ?? 0
+    if (typeof ResizeObserver === 'undefined') {
+      committedWidthRef.current = titleRef.current?.clientWidth ?? 0
+    }
   })
 
   useEffect(() => {
@@ -142,7 +161,7 @@ export function useTitleRevealMask() {
   return {
     onTransitionStart,
     revealing: reveal !== null,
-    titleRef,
+    titleRef: attachTitle,
     titleStyle
   }
 }

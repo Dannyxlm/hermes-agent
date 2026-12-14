@@ -356,7 +356,9 @@ Session storage sits behind a storage interface: typed contracts in `persistence
 | `divert_session_transcript_jsonl(session_id, messages)` | `session_rescue.divert_session_transcript_jsonl(session_id, messages, sessions_dir=get_hermes_home() / "sessions")` |
 | `session_db`, the `SessionDB` a context engine's `bind_session_state` and `on_session_start` receive | `persistence`, the agent's store handle, passed beside it to a hook that accepts that keyword ([Context engine plugins](../context-engine-plugin.md#session-storage)) |
 
-The old class's `get_compression_lineage(session_id)` is not carried by the stand-in. Read it from the handle instead: `store.lineage.lineage(session_id)` returns the ids of the compression chain the read walks as a tuple, root first, so `[0]` is the first id of the returned chain, not necessarily the original session. It is `(session_id,)` for a session with no compression chain, for a fork child or any `tool`-sourced session (the read treats `tool` sessions as forks, so a `tool` run that continued after compression returns only its own id), or for a session outside the oldest-continuation chain the lookup follows (such as a later sibling continuation). It is `()` for an unknown id, and works on a read-only handle.
+Use `store.lineage.lineage(session_id)` on a store handle in place of the old class’s `get_compression_lineage(session_id)`. It returns the selected compression path as a tuple of IDs, root first. The path can omit the requested ID if a sibling continuation became the selected path. To display the requested segment and its own ancestors, use `store.lineage.resume_lineage_ids(session_id)`.
+
+A fork starts a new lineage. The lineage walk treats a `tool` run as a fork even after compression. A session with no compression chain returns `(session_id,)`, and `lineage` returns `()` for an unknown ID. These reads work on a read-only handle.
 
 `NewSession` and `SessionQuery`/`SessionWindow` come from `persistence.conversation.sessions`; `NewMessage` and `ReplaceMode` from `persistence.conversation.messages`. A dashboard route that listed sessions migrates like this:
 

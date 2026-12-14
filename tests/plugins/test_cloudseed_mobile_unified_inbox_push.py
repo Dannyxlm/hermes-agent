@@ -109,7 +109,7 @@ def push_harness(tmp_path: Path):
 
 
 def test_four_tiers_map_interruption_levels_categories_and_silent_never_pushes(push_harness):
-    store, service, sender, now, _ids, _scope, emitter = push_harness
+    store, service, sender, _now, _ids, _scope, emitter = push_harness
 
     # Tier 1: Time Sensitive -> WATCHDOG_FIX, interruption-level: time-sensitive, sound, urgent=1
     wd = store.report_watchdog_check(
@@ -531,7 +531,7 @@ def test_graceful_noop_without_transport_or_devices_and_fault_isolation(tmp_path
 
 
 def test_preview_privacy_and_secret_scrubbing_and_presence_preservation(push_harness):
-    store, service, sender, now, ids, _scope, _emitter = push_harness
+    store, service, sender, _now, ids, _scope, _emitter = push_harness
 
     # Register a native_session lease and mark it foreground (user viewing a chat).
     chat_scope = Scope("native_session", "default", "active-chat")

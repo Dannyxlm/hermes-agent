@@ -6,6 +6,7 @@ ticket issuance and turn execution are replaced; no LLM runs.
 """
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -101,7 +102,7 @@ async def test_long_history_forward_admits_once_and_relays_completion(tmp_path, 
             port = listener.sockets[0].getsockname()[1]
             endpoint = SimpleNamespace(api_origin=f"http://127.0.0.1:{port}")
             monkeypatch.setattr(owner_forward, "discover_owner", lambda _home: endpoint)
-            session = {"session_key": key, "profile_home": str(tmp_path)}
+            session = {"session_key": key, "profile_home": str(tmp_path), "history_lock": threading.Lock()}
             receipt = await asyncio.wait_for(asyncio.to_thread(
                 owner_forward.forward_prompt, "ui", session, "my question", emit=emit), timeout=30)
             await asyncio.wait_for(completed.wait(), timeout=30)

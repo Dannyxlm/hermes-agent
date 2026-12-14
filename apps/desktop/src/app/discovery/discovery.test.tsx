@@ -9,7 +9,7 @@ import { bindDesktopMetrics, resetDesktopMetricsForTests } from '@/store/desktop
 import { $firstTimeSplash } from '@/store/first-time-splash'
 import { $globalNavCollapsed } from '@/store/global-nav'
 import { $guidanceLedger } from '@/store/guidance-ledger'
-import { $itemIndex } from '@/store/item-index'
+import { $itemIndex, ownerIndex, recordChatMessages } from '@/store/item-index'
 import { $newVersionReady } from '@/store/new-version'
 import { $trayCleared, $traySeen } from '@/store/notification-tray'
 import { $renameSplash } from '@/store/rename-splash'
@@ -181,6 +181,28 @@ describe('the rename splash in the shell', () => {
     expect(screen.getByRole('button', { name: /Artifacts, now Library/ }).getAttribute('aria-label')).toBe(
       `${renamed} (0): ${line}`
     )
+  })
+
+  it('shows the kept Library count without reading chat transcripts to refresh it', () => {
+    recordChatMessages({ connectionId: 'local', profile: 'default', sessionId: chat.id }, [
+      { role: 'assistant', content: 'Saved MEDIA:/work/report.pdf', timestamp: 900 }
+    ])
+    const snapshot = { ...ownerIndex('local').snapshot, checkedAt: Date.now() - 120_000 }
+    const kept = { snapshot, refreshing: false, error: null, failures: [] }
+    $itemIndex.set({ local: kept })
+    renderShell()
+    act(() => {
+      $sessions.set([chat])
+      $sessionsLoading.set(false)
+    })
+
+    const renamed = copy.renameSplash.renamed(copy.classicNames.artifacts, 'Library')
+    const library = screen.getByRole('button', { name: /Artifacts, now Library/ })
+
+    expect(library.getAttribute('aria-label')).toBe(`${renamed} (1): ${copy.renameSplash.lines.library}`)
+    expect(ownerIndex('local')).toBe(kept)
+    fireEvent.focus(window)
+    expect(ownerIndex('local')).toBe(kept)
   })
 
   it('says every row’s line at rest, and lights a row’s place only once it is hovered or focused', () => {

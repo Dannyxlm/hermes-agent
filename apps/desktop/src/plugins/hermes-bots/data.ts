@@ -909,6 +909,39 @@ function traceRosterSnapshot(
  *  composer's cold-cache prime (`primeRoster`) share it, so both see the same
  *  cross-connection rows. */
 async function fetchRosterSnapshot(activeConnectionId: null | string | undefined): Promise<RosterSnapshot> {
+  // A poll belongs to the connection AND profile it started on. Listen as
+  // well as checking the values so A → B → A cannot revive A's late result.
+  const profile = () => String(host.state.profile?.get?.() || 'default').trim() || 'default'
+  const activeProfile = profile()
+  let moved = false
+  const invalidate = () => {
+    moved = true
+  }
+  const assertCurrent = () => {
+    if (
+      moved ||
+      (host.state.connectionId?.get?.() || null) !== (activeConnectionId || null) ||
+      profile() !== activeProfile
+    ) {
+      throw new Error('Bot roster query outlived its connection or profile')
+    }
+  }
+  assertCurrent()
+  const stopConnection = host.state.connectionId?.listen?.(invalidate)
+  const stopProfile = host.state.profile?.listen?.(invalidate)
+  try {
+    return await readRoster(activeConnectionId, activeProfile, assertCurrent)
+  } finally {
+    stopConnection?.()
+    stopProfile?.()
+  }
+}
+
+async function readRoster(
+  activeConnectionId: null | string | undefined,
+  activeProfile: string,
+  assertCurrent: () => void
+): Promise<RosterSnapshot> {
   // Stamp the ISSUE time on the snapshot: mergeServerMeta compares it
   // against each bot's last local meta write, and a fetch issued before
   // a write can only carry pre-write ui_meta. (Issue time is the
@@ -925,30 +958,28 @@ async function fetchRosterSnapshot(activeConnectionId: null | string | undefined
   // Best-effort and feature-detected — a failed read keeps the last
   // good index rather than dropping identities mid-session.
   let routes: ProfileRoute[] = []
+  let agents = host.agents
 
   if (typeof host.profileRoutes === 'function') {
     const epoch = beginAliasRouteIndex()
 
     try {
-      routes = await host.profileRoutes()
+      const inventory = await host.rosterInventory?.()
+      if (inventory) {
+        routes = inventory.routes
+        agents = inventory.agents
+      } else {
+        routes = await host.profileRoutes()
+      }
+      assertCurrent()
       indexAliasRoutes(routes, epoch)
     } catch {
       /* keep the previous alias index */
     }
   }
 
-  // The rows are cached under `activeConnectionId`, so they must come from
-  // that connection. A retry or late run of a query keyed to the connection
-  // the window just switched away from would otherwise be answered by the
-  // one it switched to and cached under the old key — the cross-machine
-  // swap that relabelled a VPS bot with the local bot's title.
-  if ((host.state.connectionId?.get?.() || null) !== (activeConnectionId || null)) {
-    throw new Error('Bot roster query outlived its connection')
-  }
-
-  const activeBot = {
-    name: String(host.state.profile?.get?.() || 'default').trim() || 'default'
-  }
+  assertCurrent()
+  const activeBot = { name: activeProfile }
 
   // Ask the keyed connection by name rather than the ambient socket, which
   // can sit on another machine (a secondary foregrounded across a connection
@@ -961,63 +992,45 @@ async function fetchRosterSnapshot(activeConnectionId: null | string | undefined
     ? await host.requestProfile<RosterSnapshot>(route, 'profiles.list', {})
     : await requestForBot<RosterSnapshot>(activeBot, 'profiles.list', {})
 
-  // Newer backends inject the teammate-messaging protocol into every
-  // session's system prompt (agent.bot_mode_protocol) — SOUL.md must not
-  // carry a second copy. Older gateways lack the flag: keep appending.
-  serverInjectsProtocol = Boolean(local?.bot_mode_protocol)
+  assertCurrent()
 
-  // Multi-source desktops (hermes-agent #86875) also expose the union
-  // agent roster across every registered connection. Merge agents from
-  // OTHER sources in as additional rows. Feature-detected + best-effort:
-  // an older Desktop build (no host.agents) or a roster hiccup leaves
-  // the local list exactly as it was.
-  if (typeof host.agents === 'function') {
+  // Only the other sources add rows, the active one annotates the rich RPC
+  // rows. A failed union keeps the previous remote rows as unreachable.
+  let snapshot: RosterSnapshot
+  if (typeof agents === 'function') {
+    let union
     try {
-      const union = await host.agents()
-      const previous: RosterRow[] = $lastRoster.get().filter(row => !row?.ghost)
-      const merged = mergeMultiSourceRoster(local, union, activeConnectionId, previous)
+      union = await agents()
+    } catch {
+      union = null
+    }
+    assertCurrent()
+    const previous = $lastRoster.get().filter(row => !row?.ghost)
+    const merged = mergeMultiSourceRoster(local, union, activeConnectionId, previous)
+    if (union) {
       const sources = Array.isArray(union?.sources) ? union.sources : []
       traceRosterSnapshot(local, sources, activeConnectionId, merged?.profiles || [])
       const profiles = (merged?.profiles || []).map(row => annotateBotSource(row, sources))
-      await reconcileBotMeta(profiles, issuedAt)
-
-      return {
-        ...merged,
-        profiles,
-        sources,
-        fetchedAt: issuedAt
-      }
-    } catch {
-      /* Aggregate-roster failure, not a registry change: keep the
-       * previously painted remote rows on the roster as unreachable
-       * instead of repainting Bot Mode local-only (#98844). `sources`
-       * stays absent so the pane falls back to its remembered source
-       * snapshot rather than clearing it. */
-      const previous: RosterRow[] = $lastRoster.get().filter(row => !row?.ghost)
-      const merged = mergeMultiSourceRoster(local, null, activeConnectionId, previous)
-
+      snapshot = { ...merged, profiles, sources }
+    } else {
       const profiles = (merged?.profiles || []).map(row =>
         row?.remoteSource ? { ...row, sourceReachable: false } : row
       )
-
-      await reconcileBotMeta(profiles, issuedAt)
-
-      return {
-        ...merged,
-        profiles,
-        fetchedAt: issuedAt
-      }
+      snapshot = { ...merged, profiles }
+    }
+  } else {
+    snapshot = {
+      ...(local && typeof local === 'object' ? local : {}),
+      ...(Array.isArray(local?.profiles) ? { profiles: claimDefaultHandles(local.profiles) } : {})
     }
   }
 
-  const profiles = claimDefaultHandles(Array.isArray(local?.profiles) ? local.profiles : [])
-  await reconcileBotMeta(profiles, issuedAt)
+  await reconcileBotMeta(snapshot.profiles ?? [], issuedAt, assertCurrent)
+  assertCurrent()
+  // Newer gateways inject the messaging protocol. Older ones still need it in SOUL.md.
+  serverInjectsProtocol = Boolean(local?.bot_mode_protocol)
 
-  return {
-    ...(local && typeof local === 'object' ? local : {}),
-    ...(Array.isArray(local?.profiles) ? { profiles } : {}),
-    fetchedAt: issuedAt
-  }
+  return { ...snapshot, fetchedAt: issuedAt }
 }
 
 /** Every fresh snapshot corrects the cached names before anyone reads them —
@@ -1025,9 +1038,10 @@ async function fetchRosterSnapshot(activeConnectionId: null | string | undefined
  *  from the pane's effect, a launch that never opened Bots kept a stale cached
  *  title ahead of the backend's own in mentions and group prompts. Late import:
  *  profile-ops imports this module. */
-async function reconcileBotMeta(rows: RosterRow[], fetchedAt: number): Promise<void> {
+async function reconcileBotMeta(rows: RosterRow[], fetchedAt: number, assertCurrent: () => void): Promise<void> {
   const { mergeServerMeta } = await import('./profile-ops')
 
+  assertCurrent()
   mergeServerMeta(
     rows.filter(row => !row?.ghost),
     fetchedAt

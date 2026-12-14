@@ -140,7 +140,8 @@ it('downloads a profile archive via authenticated POST without putting tokens in
         headers: {
           'cache-control': 'no-store',
           'content-disposition': 'attachment; filename="work.tar.gz"',
-          'content-type': 'application/gzip'
+          'content-type': 'Application/X-Gzip; charset=binary',
+          'content-length': '4'
         },
         status: 200
       })
@@ -269,6 +270,51 @@ it('triggers same-origin browser reauth on gated 401 session_expired during arch
     expect(reauthEvents).toEqual([`${window.location.origin}/hermes/auth/login`])
   } finally {
     window.removeEventListener('hermes:browser-reauth-required', onReauth)
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each([
+  { status: 200, type: 'application/json', size: '2' },
+  { status: 204, type: 'application/gzip', size: '0' },
+  { status: 206, type: 'application/gzip', size: '2' },
+  { status: 200, type: 'application/gzip', size: '3' },
+  { status: 200, type: 'application/gzip', size: '2, 3' }
+])('does not save an incomplete profile response ($status $type $size)', async ({ status, type, size }) => {
+  const headers = { 'content-type': type, 'content-length': size }
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(status === 204 ? null : '{}', { headers, status })))
+  const create = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:rejected')
+  const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+  try {
+    expect(installBrowserDesktopBridge()).toBe(true)
+    await expect(window.hermesDesktop.profile.downloadArchive!('work')).rejects.toThrow(/archive/i)
+    expect(create).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('bounds a silent browser profile export without reissuing it or applying the normal REST timeout', async () => {
+  vi.useFakeTimers()
+  const fetchMock = vi.fn<typeof fetch>((_, options) => new Promise((_, reject) => {
+    options?.signal?.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')))
+  }))
+  vi.stubGlobal('fetch', fetchMock)
+  try {
+    expect(installBrowserDesktopBridge()).toBe(true)
+    const pending = window.hermesDesktop.profile.downloadArchive!('work')
+    const signal = fetchMock.mock.calls[0][1]?.signal
+    expect(signal).toBeDefined()
+    const rejected = expect(pending).rejects.toThrow(/timed out/i)
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(signal?.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(60_000)
+    await rejected
+    expect(signal?.aborted).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  } finally {
+    vi.useRealTimers()
     vi.unstubAllGlobals()
   }
 })

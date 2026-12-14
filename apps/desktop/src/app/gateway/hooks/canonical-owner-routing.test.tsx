@@ -1,7 +1,10 @@
+import type { GatewayEvent } from '@hermes/shared'
 import { act, cleanup, render } from '@testing-library/react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
-import { activeGateway, closeSecondaryGateways } from '@/store/gateway'
+import { recordCanonicalOwner } from '@/api/canonical-protocol'
+import { eventSourceMatchesOwner, gatewayEventSource } from '@/lib/replay-gap-owner'
+import { activeGateway, closeSecondaryGateways, ensureGatewayForAgent } from '@/store/gateway'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $connection, $gatewayState } from '@/store/session'
 import { clearAllSessionStates, runtimeSessionOwner } from '@/store/session-states'
@@ -124,3 +127,68 @@ test('keeps canonical alpha events and questions on alpha while beta is foregrou
       expect(send.mock.calls.map(([data]) => JSON.parse(data)).find(frame => frame.method === 'approval.respond')?.params.profile).toBe('alpha')
     } finally { send.mockRestore() }
   })
+
+const primaryConn = {
+  authMode: 'token' as 'oauth' | 'token',
+  baseUrl: 'https://vps.example.com',
+  connectionId: 'primary-vps',
+  profile: 'default',
+  token: 't',
+  wsUrl: 'wss://vps.example.com/api/ws?token=t'
+}
+
+const coderConn = {
+  authMode: 'token' as const,
+  baseUrl: 'https://coder.example.com',
+  connectionId: 'coder-remote',
+  profile: 'coder',
+  token: 'c',
+  wsUrl: 'wss://coder.example.com/api/ws?token=c'
+}
+
+test.each(['primary', 'background primary', 'secondary'])('matches canonical replay gaps against the backend name on the %s', async source => {
+  const desktop = Object.assign(fakeDesktop(), {
+    getConnection: vi.fn(async () => primaryConn),
+    getGatewayWsUrl: vi.fn(async () => primaryConn.wsUrl),
+    getConnectionFor: vi.fn(async () => ({ ...coderConn, mode: 'remote' })),
+    getGatewayWsUrlFor: vi.fn(async () => coderConn.wsUrl)
+  })
+  ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+  const events: GatewayEvent[] = []
+  const capture = (event: GatewayEvent) => {
+    if (event.type === 'session.replay_gap') {
+      events.push(event)
+    }
+  }
+
+  render(<Harness handleGatewayEvent={capture} handleServerRequest={() => false} />)
+  await flushAsync()
+
+  const firstGateway = activeGateway()!
+  const firstSocket = FakeWebSocket.instances.at(-1)!
+  const route = source === 'secondary' ? coderConn : primaryConn
+  const owner = { connectionId: route.connectionId, profile: route.profile, targetProfile: 'backend-worker' }
+
+  if (source !== 'primary') {
+    const opening = ensureGatewayForAgent(coderConn.connectionId, coderConn.profile)
+    await flushAsync()
+    expect(await opening).toBe(true)
+    expect(activeGateway()).not.toBe(firstGateway)
+  }
+
+  // The canonical adapter stamps the authenticated attachment before the registry's wildcard listener.
+  const gateway = source === 'secondary' ? activeGateway()! : firstGateway
+  const socket = source === 'secondary' ? FakeWebSocket.instances.at(-1)! : firstSocket
+
+  for (const name of [owner.targetProfile, owner.profile]) {
+    const off = gateway.on('session.replay_gap', event => recordCanonicalOwner(event, name))
+    act(() => deliverEvent(socket, { type: 'session.replay_gap', session_id: 'shared-id' }))
+    off()
+  }
+
+  expect(events).toHaveLength(2)
+  const [target, sibling] = events.map(gatewayEventSource)
+
+  expect([target, sibling].map(event => eventSourceMatchesOwner(event, owner))).toEqual([true, false])
+  expect(eventSourceMatchesOwner(target, { ...owner, connectionId: 'other' })).toBe(false)
+})

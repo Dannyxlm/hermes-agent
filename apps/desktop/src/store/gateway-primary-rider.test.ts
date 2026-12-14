@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { deferred } from '@/test/deferred'
+
 // gatewayRouteState keys a profile that rode the shared primary socket as
 // `primary:<profile>`. That hint belongs to the primary socket it was learned
 // on: after a soft re-home (connection apply) the same profile may be served by
@@ -23,6 +25,7 @@ vi.mock('@/store/notify-baseline', () => ({ markNativeNotifyBaseline: vi.fn() })
 const {
   closeSecondaryGateways,
   configureGatewayRegistry,
+  ensureGatewayForProfile,
   gatewayRouteState,
   requestGatewayForProfile,
   setPrimaryGateway,
@@ -46,6 +49,74 @@ afterEach(() => {
 })
 
 describe('primary rider hint', () => {
+  it('remembers the shared route for passive reads before the first profile RPC', async () => {
+    setPrimaryGateway(primary() as never)
+    await ensureGatewayForProfile('venture')
+
+    expect(gatewayRouteState(null, 'venture').key).toBe('primary:venture')
+  })
+
+  it.each(['activate', 'request', 'superseded'])('rejects a late route across a primary change during %s', async kind => {
+    const socket = primary()
+    setPrimaryGateway(socket as never)
+    setPrimaryGatewayConnectionId('first', 'remote')
+    const lookup = deferred<void>()
+    const started = deferred<void>()
+    const getConnection = vi.fn(async () => {
+      started.resolve()
+      await lookup.promise
+
+      return { profile: 'venture', sharedPrimary: true }
+    })
+    vi.stubGlobal('hermesDesktop', { getConnection })
+    try {
+      const pending =
+        kind === 'request'
+          ? requestGatewayForProfile('venture', 'subagent.roster')
+          : ensureGatewayForProfile('venture')
+      await started.promise
+      setPrimaryGatewayConnectionId('second', 'remote')
+      if (kind === 'superseded') {
+        await ensureGatewayForProfile('default')
+      }
+      lookup.resolve()
+
+      await expect(pending).rejects.toThrow(/primary gateway/i)
+      expect(gatewayRouteState(null, 'venture').key).toBe('venture')
+      expect(socket.request).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it.each(['here', null])('rejects a shared descriptor naming a different connection from %s', async id => {
+    setPrimaryGateway(primary() as never)
+    setPrimaryGatewayConnectionId(id, id ? 'remote' : 'local')
+    const getConnection = vi.fn(async () => ({ connectionId: 'away', profile: 'venture', sharedPrimary: true }))
+
+    vi.stubGlobal('hermesDesktop', { getConnection })
+    try {
+      await expect(ensureGatewayForProfile('venture')).rejects.toThrow(/primary gateway/i)
+      expect(gatewayRouteState(null, 'venture').key).toBe('venture')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('accepts a local descriptor on the legacy local primary', async () => {
+    setPrimaryGateway(primary() as never)
+    setPrimaryGatewayConnectionId(null, 'local')
+    const getConnection = vi.fn(async () => ({ connectionId: 'local', profile: 'venture', sharedPrimary: true }))
+
+    vi.stubGlobal('hermesDesktop', { getConnection })
+    try {
+      await ensureGatewayForProfile('venture')
+      expect(gatewayRouteState(null, 'venture').key).toBe('primary:venture')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('keys a shared profile on the primary it was learned on, and drops it when the primary socket changes', async () => {
     setPrimaryGateway(primary() as never, 'default')
     await requestGatewayForProfile('venture', 'subagent.roster')

@@ -20,8 +20,8 @@ from hermes_cli.web_models import (
     ToolsetProviderSelect, ToolsetToggle)
 from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
 from hermes_cli.web_routers._common import (
-    _profile_cli_args, _profile_scope, _spawn_hermes_action,
-    config_write_scope, log as _log, scoped_to_thread, spawn_profile_action)
+    _config_profile_scope, _profile_cli_args, _profile_scope, _spawn_hermes_action,
+    config_write_scope, log as _log, on_profile_pool, scoped_to_thread, spawn_profile_action)
 
 router = APIRouter()
 
@@ -256,7 +256,7 @@ async def get_toolsets(profile: Optional[str] = None):
             configured = {name: _toolset_has_keys(name, config, features=features) for name, _, _ in toolset_rows}
         return config, toolset_rows, enabled_by_platform, configured
 
-    config, toolset_rows, enabled_by_platform, configured = await run_in_threadpool(_read)
+    config, toolset_rows, enabled_by_platform, configured = await on_profile_pool(_read)
     result = []
     for name, label, desc in toolset_rows:
         try:
@@ -428,7 +428,7 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
                 payload["extract_via_nous"] = bool(extract_managed)
         return payload
 
-    return await asyncio.to_thread(_read)
+    return await on_profile_pool(_read)
 
 
 @router.get("/api/tools/toolsets/{name}/models")
@@ -468,7 +468,7 @@ async def get_toolset_models(
             "name": name, "has_models": bool(models), "provider": row.get("name"),
             "plugin": plugin, "models": models, "current": current, "default": default_model}
 
-    return await asyncio.to_thread(_read) or _no_models(name)
+    return await on_profile_pool(_read) or _no_models(name)
 
 
 @router.put("/api/tools/toolsets/{name}/model")
@@ -658,12 +658,16 @@ async def get_terminal_backends(profile: Optional[str] = None):
     ``needs_setup`` / ``unavailable``; a probe failure is a status, never an
     error response."""
     def _read():
-        with _profile_scope(profile):
-            config = load_config()
-            terminal_cfg = config.get("terminal")
+        from hermes_cli.web_server_profiles import _SKILLS_PROFILE_LOCK
+
+        # Keep the profile bound during the probes, but a Docker process or a
+        # slow plugin must not suspend every profile's settings until it exits.
+        with _config_profile_scope(profile):
+            with _SKILLS_PROFILE_LOCK:
+                terminal_cfg = load_config().get("terminal")
+                rows = _terminal_backend_rows()
             if not isinstance(terminal_cfg, dict):
                 terminal_cfg = {}
-            rows = _terminal_backend_rows()
             active = str(terminal_cfg.get("backend") or "local").strip().lower()
             if active not in {row["name"] for row in rows}:
                 active = "local"
@@ -676,7 +680,7 @@ async def get_terminal_backends(profile: Optional[str] = None):
                     "active": row["name"] == active, "status": status, "detail": detail})
         return {"active": active, "backends": backends}
 
-    return await asyncio.to_thread(_read)
+    return await run_in_threadpool(_read)
 
 
 @router.put("/api/tools/terminal/backend")

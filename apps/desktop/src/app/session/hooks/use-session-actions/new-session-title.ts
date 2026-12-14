@@ -1,10 +1,10 @@
 import type { SessionTitleResponse } from '@/app/types'
 import { translateNow } from '@/i18n/runtime'
-import { requestGatewayForAgent } from '@/store/gateway'
 import { takeNewSessionTitle } from '@/store/new-session-title'
 import { notifyError } from '@/store/notifications'
 import type { AgentProfileRoute } from '@/store/profile'
 import { applySessionTitle } from '@/store/session'
+import { requestForSessionProfile } from '@/store/session-request-router'
 
 type RequestGateway = <T>(method: string, params?: Record<string, unknown>) => Promise<T>
 
@@ -27,9 +27,7 @@ export async function applyNewSessionTitle(
   const params = { session_id: runtimeSessionId, title }
 
   try {
-    const result = await (route
-      ? requestGatewayForAgent<SessionTitleResponse>(route.connectionId, route.profile, 'session.title', params)
-      : requestGateway<SessionTitleResponse>('session.title', params))
+    const result = await requestForSessionProfile<SessionTitleResponse>(route, requestGateway, 'session.title', params)
 
     applySessionTitle(storedSessionId, (result?.title || title).trim())
   } catch (error) {

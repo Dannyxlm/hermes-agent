@@ -2,6 +2,9 @@ import type { RedesignOverlay } from './types'
 
 // English wording for the redesigned shell: only the keys whose text differs from the base catalog.
 export const enRedesign: RedesignOverlay = {
+  family: {
+    partial: 'Some agents are unavailable. Their chats may be missing.'
+  },
   inbox: {
     emptyDesc:
       "This Inbox shows results that this agent's routines send here. Check a routine's delivery settings and recent runs in Routines.",
@@ -883,7 +886,7 @@ export const enRedesign: RedesignOverlay = {
           body: 'This chat only runs its routine. Your message was not run. Start a new chat to send it.'
         },
         SESSION_OWNER_UNCONFIRMED: {
-          body: 'Hermes did not confirm your message in time. If it was queued, it runs once the earlier turn finishes or is resolved. Check the chat before sending it again.'
+          body: 'Hermes did not confirm delivery. Your message may already be queued or running. Check the chat before sending it again.'
         },
         launch_credentials_unavailable: {
           body: 'This chat started with an API key that has since changed or been removed, so your message was not sent. An open chat never switches to a different key on its own. Start a new chat to use your current key.'

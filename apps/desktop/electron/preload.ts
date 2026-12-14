@@ -369,7 +369,8 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
       ipcRenderer.invoke('hermes:profile:connections:import', record),
     rememberConnection: (connectionId: string, profile: string) =>
       ipcRenderer.invoke('hermes:profile:connections:remember', connectionId, profile),
-    set: name => ipcRenderer.invoke('hermes:profile:set', name)
+    set: name => ipcRenderer.invoke('hermes:profile:set', name),
+    saveArchive: request => ipcRenderer.invoke('hermes:profile:saveArchive', request)
   },
   // Main answers with its envelope (apps/shared/src/cloud-signin-ipc.ts): the
   // remote body, a refused Cloud sign-in, or an expected 404 (which Electron

@@ -19,6 +19,7 @@ import { translateNow } from '@/i18n'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { traceIdentityChange } from '@/lib/identity-trace'
 import { isPermanentLocalGatewayEnsureError } from '@/lib/local-gateway-ensure-failure'
+import { preserveReplayOwner } from '@/lib/replay-gap-owner'
 import { RECONNECT_ATTEMPT_TIMEOUT_MS, SOURCE_SWITCH_DIAL_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 import { cloudDialFailure } from '@/store/cloud-dial-failure'
 import { assertCloudMachineAwake, cloudMachineAsleep } from '@/store/cloud-machine-sleep'
@@ -46,8 +47,8 @@ import {
   isPrimaryRider,
   notePrimaryRider,
   type PrimaryIdentity,
-  sharedPrimaryConnection,
-  sharedPrimaryRoute
+  rememberProfileRoute,
+  sharedPrimaryConnection
 } from '@/store/gateway-shared-route'
 import {
   ACTIVATION_LEASE_MS,
@@ -874,8 +875,7 @@ function createSecondary(profile: string, connectionId: null | string = null): S
       { ...event, ...(connectionId ? { connectionId } : {}) },
       canonicalOwnerProfile(event) ?? profile
     )
-
-    g.config?.onEvent(scopedEvent)
+    g.config?.onEvent(preserveReplayOwner(event, scopedEvent))
     releaseTerminalTurnLease(entry.scope, event)
   })
   entry.offRequest = gateway.onRequest?.(request => dispatchServerRequest(request, profile, connectionId)) ?? (() => {})
@@ -919,8 +919,8 @@ async function gatewayForProfile(
     return { gateway: g.primaryGateway, key, release: noRelease, scopeProfile: false, socketScope: $primaryGatewayRoute.get() }
   }
 
-  // sharedPrimaryRoute is itself a dial into main (it joins the primary's boot), so a
-  // cooling-down scope has to be held back before it, not just before openSecondary.
+  // Resolving a profile joins the primary's boot. Respect cooldown before the lookup.
+  const owner = primaryIdentity()
   const existing = g.secondaries.get(key)
   await refreshServedAgent(null, key, spawnPriority)
 
@@ -930,12 +930,12 @@ async function gatewayForProfile(
 
   // A failed route lookup is this scope's failed dial: it opens the same cooldown a refused
   // secondary would, so a background poller cannot re-probe a booting gateway every tick.
-  const rides = await sharedPrimaryRoute(key).catch((error: unknown) => {
+  const shared = await sharedPrimaryConnection(key).catch((error: unknown) => {
     recordDialFailure({ connectionId: null, scope: key }, error)
     throw error
   })
 
-  if (notePrimaryRider(primaryIdentity(), key, rides)) {
+  if (rememberProfileRoute(key, shared, owner, primaryIdentity())) {
     return { gateway: g.primaryGateway, key, release: noRelease, scopeProfile: true, socketScope: $primaryGatewayRoute.get() }
   }
 
@@ -1708,10 +1708,7 @@ export async function ensureGatewayForAgent(
   return activated
 }
 
-// Make `profile` the active gateway, lazily opening its socket if needed. The
-// primary is a no-op fast path. Background sockets are never closed here.
-// `keepShown`: the window already shows `profile` and stays on it even when its
-// route is the shared primary socket (redialProfileGateway).
+// Activate without closing background sockets. keepShown preserves a shared profile on redial.
 export async function ensureGatewayForProfile(profile: string, { keepShown = false } = {}): Promise<void> {
   const key = normKey(profile)
   const activationEpoch = beginGatewayActivation()
@@ -1722,14 +1719,17 @@ export async function ensureGatewayForProfile(profile: string, { keepShown = fal
     return
   }
 
-  // Shared-primary route: a global remote (routing case 3) or, on a local
-  // install, the one multiplexing host gateway (case 6) serves every profile
-  // through the PRIMARY socket, scoped per request. Activate the primary
-  // instead of dialing a duplicate socket at the same process —
-  // $activeGatewayProfile still moves to `key`. A failed route lookup rejects
-  // here and fails the switch; it is never retried as a secondary dial.
+  // Publish the shared route before activation. Never redial on lookup failure.
+  const owner = primaryIdentity()
   const shared = await sharedPrimaryConnection(key)
+  if (gatewayActivationEpoch() !== activationEpoch) {
+    if (shared) {
+      throw new Error('The primary gateway selection changed. Try again.')
+    }
+    return
+  }
 
+  rememberProfileRoute(key, shared, owner, primaryIdentity())
   if (shared) {
     if (applyActive(g.primaryProfile, activationEpoch, keepShown ? key : undefined) && keepShown) {
       publishActiveConnection(shared)

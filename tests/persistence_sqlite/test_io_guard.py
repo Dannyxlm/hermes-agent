@@ -90,6 +90,12 @@ def test_allowlist_contains_no_session_events_entries():
     assert offenders == []
 
 
+def test_allowlist_contains_no_production_session_store_entries():
+    offenders = [entry for entry in io_guard.allowlist()
+                 if entry.startswith("session_store ") and not entry.split(" ", 1)[1].startswith("tests/")]
+    assert offenders == []
+
+
 def test_out_of_order_release_tracks_by_lock_identity_and_preserves_tracking_on_failed_release():
     outer = MemoryLock("session_events", threading.RLock())
     inner = MemoryLock("session_events", threading.RLock())

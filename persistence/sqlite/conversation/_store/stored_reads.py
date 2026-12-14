@@ -25,7 +25,7 @@ from persistence.sqlite.conversation._store.messages import (
 from persistence.sqlite.conversation._store.messages_sql import _DISPLAY_INDEX_MISSING_SQL, DISPLAY_VISIBLE_SQL
 from persistence.sqlite.conversation._store.sessions import _workspace_key_clause, get_session
 from persistence.sqlite.conversation._store.sql_common import (
-    _in_one_read, _placeholders, _sql_preview_raw, _sql_session_last_active,
+    _in_one_read, _lineage_bindings, _placeholders, _sql_preview_raw, _sql_session_last_active,
 )
 
 # The rows that can hold a compaction handoff (``ContextCompressor.classify_summary_content``'s prefixes,
@@ -131,13 +131,13 @@ def transcript_cursor_state(holder: StoreHolder, session_id: str, through_id: in
     id <= *through_id* (only it is appended to) and every live row of its other segments; every inactive row;
     the summed revision."""
     ids = list(lineage_ids) or [session_id]
-    marks = _placeholders(ids)
+    marks, params = _lineage_bindings(ids)
     row = holder._read_one(
         f"SELECT (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 1"
         " AND (session_id <> ? OR id <= ?)),"
         f" (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 0),"
         f" (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN ({marks}))",
-        (*ids, session_id, int(through_id), *ids, *ids))
+        (*params, session_id, int(through_id), *params, *params))
     if row is None:
         return 0, 0, 0
     return int(row[0]), int(row[1]), int(row[2])

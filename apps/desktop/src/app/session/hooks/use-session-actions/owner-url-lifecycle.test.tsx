@@ -8,10 +8,13 @@ import * as gateways from '@/store/gateway'
 import { $activeGatewayProfile, $showAllProfiles } from '@/store/profile'
 import {
   $messages,
+  $resumeExhaustedSessionId,
   $selectedStoredSessionId,
   _resetSessionOwnerHintsForTests,
   setMessages,
+  setResumeExhaustedSessionId,
   setSelectedStoredSessionId,
+  setSessionOwnerHint,
   setSessions
 } from '@/store/session'
 import type { SessionOwnerRoute } from '@/store/session-request-router'
@@ -104,10 +107,44 @@ describe('session owner URL lifecycle (A1, A2, A4)', () => {
   afterEach(() => {
     cleanup()
     clearAllSessionStates()
+    setResumeExhaustedSessionId(null)
     _resetSessionOwnerHintsForTests()
     delete window.document.documentElement.dataset.hermesDesktopHost
     window.history.replaceState(null, '', '/#/')
     vi.restoreAllMocks()
+  })
+
+  it.each(['rows', 'hints'])('keeps Settings closable and an ambiguous URL recoverable with duplicate %s', async source => {
+    const id = 'shared-id'
+    const owners = ['local', 'mini'].map(connectionId => ({ connectionId, profile: 'work' }))
+    if (source === 'hints') {
+      owners.forEach(owner => setSessionOwnerHint(id, owner))
+    } else {
+      setSessions(owners.map(owner => ({ connection_id: owner.connectionId, id, profile: owner.profile } as SessionInfo)))
+    }
+
+    let actions!: Actions
+    setMessages([{ id: 'previous', role: 'assistant', parts: [{ type: 'text', text: 'another source' }] }])
+    render(<Harness onReady={next => { actions = next }} selectedStoredSessionId={id} />)
+    act(() => actions.closeSettings())
+    expect(navigateMock).toHaveBeenCalledWith('/shared-id')
+    await act(async () => {
+      await expect(actions.resumeSession(id, true)).rejects.toMatchObject({ name: 'SessionOwnerResolutionError' })
+    })
+    expect($messages.get()).toEqual([])
+    expect($resumeExhaustedSessionId.get()).toBe(id)
+    expect(ambientRequest).not.toHaveBeenCalled()
+    expect(getLatestSessionMessages).not.toHaveBeenCalled()
+    expect(gateways.openGatewayForAgent).not.toHaveBeenCalled()
+
+    // A row click supplies the missing owner and clears the retry latch.
+    act(() => setSessions([{ connection_id: 'mini', id, profile: 'work' } as SessionInfo]))
+    vi.spyOn(gateways, 'requestGatewayForAgent').mockResolvedValue({
+      info: {}, messages: [], resumed: id, session_id: 'mini-runtime'
+    } as never)
+    await act(async () => { await actions.resumeSession(id, true, owners[1]) })
+    expect(gateways.openGatewayForAgent).toHaveBeenCalledWith('mini', 'work', { spawnPriority: 'foreground' })
+    expect($resumeExhaustedSessionId.get()).toBeNull()
   })
 
   it('A1: switching same stored id from Work to Mini bypasses Work warm cache and drops Work pending messages', async () => {

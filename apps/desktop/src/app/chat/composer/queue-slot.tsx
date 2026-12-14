@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import type { HermesGateway } from '@/hermes'
 import type { Translations } from '@/i18n'
 import { useStoresSelector } from '@/lib/use-session-slice'
-import { type QueuedPromptEntry, removeQueuedPrompt } from '@/store/composer-queue'
+import { queueCardForDraft, type QueuedPromptEntry, queueDraftKey, removeQueuedPrompt } from '@/store/composer-queue'
 import { notifyError } from '@/store/notifications'
 import { observedUnknownMatches } from '@/store/pending-submissions'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
@@ -18,7 +18,7 @@ import {
   resumeParkedQueue,
   steerQueuedPrompt
 } from './discard-lost-prompt'
-import { QueuePanel } from './queue-panel'
+import { QueuePanel, type QueueRecovery } from './queue-panel'
 
 export interface ComposerQueueSlotInputs {
   activeQueueSessionKey: null | string
@@ -29,6 +29,7 @@ export interface ComposerQueueSlotInputs {
   gateway: HermesGateway | null | undefined
   queueEdit: QueueEditState | null
   queueParked: boolean
+  queueRecovery?: QueueRecovery
   queuedPrompts: QueuedPromptEntry[]
   sendQueuedNow: (id: string) => unknown
   sessionId: null | string | undefined
@@ -86,6 +87,7 @@ export function renderComposerQueueSlot({
   gateway,
   queueEdit,
   queueParked,
+  queueRecovery,
   queuedPrompts,
   sendQueuedNow,
   sessionId,
@@ -93,14 +95,20 @@ export function renderComposerQueueSlot({
   steerQueuedNow,
   t
 }: ComposerQueueSlotInputs): ReactNode {
-  queuedPrompts = queuedPrompts.filter(entry => !activeQueueSessionKey || observedUnknownMatches(activeQueueSessionKey, entry))
+  if (!activeQueueSessionKey || (!queuedPrompts.length && !queueRecovery)) { return null }
 
-  return activeQueueSessionKey && queuedPrompts.length > 0 ? (
+  const owner = queueDraftKey(activeQueueSessionKey, sessionId)
+  const stillCurrent = () => owner !== null && owner === queueDraftKey(activeQueueSessionKey, sessionId)
+  queuedPrompts = queuedPrompts.filter(entry =>
+    queueCardForDraft(entry, owner) && observedUnknownMatches(activeQueueSessionKey, entry))
+
+  return queuedPrompts.length > 0 || queueRecovery ? (
     <QueuePanel
       busy={busy}
       editingId={queueEdit?.entryId ?? null}
       entries={queuedPrompts}
       onDelete={id => {
+        if (!stillCurrent()) { return }
         const entry = queuedPrompts.find(item => item.id === id)
         const serverStatus = entry?.serverStatus
 
@@ -141,6 +149,7 @@ export function renderComposerQueueSlot({
       onDiscardLost={
         gateway && !sessionLoading
           ? id => {
+              if (!stillCurrent()) { return }
               // An observed barrier requires the live UI runtime, not its canonical ref.
               discardLostPrompt(sessionId, activeQueueSessionKey, id, gateway.request.bind(gateway), queuedPrompts.find(entry => entry.id === id)?.serverExecutionGeneration, queuedPrompts.find(entry => entry.id === id)).catch(
                 (error: unknown) => notifyError(error, t.composer.queueLostDiscard)
@@ -148,13 +157,16 @@ export function renderComposerQueueSlot({
             }
           : undefined
       }
-      onEdit={beginQueuedEdit}
+      onEdit={entry => {
+        if (stillCurrent()) { beginQueuedEdit(entry) }
+      }}
       onRefresh={gateway ? id => {
+        if (!stillCurrent()) { return }
         refreshPendingPrompt(sessionId, activeQueueSessionKey, id, gateway.request.bind(gateway))
           .catch((error: unknown) => notifyError(error, t.desktop.resumeFailed))
       } : undefined}
       onResume={() => {
-        if (sessionLoading) {
+        if (sessionLoading || !stillCurrent()) {
           return
         }
 
@@ -163,7 +175,7 @@ export function renderComposerQueueSlot({
           () => {
             // Idle → kick the head immediately; busy → the settle drain
             // takes over now that the park is lifted.
-            if (!busy) {
+            if (!busy && stillCurrent()) {
               void drainNextQueued()
             }
           },
@@ -171,12 +183,12 @@ export function renderComposerQueueSlot({
         )
       }}
       onSendNow={id => {
-        if (!sessionLoading) {
+        if (!sessionLoading && stillCurrent()) {
           void sendQueuedNow(id)
         }
       }}
       onSteerNow={id => {
-        if (sessionLoading) {
+        if (sessionLoading || !stillCurrent()) {
           return
         }
 
@@ -195,6 +207,7 @@ export function renderComposerQueueSlot({
         void steerQueuedNow(id)
       }}
       parked={queueParked}
+      recovery={queueRecovery}
     />
   ) : null
 }

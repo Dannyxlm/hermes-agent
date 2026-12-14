@@ -42,6 +42,10 @@ def _present(path: Path) -> bool:
     return True
 
 
+def valid_operation_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
+
+
 class AttachmentOperations:
     def __init__(self, images_root: Path, session_root: str, *, legacy_segments: tuple[str, ...] = ()):
         def folder(key: str) -> Path:
@@ -52,7 +56,7 @@ class AttachmentOperations:
 
     def directory(self, operation_id: str) -> Path:
         """Reuse a pre-upgrade receipt in place. Only brand-new operations go to the root."""
-        if not isinstance(operation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation_id):
+        if not valid_operation_id(operation_id):
             raise ValueError("operation_id must be 1–128 letters, digits, underscores or hyphens")
         if self._legacy_roots:
             matches = [root / operation_id for root in (self.root, *self._legacy_roots)

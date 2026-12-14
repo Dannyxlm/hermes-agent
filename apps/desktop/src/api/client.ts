@@ -128,6 +128,32 @@ function requestDeadline(timeoutMs: number | undefined): number {
   return budget > 0 ? Date.now() + budget : Number.POSITIVE_INFINITY
 }
 
+// A canonical attach may resolve a physical transcript segment to its logical owner. Bind only
+// that socket's validated receipt to the original request. A wire field cannot declare an alias.
+const attachedSubmissions = new WeakMap<object, { segment: string; live: string }>()
+
+function rememberSubmitRuntime(method: string, requested: unknown, live: unknown, settled: unknown) {
+  if (method === 'prompt.submit' && typeof requested === 'string' && typeof live === 'string' &&
+      requested !== live && settled && typeof settled === 'object') {
+    attachedSubmissions.set(settled, { segment: requested, live })
+  }
+}
+
+function validateAdmissionHome(home: string | undefined, result: unknown) {
+  // Match the opaque ID learned on this socket. A display name is not an owner ID.
+  // A voice stop has no admission or ref.
+  const ref = (result as { ref?: { profile_id?: unknown } } | null)?.ref
+  if (home && ref && ref.profile_id !== home) {
+    throw new Error('Canonical admission receipt destination mismatch')
+  }
+}
+
+export function acceptedSubmitRuntime(receipt: unknown, requested: string): string {
+  const route = receipt && typeof receipt === 'object' ? attachedSubmissions.get(receipt) : undefined
+
+  return route?.segment === requested ? route.live : requested
+}
+
 export type GatewaySessionWire = 'canonical' | 'legacy'
 
 /** The resolved connection a dial is for: where its backend runs. */
@@ -151,7 +177,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
   private readonly sessionProfiles = new Map<string, Set<string>>()
   private readonly profileAliases = new Map<string, string>()
   private readonly replayProfiles = new Map<string, { sessionId: string; profile: string }>()
-  private readonly displayProfiles = new Map<string, string>()
+  private readonly attachedProfiles = new Map<string, { name?: string; id?: string }>()
   private readonly eventRoutes = new WeakMap<GatewayEvent, string>()
   private readonly reconciledEpochs = new Set<string>()
   // Frames of an ambiguous (session, epoch) parked until its owner probes settle.
@@ -240,7 +266,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
       }
     }
 
-    recordCanonicalOwner(request, this.displayProfiles.get(canonicalSessionKey(sid, profile)) ?? profile)
+    recordCanonicalOwner(request, this.attachedProfiles.get(canonicalSessionKey(sid, profile))?.name ?? profile)
 
     for (const handler of this.promptHandlers) {
       if (handler(request) !== false) {
@@ -277,7 +303,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
     this.sessionProfiles.clear()
     this.profileAliases.clear()
     this.retainReplayOwners()
-    this.displayProfiles.clear()
+    this.attachedProfiles.clear()
     this.reconciledEpochs.clear()
     this.parkedFrames.clear()
     this.attached.clear()
@@ -390,7 +416,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
     profile = this.resolveSessionProfile(event.session_id, profile)
     // The renderer already understands an owner profile tag on shared-socket events.
     this.eventRoutes.set(event, profile)
-    event.profile = this.displayProfiles.get(canonicalSessionKey(event.session_id, profile)) ?? profile
+    event.profile = this.attachedProfiles.get(canonicalSessionKey(event.session_id, profile))?.name ?? profile
     recordCanonicalOwner(event, event.profile)
     this.protocol.event({ ...event, profile })
 
@@ -489,7 +515,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
     this.sessionProfiles.clear()
     this.profileAliases.clear()
     this.retainReplayOwners()
-    this.displayProfiles.clear()
+    this.attachedProfiles.clear()
     this.reconciledEpochs.clear()
     this.parkedFrames.clear()
 
@@ -634,6 +660,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
 
     params = this.routeCanonicalParams(method, params)
 
+    const requested = params.session_id
     params = await this.attachForRequest(method, params, deadline, signal)
     this.requireConnectionGeneration(generation)
     // The attach may have identified the named launch profile behind an
@@ -657,6 +684,8 @@ export class HermesGateway extends JsonRpcGatewayClient {
 
     let prepared = this.protocol.prepare(method, params)
     const wireMethod = this.protocol.wire(method, prepared)
+    const home = method === 'prompt.submit' || method === 'prompt.resolve_unknown'
+      ? this.attachedProfiles.get(canonicalSessionKey(prepared.session_id, prepared.profile))?.id : undefined
 
     try {
       let result: T
@@ -681,6 +710,8 @@ export class HermesGateway extends JsonRpcGatewayClient {
         prepared = this.snapshotRoute(prepared, result)
       }
 
+      validateAdmissionHome(home, result)
+
       // A settle follow-up (compress -> resume) inherits the caller's deadline and cancellation.
       const followUp = (m: string, p: Record<string, unknown>) => {
         this.requireConnectionGeneration(generation)
@@ -693,6 +724,8 @@ export class HermesGateway extends JsonRpcGatewayClient {
         (typeof (result as any)?.info?.profile_id !== 'string' || (result as any).info.profile_id === profileId)) as T
 
       this.requireConnectionGeneration(generation)
+
+      rememberSubmitRuntime(method, requested, prepared.session_id, settled)
 
       if (method === 'session.resume') {
         this.rememberResumedOwner(params, settled as { session_id?: unknown })
@@ -819,7 +852,7 @@ export class HermesGateway extends JsonRpcGatewayClient {
     settled: {
       session_id?: string
       replay_epoch?: string
-      info?: { profile_name?: string }
+      info?: { profile_name?: string; profile_id?: string }
       prompts?: Array<Record<string, unknown>>
     },
     profile?: unknown
@@ -831,8 +864,13 @@ export class HermesGateway extends JsonRpcGatewayClient {
       this.attached.add(canonicalSessionKey(sid, profile))
       this.rememberSessionProfile(sid, profile)
 
-      if (settled.info?.profile_name) {
-        this.displayProfiles.set(canonicalSessionKey(sid, profile), settled.info.profile_name)
+      if (settled.info?.profile_name || settled.info?.profile_id) {
+        const key = canonicalSessionKey(sid, profile)
+        const previous = this.attachedProfiles.get(key)
+        this.attachedProfiles.set(key, {
+          name: settled.info.profile_name || previous?.name,
+          id: settled.info.profile_id || previous?.id
+        })
       }
 
       if (typeof settled.replay_epoch === 'string') {

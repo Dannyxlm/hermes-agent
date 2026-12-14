@@ -221,7 +221,9 @@ class _PathReadBudget:
         # a handle on the file does (see _read_budgets), so they restart when the last handle on the file goes.
         self._in_use = 0
         self._stats = {"reads": 0, "peak_in_use": 0, "waits": 0, "wait_s_total": 0.0, "wait_s_max": 0.0,
-                       "waits_unserved": 0, "writer_reads": 0}
+                       "waits_unserved": 0, "writer_reads": 0,
+                       "token_read_barriers": 0, "token_read_s_total": 0.0, "token_read_s_max": 0.0,
+                       "token_read_timeouts": 0, "token_read_requeues": 0, "token_loop_deferred": 0}
         self._stats_logged_at = time.monotonic()  # the first line comes one window in, never on a file's first read
         # Weak: a holder dropped without close() must not pin peers' budget.
         self._members: weakref.WeakSet[StoreHolder] = weakref.WeakSet()
@@ -328,6 +330,22 @@ class _PathReadBudget:
             if not served:
                 st["waits_unserved"] += 1
 
+    def note_token_deferred(self) -> None:
+        with self._lock:
+            self._stats["token_loop_deferred"] += 1
+
+    def note_token_barrier(self, seconds: float, result: bool | None) -> None:
+        """Off-loop reads with pending usage. Empty queues and write barriers are excluded."""
+        with self._lock:
+            st = self._stats
+            st["token_read_barriers"] += 1
+            st["token_read_s_total"] += seconds
+            st["token_read_s_max"] = max(st["token_read_s_max"], seconds)
+            if result is None:
+                st["token_read_timeouts"] += 1
+            elif not result:
+                st["token_read_requeues"] += 1
+
     def note_writer_read(self) -> None:
         """A read ran on a writable handle's writer connection, holding the writer lock for its duration."""
         with self._lock:
@@ -347,9 +365,12 @@ class _PathReadBudget:
         st = self.stats()
         logger.info(
             "read pool stats for %s: reads=%d peak_in_use=%d/%d waits=%d wait_total=%.3fs wait_max=%.3fs "
-            "waits_unserved=%d writer_reads=%d",
+            "waits_unserved=%d writer_reads=%d token_read_barriers=%d token_read_total=%.3fs "
+            "token_read_max=%.3fs token_read_timeouts=%d token_read_requeues=%d token_loop_deferred=%d",
             self.path, st["reads"], st["peak_in_use"], st["cap"], st["waits"], st["wait_s_total"],
             st["wait_s_max"], st["waits_unserved"], st["writer_reads"],
+            st["token_read_barriers"], st["token_read_s_total"], st["token_read_s_max"],
+            st["token_read_timeouts"], st["token_read_requeues"], st["token_loop_deferred"],
         )
 
     def admit_long_read(self) -> bool:

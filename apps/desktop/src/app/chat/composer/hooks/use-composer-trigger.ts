@@ -118,6 +118,45 @@ export function sameTriggerState(previous: TriggerState | null, detected: Trigge
   )
 }
 
+function canSkipTriggerScan(editor: HTMLDivElement): boolean {
+  const sel = window.getSelection()
+
+  if (!sel || !sel.isCollapsed || !sel.anchorNode || sel.anchorNode.nodeType !== Node.TEXT_NODE) {
+    return false
+  }
+
+  if (!editor.contains(sel.anchorNode)) {
+    return false
+  }
+
+  const nodeText = sel.anchorNode.textContent ?? ''
+  let i = Math.min(sel.anchorOffset, nodeText.length) - 1
+
+  while (i >= 0 && !/\s/.test(nodeText[i]!)) {
+    const ch = nodeText[i]
+
+    if (ch === '@' || ch === '/' || ch === ':') {
+      return false
+    }
+
+    i -= 1
+  }
+
+  if (i < 0) {
+    return false
+  }
+
+  let first = editor.firstChild
+
+  while (first && first.nodeType === Node.TEXT_NODE && !first.textContent) {
+    first = first.nextSibling
+  }
+
+  const firstText = first?.textContent ?? ''
+
+  return !firstText.trimStart().startsWith('/')
+}
+
 /**
  * Trigger / completion engine: `@`/`/` detection against the live editor, the
  * adapter-driven item list, the open popover's selection state, and the chip
@@ -127,6 +166,7 @@ export function sameTriggerState(previous: TriggerState | null, detected: Trigge
  * exposed so keydown can mark a navigation/control key as handled and the
  * subsequent keyup skips its refresh.
  */
+
 export function useComposerTrigger({
   at,
   draftRef,
@@ -169,7 +209,11 @@ export function useComposerTrigger({
       return
     }
 
-    // Fast-bail: if neither `@` nor `/` appears in the current draft, there's
+    if (!trigger && canSkipTriggerScan(editor)) {
+      return
+    }
+
+    // Fast-bail: if neither `@`, `/` nor `:` appears in the current draft, there's
     // nothing for `detectTrigger` to match. Use `textContent` (cheap browser-
     // native walk) for the precondition check rather than `composerPlainText`
     // (recursive child walk with chip-aware logic). Only when a trigger char

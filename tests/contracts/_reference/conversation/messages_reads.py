@@ -19,6 +19,8 @@ from persistence.conversation.messages import (
     ConversationRequest,
     ConversationRevision,
     CooldownSnapshot,
+    HistoryDeltaRequest,
+    HistoryDeltaSnapshot,
     MessageRecord,
     MessageStorageState,
     PromptPage,
@@ -185,6 +187,24 @@ class MessageReadsMixin(MessageBase):
                 extra_whole_tool_names=request.extra_whole_tool_names,
             )
         return TranscriptPage(rows=rows, has_more=has_more, next_cursor=next_cursor)
+
+    def read_history_delta(self, request: HistoryDeltaRequest) -> HistoryDeltaSnapshot:
+        """The reference has no durable append proof. Serve a fresh baseline on every retry."""
+        if str(request.session_id) not in self._sessions(self._backend.scope):
+            return HistoryDeltaSnapshot(found=False)
+        status = "reset" if request.after_row_id is not None else None
+        tip = self.active_watermark(request.session_id).last_active
+        if request.baseline_limit is None:  # Resume requests metadata only.
+            return HistoryDeltaSnapshot(found=True, delta_status=status, tip_row_id=tip)
+        page = self.read_transcript_page(request.session_id, TranscriptRead(
+            view=TranscriptView.DISPLAY if request.include_compacted else TranscriptView.ACTIVE,
+            limit=request.baseline_limit, latest=True, include_lineage=True,
+        ))
+        return HistoryDeltaSnapshot(
+            found=True, delta_status=status, rows=tuple(row.as_wire_row() for row in page.rows),
+            tip_row_id=tip if page.rows and page.rows[-1].id == tip else None,
+            has_more=page.has_more, next_cursor=page.next_cursor,
+        )
 
     def active_message_ids(self, session_id: SessionId) -> tuple[MessageId, ...]:
         scope = self._backend.scope

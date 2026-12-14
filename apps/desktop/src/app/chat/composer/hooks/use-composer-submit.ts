@@ -12,14 +12,18 @@ import type { BusyInputMode } from '@/store/busy-input-mode'
 import { hasClarifyRequest, skipClarifyRequest } from '@/store/clarify'
 import {
   type ComposerAttachment,
+  draftKey,
   freezeComposerTransportPayload,
-  isFreshDraftScope,
+  isTileDraftScope,
+  type SessionDraft,
+  submissionScope,
   takeSessionDraft
 } from '@/store/composer'
+import { draftAddress } from '@/store/composer-draft-owner'
 import { type ComposerDraftRetry, draftRetry } from '@/store/composer-draft-retry'
 import { resetBrowseState } from '@/store/composer-input-history'
 import { journalOutgoingSend, type OutgoingSend } from '@/store/composer-outbox'
-import { enqueueQueuedPrompt, type QueuedPromptEntry, serverOwnsComposerQueue } from '@/store/composer-queue'
+import { enqueueQueuedPrompt, type QueuedPromptEntry, queueDraftKey, serverOwnsComposerQueue } from '@/store/composer-queue'
 import { hasConnectionRequest, skipConnectionRequest } from '@/store/connection-request'
 import { notify } from '@/store/notifications'
 import { isOnboardingChat } from '@/store/onboarding-session'
@@ -32,7 +36,7 @@ import { cloneAttachments, type QueueEditState } from '../composer-utils'
 import { onComposerSubmitRequest } from '../focus'
 import { pathifyRefs } from '../path-refs'
 import { composerPlainText } from '../rich-editor'
-import { useComposerScope, useComposerSurfaceId } from '../scope'
+import { composerDraftKey, useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
 import { freezeQueuedDraftText } from './use-composer-queue'
@@ -50,9 +54,7 @@ const refusesExternalSubmit = (inputDisabled: boolean, backendTransition: Backen
 // Whether `scope`'s stashed draft is still the message just sent. By the time
 // the send is accepted the user may have typed the next one and the debounce
 // saved it there; that draft is not the sent one and stays.
-function stashStillHoldsSent(scope: string | null, text: string, attachments: ComposerAttachment[]): boolean {
-  const stashed = takeSessionDraft(scope)
-
+function stashStillHoldsSent(stashed: SessionDraft, text: string, attachments: ComposerAttachment[]): boolean {
   return (
     (stashed.text === text || pathifyRefs(stashed.text) === text) &&
     stashed.attachments.every(attachment => attachments.some(sent => sameOccurrence(sent, attachment)))
@@ -146,6 +148,32 @@ export function useComposerSubmit({
   const { t } = useI18n()
   const copy = t.desktop
   const replyPaused = useReplyPaused(activeQueueSessionKey, sessionId)
+  const awaitingBinding = useRef<Set<(stored: string) => void> | null>(null)
+  const openingSubmit = useRef<(() => string | null) | null>(null)
+
+  // A plugin can still be deciding whether to send when create finishes.
+  // Its cancellation never reaches the tile's submit callback, so move held
+  // intents on the binding itself, before this local scope goes away.
+  useLayoutEffect(() => {
+    if (!scope.$draftBinding) {
+      return
+    }
+
+    const waiting = new Set<(stored: string) => void>()
+    awaitingBinding.current = waiting
+    const detach = scope.$draftBinding.listen(binding => {
+      if (binding) {
+        waiting.forEach(assign => assign(binding.storedSessionId))
+        waiting.clear()
+      }
+    })
+
+    return () => {
+      detach()
+      waiting.clear()
+      awaitingBinding.current = null
+    }
+  }, [scope.$draftBinding])
 
   // Shared send primitive: fire onSubmit, and if the gateway rejects (accepted
   // === false) or throws, re-stash the draft so the words survive. Repaint it
@@ -157,32 +185,32 @@ export function useComposerSubmit({
     attachments?: ComposerAttachment[],
     displayKind?: 'hidden',
     target?: Parameters<ChatBarProps['onSubmit']>[1],
-    onRejected?: (scope: string | null, submissionId: string) => void
+    onRejected?: (scope: string | null, submissionId: string, draftKey: string | null) => void
   ) => {
-    // A fresh chat's composer is keyed by its per-lifecycle fresh-draft key
-    // (`__new__:<uuid>`), but the submit contract spells "no session yet" as
-    // null: the create handoff below and the composer drift prong both key off
-    // it, and draftKey(null) resolves to that same fresh bucket.
-    const submittedScope =
-      target?.storedSessionId ?? (isFreshDraftScope(draftScopeRef.current) ? null : draftScopeRef.current)
+    // Only the submit contract spells "no session yet" as null. Keep the
+    // original storage key even if a second New Chat rotates the fresh draft.
+    const submittedKey = target?.storedSessionId
+      ? composerDraftKey(target.storedSessionId, scope)
+      : draftKey(draftScopeRef.current)
+    const submittedScope = submissionScope(submittedKey)
 
-    let restoreScope = submittedScope
+    let restoreScope = submittedKey
     const submittedAttachments = attachments ?? []
 
     let outgoing: OutgoingSend | undefined
 
     // Only this operation's explicit session.create handoff may re-home a
     // pre-session submit. A null → stored render can also be user navigation.
-    const assignment =
-      submittedScope === null
-        ? {
-            onComposerScopeAssigned: (scope: string) => {
-              restoreScope = scope
-              outgoing?.move(scope)
-              onSessionCreated?.(scope)
-            }
-          }
-        : {}
+    const assign = (stored: string) => {
+      if (restoreScope === submittedKey) {
+        restoreScope = composerDraftKey(stored, scope)
+        outgoing?.move(restoreScope)
+        onSessionCreated?.(stored)
+      }
+    }
+    const assignment = submittedScope === null || isTileDraftScope(submittedScope)
+      ? { onComposerScopeAssigned: assign }
+      : {}
 
     // The composer owns this send's identity: the caller's (a queue entry), the restored draft's
     // (the explicit retry), else a new one. Equal text never inherits an identity, so a new
@@ -193,14 +221,57 @@ export function useComposerSubmit({
     // chain must not take the words with it (see composer-outbox).
     outgoing = displayKind
       ? undefined
-      : journalOutgoingSend(submittedScope, draftRetry(submissionId, text, submittedAttachments))
+      : journalOutgoingSend(submittedKey, draftRetry(submissionId, text, submittedAttachments))
+
+    // A cold mention lookup can hold the first Enter before the pending
+    // preview exists. Keep the next draft editable, but never let it overtake
+    // this send. The scope follows the exact binding if it lands meanwhile.
+    const opening = submittedScope === null || submittedScope === scope.draftKey ? () => restoreScope : null
+    if (opening) {
+      openingSubmit.current = opening
+    }
+    if (opening && scope.$draftBinding) {
+      const bound = scope.$draftBinding.get()
+
+      if (bound) {
+        assign(bound.storedSessionId)
+      } else {
+        awaitingBinding.current?.add(assign)
+      }
+    }
 
     const restore = () => {
+      const current = draftKey(draftScopeRef.current) === restoreScope
+      const editor = current ? editorRef.current : null
+
+      // The user can start the next message between create and admission.
+      // Never overwrite newer edits with the late refusal. Release the
+      // journal lock without retiring the interrupted intent so a later empty
+      // composer can offer it after checking the owner's receipt.
+      const live = editor?.isConnected
+        ? { text: composerPlainText(editor), attachments: scope.attachments.$attachments.get() }
+        : null
+      const draft = live ?? takeSessionDraft(restoreScope)
+      const hasEdits = draft.text.trim() || draft.attachments.some(
+        chip => !submittedAttachments.some(sent => sameOccurrence(sent, chip))
+      )
+
+      if (hasEdits && (live || !stashStillHoldsSent(draft, text, submittedAttachments))) {
+        if (live) {
+          stashAt(restoreScope, live.text, live.attachments)
+        }
+
+        outgoing?.defer(submittedAttachments)
+        outgoing = undefined
+
+        return
+      }
+
       stashAt(restoreScope, text, submittedAttachments)
       // Restored with its identity: Enter on this exact draft retries the same send.
       rememberDraftRetry?.(restoreScope, draftRetry(submissionId, text, submittedAttachments))
 
-      if ((isFreshDraftScope(draftScopeRef.current) ? null : draftScopeRef.current) === restoreScope) {
+      if (current) {
         loadIntoComposer(text, submittedAttachments)
       }
     }
@@ -211,7 +282,9 @@ export function useComposerSubmit({
     // overwrite it).
     // The callback gets the scope the send ended up in (a new chat's session.create may have
     // re-homed it) and this send's identity, so a re-queued request is the same message.
-    const rejected = onRejected ? () => onRejected(restoreScope, submissionId) : displayKind ? () => {} : restore
+    const rejected = onRejected
+      ? () => onRejected(restoreScope ? draftAddress(restoreScope)?.sessionId ?? null : null, submissionId, restoreScope)
+      : displayKind ? () => {} : restore
 
     // A synchronous throw takes the rejection path too: the caller has already cleared the
     // composer, so a send that fails while it is being prepared must not take the words with it.
@@ -221,7 +294,7 @@ export function useComposerSubmit({
           ...target,
           submission_id: submissionId,
           ...(attachments ? { attachments } : {}),
-          composerScope: submittedScope,
+          composerScope: submittedScope ? draftAddress(submittedScope)?.sessionId : null,
           ...assignment,
           ...(displayKind ? { displayKind } : {})
         })
@@ -230,14 +303,20 @@ export function useComposerSubmit({
       .then(accepted => {
         if (accepted === false) {
           rejected()
-        } else if (stashStillHoldsSent(submittedScope, text, submittedAttachments)) {
+        } else if (stashStillHoldsSent(takeSessionDraft(submittedKey), text, submittedAttachments)) {
           // Through the composer's own save, so a next message the user types
           // into this emptied draft counts as unsaved and is saved again.
-          stashAt(submittedScope, '', [])
+          stashAt(submittedKey, '', [])
         }
       })
       .catch(rejected)
-      .finally(() => outgoing?.retire())
+      .finally(() => {
+        if (openingSubmit.current === opening) {
+          openingSubmit.current = null
+        }
+        awaitingBinding.current?.delete(assign)
+        outgoing?.retire()
+      })
   }
 
   // External "submit this prompt" requests (e.g. the review pane's agent-ship
@@ -269,8 +348,10 @@ export function useComposerSubmit({
           const queueKey = activeQueueSessionKeyRef.current
 
           // External requests contain only text; the unsent draft and its attachments stay in the composer.
-          const enqueue = (key: string | null = queueKey, id?: string) =>
+          const owner = draftScopeRef.current
+          const enqueue = (key: string | null = queueKey, id?: string, draftKey = owner) =>
             void enqueueQueuedPrompt(key, {
+              localDraftKey: draftKey ?? undefined,
               text,
               attachments: [],
               ...(id ? { id } : {}),
@@ -297,7 +378,7 @@ export function useComposerSubmit({
               [],
               displayKind,
               undefined,
-              displayKind ? () => {} : (scope, id) => enqueue(scope ?? queueKey, id)
+              displayKind ? () => {} : (scope, id, draftKey) => enqueue(scope ?? queueKey, id, draftKey)
             )
 
             return
@@ -339,7 +420,7 @@ export function useComposerSubmit({
           }
         }
       }),
-    [activeQueueSessionKeyRef, backendTransition, inputDisabled, paneVisible, scope.target, sessionId, sessionLoading, surfaceId]
+    [activeQueueSessionKeyRef, backendTransition, draftScopeRef, inputDisabled, paneVisible, scope.target, sessionId, sessionLoading, surfaceId]
   )
 
   // A phone keyboard the user put away stays down after a send, so the reply
@@ -663,6 +744,10 @@ export function useComposerSubmit({
   }
 
   const sendDraftNow = (text: string) => {
+    if (openingSubmit.current?.() === draftKey(draftScopeRef.current)) {
+      return
+    }
+
     const submittedAttachments = cloneAttachments(attachments)
     const retry = takeDraftRetry?.(text, submittedAttachments)
     triggerHaptic('submit')
@@ -737,7 +822,7 @@ export function useComposerSubmit({
     triggerHaptic('submit')
     clearDraft()
 
-    const submittedScope = activeQueueSessionKeyRef.current
+    const submittedScope = draftScopeRef.current
 
     // The draft is already cleared, so a refused or failed redirect must keep
     // the only copy (#68927): the canonical gateway queue when the server owns
@@ -752,7 +837,7 @@ export function useComposerSubmit({
       if (!activeQueueSessionKey) {
         loadIntoComposer(frozen.displayText, [])
         stashAt(submittedScope, frozen.displayText, [])
-      } else if (canonical) {
+      } else if (canonical && submittedScope && queueDraftKey(activeQueueSessionKey, sessionId) === submittedScope) {
         // `fromQueue` skips the submit-side freeze, so hand it the frozen transport.
         dispatchSubmit(frozen.transportText, [], undefined, {
           ...(hasTerminalTransport ? { displayText: frozen.displayText } : {}),
@@ -761,7 +846,10 @@ export function useComposerSubmit({
           storedSessionId: activeQueueSessionKey
         })
       } else {
+        // A refused steer can outlive its route. A new owner of the same
+        // stored id must never receive the original editor's fallback.
         enqueueQueuedPrompt(activeQueueSessionKey, {
+          localDraftKey: submittedScope,
           text: frozen.displayText,
           attachments: [],
           ...(hasTerminalTransport ? { displayText: frozen.displayText, frozenTransport: frozen.transportText } : {})

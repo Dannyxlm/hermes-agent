@@ -8,12 +8,13 @@ import re
 from typing import Any
 from session_rules.turns import (
     MODEL_ONLY_DISPLAY_METADATA_KEY,
+    STEER_DISPLAY_KIND,
 )
 from persistence.sqlite._schema_ddl import _sql_json_extract
 from persistence.sqlite.conversation._store.rules import (
     _sanitize_surrogates, coerce_epoch,
 )
-from persistence.sqlite.conversation._store.sql_common import _placeholders
+from persistence.sqlite.conversation._store.sql_common import _lineage_bindings
 
 
 logger = logging.getLogger("hermes_state")  # caplog tests pin the origin module's name
@@ -53,8 +54,15 @@ _DELETE_COMPRESSION_LOCK_SQL = "DELETE FROM compression_locks WHERE session_id =
 _DISPLAY_ACTIVE_CLAUSE = " AND (active = 1 OR compacted = 1)"
 
 
-def _lineage_rows_sql(columns: str, session_ids, row_filter: str = "") -> str:
-    """``SELECT <columns>`` of the rows of *session_ids* (one ``?`` each) that match *row_filter* (``""`` or
+# Shared by the timeline and paginated reads. Only steers need the replay sidecar for their identity.
+_DEDUPE_COLUMNS = ("id, session_id, role, content, timestamp, tool_call_id, tool_calls, tool_name, display_kind, "
+                   "display_metadata, display_identity, display_order, active, compacted, message_uid, "
+                   "absorbed_message_uids, _compressed_summary, "
+                   f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END AS api_content")
+
+
+def _lineage_rows_sql(columns: str, session_ids, row_filter: str = "") -> tuple[str, tuple[str, ...]]:
+    """``SELECT <columns>`` and bindings for the rows of *session_ids* that match *row_filter* (``""`` or
     ``" AND ..."``), in id order, without sorting the rows.
 
     ``session_id IN (a, b) ORDER BY id`` has no index in that order, so SQLite copies every selected column
@@ -62,8 +70,9 @@ def _lineage_rows_sql(columns: str, session_ids, row_filter: str = "") -> str:
     written for each 120-row Desktop transcript page of a 15-segment lineage. Selecting the ids first (an
     index read) and fetching the rows by rowid returns the same rows in the same order, because the id list
     is itself a b-tree that hands the rowids back in ascending order."""
+    marks, params = _lineage_bindings(session_ids)
     return (f"SELECT {columns} FROM messages WHERE id IN (SELECT id FROM messages "
-            f"WHERE session_id IN ({_placeholders(session_ids)}){row_filter}) ORDER BY id")
+            f"WHERE session_id IN ({marks}){row_filter}) ORDER BY id", params)
 
 
 DISPLAY_VISIBLE_SQL = (

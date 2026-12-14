@@ -683,11 +683,15 @@ def test_a_marker_for_a_link_is_seen_when_the_folders_time_does_not_move(root, l
     every asking."""
     folder = pre.run_elsewhere_dir(root)
     pre.mark_profile_run_elsewhere("ops", "sandbox-plugin")
+    # APFS counts directory entries in st_size. Rename an equal-length
+    # placeholder in place so neither size nor timestamp gives the change away.
+    placeholder = folder / "linked.hold"
+    placeholder.write_text("{}", encoding="utf-8")
     assert not pre.home_runs_elsewhere(linked)
     before = os.stat(folder)
     marker = folder / "linked.json"
-    for change, expected in ((lambda: marker.write_text("{}", encoding="utf-8"), True), (marker.unlink, False)):
-        change()
+    for source, dest, expected in ((placeholder, marker, True), (marker, placeholder, False)):
+        source.rename(dest)
         os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
         after = os.stat(folder)
         assert (after.st_mode, after.st_size, after.st_mtime_ns) == (before.st_mode, before.st_size, before.st_mtime_ns)

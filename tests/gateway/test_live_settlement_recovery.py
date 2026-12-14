@@ -288,8 +288,8 @@ async def test_a_receipt_read_racing_the_late_settlement_reads_the_turn_its_view
         tmp_path, monkeypatch, [DiskFull('database or disk is full')] * 3)
     disk['full'] = True
     live, store = authority.sessions['s'], authority.persistence.admissions
-    read, armed = store.get, threading.Event()
-    def get(**kwargs):
+    read, armed = store.receipt_metadata, threading.Event()
+    def receipt_metadata(**kwargs):
         row = read(**kwargs)
         if armed.is_set() and kwargs.get('admission_id') == head.admission_id:
             armed.clear()
@@ -298,7 +298,7 @@ async def test_a_receipt_read_racing_the_late_settlement_reads_the_turn_its_view
             while head.admission_id in live.shown and time.monotonic() < deadline:
                 time.sleep(0.005)
         return row
-    monkeypatch.setattr(store, 'get', get)
+    monkeypatch.setattr(store, 'receipt_metadata', receipt_metadata)
     with db:
         head = await authority.submit(ACTOR, Submission('head', REF, {'text': 'head'}, 'queue'))
         drain = asyncio.create_task(authority._drain(REF))
@@ -309,6 +309,7 @@ async def test_a_receipt_read_racing_the_late_settlement_reads_the_turn_its_view
             receipt = await late.receipt(REF, {'admission_id': head.admission_id, 'include_result': True})
         finally:
             await late.close()
+        assert not armed.is_set(), 'the receipt must reach the simulated disk recovery'
         assert head.admission_id not in live.shown, 'the settlement must land during the receipt read'
         assert (receipt['status'], receipt['outcome']) == ('terminal', 'completed'), receipt
         assert receipt['result']['final_response'] == 'head done'

@@ -5,10 +5,12 @@ import {
   Fragment,
   type HTMLAttributes,
   type KeyboardEvent,
+  memo,
   type MouseEvent,
   type PointerEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState
 } from 'react'
@@ -937,7 +939,7 @@ function ProvisionalSessionRow({
 
 /** Every list row: an ordinary stored chat gets the full row, while a draft's
  *  provisional row stays a light, history-free placeholder. */
-function SessionRow(props: SessionRowProps) {
+const SessionRow = memo(function SessionRow(props: SessionRowProps) {
   return props.row.provisional ? (
     <ProvisionalSessionRow
       onDeleteSession={props.onDeleteSession}
@@ -948,7 +950,7 @@ function SessionRow(props: SessionRowProps) {
   ) : (
     <StoredSessionRow {...props} />
   )
-}
+})
 
 function useFocusedOwner(activeSessionId: string | null) {
   const activeScope = useStore($apiRequestScope)
@@ -1016,6 +1018,22 @@ export function SimplifiedSessionList({
   }
   const dots = useStore($sessionDotStateById)
   const now = useMinuteClock(true)
+  // Only the selected rows change on a switch. The list's two event closures
+  // also change as the workspace renders, even for a row that didn't move.
+  // Forward them to the last committed handlers without rebuilding every menu.
+  const handlers = useRef(props)
+  useLayoutEffect(() => {
+    handlers.current = props
+  })
+  const rowProps = {
+    ...props,
+    onResumeSession: useCallback<SessionRowProps['onResumeSession']>(
+      (id, row) => handlers.current.onResumeSession(id, row), []
+    ),
+    onUpdate: useCallback<SessionRowProps['onUpdate']>(
+      (row, field, value) => handlers.current.onUpdate(row, field, value), []
+    )
+  }
   const surface: ListSurface = props.searching ? 'search' : props.showAgent ? 'pinned' : 'agent'
   const isPinned = (row: SessionInfo) => props.pinnedIds.has(sessionRowKey(row))
   const [expandedBranchParents, setExpandedBranchParents] = useState<Record<string, boolean>>({})
@@ -1164,7 +1182,7 @@ export function SimplifiedSessionList({
       const moveIndex = sortableIndex.get(parentKey)
       const parentRow = (
         <Row
-          {...props}
+          {...rowProps}
           key={parentKey}
           now={now}
           onMove={
@@ -1192,7 +1210,7 @@ export function SimplifiedSessionList({
           <div className="portal-branch-list" data-slot="portal-branch-list">
             {visible.map(branch => (
               <SessionRow
-                {...props}
+                {...rowProps}
                 branchParent={cluster.parent}
                 key={sessionRowKey(branch)}
                 now={now}

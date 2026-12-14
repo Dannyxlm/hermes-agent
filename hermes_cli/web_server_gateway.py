@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.request
+from functools import cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from hermes_cli._subprocess_compat import (
@@ -655,6 +656,72 @@ def _gateway_subcommand(profile: Optional[str], verb: str) -> list[str]:
 def _profile_is_multiplexed(profile: str) -> bool:
     from hermes_cli.gateway import named_profile_served_by_running_multiplexer
     return named_profile_served_by_running_multiplexer(profile)
+
+
+def _roster_host():
+    """Pair a verified host record with a matching live attachment.
+
+    A replacement or a profile rescan can land between the two probes. Retry
+    once. When the owners still disagree, rely on each home's own evidence.
+    """
+    from gateway import host_attach, host_topology, status
+    from hermes_cli.gateway import _tenant_gateway
+
+    for attempt in range(2):
+        try:
+            topology = host_topology.host_gateway_topology()
+            # The process-wide attach memo can belong to a previous owner.
+            host = _tenant_gateway(host_attach._probe_host_gateway(0.0))
+        except (OSError, ValueError, RuntimeError):
+            _log.warning("Roster could not identify the host gateway", exc_info=True)
+            break
+        if host is None:
+            if topology is None or topology.home is None:  # no host, or a legacy served record
+                return topology, None
+        elif (topology is not None and topology.pid == host.pid and topology.home is not None
+              and status._same_hermes_home(topology.home, host.home)):
+            # A steady disagreement still gets the normal per-field precedence.
+            if not attempt and host.served_known and set(topology.profiles) != set(host.profiles):
+                continue
+            return topology, host
+    return None, None
+
+
+def populate_roster_liveness(profiles) -> None:
+    """One display-only traversal. A PID never substitutes for a verified owner.
+
+    Reuse the host topology, attachment and legacy membership for these rows only.
+    Lifecycle actions use independent probes, even on the same worker thread.
+    """
+    from gateway import status
+    from hermes_cli import gateway, gateway_multiplex_served
+
+    topology, host = _roster_host()
+    default_pid = cache(gateway_multiplex_served.live_default_gateway_pid)
+    recorded = cache(gateway_multiplex_served.recorded_served_profiles)
+
+    @cache
+    def satellite(name):
+        serving = host if host is not None and host.serves(name) else None
+        return gateway._is_satellite(name, serving, default_pid, recorded)
+
+    @cache
+    def multiplexer(home):
+        return status.multiplexer_liveness_for_profile(
+            home, topology=topology, include_runtime=False,
+            fallback_pid=lambda name: default_pid() if satellite(name) else None)
+
+    for row in profiles:
+        live = status.resolve_gateway_liveness(
+            profile_dir=row.path, use_cache=False,
+            pid_probe=lambda path: status.get_running_pid(path, cleanup_stale=False),
+            multiplexer_probe=multiplexer)
+        row.gateway_running = live.running
+        if not row.is_default and satellite(row.name):
+            # A separate --force gateway outranks a shared owner with another PID.
+            served = multiplexer(row.path) if live.running else None
+            row.gateway_shared = not live.running or (served is not None and live.pid == served[0])
+            row.gateway_running = live.running or row.gateway_shared
 
 
 def _has_own_gateway(profile_dir: Path) -> bool:

@@ -21,10 +21,12 @@ from persistence.sqlite.conversation._store.messages import (
     _display_rows_from_conn,
     _display_set,
     _ensure_display_order,
+    _message_column_names,
     _resume_lineage_ids,
     _row_to_message_dict,
+    _with_removed_identities,
 )
-from persistence.sqlite.conversation._store.messages_sql import _lineage_rows_sql
+from persistence.sqlite.conversation._store.messages_sql import _DEDUPE_COLUMNS, _MESSAGE_SCHEMA_KEYS, _lineage_rows_sql
 from persistence.sqlite.conversation._store.sql_common import _in_one_read
 from persistence.sqlite.conversation._store.stored_reads import (
     _transcript_cursor_slot,
@@ -34,6 +36,7 @@ from persistence.sqlite.conversation._store.tool_preview import (
     fetch_rows_by_ids_with_preview,
     read_plain_rows_with_preview,
 )
+from sqlite_support import _on_disk_journal_mode
 
 
 def _validate_page_args(
@@ -78,17 +81,22 @@ def _read_lineage_page(
     with_pagination: bool,
     tool_preview_chars: Optional[int],
     extra_whole_tool_names: frozenset[str],
+    projection_conn=None,
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
     tail_page = read_lineage_tail_page(
         holder, session_ids, display=display, active_clause=active_clause,
-        limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+        limit=limit, offset=offset, latest=latest, before_cursor=before_cursor, projection_conn=projection_conn,
     )
     if tail_page is not None:
         selected, first_ids, sort_positions = tail_page
         has_more = True
     else:
-        sql = _lineage_rows_sql("*", session_ids, active_clause)
-        fetched = _display_set(holder, sql, session_ids) if display else holder._read_all(sql, session_ids)
+        if projection_conn is not None:
+            rows = projection_conn.execute(*_lineage_rows_sql(_DEDUPE_COLUMNS, session_ids, active_clause)).fetchall()
+            fetched = _with_removed_identities(holder, rows, session_ids, projection_conn)
+        else:
+            query = _lineage_rows_sql("*", session_ids, active_clause)
+            fetched = _display_set(holder, query, session_ids) if display else holder._read_all(*query)
         first_ids, sort_positions = {}, {}
         deduped = _dedupe_display_generations(
             holder, fetched, drop_removed=display, first_ids=first_ids, sort_positions=sort_positions,
@@ -106,12 +114,17 @@ def _read_lineage_page(
             view=view,
             lineage_root=SessionId(session_ids[0]),
         )
-    if tool_preview_chars is not None and selected:
+    if (projection_conn is not None or tool_preview_chars is not None) and selected:
         selected_ids = [int(r["id"]) for r in selected]
-        selected = holder._read_retrying_ioerr(lambda conn: fetch_rows_by_ids_with_preview(
-            conn, selected_ids, tool_preview_chars=tool_preview_chars,
-            extra_whole_tool_names=extra_whole_tool_names,
-        ))
+
+        def read_payloads(conn):
+            return fetch_rows_by_ids_with_preview(
+                conn, selected_ids, tool_preview_chars=tool_preview_chars,
+                extra_whole_tool_names=extra_whole_tool_names,
+            )
+
+        selected = (read_payloads(projection_conn) if projection_conn is not None
+                    else holder._read_retrying_ioerr(read_payloads))
     return selected, has_more if with_pagination else False, next_cursor
 
 
@@ -247,12 +260,26 @@ def get_messages_page(
         return [], False, None
 
     if len(session_ids) > 1:
-        rows, has_more, next_cursor = _read_lineage_page(
-            holder, session_ids, view=effective_view, display=include_compacted and not include_inactive,
-            active_clause=active_clause, limit=limit, offset=offset, latest=latest,
-            before_cursor=before_cursor, with_pagination=with_pagination,
-            tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
-        )
+        display = include_compacted and not include_inactive
+
+        def lineage_page(projection_conn=None):
+            return _read_lineage_page(
+                holder, session_ids, view=effective_view, display=display,
+                active_clause=active_clause, limit=limit, offset=offset, latest=latest,
+                before_cursor=before_cursor, with_pagination=with_pagination, projection_conn=projection_conn,
+                tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+            )
+
+        def projected_page(conn):
+            # The same WAL snapshot covers every suffix probe, dedupe and payload read. Never
+            # extend a writer lock through dedupe or presume the full column set on legacy readers.
+            if _on_disk_journal_mode(conn) == "wal" and _MESSAGE_SCHEMA_KEYS == set(_message_column_names(holder, conn)):
+                return lineage_page(conn)
+            return None
+
+        projected = display and getattr(holder, "read_only", False) and limit is not None and limit > 0
+        page = _in_one_read(holder, projected_page) if projected else None
+        rows, has_more, next_cursor = page if page is not None else lineage_page()
     elif include_compacted and not include_inactive and _ensure_display_order(holder, session_id):
         rows, has_more, next_cursor = _read_indexed_display_page(
             holder, session_id, limit=limit, offset=offset, latest=latest,
