@@ -270,9 +270,9 @@ def _stage_all_args(base: Path, working_dir) -> list[str]:
 
 
 def _exclude_store_args(base: Path, working_dir) -> list[str]:
-    """``-- :(exclude)<base> :(exclude)<lock>`` for git commands, or ``[]`` when not needed."""
+    """Literal store exclusion pathspecs, or ``[]`` when not needed."""
     paths = _store_pathspecs(base, working_dir)
-    return ["--", *(f":(exclude){p}" for p in paths)] if paths else []
+    return ["--", *unborn.exclusion_args(paths)] if paths else []
 
 
 def _unstage_store(store: Path, working_dir, index_file: Path) -> bool:
@@ -1783,7 +1783,8 @@ class CheckpointManager:
     ) -> Optional[list[str]]:
         """Return tracked or untracked paths that Git must not open for staging."""
         ok, stdout, _ = _run_git(
-            ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+            ["ls-files", "--cached", "--others", "--exclude-standard", "-z",
+             *_exclude_store_args(store.parent, working_dir)],
             store, working_dir, index_file=index_file,
         )
         if not ok:
