@@ -1,6 +1,7 @@
 import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 
 import type {
+  CurrentProfileList,
   DesktopConnectionsRegistry,
   DesktopRegistryConnection,
   DesktopRosterAgent,
@@ -155,6 +156,10 @@ export function registryChanges(
   return changes
 }
 
+export function installedProfileNames(profiles?: { name?: string }[]) {
+  return [...new Set((profiles || []).map(profile => String(profile.name || '').trim()).filter(Boolean))]
+}
+
 export interface BrowserSavedConnections {
   /** A saved connection this page reaches through its gateway, or undefined (`local` included). */
   gateway: (connectionId: null | string | undefined) => DesktopRegistryConnection | undefined
@@ -167,7 +172,8 @@ export interface BrowserSavedConnections {
   /** A fresh socket URL on *connectionId* for *path*, admitted by a relay ticket minted for this dial. */
   socketUrl: (connectionId: string, path: RelayedSocketPath, profile?: null | string) => Promise<string>
   connection: (connectionId: string, profile?: null | string) => HermesConnection
-  rosterAgents: (connectionId: string) => Promise<DesktopRosterAgent[]>
+  recordProfileSource: (connectionId: string) => (response: unknown) => void
+  rosterAgents: (connectionId: string, current?: CurrentProfileList) => Promise<DesktopRosterAgent[]>
   /** Whether *connectionId* serves *profile*, from the set its last inventory read reported. */
   serves: (connectionId: string, profile?: null | string) => boolean
   /** Re-read *connectionId*'s inventory and, if it changed or went stale, its served set. Never throws. */
@@ -194,6 +200,7 @@ export function createBrowserSavedConnections({
   bootstrap: BrowserBootstrap
 }): BrowserSavedConnections {
   let snapshot: DesktopConnectionsRegistry | null = null
+  let listSources = new WeakMap<object, ServedProfiles>()
   const listeners = new Set<ChangeListener>()
 
   const gateway = (connectionId: null | string | undefined) =>
@@ -205,6 +212,9 @@ export function createBrowserSavedConnections({
   // native Desktop or another tab the way a native window follows `connections:changed`.
   const publish = (next: DesktopConnectionsRegistry) => {
     const changes = registryChanges(snapshot, next)
+    if (changes.length) {
+      listSources = new WeakMap()
+    }
     snapshot = next
     changes.forEach(change => listeners.forEach(listener => listener(change)))
 
@@ -335,21 +345,47 @@ export function createBrowserSavedConnections({
     return set
   }
 
+  // A picker can join an earlier request. Bind the exact response list to its
+  // dial at dispatch, so an edit (even A → B → A) strands any in-flight read.
+  const recordProfileSource = (connectionId: string) => {
+    const sources = listSources
+    const dial = servedFor(connectionId)
+
+    return (response: unknown) => {
+      if (response && typeof response === 'object' && 'profiles' in response && Array.isArray(response.profiles)) {
+        sources.set(response.profiles, dial)
+      }
+    }
+  }
+
   // A socket that names no profile reaches the one the gateway runs as.
   const serves = (connectionId: string, profile?: null | string) =>
     !profile?.trim() || (served.get(servedKey(connectionId))?.serves(profile) ?? true)
 
   // `background`: the roster's poll, which must not wake a sleeping Hermes Cloud machine.
-  const installedProfiles = async (connectionId: string, timeoutMs: number, background = false) => {
+  const installedProfiles = async (
+    connectionId: string,
+    timeoutMs: number,
+    background = false,
+    current?: CurrentProfileList
+  ) => {
+    const dial = servedFor(connectionId)
+    const profiles = current?.(connectionId)
+    if (profiles && listSources.get(profiles) === dial) {
+      const names = installedProfileNames(profiles)
+      await dial.refresh(names)
+      if (current?.(connectionId) === profiles && listSources.get(profiles) === dial) {
+        return names
+      }
+    }
+
     const result = await browserApi<{ profiles?: { name?: string }[] }>(bootstrapFor(connectionId), {
       path: '/api/profiles',
       timeoutMs,
       ...(background ? { passive: true } : {})
     })
 
-    const names = [
-      ...new Set((result?.profiles || []).map(profile => String(profile.name || '').trim()).filter(Boolean))
-    ]
+    const names = installedProfileNames(result?.profiles)
 
     await servedFor(connectionId).refresh(names)
 
@@ -372,14 +408,14 @@ export function createBrowserSavedConnections({
     )
   }
 
-  const rosterAgents = async (connectionId: string): Promise<DesktopRosterAgent[]> => {
+  const rosterAgents = async (connectionId: string, current?: CurrentProfileList): Promise<DesktopRosterAgent[]> => {
     const row = gateway(connectionId)
     const timeoutMs = row?.kind === 'ssh' ? SSH_RELAYED_ROSTER_TIMEOUT_MS : RELAYED_ROSTER_TIMEOUT_MS
     let names: string[]
 
     try {
       names = await withTimeout(
-        installedProfiles(connectionId, timeoutMs, true),
+        installedProfiles(connectionId, timeoutMs, true, current),
         timeoutMs,
         `${row?.label ?? connectionId} did not answer`
       )
@@ -441,6 +477,7 @@ export function createBrowserSavedConnections({
     gateway,
     gateways,
     localLabel: () => snapshot?.connections.find(row => row.id === LOCAL_CONNECTION_ID)?.label,
+    recordProfileSource,
     refreshServed,
     rosterAgents,
     serves,

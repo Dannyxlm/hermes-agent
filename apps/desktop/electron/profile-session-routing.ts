@@ -1,3 +1,5 @@
+import { connectionProfileSessionId, profileSessionId, sessionConnection, sessionId } from './profile-session-keys'
+
 interface SessionListResponse {
   sessions: unknown[]
   total: number
@@ -169,14 +171,6 @@ export function tagRegistrySessionResponse(path: string, data: unknown, connecti
   return data
 }
 
-function sessionId(row: unknown): string | null {
-  if (!row || typeof row !== 'object' || !('id' in row)) {
-    return null
-  }
-
-  return typeof row.id === 'string' ? row.id : null
-}
-
 function nonNegativeNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
 }
@@ -189,48 +183,68 @@ function isArchived(row: unknown): boolean {
   return Boolean(row && typeof row === 'object' && 'archived' in row && row.archived)
 }
 
-function profileSessionId(row: unknown): string | null {
-  const id = sessionId(row)
-
-  if (!id) {
-    return null
-  }
-
-  const profile =
-    row && typeof row === 'object' && 'profile' in row && typeof row.profile === 'string' ? row.profile : ''
-
-  return `${profile}\0${id}`
+export interface SessionWindowOptions {
+  archivedOnly?: boolean
+  includeArchived?: boolean
+  excludePinned?: boolean
+  omitOppositePins?: boolean
+  perConnectionWindow?: boolean
 }
 
-function connectionProfileSessionId(row: unknown): string | null {
-  const base = profileSessionId(row)
+/** Match the server's list predicates. With a search or cleanup filter, a
+ *  pin from outside the selected archive state is never a match. */
+export function sessionWindowOptions(params: URLSearchParams): SessionWindowOptions {
+  const archived = params.get('archived')?.trim()
+  const excludePinned = /^(1|true|on|yes|y|t)$/i.test(params.get('exclude_pinned')?.trim() ?? '')
 
-  if (!base) {
-    return null
+  return {
+    archivedOnly: archived === 'only',
+    includeArchived: archived === 'include',
+    excludePinned,
+    omitOppositePins: Boolean(params.get('search')?.trim()) ||
+      params.has('active_before') || params.has('max_messages') || excludePinned
   }
-
-  const conn =
-    row && typeof row === 'object' && 'connection_id' in row && typeof row.connection_id === 'string'
-      ? row.connection_id.trim()
-      : ''
-
-  return `${conn}\0${base}`
 }
 
-export function mergeProfileSessionWindow(rows: unknown[], offset: number, limit: number): unknown[] {
-  const window = rows.slice(offset, offset + limit)
-  const seenRows = new Set(window)
-  const seenIds = new Set(window.map(profileSessionId).filter((id): id is string => id !== null))
+export function sessionWindowMember(row: unknown, options: SessionWindowOptions = {}): boolean {
+  return (!options.excludePinned || !isPinned(row)) &&
+    (options.includeArchived || isArchived(row) === Boolean(options.archivedOnly))
+}
 
-  for (const row of rows.slice(offset + limit)) {
-    if (!isPinned(row)) {
-      continue
+/** Sorting a gateway prefix brings recent pins ahead of ordinary rows. The
+ *  cursor and each gateway's cap count members only, just like the total. */
+export function mergeProfileSessionWindow(
+  rows: unknown[], offset: number, limit: number, options: SessionWindowOptions = {}
+): unknown[] {
+  const outside: unknown[] = []
+  const members = rows.filter(row => {
+    if (sessionWindowMember(row, options)) {
+      return true
+    }
+    if (isPinned(row) && !options.omitOppositePins && !options.excludePinned) {
+      outside.push(row)
     }
 
-    const id = profileSessionId(row)
+    return false
+  })
+  const perConnection = options.perConnectionWindow && !options.archivedOnly && offset === 0
+  const window = perConnection ? capConnectionMembers(members, limit) : members.slice(offset, offset + limit)
+  if (perConnection && !outside.length) {
+    return window
+  }
+
+  const seenRows = new Set(window)
+  const seenIds = new Set(window.map(connectionProfileSessionId).filter((id): id is string => id !== null))
+
+  const appendPin = (row: unknown) => {
+    if (!isPinned(row)) {
+      return
+    }
+
+    const id = connectionProfileSessionId(row)
 
     if ((id && seenIds.has(id)) || (!id && seenRows.has(row))) {
-      continue
+      return
     }
 
     if (id) {
@@ -242,6 +256,11 @@ export function mergeProfileSessionWindow(rows: unknown[], offset: number, limit
     window.push(row)
   }
 
+  if (!perConnection) {
+    members.slice(offset + limit).forEach(appendPin)
+  }
+  outside.forEach(appendPin)
+
   return window
 }
 
@@ -250,6 +269,10 @@ export function mergeProfileSessionWindow(rows: unknown[], offset: number, limit
  *  profiles out of the resting sidebar. Single-connection inputs match
  *  `mergeProfileSessionWindow(rows, 0, limit)` verbatim. */
 export function mergePerConnectionSessionWindow(rows: unknown[], limit: number): unknown[] {
+  return mergeProfileSessionWindow(rows, 0, limit, { perConnectionWindow: true })
+}
+
+function capConnectionMembers(rows: unknown[], limit: number): unknown[] {
   const cap = Math.max(1, limit)
   const kept: unknown[] = []
   const pinnedBackfill: unknown[] = []
@@ -270,10 +293,7 @@ export function mergePerConnectionSessionWindow(rows: unknown[], limit: number):
       seenRows.add(row)
     }
 
-    const conn =
-      row && typeof row === 'object' && 'connection_id' in row && typeof row.connection_id === 'string'
-        ? row.connection_id.trim()
-        : ''
+    const conn = sessionConnection(row)
     const used = countByConn.get(conn) ?? 0
 
     if (used < cap) {
@@ -422,7 +442,8 @@ export function assembleSidebarSessionSlices(recents: unknown, cron: unknown, me
     cron: slice(cron),
     messaging: {
       ...slice(messaging),
-      total: Number((messaging as Partial<SessionListResponse> | undefined)?.total) || rowsOf(messaging).length
+      total: nonNegativeNumber((messaging as Partial<SessionListResponse> | undefined)?.total) ??
+        rowsOf(messaging).filter(row => sessionWindowMember(row)).length
     },
     errors: []
   }
@@ -758,32 +779,61 @@ export async function fetchRegistrySessionRows(
   return rows
 }
 
-/** Splice registry-gateway rows into an already-merged unified list: dedupe by
- *  profile + session id (a v1 remote-override splice may already carry a row), keep the
- *  recency sort, and extend the per-profile totals so truncation flags stay
- *  honest. Mutates and returns `merged`/`profileTotals` the way the v1 splice
- *  does. */
+/** A profile and id can occur on different gateways. Fold known aliases of
+ *  the same install and retain legacy overlap with untagged v1 overrides. */
 export function spliceRegistrySessionRows(
   merged: unknown[],
   registryRows: unknown[],
-  profileTotals: Record<string, number>
+  profileTotals: Record<string, number>,
+  identity: RegistryBackendIdentity = {},
+  options: SessionWindowOptions = {}
 ): { added: number } {
-  const seen = new Set(merged.map(profileSessionId).filter((id): id is string => id !== null))
+  const untagged = new Set<string>()
+  const overrides = new Set(identity.unknownPrimaryProfiles)
+  const seen = new Set<string>()
+  const remember = (row: unknown, primary: boolean) => {
+    const id = profileSessionId(row)
+    if (!id) {
+      return true
+    }
+
+    const connection = sessionConnection(row)
+    const profile = id.slice(0, id.indexOf('\0'))
+    const backend = identity.backendIds?.get(connection) ??
+      (primary && !overrides.has(profile) ? identity.primaryBackendId : null)
+    const sourceKey = `source\0${connection}\0${id}`
+    const installKey = backend ? `install\0${backend}\0${id}` : null
+
+    if (seen.has(sourceKey) || (installKey && seen.has(installKey)) || untagged.has(id)) {
+      return false
+    }
+
+    if (primary && !connection && !backend) {
+      untagged.add(id)
+    }
+
+    seen.add(sourceKey)
+    if (installKey) {
+      seen.add(installKey)
+    }
+
+    return true
+  }
+
+  merged.forEach(row => remember(row, true))
   let added = 0
 
   for (const row of registryRows) {
-    const id = profileSessionId(row)
-
-    if (id && seen.has(id)) {
+    if (!remember(row, false)) {
       continue
-    }
-
-    if (id) {
-      seen.add(id)
     }
 
     merged.push(row)
     added += 1
+
+    if (!sessionWindowMember(row, options)) {
+      continue
+    }
 
     const profile =
       row && typeof row === 'object' && 'profile' in row && typeof row.profile === 'string' && row.profile
@@ -978,7 +1028,6 @@ export async function mergeRegistrySessionRows(
   const reportedTotals = new Map<string, number>()
   const registryRows = await fetchRegistrySessionRows(sources, searchParams, getJson, reportedTotals, answered)
   const before = merged.length
-  spliceRegistrySessionRows(merged, registryRows, profileTotals)
 
   const backendIds = new Map<string, string>()
 
@@ -990,10 +1039,17 @@ export async function mergeRegistrySessionRows(
     }
   }
 
-  return applyRegistrySessionTotals(registryRows, merged.slice(before), reportedTotals, profileTotals, merged.slice(0, before), {
-    ...identity,
-    backendIds
-  })
+  const options = sessionWindowOptions(searchParams)
+  const owners = { ...identity, backendIds }
+  spliceRegistrySessionRows(merged, registryRows, profileTotals, owners, options)
+
+  // Pins from the opposite archive state are visible extras, never a lower
+  // bound for this page's total, even on a host with no matching rows.
+  const member = (row: unknown) => sessionWindowMember(row, options)
+  return applyRegistrySessionTotals(
+    registryRows.filter(member), merged.slice(before).filter(member), reportedTotals,
+    profileTotals, merged.slice(0, before).filter(member), owners
+  )
 }
 
 /**
@@ -1229,11 +1285,12 @@ export async function fetchRemoteProfileSessions(
   }
 
   const total = nonNegativeNumber(firstPage?.total)
+  const membership = sessionWindowOptions(searchParams)
 
   return {
     ...(firstPage || {}),
     sessions,
-    total: total ?? sessions.length,
+    total: total ?? sessions.filter(row => sessionWindowMember(row, membership)).length,
     limit: requestedLimit,
     offset: requestedOffset
   }
@@ -1310,7 +1367,8 @@ export function applyRemoteProfileSessionOutcomes(
   outcomes: readonly RemoteProfileSessionsOutcome[],
   merged: unknown[],
   profileTotals: Record<string, number>,
-  total: number
+  total: number,
+  options: SessionWindowOptions = {}
 ): { total: number; errors: Array<{ profile: string; error: string }> } {
   const errors: Array<{ profile: string; error: string }> = []
 
@@ -1324,30 +1382,11 @@ export function applyRemoteProfileSessionOutcomes(
 
     const rows = rowsOf(list)
     merged.push(...rows)
-    profileTotals[profile] = Number(list.total) || rows.length
+    profileTotals[profile] = nonNegativeNumber(list.total) ?? rows.filter(row => sessionWindowMember(row, options)).length
     total += profileTotals[profile]
   }
 
   return { total, errors }
-}
-
-function archivedOnlyWindow(merged: unknown[], offset: number, limit: number): unknown[] {
-  const window = mergeProfileSessionWindow(merged.filter(isArchived), offset, limit)
-  const ids = new Set(window.map(profileSessionId).filter((id): id is string => id !== null))
-
-  for (const row of merged) {
-    const id = profileSessionId(row)
-
-    if (!isArchived(row) && isPinned(row) && !(id && ids.has(id))) {
-      if (id) {
-        ids.add(id)
-      }
-
-      window.push(row)
-    }
-  }
-
-  return window
 }
 
 /** Compose the unified aggregate's response (#75712): failures ride the
@@ -1366,7 +1405,7 @@ export function composeUnifiedSessionResponse(
   total: number,
   profileTotals: Record<string, number>,
   extraErrors: Array<{ profile: string; error: string }>,
-  options: { archivedOnly?: boolean; perConnectionWindow?: boolean } = {}
+  options: SessionWindowOptions = {}
 ) {
   const baseErrors = Array.isArray((base as { errors?: unknown })?.errors)
     ? (base as { errors: Array<{ profile: string; error: string }> }).errors
@@ -1376,11 +1415,7 @@ export function composeUnifiedSessionResponse(
 
   return {
     ...(base as Record<string, unknown>),
-    sessions: options.archivedOnly
-      ? archivedOnlyWindow(merged, offset, limit)
-      : options.perConnectionWindow && offset === 0
-        ? mergePerConnectionSessionWindow(merged, limit)
-        : mergeProfileSessionWindow(merged, offset, limit),
+    sessions: mergeProfileSessionWindow(merged, offset, limit, options),
     total,
     profile_totals: profileTotals,
     limit,
@@ -1439,8 +1474,10 @@ function recencyOf(row: any): number {
   return Number(row?.last_active || row?.started_at || 0)
 }
 
-function sortedWindow(rows: unknown[], key: (row: any) => number, offset: number, limit: number): unknown[] {
-  return mergeProfileSessionWindow([...rows].sort((a, b) => key(b) - key(a)), offset, limit)
+function sortedWindow(
+  rows: unknown[], key: (row: any) => number, offset: number, limit: number, options: SessionWindowOptions = {}
+): unknown[] {
+  return mergeProfileSessionWindow([...rows].sort((a, b) => key(b) - key(a)), offset, limit, options)
 }
 
 function failedProfiles(errors: SessionScanError[]): Record<string, { failed: true; retry: true; error: string }> {
@@ -1464,6 +1501,20 @@ async function readEachProfile(
   )
 }
 
+function collectSessionPageIssues(
+  page: { storage?: unknown } | undefined, errors: SessionScanError[], storage: Record<string, unknown>
+) {
+  for (const error of errorsOf(page) ?? []) {
+    if (!errors.some(previous => previous.profile === error.profile && previous.error === error.error)) {
+      errors.push(error)
+    }
+  }
+
+  if (page?.storage && typeof page.storage === 'object') {
+    Object.assign(storage, page.storage)
+  }
+}
+
 /** One scope's rows from offset 0 through `want`, in backend-sized pages.
  *  Pinned backfill repeats across pages; keep one row per profile/session before
  *  the merged list is sorted and windowed. The first page carries totals; scan
@@ -1475,16 +1526,16 @@ async function readProfileSessionRows(url: URL, profile: string, want: number, f
   const seen = new Set<string>()
   const errors: SessionScanError[] = []
   const storage: Record<string, unknown> = {}
-  // An archived-only prefix needs `want` ARCHIVED rows. An older backend lets
-  // live pins take cursor positions, so read on until enough archived rows
-  // arrived, the backend runs out, or a page brings no new row.
-  const archivedOnly = url.searchParams.get('archived') === 'only'
-  let archivedRows = 0
+  // Older backends sometimes put opposite-state pins inside the cursor.
+  // A same-state pin beyond the page does not advance it either, even when
+  // that pin appears again later at its ordinary recency position.
+  const options = sessionWindowOptions(url.searchParams)
+  const cursorIds = new Set<string>()
+  let members = 0
 
   for (let offset = 0; ; ) {
     const params = new URLSearchParams(url.searchParams)
-    const remaining = archivedOnly ? want - archivedRows : want - offset
-    const limit = Math.min(PROFILE_SESSION_PAGE_CAP, Math.max(0, remaining))
+    const limit = Math.min(PROFILE_SESSION_PAGE_CAP, Math.max(0, want - members))
     params.set('limit', String(limit))
     params.set('offset', String(offset))
     params.set('profile', profile)
@@ -1493,28 +1544,28 @@ async function readProfileSessionRows(url: URL, profile: string, want: number, f
     const pageRows = rowsOf(page)
     first ??= page
 
-    for (const error of errorsOf(page) ?? []) {
-      if (!errors.some(seenError => seenError.profile === error.profile && seenError.error === error.error)) {
-        errors.push(error)
+    collectSessionPageIssues(page, errors, storage)
+
+    let advanced = false
+
+    for (const [index, row] of pageRows.entries()) {
+      const id = connectionProfileSessionId(row)
+      if (index < limit && (!id || !cursorIds.has(id))) {
+        if (id) {
+          cursorIds.add(id)
+          advanced = true
+        }
+        if (sessionWindowMember(row, options)) {
+          members += 1
+          advanced = true
+        }
       }
-    }
-
-    if (page?.storage && typeof page.storage === 'object') {
-      Object.assign(storage, page.storage)
-    }
-
-    let newRows = 0
-
-    for (const row of pageRows) {
-      const id = profileSessionId(row)
 
       if (id && seen.has(id)) {
         continue
       }
 
       rows.push(row)
-      newRows += 1
-      archivedRows += isArchived(row) ? 1 : 0
 
       if (id) {
         seen.add(id)
@@ -1525,9 +1576,7 @@ async function readProfileSessionRows(url: URL, profile: string, want: number, f
 
     const total = nonNegativeNumber(page?.total)
 
-    const done = archivedOnly
-      ? newRows === 0 || archivedRows >= Math.min(want, total ?? want)
-      : offset >= want || pageRows.length < limit
+    const done = !advanced || pageRows.length < limit || members >= Math.min(want, total ?? want)
 
     if (done) {
       return { ...first, sessions: rows, errors, ...(first?.storage || Object.keys(storage).length ? { storage } : {}) }
@@ -1562,7 +1611,7 @@ async function allProfilesSessionList(url: URL, profiles: readonly string[], fet
   const key = created ? (row: any) => Number(row?.started_at || 0) : recencyOf
 
   return {
-    sessions: sortedWindow(rows, key, offset, limit),
+    sessions: sortedWindow(rows, key, offset, limit, sessionWindowOptions(url.searchParams)),
     total: Object.values(totals).reduce((sum, n) => sum + (Number(n) || 0), 0),
     profile_totals: totals,
     limit,
@@ -1630,7 +1679,8 @@ async function allProfilesSidebar(url: URL, profiles: readonly string[], fetchPa
     contributed ||= SIDEBAR_SLICES.some(key => rowsOf(data?.[key]).length > 0)
     Object.assign(truncated, data?.recents?.profiles_truncated)
     Object.assign(usage, data?.recents?.profiles_usage)
-    messagingTotal += Number(data?.messaging?.total) || rowsOf(data?.messaging).length
+    messagingTotal += nonNegativeNumber(data?.messaging?.total) ??
+      rowsOf(data?.messaging).filter(row => sessionWindowMember(row)).length
   }
 
   const live = profiles.filter(profile => !(profile in storage))

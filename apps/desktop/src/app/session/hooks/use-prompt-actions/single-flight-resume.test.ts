@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { $activeGatewayProfile } from '@/store/profile'
+import { $connection } from '@/store/session'
+
 import {
+  captureResumeScope,
   clearSingleFlightSessionResumeState,
   registerRecoveredRuntime,
   singleFlightSessionResume,
@@ -91,6 +95,8 @@ describe('singleFlightSessionResume', () => {
   })
 
   it('coalesces a scoped foreground resume with an unscoped recovery for the same runtime under a non-default profile', async () => {
+    const previous = $activeGatewayProfile.get()
+    $activeGatewayProfile.set('work')
     // use-session-actions passes the owner scope; submit/rewind recovery and
     // the route resolver pass none. Both dial the same socket, so they must
     // share ONE flight or a wake-up storm mints two runtimes (#91276).
@@ -105,6 +111,7 @@ describe('singleFlightSessionResume', () => {
       singleFlightSessionResume('stored-work', run)
     ])
 
+    $activeGatewayProfile.set(previous)
     expect(scoped).toEqual({ session_id: 'rt-work' })
     expect(unscoped).toEqual({ session_id: 'rt-work' })
     expect(run).toHaveBeenCalledTimes(1)
@@ -188,4 +195,160 @@ describe('drift-abort recovered-runtime cache', () => {
     expect(takeRecoveredRuntime('stored-a', 'rt-dead')).toBeUndefined()
     expect(takeRecoveredRuntime('stored-a')).toBeUndefined()
   })
+})
+
+describe('multiplexed session recovery', () => {
+  const a = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+  const b = { ...a, targetProfile: 'beta' }
+  const id = 'same-stored'
+  const dead = async (live: string) => {
+    if (live === 'dead') {
+      throw new Error('session not found: dead')
+    }
+
+    return live
+  }
+
+  it('keeps A and B apart on one host but coalesces the alias of A with its direct profile', async () => {
+    const first = vi.fn(async () => 'rt-a')
+    const second = vi.fn(async () => 'rt-b')
+    const again = vi.fn(async () => 'should not run')
+    const results = await Promise.all([
+      singleFlightSessionResume(id, first, { scope: a }),
+      singleFlightSessionResume(id, second, { scope: b }),
+      singleFlightSessionResume(id, again, { scope: { connectionId: 'mux', profile: 'alpha' } })
+    ])
+
+    expect(results).toEqual(['rt-a', 'rt-b', 'rt-a'])
+    expect(first).toHaveBeenCalledOnce()
+    expect(second).toHaveBeenCalledOnce()
+    expect(again).not.toHaveBeenCalled()
+  })
+
+  it('shares a routed wakeup with the matching foreground flight only', async () => {
+    const resume = vi.fn(async () => ({ session_id: 'rt-b' }))
+    const foreground = vi.fn(async () => ({ session_id: 'rt-a' }))
+    const ownerA = { owner: a, requestGateway: resume as never, resolveProfile: async () => 'alpha' }
+    const ownerB = { owner: b, requestGateway: resume as never, resolveProfile: async () => 'beta' }
+
+    const result = await Promise.all([
+      singleFlightSessionResume(id, foreground, { scope: a }),
+      resumeStoredRuntimeSession(id, ownerA),
+      resumeStoredRuntimeSession(id, ownerB)
+    ])
+
+    expect(result).toEqual([{ session_id: 'rt-a' }, 'rt-a', 'rt-b'])
+    expect(foreground).toHaveBeenCalledOnce()
+    expect(resume).toHaveBeenCalledExactlyOnceWith('session.resume', expect.objectContaining({ profile: 'beta' }))
+  })
+
+  it('uses the profile discovered on a cold lookup before joining a resume flight', async () => {
+    const requestGateway = vi.fn(async (_method: string, params: { profile: string }) => ({
+      session_id: `rt-${params.profile}`
+    }))
+    const resume = (profile: string) => resumeStoredRuntimeSession(id, {
+      requestGateway: requestGateway as never, resolveProfile: async () => profile
+    })
+
+    expect(await Promise.all([resume('alpha'), resume('beta'), resume('beta')]))
+      .toEqual(['rt-alpha', 'rt-beta', 'rt-beta'])
+    expect(requestGateway).toHaveBeenCalledTimes(2)
+  })
+
+  it('a cold probe keeps the captured host, bypasses a foreign cache and records drift under the discovered profile', async () => {
+    const connection = $connection.get()
+    const profile = $activeGatewayProfile.get()
+    try {
+      $connection.set({ connectionId: 'mux', mode: 'remote' } as never)
+      $activeGatewayProfile.set('alpha')
+      registerRecoveredRuntime(id, 'rt-alpha')
+      const requestGateway = vi.fn(async () => ({ session_id: 'rt-beta' }))
+      const resolveProfile = vi.fn(async () => {
+        $connection.set({ connectionId: 'other', mode: 'remote' } as never)
+        return 'beta'
+      })
+
+      await expect(withSessionNotFoundResume('dead', id, dead, {
+        requestGateway: requestGateway as never, resolveProfile, driftReason: () => 'moved'
+      })).rejects.toThrow(SessionRecoveryAborted)
+
+      expect(resolveProfile).toHaveBeenCalledOnce()
+      expect(requestGateway).toHaveBeenCalledExactlyOnceWith('session.resume', expect.objectContaining({ profile: 'beta' }))
+      expect(takeRecoveredRuntime(id, undefined, captureResumeScope(id, a))).toBe('rt-alpha')
+      expect(takeRecoveredRuntime(id, undefined, captureResumeScope(id, b))).toBe('rt-beta')
+      expect(takeRecoveredRuntime(id, undefined, captureResumeScope(id, 'beta'))).toBeUndefined()
+    } finally {
+      $connection.set(connection)
+      $activeGatewayProfile.set(profile)
+    }
+  })
+
+  it('keeps the drift-abort cache on the original profile, even when the gateway switches before the error', async () => {
+    const previous = $activeGatewayProfile.get()
+    const connection = $connection.get()
+    const requestA = vi.fn(async () => ({ session_id: 'rt-a' }))
+    const requestB = vi.fn(async () => ({ session_id: 'rt-b' }))
+    const ownerA = { owner: a, requestGateway: requestA as never, resolveProfile: async () => 'alpha' }
+    const ownerB = { owner: b, requestGateway: requestB as never, resolveProfile: async () => 'beta' }
+    try {
+      $connection.set({ connectionId: 'mux', mode: 'remote' } as never)
+      $activeGatewayProfile.set('alpha')
+      const drift = async (live: string) => {
+        $activeGatewayProfile.set('beta')
+        return dead(live)
+      }
+
+      await expect(withSessionNotFoundResume('dead', id, drift, {
+        ...ownerA, driftReason: () => 'changed'
+      })).rejects.toThrow(SessionRecoveryAborted)
+
+      const next = await withSessionNotFoundResume('dead', id, dead, ownerB)
+      const original = await withSessionNotFoundResume('dead', id, dead, ownerA)
+      expect([next.result, original.result]).toEqual(['rt-b', 'rt-a'])
+      expect(requestB).toHaveBeenCalledOnce()
+      expect(requestA).toHaveBeenCalledOnce()
+    } finally {
+      $activeGatewayProfile.set(previous)
+      $connection.set(connection)
+    }
+  })
+
+  it('never consumes a recovered runtime on another host with the same profile', () => {
+    const connection = $connection.get()
+    try {
+      $connection.set({ connectionId: 'source-a', mode: 'remote' } as never)
+      registerRecoveredRuntime(id, 'rt-a')
+      $connection.set({ connectionId: 'source-b', mode: 'remote' } as never)
+      expect(takeRecoveredRuntime(id)).toBeUndefined()
+      $connection.set({ connectionId: 'source-a', mode: 'remote' } as never)
+      expect(takeRecoveredRuntime(id)).toBe('rt-a')
+      expect(takeRecoveredRuntime(id)).toBeUndefined()
+    } finally {
+      $connection.set(connection)
+    }
+  })
+})
+
+it('captures the ambient source before a stale request yields, preserving the original drifted runtime', async () => {
+  const previous = $activeGatewayProfile.get()
+  const id = 'drift-before-error'
+  try {
+    $activeGatewayProfile.set('alpha')
+    const call = async () => {
+      $activeGatewayProfile.set('beta')
+      throw new Error('session not found: dead')
+    }
+    const requestGateway = vi.fn(async () => ({ session_id: 'rt-original' }))
+
+    await expect(withSessionNotFoundResume('dead', id, call, {
+      requestGateway: requestGateway as never,
+      resolveProfile: async () => 'alpha',
+      driftReason: () => 'changed'
+    })).rejects.toThrow(SessionRecoveryAborted)
+    expect(takeRecoveredRuntime(id)).toBeUndefined()
+    $activeGatewayProfile.set('alpha')
+    expect(takeRecoveredRuntime(id)).toBe('rt-original')
+  } finally {
+    $activeGatewayProfile.set(previous)
+  }
 })

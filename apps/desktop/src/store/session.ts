@@ -28,6 +28,7 @@ import {
 } from '@/lib/storage'
 import type { SessionInfo, UsageStats } from '@/types/hermes'
 
+import { identity, indexSessionAliases, lineageIdentity, ownerKeyOf, profileIdentity } from './session-page-owner'
 import { $removedSessionIds, isSessionRemovalPending, tombstoneRowIds } from './session-removal'
 import type { SessionOwnerRoute, SessionOwnerScope } from './session-request-router'
 import { clearUnreadOnOpen } from './session-unread-remote'
@@ -281,23 +282,19 @@ export function knownSessionOwner(sessions: readonly SessionInfo[], sessionId: n
   const profile = session?.profile?.trim()
   const connectionId = session?.connection_id?.trim()
 
-  const hint = getSessionOwnerHint(sessionId, session ? {
-    ...(connectionId ? { connectionId } : {}), ...(profile ? { targetProfile: profile } : {})
-  } : undefined)
+  const hints = getSessionOwnerHints(sessionId)
+  const qualified = hints.filter(route => (!connectionId || route.connectionId === connectionId) &&
+    (!profile || (route.targetProfile || route.profile) === profile))
+  if (qualified.length === 1) { return qualified[0] }
 
   if (connectionId) {
-    return hint ?? { connectionId, profile: profile || 'default' }
+    return { connectionId, profile: profile || 'default' }
   }
 
-  const hintProfiles = new Set([hint?.profile.trim() || 'default', hint?.targetProfile?.trim() || 'default'])
-
-  if (hint && (!profile || hintProfiles.has(profile || 'default'))) {
-    return hint
-  }
-
-  if (profile) {
-    return profile
-  }
+  // One untagged row cannot pick a connection when competing hints
+  // survive. A tile or a proven runtime route can still identify it.
+  if (hints.length > 1) { return undefined }
+  if (profile) { return profile }
 
   const served = messagingListOwnerForOmittedProfile(session)
 
@@ -305,7 +302,7 @@ export function knownSessionOwner(sessions: readonly SessionInfo[], sessionId: n
     return served
   }
 
-  return hint
+  return undefined
 }
 
 /** A known collision is not a missing owner that an ambient/first-hit probe may repair. */
@@ -660,42 +657,23 @@ export function mergeSessionPage(
 ): SessionInfo[] {
   const keep = keepIds instanceof Set ? keepIds : new Set(keepIds)
 
-  // Rows and compression lineages belong to a connection AND profile. Bare
-  // primary-pool rows retain their legacy local identity; registry rows never
-  // borrow titles/activity from a same-id conversation on another gateway.
-  const profileKeyOf = (session: SessionInfo) => (session.profile ?? '').trim() || 'default'
-  const ownerKeyOf = (session: SessionInfo) =>
-    JSON.stringify([session.connection_id?.trim() || 'local', profileKeyOf(session)])
-  const identity = (session: SessionInfo) => `${ownerKeyOf(session)}::${session.id}`
-
-  const lineageIdentity = (session: SessionInfo) =>
-    `${ownerKeyOf(session)}::${session._lineage_root_id ?? session.id}`
-
   // Carry a known title onto a row that arrives title-less, so a freshly
   // submitted session (e.g. a branch draft) holds its placeholder instead of
   // flashing its raw message preview in the gap between persist and the async
   // auto-titler. A real clear sets the local title null first, so this never
   // masks one.
   const prevById = new Map(previous.map(session => [identity(session), session]))
-  // Profile-qualified id, connection-agnostic: separates untagged from tagged incoming rows below.
-  const profileIdentity = (session: SessionInfo) => `${profileKeyOf(session)}::${session.id}`
   // Tip rotation changes the live id — carry activity/title across the lineage
   // root so a mid-turn refresh can't drop a touchSessionActivity bump.
   const prevByLineage = new Map(previous.map(session => [lineageIdentity(session), session]))
+
+  const uniquePrevious = indexSessionAliases(previous)
 
   const merged = incoming
     .filter(session => !session.is_internal_child && !isThreadSession(session))
     .map(session => {
       const exactPrev = prevById.get(identity(session)) ?? prevByLineage.get(lineageIdentity(session))
-      // An untagged primary row may inherit a known owner, but never pick one
-      // of two same-profile connection twins just because it came first.
-      const untaggedMatches = exactPrev || session.connection_id?.trim() ? [] : previous.filter(row =>
-        profileKeyOf(row) === profileKeyOf(session) && (row.id === session.id ||
-          (row._lineage_root_id ?? row.id) === (session._lineage_root_id ?? session.id) ||
-          session._lineage_ids?.includes(row.id)))
-
-      const matchedConnections = new Set(untaggedMatches.map(row => row.connection_id ?? null))
-      const prev = exactPrev ?? (matchedConnections.size === 1 ? untaggedMatches[0] : undefined)
+      const prev = exactPrev ?? (session.connection_id?.trim() ? undefined : uniquePrevious(session))
       // User-send stamps last_active before the DB flushes the user row
       // (last_active = MAX(messages.timestamp)). Keep the fresher of the two.
       const last_active = Math.max(prev?.last_active ?? 0, session.last_active ?? 0)
@@ -717,41 +695,31 @@ export function mergeSessionPage(
     return merged
   }
 
-  const incomingIds = new Set(merged.map(identity))
-  const incomingUntaggedProfileIds = new Set(
-    merged.filter(session => !session.connection_id?.trim()).map(profileIdentity)
-  )
-  const incomingTaggedProfileIds = new Set(
-    merged.filter(session => Boolean(session.connection_id?.trim())).map(profileIdentity)
-  )
-  // Deduplicate by compression lineage: when auto-compression rotates the tip
-  // id (old #4 → new #5), the incoming page carries the new tip but the
-  // previous list still holds the old one.  Without lineage-level dedup both
-  // rows survive as separate sidebar entries (fixes #43483). Lineage keys are
-  // profile-qualified for the same reason as identity above — a twin id in
-  // another profile is a DIFFERENT session and must survive the dedupe.
-  const incomingLineageKeys = new Set(merged.map(lineageIdentity))
+  // A rotated tip (#43483) or repaired root (#85331) may share only a
+  // middle segment with the previous row. Keep the entire chain scoped to
+  // its connection and profile so a retained twin survives (#92454).
+  const incomingByOwner = new Map<string, Set<string>>()
+  const incomingTaggedProfileIds = new Set<string>()
+  for (const row of merged) {
+    const owner = ownerKeyOf(row)
+    const ids = incomingByOwner.get(owner) ?? new Set<string>()
+    for (const id of tombstoneRowIds(row)) {
+      ids.add(id)
+    }
+    incomingByOwner.set(owner, ids)
+    if (row.connection_id?.trim()) {
+      incomingTaggedProfileIds.add(profileIdentity(row))
+    }
+  }
 
-  // Absorption filter: a survivor whose id appears ANYWHERE inside an
-  // incoming row's compression lineage is not a separate session anymore —
-  // the backend now serves that conversation as the chain's projected row.
-  // `mergeSessionPage`'s own survivors come from the tip-rotation dedup
-  // (#43483), but that only catches a lineage match through the root key.
-  // When a reorganized chain mints a FRESH root id (manual compression-chain
-  // repair, #85331), an old segment row in the keep set (it was the
-  // working/selected session at refresh time) produced the exact signal of a
-  // legitimately-kept row: absent from the incoming page, unmatched by
-  // lineage key. It survived as a title-less ghost. The incoming rows carry
-  // `_lineage_ids` — every id the chain has answered to — so matching a
-  // survivor id against that list identifies absorption WITHOUT evicting a
-  // genuinely-pinned row aged off the page: a pinned row's id never appears
-  // inside another session's lineage. Like the identity and lineage keys
-  // above, members are qualified by the owning row's profile — stored ids
-  // are only unique per-profile (#92454), so a bare-id match would evict a
-  // kept twin in another profile whose id merely coincides with a lineage.
-  const incomingLineageIdMembers = new Set(
-    merged.flatMap(session => (session._lineage_ids ?? []).map(id => `${ownerKeyOf(session)}::${id}`))
-  )
+  const alreadyListed = (row: SessionInfo) => {
+    const ids = incomingByOwner.get(ownerKeyOf(row))
+
+    // A tagged refresh can retire its bare predecessor. An unresolved
+    // refresh cannot retire any tagged twin.
+    return (ids && tombstoneRowIds(row).some(id => ids.has(id))) ||
+      (!row.connection_id?.trim() && incomingTaggedProfileIds.has(profileIdentity(row)))
+  }
 
   // The tombstone set is re-read here, not at the caller: optimistic removal
   // can land between `previous` being captured and this merge committing (a
@@ -779,10 +747,7 @@ export function mergeSessionPage(
       // open tab must not resurrect it into the sidebar (#113273).
       !session.hidden &&
       !tombstoned(session) &&
-      !incomingIds.has(identity(session)) &&
-      !(session.connection_id?.trim() ? incomingUntaggedProfileIds.has(profileIdentity(session)) : incomingTaggedProfileIds.has(profileIdentity(session))) &&
-      !incomingLineageKeys.has(lineageIdentity(session)) &&
-      !incomingLineageIdMembers.has(identity(session)) &&
+      !alreadyListed(session) &&
       (keep.has(session.id) || (session._lineage_root_id != null && keep.has(session._lineage_root_id)))
   )
 
@@ -1422,7 +1387,11 @@ export function _resetSessionOwnerHintsForTests({ storage = false }: { storage?:
 export function getSessionOwnerHints(sessionId: string): SessionOwnerRoute[] {
   const id = sessionId.trim()
 
-  return [...sessionOwnerHints.values()].filter(entry => entry.id === id).map(entry => ({ ...entry.route }))
+  const matches: SessionOwnerRoute[] = []
+  for (const entry of sessionOwnerHints.values()) {
+    if (entry.id === id) { matches.push({ ...entry.route }) }
+  }
+  return matches
 }
 
 export function getSessionOwnerHint(
@@ -1632,7 +1601,18 @@ export const clearReadBaseline = (storedSessionId: string) => {
   }
 }
 
-export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
+let openRead: { key?: string } = {}
+
+/** Resume highlights an id before resolving its owner. Only an owner still
+ *  selected after resolution may perform the optional backend read mark. */
+export function clearSelectedSessionUnread(id: string, owner?: SessionOwnerScope): void {
+  if ($selectedStoredSessionId.get() === id) {
+    void clearUnreadOnOpen(id, owner, openRead)
+  }
+}
+
+export const setSelectedStoredSessionId = (next: Updater<string | null>, options?: { deferRemoteRead?: boolean }) => {
+  const previous = $selectedStoredSessionId.get()
   updateAtom($selectedStoredSessionId, next)
   // Opening a session clears its unread state — the user is now looking at it.
   // Clear the whole conversation family (branch children + compression lineage
@@ -1640,13 +1620,17 @@ export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
   // of a lineage, so reading any row must clear all of them.
   const id = $selectedStoredSessionId.get()
 
-  if (id) {
-    markSessionRead(id)
+  if (previous === id) {
+    return
   }
 
-  // ...and the persisted watermark flag, when the row carried one.
+  openRead = {}
   if (id) {
-    void clearUnreadOnOpen(id)
+    markSessionRead(id)
+
+    if (!options?.deferRemoteRead) {
+      clearSelectedSessionUnread(id)
+    }
   }
 }
 

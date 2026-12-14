@@ -2,6 +2,9 @@ import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 
 import type { DesktopDefaultProfileChange, DesktopProfileRoute } from '@/global'
 
+import { PROFILE_EXPORT_TIMEOUT_MS } from '../../../shared/src/desktop-wait-budgets'
+import { completeProfileArchive, isProfileArchiveResponse } from '../../../shared/src/profile-archive-path'
+
 import { requireBrowserConnection } from './browser-connection'
 import type { BrowserSavedConnections } from './browser-saved-connections'
 import {
@@ -129,17 +132,27 @@ export function createBrowserProfileBridge({
         body: JSON.stringify({ extra_files: options?.extraFiles ?? {} }),
         headers: { 'Content-Type': 'application/json' },
         method: 'POST',
-        path
+        path,
+        timeoutMs: PROFILE_EXPORT_TIMEOUT_MS
       },
       {
         validateResponse: res => {
-          if (/^text\/html\b/i.test(res.headers.get('content-type') || '')) {
-            throw new UnsupportedProfileExportRouteError(path)
+          const type = res.headers.get('content-type')
+          if (!isProfileArchiveResponse(res.status, type)) {
+            // Release the unread body even when an older proxy serves a fallback page.
+            void res.body?.cancel().catch(() => undefined)
+            if (/^text\/html\b/i.test(type ?? '')) {
+              throw new UnsupportedProfileExportRouteError(path)
+            }
+            throw new Error('Unexpected profile archive response.')
           }
         }
       }
     )
 
+    if (!completeProfileArchive(blob.size, response.headers.get('content-length'))) {
+      throw new Error('Incomplete profile archive.')
+    }
     const filename = parseDispositionFilename(response.headers.get('content-disposition'), `${name}.tar.gz`)
     downloadBlob(blob, filename)
 

@@ -717,7 +717,10 @@ export class JsonRpcGatewayClient {
       const epoch = this.replayEpochBySession.get(oldest)
       this.lastSeenSeq.delete(oldest)
       this.replayEpochBySession.delete(oldest)
-      this.dispatchEvent({ type: 'session.replay_gap', session_id: oldest, payload: { replay_epoch: epoch, latest_seq: latest } })
+      this.dispatchEvent({
+        type: 'session.replay_gap', session_id: oldest, ...(epoch ? { replay_epoch: epoch } : {}),
+        payload: { replay_epoch: epoch, latest_seq: latest }
+      })
     }
   }
 
@@ -1067,9 +1070,15 @@ export class JsonRpcGatewayClient {
       // The session's epoch goes with its cursor: it only ever qualifies that cursor, and the
       // re-resumed session's next live frame re-establishes both. Keeping it leaked one entry per
       // session ever observed on this client.
+      // The envelope identifies the cursor's owner across a redial. The payload
+      // describes the server's replacement window, whose epoch may have changed.
+      const previous = this.replayEpochBySession.get(sid)
       this.lastSeenSeq.delete(sid)
       this.replayEpochBySession.delete(sid)
-      this.dispatchEvent({ type: 'session.replay_gap', session_id: sid, payload: { replay_epoch: sessionEpoch, latest_seq: result.latest_seq } })
+      this.dispatchEvent({
+        type: 'session.replay_gap', session_id: sid, ...(previous ? { replay_epoch: previous } : {}),
+        payload: { replay_epoch: sessionEpoch, latest_seq: result.latest_seq }
+      })
 
       return true
     }

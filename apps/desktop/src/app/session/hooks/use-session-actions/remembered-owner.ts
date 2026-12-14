@@ -1,5 +1,4 @@
 import { forgetSessionOwnerHint, getSessionOwnerHint, sessionOwnerAmbiguous } from '@/store/session'
-import { SessionOwnerResolutionError } from '@/store/session-owner-resolution'
 import { type SessionOwnerRoute, sessionOwnerRouteFromRow } from '@/store/session-request-router'
 
 import { cachedSessionRow } from './utils'
@@ -15,16 +14,22 @@ import { cachedSessionRow } from './utils'
  * disagreeing row drops it: older builds persisted `local` for rows that live on a remote primary
  * (#97809). No row at all keeps it: hidden sessions (Bot Chat, plugin opens) never get a sidebar
  * row, and for them the hint is the only owner record (sdk openSession). Dropping it sent a remote
- * bot's resume to the local primary.
+ * bot's resume to the local primary. Undefined permits ordinary owner discovery.
+ * Null means the id is ambiguous. Only an explicit owner can resolve it.
  */
-export function rememberedOwnerForResume(storedSessionId: string): SessionOwnerRoute | undefined {
-  if (sessionOwnerAmbiguous(storedSessionId)) { throw new SessionOwnerResolutionError(storedSessionId, 'session.resume') }
+export function rememberedOwnerForResume(storedSessionId: string): SessionOwnerRoute | null | undefined {
+  if (sessionOwnerAmbiguous(storedSessionId)) { return null }
   const row = cachedSessionRow(storedSessionId)
   const rowRoute = sessionOwnerRouteFromRow(row)
 
-  const hint = getSessionOwnerHint(storedSessionId, rowRoute ? {
-    connectionId: rowRoute.connectionId, targetProfile: rowRoute.targetProfile || rowRoute.profile
-  } : undefined)
+  // A row-scoped miss may be a single obsolete legacy connection. Inspect
+  // that hint for cleanup below. An unscoped lookup returns nothing when
+  // several owners share an id, preserving their independent routes.
+  const matching = rowRoute && getSessionOwnerHint(storedSessionId, {
+    connectionId: rowRoute.connectionId,
+    targetProfile: rowRoute.targetProfile || rowRoute.profile
+  })
+  const hint = matching ?? getSessionOwnerHint(storedSessionId)
 
   if (!hint) {
     return undefined

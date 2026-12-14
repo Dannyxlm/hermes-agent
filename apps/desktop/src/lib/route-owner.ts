@@ -20,13 +20,18 @@ export function routePathname(to: string): string {
   return cut === -1 ? to : to.slice(0, cut)
 }
 
+/** The server-side profile may differ from the name used to dial the socket. */
+export function effectiveRouteProfile(owner: SessionRouteOwner | string | null | undefined, fallback = 'default'): string {
+  return (typeof owner === 'string' ? owner : owner?.targetProfile ?? owner?.profile ?? fallback).trim() || 'default'
+}
+
 export function normalizedRouteOwner(owner?: SessionRouteOwner | null): ParsedSessionRouteOwner | null {
   if (!owner) {
     return null
   }
 
   const connectionId = owner.connectionId?.trim() || LOCAL_CONNECTION_ID
-  const profile = (owner.targetProfile ?? owner.profile ?? '').trim() || 'default'
+  const profile = effectiveRouteProfile(owner)
 
   return { connectionId, profile }
 }

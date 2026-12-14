@@ -431,12 +431,15 @@ describe('useSessionTileDelegate resumeTile', () => {
     expect(states.current.get('runtime-tile')?.messages).toEqual([oldMessage, pending])
 
     await vi.waitFor(() => expect(requestGatewayForAgent).toHaveBeenCalledTimes(2))
-    expect(requestGatewayForAgent).toHaveBeenLastCalledWith('remote-tile', 'tile-profile', 'session.resume', {
-      cols: 96,
-      omit_messages: false,
-      profile: 'backend-tile',
-      session_id: 'stored-tile'
-    })
+    expect(requestGatewayForAgent).toHaveBeenLastCalledWith(
+      'remote-tile',
+      'tile-profile',
+      'session.resume',
+      { cols: 96, omit_messages: false, profile: 'backend-tile', session_id: 'stored-tile' },
+      undefined,
+      undefined,
+      { targetProfile: 'backend-tile' }
+    )
 
     resolveAuthoritative({
       info: { model: 'snapshot-model' },

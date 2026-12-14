@@ -228,7 +228,7 @@ export function closeSettingsRoute(
   activeRuntimeId: null | string | undefined,
   runtimeIdByStoredSessionId: ReadonlyMap<string, string>,
   statesByRuntimeId: ReadonlyMap<string, ClientSessionState>,
-  rememberedOwner: (storedId: string) => SessionProfileRoute | undefined
+  rememberedOwner: (storedId: string) => SessionProfileRoute | null | undefined
 ): string {
   if (!selectedStoredSessionId) {
     return NEW_CHAT_ROUTE

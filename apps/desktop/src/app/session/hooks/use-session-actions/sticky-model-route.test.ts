@@ -3,7 +3,7 @@ import { QueryClient } from '@tanstack/react-query'
 import { cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { setPrimaryGatewayConnection } from '@/store/gateway'
+import { setPrimaryGateway, setPrimaryGatewayConnection } from '@/store/gateway'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $activeSessionId,
@@ -26,7 +26,7 @@ import { handleDeferredPickEvent } from '../use-message-stream/gateway-event/def
 import type { GatewayEventContext } from '../use-message-stream/gateway-event/types'
 import { useModelControls } from '../use-model-controls'
 
-import { desktopSessionCreateParams } from './session-create-request'
+import { createGatewaySession, desktopSessionCreateParams } from './session-create-request'
 import { applyRuntimeInfo, applyStoredSessionPreviewRuntimeInfo } from './utils'
 
 const confirm = vi.hoisted(() => vi.fn())
@@ -95,6 +95,25 @@ afterEach(() => {
 })
 
 describe('new chats launch on the picked route', () => {
+  it('carries the backend target through the real shared-primary dispatch, including an aliased Desktop profile', async () => {
+    const request = vi.fn(async () => ({ session_id: 'runtime-1', stored_session_id: 'stored-1' }))
+    const original = window.hermesDesktop
+    const route = { connectionId: 'shared', profile: 'desktop-alias', targetProfile: 'research' }
+
+    try {
+      window.hermesDesktop = { getConnectionFor: async () => ({ sharedRemote: true }) } as never
+      setPrimaryGateway({ connectionState: 'open', request } as never, 'default')
+      setPrimaryGatewayConnection({ connectionId: 'shared', mode: 'remote' })
+      const params = await desktopSessionCreateParams('/workspace', route, 'desktop-alias', false, true, { explicitCwd: true })
+      expect(params.profile).toBe('research')
+      await createGatewaySession(route, params, vi.fn())
+      expect(request).toHaveBeenCalledExactlyOnceWith('session.create', expect.objectContaining({ profile: 'research' }))
+    } finally {
+      window.hermesDesktop = original
+      setPrimaryGateway(null)
+    }
+  })
+
   it('does not leak a multiplexed secondary profile’s manual pick onto the primary profile', async () => {
     setPrimaryGatewayConnection({ connectionId: 'local', mode: 'local' }, 'default')
     $activeGatewayProfile.set('work')

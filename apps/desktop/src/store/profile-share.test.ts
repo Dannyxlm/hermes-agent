@@ -250,6 +250,7 @@ describe('runExportProfileFlow', () => {
     const selectSavePath = vi.fn(async () => '/tmp/chosen-glam.tar.gz')
     const downloadArchive = vi.fn()
     window.hermesDesktop = {
+      getConnection: vi.fn(async () => ({ mode: 'local' })),
       profile: { downloadArchive },
       selectSavePath
     } as unknown as Window['hermesDesktop']
@@ -261,6 +262,116 @@ describe('runExportProfileFlow', () => {
       expect(downloadArchive).not.toHaveBeenCalled()
       expect($notifications.get().at(-1)?.kind).toBe('success')
       expect($notifications.get().at(-1)?.message).toBe('/tmp/out.tar.gz')
+    } finally {
+      Reflect.deleteProperty(window, 'hermesDesktop')
+      $notifications.set([])
+    }
+  })
+
+  it('snapshots each selected native owner and overlay before the first await', async () => {
+    const { getApiRequestConnection, setApiRequestConnection } = await import('@/api/client')
+    const { runExportProfileFlow } = await import('./profile-share')
+    const { $notifications } = await import('./notifications')
+    const previous = getApiRequestConnection()
+    const saveArchive = vi.fn(async (_request: { connectionId: null | string; profile: string; desktopJson: string }) =>
+      ({ saved: true, path: '/tmp/selected.tar.gz' }))
+    const selectSavePath = vi.fn(async () => '/tmp/should-not-be-sent.tar.gz')
+    window.hermesDesktop = { profile: { saveArchive }, selectSavePath } as unknown as Window['hermesDesktop']
+    try {
+      skinPref.assign('glam', 'mono')
+      setApiRequestConnection('active')
+      const pending = runExportProfileFlow('glam')
+      setApiRequestConnection('switched')
+      await expect(pending).resolves.toBe('/tmp/selected.tar.gz')
+      for (const connectionId of ['remote', 'local', null]) {
+        await runExportProfileFlow('glam', { connectionId })
+      }
+      expect(saveArchive.mock.calls.map(([request]) => request.connectionId)).toEqual(['active', 'remote', 'local', null])
+      const [first] = saveArchive.mock.calls[0]
+      expect(first.profile).toBe('glam')
+      expect(JSON.parse(first.desktopJson)).toMatchObject({ skin: 'mono' })
+      expect(selectSavePath).not.toHaveBeenCalled()
+      expect(exportProfileArchive).not.toHaveBeenCalled()
+    } finally {
+      setApiRequestConnection(previous)
+      Reflect.deleteProperty(window, 'hermesDesktop')
+      $notifications.set([])
+    }
+  })
+
+  it('does not submit a Mac path through an old preload for a remote owner', async () => {
+    const { runExportProfileFlow } = await import('./profile-share')
+    const { $notifications } = await import('./notifications')
+    const selectSavePath = vi.fn(async () => '/tmp/unused.tar.gz')
+    window.hermesDesktop = { selectSavePath } as unknown as Window['hermesDesktop']
+    try {
+      await expect(runExportProfileFlow('glam', { connectionId: 'vps' })).resolves.toBeNull()
+      expect(selectSavePath).not.toHaveBeenCalled()
+      expect(exportProfileArchive).not.toHaveBeenCalled()
+      expect($notifications.get().at(-1)?.message).toContain('hermes profile export glam')
+    } finally {
+      Reflect.deleteProperty(window, 'hermesDesktop')
+      $notifications.set([])
+    }
+  })
+
+  it.each(['file.tgz', 'file.tgz.tar.gz', 'file.Other', 'file.tar.gz '])(
+    'refuses %s when an old preload would let the backend choose a different destination', async file => {
+      const { runExportProfileFlow } = await import('./profile-share')
+      const { $notifications } = await import('./notifications')
+      const selectSavePath = vi.fn(async () => '/tmp/' + file)
+      window.hermesDesktop = {
+        getConnectionFor: vi.fn(async () => ({ mode: 'local' })), selectSavePath
+      } as unknown as Window['hermesDesktop']
+      try {
+        await expect(runExportProfileFlow('work', { connectionId: 'local' })).resolves.toBeNull()
+        expect(selectSavePath).toHaveBeenCalledTimes(1)
+        expect(exportProfileArchive).not.toHaveBeenCalled()
+        expect($notifications.get().at(-1)?.kind).toBe('error')
+      } finally {
+        Reflect.deleteProperty(window, 'hermesDesktop')
+        $notifications.set([])
+      }
+    })
+
+  it.each([null, 'local'])('trusts the resolved owner on older hosts (%s) before and after the picker', async connectionId => {
+    const { runExportProfileFlow } = await import('./profile-share')
+    const { $notifications } = await import('./notifications')
+    const selectSavePath = vi.fn(async () => '/tmp/confirmed.tar.gz')
+    const resolve = vi.fn().mockResolvedValue({ mode: 'remote' })
+    window.hermesDesktop = {
+      getConnectionConfig: vi.fn(async () => ({ mode: 'local' })), // scope alone misses a global remote
+      getConnection: resolve, getConnectionFor: resolve, selectSavePath
+    } as unknown as Window['hermesDesktop']
+    try {
+      await expect(runExportProfileFlow('work', { connectionId })).resolves.toBeNull()
+      expect(selectSavePath).not.toHaveBeenCalled()
+      resolve.mockResolvedValueOnce({ mode: 'local' })
+      await expect(runExportProfileFlow('work', { connectionId })).resolves.toBeNull()
+      expect(selectSavePath).toHaveBeenCalledTimes(1)
+      expect(exportProfileArchive).not.toHaveBeenCalled()
+    } finally {
+      Reflect.deleteProperty(window, 'hermesDesktop')
+      $notifications.set([])
+    }
+  })
+
+  it('preserves the native cancellation and unsupported states without submitting an alternate save', async () => {
+    const { runExportProfileFlow } = await import('./profile-share')
+    const { $notifications } = await import('./notifications')
+    const saveArchive = vi.fn()
+      .mockResolvedValueOnce({ saved: false, canceled: true })
+      .mockResolvedValueOnce({ saved: false, unsupported: true })
+    const selectSavePath = vi.fn()
+    window.hermesDesktop = { profile: { saveArchive }, selectSavePath } as unknown as Window['hermesDesktop']
+    try {
+      $notifications.set([])
+      await expect(runExportProfileFlow('work', { connectionId: 'vps' })).resolves.toBeNull()
+      expect($notifications.get()).toHaveLength(0)
+      await expect(runExportProfileFlow('work', { connectionId: 'vps' })).resolves.toBeNull()
+      expect($notifications.get().at(-1)?.message).toContain('hermes profile export work')
+      expect(selectSavePath).not.toHaveBeenCalled()
+      expect(exportProfileArchive).not.toHaveBeenCalled()
     } finally {
       Reflect.deleteProperty(window, 'hermesDesktop')
       $notifications.set([])

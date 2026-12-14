@@ -1,4 +1,6 @@
-import { activeGatewayConnectionId, requestGatewayForAgent } from '@/store/gateway'
+import { translateNow } from '@/i18n/runtime'
+import { activeGatewayConnectionId, isActivePrimary, requestGatewayForAgent } from '@/store/gateway'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import {
   $activeGatewayProfile,
   $newChatProfile,
@@ -20,6 +22,63 @@ import {
 import type { SessionCreateResponse } from '@/types/hermes'
 
 type RequestGateway = <T>(method: string, params?: Record<string, unknown>) => Promise<T>
+
+/** A routed create names its socket. A legacy profile activation can switch
+ *  from a registry socket to a pooled profile or the window's shared primary.
+ *  Accept only that landing, then pin it through every compatibility resend,
+ *  the acknowledgement and any retry of this same request. */
+export function captureCreateGateway(
+  route: AgentProfileRoute | null,
+  profile: string,
+  requestGateway: RequestGateway,
+  recoveredConnection?: string | null
+) {
+  const initial = activeGatewayConnectionId() ?? null
+  const primary = $primaryGatewayRoute.get().connectionId ?? (isActivePrimary() ? initial : null)
+  let connectionId = recoveredConnection === undefined ? (route?.connectionId ?? initial) : recoveredConnection
+
+  const sourceMatches = () => connectionId === (activeGatewayConnectionId() ?? null)
+  function verifySource() {
+    if (!route && !sourceMatches()) {
+      throw new Error(translateNow('desktop.sessionUnavailable'))
+    }
+  }
+
+  const profileMatches = () => normalizeProfileKey($activeGatewayProfile.get()) === profile
+  function verify() {
+    verifySource()
+    if (!route && !profileMatches()) {
+      throw new Error(translateNow('desktop.sessionUnavailable'))
+    }
+  }
+
+  return {
+    canReuse: (activating: boolean) => Boolean(route) || (sourceMatches() && (activating || profileMatches())),
+    get connectionId() {
+      return connectionId
+    },
+    activated() {
+      if (route) {
+        return
+      }
+
+      const landed = activeGatewayConnectionId() ?? null
+
+      if (!profileMatches() || (landed !== null && (!isActivePrimary() || landed !== primary))) {
+        throw new Error(translateNow('desktop.sessionUnavailable'))
+      }
+
+      connectionId = landed
+    },
+    request<T>(method: string, params?: Record<string, unknown>) {
+      verify()
+
+      return requestGateway<T>(method, params)
+    },
+    verify,
+    verifySource
+  }
+}
 
 /** A backend predating a `session.create` field rejects the whole create at
  *  admission (`tui_gateway/contracts/registry.py::validate_params`, code 4000,
@@ -102,7 +161,9 @@ export async function createGatewaySession(
           requestParams,
           undefined,
           undefined,
-          { spawnPriority: 'foreground' }
+          // A shared primary scopes the envelope itself, replacing params.profile.
+          // Carry the backend alias through that dispatch as well as the create payload.
+          { spawnPriority: 'foreground', ...(route.targetProfile ? { targetProfile: route.targetProfile } : {}) }
         )
       : requestGateway<SessionCreateResponse>('session.create', requestParams)
 
@@ -162,7 +223,8 @@ export async function desktopSessionCreateParams(
   capturedRoute = resolveNewChatOwnerRoute(),
   requestedProfile?: string,
   legacyProfileIntent = false,
-  includeComposerSelection = true
+  includeComposerSelection = true,
+  tile?: { explicitCwd: boolean }
 ): Promise<Record<string, unknown>> {
   // Treat Send as the linearization point for the user's sticky selection. The
   // profile handshake below can yield long enough for background config/model
@@ -172,6 +234,7 @@ export async function desktopSessionCreateParams(
   // the live agent (applySavedMainModel) and only flips the source to 'default'.
   // Shipping that stale value as an override pins every new chat to the old
   // model. Omit model/provider unless the source is 'manual'.
+  const explicitCwd = tile?.explicitCwd ?? $currentCwdExplicit.get()
   const picked = composerPickForCreate(capturedRoute)
   const isManualSelection = picked.source === 'manual'
 
@@ -189,12 +252,16 @@ export async function desktopSessionCreateParams(
     $newChatProfile.get() ||
     normalizeProfileKey($activeGatewayProfile.get())
 
-  if (capturedRoute) {
-    await ensureGatewayAgent(capturedRoute.connectionId, profile)
-  } else if (legacyProfileIntent) {
-    await ensureGatewayProfile(profile, { forceLegacyRoute: true })
-  } else {
-    await ensureGatewayProfile(profile)
+  // Tiles save the frozen request before any dial. Routed tiles then take
+  // their own foreground lease. Legacy ones activate from that saved request.
+  if (!tile) {
+    if (capturedRoute) {
+      await ensureGatewayAgent(capturedRoute.connectionId, profile)
+    } else if (legacyProfileIntent) {
+      await ensureGatewayProfile(profile, { forceLegacyRoute: true })
+    } else {
+      await ensureGatewayProfile(profile)
+    }
   }
 
   return {
@@ -203,7 +270,7 @@ export async function desktopSessionCreateParams(
     ...(cwd && { cwd }),
     // #52589: explicit provenance for the shipped cwd — an inherited app-global
     // workspace must not override the target profile's configured terminal.cwd.
-    ...(cwd && { cwd_explicit: $currentCwdExplicit.get() }),
+    ...(cwd && { cwd_explicit: explicitCwd }),
     ...(profile ? { profile: capturedRoute?.targetProfile || profile } : {}),
     ...(includeComposerSelection
       ? {

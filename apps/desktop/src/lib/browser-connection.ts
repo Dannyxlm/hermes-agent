@@ -1,6 +1,7 @@
 import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 
 import type {
+  CurrentProfileList,
   DesktopConnectionKind,
   DesktopOauthLoginOptions,
   DesktopRosterAgent,
@@ -10,7 +11,7 @@ import type {
 import { confirmCloudMachineAwake, reachCloudMachine } from '@/lib/browser-cloud-open'
 import { WEBAPP_LAUNCH_REQUIRED, webappSignInRequired } from '@/lib/browser-launch-session'
 import { signInSavedConnection, signOutSavedConnection } from '@/lib/browser-saved-connection-oauth'
-import type { BrowserSavedConnections } from '@/lib/browser-saved-connections'
+import { type BrowserSavedConnections, installedProfileNames } from '@/lib/browser-saved-connections'
 import { createServedProfiles, SERVED_SET_READ_TIMEOUT_MS, UnservedProfileError } from '@/lib/browser-served-profiles'
 import {
   type AudioSocketPath,
@@ -128,6 +129,7 @@ export function createBrowserConnectionBridge({
 }: BrowserConnectionOptions): Pick<
   Window['hermesDesktop'],
   | 'getAgentRoster'
+  | 'getRosterInventory'
   | 'getAudioWsUrl'
   | 'getConnection'
   | 'getConnectionConfig'
@@ -149,7 +151,7 @@ export function createBrowserConnectionBridge({
   const getProfiles = async () => {
     const result = await api<{ profiles?: { name?: string }[] }>({ path: '/api/profiles' })
 
-    return [...new Set((result.profiles || []).map(profile => String(profile.name || '').trim()).filter(Boolean))]
+    return installedProfileNames(result.profiles)
   }
 
   // The list read in flight. Both mounted pickers read the roster on the same list refresh, so
@@ -228,7 +230,7 @@ export function createBrowserConnectionBridge({
   // Every saved gateway's profiles, read through the serving gateway, each its own source keyed by
   // its registry id (the id native Desktop and group-chat records route by); one that cannot
   // answer is listed unreachable rather than failing the roster.
-  const relayedRoster = async () => {
+  const relayedRoster = async (current?: CurrentProfileList) => {
     if (!relays) {
       return { agents: [], sources: [] }
     }
@@ -238,7 +240,7 @@ export function createBrowserConnectionBridge({
     const read = await Promise.all(
       rows.map(async row => {
         try {
-          const agents = await relays.rosterAgents(row.id)
+          const agents = await relays.rosterAgents(row.id, current)
           lastAgents.set(dialKey(row), agents)
 
           return { agents, row }
@@ -305,38 +307,53 @@ export function createBrowserConnectionBridge({
     }
   }
 
-  return {
-    getAgentRoster: async () => {
-      const [profiles, remote] = await Promise.all([installedProfiles(), relayedRoster()])
-      const connectionLabel = relays?.localLabel() || window.location.host
+  const profileRoutes = (profiles: string[], installed: string[]) => {
+    const available = new Set(installed.filter(reachesSocket))
 
-      return {
-        agents: [
-          ...profiles.map(profile => ({
-            connectionId: LOCAL_CONNECTION_ID,
-            connectionKind: 'local' as const,
-            connectionLabel,
-            // A real 'hermes' profile keeps @hermes; the default answers to @default then.
-            handle: profile === 'default' && !profiles.includes('hermes') ? 'hermes' : profile,
-            profile,
-            targetProfile: profile,
-            // Installed here, so listed, but served elsewhere or nowhere.
-            ...(reachesSocket(profile) ? {} : { reachable: false as const })
-          })),
-          ...remote.agents
-        ],
-        primaryConnectionId: LOCAL_CONNECTION_ID,
-        sources: [
-          {
-            connectionId: LOCAL_CONNECTION_ID,
-            kind: 'local' as const,
-            label: connectionLabel,
-            reachable: true
-          },
-          ...remote.sources
-        ]
-      }
-    },
+    return [...new Set(profiles.map(profile => profile.trim() || 'default'))]
+      .filter(profile => available.has(profile))
+      .map(profile => ({
+        connectionId: LOCAL_CONNECTION_ID,
+        mode: 'local' as const,
+        profile,
+        targetProfile: profile
+      }))
+  }
+
+  const agentRoster = async (installed: Promise<string[]> | string[], current?: CurrentProfileList) => {
+    const [profiles, remote] = await Promise.all([installed, relayedRoster(current)])
+    const connectionLabel = relays?.localLabel() || window.location.host
+
+    return {
+      agents: [
+        ...profiles.map(profile => ({
+          connectionId: LOCAL_CONNECTION_ID,
+          connectionKind: 'local' as const,
+          connectionLabel,
+          // A real 'hermes' profile keeps @hermes; the default answers to @default then.
+          handle: profile === 'default' && !profiles.includes('hermes') ? 'hermes' : profile,
+          profile,
+          targetProfile: profile,
+          // Installed here, so listed, but served elsewhere or nowhere.
+          ...(reachesSocket(profile) ? {} : { reachable: false as const })
+        })),
+        ...remote.agents
+      ],
+      primaryConnectionId: LOCAL_CONNECTION_ID,
+      sources: [
+        {
+          connectionId: LOCAL_CONNECTION_ID,
+          kind: 'local' as const,
+          label: connectionLabel,
+          reachable: true
+        },
+        ...remote.sources
+      ]
+    }
+  }
+
+  return {
+    getAgentRoster: () => agentRoster(installedProfiles()),
     // Each voice stream dial mints its own ticket: the gateway's opens only `/api/ws`.
     getAudioWsUrl: async (payload: {
       connectionId?: null | string
@@ -421,17 +438,18 @@ export function createBrowserConnectionBridge({
 
       return getGatewayWsUrl(payload.profile, options)
     },
-    getProfileRoutes: async (profiles: string[]) => {
-      const available = new Set((await installedProfiles()).filter(reachesSocket))
+    getProfileRoutes: async profiles => profileRoutes(profiles, await installedProfiles()),
+    getRosterInventory: async (profiles, current) => {
+      // This closure belongs to one poll. A relay's names can be candidates
+      // for a local route, but never prove which profiles are installed here.
+      const local = current(LOCAL_CONNECTION_ID)
+      const installed = local ? installedProfileNames(local) : await readProfiles(true)
+      await served.refresh(installed)
 
-      return [...new Set(profiles.map(profile => profile.trim() || 'default'))]
-        .filter(profile => available.has(profile))
-        .map(profile => ({
-          connectionId: LOCAL_CONNECTION_ID,
-          mode: 'local' as const,
-          profile,
-          targetProfile: profile
-        }))
+      return {
+        routes: profileRoutes(profiles, installed),
+        agents: () => agentRoster(installed, current)
+      }
     },
     oauthLoginConnectionConfig: async (remoteUrl: string, identity?: DesktopOauthLoginOptions) => {
       // Another gateway's sign-in runs on the serving gateway for its saved connection.

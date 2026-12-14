@@ -3,6 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setApiRequestConnection, setApiRequestLocalMode } from '@/api/client'
 import type * as HermesModule from '@/hermes'
 import { getSession } from '@/hermes'
+import {
+  $portalProjectSessions,
+  markPortalProjectSessionsStale,
+  setPortalProjectSessionsFailed,
+  setPortalProjectSessionsLoaded,
+  setPortalProjectSessionsLoading
+} from '@/store/portal-projects'
 import { $activeGatewayProfile, $profiles } from '@/store/profile'
 import { $projectTree } from '@/store/projects'
 import { $cronSessions, $messagingSessions, $sessions, $unlistedSessionOwnerRows } from '@/store/session'
@@ -38,6 +45,7 @@ describe('resolveStoredSession profile ownership', () => {
   })
 
   afterEach(() => {
+    $portalProjectSessions.set({})
     $cronSessions.set([])
     $messagingSessions.set([])
     $sessions.set([])
@@ -56,6 +64,61 @@ describe('resolveStoredSession profile ownership', () => {
     expect(resolved?.profile).toBe('default')
     expect(mockGetSession).not.toHaveBeenCalled()
   })
+
+  it.each(['work', 'alias'])('reuses only the selected owner’s Portal project row for %s', async profile => {
+    const owner = { connectionId: 'rig', profile, targetProfile: 'work' }
+    const target = { connectionId: owner.connectionId, profile: owner.targetProfile }
+    const row = session({ connection_id: 'rig', profile: 'work', id: 'tip', _lineage_root_id: 'root', cwd: '/project' })
+    const foreign = { ...row, connection_id: 'other', cwd: '/unrelated' }
+    $sessions.set([foreign])
+    setPortalProjectSessionsLoaded(target, 'project', [row], [row.id], 1)
+
+    const resolved = await resolveStoredSession('root', owner)
+
+    expect(resolved).toEqual({ ...row, profile })
+    expect(mockGetSession).not.toHaveBeenCalled()
+    expect($sessions.get()).toEqual([foreign])
+    expect(row.profile).toBe('work')
+  })
+
+  it('does not guess between two different Portal lineage tips for a root', async () => {
+    const owner = { connectionId: 'rig', profile: 'default' }
+    const row = session({ id: 'tip', _lineage_root_id: 'root', connection_id: 'rig', profile: 'default' })
+    setPortalProjectSessionsLoaded(owner, 'old', [row], [row.id], 1)
+    setPortalProjectSessionsLoaded(owner, 'new', [{ ...row, id: 'next' }], ['next'], 1)
+    mockGetSession.mockResolvedValueOnce({ ...row, id: 'confirmed' })
+
+    expect((await resolveStoredSession('root', owner))?.id).toBe('confirmed')
+    expect(mockGetSession).toHaveBeenCalledWith('root', owner)
+  })
+
+  it.each(['provisional', 'wrong connection', 'wrong profile', 'removed lineage', 'stale', 'failed', 'loading'])(
+    'rechecks project details when a cached row is %s',
+    async reason => {
+      const owner = { connectionId: 'rig', profile: 'work' }
+      const row = session({
+        id: 'tip',
+        _lineage_root_id: 'root',
+        profile: reason === 'wrong profile' ? 'other' : 'work',
+        connection_id: reason === 'wrong connection' ? 'other' : 'rig',
+        provisional: reason === 'provisional'
+      })
+      setPortalProjectSessionsLoaded(owner, 'project', [row], [row.id], 1)
+      if (reason === 'removed lineage') {
+        tombstoneSessions(['root'])
+      }
+      if (reason === 'stale') {
+        markPortalProjectSessionsStale(owner, 'project')
+      } else if (reason === 'failed') {
+        setPortalProjectSessionsFailed(owner, 'project')
+      } else if (reason === 'loading') {
+        setPortalProjectSessionsLoading(owner, 'project', true)
+      }
+      mockGetSession.mockResolvedValueOnce(session({ id: row.id, cwd: '/confirmed' }))
+      expect((await resolveStoredSession(row.id, owner))?.cwd).toBe('/confirmed')
+      expect(mockGetSession).toHaveBeenCalledWith(row.id, owner)
+    }
+  )
 
   it.each([
     ['cron', $cronSessions],

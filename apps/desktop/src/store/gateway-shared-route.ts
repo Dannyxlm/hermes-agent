@@ -1,3 +1,5 @@
+import { LOCAL_CONNECTION_ID } from '@hermes/shared'
+
 import type { HermesConnection } from '@/global'
 import { RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 
@@ -48,6 +50,32 @@ export async function sharedPrimaryConnection(profile: string): Promise<HermesCo
 export interface PrimaryIdentity {
   connectionId: null | string
   gateway: unknown
+}
+
+/** The original local primary predates connection ids. A named remote never aliases it. */
+export function matchesPrimarySource(connection: HermesConnection, primaryId: null | string): boolean {
+  const source = connection.connectionId?.trim()
+
+  return !source || source === (primaryId ?? LOCAL_CONNECTION_ID)
+}
+
+/** Bind a profile lookup to the socket it started on, before waking route readers or sending an RPC. */
+export function rememberProfileRoute(
+  scope: string,
+  shared: HermesConnection | null,
+  owner: PrimaryIdentity,
+  current: PrimaryIdentity
+): boolean {
+  if (owner.gateway !== current.gateway || owner.connectionId !== current.connectionId) {
+    throw new Error('The primary gateway changed while resolving this profile. Try again.')
+  }
+
+  if (shared && !matchesPrimarySource(shared, current.connectionId)) {
+    notePrimaryRider(owner, scope, false)
+    throw new Error('This profile belongs to a different primary gateway. Reconnect and try again.')
+  }
+
+  return notePrimaryRider(owner, scope, shared !== null)
 }
 
 const primaryRiders = new Map<string, PrimaryIdentity>()
