@@ -10,6 +10,10 @@
   ],
   "overlays": [
     {
+      "id": "responsive-chat",
+      "summary": "Local drafts, profile-scoped history, incremental project lists and bounded gateway work for shared Desktop and web chat"
+    },
+    {
       "id": "codex-ephemeral-context",
       "summary": "Bounded ephemeral Codex context and tool-routing support"
     },
