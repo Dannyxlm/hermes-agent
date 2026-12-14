@@ -790,7 +790,7 @@ export function useSessionActions({
         if (route) {
           holdSessionOwnerUntilForeground(stored, route)
         }
-        navigate(sessionRoute(stored, sessionRouteOwnerForWindow(route)), { replace: true })
+        void navigate(sessionRoute(stored, sessionRouteOwnerForWindow(route)), { replace: true })
 
         return { runtimeSessionId: created.session_id, sessionId: stored }
       } finally {
