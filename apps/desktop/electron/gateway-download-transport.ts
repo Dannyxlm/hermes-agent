@@ -2,7 +2,7 @@ import http from 'node:http'
 import https from 'node:https'
 
 import { downloadAgentFor, withRetry } from './api-transport'
-import { destroyStalledBody } from './gateway-file-download'
+import { destroyStalledBody, downloadRequest } from './gateway-file-download'
 import { DEFAULT_FETCH_TIMEOUT_MS, resolveTimeoutMs } from './hardening'
 import { nativeGatewayHttpHeaders } from './local-gateway'
 
@@ -14,17 +14,18 @@ export async function downloadViaTokenToFile(url, token, ctx, finalizeGatewayDow
     throw new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`)
   }
 
+  const plan = downloadRequest(ctx, resolveTimeoutMs(options.timeoutMs))
   const res: http.IncomingMessage = await withRetry(async () => {
     const headers = options.gatewayDescriptor
-      ? await nativeGatewayHttpHeaders(options.gatewayDescriptor, url)
+      ? await nativeGatewayHttpHeaders(options.gatewayDescriptor, url, undefined, plan.method)
       : options.bearer ? { Authorization: `Bearer ${options.bearer}` } : { 'X-Hermes-Session-Token': token }
 
     return new Promise<http.IncomingMessage>((resolve, reject) => {
       const client = parsed.protocol === 'https:' ? https : http
-      const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+      const { method, timeoutMs } = plan
 
       const req = client.request(parsed, {
-        agent: downloadAgentFor(parsed.protocol), method: 'GET', headers
+        agent: downloadAgentFor(parsed.protocol), method, headers: { ...headers, ...plan.headers }
       }, response => {
         req.setTimeout(0)
         resolve(response)
@@ -32,9 +33,9 @@ export async function downloadViaTokenToFile(url, token, ctx, finalizeGatewayDow
 
       req.on('error', reject)
       req.setTimeout(timeoutMs, () => req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`)))
-      req.end()
+      req.end(plan.body)
     })
-  }, { method: 'GET' })
+  }, { method: plan.method, ...(plan.method === 'POST' && { maxRetries: 0 }) })
 
   // Node does not follow redirects: never send a one-use grant to a new target.
   if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400) {

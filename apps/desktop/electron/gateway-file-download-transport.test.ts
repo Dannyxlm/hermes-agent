@@ -225,13 +225,118 @@ interface FixtureSession {
 class CookieRequest extends EventEmitter implements GatewayOauthDownloadRequest {
   aborted: boolean = false
   ended: boolean = false
+  body?: string
   abort(): void {
     this.aborted = true
   }
-  end(): void {
+  end(body?: string): void {
+    this.body = body
     this.ended = true
   }
 }
+
+test.each(['application/gzip', 'text/html'])('profile archive POST streams once and refuses HTML (%s)', async contentType => {
+  const destination = path.join(directory, 'original.tar.gz')
+  await fs.promises.writeFile(destination, 'original')
+  const session = { partition: 'synthetic' }
+  const request = new CookieRequest()
+  const showSaveDialog = vi.fn(async () => ({ canceled: true }))
+  const send = vi.fn((_options: GatewayOauthRequestOptions<typeof session>) => request)
+  const body = JSON.stringify({ extra_files: { 'desktop.json': '{}' } })
+  const pending = downloadViaOauthSessionToFile('https://gateway.example/api/profiles/work/export/download', {
+    ...context, profileArchive: { body, destination }
+  }, { getSession: () => session, request: send, showSaveDialog })
+  const response = Object.assign(new PassThrough(), {
+    statusCode: 200, headers: { 'content-type': contentType, 'content-disposition': 'attachment; filename="other.tar.gz"' }
+  })
+  request.emit('response', response)
+  const bytes = Buffer.from([0x1f, 0x8b, 0x08, 0x00])
+  response.end(contentType === 'text/html' ? '<!doctype html>' : bytes)
+  if (contentType === 'text/html') {
+    await expect(pending).resolves.toMatchObject({ saved: false, unsupported: true })
+    expect(request.aborted).toBe(true)
+    expect(await fs.promises.readFile(destination, 'utf8')).toBe('original')
+  } else {
+    await expect(pending).resolves.toEqual({ saved: true, path: destination })
+    expect(await fs.promises.readFile(destination)).toEqual(bytes)
+    if (process.platform !== 'win32') {
+      expect((await fs.promises.stat(destination)).mode & 0o077).toBe(0)
+    }
+  }
+  expect(showSaveDialog).not.toHaveBeenCalled()
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({
+    method: 'POST', redirect: 'manual', session, headers: { 'Content-Type': 'application/json' }
+  }))
+  expect(request.body).toBe(body)
+  expect(await fs.promises.readdir(directory)).toEqual(['original.tar.gz'])
+})
+
+test.each(['stalled', 'broken'])('profile archive retains the original destination on a %s body', async reason => {
+  const destination = path.join(directory, 'chosen.tgz')
+  await fs.promises.writeFile(destination, 'original')
+  const request = new CookieRequest()
+  const showSaveDialog = vi.fn(async () => ({ canceled: true }))
+  const pending = downloadViaOauthSessionToFile('https://gateway.example/api/profiles/work/export/download', {
+    ...context, profileArchive: { body: '{}', destination }
+  }, { getSession: () => ({}), request: () => request, showSaveDialog }, { bodyIdleTimeoutMs: 80 })
+  const response = Object.assign(new PassThrough(), {
+    statusCode: 200, headers: { 'content-type': 'application/gzip' }
+  })
+  const rejected = expect(pending).rejects.toThrow(reason)
+  request.emit('response', response)
+  response.write(Buffer.from([0x1f, 0x8b, 0x08]))
+  if (reason === 'broken') {response.destroy(new Error('broken'))}
+  await rejected
+  expect(request.aborted).toBe(true)
+  expect(showSaveDialog).not.toHaveBeenCalled()
+  expect(await fs.promises.readFile(destination, 'utf8')).toBe('original')
+  expect(await fs.promises.readdir(directory)).toEqual(['chosen.tgz'])
+})
+
+test.each(['short', 'overlong', 'malformed', 'empty', 'aborted', 'close', 'request-error'])(
+  'an incomplete %s archive never replaces a working backup',
+  async reason => {
+    const destination = path.join(directory, 'working.tar.gz')
+    await fs.promises.writeFile(destination, 'previous')
+    const request = new CookieRequest()
+    const pending = downloadViaOauthSessionToFile('https://gateway.example/api/profiles/work/export/download', {
+      ...context, profileArchive: { body: '{}', destination }
+    }, { ...saveDialog(destination), getSession: () => ({}), request: () => request })
+    const lengths: Record<string, string> = { short: '9', overlong: '2', malformed: '3,4' }
+    const response = Object.assign(new PassThrough(), {
+      statusCode: 200,
+      headers: { 'content-type': ['application/gzip'], 'content-length': lengths[reason] }
+    })
+    const rejected = expect(pending).rejects.toThrow(/incomplete|broken/i)
+    request.emit('response', response)
+    if (reason !== 'empty') { response.write(Buffer.from([0x1f, 0x8b, 0x08])) }
+    if (reason === 'close' || reason === 'aborted') { response.emit(reason) }
+    if (reason === 'request-error') { request.emit('error', new Error('broken request')) }
+    // Even a buffered end notification after a lost connection cannot publish.
+    response.end()
+    await rejected
+    expect(request.aborted).toBe(true)
+    expect(await fs.promises.readFile(destination, 'utf8')).toBe('previous')
+    expect(await fs.promises.readdir(directory)).toEqual(['working.tar.gz'])
+  }
+)
+
+test('profile archive waits beyond startup for headers but cancels after the worker deadline', async () => {
+  vi.useFakeTimers()
+  const request = new CookieRequest()
+  const destination = path.join(directory, 'chosen.tgz')
+  const pending = downloadViaOauthSessionToFile('https://gateway.example/api/profiles/work/export/download', {
+    ...context, profileArchive: { body: '{}', destination }
+  }, { ...saveDialog(destination), getSession: () => ({}), request: () => request })
+  const rejected = expect(pending).rejects.toThrow('Timed out connecting')
+  await vi.advanceTimersByTimeAsync(3_600_000)
+  expect(request.aborted).toBe(false)
+  await vi.advanceTimersByTimeAsync(60_000)
+  await rejected
+  expect(request.aborted).toBe(true)
+  expect(await fs.promises.readdir(directory)).toEqual([])
+})
 
 test('cookie transport preserves the session, waits for the dialog without a deadline, and cancels without writing', async (): Promise<void> => {
   vi.useFakeTimers()
