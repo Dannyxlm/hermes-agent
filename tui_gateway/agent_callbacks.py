@@ -8,8 +8,14 @@ import json
 
 import contextlib
 import threading
+from typing import TYPE_CHECKING
 
 from .method_ctx import bind_module
+
+if TYPE_CHECKING:
+    from tui_gateway import server
+
+    _session_project_info = server._session_project_info
 
 
 # Child-session live mirror: a delegated child's activity reaches the gateway only as
@@ -222,7 +228,7 @@ def _apply_project_workspace(task_id: str, path: str, _name: str = "") -> bool:
         agent = session.get("agent")
         info = _session_info(agent, session) if agent is not None else {
             "cwd": resolved, "branch": git_probe.branch(resolved),
-            "project": _project_info_for_cwd(resolved), "lazy": True,
+            "project": _session_project_info(session, resolved), "lazy": True,
             "desktop_contract": DESKTOP_BACKEND_CONTRACT}
         _emit("session.info", sid, info)
     except Exception:

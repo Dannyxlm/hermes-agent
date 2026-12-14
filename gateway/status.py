@@ -1276,15 +1276,13 @@ def profile_name_for_home(profile_home: Path) -> Optional[str]:
     return None
 
 
-def multiplexer_liveness_for_profile(profile_dir: Path) -> Optional[tuple[int, dict[str, Any]]]:
+def multiplexer_liveness_for_profile(
+    profile_dir: Path, *, topology: Any = _UNSET, include_runtime: bool = True, fallback_pid=None,
+) -> Optional[tuple[int, dict[str, Any]]]:
     """``(pid, host gateway_state.json)`` when the ONE live host gateway serves the profile whose home
     is ``profile_dir``; None for a home it does not serve or when no gateway owns the host role.
 
-    Multiplex-only: ``default`` is just another served profile, not the owner of a private topology —
-    resolving from the host rendezvous record (``gateway/host_topology.py``) is what lets it be
-    reported as SERVED rather than only as owner. A served profile owns no
-    ``gateway.pid``/``gateway_state.json`` (#97120), so every PID-file rung of the dashboard ladder
-    reports it stopped while ``hermes -p X status`` says running — the two must agree.
+    With ``include_runtime=False``, the returned state is an empty dictionary.
     """
     name = profile_name_for_home(Path(profile_dir))
     if not name:
@@ -1298,13 +1296,16 @@ def multiplexer_liveness_for_profile(profile_dir: Path) -> Optional[tuple[int, d
     # not the home being served, so it must not borrow the multiplexer's PID.
     if name != "default" and not _same_hermes_home(profile_dir, get_default_hermes_root() / "profiles" / name):
         return None
-    topology = host_gateway_topology()
+    if topology is _UNSET:
+        topology = host_gateway_topology()
     # The multiplexer's record lives in the home that LAUNCHED it; a named-hosted multiplexer leaves
     # a possibly stale standalone record at the default root, which must not be projected.
     launch_home = get_default_hermes_root()
     if topology is not None and topology.serves(name):
         pid: Optional[int] = topology.pid
         launch_home = topology.home or launch_home
+    elif name != "default" and fallback_pid is not None:
+        pid = fallback_pid(name)
     elif name != "default" and named_profile_served_by_running_multiplexer(name):
         # Config-derived fallback for a record that predates ``served_profiles``.
         pid = live_default_gateway_pid()
@@ -1312,7 +1313,8 @@ def multiplexer_liveness_for_profile(profile_dir: Path) -> Optional[tuple[int, d
         return None
     if pid is None:
         return None
-    return pid, read_runtime_status(launch_home / "gateway_state.json") or {}
+    runtime = read_runtime_status(launch_home / "gateway_state.json") if include_runtime else None
+    return pid, runtime or {}
 
 
 def shared_listener_mirror_platforms(runtime: Optional[dict[str, Any]], profile: str) -> dict[str, Any]:
@@ -1347,6 +1349,7 @@ def resolve_gateway_liveness(
     use_cache: bool = True, pid_probe: Optional[Callable[..., Optional[int]]] = None,
     runtime_reader: Optional[Callable[..., Optional[dict[str, Any]]]] = None,
     runtime_pid_probe: Optional[Callable[..., Optional[int]]] = None,
+    multiplexer_probe: Optional[Callable[[Path], Optional[tuple[int, dict[str, Any]]]]] = None,
 ) -> GatewayLiveness:
     """Single source of truth for "is the gateway up?" across dashboard surfaces. Ladder, most to
     least authoritative: (1) PID file + runtime lock (scoped to ``profile_dir``; cached by default
@@ -1358,12 +1361,8 @@ def resolve_gateway_liveness(
     ``runtime_reader`` are the dashboard's injection/test seam. A rung
     that raises degrades to the next (never 500 a status endpoint) and sets ``probe_error``.
 
-    Before this existed, ``/api/status`` and ``/api/messaging/platforms`` each open-coded their own ladder
-    and disagreed on the same page load — the sidebar read "running" while the Channels page rendered "The
-    gateway is not running."  Three deployments hit it: a cross-container gateway (only ``/api/status`` ran
-    the HTTP health probe), a profile-scoped dashboard (only ``/api/status`` passed the profile's paths, so
-    messaging borrowed another profile's runtime state — issue #71211), and a launch-service-managed gateway
-    with no PID file (only some callers used the runtime-status fallback).
+    Keep the same ladder on ``/api/status``, the profile roster and ``/api/messaging/platforms``,
+    including on a scoped dashboard (#71211), a cross-container or a launch-service gateway.
     """
     _pid_probe = pid_probe or (get_running_pid_cached if use_cache else get_running_pid)
     _runtime_reader = runtime_reader or read_runtime_status
@@ -1407,7 +1406,7 @@ def resolve_gateway_liveness(
     # `hermes --profile X serve` (the Desktop's per-profile backend answers its REST without
     # `?profile=`), so it takes the same rung instead of reporting the served profile stopped.
     own_home = profile_dir if scoped else _get_process_hermes_home()
-    served = guarded(multiplexer_liveness_for_profile, own_home)
+    served = guarded(multiplexer_probe or multiplexer_liveness_for_profile, own_home)
     if served is not None:
         mux_pid, mux_runtime = served
         return GatewayLiveness(

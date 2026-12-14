@@ -25,6 +25,7 @@ from hermes_cli.web_routers._common import (
     config_scoped_to_thread,
     config_write_scope,
     destructive_profile,
+    on_profile_pool,
 )
 
 _restart_gateway_after = late("_restart_gateway_after", "hermes_cli.web_server_gateway")
@@ -132,7 +133,7 @@ async def _scoped(profile: Optional[str], fn: Callable[[Optional[str]], Any], *,
             return fn(gateway_profile)
 
     try:
-        return await asyncio.to_thread(_run)
+        return await on_profile_pool(_run)
     except webapp_access.WebappAccessError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

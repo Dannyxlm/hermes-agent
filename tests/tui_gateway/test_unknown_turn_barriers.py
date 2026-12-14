@@ -129,8 +129,11 @@ def _deny_admission_bodies(db):
     original = db._read_ctx
 
     @contextlib.contextmanager
-    def metadata_reader():
-        with original() as conn:
+    def metadata_reader(**kwargs):
+        with original(**kwargs) as conn:
+            if conn is None:  # An exhausted pooled-only read falls back to the writer.
+                yield None
+                return
             conn.set_authorizer(lambda action, table, column, *_: sqlite3.SQLITE_DENY if (
                 action == sqlite3.SQLITE_READ and table == 'session_admissions'
                 and column in {'payload_json', 'payload_digest', 'lineage_json'}) else sqlite3.SQLITE_OK)

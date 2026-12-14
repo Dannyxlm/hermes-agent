@@ -32,6 +32,126 @@ TOKEN = "saved-session-token-0123456789"
 _ORIGIN = {"Origin": "http://localhost"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["disconnect", "both", "retry", "host_path", "cancel"])
+async def test_relay_download_waits_for_the_body_then_cancels_only_the_abandoned_archive(monkeypatch, finish):
+    from fastapi import HTTPException
+
+    row = webapp_relay_target.Target("other", "Other", OTHER)
+    packed = asyncio.Event()
+    stopped = asyncio.Event()
+    disconnected = asyncio.Event()
+    response = httpx.Response(200, stream=httpx.ByteStream(b"packed"))
+    bodies = []
+    reads = 0
+
+    async def receive():
+        nonlocal reads
+        reads += 1
+        if reads <= 2:
+            index = reads
+            await asyncio.sleep(0)
+            return {"type": "http.request", "body": (b"{", b"}")[index - 1], "more_body": index == 1}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def upstream(request):
+        bodies.append(await request.aread())
+        if len(bodies) == 2:
+            assert stopped.is_set()
+            return httpx.Response(200, content=b"retry")
+        packed.set()
+        try:
+            if finish == "both":
+                await disconnected.wait()
+                return response
+            if finish in {"host_path", "retry"}:
+                return response
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        monkeypatch.setattr(webapp_relay_proxy, "relay_client", lambda state: client)
+        path = "/api/profiles/work/export" + ("" if finish == "host_path" else "/download?ui=1")
+        request = Request({"type": "http", "app": Starlette()}, receive)
+        pending = asyncio.create_task(webapp_relay_proxy._send(request, row, "POST", path, {}, True))
+        await asyncio.wait_for(packed.wait(), 2)
+        if finish == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        elif finish in {"disconnect", "both"}:
+            disconnected.set()
+            with pytest.raises(HTTPException) as abandoned:
+                await asyncio.wait_for(pending, 1)
+            assert abandoned.value.status_code == 499
+            if finish == "both":
+                assert response.is_closed
+            else:
+                reads = 0
+                disconnected.clear()
+                retry = Request({"type": "http", "app": Starlette()}, receive)
+                _, saved = await asyncio.wait_for(webapp_relay_proxy._send(retry, row, "POST", path, {}, True), 1)
+                assert await saved.aread() == b"retry"
+                await saved.aclose()
+        else:
+            _, saved = await asyncio.wait_for(pending, 1)
+            assert not saved.is_closed
+            assert await saved.aread() == b"packed"
+            await saved.aclose()
+            if finish == "host_path":
+                assert reads == 2
+        assert stopped.is_set()
+        assert bodies == [b"{}"] * (2 if finish == "disconnect" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["http.response.start", "http.response.body"])
+@pytest.mark.parametrize("spec", ["2.3", "2.4"])
+async def test_relay_download_closes_upstream_when_sending_to_the_tab_fails(monkeypatch, stage, spec):
+    """After receiving upstream headers a cancelled or broken downstream must still release the slot."""
+    from starlette.requests import ClientDisconnect
+
+    row = webapp_relay_target.Target("other", "Other", OTHER)
+    upstream = httpx.Response(200, stream=httpx.ByteStream(b"partial download"))
+    scope = {"type": "http", "asgi": {"spec_version": spec}, "method": "POST", "headers": [],
+             "app": Starlette(), "path": "/api/relay/other/api/profiles/work/export/download"}
+    reached = asyncio.Event()
+
+    async def resolve(*args, **kwargs):
+        return row
+
+    async def opened(*args, **kwargs):
+        return row, upstream
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    async def send(message):
+        if message["type"] == stage:
+            reached.set()
+            if spec == "2.4":
+                raise OSError("peer disconnected")
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(webapp_relay_proxy, "_resolve", resolve)
+    monkeypatch.setattr(webapp_relay_proxy, "_send", opened)
+    response = await webapp_relay_proxy.relay_http(Request(scope, receive), "other", "api/profiles/work/export/download")
+    task = asyncio.create_task(response(scope, receive, send))
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+        if spec == "2.3":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if spec == "2.3" else ClientDisconnect):
+            await asyncio.wait_for(task, 5)
+        assert upstream.is_closed
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await upstream.aclose()
+
+
 def _other_gateway(seen: dict) -> Starlette:
     """Another gateway: records what each request brought, and answers the hardening cases."""
 

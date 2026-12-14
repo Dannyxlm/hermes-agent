@@ -119,14 +119,16 @@ def _submit_compaction_session_rpc(session: dict, run, on_submit_error):
     return future
 
 
-def dispatch(req: dict, transport: Optional[Transport] = None, *, on_caller_thread: bool = False) -> dict | None:
+def dispatch(req: dict, transport: Optional[Transport] = None, *, on_caller_thread: bool = False,
+             on_queued=None) -> dict | None:
     """Route inbound RPCs — long handlers to the pool (returns None; the worker writes its own
     response via the bound transport), everything else inline (returns the response dict).
     *transport* pins every write of this request — events included — to that transport;
     omitted → the module stdio transport (``tui_gateway.entry`` behaviour). *on_caller_thread*: the
     caller is already a worker of its own, off every reader (a WebSocket read lane, bounded per
     socket), so a long handler runs here instead of taking a slot of the pool every client's long
-    controls share; a session in between-turns compaction still queues on its FIFO."""
+    controls share; a session in between-turns compaction still queues on its FIFO.
+    *on_queued* observes the actual completion future when that worker owns the reply."""
     t = transport or _stdio_transport
     token = bind_transport(t)
     try:
@@ -190,6 +192,8 @@ def dispatch(req: dict, transport: Optional[Transport] = None, *, on_caller_thre
             raise
         # Also releases cancelled queued futures; the worker's own finally would never execute.
         future.add_done_callback(lambda _: retirement.release())
+        if on_queued is not None:
+            on_queued(future)
         return None
     finally:
         reset_transport(token)

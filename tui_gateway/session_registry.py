@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import re
+import typing
 
 from .method_ctx import bind_module
 from .resume import read_with_retry as _resume_read_with_retry
+
+if typing.TYPE_CHECKING:
+    from tui_gateway import server
+
+    _sessions = server._sessions
+    _profile_home = server._profile_home
+    _session_project_info = server._session_project_info
+    _emit_approval_request = server._emit_approval_request
+
 
 def _wait_agent(session: dict, rid: str, timeout: float = 30.0) -> dict | None:
     ready = session.get("agent_ready")
@@ -117,15 +127,40 @@ def _deferred_build_agent_kwargs(current: dict, session_db) -> dict:
     return kw
 
 
+def _register_session_notify(sid: str, key: str, agent) -> bool:
+    """Check the live entry and publish this registration under the notifier's lock only."""
+    from approval.gate import gateway_notify_slot, register_gateway_notify
+
+    def notify(data):
+        _emit_approval_request(sid, data)
+
+    with gateway_notify_slot(key):
+        session = _sessions.get(sid)
+        if (not session or session.get("_lease_taken_over") or session.get("_finalized")
+                or session.get("agent") is not agent or session.get("session_key") != key):
+            return False
+        session["_gateway_notify_cb"] = notify
+        register_gateway_notify(key, notify)
+        return True
+
+
+def _unregister_session_notify(key: str, session: dict) -> None:
+    """A replacement can claim this key while the previous session finishes closing."""
+    from approval.gate import gateway_notify_slot, unregister_gateway_notify
+
+    with gateway_notify_slot(key) as current:
+        if current is session.get("_gateway_notify_cb"):
+            unregister_gateway_notify(key)
+
+
 def _wire_session_agent(sid: str, key: str, agent) -> bool:
     """Post-build wiring; returns whether the approval notify got registered. Approval prompts route to the
     client; the self-improvement "💾 …" summary is emitted as review.summary (no print surface), honoring
     display.memory_notifications."""
     notify_registered = False
     with contextlib.suppress(Exception):
-        from approval.gate import load_permanent_allowlist, register_gateway_notify
-        register_gateway_notify(key, lambda data: _emit_approval_request(sid, data))
-        notify_registered = True
+        from approval.gate import load_permanent_allowlist
+        notify_registered = _register_session_notify(sid, key, agent)
         load_permanent_allowlist()
     _wire_callbacks(sid)
     with contextlib.suppress(Exception):  # bare agents without the attribute must not break startup
@@ -208,8 +243,7 @@ def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered:
         replaced = _sessions.get(sid) is not current
     if replaced and notify_registered:
         with contextlib.suppress(Exception):
-            from approval.gate import unregister_gateway_notify
-            unregister_gateway_notify(key)
+            _unregister_session_notify(key, current)
     # Dedicated profile handle: hand it to the agent that will be torn down, else close it (build
     # failed, or `replaced`: this agent is discarded and _teardown_session never reaches it).
     if session_db is not None and not _transfer_db_to_agent(None if replaced else current.get("agent"), session_db):
@@ -452,12 +486,13 @@ def _with_checkpoints(session, fn):
 
 def _lazy_resume_info(cwd: str, *, model: str = "", provider: str = "", profile: str | None = None) -> dict:
     """session.info for a not-yet-built session (session.create's shape); tools/skills land with the deferred build."""
+    session = {"profile_home": _profile_home(profile)}
     if not model:
-        model, default_provider = _session_default_route({"profile_home": _profile_home(profile)})
+        model, default_provider = _session_default_route(session)
         provider = provider or default_provider
     return {
-        "cwd": cwd, "branch": git_probe.branch(cwd), "project": _project_info_for_cwd(cwd),
-        **_lazy_info_route({"profile_home": _profile_home(profile)}, {"model": model, "provider": provider} if model else {}),
+        "cwd": cwd, "branch": git_probe.branch(cwd), "project": _session_project_info(session, cwd),
+        **_lazy_info_route(session, {"model": model, "provider": provider} if model else {}),
         "tools": {}, "skills": {}, "lazy": True,
         "desktop_contract": DESKTOP_BACKEND_CONTRACT, "profile_name": _response_profile_name(profile),
     }
@@ -750,7 +785,7 @@ def _fallback_session_info(session: dict) -> dict:
     # above already follows.
     cwd = _session_cwd(session)
     return {
-        "cwd": cwd, "branch": git_probe.branch(cwd), "project": _project_info_for_cwd(cwd), "lazy": True,
+        "cwd": cwd, "branch": git_probe.branch(cwd), "project": _session_project_info(session, cwd), "lazy": True,
         **_lazy_info_route(session, {}), "skills": {}, "tools": {}, "desktop_contract": DESKTOP_BACKEND_CONTRACT,
         **_session_control_info(session),
     }

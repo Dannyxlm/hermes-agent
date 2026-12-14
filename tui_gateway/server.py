@@ -20,7 +20,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
 # Several of these look unused here but are resolved BARE by split-module bodies rebound onto this
 # namespace (method_ctx.bind_module) — deleting one breaks a handler at call time, not import time.
@@ -114,10 +114,17 @@ _cfg_cache: dict | None = None
 _cfg_sig: tuple | None = None
 _cfg_path = None
 
-# Idempotency registry for session.create: maps client-supplied key → sid so a
-# retried create (e.g. response lost in transit) returns the same session
-# instead of spawning a duplicate child. Entries expire with the session.
-_idempotency_keys: dict[str, tuple[str, float]] = {}
+class _SavedBranch(NamedTuple):
+    """The copy committed but the live agent never finished opening."""
+    stored_session_id: str
+
+    def error(self, rid):
+        return _err(rid, 5000, "Branch saved, but its agent failed to start. Reopen it from your session list.",
+                    {"stored_session_id": self.stored_session_id})
+
+
+# Per home, stored parent, login and retry key. A saved branch receipt is never a ready session.
+_idempotency_keys: dict[tuple[str, str, str, str], tuple[str | _SavedBranch, float]] = {}
 _IDEMPOTENCY_KEY_TTL = 300.0  # 5 min: longer than any realistic retry window
 _session_resume_lock = threading.Lock()
 _SLASH_WORKER_TIMEOUT_S = max(5.0, env_float("HERMES_TUI_SLASH_TIMEOUT_S", 45.0))
@@ -1185,7 +1192,7 @@ def _live_session_agent_db(session: dict | None):
 def _persist_live_session_system_prompt(session: dict | None) -> None:
     """Refresh the stored system prompt after a live runtime identity change."""
     live = _live_session_agent_db(session)
-    if live is None or not hasattr(live[0], "_build_system_prompt"):
+    if session is None or live is None or not hasattr(live[0], "_build_system_prompt"):
         return
     agent, session_key, db = live
     with _persistence_for(db) as persistence:
@@ -1459,17 +1466,22 @@ def _session_usage_snapshot(session: dict | None) -> dict:
 def _project_info_for_cwd(cwd: str) -> dict | None:
     """The first-class Project owning ``cwd`` (per-profile projects.db) so TUI status, desktop status bar and
     ``/status`` name the workspace identically. Only explicit named projects resolve."""
-    if not str(cwd or "").strip():
-        return None
     try:
         from hermes_cli import projects_db as pdb
-        with pdb.connect_closing() as conn:
-            project = pdb.project_for_path(conn, cwd)
-        return None if project is None else {
-            "id": project.id, "slug": project.slug, "name": project.name, "primary_path": project.primary_path}
+        from hermes_cli.route_metrics import rpc_info_stage
+        with rpc_info_stage("projects_db"):
+            return pdb.project_status_for_cwd(cwd)
     except Exception:
         logger.debug("failed to resolve project for cwd", exc_info=True)
         return None
+
+
+def _session_project_info(session: dict | None, cwd: str) -> dict | None:
+    """A shared path may belong to different projects in each profile."""
+    if session is None:
+        return _project_info_for_cwd(cwd)
+    with _session_profile_runtime_scope(session, hydrate_secrets=False):
+        return _project_info_for_cwd(cwd)
 
 
 def _turn_started_at(session: dict | None) -> float | None:
@@ -1561,7 +1573,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
         "yolo": yolo, "approval_mode": approval_mode,
         "tools": dict(mirror.get("tools") or {}) if isinstance(mirror.get("tools"), dict) else {},
         "skills": dict(mirror.get("skills") or {}) if isinstance(mirror.get("skills"), dict) else {},
-        "cwd": cwd, "branch": git_probe.branch(cwd), "project": _project_info_for_cwd(cwd),
+        "cwd": cwd, "branch": git_probe.branch(cwd), "project": _session_project_info(session, cwd),
         "terminal_backend": _effective_terminal_backend(), "personality": str(personality or ""),
         "running": bool(sess.get("running")), "turn_started_at": _turn_started_at(session),
         "title": _session_live_title(sess, session_key) if session_key else "",
@@ -1588,8 +1600,10 @@ def _session_info(agent, session: dict | None = None) -> dict:
             info["skills"] = get_available_skills()
     info["mcp_servers"] = []
     with contextlib.suppress(Exception):
-        from tools.mcp.manager import get_mcp_status
-        info["mcp_servers"] = get_mcp_status()
+        from hermes_cli.route_metrics import rpc_info_stage
+        with rpc_info_stage("mcp"):
+            from tools.mcp.manager import get_mcp_status
+            info["mcp_servers"] = get_mcp_status()
     with contextlib.suppress(Exception):
         info["system_prompt"] = (
             mirror.get("system_prompt") if "system_prompt" in mirror else getattr(agent, "_cached_system_prompt", "") or "")
@@ -2095,6 +2109,17 @@ from . import (
     methods_onboarding as _methods_onboarding, methods_i18n as _methods_i18n, methods_machine as _methods_machine,
     methods_shared_metrics as _methods_shared_metrics, methods_media as _methods_media,
     methods_plugin_catalog as _methods_plugin_catalog)
+
+if TYPE_CHECKING:
+    # Installed into these globals by method_ctx.bind_module below.
+    dispatch = _rpc_dispatch.dispatch
+    _session_profile_runtime_scope = _model_switch._session_profile_runtime_scope
+    _build_project_tree = _methods_projects._build_project_tree
+    _coalesced_tree_build = _methods_projects._coalesced_tree_build
+    _project_path_excluder = _methods_projects._project_path_excluder
+    _project_tree_rows = _methods_projects._project_tree_rows
+    _repo_discovery_policy = _methods_projects._repo_discovery_policy
+    _repo_discovery_policy_key = _methods_projects._repo_discovery_policy_key
 
 for _m in (
     _session_registry, _agent_factory, _slash_worker_client, _store_handles,

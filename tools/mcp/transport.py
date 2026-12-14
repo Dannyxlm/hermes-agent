@@ -3,6 +3,7 @@ ledger + death-supervisor registration), Streamable HTTP / SSE connect (prefligh
 protocol negotiation and initial tool discovery. Split from tools/mcp/client.py."""
 
 import codecs
+import copy
 from dataclasses import dataclass
 import hashlib
 import shutil
@@ -1502,7 +1503,7 @@ def _load_mcp_config() -> dict[str, dict]:
     if safe_worker_enabled():
         return {}
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import load_config_readonly  # health: allow PLC0415 -- lazy CLI import avoids circular startup import
         from utils import env_var_enabled as _env_enabled
         if _env_enabled("HERMES_SAFE_MODE"):
             return {}
@@ -1511,7 +1512,8 @@ def _load_mcp_config() -> dict[str, dict]:
         except ImportError as exc:
             logger.warning("MCP server validator unavailable; no MCP servers started: %s", exc)
             return {}
-        servers = load_config().get("mcp_servers")
+        # Reuse the profile's effective-config cache, detaching only the subtree we process.
+        servers = copy.deepcopy(load_config_readonly().get("mcp_servers"))
         try:
             from hermes_cli.env_loader import load_hermes_dotenv
             load_hermes_dotenv()

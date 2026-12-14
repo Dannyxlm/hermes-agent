@@ -109,6 +109,41 @@ def test_legacy_submit_observes_persist_without_changing_receipt(monkeypatch, tm
         db.close()
 
 
+def test_preempt_separates_commit_lock_wait_from_publication_join(monkeypatch, caplog):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from hermes_cli import route_metrics
+
+    clock = [0.0]
+    monkeypatch.setattr(route_metrics, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+
+    @contextmanager
+    def held_commit():
+        clock[0] += 1.5
+        yield
+
+    def publish():
+        clock[0] += 0.02
+        session["session_key"] = "published"
+
+    job = SimpleNamespace(
+        fence=SimpleNamespace(cancel_before_commit=lambda **kw: False),
+        done=SimpleNamespace(wait=publish),
+    )
+    session = {"history_lock": held_commit(), "_between_turns_compaction": job, "session_key": "PRIVATE_SENTINEL"}
+
+    async def submit():
+        with route_metrics.rpc_handler_timing():
+            assert server._preempt_between_turns_compaction(session)
+            assert session["session_key"] == "published"
+        return server._ok(1, {})
+
+    stages = _observe_prompt(submit, caplog)
+    assert stages["compaction_lock"] == {"count": 1, "over_500_ms": 1, "p50_ms": 2500, "p95_ms": 2500}
+    assert stages["compaction_join"]["count"] == 1
+    assert stages["compaction_join"]["over_500_ms"] == 0
+
+
 def test_authority_submit_observes_lock_and_write_once(monkeypatch, tmp_path, caplog):
     from hermes_cli.route_metrics import rpc_handler_timing
     from tests.gateway.test_session_authority_cancel_settlement import _authority, _submit

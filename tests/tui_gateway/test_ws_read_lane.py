@@ -109,6 +109,189 @@ async def _close(sockets, tasks):
 
 
 @pytest.mark.asyncio
+async def test_phone_photo_keeps_new_chat_and_unrelated_reads_responsive(rig):
+    """A staged, idempotent photo operation belongs to one session only."""
+    gated, stand_in, connect, tasks = rig
+    stand_in("image.attach_bytes")
+    for method in ("session.create", "profiles.list", "session.info", "prompt.submit"):
+        stand_in(method, gated=False)
+    sock = connect()
+    sock.send("photo", "image.attach_bytes", session_id="a", operation_id="photo-a")
+    try:
+        await async_wait_until(lambda: "start:photo" in gated.log, timeout=5)
+        sock.send("roster", "profiles.list")
+        sock.send("new", "session.create", idempotency_key="new-independent-chat")
+        sock.send("other", "session.info", session_id="b")
+        sock.send("send", "prompt.submit", session_id="a", text="ok", attachment_operation_ids=["photo-a"])
+        sock.send("ping", "gateway.ping")
+        await async_wait_until(lambda: "ping" in sock.replies, timeout=3)
+        await async_wait_until(lambda: {"roster", "new", "other"} <= set(sock.replies), timeout=2)
+        assert "photo" not in sock.replies and "start:send" not in gated.log
+    finally:
+        gated.release.set()
+        await _close([sock], tasks)
+    assert gated.log.index("done:photo") < gated.log.index("start:send")
+    assert set(sock.replies) == {"photo", "roster", "new", "other", "send", "ping"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_method", [
+    "attachment.operation.status", "attachment.operation.detach", "session.info",
+    "session.close", "session.resume", "prompt.submit", "image.attach_bytes",
+])
+async def test_phone_photo_preserves_session_order_and_drain(rig, next_method):
+    gated, stand_in, connect, tasks = rig
+    stand_in("image.attach_bytes")
+    if next_method != "image.attach_bytes":
+        stand_in(next_method, gated=False)
+    sock = connect()
+    sock.send("a", "image.attach_bytes", session_id="sid", operation_id="op")
+    try:
+        await async_wait_until(lambda: "start:a" in gated.log, timeout=5)
+        fields = {"operation_id": "second"} if next_method.startswith(("image.", "attachment.")) else {}
+        if next_method == "prompt.submit":
+            fields = {"text": "ok"}
+        sock.send("b", next_method, session_id="sid", **fields)
+        sock.send("ping", "gateway.ping")
+        await async_wait_until(lambda: "ping" in sock.replies, timeout=3)
+        assert gated.log == ["start:a"]
+        sock.inbound.put_nowait(None)
+        await async_wait_until(sock.inbound.empty, timeout=2)
+        assert not tasks[0].done()
+    finally:
+        gated.release.set()
+        await asyncio.wait_for(tasks[0], timeout=5)
+    if next_method == "session.info" and "start:b" not in gated.log:
+        # Only an unstarted read may be withdrawn after hangup.
+        return
+    assert "start:b" in gated.log, sock.replies.get("b")
+    assert gated.log.index("done:a") < gated.log.index("start:b")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [
+    {}, {"session_id": "a"}, {"session_id": "a", "operation_id": ""},
+    {"session_id": "a", "operation_id": "invalid id"}, {"session_id": " ", "operation_id": "valid"},
+])
+async def test_unscoped_or_legacy_photo_stays_serial(rig, params):
+    gated, stand_in, connect, tasks = rig
+    stand_in("image.attach_bytes")
+    stand_in("session.create", gated=False)
+    sock = connect()
+    sock.send("a", "image.attach_bytes", **params)
+    try:
+        await async_wait_until(lambda: "start:a" in gated.log, timeout=5)
+        sock.send("b", "session.create", idempotency_key="new")
+        sock.send("ping", "gateway.ping")
+        await async_wait_until(lambda: "ping" in sock.replies, timeout=3)
+        assert gated.log == ["start:a"]
+    finally:
+        gated.release.set()
+        await _close([sock], tasks)
+    assert gated.log.index("done:a") < gated.log.index("start:b")
+
+
+@pytest.mark.parametrize("method,params", [
+    ("session.create", {}), ("session.create", {"idempotency_key": "key", "parent_session_id": "a"}),
+    ("session.create", {"idempotency_key": "key", "messages": [], "session_id": "a"}),
+    ("session.info", {"session_id": " a "}), ("session.info", {}),
+    ("model.options", {"session_id": "a"}), ("session.transcript", {"session_id": "b"}),
+    ("image.attach_bytes", {"session_id": "b", "operation_id": "new"}), ("profiles.list", []),
+])
+def test_only_known_independent_work_can_pass_upload(method, params):
+    assert not ws_read_lane.independent_of_photo({"method": method, "params": params}, "a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_method", ["session.info", "image.attach_bytes"])
+async def test_photo_waits_for_real_compaction_fifo_even_across_disconnect(rig, monkeypatch, next_method):
+    """A FIFO admission is not the end of staging, including after the socket closes."""
+    from types import SimpleNamespace
+
+    gated, stand_in, connect, tasks = rig
+    monkeypatch.setitem(server._sessions, "a", {"agent": SimpleNamespace(compression_between_turns=True)})
+    stand_in("image.attach_bytes")
+    stand_in("session.info", gated=False)
+    stand_in("profiles.list", gated=False)
+    sock = connect()
+    sock.send("photo", "image.attach_bytes", session_id="a", operation_id="op")
+    try:
+        await async_wait_until(lambda: "start:photo" in gated.log, timeout=5)
+        sock.send("ok", "profiles.list")
+        await async_wait_until(lambda: "ok" in sock.replies, timeout=3)
+        fields = {"session_id": "a"} if next_method == "session.info" else {"session_id": "b", "operation_id": "op2"}
+        sock.send("dependent", next_method, **fields)
+        sock.send("ping", "gateway.ping")
+        await async_wait_until(lambda: "ping" in sock.replies, timeout=3)
+        sock.inbound.put_nowait(None)
+        done, _ = await asyncio.wait(tasks, timeout=0.2)
+        assert not done and "start:dependent" not in gated.log
+    finally:
+        gated.release.set()
+        await asyncio.wait_for(tasks[0], timeout=5)
+    assert "done:photo" in gated.log
+    if next_method != "session.info" or "start:dependent" in gated.log:
+        assert gated.log.index("done:photo") < gated.log.index("start:dependent")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compacting", [False, True])
+async def test_photo_reply_failure_stops_queued_dependent_work(rig, monkeypatch, compacting):
+    gated, stand_in, connect, tasks = rig
+    if compacting:
+        from types import SimpleNamespace
+        monkeypatch.setitem(server._sessions, "a", {"agent": SimpleNamespace(compression_between_turns=True)})
+    stand_in("image.attach_bytes")
+    stand_in("session.close", gated=False)
+    sock = connect()
+    send = sock.send_text
+
+    async def reply(line):
+        if any(json.loads(part).get("id") == "photo" for part in line.splitlines()):
+            raise ws_mod._WebSocketDisconnect()
+        await send(line)
+
+    monkeypatch.setattr(sock, "send_text", reply)
+    sock.send("photo", "image.attach_bytes", session_id="a", operation_id="op")
+    try:
+        await async_wait_until(lambda: "start:photo" in gated.log, timeout=5)
+        sock.send("close", "session.close", session_id="a")
+        sock.send("ping", "gateway.ping")
+        await async_wait_until(lambda: "ping" in sock.replies, timeout=3)
+    finally:
+        gated.release.set()
+    await asyncio.wait_for(tasks[0], timeout=5)
+    assert gated.log == ["start:photo", "done:photo"]
+
+
+@pytest.mark.asyncio
+async def test_authority_attachment_remains_serial(monkeypatch):
+    lanes = ws_mod._WSDispatchLanes("test")
+    lanes.reads = ws_read_lane.ReadLane(on_authority=True)
+    from types import SimpleNamespace
+    lanes.authority_connection = SimpleNamespace(awaits_profile_start=lambda *a: None)
+    release, seen = asyncio.Event(), []
+
+    async def dispatch(req, **kwargs):
+        seen.append(req["id"])
+        if req["id"] == 1:
+            await release.wait()
+
+    monkeypatch.setattr(lanes, "dispatch_one", dispatch)
+    lanes.start()
+    try:
+        await lanes.queue_request({"id": 1, "method": "image.attach_bytes",
+                                   "params": {"session_id": "a", "operation_id": "op"}})
+        await lanes.queue_request({"id": 2, "method": "session.create", "params": {"idempotency_key": "new"}})
+        await async_wait_until(lambda: seen, timeout=3)
+        assert lanes.photo is None and seen == [1]
+    finally:
+        release.set()
+        await asyncio.wait_for(lanes.shutdown(), timeout=3)
+    assert seen == [1, 2]
+
+
+@pytest.mark.asyncio
 async def test_cheap_requests_are_answered_while_a_slow_projection_runs(rig):
     """projects.list is an inline handler on the legacy dispatcher: on the serial lane the capability
     handshake and every read behind it waited for it."""

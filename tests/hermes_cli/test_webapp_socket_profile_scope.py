@@ -17,7 +17,9 @@ import base64
 import io
 import json
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -110,7 +112,7 @@ def gateway(tmp_path, monkeypatch):
     async def allowed(*_a, **_k):
         return True
     monkeypatch.setattr(chat_ws, "_close_unless_sidecar_allowed", allowed)
-    monkeypatch.setattr(mcp_startup, "start_deferred_mcp_discovery_now", lambda: None)
+    monkeypatch.setattr(mcp_startup, "_mcp_discovery_deferred", None)
     try:
         yield SimpleNamespace(launch=launch, b=b, authority=runner.session_authority, portal_hits=portal_hits)
     finally:
@@ -178,3 +180,97 @@ def test_a_profile_ticket_with_no_authority_bound_is_refused_not_served_as_the_l
 
     assert ws.closed == 1013
     assert ws.sent == [] and gateway.portal_hits == []
+
+
+@pytest.mark.parametrize("armed", [True, False])
+def test_profile_ready_and_heartbeat_do_not_queue_behind_unrelated_workers(gateway, monkeypatch, armed):
+    """A tab can attach to its profile while all default workers are busy on other requests."""
+    from hermes_cli import mcp_startup
+    from hermes_cli.web_routers import chat_ws
+
+    (gateway.launch / "config.yaml").write_text("display:\n  skin: slate\n")
+    (gateway.b / "config.yaml").write_text("display:\n  skin: ares\n")
+    monkeypatch.setattr(mcp_startup, "_mcp_discovery_started", set())
+    if armed:
+        mcp_startup.defer_background_mcp_discovery(logger=logging.getLogger(), thread_name="boot", delay=None)
+
+    async def connect():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        parked, release = asyncio.Event(), threading.Event()
+
+        def park():
+            loop.call_soon_threadsafe(parked.set)
+            release.wait(15)
+
+        starts = []
+
+        def config_probe():
+            starts.append(threading.get_ident())
+            if not armed:
+                # Another agent build is already reading its config under the discovery lock.
+                park()
+            return False
+
+        def unrelated_work():
+            if armed:
+                park()
+            else:
+                mcp_startup.start_background_mcp_discovery(logger=logging.getLogger(), thread_name="agent")
+
+        monkeypatch.setattr(mcp_startup, "_has_configured_mcp_servers", config_probe)
+        busy = loop.run_in_executor(None, unrelated_work)
+        await asyncio.wait_for(parked.wait(), 5)
+        ws = _Socket(gateway.authority, [{"jsonrpc": "2.0", "id": "ping", "method": "gateway.ping"}], gateway.b)
+        task = asyncio.create_task(chat_ws.gateway_ws(ws))
+        try:
+            await asyncio.wait_for(ws._answered.wait(), 5)
+            assert not busy.done()
+            assert len(starts) == 1 and starts[0] != threading.get_ident()
+            assert ws.sent[0]["params"]["type"] == "gateway.ready"
+            ready = ws.sent[0]["params"]["payload"]
+            assert ready["session_authority"] and ready["resumed_handshake"] and ready["heartbeat"]
+            assert ready["skin_profile"] == "b" and ready["skin"]["name"] == "ares"
+            assert ready["profile_skins"]["default"]["name"] == "slate"
+            assert ws.reply("ping")["result"] == {"ok": True}
+        finally:
+            release.set()
+            await busy
+            await asyncio.wait_for(task, 10)
+
+    asyncio.run(connect())
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_first_clients_leave_room_for_other_handshakes(gateway, monkeypatch):
+    """A deferred start waiting for the discovery lock must occupy just one setup worker."""
+    from hermes_cli import mcp_startup
+    from hermes_cli.web_routers import chat_ws
+    from tests.waiting import async_wait_until
+
+    scans = []
+
+    def configure():
+        scans.append(threading.get_ident())
+        return False
+
+    lock = threading.Lock()
+    monkeypatch.setattr(mcp_startup, "_mcp_discovery_lock", lock)
+    monkeypatch.setattr(mcp_startup, "_mcp_discovery_started", set())
+    monkeypatch.setattr(mcp_startup, "_has_configured_mcp_servers", configure)
+    mcp_startup.defer_background_mcp_discovery(logger=logging.getLogger(), thread_name="boot", delay=None)
+    ping = [{"jsonrpc": "2.0", "id": "ping", "method": "gateway.ping"}]
+    sockets = [_Socket(gateway.authority, ping, home) for home in (gateway.launch, gateway.b) * 2]
+    tasks = [asyncio.create_task(chat_ws.gateway_ws(sock)) for sock in sockets]
+    try:
+        # Every client sees the same armed timer before any worker can claim it.
+        with lock:
+            await async_wait_until(lambda: sum(sock._answered.is_set() for sock in sockets) >= len(sockets) - 1,
+                                   timeout=5, what="peer handshakes during discovery")
+            assert not scans
+    finally:
+        await asyncio.wait_for(asyncio.gather(*tasks), 10)
+    assert len(scans) == 1 and scans[0] != threading.get_ident()
+    for sock in sockets:
+        assert sock.sent[0]["params"]["type"] == "gateway.ready"
+        assert sock.reply("ping")["result"] == {"ok": True}

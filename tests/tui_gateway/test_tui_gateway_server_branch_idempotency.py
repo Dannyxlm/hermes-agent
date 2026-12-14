@@ -63,6 +63,7 @@ def test_session_branch_idempotency_key_dedupes_retry(monkeypatch, tmp_path):
         """The profile store, also its own storage handle: every repository is the store itself."""
 
         sessions = messages = property(lambda self: self)
+        runtime = types.SimpleNamespace(pending_ledger_status=lambda _key: None)
 
         def __init__(self, db_path=None):
             pass
@@ -124,6 +125,7 @@ def test_session_branch_idempotency_key_dedupes_retry(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_session_cwd", lambda s: str(tmp_path))
     monkeypatch.setattr(server, "_register_session_cwd", lambda *a, **k: None)
     monkeypatch.setattr(server, "_attach_worker", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_start_notification_poller", lambda *_: threading.Event())
     server._idempotency_keys.clear()
     try:
         params = {"session_id": "parent", "name": "forked", "idempotency_key": "branch-live-retry-1"}

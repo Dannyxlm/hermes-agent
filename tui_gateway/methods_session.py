@@ -15,10 +15,24 @@ from .resume import read_history as _resume_read_history
 
 if typing.TYPE_CHECKING:
     # At runtime bind_module resolves these against the live server namespace.
-    from tui_gateway import server, session_lifecycle
+    from tui_gateway import methods_session_branch, model_switch, server, session_history, session_lifecycle
 
     _err = server._err
+    _ok = server._ok
+    _history_to_messages = session_history._history_to_messages
+    logger = server.logger
     _hermes_home = server._hermes_home
+    _session_retry_key = methods_session_branch._session_retry_key
+    _session_retry = methods_session_branch._session_retry
+    _publish_session_retry = methods_session_branch._publish_session_retry
+    _SavedBranch = server._SavedBranch
+    git_probe = server.git_probe
+    _project_info_for_cwd = server._project_info_for_cwd
+    _session_project_info = server._session_project_info
+    _response_profile_name = server._response_profile_name
+    _session_profile_runtime_scope = model_switch._session_profile_runtime_scope
+    _lazy_info_route = model_switch._lazy_info_route
+    DESKTOP_BACKEND_CONTRACT = server.DESKTOP_BACKEND_CONTRACT
     _log_session_resume = session_lifecycle._log_session_resume
     _revalidate_resume_auto_continue = session_lifecycle._revalidate_resume_auto_continue
     _rollback_resume_transport = session_lifecycle._rollback_resume_transport
@@ -106,7 +120,7 @@ def _cwd_info(session: dict, cwd: str, branch=None) -> dict:
     if (agent := session.get("agent")) is not None:
         return _session_info(agent, session)
     return {"cwd": cwd, "branch": git_probe.branch(cwd) if branch is None else branch,
-            "project": _project_info_for_cwd(cwd), "lazy": True,
+            "project": _session_project_info(session, cwd), "lazy": True,
             "desktop_contract": DESKTOP_BACKEND_CONTRACT}
 
 
@@ -266,6 +280,15 @@ def _invalidate_gateway_caches(profile_home=None) -> None:
         pass
 
 
+def _session_create_info(session: dict, profile: str | None) -> dict:
+    """Both reply paths read the current project in the session's own profile."""
+    cwd = session["cwd"]
+    project = _session_project_info(session, cwd)
+    return {**_lazy_info_route(session, session.get("model_override") or {}), "tools": {}, "skills": {},
+            "cwd": cwd, "branch": git_probe.branch(cwd), "project": project, "lazy": True,
+            "desktop_contract": DESKTOP_BACKEND_CONTRACT, "profile_name": _response_profile_name(profile)}
+
+
 def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> dict:
     """``session.create``; ``copy_parent_history`` (``session.branch_stored``) reads the parent's
     transcript server-side and omits it from the reply."""
@@ -276,47 +299,28 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
     from .methods_session_model_guard import model_override_conflict
     if conflict := model_override_conflict(params, _profile_build_scope(profile_home)):
         return _err(rid, -32602, conflict.pop("message"), conflict)
-    # Idempotency: a client retrying a create whose first response was lost
-    # should get back the SAME session, not a fresh one (which would leave a
-    # duplicate child). The caller supplies a stable key per logical create.
-    idem_key = _str_param(params, "idempotency_key") or None
-    if idem_key is not None:
-        with _sessions_lock:
-            # Drop expired entries while we're here.
-            now_for_gc = time.time()
-            expired = [k for k, (_, ts) in _idempotency_keys.items() if now_for_gc - ts > _IDEMPOTENCY_KEY_TTL]
-            for k in expired:
-                _idempotency_keys.pop(k, None)
-            existing = _idempotency_keys.get(idem_key)
-            if existing is not None:
-                existing_sid, _ = existing
-                session = _sessions.get(existing_sid)
-                if session is not None:
-                    # Refresh the TTL so back-to-back retries don't age out mid-flight.
-                    _idempotency_keys[idem_key] = (existing_sid, now_for_gc)
-                    history = session["history"]
-                    override = session.get("model_override") or {}
-                    # Same result shape as the fresh-create path below: branch_stored
-                    # (copy_parent_history) answers messages_omitted and NEVER puts the
-                    # copied transcript on the wire — its result contract forbids
-                    # ``messages``, and serializing the parent's history through the
-                    # renderer is exactly what the method exists to avoid.
-                    return _ok(rid, {
-                        "session_id": existing_sid, "stored_session_id": session["session_key"],
-                        "message_count": len(history),
-                        **({"messages_omitted": True} if copy_parent_history
-                           else {"messages": _history_to_messages(history, profile_home=session.get("profile_home"))}),
-                        "info": {**_lazy_info_route(session, override), "tools": {}, "skills": {}, "cwd": session["cwd"], "branch": git_probe.branch(session["cwd"]),
-                                 "project": _project_info_for_cwd(session["cwd"]), "lazy": True,
-                                 "desktop_contract": DESKTOP_BACKEND_CONTRACT,
-                                 "profile_name": _response_profile_name(profile)}})
-                # The session was closed between the original create and the retry —
-                # fall through and create a fresh one under the same key.
-                _idempotency_keys.pop(idem_key, None)
+    parent_session_id = _str_param(params, "parent_session_id") or None
+    idem_key = _session_retry_key(params, profile_home, parent_session_id)
+    with _session_retry(idem_key) as existing:
+        if existing is None:
+            return _create_session_once(rid, params, profile, profile_home, parent_session_id, idem_key,
+                                        copy_parent_history=copy_parent_history)
+    if isinstance(existing, _SavedBranch):
+        return existing.error(rid)
+    existing_sid, session = existing
+    history = session["history"]
+    return _ok(rid, {
+        "session_id": existing_sid, "stored_session_id": session["session_key"],
+        "message_count": len(history),
+        **({"messages_omitted": True} if copy_parent_history
+           else {"messages": _history_to_messages(history, profile_home=session.get("profile_home"))}),
+        "info": _session_create_info(session, profile)})
+
+
+def _create_session_once(rid, params: dict, profile, profile_home, parent_session_id, idem_key, *,
+                         copy_parent_history: bool) -> dict:
     (sid, source), key = _new_runtime_ids(params), _new_session_key()
     history = _coerce_seed_history(params.get("messages"))
-    # Branch: links back so list_sessions_rich keeps it visible and the sidebar nests it.
-    parent_session_id = _str_param(params, "parent_session_id") or None
     if copy_parent_history:
         if not parent_session_id:
             return _err(rid, 4008, "parent_session_id is required when copying parent history")
@@ -330,6 +334,7 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
                 display_history = [m.as_openai_message() for m in
                                    persistence.messages.read_resume_conversations(parent_session_id).display]
             except Exception as exc:
+                logger.debug("Failed to read the stored branch transcript", exc_info=True)
                 return _err(rid, 4008, f"nothing to branch — {exc}")
         history = _visible_branch_history(display_history)
         if not history:
@@ -375,8 +380,6 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
             "transport": current_transport() or _stdio_transport,
             "auth_user_id": _transport_auth_user_id(current_transport())}
         _register_session_cwd(_sessions[sid])
-        if idem_key is not None:
-            _idempotency_keys[idem_key] = (sid, now)
     if session_model_override:
         # A composer pick rides in as this override and beats model.default for the whole session;
         # name both so agent.log alone explains which model a new chat runs, and why (#107410).
@@ -408,19 +411,16 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
         # the row itself (AIAgent INSERT-OR-IGNORE) with cwd=None, and the sidebar then drops it to Home. Local
         # project drafts stay lazy — their cwd reaches the row on the first prompt (no "Untitled" litter).
         _ensure_session_db_row(_sessions[sid])
+    _publish_session_retry(idem_key, sid)
     # Return immediately so Ink can paint; the AIAgent builds right after the flush.
     _schedule_agent_build(sid)
     _schedule_session_cap_enforcement()  # trim detached idle sessions over the cap
-    cwd = _sessions[sid]["cwd"]
-    override = session_model_override or {}
     _invalidate_gateway_caches(profile_home)
     messages = _history_to_messages(history, profile_home=profile_home)  # hidden seed rows are not on the wire; count what is (as resume does)
     return _ok(rid, {
         "session_id": sid, "stored_session_id": key, "message_count": len(messages),
         **({"messages_omitted": True} if copy_parent_history else {"messages": messages}),
-        "info": {**_lazy_info_route(_sessions[sid], override), "tools": {}, "skills": {}, "cwd": cwd, "branch": git_probe.branch(cwd),
-                 "project": _project_info_for_cwd(cwd), "lazy": True, "desktop_contract": DESKTOP_BACKEND_CONTRACT,
-                 "profile_name": _response_profile_name(profile)}})
+        "info": _session_create_info(_sessions[sid], profile)})
 
 
 @method("session.create")
@@ -2090,8 +2090,8 @@ def _(rid, params: dict, session: dict) -> dict:
         tokens=_session_usage_snapshot(session).get("total"), agent_running=bool(session.get("running")),
         home=session.get("profile_home"),
     )
-    project = _project_info_for_cwd(_display_session_cwd(session))
-    with _session_profile_runtime_scope(session):  # /status's egress section reads the session's own profile
+    with _session_profile_runtime_scope(session):  # /status reads the session's own profile
+        project = _project_info_for_cwd(_display_session_cwd(session))
         egress = egress_status_lines()
     lines = [
         "Hermes TUI Status", "", *status_lines(fields, "session_id", "path"),

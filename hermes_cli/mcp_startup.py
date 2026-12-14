@@ -246,6 +246,11 @@ def defer_background_mcp_discovery(*, logger, thread_name: str, delay: float | N
             timer.start()
 
 
+def has_deferred_mcp_discovery() -> bool:
+    """Cheap snapshot for first-client setup. Only the locked starter may consume the timer."""
+    return _mcp_discovery_deferred is not None
+
+
 def start_deferred_mcp_discovery_now() -> None:
     """Run an armed deferred start immediately (idempotent, thread-safe)."""
     global _mcp_discovery_deferred

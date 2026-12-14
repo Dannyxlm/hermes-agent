@@ -3919,28 +3919,24 @@ def _running_under_gateway_supervisor() -> bool:
     return is_gateway_supervisor_process()
 
 
+def _tenant_gateway(gateway):
+    """Sharing a profile name with a different Hermes root does not imply coverage (#121352)."""
+    from gateway.host_attach import launched_by_other_tenant
+    if gateway is not None and launched_by_other_tenant(gateway.home, get_hermes_home()):
+        logger.debug("Host gateway %s belongs to another Hermes home; not ours", gateway.describe())
+        return None
+    return gateway
+
+
 def host_multiplexer_serving(profile_name: str | None = None):
     """The ONE live host gateway when it serves ``profile_name`` (default: the current profile).
 
-    Companion to :func:`named_profile_served_by_running_multiplexer`, which answers the narrower
-    "is this a SATELLITE of the default's multiplexer" and is hard-False for ``default`` — the
-    profile that usually owns the shared process. Every lifecycle guard built on it was therefore
-    blind to the host process itself. This one is true for ``default`` too, and it reports WHICH
-    profiles the host process serves. Returns a ``gateway.host_attach.HostGateway`` or None.
+    Includes ``default`` and the launching profile. Returns a ``gateway.host_attach.HostGateway`` or None.
     """
     try:
         from gateway.host_attach import host_gateway_serving
         name = profile_name if profile_name is not None else _current_profile_name()
-        gateway = host_gateway_serving(name or "default")
-        if gateway is None:
-            return None
-        # Same predicate as decide() / _claim_host_gateway_role: another tenant's multiplexer
-        # "serving default" is a name collision, and the CLI guards refused on it with exit 78 (#121352).
-        from gateway.host_attach import launched_by_other_tenant
-        if launched_by_other_tenant(gateway.home, get_hermes_home()):
-            logger.debug("Host gateway %s belongs to another Hermes home; not ours", gateway.describe())
-            return None
-        return gateway
+        return _tenant_gateway(host_gateway_serving(name or "default"))
     except Exception:
         logger.debug("Host multiplexer probe failed", exc_info=True)
         return None
@@ -3978,12 +3974,12 @@ def named_profile_served_by_running_multiplexer(profile_name: str | None = None)
     if not suffix or suffix == "default":
         return False
 
-    # The host record answers first: it names the live host process whatever home launched it, so a
-    # multiplexer started by a named profile is visible here too. A record launched by THIS profile's
-    # own home is its own gateway (a standalone fleet member, or a multiplexer it hosts), never a
-    # multiplexer serving a satellite: counting it refused the owner's own restart with exit 78 and
-    # pointed it at `-p default`, whose gateway was not running (#120871).
-    gateway = host_multiplexer_serving(suffix)
+    from hermes_cli.gateway_multiplex_served import live_default_gateway_pid, recorded_served_profiles
+    return _is_satellite(suffix, host_multiplexer_serving(suffix), live_default_gateway_pid, recorded_served_profiles)
+
+
+def _is_satellite(suffix, gateway, default_pid, served_profiles) -> bool:
+    """A tenant-matched host serving this name under its OWN home is never a satellite (#120871)."""
     if gateway is not None:
         from hermes_cli.profiles import normalize_profile_name
         if normalize_profile_name(gateway.profile_label) != normalize_profile_name(suffix):
@@ -3992,18 +3988,13 @@ def named_profile_served_by_running_multiplexer(profile_name: str | None = None)
     try:
         from hermes_constants import get_default_hermes_root
         default_root = get_default_hermes_root()
-    except Exception:
-        return False
-
-    try:
-        from hermes_cli.gateway_multiplex_served import live_default_gateway_pid, recorded_served_profiles
-        if live_default_gateway_pid() is None:
+        if default_pid() is None:
             return False
         from hermes_cli.profiles import normalize_profile_name
         # The live gateway's own record wins: the CLI process cannot see an env-only opt-in on the
         # default profile (`hermes -p X` loads X's .env) and a config edit after start is not live yet.
         # Only a record without the key (pre-multiplex writer) falls through to config derivation.
-        recorded = recorded_served_profiles(default_root)
+        recorded = served_profiles(default_root)
         if recorded is not None:
             return normalize_profile_name(suffix) in {normalize_profile_name(p) for p in recorded}
 

@@ -40,7 +40,12 @@ def _preempt_between_turns_compaction(session: dict) -> bool:
     """Cancellation detaches isolated work; only a commit winner is joined."""
     if session.get("_between_turns_compaction") is None:
         return False
+    from hermes_cli.route_metrics import rpc_submit_mark, rpc_submit_stage
+    # A commit keeps history_lock through publication. It can finish and remove
+    # the job while we wait, without the done.wait() path ever running.
+    started = rpc_submit_mark()
     with session["history_lock"]:
+        rpc_submit_mark("compaction_lock", started)
         job = session.get("_between_turns_compaction")
     if job is None:
         return False
@@ -48,11 +53,14 @@ def _preempt_between_turns_compaction(session: dict) -> bool:
         from agent.between_turns_compaction import abandon_compaction_agent
         abandon_compaction_agent(job.agent)
         job.fence.revoke_commit_admission()
+        started = rpc_submit_mark()
         with session["history_lock"]:
+            rpc_submit_mark("compaction_lock", started)
             if session.get("_between_turns_compaction") is job:
                 session.pop("_between_turns_compaction", None)
     else:
-        job.done.wait()  # DB commit already won: include in-memory publication.
+        with rpc_submit_stage("compaction_join"):
+            job.done.wait()  # DB commit already won: include in-memory publication.
     return True
 
 

@@ -10,6 +10,7 @@ import contextlib
 import json
 import logging
 import re
+import threading
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -18,6 +19,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, WebSocket, WebSocketDisco
 from starlette.routing import Match
 
 from agent.interrupt_scope import InterruptScope, bind_interrupt_scope
+from hermes_cli import mcp_startup
 from hermes_cli.active_sessions import ActiveSessionRegistryError, active_session_registry_snapshot
 from hermes_cli.backend_retirement import retirement
 from hermes_cli.pty_session import RegistryFull, terminal_admission
@@ -742,14 +744,29 @@ async def _advertise_flight_recorder(ws: WebSocket, result: dict[str, Any]) -> N
     result["feature_versions"]["flight_recorder_extensions"] = 1
 
 
+_ws_discovery_starter = threading.Lock()
+
+
+def _start_first_client_discovery() -> None:
+    """Only one setup worker may wait for the process-wide timer's discovery lock."""
+    if not _ws_discovery_starter.acquire(blocking=False):
+        return
+    try:
+        # Several sockets can see the same timer before the first worker runs.
+        if mcp_startup.has_deferred_mcp_discovery():
+            mcp_startup.start_deferred_mcp_discovery_now()
+    finally:
+        _ws_discovery_starter.release()
+
+
 async def _gateway_ws_in_process(ws: WebSocket) -> None:
     """Main's path: the in-process dispatcher (or this process's composed authority) answers the socket."""
-    from hermes_cli.mcp_startup import start_deferred_mcp_discovery_now
-    from tui_gateway.ws import handle_ws
+    from tui_gateway.ws import handle_ws, run_ws_setup
 
-    # First chat client of a standalone dashboard: fire the discovery armed at boot (no-op
-    # otherwise). Off-loop: the first act is a config read + the ~350 ms `mcp` SDK import.
-    await asyncio.to_thread(start_deferred_mcp_discovery_now)
+    # Fire a standalone dashboard's first-client discovery off-loop. Once claimed, other
+    # connections need neither a thread hop nor the discovery lock held during config reads.
+    if mcp_startup.has_deferred_mcp_discovery():
+        await run_ws_setup(_start_first_client_discovery)
 
     # The authenticated identity (ticket / internal credential) stamped by
     # _ws_auth_reason becomes the identity authority for session ownership and
