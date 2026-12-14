@@ -11,7 +11,6 @@ import { $activeGatewayProfile } from '@/store/profile'
 import { $projectTree } from '@/store/project-tree'
 import { $gatewayState, $sessionsLoading } from '@/store/session'
 import { $sidebarLoading } from '@/store/sidebar-loading'
-import { deferred } from '@/test/deferred'
 
 const refreshProjectTree = vi.hoisted(() => vi.fn(async () => undefined))
 const scanAndRecordRepos = vi.hoisted(() => vi.fn(async () => undefined))
@@ -82,71 +81,39 @@ describe('PortalSidebar repo discovery warm-up', () => {
     )
   }
 
-  it('holds optional work across the delayed tree read, even with a warm session list', async () => {
-    const first = deferred()
-    const next = deferred()
-    refreshProjectTree.mockImplementationOnce(async () => { await first.promise })
-      .mockImplementationOnce(async () => { await next.promise })
-    const view = mountSidebar()
-    expect($sidebarLoading.get()).toBe(true)
-    expect($sessionsLoading.get()).toBe(false)
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_199) })
-    expect(refreshProjectTree).not.toHaveBeenCalled()
-    expect($sidebarLoading.get()).toBe(true)
-    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
-    expect(refreshProjectTree).toHaveBeenCalledOnce()
-    await act(async () => { $activeGatewayProfile.set('other') })
-    await act(async () => { first.resolve() })
-    expect($sidebarLoading.get()).toBe(true)
-    expect(scanAndRecordRepos).not.toHaveBeenCalled()
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_200) })
-    await act(async () => { next.resolve() })
-    expect($sidebarLoading.get()).toBe(false)
-    expect(scanAndRecordRepos).toHaveBeenCalledOnce()
-    view.unmount()
-  })
-
-  it('clears a cancelled warm-up without starting a scan', async () => {
-    const view = mountSidebar()
-    expect($sidebarLoading.get()).toBe(true)
-    view.unmount()
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_500) })
-    expect($sidebarLoading.get()).toBe(false)
-    expect(refreshProjectTree).not.toHaveBeenCalled()
-  })
-
-  it('lets the background work continue after a rejected read without waiting for repo discovery', async () => {
-    const scan = deferred()
-    refreshProjectTree.mockRejectedValueOnce(new Error('offline'))
-    scanAndRecordRepos.mockImplementationOnce(async () => { await scan.promise })
+  it.each([false, true])('leaves the foreground gate to actual sidebar reads (pending %s)', async pending => {
+    $sessionsLoading.set(pending)
     mountSidebar()
-    await act(async () => { await vi.advanceTimersByTimeAsync(1_200) })
-    expect(scanAndRecordRepos).toHaveBeenCalledOnce()
-    expect($sidebarLoading.get()).toBe(false)
-    scan.resolve()
-  })
-
-  it('refreshes projects and triggers repo discovery on connect and profile switch', async () => {
-    mountSidebar()
+    expect($sidebarLoading.get()).toBe(pending)
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_250)
+      await vi.advanceTimersByTimeAsync(5_000)
     })
+    expect($sidebarLoading.get()).toBe(pending)
+    await act(async () => {
+      $sessionsLoading.set(false)
+    })
+    expect($sidebarLoading.get()).toBe(false)
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+    expect(scanAndRecordRepos).not.toHaveBeenCalled()
+  })
 
-    expect(refreshProjectTree).toHaveBeenCalledTimes(1)
-    expect(scanAndRecordRepos).toHaveBeenCalledTimes(1)
-
-    // Even when $projectTree already holds items from the previous profile,
-    // switching profiles warms and scans the newly focused profile.
-    $projectTree.set([
-      { id: '/srv/old', isAuto: true, label: 'old', path: '/srv/old', repos: [], sessionCount: 0 }
-    ])
-
+  it('keeps the workspace picker cold on profile switches and reconnects', async () => {
+    mountSidebar()
     await act(async () => {
       $activeGatewayProfile.set('coder')
-      await vi.advanceTimersByTimeAsync(1_250)
     })
-
-    expect(refreshProjectTree).toHaveBeenCalledTimes(2)
-    expect(scanAndRecordRepos).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000)
+      $gatewayState.set('closed')
+    })
+    await act(async () => {
+      $gatewayState.set('open')
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+    expect(scanAndRecordRepos).not.toHaveBeenCalled()
+    expect($sidebarLoading.get()).toBe(false)
   })
 })

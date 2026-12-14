@@ -48,11 +48,9 @@ import {
 } from '@/store/portal-projects'
 import { portalProjectSessionsEntry } from '@/store/portal-projects-local'
 import { $activeGatewayProfile, $newChatProfile } from '@/store/profile'
-import { refreshProjectTree, scanAndRecordRepos } from '@/store/projects'
 import { $gatewayState, $selectedStoredSessionId, knownSessionOwner, sessionPinId } from '@/store/session'
 import { $removedSessionIds } from '@/store/session-removal'
 import { $archivedSessions } from '@/store/sidebar-archive'
-import { beginSidebarRefresh } from '@/store/sidebar-loading'
 import { $sidebarSnapshotRefreshing } from '@/store/sidebar-snapshot'
 
 import type { ChatSidebar } from '../index'
@@ -444,30 +442,8 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
   const activeConnection = useStore($activeConnectionId)
   const activeProfile = useStore($activeGatewayProfile)
 
-  // Warm registered Projects and trigger one-time repo discovery per (gateway, profile)
-  // so the composer project picker, Cmd+K, and Move-to-project menu show scanned repos
-  // on first click without blocking boot.
-  useEffect(() => {
-    if (gatewayState !== 'open') {
-      return
-    }
-
-    const finish = beginSidebarRefresh()
-    let current = true
-    const afterTree = () => {
-      finish()
-      if (current) {
-        void scanAndRecordRepos()
-      }
-    }
-    const timer = window.setTimeout(() => void refreshProjectTree().then(afterTree, afterTree), 1_200)
-
-    return () => {
-      current = false
-      window.clearTimeout(timer)
-      finish()
-    }
-  }, [activeConnection, activeProfile, gatewayState])
+  // Portal groups and Move use the owner-scoped sync below. The independent
+  // workspace tree and repo scan are requested by the pickers on intent.
   const {
     t,
     all,

@@ -1,9 +1,12 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $approvalModes } from '@/store/approval-mode'
+import { $activeGatewayProfile, $profiles, $showAllProfiles } from '@/store/profile'
 import { $projectTree, $startWorkSessionRequest } from '@/store/projects'
 import { $currentCwd, $gatewayState } from '@/store/session'
+import { deferred } from '@/test/deferred'
+
 const setApprovalModeForProfile = vi.hoisted(() => vi.fn(async () => {}))
 const openProjectRename = vi.hoisted(() => vi.fn())
 const openProjectAddFolder = vi.hoisted(() => vi.fn())
@@ -119,6 +122,117 @@ describe('ComposerWorkspaceControls', () => {
     fireEvent.pointerDown(screen.getByTestId('composer-project-pill'), { button: 0, ctrlKey: false })
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Add folder' }))
     expect(openProjectAddFolder).toHaveBeenCalledWith({ id: 'proj-1', name: 'Hermes Desktop' })
+  })
+
+  it.each(['hover', 'focus', 'touch', 'keyboard'])(
+    'warms the empty picker on %s and shares the first read',
+    async intent => {
+      const tree = $projectTree.get()
+      $projectTree.set([])
+      const gate = deferred()
+      refreshProjectTree.mockImplementationOnce(async () => {
+        await gate.promise
+        $projectTree.set(tree)
+      })
+      render(<ComposerWorkspaceControls busy={false} disabled={false} onChangeCwd={vi.fn()} />)
+      const trigger = screen.getByTestId('composer-project-pill')
+      expect(refreshProjectTree).not.toHaveBeenCalled()
+
+      if (intent === 'hover') {
+        fireEvent.pointerEnter(trigger, { pointerType: 'mouse' })
+        expect(refreshProjectTree).toHaveBeenCalledOnce()
+      } else if (intent === 'focus') {
+        fireEvent.focus(trigger)
+        expect(refreshProjectTree).toHaveBeenCalledOnce()
+      }
+
+      if (intent === 'touch') {
+        fireEvent.pointerDown(trigger, { button: 0, pointerType: 'touch' })
+        fireEvent.pointerUp(trigger, { button: 0, pointerType: 'touch' })
+        fireEvent.click(trigger)
+      } else {
+        fireEvent.keyDown(trigger, { key: 'Enter' })
+      }
+
+      expect(refreshProjectTree).toHaveBeenCalledOnce()
+      expect(scanAndRecordRepos).not.toHaveBeenCalled()
+      await act(async () => gate.resolve())
+      expect(await screen.findByRole('menuitem', { name: 'Docs Site' })).toBeTruthy()
+      expect(scanAndRecordRepos).toHaveBeenCalledOnce()
+    }
+  )
+
+  it('does not discover repos on the wrong profile when a pending hover crosses a switch', async () => {
+    const previous = $activeGatewayProfile.get()
+    const gate = deferred()
+    refreshProjectTree.mockImplementationOnce(async () => {
+      await gate.promise
+    })
+    $projectTree.set([])
+    render(<ComposerWorkspaceControls busy={false} disabled={false} onChangeCwd={vi.fn()} />)
+    const trigger = screen.getByTestId('composer-project-pill')
+    fireEvent.pointerEnter(trigger)
+    await act(async () => {
+      $activeGatewayProfile.set('other')
+    })
+    fireEvent.focus(trigger)
+    await act(async () => gate.resolve())
+    expect(refreshProjectTree).toHaveBeenCalledTimes(2)
+    expect(scanAndRecordRepos).toHaveBeenCalledOnce()
+    await act(async () => {
+      $activeGatewayProfile.set(previous)
+    })
+  })
+
+  it('avoids a single-owner repo scan in all-profiles mode and recovers after a failed prefetch', async () => {
+    const previous = $profiles.get()
+    const wasAll = $showAllProfiles.get()
+    $profiles.set([{ name: 'default' } as never, { name: 'other' } as never])
+    $showAllProfiles.set(true)
+    $projectTree.set([])
+    refreshProjectTree.mockRejectedValueOnce(new Error('offline'))
+    render(<ComposerWorkspaceControls busy={false} disabled={false} onChangeCwd={vi.fn()} />)
+    const trigger = screen.getByTestId('composer-project-pill')
+    try {
+      await act(async () => {
+        fireEvent.pointerEnter(trigger)
+      })
+      expect(refreshProjectTree).toHaveBeenCalledOnce()
+      await act(async () => {
+        fireEvent.keyDown(trigger, { key: 'Enter' })
+      })
+      expect(refreshProjectTree).toHaveBeenCalledTimes(2)
+      expect(scanAndRecordRepos).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => {
+        $profiles.set(previous)
+        $showAllProfiles.set(wasAll)
+      })
+    }
+  })
+
+  it('does no work on disabled or offline picker intent', () => {
+    $projectTree.set([])
+    const view = render(<ComposerWorkspaceControls busy={false} disabled onChangeCwd={vi.fn()} />)
+    fireEvent.pointerEnter(screen.getByTestId('composer-project-pill'))
+    act(() => {
+      $gatewayState.set('closed')
+    })
+    view.rerender(<ComposerWorkspaceControls busy={false} disabled={false} onChangeCwd={vi.fn()} />)
+    fireEvent.focus(screen.getByTestId('composer-project-pill'))
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+    expect(scanAndRecordRepos).not.toHaveBeenCalled()
+  })
+
+  it('discovers repos on a cached composer open and skips discovery for hover alone', async () => {
+    render(<ComposerWorkspaceControls busy={false} disabled={false} onChangeCwd={vi.fn()} />)
+    const trigger = screen.getByTestId('composer-project-pill')
+    fireEvent.pointerEnter(trigger)
+    expect(scanAndRecordRepos).not.toHaveBeenCalled()
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+    expect(await screen.findByRole('menuitem', { name: 'Docs Site' })).toBeTruthy()
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+    expect(scanAndRecordRepos).toHaveBeenCalledOnce()
   })
 
   it('lazily refreshes the project tree and triggers repo discovery on open when empty', async () => {

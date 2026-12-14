@@ -702,6 +702,20 @@ describe('SessionActionsMenu', () => {
     await waitFor(() => expect(refreshProjectTree).toHaveBeenCalledTimes(1))
   })
 
+  it('uses owner projects immediately on a Portal context menu and keyboard open', async () => {
+    vi.mocked(refreshProjectTree).mockClear()
+    $shellChoice.set(true)
+    render(
+      <SessionContextMenu sessionId="s1" title="My session">
+        <button type="button">Session row</button>
+      </SessionContextMenu>
+    )
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'Session row' }))
+    fireEvent.keyDown(await screen.findByRole('menuitem', { name: 'Move to project' }), { key: 'ArrowRight' })
+    expect(await screen.findByRole('menuitem', { name: 'New project…' })).toBeTruthy()
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+  })
+
   it('shows per-agent projects and New project… in redesign Move to project submenu', async () => {
     $shellChoice.set(true)
     renderMenu()

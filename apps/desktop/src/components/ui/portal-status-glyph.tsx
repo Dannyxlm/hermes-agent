@@ -1,6 +1,6 @@
 import './portal-status-glyph.css'
 
-import { useMemo } from 'react'
+import { type AnimationEvent, useMemo } from 'react'
 
 import { cn } from '@/lib/utils'
 import type { SessionDotState } from '@/store/session-dot-state'
@@ -16,6 +16,21 @@ function phaseDelay(periodMs: number): string {
   return `-${Math.floor(now % periodMs)}ms`
 }
 
+// The CSS delay approximates the angle on first paint. Each mount can land
+// on a different frame. Set the exact origin once so all 50 ms steps land
+// together, including the first animation after a hidden window returns.
+function alignIndicator(event: AnimationEvent<SVGSVGElement>) {
+  if (event.animationName !== 'portal-indicator-spin' || event.target !== event.currentTarget) {
+    return
+  }
+
+  for (const animation of event.currentTarget.getAnimations?.() ?? []) {
+    if ('animationName' in animation && animation.animationName === event.animationName && animation.effect) {
+      animation.startTime = -(animation.effect.getTiming().delay ?? 0)
+    }
+  }
+}
+
 /** Portal redesign live status glyph (arc spinner, orbit ring, done, error, or dot).
  *  Shared by the Portal sidebar and the chat transcript wait row so both surfaces
  *  speak the same visual language. Decorative (`aria-hidden="true"`). */
@@ -29,6 +44,7 @@ export function PortalStatusGlyph({ state, className }: { state: PortalGlyphStat
         aria-hidden="true"
         className={cn('portal-indicator-glyph portal-indicator-spin', className)}
         data-glyph="spinner"
+        onAnimationStart={alignIndicator}
         style={{ animationDelay: spinDelay }}
         viewBox="0 0 10 10"
       >
@@ -44,6 +60,7 @@ export function PortalStatusGlyph({ state, className }: { state: PortalGlyphStat
         aria-hidden="true"
         className={cn('portal-indicator-glyph portal-indicator-orbit', className)}
         data-glyph="orbit"
+        onAnimationStart={alignIndicator}
         style={{ animationDelay: orbitDelay }}
         viewBox="0 0 10 10"
       >
@@ -63,7 +80,11 @@ export function PortalStatusGlyph({ state, className }: { state: PortalGlyphStat
 
   if (state === 'done') {
     return (
-      <svg aria-hidden="true" className={cn('portal-indicator-glyph portal-indicator-done', className)} viewBox="0 0 10 10">
+      <svg
+        aria-hidden="true"
+        className={cn('portal-indicator-glyph portal-indicator-done', className)}
+        viewBox="0 0 10 10"
+      >
         <path
           d="M2 5.2l2 2 4-4.4"
           fill="none"
@@ -78,24 +99,34 @@ export function PortalStatusGlyph({ state, className }: { state: PortalGlyphStat
 
   if (state === 'failed') {
     return (
-      <svg aria-hidden="true" className={cn('portal-indicator-glyph portal-indicator-error', className)} viewBox="0 0 10 10">
-        <path
-          d="M2.5 2.5l5 5M7.5 2.5l-5 5"
-          fill="none"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeWidth="1.6"
-        />
+      <svg
+        aria-hidden="true"
+        className={cn('portal-indicator-glyph portal-indicator-error', className)}
+        viewBox="0 0 10 10"
+      >
+        <path d="M2.5 2.5l5 5M7.5 2.5l-5 5" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth="1.6" />
       </svg>
     )
   }
 
   if (state === 'needs-input') {
-    return <span aria-hidden="true" className={cn('portal-indicator-dot portal-indicator-dot--attention', className)} data-glyph="dot" />
+    return (
+      <span
+        aria-hidden="true"
+        className={cn('portal-indicator-dot portal-indicator-dot--attention', className)}
+        data-glyph="dot"
+      />
+    )
   }
 
   if (state === 'unread') {
-    return <span aria-hidden="true" className={cn('portal-indicator-dot portal-indicator-dot--unread', className)} data-glyph="dot" />
+    return (
+      <span
+        aria-hidden="true"
+        className={cn('portal-indicator-dot portal-indicator-dot--unread', className)}
+        data-glyph="dot"
+      />
+    )
   }
 
   return null

@@ -2,19 +2,26 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesRepoStatus } from '@/global'
+import { deferred } from '@/test/deferred'
 
 import {
   $repoStatus,
   $repoStatusByCwd,
   $repoStatusLoading,
   _resetCodingStatusForTests,
+  openWorktreeDialog,
   refreshAllRepoStatuses,
   refreshRepoStatus,
   registerRepoStatusCwd,
   repoChangeKindForPath,
   repoStatusForCwd
 } from './coding-status'
-import { $currentCwd, $selectedStoredSessionId } from './session'
+import { $gatewayReadyAt } from './live-sync'
+import { $activeGatewayProfile } from './profile'
+import { $projectScope, ALL_PROJECTS } from './project-scope'
+import * as projects from './projects'
+import { $activeSessionId, $currentCwd, $gatewayState, $selectedStoredSessionId } from './session'
+import { $sessionStates } from './session-states'
 import { $workspaceChangeTick } from './workspace-events'
 
 const sampleStatus: HermesRepoStatus = {
@@ -399,5 +406,96 @@ describe('repoChangeKindForPath', () => {
     expect(repoChangeKindForPath('/repo/brand_new_dir/nested.ts').get()).toBe('added')
     expect(repoChangeKindForPath('/repo/brand_new_dir/deep/nested/sub.ts').get()).toBe('added')
     expect(repoChangeKindForPath('/repo/other_dir/file.ts').get()).toBeUndefined()
+  })
+})
+
+describe('detached new-worktree shortcut', () => {
+  const row = { id: 'p_one', label: 'One', path: '/one', repos: [], sessionCount: 0 }
+  const previous = $activeGatewayProfile.get()
+  const ready = $gatewayReadyAt.get()
+
+  beforeEach(() => {
+    $gatewayState.set('open')
+    $projectScope.set(row.id)
+    projects.$projectTree.set([])
+    $repoStatusByCwd.set({ '/one': sampleStatus })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    $projectScope.set(ALL_PROJECTS)
+    $activeGatewayProfile.set(previous)
+    $gatewayReadyAt.set(ready)
+    $gatewayState.set('closed')
+    $selectedStoredSessionId.set(null)
+    projects.$worktreeDialog.set(null)
+    projects.$projectTree.set([])
+    _resetCodingStatusForTests()
+  })
+
+  it.each(['tree', 'scan'])('resolves the remembered repo from the %s only on explicit action', async step => {
+    const read = vi.spyOn(projects, 'refreshProjectTree').mockImplementation(async () => {
+      if (step === 'tree') {
+        projects.$projectTree.set([row])
+      }
+    })
+    const scan = vi.spyOn(projects, 'scanAndRecordRepos').mockImplementation(async () => {
+      projects.$projectTree.set([row])
+    })
+    await openWorktreeDialog()
+    expect(read).toHaveBeenCalledOnce()
+    expect(scan).toHaveBeenCalledTimes(step === 'tree' ? 0 : 1)
+    expect(projects.$worktreeDialog.get()?.repoPath).toBe('/one')
+  })
+
+  it.each(['profile', 'socket', 'scope', 'session'])('never opens a late lookup across a %s switch', async change => {
+    const late = deferred()
+    vi.spyOn(projects, 'refreshProjectTree').mockImplementation(async () => {
+      await late.promise
+      projects.$projectTree.set([row])
+    })
+    const scan = vi.spyOn(projects, 'scanAndRecordRepos').mockResolvedValue()
+    const open = openWorktreeDialog()
+
+    if (change === 'profile') {
+      $activeGatewayProfile.set('other')
+    } else if (change === 'socket') {
+      $gatewayReadyAt.set((ready ?? 0) + 1)
+    } else if (change === 'scope') {
+      $projectScope.set('p_two')
+    } else {
+      $selectedStoredSessionId.set('different')
+    }
+
+    late.resolve()
+    await open
+    expect(projects.$worktreeDialog.get()).toBeNull()
+    expect(scan).not.toHaveBeenCalled()
+  })
+
+  it('uses a valid focused cwd immediately instead of looking up the remembered scope', async () => {
+    const read = vi.spyOn(projects, 'refreshProjectTree').mockResolvedValue()
+    const states = $sessionStates.get()
+    $sessionStates.set({ rt: { cwd: '/focused' } as never })
+    $activeSessionId.set('rt')
+    $repoStatusByCwd.set({ '/focused': sampleStatus })
+    try {
+      await openWorktreeDialog()
+      expect(projects.$worktreeDialog.get()?.repoPath).toBe('/focused')
+      expect(read).not.toHaveBeenCalled()
+    } finally {
+      $activeSessionId.set(null)
+      $sessionStates.set(states)
+    }
+  })
+
+  it('does not read the tree for a detached home or an explicit repo path', async () => {
+    const read = vi.spyOn(projects, 'refreshProjectTree').mockResolvedValue()
+    $projectScope.set(ALL_PROJECTS)
+    await openWorktreeDialog()
+    expect(projects.$worktreeDialog.get()).toBeNull()
+    await openWorktreeDialog({ repoPath: '/chosen' })
+    expect(projects.$worktreeDialog.get()?.repoPath).toBe('/chosen')
+    expect(read).not.toHaveBeenCalled()
   })
 })

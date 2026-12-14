@@ -1,5 +1,5 @@
 import { replaceEqualDeep } from '@tanstack/react-query'
-import { atom, computed } from 'nanostores'
+import { atom, computed, onMount } from 'nanostores'
 
 import { setSessionProjectMembershipRemote } from '@/api/sessions'
 import type { NewSessionPlacement } from '@/app/chat/new-session-drag'
@@ -20,15 +20,10 @@ import { isUnderPath } from '@/lib/path-compare'
 import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
 import { nextDeltaFenceTick, recordDeltaRefreshCommit } from '@/store/delta-refresh-watermarks'
 import { revealFile } from '@/store/file-actions'
-import {
-  $gateway,
-  activeGateway,
-  activeGatewayConnectionId,
-  ensureActiveGatewayOpen,
-  isActivePrimary
-} from '@/store/gateway'
+import { $gateway, activeGateway, activeGatewayConnectionId } from '@/store/gateway'
 import { setGatewayProjectAppearance } from '@/store/gateway-project-looks'
 import { $sidebarShowAllSessions, setSidebarAgentsGrouped } from '@/store/layout'
+import { $gatewayReadyAt } from '@/store/live-sync'
 import { notify } from '@/store/notifications'
 import { scopedPinnedIdsForConnection } from '@/store/pinned-session-hints'
 import { ownerSupportsProjectMembership } from '@/store/portal-projects'
@@ -38,11 +33,11 @@ import {
   $profiles,
   $profileScope,
   ALL_PROFILES,
-  normalizeProfileKey,
   requestFreshSession
 } from '@/store/profile'
 import { $projectScope } from '@/store/project-scope'
 import {
+  $connection,
   $currentCwd,
   $selectedStoredSessionId,
   $sessions,
@@ -62,6 +57,23 @@ import {
 import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
 import { recordFeatureUse } from './desktop-metrics'
+import {
+  type ActiveProjectsContext,
+  activeProjectsContext,
+  gatewayRequest,
+  gatewayRequestOn,
+  isRetryableProjectTreeReadError,
+  projectParams,
+  projectProfile,
+  type ProjectRowOwner,
+  projectRowOwner,
+  stillOnProjectsContext,
+  stillOnWritableProjectOwner,
+  viewingAllProfiles,
+  writableProjectProfile
+} from './project-gateway'
+
+export { projectProfile }
 
 // First-class, per-profile Projects (named, multi-folder workspaces). State is
 // served by the live gateway's `projects.*` JSON-RPC methods, which wrap the
@@ -75,11 +87,49 @@ export const $projects = atom<ProjectInfo[]>([])
 import { $projectTree, $projectTreeLoading } from './project-tree'
 export { $projectTree }
 
-let projectTreeConnectionId: null | string = null
+// Keep cache provenance together across reads, optimistic inserts and rollback.
+// A reconnect can reuse both the registry address and the gateway object.
+export function captureProjectTreeSource() {
+  const connectionId = activeGatewayConnectionId()
+  const profile = projectProfile()
+  const readyAt = $gatewayReadyAt.get()
+  const sameOwner = () => connectionId === activeGatewayConnectionId() && profile === projectProfile()
+
+  return { connectionId, profile, sameOwner, current: () => sameOwner() && readyAt === $gatewayReadyAt.get() }
+}
+
+type ProjectTreeSource = ReturnType<typeof captureProjectTreeSource>
+let projectTreeSource: ProjectTreeSource | undefined
+
+// Keep a same-owner cache painted during revalidation. Another owner must
+// never see or edit the previous owner's choices, even before a refresh.
+function discardForeignProjectTree(): void {
+  if (projectTreeSource && !projectTreeSource.sameOwner()) {
+    projectTreeSource = undefined
+    $projectTree.set([])
+  }
+}
+
+export function prepareWorkspaceTree(): boolean {
+  discardForeignProjectTree()
+
+  return (projectTreeSource?.current() ?? true) && $projectTree.get().length > 0
+}
+
+// Labels, colors and session tiles read this tree even with every picker closed.
+// Drop a foreign tree on a route change without scheduling any background read.
+onMount($projectTree, () => {
+  const stops = [$gateway, $connection, $profileScope, $activeGatewayProfile, $profiles].map(store =>
+    store.listen(discardForeignProjectTree)
+  )
+  discardForeignProjectTree()
+
+  return () => stops.forEach(stop => stop())
+})
 
 /** Captured serving source, including primary-local trees whose rows stay bare. */
 export function getProjectTreeConnectionId(): null | string {
-  return projectTreeConnectionId
+  return projectTreeSource?.connectionId ?? null
 }
 export const $activeProjectId = atom<null | string>(null)
 
@@ -301,121 +351,6 @@ export async function followActiveSessionCwd(cwd: string): Promise<void> {
   }
 }
 
-// Issue a request on whichever gateway is currently active, reconnecting once
-// if the socket dropped. Projects are per-profile, so they intentionally follow
-// the active gateway just like the session list does.
-async function openActiveGateway(): Promise<HermesGateway> {
-  let gateway = activeGateway()
-
-  if (!gateway || gateway.connectionState !== 'open') {
-    gateway = await ensureActiveGatewayOpen()
-  }
-
-  if (!gateway) {
-    throw new Error('Hermes gateway is not connected')
-  }
-
-  return gateway
-}
-
-async function gatewayRequest<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-  return (await openActiveGateway()).request<T>(method, params)
-}
-
-function viewingAllProfiles(): boolean {
-  return $profileScope.get() === ALL_PROFILES && $profiles.get().length > 1
-}
-
-export function projectProfile(): null | string {
-  const profile = normalizeProfileKey($activeGatewayProfile.get())
-
-  return viewingAllProfiles() || profile === ALL_PROFILES ? null : profile
-}
-
-// All profiles filters the sidebar. Writes still belong to the live gateway profile.
-function writableProjectProfile(): string {
-  const profile = normalizeProfileKey($activeGatewayProfile.get())
-
-  if (!profile || profile === ALL_PROFILES) {
-    throw new Error('Projects are unavailable while viewing all profiles')
-  }
-
-  return profile
-}
-
-function projectParams(
-  params: Record<string, unknown> = {},
-  profile: null | string = projectProfile()
-): Record<string, unknown> {
-  if (!profile) {
-    throw new Error('Projects are unavailable while viewing all profiles')
-  }
-
-  return { ...params, profile }
-}
-
-async function gatewayRequestOn<T>(
-  gateway: HermesGateway,
-  method: string,
-  params: Record<string, unknown> = {}
-): Promise<T> {
-  return gateway.request<T>(method, params)
-}
-
-function isRetryableProjectTreeReadError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error ?? '')
-
-  return message.includes('request timed out') || message.includes('gateway connection closed')
-}
-
-interface ProjectRowOwner {
-  connectionId: null | string
-  // `local` served as an active registry SECONDARY: its bare rows would
-  // resolve to the window primary, so they need the owner tag.
-  stampLocal: boolean
-}
-
-interface ActiveProjectsContext extends ProjectRowOwner {
-  gateway: HermesGateway
-  profile: string
-}
-
-function projectRowOwner(): ProjectRowOwner {
-  const connectionId = activeGatewayConnectionId()
-
-  return { connectionId, stampLocal: connectionId === 'local' && !isActivePrimary() }
-}
-
-function stillOnProjectsContext(context: ActiveProjectsContext): boolean {
-  return stillOnWritableProjectOwner(context) && projectProfile() === context.profile
-}
-
-// Writes follow the selected gateway/profile even if the sidebar is showing
-// All profiles. That filter changes the view, not the destination.
-function stillOnWritableProjectOwner(context: Omit<ActiveProjectsContext, 'stampLocal'>): boolean {
-  return (
-    activeGateway() === context.gateway &&
-    normalizeProfileKey($activeGatewayProfile.get()) === context.profile &&
-    activeGatewayConnectionId() === context.connectionId
-  )
-}
-
-async function activeProjectsContext(profile = projectProfile()): Promise<ActiveProjectsContext> {
-  const { connectionId, stampLocal } = projectRowOwner()
-
-  if (!profile || profile === ALL_PROFILES) {
-    throw new Error('Projects are unavailable while viewing all profiles')
-  }
-
-  const gateway = await openActiveGateway()
-
-  if (!stillOnWritableProjectOwner({ connectionId, gateway, profile })) {
-    throw new Error('Active Hermes profile changed while connecting')
-  }
-
-  return { connectionId, gateway, profile, stampLocal }
-}
-
 function applyPayload(payload: ProjectsPayload): void {
   $projects.set(payload.projects ?? [])
   $activeProjectId.set(payload.active_id ?? null)
@@ -503,7 +438,7 @@ export function updateProjectTreeForOwner(
     return false
   }
 
-  const treeConn = (projectTreeConnectionId ?? '').trim() || null
+  const treeConn = (getProjectTreeConnectionId() ?? '').trim() || null
   const ownerConn = (owner.connectionId ?? '').trim() || null
 
   if ((treeConn === 'local' ? null : treeConn) !== (ownerConn === 'local' ? null : ownerConn)) {
@@ -540,11 +475,12 @@ function tagProjectSessionConnection(project: SidebarProjectTree, owner: Project
 function applyProjectTreePayload(
   res: ProjectTreePayload,
   owner: ProjectRowOwner,
+  source: ProjectTreeSource,
   refreshStartedAt?: number,
   scopeProfile?: string
 ): void {
   const scoped = new Set(res.scoped_session_ids ?? [])
-  projectTreeConnectionId = owner.connectionId
+  projectTreeSource = source
   // The tree refreshes on every sessions.changed and window focus, and most of
   // those answers are unchanged. Keep unchanged nodes by reference so the
   // entered project doesn't refetch and rebuild on a no-op (#77591).
@@ -582,12 +518,17 @@ function applyProjectTreePayload(
 }
 
 async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<void> {
+  // The roster can expand to All while the single-owner route is opening.
+  // An obsolete read must not supersede the newer aggregate request.
+  if (!stillOnProjectsContext(context)) {
+    return
+  }
+
   const generation = ++projectTreeRefreshGeneration
   const { gateway, profile } = context
+  const source = captureProjectTreeSource()
 
-  if (activeGateway() === gateway) {
-    $projectTreeLoading.set(true)
-  }
+  $projectTreeLoading.set(true)
 
   try {
     const paged = await gatewaySupportsProjectSessionsPaging(gateway)
@@ -611,7 +552,7 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
       // socket without a response even though the gateway remains healthy.
       // Retry once only while this exact gateway/profile is still foreground;
       // missing-method and other authoritative failures stay visible as-is.
-      if (!isRetryableProjectTreeReadError(error) || !stillOnProjectsContext(context)) {
+      if (!isRetryableProjectTreeReadError(error) || !source.current() || !stillOnProjectsContext(context)) {
         throw error
       }
 
@@ -619,18 +560,19 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
       res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
     }
 
-    if (generation !== projectTreeRefreshGeneration || !stillOnProjectsContext(context)) {
+    if (generation !== projectTreeRefreshGeneration || !source.current() || !stillOnProjectsContext(context)) {
       return
     }
 
-    applyProjectTreePayload(res, context, fetchStartedAt, profile)
+    applyProjectTreePayload(res, context, source, fetchStartedAt, profile)
     markProjectsRpcSuccess()
   } catch (err) {
-    if (generation === projectTreeRefreshGeneration && stillOnProjectsContext(context)) {
+    if (generation === projectTreeRefreshGeneration && source.current() && stillOnProjectsContext(context)) {
       markProjectsRpcFailure(err)
     }
   } finally {
-    if (generation === projectTreeRefreshGeneration && activeGateway() === gateway) {
+    // Only a newer read owns this flag. A gateway switch alone may never start one.
+    if (generation === projectTreeRefreshGeneration) {
       $projectTreeLoading.set(false)
     }
   }
@@ -659,6 +601,7 @@ export async function refreshProjectTree(): Promise<void> {
 // us to hold a backend open per profile just to draw lanes.
 async function refreshProjectTreeAcrossProfiles(): Promise<void> {
   const owner = projectRowOwner()
+  const source = captureProjectTreeSource()
   const generation = ++projectTreeRefreshGeneration
   $projectTreeLoading.set(true)
 
@@ -673,16 +616,19 @@ async function refreshProjectTreeAcrossProfiles(): Promise<void> {
     // scope; the newer refresh owns the tree.
     if (
       generation !== projectTreeRefreshGeneration ||
+      !source.current() ||
       !viewingAllProfiles() ||
       activeGatewayConnectionId() !== owner.connectionId
     ) {
       return
     }
 
-    applyProjectTreePayload(res, owner, fetchStartedAt, 'all')
+    applyProjectTreePayload(res, owner, source, fetchStartedAt, 'all')
     markProjectsRpcSuccess()
   } catch (err) {
-    markProjectsRpcFailure(err)
+    if (generation === projectTreeRefreshGeneration && source.current()) {
+      markProjectsRpcFailure(err)
+    }
   } finally {
     if (generation === projectTreeRefreshGeneration) {
       $projectTreeLoading.set(false)
@@ -1287,18 +1233,26 @@ interface ProjectsSnapshot {
   projects: ProjectInfo[]
   tree: SidebarProjectTree[]
   active: null | string
-  connectionId: null | string
+  source: ProjectTreeSource
 }
 
-const snapshotProjects = (): ProjectsSnapshot => ({
-  projects: $projects.get(),
-  tree: $projectTree.get(),
-  active: $activeProjectId.get(),
-  connectionId: projectTreeConnectionId
-})
+function snapshotProjects(): ProjectsSnapshot {
+  prepareWorkspaceTree()
 
-const restoreProjects = ({ projects, tree, active, connectionId }: ProjectsSnapshot): void => {
-  projectTreeConnectionId = connectionId
+  return {
+    projects: $projects.get(),
+    tree: $projectTree.get(),
+    active: $activeProjectId.get(),
+    source: projectTreeSource ?? captureProjectTreeSource()
+  }
+}
+
+const restoreProjects = ({ projects, tree, active, source }: ProjectsSnapshot): void => {
+  if (!source.sameOwner() || (!source.current() && projectTreeSource?.current())) {
+    return
+  }
+
+  projectTreeSource = source
   $projects.set(projects)
   $projectTree.set(tree)
   $activeProjectId.set(active)
@@ -1407,7 +1361,9 @@ export async function createProject(input: CreateProjectInput): Promise<ProjectI
       $projects.set([...$projects.get(), created])
     }
 
+    prepareWorkspaceTree()
     if (!$projectTree.get().some(node => node.id === created.id)) {
+      projectTreeSource ??= captureProjectTreeSource()
       $projectTree.set([projectInfoToTreeNode(created), ...$projectTree.get()])
     }
 

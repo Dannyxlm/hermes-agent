@@ -4,12 +4,24 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-groups'
 import { hermesApi } from '@/hermes'
 import { $gateway, activeGateway, activeGatewayConnectionId, isActivePrimary } from '@/store/gateway'
+import { $gatewayReadyAt } from '@/store/live-sync'
 import { $activeGatewayProfile, $profiles, setShowAllProfiles } from '@/store/profile'
 import { $sessions } from '@/store/session'
 import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { deferred } from '@/test/deferred'
 
-import { $projectTree, fetchProjectSessions, refreshProjectTree } from './projects'
+import {
+  $activeProjectId,
+  $projectsRpcAvailable,
+  $projectTree,
+  $projectTreeLoading,
+  createProject,
+  fetchProjectSessions,
+  prepareWorkspaceTree,
+  projectNameForCwd,
+  refreshProjectTree,
+  renameProject
+} from './projects'
 
 vi.mock('@/store/gateway', () => ({
   $gateway: atom(null),
@@ -83,6 +95,162 @@ beforeEach(() => {
 })
 
 describe('project session connection provenance', () => {
+  it('does not keep a previous profile workspace label while the picker is closed', async () => {
+    const request = connect(vi.fn().mockResolvedValue({ projects: [treeProject()] }))
+    await refreshProjectTree()
+    expect(projectNameForCwd('/project')).toBe('Project')
+    $activeGatewayProfile.set('coder')
+    expect(projectNameForCwd('/project')).toBeNull()
+    expect($projectTree.get()).toEqual([])
+    expect(request).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the All result when the roster expands during a single-owner lookup', async () => {
+    const gate = deferred<unknown>()
+    const roster = $profiles.get()
+    $profiles.set(roster.slice(0, 1))
+    setShowAllProfiles(true)
+    const request = connect(vi.fn().mockResolvedValue({ projects: [treeProject()] }))
+    vi.mocked(hermesApi).mockImplementationOnce(() => gate.promise as never)
+    const earlier = refreshProjectTree()
+    $profiles.set(roster)
+    const latest = refreshProjectTree()
+    await earlier
+    gate.resolve({ projects: [{ ...treeProject(), label: 'Live' }] })
+    await latest
+    expect($projectTree.get()[0]?.label).toBe('Live')
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it.each(['profile', 'gateway', 'scope'])('never reuses picker rows across a %s change', async change => {
+    connect(vi.fn().mockResolvedValue({ projects: [treeProject()] }))
+    await refreshProjectTree()
+    prepareWorkspaceTree()
+    expect($projectTree.get()).toHaveLength(1)
+
+    if (change === 'profile') {
+      $activeGatewayProfile.set('coder')
+    } else if (change === 'gateway') {
+      selectConnection('second')
+    } else {
+      setShowAllProfiles(true)
+    }
+
+    prepareWorkspaceTree()
+    expect($projectTree.get()).toEqual([])
+  })
+
+  it('keeps cached options visible but revalidates after gateway.ready on the same connection', async () => {
+    connect(vi.fn().mockResolvedValue({ projects: [treeProject()] }))
+    await refreshProjectTree()
+    const rows = $projectTree.get()
+    expect(prepareWorkspaceTree()).toBe(true)
+    $gatewayReadyAt.set(($gatewayReadyAt.get() ?? 0) + 1)
+    expect(prepareWorkspaceTree()).toBe(false)
+    expect($projectTree.get()).toBe(rows)
+    await refreshProjectTree()
+    expect(prepareWorkspaceTree()).toBe(true)
+  })
+
+  it.each(['rpc', 'all-profiles'])('drops an old %s response after a same-address reconnect', async route => {
+    const late = deferred<unknown>()
+    const started = deferred()
+    const request = vi.fn().mockImplementation(() => {
+      started.resolve()
+
+      return late.promise
+    })
+    connect(request)
+    vi.mocked(hermesApi).mockImplementation(request as never)
+    setShowAllProfiles(route === 'all-profiles')
+    const existing = [{ ...treeProject(), label: 'Current' }]
+    $projectTree.set(existing)
+    $activeProjectId.set('current')
+    $projectsRpcAvailable.set(null)
+    const read = refreshProjectTree()
+    await started.promise
+    $gatewayReadyAt.set(($gatewayReadyAt.get() ?? 0) + 1)
+    late.resolve({ active_id: 'stale', projects: [treeProject()] })
+    await read
+    expect($projectTree.get()).toBe(existing)
+    expect($activeProjectId.get()).toBe('current')
+    expect($projectsRpcAvailable.get()).toBeNull()
+  })
+
+  it('tags a newly created row before reconciliation on an empty tree', async () => {
+    const project = { id: 'new', name: 'New', folders: [], primary_path: '/new' }
+    const late = deferred<unknown>()
+    connect(vi.fn().mockImplementation(method => (method === 'projects.create' ? { project } : late.promise)))
+    await createProject({ name: project.name })
+    expect($projectTree.get()[0].id).toBe(project.id)
+    $activeGatewayProfile.set('coder')
+    expect(prepareWorkspaceTree()).toBe(false)
+    expect($projectTree.get()).toEqual([])
+    late.resolve({ projects: [] })
+  })
+
+  it.each([true, false])('restores only the matching tree after a failed edit (switch %s)', async switched => {
+    const started = deferred()
+    const edit = deferred()
+    connect(
+      vi.fn().mockImplementation(method => {
+        if (method === 'projects.update') {
+          started.resolve()
+
+          return edit.promise
+        }
+
+        return { projects: [{ ...treeProject(), label: $activeGatewayProfile.get() }] }
+      })
+    )
+    await refreshProjectTree()
+    const failure = expect(renameProject('project', 'temporary')).rejects.toThrow('offline')
+    await started.promise
+    expect($projectTree.get()[0].label).toBe('temporary')
+
+    if (switched) {
+      $activeGatewayProfile.set('coder')
+      await refreshProjectTree()
+    }
+
+    edit.reject(new Error('offline'))
+    await failure
+    expect(prepareWorkspaceTree()).toBe(true)
+    expect($projectTree.get()[0].label).toBe(switched ? 'coder' : 'default')
+  })
+
+  it.each([false, true])('releases only the retired gateway read (replacement read %s)', async refresh => {
+    const start = async () => {
+      const result = deferred<unknown>()
+      const started = deferred()
+      connect(
+        vi.fn(() => {
+          started.resolve()
+
+          return result.promise
+        })
+      )
+      const read = refreshProjectTree()
+      await started.promise
+      expect($projectTreeLoading.get()).toBe(true)
+
+      return () => {
+        result.resolve({ projects: [] })
+
+        return read
+      }
+    }
+
+    const finishOld = await start()
+    selectConnection('local')
+    connect()
+    const finishNew = refresh ? await start() : undefined
+    await finishOld()
+    expect($projectTreeLoading.get()).toBe(refresh)
+    await finishNew?.()
+    expect($projectTreeLoading.get()).toBe(false)
+  })
+
   it('tags tree-only overview and hydrated rows across Home → local → Home', async () => {
     for (const connectionId of ['home', 'local', 'home']) {
       const project = treeProject()

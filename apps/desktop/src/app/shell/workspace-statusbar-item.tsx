@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useCallback, useMemo } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 
 import { useChangeWorkspaceItem } from '@/app/shell/hooks/use-change-workspace'
 import type { StatusbarItem, StatusbarMenuItem } from '@/app/shell/statusbar-controls'
@@ -15,12 +15,10 @@ import {
   projectIdForCwd,
   projectNameForCwd,
   projectRootCwd,
-  refreshProjectTree,
   requestStartHomeSession,
-  scanAndRecordRepos,
   setActiveProject
 } from '@/store/projects'
-import { $gatewayState } from '@/store/session'
+import { useWorkspaceProjects, warmWorkspaceProjects } from '@/store/workspace-projects'
 
 const MAX_PICKABLE_PROJECTS = 8
 
@@ -94,11 +92,14 @@ export function useWorkspaceStatusbarItem({
     [projectTree]
   )
 
-  const handleMenuOpenChange = useCallback((open: boolean) => {
-    if (open && $gatewayState.get() === 'open' && $projectTree.get().length === 0) {
-      void refreshProjectTree().finally(() => void scanAndRecordRepos())
+  const [open, setOpen] = useState(false)
+  useWorkspaceProjects(open && canChangeWorkspace)
+
+  const warm = useCallback(() => {
+    if (canChangeWorkspace) {
+      warmWorkspaceProjects()
     }
-  }, [])
+  }, [canChangeWorkspace])
 
   return useMemo<StatusbarItem>(() => {
     const homeItem: StatusbarMenuItem = {
@@ -174,7 +175,8 @@ export function useWorkspaceStatusbarItem({
       // Prefer the named project; fall back to the cwd leaf, or Home when folderless.
       label: isHome ? homeLabel : projectName || pathLeaf(currentCwd),
       menuItems: [homeItem, ...projectItems, ...markSectionStart(pathActions)],
-      onMenuOpenChange: handleMenuOpenChange,
+      onMenuIntent: warm,
+      onMenuOpenChange: setOpen,
       title: isHome ? homeLabel : displayPath(currentCwd),
       toggleLabel: copy.toggleWorkspace,
       variant: 'menu'
@@ -191,7 +193,7 @@ export function useWorkspaceStatusbarItem({
     fileMenu.revealFileManager,
     fileMenu.revealInSidebar,
     focusedWorkspaceRemote,
-    handleMenuOpenChange,
+    warm,
     homeLabel,
     isHome,
     offerLocalReveal,

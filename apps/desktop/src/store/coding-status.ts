@@ -8,12 +8,17 @@ import {
   $projectTree,
   $worktreeDialog,
   $worktreeRefreshToken,
+  captureProjectTreeSource,
+  prepareWorkspaceTree,
   projectRootCwd,
+  refreshProjectTree,
+  scanAndRecordRepos,
   type WorktreeDialogState
 } from './projects'
 import {
   $busy,
   $currentCwd,
+  $gatewayState,
   $selectedStoredSessionId,
   $workspaceCwdOwner,
   workspaceCwdBelongsToSelectedSession
@@ -568,21 +573,50 @@ export function _resetCodingStatusForTests(): void {
 export async function resolveWorktreeRepoPath(): Promise<string> {
   const runtimeId = $focusedRuntimeId.get()
   const scope = $projectScope.get()
+  const selected = $selectedStoredSessionId.get()
+  const dialog = $worktreeDialog.get()
+  const source = captureProjectTreeSource()
+  const focusedPath = () => (runtimeId ? ($sessionStates.get()[runtimeId]?.cwd ?? '').trim() : '')
+  const cwd = focusedPath()
+  const current = () =>
+    source.current() &&
+    $projectScope.get() === scope &&
+    $worktreeDialog.get() === dialog &&
+    $focusedRuntimeId.get() === runtimeId &&
+    $selectedStoredSessionId.get() === selected &&
+    focusedPath() === cwd
 
-  const candidates = [
-    runtimeId ? ($sessionStates.get()[runtimeId]?.cwd ?? '') : '',
-    scope === ALL_PROJECTS ? '' : projectRootCwd($projectTree.get().find(node => node.id === scope))
-  ]
+  if (cwd && (await isGitRepoPath(cwd))) {
+    return current() ? cwd : ''
+  }
 
-  for (const candidate of candidates) {
-    const path = candidate.trim()
+  if (scope === ALL_PROJECTS || !current()) {
+    return ''
+  }
 
-    if (path && (await isGitRepoPath(path))) {
-      return path
+  // The keyboard shortcut runs before the dialog mounts. A remembered project
+  // can be the only target in a detached chat with a cold workspace tree.
+  const project = () => $projectTree.get().find(node => node.id === scope)
+
+  if (!prepareWorkspaceTree() || !project()) {
+    if ($gatewayState.get() !== 'open') {
+      return ''
+    }
+
+    await refreshProjectTree()
+
+    if (current() && source.profile && !project()) {
+      await scanAndRecordRepos()
     }
   }
 
-  return ''
+  const path = current() && prepareWorkspaceTree() ? projectRootCwd(project()) : ''
+
+  if (!path || !(await isGitRepoPath(path))) {
+    return ''
+  }
+
+  return current() && projectRootCwd(project()) === path ? path : ''
 }
 
 export async function openWorktreeDialog(
