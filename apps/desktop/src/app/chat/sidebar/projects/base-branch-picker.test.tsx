@@ -2,7 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesGitBaseBranch } from '@/global'
+import * as projects from '@/store/projects'
 import { $worktreeDialog } from '@/store/projects'
+import { $gatewayState } from '@/store/session'
 
 import { BaseBranchPicker } from './base-branch-picker'
 import { WorktreeDialog } from './worktree-dialog'
@@ -98,6 +100,26 @@ describe('BaseBranchPicker loading', () => {
 })
 
 describe('WorktreeDialog base branch', () => {
+  it('discovers repos on an actual worktree open with a cached tree', async () => {
+    const scan = vi.spyOn(projects, 'scanAndRecordRepos').mockResolvedValue()
+    const state = $gatewayState.get()
+    const tree = projects.$projectTree.get()
+    try {
+      installGit({ baseBranchList: listing(() => [MAIN]) })
+      $gatewayState.set('open')
+      projects.$projectTree.set([{ id: 'one', label: 'One', path: '/repo', repos: [], sessionCount: 0 }])
+      render(<WorktreeDialog />)
+      expect(scan).not.toHaveBeenCalled()
+      $worktreeDialog.set({ repoPath: '/repo' })
+      await waitFor(() => expect(scan).toHaveBeenCalledOnce())
+    } finally {
+      cleanup()
+      projects.$projectTree.set(tree)
+      $gatewayState.set(state)
+      scan.mockRestore()
+    }
+  })
+
   it('cuts the worktree from the base the caller chose', async () => {
     const baseBranchList = listing(() => [MAIN, FEAT])
     const worktreeAdd = worktreeAddSpy()

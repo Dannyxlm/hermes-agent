@@ -39,6 +39,7 @@ import {
   startWorkInRepo,
   switchBranchInRepo
 } from '@/store/projects'
+import { useWorkspaceProjects } from '@/store/workspace-projects'
 
 import { BaseBranchPicker } from './base-branch-picker'
 
@@ -79,6 +80,7 @@ export function WorktreeDialog() {
   const p = t.sidebar.projects
   const state = useStore($worktreeDialog)
   const open = state !== null
+  useWorkspaceProjects(open)
   const projectTree = useStore($projectTree)
 
   const [name, setName] = useState('')

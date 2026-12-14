@@ -339,7 +339,8 @@ def test_full_mode_is_fresh_and_preserves_blobs(stores):
         assert json.loads(row["model_config"])["note"] == "full"
 
 
-def test_storage_state_and_error_recovery(route, stores, monkeypatch):
+@pytest.mark.parametrize("elapsed", [0, 9])
+def test_storage_state_and_error_recovery(route, stores, monkeypatch, elapsed):
     from hermes_cli.web_routers import profiles
     from persistence.sqlite._state.health import mark_storage_corrupt, reset_storage_state
 
@@ -357,6 +358,7 @@ def test_storage_state_and_error_recovery(route, stores, monkeypatch):
     profiles._sidebar_profile_cache_clear()
 
     def fail(*args, **kwargs):
+        stores.clock[0] += elapsed
         raise RuntimeError("temporary read failure")
 
     monkeypatch.setattr(profiles, "_open_session_db_at_path", fail)
@@ -477,8 +479,9 @@ def test_build_race_is_not_published_as_stable(route, stores, monkeypatch):
     assert result.content == _get(route, raw=True).content
 
 
+@pytest.mark.parametrize("elapsed", [0, 9])
 @pytest.mark.parametrize("mutate_waiting", [False, True])
-def test_single_flight_rechecks_after_waiting(route, stores, monkeypatch, mutate_waiting):
+def test_single_flight_rechecks_after_waiting(route, stores, monkeypatch, mutate_waiting, elapsed):
     from hermes_cli.web_routers import profiles
 
     entered = threading.Event()
@@ -512,6 +515,7 @@ def test_single_flight_rechecks_after_waiting(route, stores, monkeypatch, mutate
         second = pool.submit(_get, route)
         try:
             assert checked.wait(30)
+            stores.clock[0] += elapsed
             if mutate_waiting:
                 _sql(stores, "UPDATE sessions SET title='while waiting' WHERE id='first'")
         finally:
@@ -522,6 +526,57 @@ def test_single_flight_rechecks_after_waiting(route, stores, monkeypatch, mutate
     else:
         assert first_response.content == second_response.content
         assert len(hydrations) == 1
+
+
+@pytest.mark.parametrize("start,end", [(1190, 1200), (1200, 1199)])
+def test_slow_build_respects_activity_expiry_and_clock_rollback(route, stores, monkeypatch, start, end):
+    from hermes_cli.web_routers import profile_sessions_cache as cache
+
+    stores.clock[0] = start
+    encode = cache.session_json_response
+
+    def delayed(payload):
+        stores.clock[0] += 9
+        return encode(payload)
+
+    with monkeypatch.context() as m:
+        m.setattr(cache, "session_json_response", delayed)
+        first = _rows(route, _get(route))[0]
+    # The row was last active at 900. Its status must flip at 1200, even
+    # when the boundary falls inside the response's new quiet interval.
+    assert first["is_active"] is (start < 1200)
+    stores.clock[0] = end
+    assert _rows(route, _get(route))[0]["is_active"] is (end < 1200)
+
+
+@pytest.mark.parametrize("duration", [9, 29])
+def test_slow_build_does_not_refresh_immediately_or_delay_hard_expiry(route, stores, monkeypatch, duration):
+    from hermes_cli.web_routers import profile_sessions_cache as cache
+
+    encode = cache.session_json_response
+    builds = []
+
+    def delayed(payload):
+        builds.append(stores.clock[0])
+        if len(builds) == 1:
+            stores.clock[0] += duration
+        return encode(payload)
+
+    monkeypatch.setattr(cache, "session_json_response", delayed)
+    first = _get(route)
+    # Observe the refresh request synchronously without letting a worker replace the entry.
+    with patch.object(cache._ResponseBytesCache, "try_begin_revalidate", return_value=False) as refresh:
+        stores.clock[0] += 0.5
+        assert _get(route).content == first.content
+        refresh.assert_not_called()
+        if duration == 9:
+            stores.clock[0] = builds[0] + duration + 5
+            assert _get(route).content == first.content
+            refresh.assert_called_once()
+        assert len(builds) == 1
+        stores.clock[0] = builds[0] + 30
+        assert _get(route).content == first.content
+        assert len(builds) == 2
 
 
 @pytest.mark.parametrize("elapsed,builds", [(6, 1), (31, 2)])

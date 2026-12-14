@@ -174,9 +174,8 @@ class _ResponseBytesCache:
                 self.body_bytes -= len(self.entries.pop(dependencies).body)
                 return None, False
             self.entries.move_to_end(dependencies)
-            # A slow build can be past the fresh window on arrival. Callers
-            # already waiting for this generation can share its result until
-            # the hard deadline. Subsequent arrivals still revalidate.
+            # A queued caller may resume after the fresh window. It can still
+            # share the response it waited for until the hard deadline.
             joined = waiting_since is not None and waiting_since < entry.finished
             is_stale = now >= entry.fresh_until and not joined
         return entry.response(), is_stale
@@ -301,8 +300,11 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                     active_deadline = _active_deadline(result, listing)
                     fresh_ttl = max(0.0, _FRESH_TTL_SECONDS)
                     stale_ttl = max(fresh_ttl, _STALE_TTL_SECONDS) if fresh_ttl > 0 else 0.0
-                    fresh_until = min(started + fresh_ttl, active_deadline)
+                    # Give a validated result a quiet interval even when the scan
+                    # took longer than that interval. Git and filesystem changes
+                    # can escape the revision key, so never move the hard deadline.
                     stale_until = min(started + stale_ttl, active_deadline)
+                    fresh_until = min(time.time() + fresh_ttl, stale_until)
                     cache.put(dependencies, _WireResponse(
                         bytes(response.body), response.status_code, tuple(response.raw_headers),
                         started, fresh_until, stale_until, time.monotonic()))

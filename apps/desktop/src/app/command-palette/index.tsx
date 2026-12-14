@@ -83,11 +83,9 @@ import {
   goToProject,
   openFolderAsProject,
   projectRootCwd,
-  refreshProjectTree,
-  requestStartWorkSession,
-  scanAndRecordRepos
+  requestStartWorkSession
 } from '@/store/projects'
-import { $cronSessions, $gatewayState, $messagingSessions, $sessions } from '@/store/session'
+import { $cronSessions, $messagingSessions, $sessions } from '@/store/session'
 import { $unconfirmedPinWrites } from '@/store/session-pin-sync'
 import { $removedSessionIds } from '@/store/session-removal'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
@@ -95,6 +93,7 @@ import { usePortalShell } from '@/store/shell-variant'
 import { runGatewayRestart } from '@/store/system-actions'
 import { requestActiveUpdate } from '@/store/updates'
 import { canOpenNewWindow, openNewWindow } from '@/store/windows'
+import { useWorkspaceProjects } from '@/store/workspace-projects'
 import { luminance } from '@/themes/color'
 import { type ThemeMode, useTheme } from '@/themes/context'
 import { isUserTheme, resolveTheme } from '@/themes/user-themes'
@@ -684,17 +683,7 @@ function useModHeld(): boolean {
 /** Ensure Projects (including host-scanned repos) are loaded even when the
  *  sidebar is collapsed (narrow/tablet viewports) or ⌘K opens from another view. */
 export function useEnsurePaletteProjects(): void {
-  useEffect(() => {
-    if ($gatewayState.get() !== 'open') {
-      return
-    }
-
-    if ($projectTree.get().length === 0) {
-      void refreshProjectTree().finally(() => void scanAndRecordRepos())
-    } else {
-      void scanAndRecordRepos()
-    }
-  }, [])
+  useWorkspaceProjects(true)
 }
 
 /** The palette's live inputs that outlast a selecting row: the mode row reads the mode, and a

@@ -104,6 +104,7 @@ export interface StatusbarItem {
   // A render fn receives a `close()` to dismiss the popover from inside the content.
   menuContent?: ((close: () => void) => ReactNode) | ReactNode
   menuItems?: readonly StatusbarMenuItem[]
+  onMenuIntent?: () => void
   onMenuOpenChange?: (open: boolean) => void
   onSelect?: (modifiers: StatusbarSelectModifiers) => void
   /** Keybind action id — when set, the tooltip shows the label + keybind hint. */
@@ -409,7 +410,7 @@ export const StatusbarItemView = memo(function StatusbarItemView({
     // trigger Slots directly onto the same <button> instead (both asChild), the
     // way profile-switcher.tsx stacks Popover/ContextMenu/Tooltip triggers.
     const trigger = (
-      <DropdownMenuTrigger asChild {...openOnRelease}>
+      <DropdownMenuTrigger asChild onFocus={item.onMenuIntent} onPointerEnter={item.onMenuIntent} {...openOnRelease}>
         <button className={cn(STATUSBAR_ACTION_CLASS, item.className)} disabled={item.disabled} type="button">
           {content}
         </button>

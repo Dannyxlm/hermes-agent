@@ -35,12 +35,11 @@ import {
   projectIdForCwd,
   projectNameForCwd,
   projectRootCwd,
-  refreshProjectTree,
   requestStartHomeSession,
-  scanAndRecordRepos,
   setActiveProject
 } from '@/store/projects'
 import { $currentCwd, $gatewayState } from '@/store/session'
+import { useWorkspaceProjects, warmWorkspaceProjects } from '@/store/workspace-projects'
 
 const PILL = cn(
   'h-(--composer-control-size) min-w-0 shrink gap-1 rounded-md px-2 text-xs font-normal',
@@ -98,6 +97,7 @@ export function ComposerProjectPill({
   const globalCwd = useStore($currentCwd)
   const projects = useStore($projectTree)
   const [open, setOpen] = useState(false)
+  useWorkspaceProjects(open)
 
   useEffect(() => {
     if (disabled) {
@@ -119,12 +119,14 @@ export function ComposerProjectPill({
     .map(project => ({ cwd: projectRootCwd(project), project }))
     .filter(entry => Boolean(entry.cwd))
 
+  const warm = () => {
+    if (!disabled && onChangeCwd) {
+      warmWorkspaceProjects()
+    }
+  }
+
   const setMenuOpen = (next: boolean) => {
     setOpen(next)
-
-    if (next && projects.length === 0) {
-      void refreshProjectTree().finally(() => void scanAndRecordRepos())
-    }
 
     if (!next) {
       releaseTypingFocus()
@@ -157,6 +159,8 @@ export function ComposerProjectPill({
             className={PILL}
             data-testid="composer-project-pill"
             disabled={disabled}
+            onFocus={warm}
+            onPointerEnter={warm}
             type="button"
             variant="ghost"
           >

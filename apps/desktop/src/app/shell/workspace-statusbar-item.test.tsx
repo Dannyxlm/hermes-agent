@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -8,6 +8,7 @@ import { useWorkspaceStatusbarItem } from '@/app/shell/workspace-statusbar-item'
 import type * as DesktopFs from '@/lib/desktop-fs'
 import { $projectTree, $startWorkSessionRequest } from '@/store/projects'
 import { $gatewayState } from '@/store/session'
+import { deferred } from '@/test/deferred'
 
 const selectDesktopPaths = vi.hoisted(() => vi.fn<(options?: unknown) => Promise<string[]>>())
 const setActiveProject = vi.hoisted(() => vi.fn(async () => {}))
@@ -107,6 +108,38 @@ describe('useWorkspaceStatusbarItem', () => {
     $projectTree.set([])
     $startWorkSessionRequest.set(null)
     $gatewayState.set('closed')
+  })
+
+  it('discovers repos on a cached workspace open without refetching the tree first', async () => {
+    render(<WorkspaceBarHarness currentCwd="" portal />)
+    pressAndRelease(screen.getByRole('button', { name: 'Home' }))
+    expect(await screen.findByRole('menuitem', { name: 'Docs Site' })).toBeTruthy()
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+    expect(scanAndRecordRepos).toHaveBeenCalledOnce()
+  })
+
+  it.each(['hover', 'focus'])('warms only the project chip on %s and shares its keyboard open', async intent => {
+    const gate = deferred()
+    refreshProjectTree.mockImplementationOnce(async () => {
+      await gate.promise
+    })
+    $projectTree.set([])
+    render(<WorkspaceBarHarness currentCwd="" portal />)
+    const trigger = screen.getByRole('button', { name: 'Home' })
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+
+    if (intent === 'hover') {
+      fireEvent.pointerEnter(trigger, { pointerType: 'mouse' })
+    } else {
+      fireEvent.focus(trigger)
+    }
+
+    expect(refreshProjectTree).toHaveBeenCalledOnce()
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+    expect(await screen.findByRole('menuitem', { name: 'Home' })).toBeTruthy()
+    expect(refreshProjectTree).toHaveBeenCalledOnce()
+    await act(async () => gate.resolve())
+    expect(scanAndRecordRepos).toHaveBeenCalledOnce()
   })
 
   it.each([
