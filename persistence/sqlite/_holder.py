@@ -276,6 +276,7 @@ class StoreHolder:
     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
     # Accounting workers retire when idle so a bound-method target can't keep an abandoned holder alive.
     _TOKEN_WRITER_IDLE_SECONDS = 30.0
+    _TOKEN_READ_TIMEOUT_S = 5.0
     # Set by the backend on the holder that replaces one the shutdown sweep closed under a live handle.
     _reopen_notice = False
     # Set by the registry's ``close_all`` (gateway shutdown) on every holder it closes.
@@ -1565,6 +1566,8 @@ class StoreHolder:
         "api_call_count",
     )
     _TOKEN_DELTA_COST_FIELDS = ("estimated_cost_usd", "actual_cost_usd")
+    # These fields stay on individual usage_events, even for a coalesced delta.
+    _TOKEN_DELTA_EVENT_FIELDS = ("usage_timestamp", "turn_id", "usage_events")
     # ``prompt_cache_clock`` is keyed like a route field: deltas carrying different cache events
     # apply in order (the last write wins in the column) rather than merging.
     _TOKEN_DELTA_ROUTE_FIELDS = (
@@ -1604,8 +1607,13 @@ class StoreHolder:
         ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
         if not prefix:
             return []
+        # Heartbeat and loop polls run even on idle profiles. Match the key index
+        # first so SQLite needn't visit unrelated policy values. Keep LIKE's case
+        # folding and return matches in the original insertion order.
         rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\'", (_escape_like(prefix) + "%",),
+            "SELECT key, value FROM state_meta WHERE rowid IN ("
+            "SELECT rowid FROM state_meta WHERE key LIKE ? ESCAPE '\\') ORDER BY rowid",
+            (_escape_like(prefix) + "%",),
         )
         return [(row[0], row[1]) for row in rows]
 
@@ -1655,11 +1663,16 @@ class StoreHolder:
                 self._token_queue_cond.notify_all()
 
     def flush_token_counts(self, timeout: float = 5.0) -> bool:
-        """Block until every queued token delta has been applied. False on timeout (callers
-        then read totals stale by the queued deltas). Never raises."""
+        """Wait for a writer, or synchronously drain a dead writer's queue.
+        The timeout limits waiting for another writer, not applying a claimed batch.
+        False means timeout or retryable requeue. Never raises."""
         # Lock-free fast path: reads queue-then-busy (see ordering notes below).
         if not self._token_queue and not self._token_writer_busy:
             return True
+        return self._flush_pending_tokens(timeout) is True
+
+    def _flush_pending_tokens(self, timeout: float) -> bool | None:
+        """True if drained, False if the writer mutex forced a requeue, None if the wait expired."""
         batch = None
         with self._token_queue_cond:
             deadline = time.monotonic() + timeout
@@ -1676,7 +1689,7 @@ class StoreHolder:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return False
+                    return None
                 self._token_queue_cond.wait(remaining)
         if batch:
             return self._apply_claimed_batch(batch)
@@ -1685,17 +1698,30 @@ class StoreHolder:
     def flush_for_read(self) -> bool:
         """Read-side token barrier. On a thread running an asyncio loop it never waits: the writer can sit
         behind another connection's write lock, and a gateway handler reading a session there would freeze
-        every socket for up to the 5 s flush budget. That read sees totals stale by the queued deltas,
-        which the next read picks up; write barriers keep calling ``flush_token_counts`` and still wait."""
+        every socket for up to the 5 s wait budget. Totals can lag until the writer finishes.
+        If it died, the next enqueue, blocking barrier or close drains its leftovers.
+        Write barriers keep calling ``flush_token_counts`` and still wait."""
+        if not self._token_queue and not self._token_writer_busy:
+            return True
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return self.flush_token_counts()
-        return self.flush_token_counts(timeout=0.0)
+            started = time.monotonic()
+            result = self._flush_pending_tokens(self._TOKEN_READ_TIMEOUT_S)
+            self._read_budget.note_token_barrier(time.monotonic() - started, result)
+            return result is True
+        # Even a zero-timeout write barrier can claim a dead writer's leftovers
+        # and perform synchronous SQLite writes. Only a blocking caller may drain.
+        self._read_budget.note_token_deferred()
+        return False
 
     def _token_writer_loop(self) -> None:
         while True:
             with self._token_queue_cond:
+                # A blocking caller may already be draining a dead writer's batch.
+                # Its replacement must not overtake it or clear its busy flag.
+                while self._token_writer_busy:
+                    self._token_queue_cond.wait()
                 idle_deadline = time.monotonic() + self._TOKEN_WRITER_IDLE_SECONDS
                 while not self._token_queue and not self._token_writer_stop:
                     remaining = idle_deadline - time.monotonic()

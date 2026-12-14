@@ -15,7 +15,7 @@ from persistence.sqlite.conversation._store.messages import (
     _resume_lineage_ids, _row_to_message_dict,
 )
 from persistence.sqlite.conversation._store.messages_sql import (
-    _DISPLAY_ACTIVE_CLAUSE, DISPLAY_VISIBLE_SQL, _lineage_rows_sql,
+    _DEDUPE_COLUMNS, _DISPLAY_ACTIVE_CLAUSE, DISPLAY_VISIBLE_SQL, _lineage_rows_sql,
 )
 from persistence.sqlite.conversation._store.sql_common import _placeholders
 from persistence.sqlite.conversation._store.tool_preview import (
@@ -115,21 +115,13 @@ def _display_rows_sql(conn, session_id, *, users_only=False):
     ), display_rows AS (SELECT id AS row_id, sort_id FROM ranked WHERE preference = 1)"""
 
 
-# What the shared display dedupe reads of a row: never reasoning or other payload columns. ``api_content`` only
-# on a steer row, which is keyed on the words in that sidecar (#132165).
-_DEDUPE_COLUMNS = ("id, session_id, role, content, timestamp, tool_call_id, tool_calls, tool_name, display_kind, "
-                   "display_metadata, display_identity, display_order, active, compacted, message_uid, "
-                   "absorbed_message_uids, _compressed_summary, "
-                   f"CASE WHEN display_kind = '{STEER_DISPLAY_KIND}' THEN api_content END AS api_content")
-
-
 def _lineage_display_rows(db, lineage, *, users_only=False):
     """A rotated lineage's display rows, deduped exactly as the /messages lineage read dedupes them, each with
     its message's first durable row id (the cursor no compaction or rotation moves). Per-segment
     ``display_order`` is not comparable across segments, so the single-segment SQL cannot serve a lineage."""
     first_ids = {}
-    sql = _lineage_rows_sql(_DEDUPE_COLUMNS, lineage, _DISPLAY_ACTIVE_CLAUSE + (" AND role = 'user'" if users_only else ""))
-    rows = _dedupe_display_generations(db, _display_set(db, sql, lineage), drop_removed=True, first_ids=first_ids)
+    query = _lineage_rows_sql(_DEDUPE_COLUMNS, lineage, _DISPLAY_ACTIVE_CLAUSE + (" AND role = 'user'" if users_only else ""))
+    rows = _dedupe_display_generations(db, _display_set(db, query, lineage), drop_removed=True, first_ids=first_ids)
     return [(row, first_ids.get(row["id"], row["id"])) for row in rows]
 
 

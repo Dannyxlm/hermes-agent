@@ -18,7 +18,9 @@ from persistence.sqlite._holder import ReadHolder, StoreHolder
 from persistence.sqlite._schema_ddl import (
     _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
-from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders
+from persistence.sqlite.conversation._store.sql_common import (
+    _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _lineage_bindings, _placeholders,
+)
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import (
     display_copy_order_sql, later_tool_copy_ids, not_a_later_tool_copy_sql,
@@ -509,8 +511,8 @@ def _reaction_row_query(holder: StoreHolder, session_id: str, message_row_id: in
     compression lineage (active + compacted rows, with row ids) — so a row is "in this session" when
     its owner is any lineage segment, not only the tip, and a rewound row is not. Explicit ``/branch``
     copies keep their own rows (``_resume_lineage_ids``)."""
-    lineage = _resume_lineage_ids(holder, session_id)
-    return _DISPLAY_META_ROW_SQL.format(ids=_placeholders(lineage)), (message_row_id, *lineage)
+    marks, params = _lineage_bindings(_resume_lineage_ids(holder, session_id))
+    return _DISPLAY_META_ROW_SQL.format(ids=marks), (message_row_id, *params)
 
 
 def take_unseen_reactions(holder: StoreHolder, session_id: str, *, author: str = "user") -> list[dict[str, Any]]:
@@ -519,15 +521,15 @@ def take_unseen_reactions(holder: StoreHolder, session_id: str, *, author: str =
     Include compaction-archived history that remains visible, but exclude rewound/superseded rows."""
     if not session_id:
         return []
-    lineage = _resume_lineage_ids(holder, session_id)
+    marks, params = _lineage_bindings(_resume_lineage_ids(holder, session_id))
     def _do(conn):
         pending = []
         # Only reaction-bearing rows cross into Python: display_metadata also carries delivery /
         # attachment markers on most rows, and the lineage scan grows with the session's age.
         for row in conn.execute("SELECT id, role, content, display_metadata FROM messages "
-                f"WHERE session_id IN ({_placeholders(lineage)}){_DISPLAY_ACTIVE_CLAUSE} "
+                f"WHERE session_id IN ({marks}){_DISPLAY_ACTIVE_CLAUSE} "
                 f"AND {_sql_json_extract('display_metadata', '$.' + REACTIONS_METADATA_KEY)} IS NOT NULL "
-                "ORDER BY id", tuple(lineage)).fetchall():
+                "ORDER BY id", params).fetchall():
             meta = _decode_display_metadata(row["display_metadata"])
             reactions = meta.get(REACTIONS_METADATA_KEY) if meta else None
             if not isinstance(reactions, list):
@@ -1545,8 +1547,8 @@ def _fetch_conversation_rows(holder: StoreHolder, session_ids: list[str], active
     ignored) with the ``compacted`` column, plus the removed rows' identities for ``drop_removed``."""
     columns = (f"{'session_id, ' if with_session_id or with_compacted else ''}{'compacted, display_order, ' if with_compacted else ''}"
                f"{_CONVERSATION_ROW_COLUMNS}")
-    sql = _lineage_rows_sql(columns, session_ids, _DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause)
-    return _display_set(holder, sql, session_ids) if with_compacted else holder._read_all(sql, tuple(session_ids))
+    query = _lineage_rows_sql(columns, session_ids, _DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause)
+    return _display_set(holder, query, session_ids) if with_compacted else holder._read_all(*query)
 
 
 _REMOVED_IDENTITY_COLUMNS = (
@@ -1578,24 +1580,24 @@ def _with_removed_identities(holder: ReadHolder, rows, session_ids: list[str], c
     *conn*: read on the caller's transaction, else on a read of its own (*holder* is a store holder or a
     worker's compression view)."""
     def _read_removed(c):
-        sql = _lineage_rows_sql(_removed_identity_columns_for(holder, c), session_ids, " AND active = 0 AND compacted = 0")
-        return c.execute(sql, tuple(session_ids)).fetchall()
+        query = _lineage_rows_sql(_removed_identity_columns_for(holder, c), session_ids, " AND active = 0 AND compacted = 0")
+        return c.execute(*query).fetchall()
     if conn is not None:
         removed = _read_removed(conn)
     elif hasattr(holder, "_read_retrying_ioerr"):
         removed = _in_one_read(holder, _read_removed)
     else:
-        sql = _lineage_rows_sql(_REMOVED_IDENTITY_COLUMNS, session_ids, " AND active = 0 AND compacted = 0")
-        removed = holder._read_all(sql, tuple(session_ids))
+        query = _lineage_rows_sql(_REMOVED_IDENTITY_COLUMNS, session_ids, " AND active = 0 AND compacted = 0")
+        removed = holder._read_all(*query)
     return sorted([*rows, *removed], key=lambda row: row["id"]) if removed else list(rows)
 
 
-def _display_set(holder: StoreHolder, sql: str, session_ids: list[str]) -> list[Any]:
-    """*sql*'s rows (bound to *session_ids*) with the removed rows' identities, in ONE read transaction:
+def _display_set(holder: StoreHolder, query: tuple[str, tuple[str, ...]], session_ids: list[str]) -> list[Any]:
+    """*query*'s rows (bound to *session_ids*) with the removed rows' identities, in ONE read transaction:
     a compaction committing between the two reads marks a row removed after it was read live, so the
     removed read would hide the message while the live read never saw its new copy."""
     def read(conn):
-        return _with_removed_identities(holder, conn.execute(sql, tuple(session_ids)).fetchall(), session_ids, conn)
+        return _with_removed_identities(holder, conn.execute(*query).fetchall(), session_ids, conn)
     return _in_one_read(holder, read)
 
 
@@ -1633,10 +1635,10 @@ def conversation_revision(holder: StoreHolder, session_id: str, include_ancestor
     rewind, undo, compaction or rewrite moves it, so a payload derived from the transcript can be
     reused while it holds."""
     ids = _resume_lineage_ids(holder, session_id) if include_ancestors else [session_id]
-    marks = _placeholders(ids)
+    marks, params = _lineage_bindings(ids)
     row = holder._read_one(
         f"SELECT COUNT(*), COALESCE(MAX(id), 0), (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions"
-        f" WHERE id IN ({marks})) FROM messages WHERE session_id IN ({marks}) AND active = 1", (*ids, *ids))
+        f" WHERE id IN ({marks})) FROM messages WHERE session_id IN ({marks}) AND active = 1", (*params, *params))
     if row is None:
         return (tuple(ids), 0, 0, 0)
     return (tuple(ids), int(row[0]), int(row[1]), int(row[2]))
@@ -1805,28 +1807,14 @@ def _resume_lineage_ids(holder: ReadHolder, session_id: str) -> list[str]:
     The raw parent walker ``_session_lineage_root_to_tip`` is intentionally NOT used here: it crosses
     fork/reset boundaries and misclassifies API forks (parent ended ``branched``, no marker) as
     compression lineages. Shared with the resume guard so it counts exactly what a resume loads."""
-    from persistence.sqlite.conversation._store.compression import _is_compression_child_row
+    from persistence.sqlite.conversation._store.compression import resume_chain_on_conn, verified_resume_chain
     from persistence.sqlite.conversation._store.sessions import get_session
     if not session_id:
         return [session_id]
-    session = get_session(holder, session_id)
-    if not session or _is_explicit_fork_child_row(holder, session):
-        return [session_id]
-    # _is_compression_child_row is the per-hop gate: the child must not be an explicit
-    # branch/delegate/tool child AND its parent must have ended 'compression'.
-    chain = [session_id]
-    current = session
-    seen = {session_id}
-    while len(chain) < 100:  # defensive bound, same as _session_lineage_root_to_tip
-        if not _is_compression_child_row(holder, current):
-            break
-        parent = get_session(holder, current["parent_session_id"])
-        if not parent or parent["id"] in seen:
-            break
-        seen.add(parent["id"])
-        chain.append(parent["id"])
-        current = parent
-    return list(reversed(chain))
+    if isinstance(holder, StoreHolder) and holder.read_only:
+        return list(_in_one_read(holder, lambda conn: resume_chain_on_conn(holder, conn, session_id)))
+    return list(verified_resume_chain(holder, session_id, get_session(holder, session_id),
+                                      lambda sid: get_session(holder, sid)))
 
 
 def _resume_count_scope(holder: StoreHolder, session_id: str, tip_only: bool) -> tuple[list[str], str]:
@@ -1846,9 +1834,10 @@ def assert_resume_safe(holder: StoreHolder, session_id: str, max_messages: int, 
     if max_messages == 0:
         return 0
     session_ids, active_clause = _resume_count_scope(holder, session_id, tip_only)
+    marks, params = _lineage_bindings(session_ids)
     count_row = holder._read_one("SELECT COUNT(*) FROM ("
-        f"SELECT 1 FROM messages WHERE session_id IN ({_placeholders(session_ids)}) "
-        f"AND {active_clause} LIMIT ?)", (*session_ids, max_messages + 1))
+        f"SELECT 1 FROM messages WHERE session_id IN ({marks}) "
+        f"AND {active_clause} LIMIT ?)", (*params, max_messages + 1))
     message_count = int(count_row[0]) if count_row is not None else 0
     if message_count > max_messages:
         raise SessionResumeTooLargeError(

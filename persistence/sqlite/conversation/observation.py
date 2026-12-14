@@ -2,15 +2,56 @@
 
 from __future__ import annotations
 
+import sqlite3
 from contextlib import contextmanager
 
 from persistence.conversation.observation import Observation
 
 from .._session_changes import SESSION_SIGNATURE_FIELDS, changed_ids, journal_available, journal_window
-from ._store.compression import _CHAIN_STEP_SQL
-from ._store.sessions import _delegate_from_json, _expand_compression_lineage_ids
+from ._store.compression import _CHAIN_CAP, _CHAIN_STEP_SQL, _CONTINUATION_WHERE_SQL, _SUBAGENT_CHILD_CLAUSE
+from ._store.sessions import _delegate_from_json
 from ._store.sql_common import _id_chunks, _placeholders
 from ._store.terminal import RESULT_PREFIX, load_result
+
+
+# Resolve even a stale continuation sibling from the conversation root, in a single read snapshot.
+# Seed the requested id itself so a not-yet-recorded session remains its own singleton. One extra
+# segment detects overflow (including a cycle) rather than silently changing the wake record's key.
+# Each direction has one row per depth. SQLite's single MAX selects that unique row's id without a sort.
+_THREAD_ROOT_SQL = f"""
+    WITH RECURSIVE ancestors(id, depth) AS (
+        VALUES (?, 1)
+        UNION ALL
+        SELECT parent.id, a.depth + 1 FROM ancestors a
+        JOIN sessions child ON child.id = a.id
+        JOIN sessions parent ON parent.id = child.parent_session_id
+        WHERE {_CONTINUATION_WHERE_SQL}
+        LIMIT {_CHAIN_CAP + 1}
+    ), root(id) AS (
+        SELECT id FROM (SELECT id, MAX(depth) AS deepest FROM ancestors)
+        WHERE deepest <= {_CHAIN_CAP}
+    )"""
+
+_THREAD_FAMILY_SQL = _THREAD_ROOT_SQL + f""", family(id) AS (
+        SELECT id FROM root
+        UNION ALL
+        SELECT child.id FROM family f
+        JOIN sessions parent ON parent.id = f.id
+        JOIN sessions child ON child.parent_session_id = parent.id
+        WHERE {_CONTINUATION_WHERE_SQL}
+        LIMIT {_CHAIN_CAP + 1}
+    )
+    SELECT id FROM family"""
+
+_THREAD_TIP_SQL = _THREAD_ROOT_SQL + f""", path(id, depth) AS (
+        SELECT id, 1 FROM root
+        UNION ALL
+        SELECT ({_CHAIN_STEP_SQL.replace("parent.id = ?", "parent.id = walk.id")}), walk.depth + 1
+        FROM path walk WHERE walk.id IS NOT NULL
+        LIMIT {_CHAIN_CAP + 1}
+    )
+    SELECT id FROM (SELECT id, MAX(depth) AS deepest FROM path WHERE id IS NOT NULL)
+    WHERE deepest <= {_CHAIN_CAP}"""
 
 
 class SQLiteSessionFileReads:
@@ -43,28 +84,25 @@ class SQLiteSessionFileReads:
                 f"AND {_delegate_from_json()} IS NOT NULL", chunk))
         return found
 
-    def thread_lineage(self, session_id: str) -> frozenset:
-        """The session plus its compression continuations, in both directions (one conversation)."""
-        seen, frontier = {session_id}, [session_id]
-        for _ in range(32):
-            frontier = [sid for sid in _expand_compression_lineage_ids(self._conn, frontier) if sid not in seen]
-            if not frontier:
-                break
-            seen.update(frontier)
-        return frozenset(seen)
+    def _thread_rows(self, sql: str, session_id: str):
+        try:
+            rows = self._conn.execute(sql, (session_id,)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such column" not in str(exc) or "created_source" not in str(exc):
+                raise
+            # Read-only profiles from before created_source still have the explicit delegate marker.
+            rows = self._conn.execute(sql.replace(_SUBAGENT_CHILD_CLAUSE, ""), (session_id,)).fetchall()
+        if not rows or len(rows) > _CHAIN_CAP:
+            raise RuntimeError("Compression lineage exceeds the safe depth limit")
+        return rows
 
+    def thread_lineage(self, session_id: str) -> frozenset:
+        """Include all compression aliases so a busy sibling also holds off a wake."""
+        return frozenset(row[0] for row in self._thread_rows(_THREAD_FAMILY_SQL, session_id))
 
     def thread_tip(self, session_id: str) -> str:
-        """The live end of a compression chain, walked forward with the store's own chain step
-        (``SessionDB.get_compression_tip`` semantics) on this connection."""
-        current, seen = session_id, {session_id}
-        for _ in range(64):
-            row = self._conn.execute(_CHAIN_STEP_SQL, (current,)).fetchone()
-            if row is None or not row[0] or row[0] in seen:
-                return current
-            current = row[0]
-            seen.add(current)
-        return current
+        """Deliver only to the tip selected by the store's normal compression step."""
+        return self._thread_rows(_THREAD_TIP_SQL, session_id)[0][0]
 
     def committed_result(self, admission_id: str) -> dict:
         saved = self._conn.execute("SELECT value FROM state_meta WHERE key=?",

@@ -142,6 +142,22 @@ def test_owns_session_reads_the_owner_stamp(backend, scope_a):
     assert store_a.sessions.owns_session(SessionId("own-missing")) is False
 
 
+def test_exact_history_owner_check_requires_every_segment(backend, scope_a, scope_b):
+    sessions = backend.open(scope_a).sessions
+    sessions.create(_new("root", profile_name="routed"))
+    sessions.create(_new("tip", profile_name="routed"))
+    sessions.create(_new("other", profile_name="elsewhere"))
+    backend.open(scope_b).sessions.create(_new("sibling", profile_name="routed"))
+    matches = sessions.session_ids_match_owner
+    assert matches(("root",), "routed")
+    assert matches(("root", "tip", "root"), "routed")
+    assert not matches(("root",), "elsewhere")
+    assert not matches(("root", "other"), "routed")
+    assert not matches(("root", "sibling"), "routed")
+    assert not matches(("root", "missing"), "routed")
+    assert not matches((), "routed")
+
+
 def test_is_kanban_owned_reads_the_resume_lineage(backend, scope_a):
     store_a = backend.open(scope_a)
     _chain(backend, scope_a, "kb-root", "kb-tip", source="kanban")

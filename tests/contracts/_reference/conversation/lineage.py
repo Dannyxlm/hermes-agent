@@ -23,7 +23,7 @@ from persistence.conversation.sessions import (
 from persistence.core.identity import MessageId
 
 from ..backend import InMemoryBackend, InMemoryStore, register_repository
-from .sessions import InMemorySessionRepository, blank_session_row, sync_lineage_markers
+from .sessions import _CHAIN_CAP, InMemorySessionRepository, blank_session_row, sync_lineage_markers
 from .sessions_listing import recency_key
 from .transcript_store import (
     RESET_END_REASONS,
@@ -47,7 +47,6 @@ _FORK_KINDS = (SessionLineageKind.BRANCH, SessionLineageKind.DELEGATE)
 _FORK_MARKERS = ("_branched_from", "_delegate_from", "_reset_from")
 # Raw parent walks stop after this many nodes; the forward compression walk after ``_CHAIN_CAP`` steps.
 _WALK_NODES = 100
-_CHAIN_CAP = 1000
 _RESUME_DESCENT_DEPTH = 32
 _ORPHAN_FINALIZE_AGE_SECONDS = 7 * 86400.0
 # created_source values that are no creation provenance.
@@ -186,7 +185,7 @@ class InMemoryLineageRepository:
                     parent = table[current]["parent_session_id"]
                     if not parent or self._chain_step(scope, table, parent) != current:
                         break
-                    if parent in chain or len(chain) >= 4096:
+                    if parent in chain or len(chain) >= _CHAIN_CAP:
                         chain.clear()
                         break
                     chain.add(parent)

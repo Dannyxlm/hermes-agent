@@ -1158,6 +1158,10 @@ class SessionRepository(Protocol):
         """True for a nonempty compression family whose stamped members all belong to this owner."""
         ...
 
+    def session_ids_match_owner(self, session_ids: Sequence[SessionId], owner: str) -> bool:
+        """True for a nonempty set of exact ids if all exist and each stamp is NULL or this owner."""
+        ...
+
     def owns_session(self, session_id: SessionId) -> bool:
         """Whether the row exists and its owner is unset or the scope's profile."""
         ...

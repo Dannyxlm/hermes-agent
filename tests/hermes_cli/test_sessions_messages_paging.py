@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -9,9 +10,11 @@ from tests.persistence_sqlite.core._fork_store import SessionDB
 from hermes_cli.web_routers import sessions
 
 
-@pytest.fixture
-def lineage(tmp_path):
-    with SessionDB(db_path=tmp_path / 'state.db') as db:
+@pytest.fixture(scope='module')
+def lineage_seed(tmp_path_factory):
+    """Create the same long, compressed history once. No test shares its writable store."""
+    path = tmp_path_factory.mktemp("lineage-seed") / 'state.db'
+    with SessionDB(db_path=path) as db:
         for sid, parent in [('root', None), ('middle', 'root'), ('tip', 'middle')]:
             db.create_session(sid, 'desktop', parent_session_id=parent)
         expected = []
@@ -26,7 +29,17 @@ def lineage(tmp_path):
         db.create_session('sibling', 'desktop', parent_session_id='root', model_config={'_branched_from': 'root'})
         db.append_message('sibling', 'assistant', 'must-not-leak')
         db._conn.execute("UPDATE sessions SET end_reason='compression', ended_at=1 WHERE id IN ('root', 'middle')")
-        yield db, expected
+    return path, expected
+
+
+@pytest.fixture
+def lineage(lineage_seed, tmp_path):
+    seed, expected = lineage_seed
+    path = tmp_path / 'state.db'
+    with closing(sqlite3.connect(seed)) as source, closing(sqlite3.connect(path)) as fresh:
+        source.backup(fresh)
+    with SessionDB(db_path=path) as db:
+        yield db, list(expected)
 
 
 @pytest.fixture

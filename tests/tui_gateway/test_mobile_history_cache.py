@@ -9,9 +9,13 @@ from tests.fixtures.storage_holder import holder_type
 from tests.persistence_sqlite.core._lent_store import lent_store
 from session_rules import turns
 from tests.hermes_cli import test_sessions_messages_paging
-from tests.hermes_cli.test_sessions_messages_paging import lineage, legacy_lineage
 from tests.persistence_sqlite.core._fork_store import SessionDB
 from tui_gateway import mobile_history_cache, server
+
+# Pytest resolves the imported fixtures' dependencies in this module too.
+legacy_lineage = test_sessions_messages_paging.legacy_lineage
+lineage = test_sessions_messages_paging.lineage
+lineage_seed = test_sessions_messages_paging.lineage_seed
 
 
 def _fixture_page(holder, *args):

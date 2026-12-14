@@ -37,21 +37,31 @@ from persistence.conversation.messages import TranscriptCursor
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.identity import _uid_list
 from persistence.sqlite.conversation._store.messages import _dedupe_display_generations, _with_removed_identities
-from persistence.sqlite.conversation._store.messages_sql import _lineage_rows_sql
-from persistence.sqlite.conversation._store.sql_common import _in_one_read, _placeholders
+from persistence.sqlite.conversation._store.messages_sql import _DEDUPE_COLUMNS, _lineage_rows_sql
+from persistence.sqlite.conversation._store.sql_common import _in_one_read, _lineage_bindings
 
 _SEGMENT_MAX_ID_SQL = "SELECT MAX(id) FROM messages WHERE session_id = ?"
 
 
-def _shared_stamps_sql(prefix: list[str]) -> str:
+def _prefix_max_id(conn, prefix: list[str]) -> int:
+    """One indexed MAX seek per segment, without a Python/SQLite round trip per ancestor."""
+    if len(prefix) < 3:
+        return max((conn.execute(_SEGMENT_MAX_ID_SQL, (sid,)).fetchone()[0] or 0 for sid in prefix), default=0)
+    return conn.execute(
+        "SELECT MAX(COALESCE((SELECT MAX(id) FROM messages WHERE session_id = segment.value), 0)) "
+        "FROM json_each(?) AS segment", (json.dumps(prefix),)
+    ).fetchone()[0]
+
+
+def _shared_stamps_sql(marks: str) -> str:
     return (f"SELECT DISTINCT timestamp FROM messages INDEXED BY idx_messages_session WHERE session_id IN "
-            f"({_placeholders(prefix)}) AND timestamp BETWEEN ? AND ?")
+            f"({marks}) AND timestamp BETWEEN ? AND ?")
 
 
-def _uid_holders_sql(prefix: list[str]) -> str:
+def _uid_holders_sql(marks: str) -> str:
     """Earlier-segment rows (any state) that may hold a suffix uid: its ``message_uid``, or any absorbed list
     (parsed in Python, as the dedupe parses it)."""
-    return (f"SELECT message_uid, absorbed_message_uids FROM messages WHERE session_id IN ({_placeholders(prefix)}) "
+    return (f"SELECT message_uid, absorbed_message_uids FROM messages WHERE session_id IN ({marks}) "
             "AND (message_uid IN (SELECT value FROM json_each(?)) OR absorbed_message_uids IS NOT NULL)")
 
 
@@ -60,7 +70,7 @@ def _row_uids(row) -> set[str]:
 
 
 def _read_suffix(holder: StoreHolder, session_ids: list[str], start: int, *, display: bool,
-                 active_clause: str) -> Optional[tuple[list[Any], int, set[Any], set[str]]]:
+                 active_clause: str, projection_conn=None) -> Optional[tuple[list[Any], int, set[Any], set[str]]]:
     """In one read: the rows of ``session_ids[start:]`` (with the removed rows' identities for a display
     read), the highest row id of the earlier segments, and which suffix timestamps and uids an earlier
     segment's row (any state) also has. None when a suffix timestamp is not a number (a legacy row): the
@@ -68,23 +78,25 @@ def _read_suffix(holder: StoreHolder, session_ids: list[str], start: int, *, dis
     suffix, prefix = session_ids[start:], session_ids[:start]
 
     def read(conn):
-        rows = conn.execute(_lineage_rows_sql("*", suffix, active_clause), tuple(suffix)).fetchall()
+        columns = _DEDUPE_COLUMNS if projection_conn is not None else "*"
+        rows = conn.execute(*_lineage_rows_sql(columns, suffix, active_clause)).fetchall()
         if display:
             rows = _with_removed_identities(holder, rows, suffix, conn)
         stamps = [row["timestamp"] for row in rows]
         if any(type(stamp) not in (int, float) for stamp in stamps):
             return None
-        prefix_max = max((conn.execute(_SEGMENT_MAX_ID_SQL, (sid,)).fetchone()[0] or 0 for sid in prefix), default=0)
+        prefix_max = _prefix_max_id(conn, prefix)
+        marks, params = _lineage_bindings(prefix)
         shared = {found[0] for found in conn.execute(
-            _shared_stamps_sql(prefix), (*prefix, min(stamps), max(stamps)))} if stamps else set()
+            _shared_stamps_sql(marks), (*params, min(stamps), max(stamps)))} if stamps else set()
         uids = set().union(*map(_row_uids, rows))
         shared_uids: set[str] = set()
         if uids:
-            for held in conn.execute(_uid_holders_sql(prefix), (*prefix, json.dumps(sorted(uids)))):
+            for held in conn.execute(_uid_holders_sql(marks), (*params, json.dumps(sorted(uids)))):
                 shared_uids |= _row_uids(held) & uids
         return rows, prefix_max, shared, shared_uids
 
-    return _in_one_read(holder, read)
+    return read(projection_conn) if projection_conn is not None else _in_one_read(holder, read)
 
 
 def _reach(rows: list[Any], prefix_max: int, shared: set[Any], shared_uids: set[str], members: dict) -> int:
@@ -144,6 +156,7 @@ def read_lineage_tail_page(
     offset: int,
     latest: bool,
     before_cursor: Optional[TranscriptCursor],
+    projection_conn=None,
 ) -> Optional[tuple[list[Any], dict[int, int], dict[int, int]]]:
     """``(selected, first_ids, sort_positions)`` of a latest page that has more rows before it, read from
     the newest segments (module docstring); None when only the whole-lineage read can answer it (an
@@ -154,7 +167,7 @@ def read_lineage_tail_page(
     take = 1
     while take < len(session_ids):
         snapshot = _read_suffix(holder, session_ids, len(session_ids) - take, display=display,
-                                active_clause=active_clause)
+                                active_clause=active_clause, projection_conn=projection_conn)
         if snapshot is None:
             return None
         rows, prefix_max, shared, shared_uids = snapshot

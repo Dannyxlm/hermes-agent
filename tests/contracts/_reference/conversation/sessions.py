@@ -15,7 +15,7 @@ import json
 import threading
 import time
 from datetime import UTC, datetime
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from persistence import (
     JsonValue,
@@ -74,6 +74,7 @@ _SEAM_FIELDS = ("system_prompt", "display_name", "origin", "transport_profile")
 _UNSET_CREATED = (None, "", "unknown", "local")
 # The display-metadata marker of a busy-queue accept row that never drained.
 _QUEUED_PROMPT_KEY = "_queued_prompt"
+_CHAIN_CAP = 4096
 
 
 def _now() -> datetime:
@@ -687,6 +688,11 @@ class InMemorySessionRepository(LaunchReservations, SessionTitlesConfigMixin, Se
                     queue.append(key)
         return True
 
+    def session_ids_match_owner(self, session_ids: Sequence[SessionId], owner: str) -> bool:
+        table = self._table(self._backend.scope)
+        return bool(session_ids) and all(
+            sid in table and table[sid].get("profile_name") in (None, owner) for sid in session_ids)
+
     def owns_session(self, session_id: SessionId) -> bool:
         scope = self._backend.scope
         row = self._table(scope).get(session_id)
@@ -711,10 +717,12 @@ class InMemorySessionRepository(LaunchReservations, SessionTitlesConfigMixin, Se
         if row is None or self._is_fork_child_row(row):
             return [session_id]
         chain = [session_id]
-        while len(chain) < 100 and not self._is_fork_child_row(row, include_reset=True):
+        while not self._is_fork_child_row(row, include_reset=True):
             parent = table.get(row["parent_session_id"]) if row["parent_session_id"] else None
             if parent is None or parent["end_reason"] != END_REASON_COMPRESSION or parent["session_id"] in chain:
                 break
+            if len(chain) >= _CHAIN_CAP:
+                raise RuntimeError("Compression lineage exceeds the safe depth limit")
             chain.append(parent["session_id"])
             row = parent
         return chain

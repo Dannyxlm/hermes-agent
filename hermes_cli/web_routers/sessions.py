@@ -23,7 +23,7 @@ from typing import Annotated, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from tui_gateway import git_probe
 
@@ -1121,16 +1121,13 @@ def _bound_local_target(store, sid: str, owner: str) -> Optional[str]:
     except (AuthorityRefusal, ValueError, KeyError, TypeError) as exc:
         _log.warning("invalid local-owner receipt for session %s: %s", sid, exc)
         raise HTTPException(status_code=503, detail="storage_unavailable") from exc
-    for segment in store.lineage.resume_lineage_ids(target):
-        row = store.sessions.get(segment)
-        if row is None or row.profile_name not in (None, owner):
-            raise HTTPException(status_code=404, detail=_NOT_FOUND)
+    if not store.sessions.session_ids_match_owner(store.lineage.resume_lineage_ids(target), owner):
+        raise HTTPException(status_code=404, detail=_NOT_FOUND)
     return target
 
 
 def _history_session_id(store, sid: str, owner: str) -> tuple[str, str]:
-    row = store.sessions.get(sid)
-    if row is None or row.profile_name not in (None, owner):
+    if not store.sessions.session_ids_match_owner((sid,), owner):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     target = _bound_local_target(store, sid, owner)
     if target is not None:
@@ -1147,13 +1144,8 @@ async def get_session_messages(
     display_only: bool = Query(False), source: Optional[str] = Query(None),
     tool_preview_chars: _ToolPreviewChars = None, before_cursor: Optional[str] = None,
     after_row_id: Optional[int] = None, have_cursor: Optional[str] = None,
-    return_cursor: bool = False):
-    from hermes_cli.web_routers.session_delta import (
-        RestHistoryProofUnavailable,
-        read_rest_messages_delta,
-        strip_mobile_display_fields,
-        validate_rest_delta_params,
-    )
+    return_cursor: bool = False, *, request: Request = None):
+    from hermes_cli.web_routers.session_delta import validate_rest_delta_params
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
     mobile_or_display = bool(display_only) or (isinstance(source, str) and source == "mobile")
@@ -1175,21 +1167,59 @@ async def get_session_messages(
     )
     if delta_error is not None:
         raise HTTPException(status_code=400, detail=delta_error)
+
+    # Keep the number of materialized pages bounded by the transcript pool.
+    # Requeueing after each stage retained whole pages behind newer DB reads.
+    http = request is not None
+
+    def render():
+        payload = _session_messages_payload(
+            session_id, profile, limit, offset, order, view, parsed_cursor,
+            mobile_or_display=mobile_or_display, effective_inline_images=effective_inline_images,
+            display_only=display_only, tool_preview_chars=tool_preview_chars,
+            delta_requested=delta_requested, after_row_id=after_row_id, have_cursor=have_cursor)
+        return _message_page_response(payload) if http else payload
+
+    return await _on_transcript_pool(render)
+
+
+def _message_page_response(payload: dict) -> JSONResponse:
+    """Wire rows already contain JSON values. Preserve FastAPI's reserved-key handling."""
+    try:
+        response = JSONResponse(payload)
+    except (TypeError, ValueError):
+        # Preserve normal encoding for extension values like dates and byte strings.
+        return JSONResponse(jsonable_encoder(payload))
+    # FastAPI strips keys starting with _sa even in nested metadata. Only run
+    # its recursive encoder when such a key might be present in the response.
+    return JSONResponse(jsonable_encoder(payload)) if b'"_sa' in response.body else response
+
+
+def _session_messages_payload(
+    session_id, profile, limit, offset, order, view, parsed_cursor, *,
+    mobile_or_display, effective_inline_images, display_only, tool_preview_chars,
+    delta_requested, after_row_id, have_cursor,
+):
+    """Read and project one page on the same worker, releasing the store before rendering."""
+    from hermes_cli.web_routers.session_delta import (
+        RestHistoryProofUnavailable,
+        read_rest_messages_delta,
+        strip_mobile_display_fields,
+    )
     if delta_requested:
         try:
-            delta_payload = await read_rest_messages_delta(
+            delta_payload = read_rest_messages_delta(
                 session_id=session_id,
                 profile=profile,
                 profile_home=_history_profile_home(profile),
                 serving_profile=_serving_profile(profile),
                 limit=limit,
-                include_compacted=include_compacted,
+                include_compacted=view is TranscriptView.DISPLAY,
                 after_row_id=after_row_id,
                 have_cursor=have_cursor,
                 with_db=_with_db,
                 resolve_session_id=_resolve_session_id,
                 history_session_id=_history_session_id,
-                on_transcript_pool=_on_transcript_pool,
             )
         except RestHistoryProofUnavailable:
             order = "latest"
@@ -1222,18 +1252,18 @@ async def get_session_messages(
         return sid, _limit, latest_page, [row.as_wire_row() for row in page.rows], page.has_more, page.next_cursor
 
     try:
-        result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
+        result = _with_db(profile, _read, read_only=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     sid, _limit, latest_page, messages, has_more, next_cursor = result
-    projected_messages = await _on_transcript_pool(
-        _project_for_display, messages, home=_history_profile_home(profile),
+    projected_messages = _project_for_display(
+        messages, home=_history_profile_home(profile),
         inline_images=effective_inline_images)
     if display_only:
         from hermes_cli.web_routers.session_display import project_display_rows
-        projected_messages = await _on_transcript_pool(project_display_rows, projected_messages)
+        projected_messages = project_display_rows(projected_messages)
         if not effective_inline_images:
             # Phone display decoders do not consume these storage/replay fields, nor the reasoning
             # copies while ``reasoning`` is readable (they fall back to them only when it is blank).
@@ -1263,8 +1293,7 @@ def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:
     # Durable jump addresses are exact ids, never title/prefix guesses. A NULL
     # legacy owner belongs to this profile's store, just like /messages pages.
     def owned(sid):
-        row = store.sessions.get(sid)
-        return row is not None and row.profile_name in (None, owner)
+        return store.sessions.session_ids_match_owner((sid,), owner)
 
     if not owned(session_id):
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
@@ -1435,9 +1464,14 @@ async def backfill_session_owner_profiles(body: SessionOwnerBackfill, request: R
         "POST /api/sessions/owner-backfill failed", 500, detail="Internal server error"):
         owner_store = _owner_store_for(request, body.profile)
         if owner_store is not None:
-            # A live gateway owns this store: it is the only writer (the offline maintenance lock
-            # would 409 every Desktop boot), so the idempotent stamp runs on its own connection.
-            stamped = await asyncio.to_thread(owner_store.sessions.backfill_session_owners, stamp=stamp)
+            # Recheck the live store on each reconnect. An import can add unstamped
+            # rows later. The conditional update remains on the owner's connection.
+            def stamp_pending():
+                if not owner_store.sessions.has_unowned_sessions():
+                    return 0
+                return owner_store.sessions.backfill_session_owners(stamp=stamp)
+
+            stamped = await asyncio.to_thread(stamp_pending)
         else:
             # Desktop repeats this migration on reconnect. A completed store needs no
             # writer reservation (and a standalone dashboard cannot reserve a live owner's).

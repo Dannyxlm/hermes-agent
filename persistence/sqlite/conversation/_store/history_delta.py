@@ -17,10 +17,10 @@ from persistence.conversation.messages import TranscriptCursor, TranscriptView
 from persistence.core.identity import MessageId, SessionId
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import _sql_json_extract
-from persistence.sqlite.conversation._store.compression import _session_turn_lease_key_on_conn
+from persistence.sqlite._state.common import LEGACY_QUEUE_RECEIPT_PREFIX
+from persistence.sqlite.conversation._store.compression import _session_turn_lease_key_on_conn, resume_chain_on_conn
 from persistence.sqlite.conversation._store.messages import (
     _decode_content,
-    _is_explicit_fork_child_row,
     _message_column_names,
     _row_to_message_dict,
 )
@@ -93,27 +93,6 @@ def _session_row_on_conn(conn, session_id: str) -> Optional[dict[str, Any]]:
     return dict(row) if row is not None else None
 
 
-def _resume_lineage_ids_on_conn(holder: StoreHolder, conn, session_id: str, session: dict[str, Any]) -> tuple[str, ...]:
-    """Same compression-lineage walk as ``_resume_lineage_ids`` directly on the caller's txn."""
-    if _is_explicit_fork_child_row(holder, session):
-        return (session_id,)
-    chain = [session_id]
-    current = session
-    seen = {session_id}
-    while len(chain) < 100:
-        parent_id = current.get("parent_session_id")
-        if not parent_id or _is_explicit_fork_child_row(holder, current, include_reset=True):
-            break
-        parent = _session_row_on_conn(conn, parent_id)
-        if not parent or parent.get("end_reason") != "compression" or parent["id"] in seen:
-            break
-        seen.add(parent["id"])
-        chain.append(parent["id"])
-        current = parent
-    chain.reverse()
-    return tuple(chain)
-
-
 def _table_names(conn) -> set[str]:
     return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
 
@@ -142,6 +121,22 @@ def _has_active_execution_state(holder: StoreHolder, conn, session_id: str, tabl
         ).fetchone() is not None:
             return True
     return False
+
+
+def _has_unsettled_local_receipt(conn, session_id: str) -> bool:
+    """A REST reader or warm resume without info still needs a quiet local queue."""
+    # Match the legacy reconciler's metadata identity, including unusual IDs.
+    # Do not reconcile or change receipts while proving an append.
+    pattern = LEGACY_QUEUE_RECEIPT_PREFIX + "*"
+    # Key-only probe also covers older metadata tables without a value column.
+    if conn.execute("SELECT 1 FROM state_meta WHERE key GLOB ? LIMIT 1", (pattern,)).fetchone() is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM state_meta WHERE key GLOB ? AND CASE WHEN json_valid(value) "
+        "THEN json_extract(value, '$.session_id') = ? AND json_extract(value, '$.status') IS NOT 'terminal' "
+        "ELSE 1 END LIMIT 1",
+        (pattern, session_id),
+    ).fetchone() is not None
 
 
 def _is_clean_appendable(
@@ -424,7 +419,7 @@ def read_history_delta_snapshot(
         session = _session_row_on_conn(conn, session_id)
         if session is None:
             return {"found": False}
-        lineage_ids = _resume_lineage_ids_on_conn(holder, conn, session_id, session)
+        lineage_ids = resume_chain_on_conn(holder, conn, session_id, session)
         msg_cols = set(_message_column_names(holder, conn))
         tables = _table_names(conn)
         clean = _is_clean_appendable(holder, conn, session_id, session, lineage_ids, msg_cols, tables, now)
@@ -447,7 +442,9 @@ def read_history_delta_snapshot(
                     have_cursor=have_cursor, max_delta_rows=max_delta_rows,
                     tip_row_id=tip_row_id, reply_candidates=reply_candidates, msg_cols=msg_cols,
                 )
-                if appended is not None:
+                if appended is not None and (
+                    "state_meta" not in tables or not _has_unsettled_local_receipt(conn, session_id)
+                ):
                     return appended
         return _read_baseline_result(
             holder, conn, session_id=session_id, profile_home=profile_home,

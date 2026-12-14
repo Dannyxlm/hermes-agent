@@ -39,4 +39,6 @@ def test_foreign_compression_segment_blocks_family_reads_but_a_branch_is_indepen
     assert not store.sessions.family_matches_owner("tip", "owner")
     store.holder()._write_sql("UPDATE sessions SET profile_name=NULL WHERE id='root'")
     assert store.sessions.family_matches_owner("tip", "owner")
+    assert store.sessions.session_ids_match_owner(("tip", "root"), "owner")
+    assert not store.sessions.session_ids_match_owner(("tip", "root", "branch"), "owner")
     assert store.sessions.has_unowned_sessions()

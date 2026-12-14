@@ -7,6 +7,7 @@ held the gateway's default executor for minutes. The latest page is now read fro
 segments only, and it must still be the page the whole-lineage read cuts.
 """
 
+import sqlite3
 from contextlib import contextmanager
 
 import pytest
@@ -14,9 +15,13 @@ import pytest
 from persistence.conversation.messages import TranscriptView
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.compression import publish_compression_child
-from persistence.sqlite.conversation._store import transcript_paging
-from persistence.sqlite.conversation._store.messages import append_messages_batch, deactivate_message
+from persistence.sqlite.conversation._store import lineage_tail, transcript_paging
+from persistence.sqlite.conversation._store.messages import (
+    append_messages_batch, assert_resume_safe, conversation_revision, deactivate_message,
+)
 from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.conversation._store.stored_reads import transcript_cursor_state
+from persistence.sqlite.conversation._store.tool_preview import get_display_message
 from persistence.sqlite.conversation._store.transcript_paging import get_messages_page
 
 SEGMENTS = 6
@@ -166,3 +171,86 @@ def test_a_latest_page_walk_is_the_whole_lineage_reads_walk(tmp_path, monkeypatc
         assert walked == _walk(db)
     finally:
         db.close()
+
+
+def test_deep_rotation_keeps_earlier_pages_and_cursor_under_the_legacy_bind_limit(tmp_path):
+    path = tmp_path / "long.db"
+    ids = [f"seg-{i}" for i in range(1101)]
+    ids[0], ids[99] = '旧 ページ "one" 🌍', "9223372036854775807"
+    first_id = 2**53 + 1
+
+    def seed(conn):
+        conn.executemany(
+            "INSERT INTO sessions(id, source, started_at, parent_session_id, end_reason) "
+            "VALUES (?, 'desktop', ?, ?, ?)",
+            [(sid, 1000.0 + i, ids[i - 1] if i else None, "compression" if i < len(ids) - 1 else None)
+             for i, sid in enumerate(ids)])
+        conn.execute("INSERT INTO messages(id, session_id, role, content, timestamp) VALUES (?, ?, 'user', ?, 1000.0)",
+                     (first_id, ids[0], ids[0]))
+
+    with StoreHolder(path) as db:
+        db._execute_write(seed)
+        for i in (99, 1100):
+            append_messages_batch(db, ids[i], [{"role": "user", "content": ids[i], "timestamp": 1000.0 + i}])
+
+    with StoreHolder(path, read_only=True) as reader:
+        reader._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        args = dict(view=TranscriptView.DISPLAY, latest=True, include_ancestors=True, limit=1)
+        _, more, cursor = get_messages_page(reader, ids[99], **args)
+        assert more and cursor
+        rows, more, _ = get_messages_page(reader, ids[-1], before_cursor=cursor, **args)
+        assert [(r["id"], r["content"]) for r in rows] == [(first_id, ids[0])] and not more
+        assert get_display_message(reader, ids[-1], rows[0]["id"])["content"] == ids[0]
+        assert assert_resume_safe(reader, ids[-1], 10) == 3
+        assert conversation_revision(reader, ids[-1], include_ancestors=True)[1] == 3
+        assert transcript_cursor_state(reader, ids[-1], rows[0]["id"], ids)[:2] == (2, 0)
+
+
+@pytest.mark.parametrize("preview", [None, 64])
+@pytest.mark.parametrize("latest", [False, True])
+def test_read_only_lineage_selects_before_loading_payloads_in_the_same_snapshot(tmp_path, monkeypatch, preview, latest):
+    """Payload read and dedupe must see one generation for both full lineage and suffix reads."""
+    path = tmp_path / "display.db"
+    writer = StoreHolder(path)
+    try:
+        create_session(writer, "parent", source="desktop")
+        append_messages_batch(writer, "parent", [
+            {"role": "user", "content": "first", "timestamp": 100.0},
+            {"role": "assistant", "content": "reply", "timestamp": 101.0},
+            {"role": "tool", "tool_name": "read_file", "content": "z" * 800, "timestamp": 102.0},
+        ])
+        publish_compression_child(writer, parent_session_id="parent", child_session_id="child", source="desktop",
+                                  messages=[{"role": "assistant", "content": "child", "timestamp": 103.0}],
+                                  require_compression_lease=False)
+        append_messages_batch(writer, "child", [
+            {"role": "assistant", "content": "reply", "timestamp": 104.0},
+            {"role": "tool", "tool_name": "read_file", "content": "y" * 800, "timestamp": 105.0},
+        ])
+        writer._write_rowcount("UPDATE messages SET reasoning = ?, api_content = ? WHERE content = 'reply'",
+                               ("full reasoning", "replay"))
+        args = dict(view=TranscriptView.DISPLAY, limit=2, offset=0 if latest else 1, latest=latest,
+                    include_ancestors=True, tool_preview_chars=preview)
+        expected = get_messages_page(writer, "child", **args)
+        assert expected[0][0]["reasoning"] == "full reasoning"
+        assert expected[0][0]["api_content"] == "replay"
+        assert bool(expected[0][1].get("content_truncated")) == (preview is not None)
+        seen = []
+        module = lineage_tail if latest else transcript_paging
+        dedupe = module._dedupe_display_generations
+
+        def change_payload(holder, rows, **kwargs):
+            seen.append(all("reasoning" not in row.keys() and row["api_content"] is None for row in rows))
+            writer._write_rowcount("UPDATE messages SET reasoning = ? WHERE content = 'reply'", ("changed",))
+            return dedupe(holder, rows, **kwargs)
+
+        reader = StoreHolder(path, read_only=True)
+        try:
+            monkeypatch.setattr(module, "_dedupe_display_generations", change_payload)
+            actual = get_messages_page(reader, "child", **args)
+            assert seen == [True]
+            assert actual == expected
+            assert reader._read_one("SELECT reasoning FROM messages WHERE content = 'reply'", ())[0] == "changed"
+        finally:
+            reader.close()
+    finally:
+        writer.close()

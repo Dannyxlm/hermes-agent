@@ -6,7 +6,7 @@ import logging
 import re
 import sqlite3
 from typing import Any
-from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _placeholders
+from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _lineage_bindings
 from persistence.sqlite._holder import StoreHolder
 
 
@@ -237,8 +237,9 @@ def is_kanban_owned_session(holder: StoreHolder, session_id: str) -> bool:
     lineage = _resume_lineage_ids(holder, session_id)
     if not lineage:
         return False
+    marks, params = _lineage_bindings(lineage)
     rows = holder._read_all(
-        f"SELECT 1 FROM sessions WHERE id IN ({_placeholders(lineage)}) "
+        f"SELECT 1 FROM sessions WHERE id IN ({marks}) "
         "AND (source = 'kanban' OR created_source = 'kanban') LIMIT 1",
-        tuple(lineage))
+        params)
     return bool(rows)

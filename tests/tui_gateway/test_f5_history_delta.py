@@ -8,18 +8,21 @@ import logging
 import re
 import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from hermes_cli import projects_db, sqlite_safe_read
+from hermes_cli.web_routers import session_delta
 from hermes_cli.web_routers import sessions as sessions_router
 from hermes_cli.web_routers.session_delta import MAX_DELTA_BYTES, MAX_DELTA_ROWS
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
-from tui_gateway import server
+from tui_gateway import owner_forward, server
 from tui_gateway.contracts.canonical_sessions import CanonicalResumeParams
 from tui_gateway.transport import bind_transport, reset_transport
 
@@ -83,10 +86,12 @@ def f5_env(tmp_path, monkeypatch):
 
     launch_store = open_persistence(profile_scope(home=home), eager=True)
     monkeypatch.setattr(server, "_get_db", lambda: launch_store)
+    monkeypatch.setattr(server, "_db", launch_store)
 
     def _fast_hydration(sid, key, db, *, close_db=False, tip_only=False, model_history_only=False, persistence=None):
         if close_db and db is not None:
             db.close()
+        server._release_persistence(persistence)
         server._sessions[sid]["resume_hydrating"] = False
         server._sessions[sid]["resume_history_ready"].set()
 
@@ -114,6 +119,104 @@ def _rpc(method: str, **params) -> dict:
 def _phone_url(sid: str, extra: str = "") -> str:
     base = f"/api/sessions/{sid}/messages?limit=100&order=latest&include_compacted=true&display_only=true&inline_images=false"
     return f"{base}&{extra}" if extra else base
+
+
+def _resume_ops(**extra):
+    response = _rpc(
+        "session.resume", session_id="chat-1", profile="ops", defer_history=True,
+        omit_messages=True, inline_images=False, close_on_disconnect=False, **extra,
+    )
+    assert "result" in response, response.get("error")
+    return response["result"]
+
+
+def test_same_folder_cold_and_repeat_resume_keep_profile_project(f5_env, tmp_path):
+    launch, ops, _, _peer = f5_env
+    directory = tmp_path / "work"
+    directory.mkdir()
+    try:
+        for home, title in ((launch, "First"), (ops, "Other")):
+            with projects_db.connect_closing(home / "projects.db") as db:
+                projects_db.create_project(db, name=title, folders=[str(directory)])
+        with closing(sqlite3.connect(ops / "state.db")) as conn, conn:
+            conn.execute("UPDATE sessions SET cwd = ? WHERE id = 'chat-1'", (str(directory),))
+        cold, warm = _resume_ops(), _resume_ops()
+        assert cold["session_id"] == warm["session_id"]
+        assert cold["info"]["cwd"] == warm["info"]["cwd"] == str(directory)
+        assert [r["info"]["project"]["name"] for r in (cold, warm)] == ["Other", "Other"]
+        runtime = server._sessions[cold["session_id"]]
+        assert server._cwd_info(runtime, str(directory))["project"]["name"] == "Other"
+        assert server._session_info(None, runtime)["project"]["name"] == "Other"
+        assert server._project_info_for_cwd(str(directory))["name"] == "First"
+    finally:
+        sqlite_safe_read.close_data_version_probes_under(tmp_path)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("barrier", ["clear", "unknown", "after_info"])
+def test_f5_verify_receipt_only_once_and_no_post_resume_writer(f5_env, monkeypatch, warm, barrier):
+    _launch, ops, client, _peer = f5_env
+    base = client.get(_phone_url("chat-1", "profile=ops&return_cursor=true")).json()
+    if warm:
+        _resume_ops()
+
+    def insert_barrier():
+        with closing(sqlite3.connect(ops / "state.db")) as conn, conn:
+            conn.execute(
+                "INSERT INTO session_admissions(admission_id, request_id, principal_id, target_session_id, "
+                "lineage_json, payload_json, payload_digest, intent, status, owner_epoch, generation) "
+                "VALUES ('adm-a', 'req-a', 'p', 'chat-1', '[]', '{}', 'd', 'queue', 'unknown', 1, 1)"
+            )
+
+    if barrier == "unknown":
+        insert_barrier()
+    attempted, writers = [], []
+    original = sqlite3.connect
+    apply = session_delta.apply_rpc_resume_delta
+
+    def discover(home):
+        attempted.append(home)
+        raise OSError("offline owner")
+
+    def record(path, *args, **kwargs):
+        if str(path) == str(ops / "state.db"):
+            writers.append(1)
+        return original(path, *args, **kwargs)
+
+    def measure(*args, **kwargs):
+        if barrier == "after_info":
+            insert_barrier()
+        with monkeypatch.context() as probe:
+            probe.setattr(sqlite3, "connect", record)
+            return apply(*args, **kwargs)
+
+    monkeypatch.setattr(owner_forward, "discover_owner", discover)
+    monkeypatch.setattr(session_delta, "apply_rpc_resume_delta", measure)
+    result = _resume_ops(have_row_id=base["tip_row_id"], have_cursor=base["history_cursor"])
+    assert result["delta_status"] == ("append" if barrier == "clear" else "reset")
+    assert result["info"]["blocking_unknown"] == []
+    if barrier != "clear":
+        assert "delta_rows" not in result
+    assert attempted == ([ops.resolve()] if barrier == "unknown" else [])
+    assert writers == []
+
+
+@pytest.mark.parametrize("flag", ["_unsettled_local_queue", "_compute_host_completing", "_forwarded_admissions"])
+def test_f5_runtime_ambiguity_with_info_omitted_still_resets(f5_env, flag):
+    _launch, _ops, client, _peer = f5_env
+    base = client.get(_phone_url("chat-1", "profile=ops&return_cursor=true")).json()
+    runtime = server._sessions[_resume_ops()["session_id"]]
+    if flag == "_forwarded_admissions":
+        receipt = {"admission_id": "a", "ref": {"session_id": "chat-1", "profile_id": "ops"},
+                   "status": "unknown", "execution_generation": 1, "controls": ["resolve_unknown"]}
+        runtime[flag] = {"a": {"observed_only": True, "home": _ops.resolve(), "target": "chat-1", "receipt": receipt}}
+    elif flag == "_unsettled_local_queue":
+        runtime[flag] = {"input": {"_queue_receipt": {"session_id": "chat-1", "input_id": "input"}}}
+    else:
+        runtime[flag] = "turn"
+    result = _resume_ops(omit_info=True, have_row_id=base["tip_row_id"], have_cursor=base["history_cursor"])
+    assert result["delta_status"] == "reset"
+    assert "delta_rows" not in result and "history_cursor" not in result
 
 
 def test_rest_baseline_rpc_append_and_rest_append_cross_compatible_same_tip_and_small_append(f5_env, caplog):
@@ -752,3 +855,25 @@ def test_legacy_322_desktop_canonical_and_chunked_response_compatibility(f5_env,
     assert decoded["delta_status"] == "append"
     assert [row["content"] for row in decoded["delta_rows"]] == ["chunked-delta-reply"]
     assert _CURSOR_RE.fullmatch(decoded["history_cursor"])
+
+
+@pytest.mark.parametrize("status", ["queued", "transferred", "unknown", "terminal"])
+def test_f5_omitted_info_and_rest_recheck_local_receipts(f5_env, status):
+    _home, ops, client, _peer = f5_env
+    baseline = client.get(_phone_url("chat-1", "profile=ops&return_cursor=true")).json()
+    tip, cursor = baseline["tip_row_id"], baseline["history_cursor"]
+    _resume_ops()
+    receipt = {"input_id": "pending", "session_id": "chat-1", "runtime_id": "offline",
+               "status": status, "outcome": "completed" if status == "terminal" else None}
+    with open_persistence(profile_scope(home=ops)) as store:
+        store.runtime.accept_local_receipt(receipt)
+        store.runtime.accept_local_receipt({**receipt, "session_id": "other", "status": "queued"})
+    reply = _resume_ops(omit_info=True, have_row_id=tip, have_cursor=cursor)
+    rest = client.get(_phone_url("chat-1", f"profile=ops&after_row_id={tip}&have_cursor={cursor}")).json()
+    expected = "append" if status == "terminal" else "reset"
+    assert [r["delta_status"] for r in (reply, rest)] == [expected, expected]
+    if expected == "reset":
+        assert "delta_rows" not in reply and "history_cursor" not in reply
+        assert rest["messages"] == baseline["messages"]
+    with open_persistence(profile_scope(home=ops)) as store:
+        assert store.runtime.reconcile_local_receipts("chat-1", lambda _: "live") == [receipt]

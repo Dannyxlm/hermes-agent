@@ -175,7 +175,7 @@ def _attach_delta_metadata(
         payload["history_cursor"] = snapshot.history_cursor
 
 
-async def read_rest_messages_delta(
+def read_rest_messages_delta(
     *,
     session_id: str,
     profile: Optional[str],
@@ -188,9 +188,8 @@ async def read_rest_messages_delta(
     with_db: Callable,
     resolve_session_id: Callable,
     history_session_id: Callable,
-    on_transcript_pool: Callable,
 ) -> Optional[dict[str, Any]]:
-    """Execute one atomic REST baseline or bounded suffix read; returns None when session is absent."""
+    """Read and render a baseline or bounded suffix on the caller's transcript worker."""
     effective_limit = 100 if limit is None else min(limit, 500)
     delta_row_cap = min(effective_limit, MAX_DELTA_ROWS)
 
@@ -220,19 +219,19 @@ async def read_rest_messages_delta(
 
         return with_db(profile, _read, read_only=True)
 
-    loaded = await on_transcript_pool(_run_read, force_reset=False)
+    loaded = _run_read(force_reset=False)
     if loaded is None:
         return None
     sid, snapshot = loaded
-    projected = await on_transcript_pool(project_mobile_display_rows, list(snapshot.rows), home=profile_home)
+    projected = project_mobile_display_rows(list(snapshot.rows), home=profile_home)
 
     # Bounded payload size: never return a truncated append; fall back cleanly to a full reset page.
     if snapshot.delta_status == "append" and serialized_rows_bytes(projected) > MAX_DELTA_BYTES:
-        reset_loaded = await on_transcript_pool(_run_read, force_reset=True)
+        reset_loaded = _run_read(force_reset=True)
         if reset_loaded is None:
             return None
         sid, snapshot = reset_loaded
-        projected = await on_transcript_pool(project_mobile_display_rows, list(snapshot.rows), home=profile_home)
+        projected = project_mobile_display_rows(list(snapshot.rows), home=profile_home)
 
     pagination: dict[str, int | str | None] = {
         "limit": effective_limit,
@@ -277,6 +276,8 @@ def _rpc_ambiguity_and_terminal_rows(
         or result.get("running")
         or result.get("status") not in _SAFE_RESUME_STATUSES
         or session.get("_between_turns_compaction") is not None
+        or session.get("_compute_host_completing")
+        or session.get("_unsettled_local_queue")
         or result.get("inflight") is not None
         or result.get("auto_continue") is not None
         or session.get("seeded")
@@ -293,9 +294,13 @@ def _rpc_ambiguity_and_terminal_rows(
             if isinstance(receipt, Mapping) and receipt.get("status") != "terminal":
                 return True, ()
 
-    from tui_gateway.owner_forward import blocking_unknown, pending_submissions
+    # Resume info already requested any actionable owner receipt. Repeating
+    # that RPC here can block twice and opens a secondary writer just to read.
+    # read_history_delta checks both admission and worker barriers in the same
+    # snapshot as the suffix, including when the caller omits info.
+    from tui_gateway.owner_forward import cached_blocking_unknown, pending_submissions
 
-    if pending_submissions(session) or blocking_unknown(session):
+    if pending_submissions(session) or cached_blocking_unknown(session):
         return True, ()
 
     stream = _stream_state_for_resume(result, session)

@@ -210,8 +210,8 @@ def worker_history(holder, conn, sid, payload):
     inactive = payload.get('only_inactive', False)
     active = ' AND active = 0' if inactive else _active_clause(payload['include_inactive'], payload['include_compacted'])
     display = payload['include_compacted'] and not payload['include_inactive'] and not inactive
-    rows = conn.execute(_lineage_rows_sql(
-        f'{"session_id, compacted, display_order, " if display else ""}{_CONVERSATION_ROW_COLUMNS}', ids, active), ids).fetchall()
+    rows = conn.execute(*_lineage_rows_sql(
+        f'{"session_id, compacted, display_order, " if display else ""}{_CONVERSATION_ROW_COLUMNS}', ids, active)).fetchall()
     if display:  # the owner's display reads' rule: a message whose newest copy was removed stays hidden
         rows = _with_removed_identities(view, rows, ids)
     if payload.get('exclude_message_uid'):

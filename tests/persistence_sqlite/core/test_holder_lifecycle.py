@@ -75,6 +75,41 @@ def _queue(holder, seq):
 
 
 class TestAccountingQueueAcrossClose:
+    def test_merged_and_requeued_events_retain_turn_identity_and_order(self, holder):
+        first = {"turn_id": "a", "usage_timestamp": 1.0, "input_tokens": 10}
+        second = {"turn_id": "b", "usage_timestamp": 2.0, "input_tokens": 15}
+        third = {"turn_id": "c", "usage_timestamp": 3.0, "input_tokens": 5}
+        batch = holder._coalesce_token_deltas([("sid", first), ("sid", second)])
+        (sid, merged), = holder._coalesce_token_deltas([*batch, ("sid", third)])
+        assert sid == "sid" and merged["input_tokens"] == 30
+        assert merged["usage_events"] == [first, second, third]
+
+    def test_replacement_writer_cannot_overtake_an_orphaned_drain(self, holder):
+        entered, release, overtook = threading.Event(), threading.Event(), threading.Event()
+        applied = []
+
+        def apply(_db, _sid, kwargs):
+            if kwargs["seq"] == 0:
+                entered.set()
+                assert release.wait(5)
+            elif not release.is_set():
+                overtook.set()
+            applied.append(kwargs["seq"])
+
+        set_token_delta_applier(apply)
+        holder._token_queue.append(("s-a", {"seq": 0}))
+        reader = threading.Thread(target=holder.flush_for_read)
+        reader.start()
+        try:
+            assert entered.wait(5)
+            _queue(holder, 1)
+            assert not overtook.wait(0.25)
+        finally:
+            release.set()
+            reader.join(5)
+        assert holder.flush_token_counts()
+        assert applied == [0, 1]
+
     def test_close_waits_for_the_writer_and_applies_every_delta_once_in_order(self, holder, db_path):
         applier = _RecordingApplier()
         set_token_delta_applier(applier)
@@ -136,6 +171,62 @@ class TestAccountingQueueAcrossClose:
 
 
 class TestReadBarrierOnALoopThread:
+    def test_a_loop_read_never_claims_an_orphaned_batch(self, holder):
+        applier = _RecordingApplier(block_first=False)
+        set_token_delta_applier(applier)
+        # A failed writer left an ordered queue for the next real writer or blocking barrier.
+        holder._token_queue.extend([("s-a", {"seq": 1}), ("s-b", {"seq": 2})])
+
+        async def read_on_loop():
+            return holder.flush_for_read()
+
+        assert asyncio.run(read_on_loop()) is False
+        assert not applier.applied
+        assert len(holder._token_queue) == 2 and not holder._token_writer_busy
+        assert holder.flush_for_read() is True
+        assert applier.applied == [("s-a", 1), ("s-b", 2)]
+        stats = holder._read_budget.stats()
+        assert stats["token_loop_deferred"] == stats["token_read_barriers"] == 1
+        assert stats["token_read_timeouts"] == stats["token_read_requeues"] == 0
+
+    def test_only_expired_read_waits_count_as_timeouts(self, holder, monkeypatch):
+        applier = _RecordingApplier()
+        set_token_delta_applier(applier)
+        monkeypatch.setattr(holder, "_TOKEN_READ_TIMEOUT_S", 0.02, raising=False)
+        expected = [_queue(holder, 0)]
+        try:
+            assert applier.entered.wait(5)
+            assert holder.flush_token_counts(timeout=0) is False
+            assert holder.flush_for_read() is False
+            stats = holder._read_budget.stats()
+            assert stats["token_read_timeouts"] == stats["token_read_barriers"] == 1
+            assert stats["token_read_s_total"] >= stats["token_read_s_max"] >= 0.015
+            assert stats["token_loop_deferred"] == stats["token_read_requeues"] == 0
+        finally:
+            applier.gate.set()
+        assert holder.flush_token_counts()
+        assert holder.flush_for_read()
+        assert applier.applied == expected
+        assert holder._read_budget.stats()["token_read_barriers"] == 1
+
+    def test_retryable_inline_requeue_is_not_a_wait_timeout(self, holder):
+        from persistence.sqlite._state.write import WriterMutexTimeout
+
+        def busy(*args):
+            raise WriterMutexTimeout("busy")
+
+        holder._token_queue.append(("s-a", {"seq": 1}))
+        set_token_delta_applier(busy)
+        try:
+            assert holder.flush_for_read() is False
+            stats = holder._read_budget.stats()
+            assert stats["token_read_requeues"] == 1 and stats["token_read_timeouts"] == 0
+        finally:
+            applier = _RecordingApplier(block_first=False)
+            set_token_delta_applier(applier)
+        assert holder.flush_token_counts()
+        assert applier.applied == [("s-a", 1)]
+
     def test_a_read_on_a_loop_thread_never_waits_for_a_stuck_writer(self, holder):
         applier = _RecordingApplier()
         set_token_delta_applier(applier)
