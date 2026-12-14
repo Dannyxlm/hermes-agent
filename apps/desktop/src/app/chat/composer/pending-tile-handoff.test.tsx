@@ -110,7 +110,7 @@ function pending(text: string, paste: PasteHandlers = {}) {
   )
   const attachments = createComposerAttachmentScope()
   const initial: ComposerScope = {
-    ...MAIN_COMPOSER_SCOPE, ...owner, attachments, draftKey: draft.key, $draftBinding: draft.$binding,
+    ...MAIN_COMPOSER_SCOPE, ...owner, attachments, draftKey: draft.key, $draftBinding: draft.$binding, draftCreation: draft,
     target: `tile:${draft.key}`
   }
   const submit = vi.fn<ChatBarProps['onSubmit']>(async () => true)
@@ -369,6 +369,50 @@ it('preserves the deferred send when creation fails before binding and the next 
   expect(retry.editor.textContent).toBe('first message')
   expect(readDraftRetry(saved)?.id).toBe(first.retry.id)
   expect(retry.submit).not.toHaveBeenCalled()
+})
+
+it.each(['failed', 'rebound'])('requires another Enter after create fails during mention lookup (%s)', async timing => {
+  const gate = deferred<void>()
+  remove = registry.register({
+    id: 'held-mention',
+    area: COMPOSER_AREAS.middleware,
+    data: {
+      handler: async (next: { text: string }) => {
+        await gate.promise
+
+        return next
+      }
+    }
+  })
+  const { attachments, bind, draft, editor, submit } = pending('@work first')
+  const file = { kind: 'file' as const, id: 'file:1', occurrenceId: 'chip:1', label: 'note.txt', path: '/test/note.txt' }
+  act(() => { attachments.add(file) })
+  await act(async () => { fireEvent.keyDown(editor, { key: 'Enter' }) })
+  const id = journal()[0].retry.id
+  act(() => { failPendingSessionTile(draft) })
+  if (timing === 'rebound') {
+    act(() => draft.retry())
+    bind()
+  }
+  await act(async () => gate.resolve())
+  expect(submit).not.toHaveBeenCalled()
+  expect(editor.textContent).toBe('@work first')
+  expect(attachments.$attachments.get()).toMatchObject([file])
+  expect(readDraftRetry(timing === 'rebound' ? saved : draft.key)?.id).toBe(id)
+  expect(journal()).toHaveLength(0)
+
+  if (timing === 'failed') {
+    submit.mockImplementationOnce(async text => Boolean(await awaitPendingSessionTile(draft, text)))
+  }
+  await act(async () => { fireEvent.keyDown(editor, { key: 'Enter' }) })
+  if (timing === 'failed') {
+    expect(draft.$phase.get()).toEqual({ preview: '@work first' })
+    bind()
+    await act(async () => {})
+  }
+  expect(submit).toHaveBeenCalledExactlyOnceWith('@work first', expect.objectContaining({
+    submission_id: id, attachments: [expect.objectContaining(file)]
+  }))
 })
 
 it.each(['before', 'after'])('keeps Enter from overtaking a held mention %s binding', async timing => {

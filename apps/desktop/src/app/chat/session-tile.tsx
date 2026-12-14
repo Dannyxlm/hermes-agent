@@ -337,6 +337,7 @@ function TileChat({
       awaitingCreate,
       draftKey: draft?.key,
       $draftBinding: draft?.$binding,
+      draftCreation: draft,
       $messages: view.$messages,
       attachments,
       connectionId: ownerRoute?.connectionId || undefined,
@@ -346,8 +347,7 @@ function TileChat({
     [
       attachments,
       awaitingCreate,
-      draft?.key,
-      draft?.$binding,
+      draft,
       draftProfile,
       ownerRoute?.connectionId,
       runtimeId,

@@ -717,6 +717,17 @@ export function usePromptActions({
 
   const submitText = useCallback(
     async (rawText: string, options?: SubmitTextOptions) => {
+      // A held first Enter can arrive here after navigation. The ordinary
+      // drift check starts inside submit and cannot see that earlier switch.
+      if (
+        options?.composerScope === null &&
+        !options.storedSessionId &&
+        !options.sessionId &&
+        (selectedStoredSessionIdRef.current || getRoutedStoredSessionId() || activeSessionIdRef.current)
+      ) {
+        return false
+      }
+
       const visibleText = sanitizeComposerInput(rawText).trim()
 
       const attachments = options?.attachments ?? $composerAttachments.get()
@@ -756,7 +767,7 @@ export function usePromptActions({
 
       return await submitPromptText(rawText, options)
     },
-    [copy, executeSlashCommand, submitPromptText]
+    [activeSessionIdRef, copy, executeSlashCommand, getRoutedStoredSessionId, selectedStoredSessionIdRef, submitPromptText]
   )
 
   const transcribeVoiceAudio = useCallback(

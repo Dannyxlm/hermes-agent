@@ -41,6 +41,8 @@ export interface ComposerScope {
   draftKey?: string
   /** Only this pending tile's confirmed session.create can move its editor and held sends. */
   $draftBinding?: ReadableAtom<{ storedSessionId: string } | null>
+  /** A failed create invalidates sends still held by middleware, even across a manual retry. */
+  draftCreation?: { readonly failures: number }
   awaitingCreate?: { preview: string }
 }
 

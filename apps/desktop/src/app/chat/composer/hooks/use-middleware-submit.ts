@@ -1,9 +1,13 @@
 import { useCallback, useRef } from 'react'
 
 import { interceptsTypedVoiceStop } from '@/lib/voice-stop-word'
+import { freshDraftScope } from '@/store/composer'
 import { getQueuedPrompts, queuedForDraft, queueDraftKey, queuedSubmissionId } from '@/store/composer-queue'
+import { activeGatewayConnectionId } from '@/store/gateway'
+import { $activeGatewayProfile, $newChatProfile, currentNewChatIntent, resolveNewChatOwnerRoute } from '@/store/profile'
 
 import { runComposerMiddleware } from '../contrib'
+import { useComposerScope } from '../scope'
 import type { ChatBarProps } from '../types'
 
 interface VoiceStopHandle {
@@ -11,7 +15,27 @@ interface VoiceStopHandle {
   end: () => void
 }
 
+// A fresh primary has no stored id. Its draft key survives a profile pick,
+// and its owner can survive a New Chat, so neither alone identifies the send.
+function freshDraftTarget(composerScope: string | null | undefined) {
+  if (composerScope !== null) {
+    return undefined
+  }
+
+  const route = resolveNewChatOwnerRoute()
+
+  return JSON.stringify([
+    freshDraftScope(),
+    currentNewChatIntent(),
+    route?.connectionId ?? activeGatewayConnectionId(),
+    route?.profile ?? $newChatProfile.get() ?? $activeGatewayProfile.get(),
+    route?.targetProfile
+  ])
+}
+
 export function useMiddlewareSubmit(onSubmitProp: ChatBarProps['onSubmit']) {
+  const { draftCreation } = useComposerScope()
+
   // Typed stop phrase during an active voice conversation ends it — same
   // semantics as SAYING "stop" (voice-stop-word.ts) or clicking the pill's
   // end control. The caller populates it after useComposerVoice (the submit
@@ -48,11 +72,19 @@ export function useMiddlewareSubmit(onSubmitProp: ChatBarProps['onSubmit']) {
         return true
       }
 
+      const failures = draftCreation?.failures
+      const fresh = freshDraftTarget(options?.composerScope)
       const draft = await runComposerMiddleware({ text: value, attachments: options?.attachments })
+
+      // Only an Enter after a failure can retry. A pending mention lookup
+      // may outlive both that failure and a manual retry of the tab.
+      if (!draft || failures !== draftCreation?.failures || fresh !== freshDraftTarget(options?.composerScope)) {
+        return false
+      }
 
       // A canonical admission has no local row, but still belongs to the
       // owner that started the send. A local row may also have been edited.
-      if (!draft || (sid && owner !== queueDraftKey(sid, options?.sessionId))) {
+      if (sid && owner !== queueDraftKey(sid, options?.sessionId)) {
         return false
       }
 
@@ -64,7 +96,7 @@ export function useMiddlewareSubmit(onSubmitProp: ChatBarProps['onSubmit']) {
 
       return onSubmitProp(draft.text, { ...options, attachments: draft.attachments })
     },
-    [onSubmitProp]
+    [draftCreation, onSubmitProp]
   )
 
   return { onSubmit, voiceStopRef }

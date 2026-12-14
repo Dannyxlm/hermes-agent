@@ -52,6 +52,7 @@ export interface PendingSessionTile extends DraftPlacement {
   retry: () => void
   /** Synchronous proof for sends still in asynchronous composer middleware. */
   $binding: WritableAtom<Binding | null>
+  failures: number
   claimed?: boolean
   waiting?: (binding: Binding | null) => void
 }
@@ -75,6 +76,7 @@ export function openPendingSessionTile(placement: DraftPlacement, retry: () => v
     anchor: placement.anchor ?? focusedSessionTabAnchor() ?? undefined,
     $phase: atom<DraftPhase>(restoredKey ? 'interrupted' : 'creating'),
     $binding: atom<Binding | null>(null),
+    failures: 0,
     key,
     pane: `session-draft:${key}`,
     retry: () => {
@@ -118,6 +120,7 @@ export function failPendingSessionTile(draft: PendingSessionTile) {
     return
   }
 
+  draft.failures += 1
   draft.$phase.set('failed')
   draft.claimed = false
   draft.waiting?.(null)

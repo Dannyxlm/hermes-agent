@@ -12,6 +12,7 @@ import type { BusyInputMode } from '@/store/busy-input-mode'
 import { hasClarifyRequest, skipClarifyRequest } from '@/store/clarify'
 import {
   type ComposerAttachment,
+  draftKey,
   freezeComposerTransportPayload,
   isTileDraftScope,
   type SessionDraft,
@@ -186,15 +187,14 @@ export function useComposerSubmit({
     target?: Parameters<ChatBarProps['onSubmit']>[1],
     onRejected?: (scope: string | null, submissionId: string, draftKey: string | null) => void
   ) => {
-    // A fresh chat's composer is keyed by its per-lifecycle fresh-draft key
-    // (`__new__:<uuid>`), but the submit contract spells "no session yet" as
-    // null: the create handoff below and the composer drift prong both key off
-    // it, and draftKey(null) resolves to that same fresh bucket.
-    const submittedScope = target?.storedSessionId
+    // Only the submit contract spells "no session yet" as null. Keep the
+    // original storage key even if a second New Chat rotates the fresh draft.
+    const submittedKey = target?.storedSessionId
       ? composerDraftKey(target.storedSessionId, scope)
-      : submissionScope(draftScopeRef.current)
+      : draftKey(draftScopeRef.current)
+    const submittedScope = submissionScope(submittedKey)
 
-    let restoreScope = submittedScope
+    let restoreScope = submittedKey
     const submittedAttachments = attachments ?? []
 
     let outgoing: OutgoingSend | undefined
@@ -202,7 +202,7 @@ export function useComposerSubmit({
     // Only this operation's explicit session.create handoff may re-home a
     // pre-session submit. A null → stored render can also be user navigation.
     const assign = (stored: string) => {
-      if (restoreScope === submittedScope) {
+      if (restoreScope === submittedKey) {
         restoreScope = composerDraftKey(stored, scope)
         outgoing?.move(restoreScope)
         onSessionCreated?.(stored)
@@ -221,14 +221,16 @@ export function useComposerSubmit({
     // chain must not take the words with it (see composer-outbox).
     outgoing = displayKind
       ? undefined
-      : journalOutgoingSend(submittedScope, draftRetry(submissionId, text, submittedAttachments))
+      : journalOutgoingSend(submittedKey, draftRetry(submissionId, text, submittedAttachments))
 
     // A cold mention lookup can hold the first Enter before the pending
     // preview exists. Keep the next draft editable, but never let it overtake
     // this send. The scope follows the exact binding if it lands meanwhile.
-    const opening = submittedScope === scope.draftKey ? () => restoreScope : null
-    if (opening && scope.$draftBinding) {
+    const opening = submittedScope === null || submittedScope === scope.draftKey ? () => restoreScope : null
+    if (opening) {
       openingSubmit.current = opening
+    }
+    if (opening && scope.$draftBinding) {
       const bound = scope.$draftBinding.get()
 
       if (bound) {
@@ -239,7 +241,7 @@ export function useComposerSubmit({
     }
 
     const restore = () => {
-      const current = submissionScope(draftScopeRef.current) === restoreScope
+      const current = draftKey(draftScopeRef.current) === restoreScope
       const editor = current ? editorRef.current : null
 
       // The user can start the next message between create and admission.
@@ -301,10 +303,10 @@ export function useComposerSubmit({
       .then(accepted => {
         if (accepted === false) {
           rejected()
-        } else if (stashStillHoldsSent(takeSessionDraft(submittedScope), text, submittedAttachments)) {
+        } else if (stashStillHoldsSent(takeSessionDraft(submittedKey), text, submittedAttachments)) {
           // Through the composer's own save, so a next message the user types
           // into this emptied draft counts as unsaved and is saved again.
-          stashAt(submittedScope, '', [])
+          stashAt(submittedKey, '', [])
         }
       })
       .catch(rejected)
@@ -742,7 +744,7 @@ export function useComposerSubmit({
   }
 
   const sendDraftNow = (text: string) => {
-    if (openingSubmit.current?.() === submissionScope(draftScopeRef.current)) {
+    if (openingSubmit.current?.() === draftKey(draftScopeRef.current)) {
       return
     }
 
