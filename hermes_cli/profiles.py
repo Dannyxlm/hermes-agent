@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -25,7 +26,7 @@ from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, H
 from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry, delete_failed_error, delete_incomplete_message, record_delete_finished, wait_profile_unowned
 from hermes_cli.profiles_export_scrub import (
     GATEWAY_CONNECTION_STORE_RE as _GATEWAY_CONNECTION_STORE_RE, GATEWAY_CONNECTION_STORES as _GATEWAY_CONNECTION_STORES,
-    scrub_export_secrets as _scrub_export_secrets)
+    WebExport, scrub_export_secrets as _scrub_export_secrets)
 from hermes_cli.profiles_run_elsewhere import own_profile_dir_when_unlistable, without_profiles_run_elsewhere
 from hermes_constants import (
     LOCAL_RUNTIME_ROOT_DIRS, PROFILE_ID_RE, clear_named_profile_deleted, mark_named_profile_deleted,
@@ -1015,21 +1016,20 @@ def list_profiles(*, lazy_skill_count: bool = False, include_liveness: bool = Tr
     ``include_liveness=False`` and ``include_aliases=False`` let RPC callers that omit gateway
     liveness and wrapper alias fields skip PID/multiplexer probes and alias directory scans."""
     profiles = []
+    named = _iter_named_profile_dirs()
+    poll = include_liveness and lazy_skill_count and bool(named)
+    describe = partial(_profile_info, lazy_skill_count=lazy_skill_count,
+                       include_aliases=include_aliases, include_liveness=include_liveness and not poll)
     default_home = _get_default_hermes_home()
     if default_home.is_dir():
-        profiles.append(_profile_info("default", default_home, is_default=True,
-                                      lazy_skill_count=lazy_skill_count,
-                                      include_liveness=include_liveness,
-                                      include_aliases=include_aliases))
-    named = _iter_named_profile_dirs()
-    if named:
-        alias_map = build_alias_map() if include_aliases else {}  # ONCE, not per profile
-        for entry in named:
-            alias_name = alias_map.get(normalize_profile_name(entry.name)) if include_aliases else None
-            profiles.append(_profile_info(entry.name, entry, is_default=False, alias_name=alias_name,
-                                          lazy_skill_count=lazy_skill_count,
-                                          include_liveness=include_liveness,
-                                          include_aliases=include_aliases))
+        profiles.append(describe("default", default_home, is_default=True))
+    alias_map = build_alias_map() if named and include_aliases else {}
+    for entry in named:
+        alias_name = alias_map.get(normalize_profile_name(entry.name)) if include_aliases else None
+        profiles.append(describe(entry.name, entry, is_default=False, alias_name=alias_name))
+    if poll:
+        from hermes_cli.web_server_gateway import populate_roster_liveness
+        populate_roster_liveness(profiles)
     return profiles
 
 
@@ -2133,16 +2133,14 @@ def _export_credential_entries(directory: str, contents: list) -> set:
     return {entry for entry in contents for store in _EXPORT_CREDENTIAL_PARTS
             if entry == store[-1] and parts[len(parts) + 1 - len(store):] == store[:-1]}
 
-def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, str]] = None) -> Path:
-    """Export a profile to a tar.gz archive; credential files are excluded and staged text is
-    force-redacted first. Returns the output file path."""
+def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, str]] = None,
+                   *, web: Optional[WebExport] = None) -> Path:
+    """Export a credential-filtered, force-redacted tar.gz. CLI exports stay in this process."""
     import tempfile
     canon, profile_dir = _existing_profile_dir(name)
     base = str(Path(output_path)).removesuffix(".tar.gz").removesuffix(".tgz")  # writer appends .tar.gz
 
-    # The default profile IS ~/.hermes (dir name ".hermes"), so both paths stage a filtered
-    # copy under a temp dir named after the canonical id: root allow-list for default,
-    # credential exclusion for named profiles.
+    # Both profiles stage a filtered copy under their canonical id.
     def _ignore_credentials(directory: str, contents: list) -> set:
         ignored = _non_exportable_entries(directory, contents)
         ignored.update(_export_credential_entries(directory, contents))
@@ -2155,11 +2153,13 @@ def export_profile(name: str, output_path: str, extra_files: Optional[dict[str, 
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _ignore_credentials
     with tempfile.TemporaryDirectory() as tmpdir:
         staged = Path(tmpdir) / canon
-        shutil.copytree(profile_dir, staged, symlinks=True, ignore=ignore)
+        shutil.copytree(profile_dir, staged, symlinks=True, ignore=ignore,
+                        copy_function=web.copy_file if web else shutil.copy2)
         for rel, content in (extra_files or {}).items():
             write_staged_archive_file(staged, rel, content)
-        _scrub_export_secrets(staged)
-        return Path(make_targz(base, tmpdir, canon, link_source=profile_dir))  # import refuses absolute links
+        _scrub_export_secrets(staged, web=web)
+        return Path(make_targz(base, tmpdir, canon, link_source=profile_dir,
+                               cancelled=web.cancelled if web else None))
 
 
 def import_profile(archive_path: str, name: Optional[str] = None) -> Path:

@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import os
 import posixpath
 import shutil
+import stat
 import tarfile
 import tempfile
 import uuid
 from contextlib import suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Optional
+from typing import Callable, Optional
 
 
 def _fsync_parent(path: str) -> None:
@@ -64,7 +66,21 @@ def _reject_drive_qualified_parts(parts: list[str], member_name: str) -> None:
         raise ValueError(f"Unsafe archive member path: {member_name}")
 
 
-def make_targz(base: str, root_dir: str, base_dir: str, *, link_source: Optional[Path] = None) -> str:
+class _CancellableSink(io.BufferedWriter):
+    """gzip writes in blocks, including inside one large archive member."""
+
+    def __init__(self, stream, cancelled: Optional[Callable[[], bool]]):
+        super().__init__(stream)
+        self.cancelled = cancelled
+
+    def write(self, data):
+        if self.cancelled is not None and self.cancelled():
+            raise RuntimeError("Export supervisor exited")
+        return super().write(data)
+
+
+def make_targz(base: str, root_dir: str, base_dir: str, *, link_source: Optional[Path] = None,
+               cancelled: Optional[Callable[[], bool]] = None) -> str:
     """Create ``<base>.tar.gz`` of ``root_dir/base_dir`` in GNU tar format.
 
     Writes to a sibling temp file and renames onto the archive path only after it is fully written
@@ -87,7 +103,7 @@ def make_targz(base: str, root_dir: str, base_dir: str, *, link_source: Optional
 
     fd, tmp_path = tempfile.mkstemp(dir=dest_dir, prefix=".archive_", suffix=".tar.gz.tmp")
     try:
-        with os.fdopen(fd, "wb") as f:
+        with os.fdopen(fd, "wb", buffering=0) as raw, _CancellableSink(raw, cancelled) as f:
             with tarfile.open(fileobj=f, mode="w:gz", format=tarfile.GNU_FORMAT) as tf:
                 tf.add(str(Path(root_dir) / base_dir), arcname=base_dir, filter=_relative_links)
             f.flush()
@@ -227,6 +243,34 @@ def copy_regular_files(src: Path, dst: Path) -> int:
     return copied
 
 
+def write_staged_text(path: Path, content: str) -> None:
+    """Write only in a private staging tree whose parent path has already been checked.
+
+    A copy can inherit a read-only mode. Replace that leaf exclusively and restore its
+    permission bits on the new file. Never chmod a source, link or existing inode.
+    Propagate failures so the enclosing export discards the whole staging tree.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        mode = None
+    restore = False
+    if mode is not None:
+        if stat.S_ISREG(mode):
+            if os.name != "posix" or mode & stat.S_IWUSR:
+                path.write_text(content, encoding="utf-8")
+                return
+            restore = True
+        elif not stat.S_ISLNK(mode):
+            raise ValueError("A staged text target must be a regular file or link")
+        path.unlink()
+    with path.open("x", encoding="utf-8") as output:
+        output.write(content)
+        if restore and mode is not None:
+            output.flush()
+            os.fchmod(output.fileno(), mode & 0o777)
+
+
 def write_staged_archive_file(staged: Path, rel: str, content: str) -> Path:
     """Write ``rel`` as a regular file inside a staged export tree without following symlinks.
 
@@ -246,9 +290,7 @@ def write_staged_archive_file(staged: Path, rel: str, content: str) -> Path:
             raise ValueError(f"Parent path is not a directory: {rel!r}")
         cur.mkdir(exist_ok=True)
     target = cur / parts[-1]
-    if target.is_symlink():
-        target.unlink()
-    elif target.is_dir():
+    if not target.is_symlink() and target.is_dir():
         raise ValueError(f"Target path is a directory: {rel!r}")
-    target.write_text(content, encoding="utf-8")
+    write_staged_text(target, content)
     return target

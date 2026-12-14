@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 # The machine's saved-gateways list and its OAuth sign-ins (``hermes_cli.gateway_connections``), with
@@ -57,14 +60,38 @@ def _mask_secret_envelopes(text: str) -> str:
     return text if masked == doc else json.dumps(masked, indent=2)
 
 
-def scrub_export_secrets(staged: Path) -> None:
+class ExportTooLarge(RuntimeError):
+    """A web export must fit its job budget in full or leave no archive."""
+
+
+@dataclass(repr=False)
+class WebExport:
+    mask_text: Callable[[str], str]
+    remaining_bytes: int
+    cancelled: Callable[[], bool]
+
+    def copy_file(self, source, target):
+        if self.cancelled():
+            raise RuntimeError("Export supervisor exited")
+        if Path(source).stat().st_size > self.remaining_bytes:
+            raise ExportTooLarge
+        result = shutil.copy2(source, target)
+        self.remaining_bytes -= Path(target).stat().st_size
+        if self.remaining_bytes < 0:  # the file grew during the copy
+            raise ExportTooLarge
+        return result
+
+
+def scrub_export_secrets(staged: Path, *, web: WebExport | None = None) -> None:
     """Force-redact secret-shaped strings in a staged export tree (same pass as ``hermes
     sessions export --redact``). Runs on the staged copy only; symlinks to text files are
     materialized when content changes so redaction never follows a link back into the source."""
     from agent.redact import redact_sensitive_text
+    from hermes_cli.archive_safe import write_staged_text
     for path in staged.rglob("*"):
+        if web and web.cancelled():
+            raise RuntimeError("Export supervisor exited")
         try:
-            is_link = path.is_symlink()
             if not path.is_file():  # broken links, symlinked dirs, non-files
                 continue
         except OSError:
@@ -74,10 +101,11 @@ def scrub_export_secrets(staged: Path) -> None:
         try:
             text = path.read_text(encoding="utf-8-sig")
         except (UnicodeDecodeError, OSError):
+            if web is not None:
+                raise
             continue
-        redacted = redact_sensitive_text(_mask_secret_envelopes(text), force=True)
+        masked = _mask_secret_envelopes(text)
+        redacted = web.mask_text(masked) if web else redact_sensitive_text(masked, force=True)
         if redacted == text:
             continue
-        if is_link:
-            path.unlink()
-        path.write_text(redacted, encoding="utf-8")
+        write_staged_text(path, redacted)
