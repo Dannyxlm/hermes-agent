@@ -174,19 +174,56 @@ def test_export_download_replaces_only_the_staged_read_only_overlay(env):
 
 @pytest.mark.platforms("posix")
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root ignores read-only modes")
-def test_export_download_refuses_if_read_only_stage_cannot_be_scrubbed(env):
-    locked = env["hermes_home"] / "skills" / "locked"
+@pytest.mark.parametrize("name", ["default", "work"])
+def test_export_download_handles_nested_read_only_skills(env, name):
+    profile = env["hermes_home"] if name == "default" else _seed_named_profile(env["hermes_home"], name)
+    folder = profile / "skills" / "pack"
+    locked = folder / "locked"
     locked.mkdir(parents=True)
     path = locked / "SKILL.md"
     marker = json.dumps({"encoding": "plain", "value": "demo-label"})
     path.write_text(marker, encoding="utf-8")
+    path.chmod(0o444)
+    link = locked / "reference.md"
+    link.symlink_to(path)
+    locked.chmod(0o555)
+    folder.chmod(0o555)
+    try:
+        resp = env["client"].post(f"/api/profiles/{name}/export/download", json={})
+        assert resp.status_code == 200
+        with tarfile.open(fileobj=io.BytesIO(resp.content), mode="r:gz") as archive:
+            group = f"{name}/skills/pack/locked"
+            assert archive.getmember(group).mode & 0o777 == 0o555
+            assert archive.getmember(f"{group}/SKILL.md").mode & 0o777 == 0o444
+            for leaf in ("SKILL.md", "reference.md"):
+                item = archive.getmember(f"{group}/{leaf}")
+                assert item.isfile()
+                assert json.loads(archive.extractfile(item).read()) == {"encoding": "plain", "value": "***"}
+        assert path.read_text(encoding="utf-8") == marker
+        assert path.stat().st_mode & 0o777 == 0o444
+        assert locked.stat().st_mode & 0o777 == folder.stat().st_mode & 0o777 == 0o555
+        assert link.is_symlink() and link.resolve() == path
+        assert list(env["export_tmp"].iterdir()) == []
+    finally:
+        folder.chmod(0o755)
+        locked.chmod(0o755)
+
+
+@pytest.mark.platforms("posix")
+def test_export_download_refuses_if_read_only_stage_cannot_be_scrubbed(env):
+    locked = env["hermes_home"] / "skills" / "locked"
+    locked.mkdir(parents=True)
+    path = locked / "SKILL.md"
+    # The worker cannot mask unreadable text, even when its private copy is writable.
+    marker = b"unreadable\xff"
+    path.write_bytes(marker)
     path.chmod(0o444)
     locked.chmod(0o555)
     try:
         resp = env["client"].post("/api/profiles/default/export/download", json={})
         assert resp.status_code == 500
         assert "application/gzip" not in resp.headers.get("content-type", "")
-        assert path.read_text(encoding="utf-8") == marker
+        assert path.read_bytes() == marker
         assert path.stat().st_mode & 0o777 == 0o444
         assert list(env["export_tmp"].iterdir()) == []
     finally:

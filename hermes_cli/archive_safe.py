@@ -10,9 +10,9 @@ import stat
 import tarfile
 import tempfile
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 
 def _fsync_parent(path: str) -> None:
@@ -243,11 +243,31 @@ def copy_regular_files(src: Path, dst: Path) -> int:
     return copied
 
 
+@contextmanager
+def _staged_parent_write(parent: Path) -> Iterator[None]:
+    """Temporarily allow owner writes in a private copy of a read-only directory."""
+    if os.name != "posix" or parent.lstat().st_mode & stat.S_IWUSR:
+        yield
+        return
+    # copytree restores directory modes as well as file modes. Pin the copied
+    # directory through restoration, including if writing the masked text fails.
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        os.fchmod(fd, mode | stat.S_IWUSR)
+        try:
+            yield
+        finally:
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def write_staged_text(path: Path, content: str) -> None:
     """Write only in a private staging tree whose parent path has already been checked.
 
     A copy can inherit a read-only mode. Replace that leaf exclusively and restore its
-    permission bits on the new file. Never chmod a source, link or existing inode.
+    permission bits on the new file. Never chmod a source, link or existing file.
     Propagate failures so the enclosing export discards the whole staging tree.
     """
     try:
@@ -263,12 +283,14 @@ def write_staged_text(path: Path, content: str) -> None:
             restore = True
         elif not stat.S_ISLNK(mode):
             raise ValueError("A staged text target must be a regular file or link")
-        path.unlink()
-    with path.open("x", encoding="utf-8") as output:
-        output.write(content)
-        if restore and mode is not None:
-            output.flush()
-            os.fchmod(output.fileno(), mode & 0o777)
+    with _staged_parent_write(path.parent):
+        if mode is not None:
+            path.unlink()
+        with path.open("x", encoding="utf-8") as output:
+            output.write(content)
+            if restore and mode is not None:
+                output.flush()
+                os.fchmod(output.fileno(), mode & 0o777)
 
 
 def write_staged_archive_file(staged: Path, rel: str, content: str) -> Path:
@@ -288,7 +310,9 @@ def write_staged_archive_file(staged: Path, rel: str, content: str) -> Path:
             raise ValueError(f"Refusing to write through symlinked parent directory: {rel!r}")
         if cur.exists() and not cur.is_dir():
             raise ValueError(f"Parent path is not a directory: {rel!r}")
-        cur.mkdir(exist_ok=True)
+        if not cur.exists():
+            with _staged_parent_write(cur.parent):
+                cur.mkdir()
     target = cur / parts[-1]
     if not target.is_symlink() and target.is_dir():
         raise ValueError(f"Target path is a directory: {rel!r}")

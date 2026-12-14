@@ -20,7 +20,24 @@ _WORKTREE = Path(__file__).resolve().parents[2]
 if str(_WORKTREE) not in sys.path:
     sys.path.insert(0, str(_WORKTREE))
 
-from hermes_cli.archive_safe import make_targz
+from hermes_cli.archive_safe import make_targz, write_staged_archive_file
+
+
+@pytest.mark.platforms("posix")
+def test_staged_overlay_restores_read_only_parent_after_success_and_failure(tmp_path):
+    stage = tmp_path / "stage"
+    locked = stage / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0o555)
+    try:
+        out = write_staged_archive_file(stage, "locked/sub/desktop.json", "{}")
+        assert out.read_text() == "{}"
+        assert locked.stat().st_mode & 0o777 == 0o555
+        with pytest.raises(UnicodeEncodeError):
+            write_staged_archive_file(stage, "locked/file.json", "\ud800")
+        assert locked.stat().st_mode & 0o777 == 0o555
+    finally:
+        locked.chmod(0o755)
 
 
 def _stage_source(tmp_path: Path) -> None:
