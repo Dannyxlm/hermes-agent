@@ -41,7 +41,7 @@ class Profile:
     owners: dict[str, str] = field(default_factory=dict)
 
 
-_READ_PROFILE_CACHE: dict[tuple, Profile] = {}
+_READ_PROFILE_CACHE: dict[tuple, tuple[float | None, Profile]] = {}
 _READ_PROFILE_CACHE_LOCK = threading.Lock()
 _READ_PROFILE_CACHE_MAX = 256
 
@@ -53,15 +53,17 @@ def _wal_change_token(db_path: Path) -> tuple | None:
 
 
 def _db_files_signature(db_path: Path, *, allow_wal_probe: bool = True) -> tuple | None:
-    """Stat signature for a SQLite DB and its WAL sidecar, or None if racy/unreadable."""
+    """State stores have a tracked commit probe. Project folders use settled file signatures."""
+    if allow_wal_probe:
+        token = _wal_change_token(db_path)
+        if token is not None:
+            return (token, None)
+        return None if db_path.exists() else (None, None)
     parts: list = []
     for is_wal, candidate in ((False, db_path), (True, Path(f"{db_path}-wal"))):
         try:
             st = candidate.stat()
         except FileNotFoundError:
-            if not is_wal and allow_wal_probe:
-                from hermes_cli.sqlite_safe_read import close_data_version_probes
-                close_data_version_probes(db_path)
             parts.append(None)
             continue
         except OSError:
@@ -71,13 +73,7 @@ def _db_files_signature(db_path: Path, *, allow_wal_probe: bool = True) -> tuple
             parts.append(None)
             continue
         if mtime_is_racy(st.st_mtime_ns):
-            if not is_wal or not allow_wal_probe:
-                return None
-            token = _wal_change_token(db_path)
-            if token is None:
-                return None
-            parts.append((st.st_mtime_ns, st.st_size, st.st_ino, token))
-            continue
+            return None
         parts.append((st.st_mtime_ns, st.st_size, st.st_ino))
     return tuple(parts)
 
@@ -99,21 +95,36 @@ def invalidate_profile_cache() -> None:
     close_data_version_probes()
 
 
+def _covers_cut(previous, since, snapshot):
+    # A moving cutoff can only remove launches or report hints. Both SQL
+    # predicates include equality. Never infer rows for an earlier window.
+    if previous == since:
+        return True
+    if previous is None or since is None or since < previous:
+        return False
+    for launch in snapshot.launches:
+        end = launch.get("finished_at")
+        if end is not None and (not isinstance(end, (float, int)) or previous <= end < since):
+            return False
+    return True
+
+
 def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, walk="descendants") -> Profile:
     """One read-only metadata cut, optionally restricted to an indexed launch graph."""
     resolved = Path(path).resolve()
     projects_path = resolved.parent / "projects.db"
     cache_key = None
+    projects_sig = None
     if trace is None:
         state_sig = _db_files_signature(resolved)
         projects_sig = _db_files_signature(projects_path, allow_wal_probe=False)
         if state_sig is not None and state_sig[0] is not None and projects_sig is not None:
             seeds_key = None if seeds is None else tuple(tuple(s) for s in seeds)
-            cache_key = (name, str(resolved), state_sig, projects_sig, seeds_key, since, walk)
+            cache_key = (name, str(resolved), state_sig, projects_sig, seeds_key, walk)
             with _READ_PROFILE_CACHE_LOCK:
                 cached = _READ_PROFILE_CACHE.get(cache_key)
-            if cached is not None:
-                return _clone_profile(cached)
+            if cached is not None and _covers_cut(cached[0], since, cached[1]):
+                return _clone_profile(cached[1])
     from hermes_cli.sqlite_safe_read import connect_tracked
     uri = resolved.as_uri() + "?mode=ro"
     with closing(connect_tracked(uri, tracking_path=resolved, uri=True, timeout=2)) as conn:
@@ -133,16 +144,17 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
             conn, name, tables, columns, fields, seeds=seeds, since=since, walk=walk,
             admission_columns=frozenset(ledger))
         conn.rollback()
-    folders = read_folder_projects(projects_path)
+    folders = [] if projects_sig == (None, None) else read_folder_projects(projects_path)
     for session in sessions.values():
-        session["projectId"] = folder_project_id(session.get("cwd"), folders)
+        session["projectId"] = folder_project_id(session.get("cwd"), folders or ())
     result = Profile(name, sessions, launches, aliases, owners)
-    if cache_key is not None:
+    # A lease can expire or lose its holder without another database write.
+    if cache_key is not None and folders is not None and not any(r.get("turn_leased") for r in sessions.values()):
         snapshot = _clone_profile(result)
         with _READ_PROFILE_CACHE_LOCK:
             if len(_READ_PROFILE_CACHE) >= _READ_PROFILE_CACHE_MAX:
                 _READ_PROFILE_CACHE.clear()
-            _READ_PROFILE_CACHE[cache_key] = snapshot
+            _READ_PROFILE_CACHE[cache_key] = (since, snapshot)
     return result
 
 

@@ -270,3 +270,39 @@ async def test_a_profile_parked_during_the_status_read_lists_nothing(listing, mo
         assert await listing.active() == {}
     finally:
         listing.authority.retiring = False
+
+
+@pytest.mark.asyncio
+async def test_active_list_rechecks_viewed_imports_in_a_fresh_worker_batch(listing, monkeypatch):
+    from gateway import session_active_list
+    from gateway.session_history_mount import LISTED_BINDINGS
+    from persistence.sqlite.authority._binding_history import BINDING_PREFIX
+
+    actor = _viewer(listing)
+    for sid in ('kept', 'revoked'):
+        _mount(listing, sid, actor.subject).subscribers['viewer'] = object()
+    store = listing.authority.persistence
+    repo = type(store.bindings)
+    many, one, statuses = repo.history_bindings, repo.history_binding, session_active_list._statuses
+    loop, reads, on_loop, singles = threading.get_ident(), [], [], []
+
+    def read(self, session_ids):
+        reads.append(set(session_ids))
+        if threading.get_ident() == loop:
+            on_loop.append(True)
+        return many(self, session_ids)
+
+    def single_read(self, session_id):
+        singles.append(session_id)
+        return one(self, session_id)
+
+    def revoke(entries):
+        store.state_meta.set(BINDING_PREFIX + 'revoked', json.dumps(['live', 'other-viewer']))
+        return statuses(entries)
+
+    monkeypatch.setattr(repo, 'history_bindings', read)
+    monkeypatch.setattr(repo, 'history_binding', single_read)
+    monkeypatch.setattr(session_active_list, '_statuses', revoke)
+    assert set(await listing.active()) == {'chat', 'kept'}
+    assert reads == [{'kept', 'revoked'}] * 2 and not on_loop and not singles
+    assert LISTED_BINDINGS.get() is None

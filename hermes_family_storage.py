@@ -3,6 +3,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -18,7 +19,7 @@ def read_folder_projects(path):
                 "ORDER BY length(pf.path) DESC").fetchall()
     except (OSError, sqlite3.Error):
         # Folder presentation is optional; an absent/old/unreadable store is not a missing family.
-        return []
+        return None
 
 
 def folder_project_id(cwd, folders):
@@ -168,10 +169,27 @@ def launch_probe(conn, seeds):
                         (json.dumps(list(seeds)),)).fetchone() is not None
 
 
-def probe_path(path, seeds):
-    with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+def _probe(path, seeds):
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    with closing(connect_tracked(path.as_uri() + "?mode=ro", tracking_path=path, uri=True, timeout=2)) as conn:
         conn.execute("PRAGMA query_only=1")
         return launch_probe(conn, seeds)
+
+
+@lru_cache(maxsize=256)
+def _probe_at_revision(path, seeds, revision):
+    return _probe(path, seeds)
+
+
+def probe_path(path, seeds):
+    """Avoid reopening every sibling to ask about the same recorded launch edges."""
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+    resolved = Path(path).resolve()
+    if len(seeds) <= 64:
+        revision = sqlite_data_version_token(resolved)
+        if revision is not None:
+            return _probe_at_revision(resolved, tuple(sorted(seeds)), revision)
+    return _probe(resolved, seeds)
 
 
 def merge_snapshot(snapshot, extra):

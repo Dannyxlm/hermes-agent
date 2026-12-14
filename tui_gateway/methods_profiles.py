@@ -9,6 +9,7 @@ import logging
 
 from hermes_cli.profiles_cache import yaml_scalar_to_json as _yaml_scalar_to_json
 from .method_ctx import HandlerRegistry, bind_module
+from .profile_roster_cache import mark_read_incomplete as _roster_read_incomplete
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -52,6 +53,7 @@ def _try(fn, default):
     try:
         return fn()
     except Exception:
+        _roster_read_incomplete()
         return default
 
 
@@ -121,6 +123,7 @@ def _latest_message_preview_and_role(db, session_id):
             return "", None
         text = " ".join(_notice_preview_text(row).split()).strip()
     except Exception:
+        _roster_read_incomplete()
         return "", None
     role = row["role"] if row["display_kind"] not in _NOTICE_DISPLAY_KINDS and text else None
     return (text[:80] + "..." if len(text) > 80 else text), role
@@ -148,6 +151,7 @@ def _resurrect_recoverable_canonical(persistence, profile_path, session_id):
         finally:
             _best_effort(writer.close)
     except Exception:
+        _roster_read_incomplete()
         return False
 
 
@@ -166,6 +170,7 @@ def _display_count_field(persistence, session_id) -> dict:
     try:
         return {"live_message_count": persistence.messages.display_count(str(session_id))}
     except STORE_FAILURES:
+        _roster_read_incomplete()
         return {}
 
 
@@ -203,6 +208,7 @@ def _canonical_session_row(persistence, profile_path):
             "last_active": tip_row.last_activity_at or tip_row.started_at or started,
             "message_count": tip_row.message_count or 0, **_display_count_field(persistence, tip)}
     except Exception:
+        _roster_read_incomplete()
         return None
 
 
@@ -239,6 +245,7 @@ def _latest_profile_session_rows(persistence):
                 break
         return human, worker
     except Exception:
+        _roster_read_incomplete()
         return None, None
 
 

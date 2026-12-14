@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -97,56 +98,65 @@ def render(items: list[dict], still: list[str], profile: str) -> str:
     return "\n".join(lines)
 
 
-def _still_working(profile: str, lineage, done: set, launch_rows: list[dict] | None = None) -> list[str]:
-    homes = ts.homes()
+def _still_working(launch_rows, readers):
+    """Read titles in the same batch. Only results actually claimed will suppress a title."""
     out = []
-    rows_src = ts.threads_of(profile, lineage, since=time.time() - ts.WAKE_LAUNCH_WINDOW_S) if launch_rows is None else launch_rows
-    for launch in rows_src:
-        home = homes.get(launch["child_profile"])
+    for launch in launch_rows:
+        home = readers.homes.get(launch["child_profile"])
         if home is None:
             continue
-        with ts.reader(home) as conn:
+        with readers.read(home) as conn:
             if conn is None:
                 continue
             ids = ts.lineage(conn, launch["child_session_id"])
-            if ids & done or ts.thread_status(ts.admissions(conn, ids)) not in {"running", "queued"}:
+            if ts.thread_status(ts.admissions(conn, ids)) not in {"running", "queued"}:
                 continue
             row = conn.execute("SELECT title FROM sessions WHERE id=?", (ts.tip(conn, launch["child_session_id"]),)).fetchone()
-            out.append((row[0] if row else None) or launch["title"] or launch["child_session_id"])
+            members = {(launch["child_profile"], sid) for sid in ids}
+            out.append((members, (row[0] if row else None) or launch["title"] or launch["child_session_id"]))
     return out
 
 
 #: Lead chats with a thread whose conversation (compression continuations included) moved in the window.
 _LEADS_SQL = f"""
-WITH RECURSIVE chain(lead, id) AS (
-    SELECT w.launcher_session_id, w.child_session_id FROM work_launches w
-    WHERE substr(w.launch_id, 1, {len(ts.LAUNCH_PREFIX)}) = ? AND w.launcher_profile = ? AND w.created_at >= ?
+WITH RECURSIVE chain(profile, lead, id) AS (
+    SELECT w.launcher_profile, w.launcher_session_id, w.child_session_id FROM work_launches w
+    WHERE substr(w.launch_id, 1, {len(ts.LAUNCH_PREFIX)}) = ? AND w.launcher_profile IN ({{marks}}) AND w.created_at >= ?
     UNION
-    SELECT chain.lead, child.id FROM chain
+    SELECT chain.profile, chain.lead, child.id FROM chain
     JOIN sessions parent ON parent.id = chain.id AND parent.end_reason = 'compression'
     JOIN sessions child ON child.parent_session_id = parent.id)
-SELECT DISTINCT chain.lead FROM chain JOIN sessions s ON s.id = chain.id
+SELECT DISTINCT chain.profile, chain.lead FROM chain JOIN sessions s ON s.id = chain.id
 WHERE COALESCE(s.last_activity_at, s.started_at) >= ?"""
 
 
-def leads(profile: str, now: float | None = None) -> list[str]:
-    """Chats of ``profile`` that opened a thread with activity in the wake window (one query per store)."""
-    import sqlite3
-    now = time.time() if now is None else now
-    found: set[str] = set()
-    for home in ts.homes().values():
-        with ts.reader(home) as conn:
+def _discover(profiles, homes, now, read):
+    """One recursive query per child store, keeping same-named leads in separate profiles distinct."""
+    found = {profile: set() for profile in profiles}
+    sql = _LEADS_SQL.format(marks=",".join("?" * len(found)))
+    params = (ts.LAUNCH_PREFIX, *found, now - ts.WAKE_LAUNCH_WINDOW_S, now - ts.WAKE_WINDOW_S)
+    for home in homes.values():
+        with read(home) as conn:
             if conn is None:
                 continue
             try:
-                found |= {row[0] for row in conn.execute(_LEADS_SQL, (
-                    ts.LAUNCH_PREFIX, profile, now - ts.WAKE_LAUNCH_WINDOW_S, now - ts.WAKE_WINDOW_S))}
+                for profile, lead in conn.execute(sql, params):
+                    found[profile].add(lead)
             except sqlite3.OperationalError as exc:
                 if "no such table" in str(exc).lower():
                     logger.debug("thread_wake: skipping uninitialized store %s (%s)", home, exc)
                     continue
                 raise
-    home = ts.homes().get(profile)
+    return found
+
+
+def leads(profile: str, now: float | None = None, *, active=None, home=None) -> list[str]:
+    """Candidates only. Pending notices and all delivery decisions remain live reads."""
+    if active is None:
+        homes = ts.homes()
+        home = homes.get(profile)
+        active = _discover([profile], homes, time.time() if now is None else now, ts.reader)
+    found = active[profile].copy()
     if home is not None:
         found.update(_pending_leads(home, profile))
     return sorted(found)
@@ -167,7 +177,6 @@ def _pending_leads(home: Path, profile: str) -> set[str]:
     if legacy:
         # Older pending records have only a hashed filename. Resolve those against the
         # launch ledger once; the next saved transition adds the stable conversation id.
-        import sqlite3
         candidates = set()
         for child_home in ts.homes().values():
             with ts.reader(child_home) as conn:
@@ -389,11 +398,38 @@ def _advance(home: Path, profile: str, tip: str, root: str, record: dict, admiss
     return False
 
 
-def deliver(home: Path, profile: str, lead: str, trace: dict | None = None) -> bool:
+def _current_owner(home, profile, readers, served) -> bool:
+    """A live profile can be removed from this gateway while a pass is running."""
+    if not readers.release_for_delivery() or readers.homes.get(profile) != home:
+        return False
+    return served is None or any(Path(path).resolve() == home for path in served())
+
+
+def _can_claim(home, lead, lineage, root, trace, readers) -> bool:
+    """A chat can acquire a lease while its children are being read."""
+    with readers.read(home) as conn:
+        row = None if conn is None else conn.execute("SELECT archived FROM sessions WHERE id=?", (lead,)).fetchone()
+        if row is None or row[0]:
+            return False
+        if ts.lineage(conn, lead) != lineage:
+            return False
+        trace["busy"] = _busy(conn, lineage)
+        trace["pending"] = _load(home, root) is not None
+        return not (trace["busy"] or trace["pending"])
+
+
+def deliver(home: Path, profile: str, lead: str, trace: dict | None = None, *,
+            readers: ts.WakeReaders | None = None, served=None) -> bool:
     """One lead chat: hand back what its threads settled, once it is idle. True when an update was admitted."""
+    batch = contextlib.nullcontext(readers) if readers is not None else contextlib.closing(ts.WakeReaders())
+    with batch as probes:
+        return _deliver(home, profile, lead, trace, probes, served)
+
+
+def _deliver(home, profile, lead, trace, readers, served) -> bool:
     trace = {} if trace is None else trace
     trace["deliver_start"] = time.monotonic()
-    with ts.reader(home) as conn:
+    with readers.read(home) as conn:
         row = None if conn is None else conn.execute("SELECT archived FROM sessions WHERE id=?", (lead,)).fetchone()
         if row is None or row[0]:
             return False  # gone, or archived: nobody is reading it
@@ -404,18 +440,25 @@ def deliver(home: Path, profile: str, lead: str, trace: dict | None = None) -> b
         busy = _busy(conn, lineage)
         trace.update(root=root, lineage=lineage, busy=busy)
     if record is not None:
+        if not _current_owner(home, profile, readers, served):
+            return False
         return _advance(home, profile, tip, root, record, admission, busy, trace)
     if busy:
         return False
-    launch_rows = ts.threads_of(profile, lineage, since=time.time() - ts.WAKE_LAUNCH_WINDOW_S)
-    items, _working = ts.wake_state(home, profile, lineage, launch_rows=launch_rows)
+    launch_rows = ts.threads_of(profile, lineage, since=time.time() - ts.WAKE_LAUNCH_WINDOW_S, readers=readers)
+    items, _working = ts.wake_state(home, profile, lineage, launch_rows=launch_rows, readers=readers)
+    if not items:
+        return False
+    active = _still_working(launch_rows, readers)
+    if not _can_claim(home, lead, lineage, root, trace, readers) or not _current_owner(home, profile, readers, served):
+        return False
     claimed = [item for item in items if ts.claim(home, item["admission_id"], item["status"])]
     if not claimed:
         return False
-    done = {item["thread_id"] for item in claimed}
+    done = {(item["profile"], item["thread_id"]) for item in claimed}
     pairs = [[item["admission_id"], item["status"]] for item in claimed]
     record = {"key": _key(pairs), "items": pairs,
-              "text": render(claimed, _still_working(profile, lineage, done, launch_rows=launch_rows), profile)}
+              "text": render(claimed, [title for ids, title in active if not ids & done], profile)}
     _save(home, root, record)  # before the submit: a lost answer is never permission for a second turn
     trace['pending'] = True
     return _submit(home, tip, record, profile, trace)
@@ -431,7 +474,7 @@ class Sweeper:
         # (home, lead) -> (next due, expiry, first hint); all times are monotonic.
         self._rechecks: dict[tuple, tuple[float, float, float | None]] = {}
 
-    def targeted(self, now=None, seen=None) -> int:
+    def targeted(self, now=None, seen=None, *, readers=None) -> int:
         """Drain advisory targets, resolving only stores this owner still serves."""
         pass_start = time.monotonic()
         with _hint_lock:
@@ -439,6 +482,8 @@ class Sweeper:
             _targets.clear()
         if not targets:
             return 0
+        if readers:
+            readers.close()  # A nested hinted pass can block in the owner.
         now = time.monotonic() if now is None else now
         seen = {} if seen is None else seen
         served = {Path(home).resolve() for home in self._homes()}
@@ -450,6 +495,8 @@ class Sweeper:
                 if home not in served:
                     continue
                 profile = ts.profile_of(home)
+                if homes.get(profile) != home:
+                    continue
                 resolved = [((home, profile, sid), False)]
                 with ts.reader(home) as conn:
                     launch = ts.launch_of(conn, profile, ts.lineage(conn, sid)) if conn is not None else None
@@ -474,22 +521,32 @@ class Sweeper:
         now = time.monotonic() if now is None else now
         seen = {} if seen is None else seen
         prune = time.time() - self._pruned > 86_400
-        delivered = 0
-        for home in self._homes():
-            home = Path(home).resolve()
-            profile = ts.profile_of(home)
-            if prune:
-                ts.prune_markers(home)
-            delivered += self.targeted(now, seen)
-            for lead in leads(profile):
-                delivered += self.targeted(now, seen)
-                delivered += self._one(home, profile, lead, now, seen=seen,
-                                       trace={'trigger': 'sweep', 'pass_start': now})
+        served = list(dict.fromkeys(Path(home).resolve() for home in self._homes()))
+        if not served:
+            return 0
+        delivered = self.targeted(now, seen)
+        with contextlib.closing(ts.WakeReaders()) as readers:
+            profiles = {path: profile for profile, path in readers.homes.items() if path in served}
+            if not profiles:
+                return delivered
+            active = _discover(profiles.values(), readers.homes, time.time(), readers.read)
+            for home in served:
+                profile = profiles.get(home)
+                if profile is None or ts.homes().get(profile) != home:
+                    continue
+                if prune:
+                    ts.prune_markers(home)
+                delivered += self.targeted(now, seen, readers=readers)
+                for lead in leads(profile, active=active, home=home):
+                    delivered += self.targeted(now, seen, readers=readers)
+                    delivered += self._one(home, profile, lead, now, seen=seen, readers=readers,
+                                           trace={'trigger': 'sweep', 'pass_start': now})
         if prune:
             self._pruned = time.time()
         return delivered
 
-    def _one(self, home: Path, profile: str, lead: str, now: float, *, seen=None, child=False, trace=None) -> bool:
+    def _one(self, home: Path, profile: str, lead: str, now: float, *, seen=None, child=False, trace=None,
+             readers=None) -> bool:
         key = (home, lead)
         not_before, backoff = self._retry.get(key, (0.0, 0.0))
         if now < not_before:
@@ -511,7 +568,7 @@ class Sweeper:
             seen[key] = (False, {})
         ok = False
         try:
-            ok = deliver(home, profile, lead, trace=trace)
+            ok = deliver(home, profile, lead, trace=trace, readers=readers, served=self._homes)
         except Exception:  # health: allow BLE001 -- one lead's failure must not stop the others' updates
             first = backoff == 0.0
             backoff = min(max(backoff * 2, BACKOFF_S), BACKOFF_MAX_S)
@@ -551,7 +608,11 @@ class Sweeper:
                 if now >= expiry or home not in served:
                     self._rechecks.pop(key, None)
                 else:
-                    self._one(home, ts.profile_of(home), lead, now, seen=seen,
+                    profile = ts.profile_of(home)
+                    if ts.homes().get(profile) != home:
+                        self._rechecks.pop(key, None)
+                        continue
+                    self._one(home, profile, lead, now, seen=seen,
                               trace={'trigger': 'recheck', 'hinted': hinted, 'pass_start': now})
         finally:
             # Discovery can fail before _one; do not hot-loop the same due entries.

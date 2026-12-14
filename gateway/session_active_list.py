@@ -38,7 +38,8 @@ async def active_list(connection, ref, params):
         raise AuthorityRefusal('invalid_params')
     if 'session:read' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
-    from gateway.session_live_listing import live_entries, _readable
+    from gateway.session_history_mount import LISTED_BINDINGS
+    from gateway.session_live_listing import live_entries, _mounts, _readable
     from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
     authority = connection.authority
     current = str(params.get('current_session_id') or '')
@@ -48,20 +49,33 @@ async def active_list(connection, ref, params):
                if entry.row.get('source') not in INTERNAL_LISTING_SOURCES and not entry.closed]
     if not entries:
         return {'sessions': []}
-    # Binding the repository can take the handle lock too.
-    def read_parents():
-        return authority.persistence.lineage.thread_parents(
+    # Neither the repository lock nor a status lock belongs on the event loop.
+    def read_details():
+        parents = authority.persistence.lineage.thread_parents(
             [entry.session_id for entry in entries], include_continuations=True)
+        return parents, _statuses(entries)
 
-    parents = await asyncio.to_thread(read_parents)
-    statuses = await asyncio.to_thread(_statuses, entries)
+    def read_bindings(mounts):
+        return authority.persistence.bindings.history_bindings(mounts)
+
+    parents, statuses = await asyncio.to_thread(read_details)
+    # Reauthorize against fresh bindings AFTER the status read. A view of imported history
+    # otherwise runs one synchronous SQLite query per mounted chat on the event loop.
+    ids = [entry.session_id for entry in entries]
+    bindings = {}
+    while not (authority.retiring or authority.retired) and (mounts := _mounts(authority, ids, bindings)):
+        bindings |= await asyncio.to_thread(read_bindings, mounts)
     if authority.retiring or authority.retired:
-        return {'sessions': []}  # parked or unserved during the read, as ``live_entries`` answers
+        return {'sessions': []}
+    token = LISTED_BINDINGS.set(bindings)
+    try:
+        visible = [(entry, status) for entry, status in zip(entries, statuses)
+                   if authority.sessions.get(entry.session_id) is entry.live
+                   and _readable(authority, connection.actor, entry.session_id)]
+    finally:
+        LISTED_BINDINGS.reset(token)
     rows = []
-    for entry, status in zip(entries, statuses):
-        if (authority.sessions.get(entry.session_id) is not entry.live
-                or not _readable(authority, connection.actor, entry.session_id)):
-            continue  # retired or restored anew during the read, as ``live_entries`` drops one
+    for entry, status in visible:
         row = entry.row
         sid, started = entry.session_id, float(row.get('started_at') or 0)
         rows.append({'current': sid == current, 'id': sid, 'session_key': sid,

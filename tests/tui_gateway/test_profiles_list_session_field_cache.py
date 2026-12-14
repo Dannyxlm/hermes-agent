@@ -8,12 +8,13 @@ roster silently paints a stale preview.
 from __future__ import annotations
 
 import os
+import sqlite3
 import time
 
 import pytest
 
 import tui_gateway.server as srv
-from persistence_assembly import open_persistence, profile_scope
+from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tui_gateway import profile_roster_cache as cache
 
@@ -103,3 +104,37 @@ def test_a_settled_store_is_served_from_the_memo(tmp_path):
 
     assert second == first
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("method, missing, present", [
+    ("get_by_title", "canonical_session", "last_session"),
+    ("list_sessions", "last_session", "canonical_session"),
+])
+def test_partial_roster_read_recovers_without_a_write(home, monkeypatch, method, missing, present):
+    bob = home / "profiles" / "bob"
+    _seed(bob, "example", "Bot Chat")
+    with open_persistence_reader(bob) as db:
+        repository = type(db.sessions)
+    monkeypatch.setattr(cache, "mtime_is_racy", lambda _: False)
+
+    def busy(*args, **kwargs):
+        raise sqlite3.OperationalError("busy")
+
+    with monkeypatch.context() as transient:
+        transient.setattr(repository, method, busy)
+        partial = _row("bob")
+        assert partial[missing] is None
+        assert partial[present]["id"] == "example"
+
+    recovered = _row("bob")
+    assert recovered[missing]["id"] == recovered[present]["id"] == "example"
+    # A successful read, including an absent worker, remains reusable.
+    monkeypatch.setattr(repository, method, busy)
+    assert _row("bob")[missing] == recovered[missing]
+
+
+def test_confirmed_empty_fields_are_reused(tmp_path):
+    _store_files(tmp_path, time.time_ns() - 60 * 1_000_000_000)
+    empty = {"last_session": None, "worker_session": None, "canonical_session": None}
+    assert cache.cached_session_fields(tmp_path, lambda: dict(empty)) == empty
+    assert cache.cached_session_fields(tmp_path, lambda: pytest.fail("duplicate poll")) == empty

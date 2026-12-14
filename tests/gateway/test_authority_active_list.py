@@ -124,3 +124,30 @@ async def test_a_turn_blocked_on_a_prompt_reads_waiting(owner, monkeypatch):
     controls = owner.authority.sessions['chat'].controls
     monkeypatch.setattr(controls, 'waiting_kinds', lambda: ['approval'])
     assert (await owner.active())['chat']['status'] == 'waiting'
+
+
+@pytest.mark.asyncio
+async def test_active_list_walks_only_one_selected_chain_for_its_live_aliases(owner, monkeypatch):
+    from gateway.session_authority import LiveSession
+
+    store = owner.authority.persistence
+    _seed_thread_launch(store, 'thread:plain', 'chat')
+    seed_session(store, 'root', 'desktop', end_reason='compression')
+    _seed_thread_launch(store, 'thread:root', 'root')
+    seed_session(store, 'middle', 'desktop', parent_session_id='root', end_reason='compression')
+    seed_session(store, 'tip', 'desktop', parent_session_id='middle')
+    source = owner.authority.sessions['chat'].source
+    for sid in ('tip', 'middle', 'root'):
+        owner.authority.sessions[sid] = LiveSession(source, sid)
+    repository = type(store.lineage)
+    original, walks = repository.lineage, []
+
+    def counted(self, sid):
+        walks.append(sid)
+        return original(self, sid)
+
+    monkeypatch.setattr(repository, 'lineage', counted)
+    rows = await owner.active()
+    assert set(rows) == {'chat', 'root', 'middle', 'tip'}
+    assert all(row['thread_parent_id'] == 'opening-chat' for row in rows.values())
+    assert len(walks) == 1 and 'chat' not in walks
