@@ -55,7 +55,7 @@ def test_gated_auth_middleware_verifies_tokens_off_event_loop(monkeypatch):
     assert verify_threads[0] != loop_thread
 
 
-def test_profile_sessions_cache_ignores_wal_churn_and_invalidates_on_mutation(tmp_path, monkeypatch):
+def test_profile_sessions_cache_ignores_uncommitted_wal_churn_and_refreshes_on_commit(tmp_path, monkeypatch, request):
     from hermes_cli.web_routers import profile_sessions_cache as psc
     from hermes_cli.web_routers import profiles
 
@@ -66,8 +66,15 @@ def test_profile_sessions_cache_ignores_wal_churn_and_invalidates_on_mutation(tm
 
     home = tmp_path / "p1"
     home.mkdir()
-    (home / "state.db").write_bytes(b"db")
-    (home / "state.db-wal").write_bytes(b"wal-1")
+    # An invalid file has no trustworthy version. Spill an uncommitted
+    # transaction to a real WAL, then commit a different write in place.
+    writer = sqlite3.connect(home / "state.db")
+    request.addfinalizer(writer.close)
+    assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    writer.execute("CREATE TABLE sample (id INTEGER)")
+    writer.commit()
+    assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    writer.execute("PRAGMA cache_size=3")
 
     monkeypatch.setattr(profiles, "_profile_targets", lambda _label: [("p1", home)])
     monkeypatch.setattr(profiles, "_scoped_profile_targets", lambda _label, _p: [("p1", home)])
@@ -76,19 +83,24 @@ def test_profile_sessions_cache_ignores_wal_churn_and_invalidates_on_mutation(tm
     calls = 0
 
     @psc.profile_sessions_response_cache("sidebar")
-    def fake_sidebar(recents_profile: str = "all", recents_exclude: str | None = None):
+    def fake_sidebar(recents_profile: str = "all", recents_exclude: str | None = None, *, snapshot=None):
         nonlocal calls
+        assert snapshot.targets == (("p1", home),)
         calls += 1
         return {"recents": {"sessions": [{"id": f"s-{calls}", "started_at": 0}]}, "cron": {"sessions": []}, "messaging": {"sessions": []}}
 
     first = json.loads(fake_sidebar().body)
     assert first["recents"]["sessions"][0]["id"] == "s-1"
 
-    # Mutate WAL bytes; cache MUST still hit without calling fake_sidebar again.
-    (home / "state.db-wal").write_bytes(b"wal-2-churned-by-heartbeat")
+    wal = home / "state.db-wal"
+    assert wal.stat().st_size == 0
+    writer.execute("INSERT INTO sample VALUES (zeroblob(131072))")
+    spilled = wal.stat().st_size
+    assert spilled > 0
     second = json.loads(fake_sidebar().body)
     assert second["recents"]["sessions"][0]["id"] == "s-1"
     assert calls == 1
+    writer.rollback()
 
     # Explicit invalidation MUST bust the cache immediately.
     psc.invalidate_profile_cache(home)
@@ -106,11 +118,16 @@ def test_profile_sessions_cache_ignores_wal_churn_and_invalidates_on_mutation(tm
     # Resetting only the test latch restores the still-valid healthy cache key.
     assert json.loads(fake_sidebar().body)["recents"]["sessions"][0]["id"] == "s-2"
 
+    writer.execute("INSERT INTO sample VALUES (1)")
+    writer.commit()
+    assert wal.stat().st_size == spilled
+    assert json.loads(fake_sidebar().body)["recents"]["sessions"][0]["id"] == "s-4"
 
-def test_profile_fanout_executes_concurrently():
+
+def test_profile_fanout_keeps_two_readers_busy_and_preserves_order():
     from hermes_cli.web_routers.profiles import _fanout_profile_calls
 
-    barrier = threading.Barrier(4, timeout=3.0)
+    barrier = threading.Barrier(2, timeout=3.0)
     seen_threads: list[int] = []
 
     def work(item):
@@ -120,7 +137,7 @@ def test_profile_fanout_executes_concurrently():
 
     out = _fanout_profile_calls([1, 2, 3, 4], work)
     assert out == [2, 4, 6, 8]
-    assert len(set(seen_threads)) >= 2
+    assert len(set(seen_threads)) == 2
 
 
 def test_mobile_history_page_uses_no_sqlite_udf(tmp_path, monkeypatch):

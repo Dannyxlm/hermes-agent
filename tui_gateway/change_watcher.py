@@ -714,6 +714,7 @@ def _reset_change_notice_state() -> None:
     """Reset per-profile change-notice sequence counters and watcher caches (test isolation)."""
     global _watched_homes_cache
     _change_notice_log.reset()
+    _project_observations.clear()
     _change_backoff.clear()
     _resolved_paths_cache.clear()
     _watched_homes_cache = None
@@ -785,25 +786,45 @@ def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
     return payload
 
 
-def _projects_sig():
-    """Per-profile stat signature of projects.db (+ WAL) for the watcher home and every served
-    sibling profile. The CLI and other windows write projects.db directly — nothing in
-    their process touches this gateway's transports — so the file is the only shared
-    signal, exactly like state.db (#53046, #56757).
+# The watcher is the sole poller. Retain one observation per currently watched
+# profile, never a DB handle. A probe generation change means data_version reset.
+_project_observations: dict[Path, tuple] = {}
 
-    An empty WAL is skipped: every WAL-mode reader creates one and the last close deletes it, so
-    counting it turned each projects.tree read into a projects.changed that triggered more reads.
-    A commit still moves the signature, as WAL frames and then as the checkpointed DB file."""
+
+def _projects_sig():
+    """A reader-created empty WAL and a passive checkpoint need no tree refresh.
+    A writer reusing a WAL frame within the same timestamp tick does."""
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+
     sigs: dict[str, tuple] = {}
+    observed = {}
     for profile, root in _watched_profile_homes().items():
-        paths = [root / "projects.db"]
-        wal = root / "projects.db-wal"
+        db = root / "projects.db"
+        version = None
+        # During creation the file may not even have its SQLite header yet.
         with contextlib.suppress(OSError):
-            if wal.stat().st_size:
-                paths.append(wal)
-        fsig = _files_sig(paths)
-        if fsig:
-            sigs[profile] = fsig
+            if db.stat().st_size >= 100:
+                version = sqlite_data_version_token(db)
+        old, files, revision = _project_observations.get(root, (None, (), 0))
+        if version is None or version != old:
+            paths = [db]
+            wal = root / "projects.db-wal"
+            with contextlib.suppress(OSError):
+                if wal.stat().st_size:
+                    paths.append(wal)
+            current = _files_sig(paths)
+            if not current:
+                continue
+            # Compare data_version only on the same probe. On turnover or an
+            # unavailable probe, keep the stat fallback and avoid refresh loops.
+            comparable = version is not None and old is not None and version[:2] == old[:2]
+            if comparable or current != files:
+                revision += 1
+            files = current
+        observed[root] = (version, files, revision)
+        sigs[profile] = (root, version[0] if version is not None else _db_identity(db), revision)
+    _project_observations.clear()
+    _project_observations.update(observed)
     return sigs
 
 
@@ -1089,20 +1110,50 @@ def _due_watch_interval(event: str, interval: float) -> float:
     return max(interval, _change_backoff.get(event, interval))
 
 
-def _invalidate_listing_caches(event: str) -> None:
-    """Drop the dashboard's revision-keyed listing caches and the mobile history pages when the
-    watcher sees their store move (writes from other processes never call the in-process hooks)."""
-    if event == "sessions.changed":
-        with contextlib.suppress(Exception):
-            from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
-            invalidate_profile_cache()
-        with contextlib.suppress(Exception):
-            from tui_gateway.mobile_history_cache import history_pages
-            history_pages.invalidate_all()
-    elif event == "projects.changed":
-        with contextlib.suppress(Exception):
-            from hermes_cli.web_routers.profile_sessions_cache import invalidate_projects_tree_cache
-            invalidate_projects_tree_cache()
+def _changed_listing_homes(event: str, before: dict, after: dict) -> list[Path | None]:
+    """Narrow only when the same stores still serve the same names.
+
+    The notification can omit a delta or even be suppressed. Use the two
+    observations themselves so a quiet change still retires its cache.
+    """
+    if before.keys() != after.keys():
+        return [None]
+    homes = []
+    for name, current in after.items():
+        old = before[name]
+        if old == current:
+            continue
+        if event == "sessions.changed":
+            if (current.db_path is None or current.db_identity is None or current.sig is None
+                    or old.db_path != current.db_path or old.db_identity != current.db_identity):
+                return [None]
+            homes.append(current.db_path.parent)
+        else:
+            if old[:2] != current[:2] or current[1] is None:
+                return [None]
+            homes.append(current[0])
+    return homes or [None]
+
+
+def _invalidate_listing_caches(event: str, before, after) -> None:
+    if event not in ("sessions.changed", "projects.changed"):
+        return
+    try:
+        homes = _changed_listing_homes(event, before, after)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        homes = [None]
+    for home in homes:
+        if event == "sessions.changed":
+            with contextlib.suppress(Exception):
+                from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+                invalidate_profile_cache(home)
+            with contextlib.suppress(Exception):
+                from tui_gateway.mobile_history_cache import history_pages
+                history_pages.invalidate(home)
+        else:
+            with contextlib.suppress(Exception):
+                from hermes_cli.web_routers.profile_sessions_cache import invalidate_projects_tree_cache
+                invalidate_projects_tree_cache(home)
 
 
 def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_fn, *, clock,
@@ -1146,7 +1197,7 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
         _finish(changed=True)
         return
     _change_sigs[event] = sig
-    _invalidate_listing_caches(event)
+    _invalidate_listing_caches(event, before, sig)
     if payload is None:
         _finish(changed=False)
         return

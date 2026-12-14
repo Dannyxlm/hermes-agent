@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Optional
 
 from fastapi import HTTPException
@@ -41,6 +43,20 @@ def config_write_scope(profile: Optional[str]):
             yield
 
 
+# Reads and edits using _profile_scope serialize on one process-wide lock.
+# Let a second worker prepare the next profile while the first holds it.
+# Neither the holder nor a burst of waiters can consume the loop's default
+# executor, which chat needs before accepting a WebSocket. Cancellation can
+# discard a queued call, but a running call keeps its worker until it exits.
+_PROFILE_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="profile-web")
+
+
+async def on_profile_pool(fn: Callable[..., Any], *args: Any) -> Any:
+    """Preserve the caller's task-local home and secrets just like to_thread."""
+    return await asyncio.get_running_loop().run_in_executor(
+        _PROFILE_POOL, contextvars.copy_context().run, fn, *args)
+
+
 async def scoped_to_thread(profile: Optional[str], fn: Callable[[], Any]) -> Any:
     """Run ``fn()`` inside ``_profile_scope(profile)`` on a worker thread."""
 
@@ -48,7 +64,7 @@ async def scoped_to_thread(profile: Optional[str], fn: Callable[[], Any]) -> Any
         with _profile_scope(profile):
             return fn()
 
-    return await asyncio.to_thread(_run)
+    return await on_profile_pool(_run)
 
 
 async def config_scoped_to_thread(profile: Optional[str], fn: Callable[[], Any]) -> Any:

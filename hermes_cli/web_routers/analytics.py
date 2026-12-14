@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from hermes_cli.config import get_config_path, read_raw_config
 from hermes_cli.web_deps import late
-from hermes_cli.web_routers._common import corrupt_store_as_status, http_failure
+from hermes_cli.web_routers._common import corrupt_store_as_status, http_failure, on_profile_pool
 from hermes_cli.web_server_profiles import (
     _approval_mode_of, _aux_task_summary, _aux_usage_rows, _broadcast_gateway_session_info, _is_other_profile, _merge_aux_into_by_model,
 )
@@ -54,7 +54,7 @@ async def get_config_raw(profile: Optional[str] = None):
             return {"yaml": "", "path": str(path)}
         return {"yaml": path.read_text(encoding="utf-8-sig"), "path": str(path)}  # config-reader: ok — file tooling (gated above)
 
-    return await asyncio.to_thread(_run)
+    return await on_profile_pool(_run)
 
 
 @router.put("/api/config/raw")

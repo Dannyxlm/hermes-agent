@@ -20,21 +20,16 @@ import inspect
 import json
 import logging
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-import anyio
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import FileResponse
 
 from gateway.session_policy import SURFACE_GROUPS
 from hermes_cli.session_listing import subagent_listing_scope
@@ -42,10 +37,12 @@ from hermes_cli.web_deps import late
 from hermes_cli.config import get_process_hermes_home
 from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.profiles import ProfileIdentitySettlementPending
+from hermes_cli.profile_export.server import Download, save_archive
 from hermes_cli.web_server_gateway import _strip_session_list_rows
 from hermes_cli.web_routers.profile_sessions_cache import (
-    invalidate_profile_cache, invalidate_projects_tree_cache, profile_revision,
-    profile_sessions_response_cache, projects_tree_revision)
+    invalidate_profile_cache, invalidate_projects_tree_cache, listing_db_version, profile_revision,
+    ListingSnapshot, profile_sessions_response_cache)
+from hermes_constants import get_hermes_home_override
 from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
 )
@@ -53,7 +50,7 @@ from hermes_cli.web_server_sessions import _open_session_db_at_path
 from hermes_cli.web_routers.sessions import _listing_counts, _listing_rows
 from gateway.session_persistence import owner_rule
 from persistence import AuthorityRefusal, SessionId, StorageState
-from persistence.conversation.sessions import SessionCountQuery, SessionQuery, SessionWindow
+from persistence.conversation.sessions import SessionQuery, SessionWindow
 from persistence_assembly import profile_scope, storage_health, store_location
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
@@ -207,45 +204,184 @@ def _tag_rows(rows: list[dict[str, Any]], name: str, now: float) -> list[dict[st
     return rows
 
 
-def _pinned_window(rows: list[dict[str, Any]], offset: int, cap: int) -> list[dict[str, Any]]:
-    """``rows[offset:offset+cap]`` plus every pinned row past it: the per-profile queries
-    back-fill pinned rows past their LIMIT, so truncating on recency alone would drop them."""
-    window = rows[offset:offset + cap]
-    if len(rows) > offset + cap:
-        seen = {id(s) for s in window}
-        window.extend(s for s in rows[offset + cap:] if s.get("pinned") and id(s) not in seen)
-    return window
+def _pinned_window(rows: list[dict[str, Any]], offset: int, cap: int,
+                   archived: str = "include") -> list[dict[str, Any]]:
+    """Page the same population as the SQL count before appending backfilled pins.
+
+    An archived pin must not push a live row past the last page, or vice versa.
+    Preserve the order within each group. A pin on a previous page stays there.
+    """
+    window, extra, outside = [], [], []
+    cursor = 0
+    for row in rows:
+        if archived != "include" and bool(row.get("archived")) != (archived == "only"):
+            if row.get("pinned"):
+                outside.append(row)
+            continue
+        if offset <= cursor < offset + cap:
+            window.append(row)
+        elif cursor >= offset + cap and row.get("pinned"):
+            extra.append(row)
+        cursor += 1
+    return window + extra + outside
 
 
 def _recency(s: dict[str, Any]) -> Any:
     return s.get("last_active") or s.get("started_at") or 0
 
 
-def _hydrate_profile_windows(windows, targets, errors, now, *, compact_rows=True):
-    failed = set()
-    for name, home in targets:
-        selected = [row for window in windows for row in window if row['profile'] == name]
-        if not selected:
+def _row_root(row):
+    return row.get("_lineage_root_id") or row["id"]
+
+
+def _hydrate_profile_windows(windows, reads, now, *, read_previews):
+    """Hydrate only the visible roots that the ranking reader did not already fill."""
+    previews = {r.name: r.slices.setdefault("previews", {}) for r in reads if r.slices is not None}
+    missing = {}
+    for window in windows:
+        for row in window:
+            name, root = row["profile"], _row_root(row)
+            if root not in previews[name]:
+                missing.setdefault(name, {})[root] = row
+
+    complete = True
+
+    def hydrate(read):
+        nonlocal complete
+        name = read.name
+        loaded = _read_profile_db(
+            name, read.home, read.errors,
+            lambda store: read_previews(store, read, read.slices, missing[name]))
+        if loaded is None:
+            if not read.errors:  # The store existed while ranking and vanished before this read.
+                _no_store_file(name, read.errors)
+            read.slices = None
+            complete = False
+        else:
+            read.slices, ready = loaded
+            complete = complete and ready
+
+    # Reopening readers for these small batches in parallel costs more than
+    # the lookups themselves. Reserve the shared workers for ranking.
+    for read in reads:
+        if read.name in missing:
+            hydrate(read)
+    if not complete:
+        return missing.keys(), False
+    owned = {}
+    for window in windows:
+        result = []
+        for row in window:
+            name = row["profile"]
+            hydrated = dict(previews[name][_row_root(row)])
+            result.append(hydrated)
+            owned.setdefault(name, []).append(hydrated)
+        window[:] = result
+    for name, rows in owned.items():
+        _tag_rows(rows, name, now)
+    return missing.keys(), True
+
+
+@dataclass
+class _ListRead:
+    name: str
+    home: Path
+    scope: tuple
+    key: tuple | None
+    slices: dict | None
+    errors: list
+    reranked: bool = False
+
+
+def _read_ranked_windows(targets, errors, now, *, snapshot, scope_for, query, rank, select, compact_rows=True):
+    """Merge profile-local rankings, then hydrate only rows in the visible global windows.
+
+    The cold path fans out. For a single miss the final window is known while the
+    ranking reader is still open. A previously hidden sibling can enter the
+    window too, so fill any missing previews from that sibling before returning.
+    """
+    scopes = {v.name: v.subagents for v in snapshot.profiles} if snapshot is not None else {}
+
+    def prepare(target):
+        name, home = target
+        path = _profile_state_db(home)
+        read = _ListRead(name, home, (), None, None, [])
+        if path is None:
+            _no_store_file(name, read.errors)
+        if path is None or not path.exists():
+            return read
+        scope = scopes.get(name)
+        if scope is None:
+            read.scope = scope_for(home)
+        else:
+            agents, excluded = scope
+            read.scope = (agents, list(excluded) if excluded is not None else None)
+        if query is not None and _SIDEBAR_CACHE_TTL_SECONDS > 0:
+            agents, excluded = read.scope
+            read.key = (str(path), _sidebar_version(path, home), name,
+                        get_hermes_home_override(), query, agents,
+                        None if excluded is None else tuple(excluded))
+            read.slices = _sidebar_profile_cache_get(read.key)
+        return read
+
+    reads = [prepare(target) for target in targets]
+    pending = [r for r in reads if r.scope and r.slices is None]
+
+    def ranked():
+        return {r.name: r.slices for r in reads if r.slices is not None}
+
+    def read_previews(store, read, slices, selected):
+        rows = store.sessions.hydrate_listing(list(selected.values()), compact_rows=compact_rows)
+        previews = {_row_root(row): row for row in rows}
+        if selected.keys() <= previews.keys():
+            slices.setdefault("previews", {}).update(previews)
+            return slices, True
+        # A concurrent delete can remove a ranked root without raising a read error.
+        # Re-rank only that owner once, then let a second miss surface as a retryable failure.
+        if read.reranked:
+            raise RuntimeError("Session list changed while loading previews. Retry the listing.")
+        read.reranked = True
+        return rank(store, read.scope), False
+
+    windows = None
+
+    def scan(read):
+        def load(store):
+            nonlocal windows
+            slices = rank(store, read.scope)
+            if len(pending) == 1:
+                visible = select({**ranked(), read.name: slices})
+                selected = {_row_root(row): row for window in visible.values() for row in window
+                            if row["profile"] == read.name}
+                if selected:
+                    slices, ready = read_previews(store, read, slices, selected)
+                    if not ready:
+                        return slices
+                windows = visible
+            return slices
+        read.slices = _read_profile_db(read.name, read.home, read.errors, load)
+
+    _fanout_profile_calls(pending, scan)
+    filled = set()
+    while True:
+        if windows is None:
+            windows = select(ranked())
+        added, complete = _hydrate_profile_windows(windows.values(), reads, now, read_previews=read_previews)
+        filled.update(added)
+        if complete:
+            break
+        # Each pass re-ranked or removed a profile. Reapply offsets and pins,
+        # reusing every healthy sibling's previews.
+        windows = None
+    scanned = {r.name for r in pending}
+    for read in reads:
+        errors.extend(read.errors)
+        if read.slices is None or read.key is None or (read.name not in scanned and read.name not in filled):
             continue
-        hydrated = _read_profile_db(name, home, errors,
-            lambda store: store.sessions.hydrate_listing(selected, compact_rows=compact_rows))
-        if hydrated is None:
-            failed.add(name)
-        by_root = {row.get('_lineage_root_id') or row['id']: row for row in hydrated or []}
-        for window in windows:
-            result, owned = [], []
-            for row in window:
-                if row['profile'] != name:
-                    result.append(row)
-                    continue
-                full = by_root.get(row.get('_lineage_root_id') or row['id'])
-                if full is not None:
-                    hydrated_row = dict(full)
-                    result.append(hydrated_row)
-                    owned.append(hydrated_row)
-            _tag_rows(owned, name, now)
-            window[:] = result
-    return failed
+        path, version = read.key[:2]
+        if version == _sidebar_version(Path(path), read.home):
+            _sidebar_profile_cache_put(read.key, read.slices, extend=read.name not in scanned)
+    return ranked(), windows
 
 
 def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
@@ -276,7 +412,6 @@ def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
         if store is not None:
             store.close()
 
-
 def _corrupt_profile_stores(targets) -> dict[str, str]:
     """``{profile: "corrupt"}`` for every scanned profile whose state.db this process has latched
     as structurally corrupt (the store's health latch). Lets Desktop tell an empty or partial list
@@ -293,7 +428,9 @@ _SIDEBAR_CACHE_MAX_ENTRIES = 32
 _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES = 256
 _SIDEBAR_PROFILE_CACHE = OrderedDict()
 _SIDEBAR_PROFILE_CACHE_LOCK = threading.Lock()
-_PROFILE_FANOUT_WORKERS = 8
+# Leave a second reader for a slow store. More simultaneous cold SQLite
+# opens compete with chat work and increase CPU time across reconnects.
+_PROFILE_FANOUT_WORKERS = 2
 _PROFILE_FANOUT_POOL = ThreadPoolExecutor(
     max_workers=_PROFILE_FANOUT_WORKERS, thread_name_prefix="profile-fanout")
 
@@ -310,57 +447,79 @@ def _fanout_profile_calls(targets, worker):
     return [future.result() for future in futures]
 
 
-def _sidebar_db_identity(db_path: Path):
-    """(st_dev, st_ino) of state.db only; avoids WAL churn invalidating per-profile caches."""
+def _sidebar_db_fingerprint(db_path: Path, home: Optional[Path] = None):
+    """Track file replacement and journal transitions, not each append.
+
+    The slice key separately requires a committed SQLite version. An empty
+    reader-created WAL has the same meaning as no WAL.
+    """
+    resolved_home = home if home is not None else db_path.parent
     try:
         stat = db_path.stat()
     except OSError:
         return None
-    return (stat.st_dev, stat.st_ino)
+    has_wal = False
+    with contextlib.suppress(OSError):
+        has_wal = Path(f"{db_path}-wal").stat().st_size > 0
+    return ((stat.st_dev, stat.st_ino), has_wal, profile_revision(resolved_home))
 
 
-def _sidebar_db_fingerprint(db_path: Path, home: Optional[Path] = None):
-    """Key per-profile slice cache on DB inode identity + explicit mutation revision."""
-    resolved_home = home if home is not None else db_path.parent
-    return (_sidebar_db_identity(db_path), profile_revision(resolved_home))
+def _sidebar_version(path, home):
+    if storage_health(profile_scope(home=Path(home))).storage_state() != StorageState.OK:
+        return object()
+    return (_sidebar_db_fingerprint(path, home), listing_db_version(path), str(Path(home).resolve()))
+
+
+_LISTING_SLICES_MAX_BYTES = 32 * 1024 * 1024
 
 
 def _sidebar_profile_cache_get(key):
     if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
         return None
-    now = time.monotonic()
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         entry = _SIDEBAR_PROFILE_CACHE.get(key)
         if entry is None:
             return None
-        expires_at, value = entry
-        if now >= expires_at:
+        expires_at, payload = entry
+        if time.monotonic() >= expires_at:
             _SIDEBAR_PROFILE_CACHE.pop(key, None)
             return None
         _SIDEBAR_PROFILE_CACHE.move_to_end(key)
-        return copy.deepcopy(value)
+    return json.loads(payload)
 
 
-def _sidebar_profile_cache_put(key, value):
+def _sidebar_profile_cache_put(key, value, *, extend=False):
+    # Mutating the merged window must never mutate inputs used for another
+    # scope. Store JSON values as immutable bytes. Encode/decode off the lock.
+    try:
+        payload = json.dumps(value, separators=(",", ":"), allow_nan=False).encode()
+    except (TypeError, ValueError, OverflowError):
+        return
+    if len(payload) > _LISTING_SLICES_MAX_BYTES:
+        return
     db_path, fingerprint = key[:2]
-    snapshot = copy.deepcopy(value)
     expires_at = time.monotonic() + _PROJECTS_TREE_STALE_SECONDS
     with _SIDEBAR_PROFILE_CACHE_LOCK:
-        # A changed DB identity or revision obsoletes older parameter variants for that profile.
-        for existing in [k for k in _SIDEBAR_PROFILE_CACHE
-                         if k[0] == db_path and k[1] != fingerprint]:
-            _SIDEBAR_PROFILE_CACHE.pop(existing, None)
-        _SIDEBAR_PROFILE_CACHE[key] = (expires_at, snapshot)
-        _SIDEBAR_PROFILE_CACHE.move_to_end(key)
-        while len(_SIDEBAR_PROFILE_CACHE) > _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES:
-            _SIDEBAR_PROFILE_CACHE.popitem(last=False)
+        cache = _SIDEBAR_PROFILE_CACHE
+        if extend:
+            current = cache.get(key)
+            if current is None or current[0] <= time.monotonic():
+                return
+            expires_at = current[0]
+        for old in [k for k in cache if k[0] == db_path and k[1] != fingerprint]:
+            del cache[old]
+        cache[key] = (expires_at, payload)
+        cache.move_to_end(key)
+        size = sum(len(body) for _, body in cache.values())
+        while len(cache) > _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES or size > _LISTING_SLICES_MAX_BYTES:
+            _, (_, removed) = cache.popitem(last=False)
+            size -= len(removed)
 
 
 def _sidebar_profile_cache_clear():
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         _SIDEBAR_PROFILE_CACHE.clear()
     invalidate_profile_cache()
-
 
 def _profile_state_db(home) -> Optional[Path]:
     return store_location(profile_scope(home=Path(home)))
@@ -476,101 +635,32 @@ def _sidebar_singleflight_cache(
     return wrapped
 
 
-def _projects_tree_swr_cache(func):
-    """Per-profile SWR + revision-keyed single-flight cache for ``/api/profiles/projects/tree``."""
-    signature = inspect.signature(func)
-    cache = OrderedDict()
-    cache_lock = threading.Lock()
-    refresh_locks: weakref.WeakValueDictionary[tuple, threading.Lock] = weakref.WeakValueDictionary()
-    revalidating: set[tuple] = set()
-    miss = object()
+def _rank_key(name, home, session_limit):
+    """The REST tree query always includes previews, excludes pins and ignores discovery.
+    Capture the owner and committed version before opening the reader.
+    """
+    if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+        return None
+    path = _profile_state_db(home)
+    if path is None or not path.exists():
+        return None
+    return (str(path), _sidebar_version(path, home), name, get_hermes_home_override(),
+            ("projects", session_limit))
 
-    def _rev_key(bound_args) -> tuple:
-        profile = bound_args.get("profile")
-        targets = _scoped_profile_targets("GET /api/profiles/projects/tree", profile)
-        rev = projects_tree_revision(tuple(home for _name, home in targets))
-        return (tuple(bound_args.items()), rev)
 
-    def _get_refresh_lock(key):
-        with cache_lock:
-            lock = refresh_locks.get(key)
-            if lock is None:
-                lock = refresh_locks[key] = threading.Lock()
-            return lock
+def _project_owner_version(name, home):
+    from hermes_cli.projects_db import projects_db_path
+    from tui_gateway import server as gateway_server
 
-    def _lookup(key):
-        now = time.monotonic()
-        with cache_lock:
-            item = cache.get(key)
-            if item is None:
-                return miss, False
-            fresh_until, stale_until, snapshot = item
-            if now >= stale_until:
-                cache.pop(key, None)
-                return miss, False
-            cache.move_to_end(key)
-            return copy.deepcopy(snapshot), now >= fresh_until
-
-    def _build_and_store(arg_key, args, kwargs, ttl):
-        with _get_refresh_lock(arg_key):
-            bound = signature.bind(*args, **kwargs)
-            bound.apply_defaults()
-            key = _rev_key(bound.arguments)
-            cached, is_stale = _lookup(key)
-            if cached is not miss and not is_stale:
-                return cached
-            result = func(*args, **kwargs)
-            if isinstance(result, dict) and result.get("errors"):
-                return result
-            try:
-                snapshot = copy.deepcopy(result)
-            except Exception:
-                _log.exception("projects tree response could not be cached")
-                return result
-            now = time.monotonic()
-            stale_ttl = max(ttl, _PROJECTS_TREE_STALE_SECONDS)
-            with cache_lock:
-                cache[key] = (now + ttl, now + stale_ttl, snapshot)
-                cache.move_to_end(key)
-                while len(cache) > _SIDEBAR_CACHE_MAX_ENTRIES:
-                    cache.popitem(last=False)
-            return result
-
-    def _schedule_revalidate(arg_key, key, args, kwargs, ttl):
-        with cache_lock:
-            if key in revalidating:
-                return
-            revalidating.add(key)
-        ctx = contextvars.copy_context()
-
-        def _bg():
-            try:
-                _build_and_store(arg_key, args, kwargs, ttl)
-            except Exception:
-                pass
-            finally:
-                with cache_lock:
-                    revalidating.discard(key)
-
-        threading.Thread(target=lambda: ctx.run(_bg), name="projects-tree-swr", daemon=True).start()
-
-    @functools.wraps(func)
-    def wrapped(*args, **kwargs):
-        ttl = _SIDEBAR_CACHE_TTL_SECONDS
-        if ttl <= 0:
-            return func(*args, **kwargs)
-        bound = signature.bind(*args, **kwargs)
-        bound.apply_defaults()
-        arg_key = tuple(bound.arguments.items())
-        key = _rev_key(bound.arguments)
-        cached, is_stale = _lookup(key)
-        if cached is not miss:
-            if is_stale:
-                _schedule_revalidate(arg_key, key, args, kwargs, ttl)
-            return cached
-        return _build_and_store(arg_key, args, kwargs, ttl)
-
-    return wrapped
+    home = Path(home)
+    owner = profile_scope(home=home)
+    if storage_health(owner).storage_state() != StorageState.OK:
+        return object(), None
+    with _hermes_home_scope(home):
+        policy = gateway_server._repo_discovery_policy()
+        version = (name, str(home), str(home.resolve()), listing_db_version(store_location(owner)),
+                   listing_db_version(projects_db_path()), gateway_server._repo_discovery_policy_key(policy))
+        return version, tuple(policy["exclude_paths"])
 
 
 def _csv_list(value: Optional[str]) -> list[str]:
@@ -746,7 +836,7 @@ def _profile_sessions_payload(
     archived: str = "exclude", order: str = "recent", profile: str = "all",
     source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
     search: str | None = None, active_before: float | None = None, max_messages: int | None = None,
-    exclude_pinned: bool = False):
+    exclude_pinned: bool = False, *, snapshot: ListingSnapshot | None = None):
     """Opens each profile's ``state.db`` directly (no dashboard backend per profile) and tags rows
     with their owning ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``
     — same projection as ``/api/sessions``. ``search`` / ``active_before`` / ``max_messages`` /
@@ -756,14 +846,17 @@ def _profile_sessions_payload(
     if order not in ("created", "recent"):
         raise HTTPException(status_code=400, detail="order must be one of: created, recent")
 
-    targets = ([_cron_profile_home(profile)] if profile and profile != "all"
+    targets = (list(snapshot.targets) if snapshot is not None else
+               [_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
 
     # Source scoping (see /api/sessions): recents pass exclude_sources=cron, the cron-jobs
     # section source=cron — two independent lists so cron sessions can't starve recents.
+    source_name = source or None
+    included, excluded = _csv_list(sources) or None, _csv_list(exclude_sources) or None
     filters = dict(
-        source=source or None, sources=_csv_list(sources) or None,
-        exclude_sources=_csv_list(exclude_sources) or None, min_message_count=max(0, min_messages),
+        source=source_name, sources=included,
+        exclude_sources=excluded, min_message_count=max(0, min_messages),
         include_archived=archived == "include", archived_only=archived == "only")
     # Over-fetch per profile so the merged+sorted window is correct for the requested page.
     # ``limit`` is already bounded to 500 by FastAPI; the offset is caller-controlled
@@ -775,66 +868,48 @@ def _profile_sessions_payload(
                                 active_before=active_before, max_messages=max_messages,
                                 exclude_pinned=exclude_pinned, owner=owner_rule() if exclude_pinned else None)
 
-    merged: list[dict[str, Any]] = []
-    totals: dict[str, int] = {}
     errors: list[dict[str, str]] = []
-    now = time.time()
 
-    def _scan_one_session_profile(target):
-        name, home = target
-        local_errors: list[dict[str, str]] = []
-        result_box: list[tuple[list[dict[str, Any]], int]] = []
+    def scope_for(home):
+        return subagent_listing_scope(home, source=source_name, sources=included, exclude_sources=excluded)
 
-        def _read(store):
-            include_subagents, exclude = subagent_listing_scope(
-                home, source=filters["source"], sources=filters["sources"],
-                exclude_sources=filters["exclude_sources"])
-            exp_source, exp_sources, local_created = _expand_surface_sources(
-                store, source=filters["source"], sources=filters["sources"])
-            scoped = {**filters, "source": exp_source, "sources": exp_sources,
-                      "exclude_sources": exclude, "include_subagents": include_subagents,
-                      "exclude_threads": True}
-            if local_created:
-                scoped["local_created_sources"] = local_created
-            if row_filter.active:
-                # The predicates read titles, previews and counts, so every row is read whole
-                # (``limit=-1``: no LIMIT) and ``total`` counts the matches.
-                rows = _listing_rows(store,
-                    limit=-1, offset=0, order_by_last_active=order == "recent",
-                    compact_rows=not full, include_pinned=True, **scoped)
-                pinned = _PinnedReach(store, row_filter.owner) if row_filter.exclude_pinned else None
-                rows = [row for row in rows if row_filter.matches(row, pinned)]
-                result_box.append(([dict(row, profile=name) for row in rows], len(rows)))
-                return
-            rows = _listing_rows(store,
-                limit=per_profile, offset=0, order_by_last_active=order == "recent",
-                # Same SQL-level blob skip as /api/sessions.
-                compact_rows=not full, include_pinned=True, selection_only=True, **scoped)
-            total_count, _ = _listing_counts(store, **scoped)
-            result_box.append(([dict(row, profile=name) for row in rows], total_count))
+    def rank(store, scope):
+        include_subagents, exclude = scope
+        exp_source, exp_sources, local_created = _expand_surface_sources(
+            store, source=source_name, sources=included)
+        scoped = {**filters, "source": exp_source, "sources": exp_sources,
+                  "exclude_sources": exclude, "include_subagents": include_subagents,
+                  "exclude_threads": True}
+        if local_created:
+            scoped["local_created_sources"] = local_created
+        if row_filter.active:
+            # The predicates need full previews and counts. Keep this unbounded result out of the cache.
+            rows = _listing_rows(store, limit=-1, offset=0, order_by_last_active=order == "recent",
+                                 compact_rows=not full, include_pinned=True, **scoped)
+            pinned = _PinnedReach(store, row_filter.owner) if row_filter.exclude_pinned else None
+            rows = [row for row in rows if row_filter.matches(row, pinned)]
+            return {"sessions": rows, "count": len(rows)}
+        rows = _listing_rows(store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
+                             compact_rows=not full, include_pinned=True, selection_only=True, **scoped)
+        total_count, _ = _listing_counts(store, **scoped)
+        return {"sessions": rows, "count": total_count}
 
-        _read_profile_db(name, home, local_errors, _read)
-        return name, result_box[0] if result_box else None, local_errors
+    def select(groups):
+        merged = [dict(row, profile=name) for name, _ in targets if name in groups
+                  for row in groups[name]["sessions"]]
+        sort_key = "last_active" if order == "recent" else "started_at"
+        merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
+        return {"sessions": _pinned_window(merged, offset, limit, archived)}
 
-    for name, outcome, local_errors in _fanout_profile_calls(targets, _scan_one_session_profile):
-        errors.extend(local_errors)
-        if outcome is not None:
-            profile_rows, total_count = outcome
-            totals[name] = total_count
-            merged.extend(profile_rows)
+    query = None
+    if not full and not row_filter.active and per_profile <= 500:
+        query = ("sessions", per_profile, min_messages, archived, order, source, sources, exclude_sources)
+    groups, windows = _read_ranked_windows(
+        targets, errors, time.time(), scope_for=scope_for, query=query, rank=rank, select=select,
+        compact_rows=not full, snapshot=snapshot)
+    totals = {name: group["count"] for name, group in groups.items()}
+    window = windows["sessions"]
 
-    sort_key = "last_active" if order == "recent" else "started_at"
-    merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
-    if archived == "only" and not row_filter.active:
-        # Pinned live chats back-fill this view, but cannot consume positions
-        # in its archived-only cursor (whose total counts only archived rows).
-        window = _pinned_window([s for s in merged if s.get("archived")], offset, limit)
-        # Keep backfill after the window: clients retain only limit rows plus pins.
-        window.extend(s for s in merged if s.get("pinned") and not s.get("archived"))
-    else:
-        window = _pinned_window(merged, offset, limit)
-    for name in _hydrate_profile_windows([window], targets, errors, now, compact_rows=not full):
-        totals.pop(name, None)
     if not full:
         _strip_session_list_rows(window)
     return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
@@ -846,7 +921,8 @@ def _profile_sessions_payload(
 @profile_sessions_response_cache("sidebar")
 def _sidebar_sessions_payload(
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
-    cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None):
+    cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None,
+    *, snapshot: ListingSnapshot | None = None):
     """Batched sidebar session slices (recents / cron / messaging) — one profile-DB open per
     refresh instead of three ``/api/profiles/sessions`` calls. Same row projection and 300s
     active heuristic as the per-slice endpoint; all slices use ``min_messages=1`` /
@@ -858,8 +934,6 @@ def _sidebar_sessions_payload(
 
     See #42651, #65710, #70629.
     """
-    targets = _profile_targets("GET /api/profiles/sessions/sidebar")
-
     recents_scope = (recents_profile or "all").strip() or "all"
     recents_exclude_list = [s for s in (recents_exclude or "").split(",") if s.strip()]
     messaging_exclude_list = [s for s in (messaging_exclude or "").split(",") if s.strip()]
@@ -868,7 +942,6 @@ def _sidebar_sessions_payload(
                    "messaging": (None, messaging_exclude_list)}
     cap = {"recents": min(max(recents_limit, 1), 500), "cron": min(max(cron_limit, 1), 500),
            "messaging": min(max(messaging_limit, 1), 500)}
-    rows: dict[str, list[dict[str, Any]]] = {k: [] for k in slice_scope}
     recents_truncated: dict[str, bool] = {}
     profile_totals: dict[str, dict[str, float]] = {}
     errors: list[dict[str, str]] = []
@@ -886,7 +959,7 @@ def _sidebar_sessions_payload(
             order_by_last_active=True, compact_rows=True, include_pinned=True,
             include_subagents=include_subagents, exclude_threads=True, selection_only=True)
 
-    def _build_slices(store, cache_key, recents_subagents):
+    def _build_slices(store, recents_subagents):
         # ``usage`` is aggregated in SQL rather than over the recents window: the window is a
         # page, and a total that shrank when you scrolled would be worse than no total at all.
         recents = _slice(store, "recents", recents_subagents)
@@ -895,63 +968,43 @@ def _sidebar_sessions_payload(
         # real size. Counted here, inside the per-store cache, so it costs one COUNT per change
         # of the store and nothing per refresh.
         include_subagents, exclude = recents_subagents
-        sessions = store.sessions.count_sessions(SessionCountQuery(
-            exclude_sources=tuple(exclude or ()), min_message_count=1, exclude_children=True,
-            include_subagents=include_subagents))
+        sessions, _ = _listing_counts(
+            store, exclude_sources=exclude, min_message_count=1, include_subagents=include_subagents,
+            exclude_threads=True)
         slices = {"recents": recents,
                   "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd, "sessions": sessions},
                   "cron": _slice(store, "cron"), "messaging": _slice(store, "messaging")}
-        _sidebar_profile_cache_put(cache_key, slices)
         return slices
 
-    scanned = [(name, home) for name, home in targets
-               if recents_scope == "all" or name == recents_scope]
+    scanned = (list(snapshot.targets) if snapshot is not None else
+               _scoped_profile_targets("GET /api/profiles/sessions/sidebar", recents_scope))
     contributed: set = set()
 
-    def _scan_one_sidebar_profile(target):
-        name, home = target
-        local_errors: list[dict[str, str]] = []
-        db_path = _profile_state_db(home)
-        if db_path is None:
-            _no_store_file(name, local_errors)
-            return name, None, local_errors
-        if not db_path.exists():
-            return name, None, local_errors
-        recents_subagents = subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
-        profile_cache_key = (str(db_path), _sidebar_db_fingerprint(db_path, Path(home)), cap["recents"],
-                             tuple(recents_exclude_list), cap["cron"], cap["messaging"],
-                             tuple(messaging_exclude_list), recents_subagents[0])
-        slices = _sidebar_profile_cache_get(profile_cache_key)
-        if slices is None:
-            slices = _read_profile_db(
-                name, home, local_errors,
-                lambda store: _build_slices(store, profile_cache_key, recents_subagents))
-        return name, slices, local_errors
+    def select(groups):
+        windows = {}
+        for key in slice_scope:
+            rows = [dict(row, profile=name) for name, _ in scanned if name in groups
+                    for row in groups[name][key]]
+            rows.sort(key=_recency, reverse=True)
+            windows[key] = _pinned_window(rows, 0, cap[key], "exclude")
+        return windows
 
-    for name, slices, local_errors in _fanout_profile_calls(scanned, _scan_one_sidebar_profile):
-        errors.extend(local_errors)
-        if slices is None:
-            continue
+    def scope_for(home):
+        return subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
+
+    query = ("sidebar", cap["recents"], tuple(recents_exclude_list), cap["cron"], cap["messaging"],
+             tuple(messaging_exclude_list))
+    groups, windows = _read_ranked_windows(
+        scanned, errors, now, snapshot=snapshot, scope_for=scope_for, query=query, rank=_build_slices, select=select)
+    # Only the merged window tells which profiles lost rows to the global cutoff.
+    # Backfilled archived pins are outside the matching count.
+    delivered = Counter(row["profile"] for row in windows["recents"] if not row.get("archived"))
+    for name, slices in groups.items():
         if _slice_has_rows(slices):
             contributed.add(name)
-        recents_truncated[name] = len(slices["recents"]) >= cap["recents"]
+        recents_truncated[name] = slices["usage"]["sessions"] > delivered[name]
         profile_totals[name] = slices["usage"]
-        for key in slice_scope:
-            rows[key].extend(dict(row, profile=name) for row in slices[key])
 
-    def _window(key: str) -> list[dict[str, Any]]:
-        rows[key].sort(key=_recency, reverse=True)
-        return _pinned_window(rows[key], 0, cap[key])
-
-    windows = {key: _window(key) for key in slice_scope}
-    failed_hydration = _hydrate_profile_windows(list(windows.values()), scanned, errors, now)
-    contributed.difference_update(failed_hydration)
-    for name in failed_hydration:
-        recents_truncated.pop(name, None)
-        profile_totals.pop(name, None)
-    if failed_hydration:
-        rows = {key: [row for row in value if row['profile'] not in failed_hydration]
-                for key, value in rows.items()}
     for window in windows.values():
         _strip_session_list_rows(window)
     storage = _corrupt_profile_stores(scanned)
@@ -984,7 +1037,8 @@ def _sidebar_sessions_payload(
         "recents": {"sessions": windows["recents"], "profiles_truncated": recents_truncated,
                     "profiles_usage": profile_totals},
         "cron": {"sessions": windows["cron"]},
-        "messaging": {"sessions": windows["messaging"], "total": len(rows["messaging"])},
+        "messaging": {"sessions": windows["messaging"],
+                      "total": sum(len(group["messaging"]) for group in groups.values())},
         "errors": errors, "storage": storage}
     # A sibling profile still listed does not make the failed profile's absence
     # a successful empty slice. Stamp that profile as a failed load with Retry.
@@ -1083,8 +1137,20 @@ def _merge_profile_tree(
 
 
 @sessions_router.get("/api/profiles/projects/tree")
-@_projects_tree_swr_cache
-def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None):
+def get_profiles_projects_tree(
+    preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None,
+    *, request: Request = None,
+):
+    """As in the sidebar, reuse the encoded tree on HTTP and return owned dicts in-process."""
+    body = _projects_tree_payload(preview_limit, session_limit, profile)
+    if request is None:
+        return json.loads(body.body) if isinstance(body, Response) else body
+    return _conditional_listing(request, body)
+
+
+@profile_sessions_response_cache("projects")
+def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Optional[str],
+                           *, snapshot: ListingSnapshot | None = None):
     """Project tree for every profile at once, for the all-profiles sidebar.
 
     ``projects.tree`` over JSON-RPC answers for the backend's own profile only; this runs the
@@ -1101,22 +1167,41 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
     merged: dict[str, dict[str, Any]] = {}
     scoped_session_ids: list[str] = []
     errors: list[dict[str, str]] = []
-    targets = _scoped_profile_targets("GET /api/profiles/projects/tree", profile)
+    targets = (list(snapshot.targets) if snapshot is not None else
+               _scoped_profile_targets("GET /api/profiles/projects/tree", profile))
+    exclusions = dict(snapshot.exclusions) if snapshot is not None else {}
 
     def _scan_one_project_tree(target):
         name, home = target
         local_errors: list[dict[str, str]] = []
-        tree_box: list[dict[str, Any]] = []
+        key = _rank_key(name, home, session_limit)
+        cached = _sidebar_profile_cache_get(key) if key else None
 
-        def _read(store):
+        def build(store):
             with _hermes_home_scope(home):
+                rows = cached
+                if key is not None and rows is None:
+                    rows = gateway_server._project_tree_rows(store, session_limit)
+                    if key[1] == _sidebar_version(Path(key[0]), home):
+                        _sidebar_profile_cache_put(key, rows)
                 tree, _active_id = gateway_server._build_project_tree(
                     None, preview_limit=preview_limit, hydrate=False, session_limit=session_limit,
-                    include_discovered=False, persistence=store)
-                tree_box.append(tree)
+                    include_discovered=False, persistence=store, ranked_sessions=rows,
+                    excluded_paths=exclusions.get(name))
+                return tree
 
-        _read_profile_db(name, home, local_errors, _read)
-        return name, tree_box[0] if tree_box else None, local_errors
+        if cached is None:
+            tree = _read_profile_db(name, home, local_errors, build)
+        else:
+            # The store is unchanged. Resolve folders, project metadata and Git
+            # again without opening a second reader on the user's session DB.
+            try:
+                tree = build(None)
+            except Exception as exc:  # health: allow BLE001 -- surface per-owner errors and log once via the shared reader
+                _warn_profile_read_error(name, exc)
+                local_errors.append({"profile": name, "error": str(exc)})
+                tree = None
+        return name, tree, local_errors
 
     for name, tree, local_errors in _fanout_profile_calls(targets, _scan_one_project_tree):
         errors.extend(local_errors)
@@ -1479,74 +1564,19 @@ def _read_desktop_overlay(profile_dir: Path) -> Any:
     return json.loads((profile_dir / "desktop.json").read_text(encoding="utf-8-sig"))
 
 
-class _TempDirFileResponse(FileResponse):
-    """Stream a temp archive and delete its staging dir on every exit, including
-    client disconnect or cancellation (where Starlette skips BackgroundTask)."""
-
-    def __init__(self, *args, cleanup_dir: Path, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._cleanup_dir = cleanup_dir
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            with anyio.CancelScope(shield=True):
-                await run_in_threadpool(shutil.rmtree, self._cleanup_dir, True)
-
-
-def _build_export_download_archive(
-    name: str, profile_dir: Path, extra_files: Optional[dict[str, str]]
-) -> tuple[Path, Path, str]:
-    from hermes_cli import profiles as profiles_mod
-    canon = profiles_mod.normalize_profile_name(name)
-    filename = f"{canon}.tar.gz"
-    tmp_dir = Path(tempfile.mkdtemp(prefix="hermes-profile-export-"))
-    try:
-        target = tmp_dir / filename
-        with _hermes_home_scope(profile_dir):
-            archive = profiles_mod.export_profile(canon, str(target), extra_files=extra_files or None)
-        return tmp_dir, Path(archive), filename
-    except BaseException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-
-
 @router.post("/api/profiles/{name}/export")
-async def export_profile_endpoint(name: str, body: ProfileExport):
-    from hermes_cli import profiles as profiles_mod
-    output = (body.output or "").strip()
-    if not output:
-        try:
-            output = str(profiles_mod.get_profile_export_path(name))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not create export directory: {exc}")
-
-    with _profile_errors("POST /api/profiles/%s/export failed", name):
-        result = await run_in_threadpool(
-            profiles_mod.export_profile, name, output, extra_files=body.extra_files or None)
+async def export_profile_endpoint(request: Request, name: str, body: ProfileExport):
+    result = await save_archive(request, name, (body.output or "").strip(), body.extra_files)
     return {"ok": True, "archive": str(result)}
 
 
 @router.post("/api/profiles/{name}/export/download")
 async def download_profile_export_endpoint(
+    request: Request,
     name: str,
     body: ProfileExport = Body(default_factory=ProfileExport),
 ):
-    profile_dir = _resolve_profile_dir(name)
-    with _profile_errors("POST /api/profiles/%s/export/download failed", name):
-        tmp_dir, archive, filename = await run_in_threadpool(
-            _build_export_download_archive, name, profile_dir, body.extra_files or None)
-    return _TempDirFileResponse(
-        path=str(archive),
-        media_type="application/gzip",
-        filename=filename,
-        content_disposition_type="attachment",
-        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-        cleanup_dir=tmp_dir,
-    )
+    return Download(request, name, body.extra_files)
 
 
 @router.post("/api/profiles/import")

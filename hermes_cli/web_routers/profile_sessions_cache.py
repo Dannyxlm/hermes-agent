@@ -18,7 +18,9 @@ from fastapi.encoders import jsonable_encoder
 from starlette.responses import JSONResponse, Response
 
 from hermes_cli.session_listing import subagent_listing_scope
-from persistence_assembly import profile_scope, storage_health
+from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+from hermes_constants import get_hermes_home_override
+from persistence_assembly import profile_scope, storage_health, store_location
 
 _MAX_ENTRIES = 32
 _MAX_BODY_BYTES = 16 * 1024 * 1024
@@ -26,7 +28,7 @@ _FRESH_TTL_SECONDS = 5.0
 _STALE_TTL_SECONDS = 30.0
 _P = ParamSpec("_P")
 _Arguments = tuple[tuple[str, Any], ...]
-_Listing = Literal["sessions", "sidebar"]
+_Listing = Literal["sessions", "sidebar", "projects"]
 
 _REVISION_LOCK = threading.Lock()
 _PROFILE_REVISIONS: dict[str, int] = {}
@@ -45,12 +47,12 @@ def _norm_home(profile_home: str | Path) -> str:
 def invalidate_profile_cache(profile_home: str | Path | None = None) -> None:
     """Invalidate cached session/sidebar listings (and project tree) for one profile or all."""
     global _GLOBAL_REVISION, _GLOBAL_PROJECTS_TREE_REVISION
+    key = _norm_home(profile_home) if profile_home is not None else None
     with _REVISION_LOCK:
-        if profile_home is None:
+        if key is None:
             _GLOBAL_REVISION += 1
             _GLOBAL_PROJECTS_TREE_REVISION += 1
         else:
-            key = _norm_home(profile_home)
             _PROFILE_REVISIONS[key] = _PROFILE_REVISIONS.get(key, 0) + 1
             _PROJECTS_TREE_REVISIONS[key] = _PROJECTS_TREE_REVISIONS.get(key, 0) + 1
 
@@ -58,11 +60,11 @@ def invalidate_profile_cache(profile_home: str | Path | None = None) -> None:
 def invalidate_projects_tree_cache(profile_home: str | Path | None = None) -> None:
     """Invalidate cached project tree responses for one profile or all."""
     global _GLOBAL_PROJECTS_TREE_REVISION
+    key = _norm_home(profile_home) if profile_home is not None else None
     with _REVISION_LOCK:
-        if profile_home is None:
+        if key is None:
             _GLOBAL_PROJECTS_TREE_REVISION += 1
         else:
-            key = _norm_home(profile_home)
             _PROJECTS_TREE_REVISIONS[key] = _PROJECTS_TREE_REVISIONS.get(key, 0) + 1
 
 
@@ -78,13 +80,21 @@ def projects_tree_revision(profile_homes: tuple[str | Path, ...]) -> tuple[int, 
         return (_GLOBAL_PROJECTS_TREE_REVISION, tuple(_PROJECTS_TREE_REVISIONS.get(k, 0) for k in keys))
 
 
-def _db_identity(path: Path) -> tuple[int, int] | None:
-    """(st_dev, st_ino) of state.db only; ignores WAL writes so unrelated commits never bust cache."""
+def listing_db_version(path: Path | None) -> object:
+    """A missing file is a stable empty input. A failed probe is never a hit.
+
+    A watcher notice can be throttled or absent. The tracked reader detects
+    commits from other connections, even when a WAL frame is reused in place.
+    """
+    if path is None:
+        return object()
     try:
-        stat = path.stat()
-    except OSError:
+        path.stat()
+    except FileNotFoundError:
         return None
-    return (stat.st_dev, stat.st_ino)
+    except OSError:
+        return object()
+    return sqlite_data_version_token(path) or object()
 
 
 @dataclass(frozen=True)
@@ -92,16 +102,22 @@ class _ProfileVersion:
     name: str
     home: str
     resolved_home: str
-    db_identity: tuple[int, int] | None
+    db_version: object
     revision: tuple[int, int]
     storage: str
     subagents: tuple[bool, tuple[str, ...] | None] | None
 
 
 @dataclass(frozen=True)
-class _Dependencies:
+class ListingSnapshot:
+    """The exact owners, visibility and store revisions behind a wire response."""
+
     arguments: _Arguments
     profiles: tuple[_ProfileVersion, ...]
+    bound_home: str | None
+    targets: tuple[tuple[str, Path], ...]
+    projects: tuple = ()
+    exclusions: tuple[tuple[str, tuple[str, ...] | None], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -112,6 +128,7 @@ class _WireResponse:
     built_at: float
     fresh_until: float
     stale_until: float
+    finished: float
 
     def response(self) -> Response:
         response = Response(self.body, status_code=self.status)
@@ -121,7 +138,7 @@ class _WireResponse:
 
 class _ResponseBytesCache:
     def __init__(self) -> None:
-        self.entries: OrderedDict[_Dependencies, _WireResponse] = OrderedDict()
+        self.entries: OrderedDict[ListingSnapshot, _WireResponse] = OrderedDict()
         self.body_bytes = 0
         self.latest_wall = float("-inf")
         self.lock = threading.Lock()
@@ -136,15 +153,20 @@ class _ResponseBytesCache:
                 lock = self.refresh_locks[arguments] = threading.Lock()
             return lock
 
-    def _clock(self, now: float) -> None:
+    def _clock(self) -> float:
+        # Sample under the lock. Two workers can acquire it in the opposite
+        # order to their arrival, which must not look like clock rollback.
+        now = time.time()
         if now < self.latest_wall:
             self.entries.clear()
             self.body_bytes = 0
         self.latest_wall = now
+        return now
 
-    def get(self, dependencies: _Dependencies, now: float) -> tuple[Response | None, bool]:
+    def get(self, dependencies: ListingSnapshot, *, waiting_since: float | None = None
+            ) -> tuple[Response | None, bool]:
         with self.lock:
-            self._clock(now)
+            now = self._clock()
             entry = self.entries.get(dependencies)
             if entry is None:
                 return None, False
@@ -152,12 +174,16 @@ class _ResponseBytesCache:
                 self.body_bytes -= len(self.entries.pop(dependencies).body)
                 return None, False
             self.entries.move_to_end(dependencies)
-            is_stale = now >= entry.fresh_until
-            return entry.response(), is_stale
+            # A slow build can be past the fresh window on arrival. Callers
+            # already waiting for this generation can share its result until
+            # the hard deadline. Subsequent arrivals still revalidate.
+            joined = waiting_since is not None and waiting_since < entry.finished
+            is_stale = now >= entry.fresh_until and not joined
+        return entry.response(), is_stale
 
-    def put(self, dependencies: _Dependencies, entry: _WireResponse, now: float) -> None:
+    def put(self, dependencies: ListingSnapshot, entry: _WireResponse) -> None:
         with self.lock:
-            self._clock(now)
+            now = self._clock()
             if now < entry.built_at or now >= entry.stale_until or len(entry.body) > _MAX_BODY_BYTES:
                 return
             previous = self.entries.pop(dependencies, None)
@@ -180,8 +206,17 @@ class _ResponseBytesCache:
             self.revalidating.discard(key)
 
 
-def _dependencies(arguments: Mapping[str, Any], listing: _Listing) -> _Dependencies:
+def _dependencies(arguments: Mapping[str, Any], listing: _Listing) -> ListingSnapshot:
     from hermes_cli.web_routers import profiles
+
+    if listing == "projects":
+        targets = profiles._scoped_profile_targets("GET /api/profiles/projects/tree", arguments["profile"])
+        revision = projects_tree_revision(tuple(home for _, home in targets))
+        states = [profiles._project_owner_version(name, home) for name, home in targets]
+        owners = tuple(version for version, _ in states)
+        exclusions = tuple((name, paths) for (name, _), (_, paths) in zip(targets, states))
+        return ListingSnapshot(tuple(arguments.items()), (), get_hermes_home_override(), tuple(targets),
+                               (revision, owners), exclusions)
 
     source: str | None = None
     sources: list[str] | None = None
@@ -199,18 +234,20 @@ def _dependencies(arguments: Mapping[str, Any], listing: _Listing) -> _Dependenc
     versions = []
     for name, home in targets:
         home = Path(home)
-        db_path = home / "state.db"
-        db_id = _db_identity(db_path)
+        owner = profile_scope(home=home)
+        db_id = listing_db_version(store_location(owner))
         scope = (subagent_listing_scope(home, source=source, sources=sources, exclude_sources=excluded)
                  if db_id is not None else None)
         versions.append(_ProfileVersion(
             name, str(home), _norm_home(home), db_id, profile_revision(home),
-            storage_health(profile_scope(home=home)).storage_state().value,
+            storage_health(owner).storage_state().value,
             (scope[0], tuple(scope[1]) if scope[1] is not None else None) if scope is not None else None))
-    return _Dependencies(tuple(arguments.items()), tuple(versions))
+    return ListingSnapshot(tuple(arguments.items()), tuple(versions), get_hermes_home_override(), tuple(targets))
 
 
 def _active_deadline(result: dict[str, Any], listing: _Listing) -> float:
+    if listing == "projects":
+        return float("inf")  # no time-relative activity flags in this listing
     groups = ([result.get("sessions", [])] if listing == "sessions" else
               [result.get(key, {}).get("sessions", []) for key in ("recents", "cron", "messaging")])
     return min((row.get("last_active", row.get("started_at", 0)) + 300
@@ -225,13 +262,18 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
 
         def _build_and_store(arg_key: _Arguments, arguments: Mapping[str, Any],
                              args: tuple, kwargs: dict) -> Any:
+            arrived = time.monotonic()
             with cache.refresh_lock(arg_key):
                 dependencies = _dependencies(arguments, listing)
-                started = time.time()
-                cached, is_stale = cache.get(dependencies, started)
+                cached, is_stale = cache.get(dependencies, waiting_since=arrived)
                 if cached is not None and not is_stale:
                     return cached
-                result = func(*args, **kwargs)
+                started = time.time()
+                # A separate read of the roster or policy can fail briefly, then
+                # recover before publication and leave partial rows under a healthy key.
+                call_kwargs = kwargs.copy()
+                call_kwargs["snapshot"] = dependencies
+                result = func(*args, **call_kwargs)
                 if not isinstance(result, dict):
                     return result
                 response = JSONResponse(jsonable_encoder(result))
@@ -245,10 +287,10 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                     stale_until = min(started + stale_ttl, active_deadline)
                     cache.put(dependencies, _WireResponse(
                         bytes(response.body), response.status_code, tuple(response.raw_headers),
-                        started, fresh_until, stale_until), time.time())
+                        started, fresh_until, stale_until, time.monotonic()))
                 return response
 
-        def _schedule_revalidate(arg_key: _Arguments, dependencies: _Dependencies,
+        def _schedule_revalidate(arg_key: _Arguments, dependencies: ListingSnapshot,
                                  arguments: Mapping[str, Any], args: tuple, kwargs: dict) -> None:
             reval_key = (arg_key, dependencies)
             if not cache.try_begin_revalidate(reval_key):
@@ -273,7 +315,7 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
             arguments = bound.arguments
             if _FRESH_TTL_SECONDS <= 0:
                 return func(*args, **kwargs)
-            if listing == "sidebar":
+            if listing in ("sidebar", "projects"):
                 from hermes_cli.web_routers import profiles
                 if getattr(profiles, "_SIDEBAR_CACHE_TTL_SECONDS", 5.0) <= 0:
                     return func(*args, **kwargs)
@@ -284,7 +326,7 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                 return func(*args, **kwargs)
             arg_key = tuple(arguments.items())
             dependencies = _dependencies(arguments, listing)
-            cached, is_stale = cache.get(dependencies, time.time())
+            cached, is_stale = cache.get(dependencies)
             if cached is not None:
                 if is_stale:
                     _schedule_revalidate(arg_key, dependencies, arguments, args, kwargs)

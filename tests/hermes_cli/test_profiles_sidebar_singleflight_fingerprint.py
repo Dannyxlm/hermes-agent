@@ -1,10 +1,7 @@
-"""Regression tests for DB-fingerprint validation in ``_sidebar_singleflight_cache``.
+"""The sidebar and project tree reuse unchanged responses and coalesce concurrent reads.
 
-``GET /api/profiles/sessions/sidebar`` and ``GET /api/profiles/projects/tree`` sit
-behind ``_sidebar_singleflight_cache`` (5s TTL). Unchanged stores must still hit the
-cache and coalesce concurrent bursts, while any mutation to a target profile's
-``state.db`` / ``-wal``, ``projects.db`` / ``-wal``, ``config.yaml``, corruption
-latch, or served profile set must invalidate immediately without waiting for the TTL.
+Committed database or WAL updates, effective visibility changes, corruption flags
+and owner changes must invalidate the affected results before the next request.
 """
 
 from __future__ import annotations
@@ -117,99 +114,132 @@ def _wait_all_in_wrapper(worker_tids: set[int], wrapper: FunctionType) -> None:
     wait_until(all_contenders_waiting, timeout=5, what="all contenders inside singleflight wrapper")
 
 
-def test_sidebar_sessions_invalidates_immediately_on_branch_and_rename(
-    client, profiles_on_disk, monkeypatch
-):
+@pytest.mark.parametrize("path", [
+    "/api/profiles/sessions", "/api/profiles/sessions/sidebar?recents_profile=worker",
+    "/api/profiles/projects/tree?profile=worker",
+])
+def test_temporary_enumeration_failure_cannot_cache_a_missing_sibling(
+        path, profiles_on_disk, client, monkeypatch, tmp_path):
+    from hermes_cli import profiles
+
+    home = profiles_on_disk["worker"]
+    _seed_session(home, "worker-only", title="Worker chat", cwd=tmp_path)
+    _seed_project(home, "Worker project", tmp_path)
+    enumerate_profiles = profiles.profiles_to_serve
+    calls = 0
+
+    def transient_failure(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise OSError("roster changed during refresh")
+        return enumerate_profiles(**kwargs)
+
+    monkeypatch.setattr(profiles, "profiles_to_serve", transient_failure)
+    first = client.get(path)
+    assert first.status_code == 200
+    assert calls >= 3
+    again = client.get(path)
+    assert again.status_code == 200
+    assert "Worker" in again.text
+    assert "Worker" in first.text
+    assert client.get(path, headers={"If-None-Match": again.headers["etag"]}).status_code == 304
+
+
+@pytest.fixture
+def sidebar_work(monkeypatch):
+    """Record each store open and the visibility applied to its recents query."""
     from hermes_cli.web_routers import profiles as profiles_routes
 
+    reads = []
+    scopes = []
+    real_read = profiles_routes._read_profile_db
+    real_rows = profiles_routes._listing_rows
+
+    def recording_read(name, home, errors, fn):
+        reads.append(name)
+        return real_read(name, home, errors, fn)
+
+    def recording_rows(store, **kwargs):
+        # Only recents carries the desktop's cron exclusion in these requests.
+        excluded = tuple(kwargs["exclude_sources"] or ())
+        if "cron" in excluded:
+            scopes.append((store.scope.profile_dir, kwargs["include_subagents"], excluded))
+        return real_rows(store, **kwargs)
+
+    def unexpected_policy_read(*args, **kwargs):
+        pytest.fail("sidebar must reuse the visibility snapshot from cache validation")
+
+    monkeypatch.setattr(profiles_routes, "_read_profile_db", recording_read)
+    monkeypatch.setattr(profiles_routes, "_listing_rows", recording_rows)
+    monkeypatch.setattr(profiles_routes, "subagent_listing_scope", unexpected_policy_read)
+    return reads, scopes
+
+
+def test_sidebar_sessions_invalidates_immediately_on_branch_and_rename(
+    client, profiles_on_disk, sidebar_work
+):
     default_home = profiles_on_disk["default"]
     _seed_session(default_home, "parent-1", title="parent")
+    reads, scopes = sidebar_work
+    expected = (default_home.resolve(), False, ("cron", "subagent"))
 
-    reads = 0
-    scope_calls = 0
-    real_read = profiles_routes._read_profile_db
-    real_scope = profiles_routes.subagent_listing_scope
+    params = {"recents_profile": "all", "recents_limit": 21, "recents_exclude": "cron,subagent"}
+    first = client.get("/api/profiles/sessions/sidebar", params=params)
+    assert _recent_ids(first.json()) == {"parent-1"}
+    assert reads == ["default"]
+    assert scopes == [expected]
 
-    def counting_read(*args, **kwargs):
-        nonlocal reads
-        reads += 1
-        return real_read(*args, **kwargs)
-
-    def counting_scope(*args, **kwargs):
-        nonlocal scope_calls
-        scope_calls += 1
-        return real_scope(*args, **kwargs)
-
-    monkeypatch.setattr(profiles_routes, "_read_profile_db", counting_read)
-    monkeypatch.setattr(profiles_routes, "subagent_listing_scope", counting_scope)
-
-    params = {"recents_profile": "all", "recents_limit": 21}
-    first = client.get("/api/profiles/sessions/sidebar", params=params).json()
-    assert _recent_ids(first) == {"parent-1"}
-    reads_after_first = reads
-    scope_calls_after_first = scope_calls
-    assert reads_after_first == 1
-    assert scope_calls_after_first == 1
-
-    cached = client.get("/api/profiles/sessions/sidebar", params=params).json()
-    assert _recent_ids(cached) == {"parent-1"}
-    assert reads == reads_after_first
-    assert scope_calls == scope_calls_after_first
+    cached = client.get("/api/profiles/sessions/sidebar", params=params)
+    assert _recent_ids(cached.json()) == {"parent-1"}
+    assert cached.content == first.content
+    assert reads == ["default"]
+    assert scopes == [expected]
 
     _seed_session(
         default_home, "branch-1", parent_session_id="parent-1", title="branch",
         model_config={"_branched_from": "parent-1"},
     )
-    after_branch = client.get("/api/profiles/sessions/sidebar", params=params).json()
-    assert _recent_ids(after_branch) == {"parent-1", "branch-1"}
-    assert reads > reads_after_first
-    assert scope_calls > scope_calls_after_first
+    after_branch = client.get("/api/profiles/sessions/sidebar", params=params,
+                              headers={"If-None-Match": first.headers["etag"]})
+    assert after_branch.status_code == 200
+    assert _recent_ids(after_branch.json()) == {"parent-1", "branch-1"}
+    assert reads == ["default"] * 2
+    assert scopes == [expected] * 2
 
     _rename_session(default_home, "branch-1", "branch-renamed")
-    after_rename = client.get("/api/profiles/sessions/sidebar", params=params).json()
-    assert _recent_titles(after_rename)["branch-1"] == "branch-renamed"
+    after_rename = client.get("/api/profiles/sessions/sidebar", params=params,
+                              headers={"If-None-Match": after_branch.headers["etag"]})
+    assert after_rename.status_code == 200
+    assert _recent_titles(after_rename.json())["branch-1"] == "branch-renamed"
+    assert reads == ["default"] * 3
+    assert scopes == [expected] * 3
 
 
 def test_sidebar_sessions_invalidates_with_live_open_writer(
-    client, profiles_on_disk, monkeypatch
+    client, profiles_on_disk, sidebar_work
 ):
-    from hermes_cli.web_routers import profiles as profiles_routes
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_messages, seed_session
 
     default_home = profiles_on_disk["default"]
-    reads = 0
-    scope_calls = 0
-    real_read = profiles_routes._read_profile_db
-    real_scope = profiles_routes.subagent_listing_scope
+    reads, scopes = sidebar_work
+    expected = (default_home.resolve(), False, ("cron", "subagent"))
 
-    def counting_read(*args, **kwargs):
-        nonlocal reads
-        reads += 1
-        return real_read(*args, **kwargs)
-
-    def counting_scope(*args, **kwargs):
-        nonlocal scope_calls
-        scope_calls += 1
-        return real_scope(*args, **kwargs)
-
-    monkeypatch.setattr(profiles_routes, "_read_profile_db", counting_read)
-    monkeypatch.setattr(profiles_routes, "subagent_listing_scope", counting_scope)
-
-    params = {"recents_profile": "default", "recents_limit": 26}
+    params = {"recents_profile": "default", "recents_limit": 26, "recents_exclude": "cron,subagent"}
     with open_persistence(profile_scope(home=default_home)) as store:
         seed_session(store, "live-parent", "desktop", title="parent")
         seed_messages(store, "live-parent", {"role": "user", "content": "hi"})
 
         first = client.get("/api/profiles/sessions/sidebar", params=params).json()
         assert _recent_ids(first) == {"live-parent"}
-        assert reads == 1
-        assert scope_calls == 1
+        assert reads == ["default"]
+        assert scopes == [expected]
 
         cached = client.get("/api/profiles/sessions/sidebar", params=params).json()
         assert _recent_ids(cached) == {"live-parent"}
-        assert reads == 1
-        assert scope_calls == 1
+        assert reads == ["default"]
+        assert scopes == [expected]
 
         seed_session(
             store, "live-branch", "desktop", parent_session_id="live-parent",
@@ -219,15 +249,13 @@ def test_sidebar_sessions_invalidates_with_live_open_writer(
 
         after_branch = client.get("/api/profiles/sessions/sidebar", params=params).json()
         assert _recent_ids(after_branch) == {"live-parent", "live-branch"}
-        assert reads == 2
-        assert scope_calls == 2
+        assert reads == ["default"] * 2
+        assert scopes == [expected] * 2
 
 
 def test_sidebar_sessions_respects_profile_scope_roster_and_config_changes(
-    client, profiles_on_disk, monkeypatch
+    client, profiles_on_disk, sidebar_work
 ):
-    from hermes_cli.web_routers import profiles as profiles_routes
-
     default_home = profiles_on_disk["default"]
     worker_home = profiles_on_disk["worker"]
     profiles_root = profiles_on_disk["profiles_root"]
@@ -235,24 +263,9 @@ def test_sidebar_sessions_respects_profile_scope_roster_and_config_changes(
     _seed_session(default_home, "default-1")
     _seed_session(worker_home, "worker-1")
 
-    reads: list[str] = []
-    scope_homes: list[str] = []
-    real_read = profiles_routes._read_profile_db
-    real_scope = profiles_routes.subagent_listing_scope
-
-    def recording_read(name, home, errors, fn):
-        reads.append(name)
-        return real_read(name, home, errors, fn)
-
-    def recording_scope(home, *args, **kwargs):
-        scope_homes.append(str(home))
-        return real_scope(home, *args, **kwargs)
-
-    monkeypatch.setattr(profiles_routes, "_read_profile_db", recording_read)
-    monkeypatch.setattr(profiles_routes, "subagent_listing_scope", recording_scope)
-
-    all_params = {"recents_profile": "all", "recents_limit": 22}
-    worker_params = {"recents_profile": "worker", "recents_limit": 22}
+    reads, scopes = sidebar_work
+    all_params = {"recents_profile": "all", "recents_limit": 22, "recents_exclude": "cron,subagent"}
+    worker_params = {**all_params, "recents_profile": "worker"}
 
     assert _recent_ids(client.get("/api/profiles/sessions/sidebar", params=all_params).json()) == {
         "default-1", "worker-1"
@@ -261,23 +274,26 @@ def test_sidebar_sessions_respects_profile_scope_roster_and_config_changes(
         "worker-1"
     }
     reads.clear()
-    scope_homes.clear()
+    scopes.clear()
 
     _seed_session(default_home, "default-2")
     worker_cached = client.get("/api/profiles/sessions/sidebar", params=worker_params).json()
     assert _recent_ids(worker_cached) == {"worker-1"}
     assert reads == []
-    assert scope_homes == []
+    assert scopes == []
 
     all_after_default = client.get("/api/profiles/sessions/sidebar", params=all_params).json()
     assert _recent_ids(all_after_default) == {"default-1", "default-2", "worker-1"}
     assert reads == ["default"]
+    assert scopes == [(default_home.resolve(), False, ("cron", "subagent"))]
     reads.clear()
+    scopes.clear()
 
     _seed_session(worker_home, "worker-2")
     worker_fresh = client.get("/api/profiles/sessions/sidebar", params=worker_params).json()
     assert _recent_ids(worker_fresh) == {"worker-1", "worker-2"}
     assert reads == ["worker"]
+    assert scopes == [(worker_home.resolve(), False, ("cron", "subagent"))]
     reads.clear()
 
     beta_home = profiles_root / "beta"
@@ -295,17 +311,16 @@ def test_sidebar_sessions_respects_profile_scope_roster_and_config_changes(
         worker_home, "worker-sub", source="subagent", parent_session_id="worker-1",
         model_config={"_delegate_from": "worker-1"},
     )
-    sub_params = {
-        "recents_profile": "worker",
-        "recents_limit": 22,
-        "recents_exclude": "cron,subagent",
-    }
-    before_toggle = client.get("/api/profiles/sessions/sidebar", params=sub_params).json()
+    scopes.clear()
+    before_toggle = client.get("/api/profiles/sessions/sidebar", params=worker_params).json()
     assert "worker-sub" not in _recent_ids(before_toggle)
+    assert scopes == [(worker_home.resolve(), False, ("cron", "subagent"))]
 
     (worker_home / "config.yaml").write_text("sessions:\n  show_subagents: true\n", encoding="utf-8")
-    after_toggle = client.get("/api/profiles/sessions/sidebar", params=sub_params).json()
+    scopes.clear()
+    after_toggle = client.get("/api/profiles/sessions/sidebar", params=worker_params).json()
     assert "worker-sub" in _recent_ids(after_toggle)
+    assert scopes == [(worker_home.resolve(), True, ("cron",))]
 
 
 def test_sidebar_sessions_invalidates_on_managed_config_toggle(
@@ -365,6 +380,89 @@ def test_sidebar_sessions_invalidates_when_storage_corrupt_latch_flips(client, p
         reset_storage_state(db_path)
 
 
+def test_paging_keeps_owner_tip_and_pin_identity_without_a_watcher(client, profiles_on_disk):
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    for name in ("default", "worker"):
+        with open_persistence(profile_scope(home=profiles_on_disk[name])) as store:
+            for sid in ("same", "root", "tip", "old-1", "old-2"):
+                seed_session(store, sid, "desktop", title=f"{name}-{sid}", pinned=sid == "same",
+                             archived=sid.startswith("old"), parent_session_id="root" if sid == "tip" else None)
+                seed_messages(store, sid, {"role": "user", "content": f"{name} {sid}"})
+                if sid == "root":
+                    store.sessions.end(sid, "compression")
+
+    def fetch(query):
+        response = client.get("/api/profiles/sessions" + query)
+        assert response.status_code == 200
+        payload = response.json()
+        assert not payload.get("errors")
+        return payload.get("recents", payload)
+
+    def ids(rows):
+        return {(r["profile"], r["id"]) for r in rows}
+
+    expected = {(name, sid) for name in ("default", "worker") for sid in ("same", "tip")}
+    for query in ("?limit=20", "/sidebar?recents_limit=20", "?limit=20"):
+        listing = fetch(query)
+        rows = listing["sessions"]
+        assert ids(rows) == expected
+        assert len(rows) == 4
+        assert all(row["preview"].startswith(row["profile"] + " ") for row in rows)
+        assert all(row["pinned"] == (row["id"] == "same") for row in rows)
+
+    for query in ("?profile=worker", "/sidebar?recents_profile=worker"):
+        assert ids(fetch(query)["sessions"]) == {("worker", "same"), ("worker", "tip")}
+
+    def archived(offset):
+        return fetch(f"?profile=worker&archived=only&limit=1&offset={offset}")
+
+    pages = [archived(i) for i in (0, 1)]
+    assert all(p["total"] == 2 for p in pages)
+    assert [p["sessions"][0]["id"] for p in pages] == ["old-2", "old-1"]
+    assert all(ids(p["sessions"][1:]) == {("worker", "same")} for p in pages)
+
+    _rename_session(profiles_on_disk["worker"], "same", "Updated")
+    with open_persistence(profile_scope(home=profiles_on_disk["worker"])) as store:
+        store.sessions.set_archived("old-2", False)
+    after = fetch("/sidebar?recents_limit=20")["sessions"]
+    assert ids(after) == expected | {("worker", "old-2")}
+    assert {r["profile"]: r["title"] for r in after if r["id"] == "same"} == {
+        "default": "default-same", "worker": "Updated"}
+    assert archived(0)["total"] == 1
+
+
+def test_projects_build_with_the_exclusions_used_for_the_wire_key(client, profiles_on_disk, tmp_path, monkeypatch):
+    from tui_gateway import server
+
+    home = profiles_on_disk["worker"]
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_session(home, "project-chat", cwd=repo)
+    _seed_project(home, "Test", repo)
+    exclude = server._project_path_excluder
+    applied = []
+    calls = 0
+
+    def policy():
+        nonlocal calls
+        calls += 1
+        return {"enabled": True, "roots": [], "exclude_paths": [] if calls == 3 else [str(repo)]}
+
+    def capture(exclusions):
+        applied.append(list(exclusions))
+        return exclude(exclusions)
+
+    monkeypatch.setattr(server, "_repo_discovery_policy", policy)
+    monkeypatch.setattr(server, "_project_path_excluder", capture)
+    for _ in range(2):
+        result = client.get("/api/profiles/projects/tree?profile=worker")
+        assert result.status_code == 200
+    assert applied
+    assert all(paths == [str(repo)] for paths in applied)
+
+
 def test_projects_tree_invalidates_immediately_on_projects_and_state_mutations(
     client, profiles_on_disk, tmp_path, monkeypatch
 ):
@@ -421,6 +519,213 @@ def test_projects_tree_invalidates_immediately_on_projects_and_state_mutations(
     _rename_project(worker_home, worker_proj_id, "WorkerProj Renamed")
     after_worker_rename = client.get("/api/profiles/projects/tree", params=worker_params).json()
     assert "WorkerProj Renamed" in _declared_by_label(after_worker_rename)
+
+
+def test_projects_tree_encodes_once_off_loop_and_revalidates_the_right_profile(
+        profiles_on_disk, client, tmp_path, monkeypatch):
+    import asyncio
+    from hermes_cli.web_routers import profile_sessions_cache as cache, profiles as routes
+
+    home = profiles_on_disk["worker"]
+    _seed_session(home, "item", cwd=tmp_path, title="Première")
+    _seed_project(home, "One", tmp_path)
+    params = {"profile": "worker", "preview_limit": 2000}
+    path = "/api/profiles/projects/tree"
+    encoded = []
+    original = cache.jsonable_encoder
+
+    def record(obj):
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()
+        encoded.append(True)
+        return original(obj)
+
+    monkeypatch.setattr(cache, "jsonable_encoder", record)
+    first = client.get(path, params=params)
+    assert first.status_code == 200
+    assert first.content == client.get(path, params=params).content
+    assert len(encoded) == 1
+    validator = {"If-None-Match": first.headers["etag"]}
+    assert client.get(path, params=params, headers=validator).status_code == 304
+    assert first.json() == routes.get_profiles_projects_tree(**params)
+    _rename_session(home, "item", "Deuxième")
+    changed = client.get(path, params=params, headers=validator)
+    assert changed.status_code == 200 and changed.headers["etag"] != validator["If-None-Match"]
+    assert "Deuxième" in changed.text
+    assert len(encoded) == 2
+    assert "Deuxième" not in client.get(path, params={"profile": "default"}, headers=validator).text
+    monkeypatch.setattr(routes, "_SIDEBAR_CACHE_TTL_SECONDS", 0)
+    assert client.get(path, params=params).content == changed.content
+
+
+def test_oversized_project_body_does_not_stay_resident(profiles_on_disk, tmp_path, monkeypatch):
+    from hermes_cli.web_routers import profile_sessions_cache as cache, profiles as routes
+    from tui_gateway import server
+    from unittest.mock import patch
+
+    home = profiles_on_disk["default"]
+    _seed_session(home, "large", cwd=tmp_path, title="x" * 100)
+    _seed_project(home, "Folder", tmp_path)
+    monkeypatch.setattr(cache, "_MAX_BODY_BYTES", 1)
+    with patch.object(server, "_build_project_tree", wraps=server._build_project_tree) as build:
+        first = routes.get_profiles_projects_tree(profile="default")
+        assert routes.get_profiles_projects_tree(profile="default") == first
+        assert build.call_count == 2
+
+
+def test_projects_tree_reranks_only_the_changed_store(profiles_on_disk, tmp_path, monkeypatch):
+    """Both owners share one folder. Keep the merge and project mapping live on every miss."""
+    from hermes_cli.web_routers import profiles as routes
+    from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+
+    root, worker = profiles_on_disk["default"], profiles_on_disk["worker"]
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    for owner, home in (("left", root), ("right", worker)):
+        _seed_session(home, owner, cwd=folder, title=owner)
+    project = _seed_project(root, "Left", folder)
+    _seed_project(worker, "Right", folder)
+    ranks = []
+    real = SQLiteSessionRepository.listing_rows
+
+    def track(self, *args, **kwargs):
+        result = real(self, *args, **kwargs)
+        ranks.append(result[0]["id"])
+        return result
+
+    monkeypatch.setattr(SQLiteSessionRepository, "listing_rows", track)
+    opens = []
+    opener = routes._open_session_db_at_path
+
+    def opened(path, **kwargs):
+        opens.append(path.parent)
+        return opener(path, **kwargs)
+
+    monkeypatch.setattr(routes, "_open_session_db_at_path", opened)
+    get = routes.get_profiles_projects_tree
+    first = get(session_limit=50)
+    assert not first["errors"]
+    assert sorted(ranks) == ["left", "right"]
+    ranks.clear()
+    opens.clear()
+    first["projects"][0]["previewSessions"].clear()
+    _rename_session(worker, "right", "Latest")
+    second = get(session_limit=50)
+    assert ranks == ["right"]
+    assert opens == [worker]
+    opens.clear()
+    ranks.clear()
+    assert {row["title"] for p in second["projects"] for row in p["previewSessions"]} == {"left", "Latest"}
+    _rename_project(root, project, "Renamed")
+    remapped = get(session_limit=50)
+    assert not ranks
+    assert not opens
+    assert any(p["label"] == "Renamed" for p in remapped["projects"])
+    assert not get(preview_limit=0, session_limit=50)["errors"]
+    assert not ranks
+    get(session_limit=1)
+    assert sorted(ranks) == ["left", "right"]
+    ranks.clear()
+    routes.invalidate_profile_cache()
+    assert get(session_limit=50) == remapped
+    assert sorted(ranks) == ["left", "right"]
+    monkeypatch.setattr(routes, "_SIDEBAR_CACHE_TTL_SECONDS", 0)
+    assert get(session_limit=50) == remapped
+
+
+@pytest.mark.parametrize("sidebar", [False, True])
+def test_group_listing_reranks_only_changed_profile_and_refills_visible_previews(
+    client, profiles_on_disk, monkeypatch, sidebar,
+):
+    from hermes_cli.web_routers import profiles as routes
+    from persistence_assembly import open_persistence, profile_scope
+
+    first, second = profiles_on_disk["default"], profiles_on_disk["worker"]
+    _seed_session(first, "older", title="Old")
+    _seed_session(second, "newer", title="New")
+    _seed_session(first, "latest", title="Latest")
+    ranks = []
+    rank = routes._listing_rows
+
+    def ranked(store, **kwargs):
+        ranks.append(store.scope.profile_dir)
+        return rank(store, **kwargs)
+
+    monkeypatch.setattr(routes, "_listing_rows", ranked)
+    url = "/api/profiles/sessions" + ("/sidebar?recents_limit=2&messaging_limit=2" if sidebar else "?limit=2")
+    initial = client.get(url)
+    assert initial.status_code == 200
+    assert set(ranks) == {first.resolve(), second.resolve()}
+    ranks.clear()
+    _rename_session(first, "latest", "Renamed")
+    updated = client.get(url)
+    assert updated.content != initial.content
+    assert ranks == [first.resolve()] * (3 if sidebar else 1)
+    ranks.clear()
+    with open_persistence(profile_scope(home=first)) as store:
+        store.sessions.set_archived("latest", True)
+    moved = client.get(url)
+    assert ranks == [first.resolve()] * (3 if sidebar else 1)
+    data = moved.json()
+    visible = data["recents"]["sessions"] if sidebar else data["sessions"]
+    assert {item["id"]: item["preview"] for item in visible} == {"older": "hi", "newer": "hi"}
+    from hermes_cli.web_routers import profile_sessions_cache
+    monkeypatch.setattr(profile_sessions_cache, "_FRESH_TTL_SECONDS", 0)
+    monkeypatch.setattr(routes, "_SIDEBAR_CACHE_TTL_SECONDS", 0)
+    assert moved.content == client.get(url).content
+
+
+@pytest.mark.parametrize("sidebar", [True, False])
+def test_newly_visible_sibling_preview_is_reused_until_its_store_changes(
+    client, profiles_on_disk, monkeypatch, sidebar,
+):
+    from hermes_cli.web_routers import profiles as routes
+    from persistence_assembly import open_persistence, profile_scope
+
+    first, second = profiles_on_disk["default"], profiles_on_disk["worker"]
+    _seed_session(second, "hidden", title="Hidden")
+    _seed_session(first, "middle", title="Middle")
+    _seed_session(first, "top", title="Top")
+    opened = []
+    real_open = routes._open_session_db_at_path
+
+    def counting_open(path, **kwargs):
+        opened.append(Path(path).parent.resolve())
+        return real_open(path, **kwargs)
+
+    monkeypatch.setattr(routes, "_open_session_db_at_path", counting_open)
+    url = "/api/profiles/sessions" + ("/sidebar?recents_limit=2&messaging_limit=2" if sidebar else "?limit=2")
+
+    def titles():
+        data = client.get(url).json()
+        rows = data["recents"]["sessions"] if sidebar else data["sessions"]
+        return {row["title"]: row["preview"] for row in rows}
+
+    assert titles() == {"Middle": "hi", "Top": "hi"}
+    with open_persistence(profile_scope(home=first)) as store:
+        store.sessions.set_archived("top", True)
+    assert titles() == {"Middle": "hi", "Hidden": "hi"}
+    opened.clear()
+    _rename_session(first, "middle", "Changed")
+    assert titles() == {"Changed": "hi", "Hidden": "hi"}
+    assert opened == [first.resolve()]
+    _rename_session(second, "hidden", "Fresh")
+    assert titles() == {"Changed": "hi", "Fresh": "hi"}
+
+
+def test_projects_tree_fences_replaced_owner(profiles_on_disk, tmp_path, monkeypatch):
+    from hermes_cli.web_routers import profiles as routes
+
+    first, second = profiles_on_disk["default"], profiles_on_disk["worker"]
+    for i, home in enumerate((first, second)):
+        _seed_session(home, f"entry-{i}", cwd=tmp_path)
+        _seed_project(home, f"Project {i}", tmp_path)
+    roster = [("same", first)]
+    monkeypatch.setattr(routes, "_scoped_profile_targets", lambda *args: list(roster))
+    get = routes.get_profiles_projects_tree
+    assert get()["scoped_session_ids"] == ["entry-0"]
+    roster[:] = [("same", second)]
+    assert get()["scoped_session_ids"] == ["entry-1"]
 
 
 def test_sidebar_singleflight_coalesces_concurrent_requests_and_catches_mid_flight_writes(

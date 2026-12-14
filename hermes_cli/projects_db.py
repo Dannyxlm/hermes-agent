@@ -7,6 +7,7 @@ opening an old DB is always safe.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import re
 import secrets
@@ -507,6 +508,38 @@ def project_for_path(conn: sqlite3.Connection, path: str, *, include_archived: b
 
     owners = [row for row in conn.execute(sql).fetchall() if owns(row["folder"])]
     return get_project(conn, max(owners, key=lambda r: len(r["folder"]))["pid"]) if owners else None
+
+
+def _read_project_status(path: Path, cwd: str) -> dict | None:
+    with connect_closing(path) as conn:
+        # Folder selection and project metadata must come from one snapshot.
+        conn.execute("BEGIN")
+        project = project_for_path(conn, cwd)
+    return None if project is None else {
+        "id": project.id, "slug": project.slug, "name": project.name, "primary_path": project.primary_path}
+
+
+@functools.lru_cache(maxsize=128)
+def _cached_project_status(path: Path, cwd: str, _version: tuple) -> dict | None:
+    return _read_project_status(path, cwd)
+
+
+def project_status_for_cwd(cwd: str) -> dict | None:
+    """Detached status-bar fields for an explicit project in the active profile.
+
+    The probe generation, file identity and data_version cover replacement and WAL-only
+    commits. A racing commit invalidates the key on the next read. Never cache failures.
+    """
+    if not str(cwd or "").strip():
+        return None
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+    path = projects_db_path().resolve()
+    target = _normalize_path(cwd)
+    version = sqlite_data_version_token(path)
+    if version is None:
+        return _read_project_status(path, target)
+    status = _cached_project_status(path, target, version)
+    return status.copy() if status is not None else None
 
 
 def branch_name_for(project: Project, task_id: str, *, title: str = "") -> str:

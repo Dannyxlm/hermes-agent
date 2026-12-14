@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from starlette.testclient import TestClient
 
 from hermes_cli.web_routers import profiles
+from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
 from tests.fixtures.storage_holder import raw_holder
 from tests.persistence_sqlite.core._fork_store import SessionDB
 
@@ -72,6 +73,61 @@ def test_sidebar_hydrates_overlapping_windows_once(listing):
     assert len(parsed) == 2 * len(data['recents']['sessions'])
 
 
+def test_sidebar_reports_the_profile_cut_by_the_merged_window(listing):
+    client, _ = listing
+    # Each store has four chats. A cap of seven cuts just the oldest default chat.
+    url = '/api/profiles/sessions/sidebar?recents_limit='
+    page = client.get(url + '7').json()['recents']
+    assert len(page['sessions']) == 7
+    assert page['profiles_truncated'] == {'default': True, 'other': False}
+    full = client.get(url + '8').json()['recents']
+    assert full['sessions'][-1]['id'] == 'default-0'
+    assert full['profiles_truncated'] == {'default': False, 'other': False}
+
+
+@pytest.mark.parametrize('scope, expected', [('all', 'default-3'), ('other', 'other-2')])
+def test_sidebar_reranks_a_deleted_winner_before_publishing(listing, tmp_path, monkeypatch, scope, expected):
+    client, _ = listing
+    hydrate = SQLiteSessionRepository.hydrate_listing
+    deleted = False
+
+    def delete_before_read(repo, selected, **kwargs):
+        nonlocal deleted
+        if not deleted and any(row['id'] == 'other-3' for row in selected):
+            with SessionDB(db_path=tmp_path / 'other' / 'state.db') as db:
+                deleted = db.delete_session('other-3')
+        return hydrate(repo, selected, **kwargs)
+
+    monkeypatch.setattr(SQLiteSessionRepository, 'hydrate_listing', delete_before_read)
+    data = client.get('/api/profiles/sessions/sidebar', params={
+        'recents_profile': scope, 'recents_limit': 1, 'messaging_limit': 1}).json()
+    assert deleted and not data['errors']
+    assert data['recents']['profiles_usage']['other']['sessions'] == 3
+    for key in ('recents', 'messaging'):
+        assert [row['id'] for row in data[key]['sessions']] == [expected]
+
+
+def test_repeatedly_incomplete_previews_report_only_the_affected_profile(listing, monkeypatch):
+    client, _ = listing
+    hydrate = SQLiteSessionRepository.hydrate_listing
+    attempts = 0
+
+    def short_read(repo, selected, **kwargs):
+        nonlocal attempts
+        rows = hydrate(repo, selected, **kwargs)
+        if any(row['id'] == 'other-3' for row in rows):
+            attempts += 1
+            return [row for row in rows if row['id'] != 'other-3']
+        return rows
+
+    monkeypatch.setattr(SQLiteSessionRepository, 'hydrate_listing', short_read)
+    data = client.get('/api/profiles/sessions?limit=3').json()
+    assert attempts == 2
+    assert [error['profile'] for error in data['errors']] == ['other']
+    assert [row['id'] for row in data['sessions']] == ['default-3', 'default-2', 'default-1']
+    assert data['profile_totals'] == {'default': 4}
+
+
 def test_failed_hydration_is_not_an_authoritative_empty_sidebar(listing, monkeypatch):
     def unreadable(*args, **kwargs):
         raise sqlite3.OperationalError('disk I/O error')
@@ -90,3 +146,44 @@ def test_failed_hydration_is_not_an_authoritative_empty_sidebar(listing, monkeyp
     for key in ('recents', 'cron', 'messaging'):
         assert 'sessions' not in data[key]
         assert data[key]['failed'] and data[key]['retry']
+
+
+@pytest.mark.parametrize('sidebar', [True, False], ids=['sidebar-winner', 'history-offset'])
+def test_failed_preview_read_reselects_the_healthy_window(listing, monkeypatch, sidebar):
+    client, _ = listing
+    original = profiles._open_session_db_at_path
+    opens = 0
+
+    def fail_one_reopen(path, *, read_only):
+        nonlocal opens
+        if path.parent.name == 'other':
+            opens += 1
+            if opens == 2:
+                raise sqlite3.OperationalError('preview busy')
+        return original(path, read_only=read_only)
+
+    monkeypatch.setattr(profiles, '_open_session_db_at_path', fail_one_reopen)
+    url = ('/api/profiles/sessions/sidebar?recents_limit=1&messaging_limit=1' if sidebar
+           else '/api/profiles/sessions?limit=2&offset=1&order=recent')
+    data = client.get(url).json()
+    assert data['errors'] == [{'profile': 'other', 'error': 'preview busy'}]
+    if sidebar:
+        assert data['profiles_failed']['other']['retry']
+        assert set(data['recents']['profiles_usage']) == {'default'}
+        assert data['messaging']['total'] == 1
+        for key in ('recents', 'messaging'):
+            assert [r['id'] for r in data[key]['sessions']] == ['default-3']
+    else:
+        assert data['total'] == 4
+        assert data['profile_totals'] == {'default': 4}
+        assert [r['id'] for r in data['sessions']] == ['default-2', 'default-1']
+
+    # No database write should be needed to replace the partial response.
+    recovered = client.get(url).json()
+    assert not recovered['errors']
+    if sidebar:
+        assert recovered['recents']['sessions'][0]['id'] == 'other-3'
+        assert recovered['messaging']['total'] == 2
+    else:
+        assert recovered['total'] == 8
+        assert [r['id'] for r in recovered['sessions']] == ['default-3', 'other-2']
