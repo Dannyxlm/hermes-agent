@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import codecs
+import hashlib
 import io
 import itertools
+import json
 import logging
 import os
 import sys
@@ -231,6 +233,38 @@ def get_secret_source_values(hermes_home: str | os.PathLike) -> dict[str, str]:
     return dict(_SECRET_SOURCE_VALUES_BY_HOME.get(hermes_home_key(hermes_home), {}))
 
 
+def _source_config_digest(cfg: dict) -> bytes | None:
+    try:
+        encoded = json.dumps(cfg, sort_keys=True, allow_nan=False).encode("ascii")
+    except (ValueError, TypeError, RecursionError):
+        return None  # Unsupported YAML can still load normally, but cannot certify an export.
+    return hashlib.sha256(encoded).digest()
+
+
+def _configured_sources(cfg: dict) -> set[str]:
+    return {name for name, section in cfg.items() if isinstance(section, dict) and section.get("enabled")}
+
+
+class _SourceSnapshot(dict[str, str]):
+    """Keep evidence of a complete load on the snapshot itself, so reset and retry discard both."""
+
+    def __init__(self, cfg: dict, report):
+        super().__init__()
+        # The launch guard records even failed attempts. An unavailable plugin has no result at all.
+        complete = (all(item.result.ok for item in report.sources)
+                    and _configured_sources(cfg) == {item.name for item in report.sources})
+        self.config_digest = _source_config_digest(cfg) if complete else None
+
+
+def source_snapshot_ready(key: str, cfg: dict) -> bool:
+    """Whether export can use the existing snapshot without running a provider."""
+    if not _configured_sources(cfg):
+        return True
+    snapshot = _SECRET_SOURCE_VALUES_BY_HOME.get(key)
+    return (key in _APPLIED_HOMES and isinstance(snapshot, _SourceSnapshot) and bool(snapshot)
+            and snapshot.config_digest is not None and snapshot.config_digest == _source_config_digest(cfg))
+
+
 def hydrate_profile_secret_sources(hermes_home: str | os.PathLike) -> dict[str, str]:
     """Resolve one profile's configured sources without mutating ``os.environ``: multiplex gateways route
     turns to profiles that never ran the process-global dotenv path, so resolve against a private mapping
@@ -311,17 +345,17 @@ def _hydrate_profile_secret_sources(home: Path) -> dict[str, str]:
     # or skipped because the private mapping already had it — is a source-owned name the routed-child scrub
     # must know about, or a sibling still inherits the launch value for it (review on f5f88d5058).
     _record_supplied_names(report)
-    values: dict[str, str] = {}
+    values = _SourceSnapshot(cfg, report)
     for name, applied in report.provenance.items():
         value = local_env.get(name)
         if value is None:
             continue
         _SECRET_SOURCES[name] = applied.source
         values[name] = value
-    _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
     from agent.redact_secret_sources import publish_secret_source_values
 
     publish_secret_source_values(home, values)
+    _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
     return dict(values)
 
 
@@ -1337,7 +1371,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
     # re-pull (the previous apply's own write-back shadows every key) or from boot under systemd
     # ``EnvironmentFile=``. Under multiplex the scope is the only credential source, so an empty
     # snapshot failed every default-profile turn for the process lifetime (#102041).
-    values: dict[str, str] = {}
+    values = _SourceSnapshot(cfg, report)
     supplied = _record_supplied_names(report)
     _record_released_bridge_claims(home_key, report, supplied, environ_before)
     for name in supplied:
@@ -1345,9 +1379,9 @@ def _apply_external_secret_sources(home_path: Path) -> None:
             values[name] = os.environ[name]
             _release_bridge_claim(name)  # a value a source supplies is the operator's, even one it skipped
     _record_secret_source_writes(home_key, report, supplied, environ_before, staged, launch_env_captured)
+    _publish_live_source_values(home_key, home_path, values)
     if values:
         _SECRET_SOURCE_VALUES_BY_HOME[home_key] = values
-    _publish_live_source_values(home_key, home_path, values)
     _SECRET_SOURCE_RESTORE_BY_HOME[home_key] = {
         n: values[n] for n, a in report.provenance.items() if a.authoritative and n in values}
 

@@ -301,9 +301,11 @@ def _iter_builtin_candidates(models_dev_data: dict, excluded: set, seen: set):
             yield hermes_id, mdev_id, pconfig, env_vars
 
 
-def _auth_store_has_provider(*keys: str) -> bool:
+def _auth_store_has_provider(*keys: str, picker: _PickerBuild | None = None) -> bool:
     """True when ``auth.json`` has a ``providers`` entry under any of *keys*."""
     try:
+        if picker is not None and (index := picker.auth_membership()) is not None:
+            return any(k in index[0] for k in keys)
         from hermes_cli.auth import _load_auth_store
         store = _load_auth_store()
         providers_store = store.get("providers", {})
@@ -313,12 +315,16 @@ def _auth_store_has_provider(*keys: str) -> bool:
         return False
 
 
-def _raw_pool_usable(hermes_id: str, *, for_picker: bool = False) -> bool:
+def _raw_pool_usable(hermes_id: str, *, for_picker: bool = False, picker: _PickerBuild | None = None) -> bool:
     """Section-1 pool check: only consult the pool when auth.json lists a raw entry."""
     try:
-        from hermes_cli.auth import _load_auth_store
-        store = _load_auth_store()
-        if store and store.get("credential_pool", {}).get(hermes_id):
+        if picker is not None and (index := picker.auth_membership()) is not None:
+            present = hermes_id in index[1]
+        else:
+            from hermes_cli.auth import _load_auth_store
+            store = _load_auth_store()
+            present = store and store.get("credential_pool", {}).get(hermes_id)
+        if present:
             return _credential_pool_is_usable(hermes_id, raw_pool_present=True, for_picker=for_picker)
     except Exception:
         pass
@@ -727,6 +733,34 @@ class _PickerBuild:
     builtin_endpoints: set = field(default_factory=set)
     # (display_name, base_url) pairs from section 3 so section 4 skips overlapping rows.
     section3_pairs: set = field(default_factory=set)
+    # None before the first lookup, () abandons indexing for this scan.
+    _auth_index: tuple | None = field(default=None, init=False, repr=False)
+
+    def auth_membership(self):
+        """Reuse just the provider names within a read-only scan. Never memoize pool
+        availability, which may depend on external credentials or a provider plugin."""
+        if not self.non_blocking_catalogs or self.refresh or self._auth_index == ():
+            return None
+        from hermes_cli.auth import _auth_file_path, _load_auth_store
+        from utils import file_signature, mtime_is_racy
+        try:
+            path = _auth_file_path()
+            version = file_signature(path.stat())
+            if mtime_is_racy(max(version[0], version[3])):
+                # Hashing a changing store per row can cost more than the normal read.
+                self._auth_index = ()
+                return None
+            key = (path, version)
+            if self._auth_index is None or self._auth_index[0] != key:
+                store = _load_auth_store(backup_corrupt=False)
+                providers = frozenset(store.get("providers", {}))
+                pooled = frozenset(p for p, rows in store.get("credential_pool", {}).items() if rows)
+                self._auth_index = (key, (providers, pooled))
+            return self._auth_index[1]
+        except (OSError, ValueError, TypeError, AttributeError):
+            # Retry through the normal reader, including its corruption handling.
+            self._auth_index = ()
+            return None
 
     @property
     def current_provider_norm(self) -> str:
@@ -849,7 +883,7 @@ def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None
     for hermes_id, mdev_id, pconfig, env_vars in _iter_builtin_candidates(data, b.excluded, b.seen_slugs):
         # Per-profile scope, never raw os.environ: a secondary profile's picker otherwise listed the
         # LAUNCH profile's env-keyed providers and hid its own .env-keyed ones.
-        if not (_any_env(env_vars, _scoped_key_env) or _raw_pool_usable(hermes_id, for_picker=b.for_picker)):
+        if not (_any_env(env_vars, _scoped_key_env) or _raw_pool_usable(hermes_id, for_picker=b.for_picker, picker=b)):
             continue
         model_ids = _live_or_curated_ids(hermes_id, b.curated, non_blocking=b.non_blocking_catalogs)
         # A providers.<built-in>.models block extends the discovered catalog; section 3 cannot
@@ -885,7 +919,7 @@ def _overlay_has_creds(b: _PickerBuild, pid: str, hermes_slug: str, overlay) -> 
             logger.debug("External-process check failed for %s: %s", pid, exc)
     # Auth store / credential pool cover OAuth providers AND api_key providers that also support
     # OAuth (anthropic via Claude Code credential files).
-    has_creds = has_creds or _auth_store_has_provider(pid, hermes_slug)
+    has_creds = has_creds or _auth_store_has_provider(pid, hermes_slug, picker=b)
     if not has_creds:
         # Full auto-seeding pool check catches external stores (Codex CLI ~/.codex/auth.json)
         # not yet in auth.json.
@@ -969,7 +1003,7 @@ def _lap_canonical_rows(b: _PickerBuild) -> None:
             sib_vars = set(sib.api_key_env_vars) if sib else set()
             if lit and lit <= sib_vars < set(cp_config.api_key_env_vars) and cp.slug != b.current_provider:
                 continue
-        has_creds = has_creds or _auth_store_has_provider(cp.slug) or _pool_usable(cp.slug, for_picker=b.for_picker) or (
+        has_creds = has_creds or _auth_store_has_provider(cp.slug, picker=b) or _pool_usable(cp.slug, for_picker=b.for_picker) or (
             _is_aws_sdk(cp_config) and _has_aws_sdk_creds_for_listing(cp.slug, b.current_provider))
         if not has_creds and cp_config is not None and cp_config.auth_type == "external_process":
             # Subprocess-backed providers own their auth; the binary resolving is the credential

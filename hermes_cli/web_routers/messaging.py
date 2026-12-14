@@ -41,7 +41,7 @@ from hermes_cli.web_server_messaging import (
 )
 from hermes_cli.web_routers._common import (
     REDACTED_CREDENTIAL_WRITE_DETAIL, http_failure, is_redacted_credential_preview,
-    redacted_credential_preview,
+    on_profile_pool, redacted_credential_preview,
 )
 from hermes_cli.web_models import (
     MessagingCatalogInstall, MessagingPlatformUpdate, TelegramOnboardingApply, TelegramOnboardingStart,
@@ -1017,7 +1017,7 @@ async def get_messaging_platforms(profile: Optional[str] = None):
                 "available": [row.to_dict() for row in available_catalog_platforms()],
             }
 
-    return await asyncio.to_thread(_run)
+    return await on_profile_pool(_run)
 
 
 @router.get("/api/messaging/platforms/signature")

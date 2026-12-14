@@ -22,7 +22,7 @@ from hermes_cli.web_models import (
     SkillUninstallRequest, SkillsUpdateRequest)
 from hermes_cli.web_routers._common import (
     _profile_scope, config_write_scope, http_failure, log as _log,
-    require, scoped_to_thread, spawn_profile_action)
+    on_profile_pool, require, scoped_to_thread, spawn_profile_action)
 
 hub_router = APIRouter()
 router = APIRouter()
@@ -365,13 +365,13 @@ async def scan_skill_hub(identifier: str = "", profile: Optional[str] = None):
 
 @router.get("/api/skills")
 async def get_skills(profile: Optional[str] = None):
-    from tools.skills_tool import find_all_skills
+    from tools.skills_tool import find_all_skills, root_signature_memo
     from hermes_cli.skills_config import get_disabled_skills
     from tools.skill_usage import (
         _external_skill_names, _read_bundled_names, _read_hub_installed_names, activity_count, load_usage)
 
     def _run():
-        with _profile_scope(profile):
+        with _profile_scope(profile), root_signature_memo():
             config = load_config()
             disabled = get_disabled_skills(config)
             skills = find_all_skills(skip_disabled=True)
@@ -386,7 +386,7 @@ async def get_skills(profile: Optional[str] = None):
             bundled_names = _read_bundled_names()
             hub_names = _read_hub_installed_names()
             external_names = _external_skill_names() - bundled_names - hub_names
-            locked_dirs, dir_by_name = _locked_index()
+            locked_dirs, dir_by_name = _locked_index(usage)
         for s in skills:
             s["locked"] = dir_by_name.get(s["name"], s["name"]) in locked_dirs
             s["enabled"] = s["name"] not in disabled
@@ -398,16 +398,15 @@ async def get_skills(profile: Optional[str] = None):
                 else "agent")
         return skills
 
-    return await asyncio.to_thread(_run)
+    return await on_profile_pool(_run)
 
 
-def _locked_index() -> tuple[set, dict]:
+def _locked_index(usage: dict) -> tuple[set, dict]:
     """(locked directory names, load name -> directory name) for the ``locked`` row flag.
     Locks are keyed by the skill's DIRECTORY (what the write guards resolve to) while rows
-    carry the load name. A corrupt sidecar reads as unlocked here (``locked_skill_names`` is
-    best-effort); the write guards decide enforcement."""
-    from tools.skill_usage import locked_skill_names
-    locked = set(locked_skill_names())
+    carry the load name. Use the same best-effort snapshot as the counts. Write guards
+    still enforce the current lock with a separate strict read."""
+    locked = {name for name, record in usage.items() if record.get("locked")}
     if not locked:
         return set(), {}
     from tools.skills_tool import _skill_catalog

@@ -19,7 +19,8 @@ def options(monkeypatch, tmp_path):
     builds = []
     monkeypatch.setattr(server, "_profile_home", lambda name: homes.get(name))
     monkeypatch.setattr(server, "_model_picker_context", lambda agent: context)
-    monkeypatch.setattr(server, "_MODEL_OPTIONS_CACHE", {}, raising=False)
+    cache = {}
+    monkeypatch.setattr(server, "_MODEL_OPTIONS_CACHE", cache, raising=False)
 
     def build(ctx, **kwargs):
         builds.append(kwargs)
@@ -31,7 +32,7 @@ def options(monkeypatch, tmp_path):
         response = server._methods["model.options"](1, {"profile": profile, **params})
         return response["result"]["providers"][0]["slug"]
 
-    call.builds, call.homes, call.context = builds, homes, context
+    call.__dict__.update(builds=builds, homes=homes, context=context, cache=cache)
     return call
 
 
@@ -67,6 +68,55 @@ def test_a_session_that_switched_model_gets_its_own_picker(options):
     assert options() == "build-1"
     options.context.current_model = "opus"
     assert options() == "build-2"
+
+
+@pytest.mark.parametrize("size", [16, 32, 64])
+def test_refresh_at_capacity_preserves_unrelated_pickers(options, size):
+    def ask(index, **kwargs):
+        options.context.current_model = f"owner-{index // 2}"
+        return options(explicit_only=bool(index % 2), **kwargs)
+
+    initial = [ask(i) for i in range(size)]
+    middle = size // 2
+    replacement = ask(middle, refresh=True)
+    assert replacement != initial[middle]
+    initial[middle] = replacement
+    assert [ask(i) for i in range(size)] == initial
+    assert len(options.builds) == size + 1
+
+
+def test_a_new_model_keeps_recent_pickers_bounded_and_independent(options):
+    # Keep one frequently used picker hot while colder ones turn over.
+    for i in range(80):
+        options.context.current_model = "active"
+        assert options() == "build-1"
+        options.context.current_model = f"alternate-{i}"
+        assert options() == f"build-{i + 2}"
+    assert len(options.cache) == 64
+    options.context.current_model = "alternate-0"
+    assert options() == "build-82"
+
+
+def test_byte_budget_preserves_full_responses_and_hot_pickers(options, monkeypatch):
+    import json
+
+    size = len(json.dumps({"providers": [{"slug": "build-1"}]}))
+    monkeypatch.setattr(server, "_MODEL_OPTIONS_MAX_BYTES", 2 * size)
+    assert options() == "build-1"
+    assert options("play") == "build-2"
+    assert options() == "build-1"  # promote
+    assert options(explicit_only=True) == "build-3"
+    assert options() == "build-1"
+    assert options("play") == "build-4"
+    assert sum(len(v) for _, v in options.cache.values()) == 2 * size
+
+    # A refresh too large to cache must not expose the older, smaller picker next time.
+    huge = {"providers": [{"slug": "X" * (3 * size)}]}
+    with monkeypatch.context() as m:
+        m.setattr("hermes_cli.inventory.build_model_options_payload", lambda *a, **kw: huge)
+        assert options(refresh=True) == "X" * (3 * size)
+    assert options("play") == "build-4"
+    assert options() == "build-5"
 
 
 def test_an_old_picker_expires(options, monkeypatch):

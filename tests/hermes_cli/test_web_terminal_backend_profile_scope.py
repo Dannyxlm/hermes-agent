@@ -81,3 +81,35 @@ def test_a_backend_installed_only_in_the_target_profile_is_selectable_there(clie
     assert resp.status_code == 400
     assert "Unknown terminal backend" in resp.text
     assert _backend(root) == "local"
+
+
+def test_slow_probe_keeps_its_profile_and_releases_the_settings_lock(homes, monkeypatch):
+    import asyncio
+    import threading
+    from hermes_cli.web_routers import config_env, tools
+    from hermes_constants import get_hermes_home
+
+    entered, release = threading.Event(), threading.Event()
+    observed = []
+
+    def probe(_name, _cfg):
+        observed.append(get_hermes_home())
+        entered.set()
+        release.wait(10)
+        return "ready", ""
+
+    monkeypatch.setattr(tools, "_probe_terminal_backend", probe)
+
+    async def exercise():
+        job = asyncio.create_task(tools.get_terminal_backends("work"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            config = await asyncio.wait_for(config_env.get_config(), timeout=3)
+            assert config["terminal"]["backend"] == "local"
+        finally:
+            release.set()
+            result = await job
+        assert "workbox" in {row["name"] for row in result["backends"]}
+        assert set(observed) == {homes[1]}
+
+    asyncio.run(exercise())

@@ -4,12 +4,13 @@ Regression for a captured 1.044s gateway stall: the endpoint entered
 ``_profile_scope`` (which acquires the process-wide ``_SKILLS_PROFILE_LOCK``)
 directly on the asyncio event loop, so any slow lock-holder in a worker
 thread froze every request and WebSocket in the gateway. The handler now
-runs the scope + ``load_config()`` in ``asyncio.to_thread``.
+runs the scope + ``load_config()`` in a bounded profile worker pool.
 """
 
 import asyncio
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import hermes_cli.config as _cfg_mod
@@ -182,6 +183,77 @@ class TestRouterOffLoop:
             "_SKILLS_PROFILE_LOCK was held — GET /api/skills is blocking "
             "the loop"
         )
+
+
+@pytest.mark.parametrize("burst", ["mixed", "skills", "settings", "files"])
+def test_profile_lock_waiters_leave_a_worker_for_chat(burst, monkeypatch, tmp_path):
+    """A heartbeat alone misses a fully occupied default executor."""
+    from starlette.requests import Request
+    from hermes_cli.web_routers import config_env, delegation, files, messaging, skills, webapp_access
+    from tools import skills_tool
+
+    monkeypatch.setattr(skills_tool, "find_all_skills", lambda **kwargs: [])
+    monkeypatch.setattr(messaging, "_messaging_platform_catalog", list)
+    monkeypatch.setattr(messaging, "_platform_payloads", lambda *_: [])
+    monkeypatch.setattr(messaging, "available_catalog_platforms", list)
+    monkeypatch.setattr(delegation, "_registered_backends", list)
+    target = tmp_path / "example.md"
+    target.write_text("example")
+    request = Request({"type": "http", "headers": []})
+    reads = {
+        "mixed": [config_env.get_config],
+        "skills": [skills.get_skills],
+        "settings": [
+            messaging.get_messaging_platforms, delegation.get_delegation_routing,
+            lambda: webapp_access._scoped(None, lambda _: {}),
+        ],
+        "files": [lambda: files.fs_stat(str(target), request)],
+    }[burst]
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=4))
+        # All requests enter before the connection probe in the loop's FIFO.
+        # Even abandoning the first request mustn't let its worker block chat.
+        with _web_server_profiles._SKILLS_PROFILE_LOCK:
+            jobs = [asyncio.create_task(skills.get_skills())]
+            for i in range(11):
+                jobs.append(asyncio.create_task(reads[i % len(reads)]()))
+            loop.call_soon(jobs[0].cancel)
+            probe = asyncio.create_task(asyncio.to_thread(lambda: "ready"))
+            try:
+                assert await asyncio.wait_for(probe, timeout=3) == "ready"
+            finally:
+                for job in jobs:
+                    if not probe.done() or probe.cancelled():
+                        job.cancel()
+        results = await asyncio.gather(*jobs, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+        for result in results[1:]:
+            if isinstance(result, BaseException):
+                raise result
+            if burst == "files":
+                assert result.status_code == 200
+            else:
+                assert isinstance(result, list if burst == "skills" else dict)
+
+    asyncio.run(exercise())
+
+
+def test_host_media_check_needs_only_the_profile_home(monkeypatch):
+    from fastapi import HTTPException
+    from hermes_cli.web_routers import files
+    from hermes_constants import get_hermes_home
+
+    image = files._chat_image_dir(get_hermes_home()) / "pasted.png"
+    image.parent.mkdir(exist_ok=True, parents=True)
+    image.write_bytes(b"paste")
+    monkeypatch.setattr(files, "_profile_scope", lambda *_: pytest.fail("unexpected profile lock"))
+    assert files._is_host_file(str(image), "current")
+    for profile, status in [("invalid/name", 400), ("missing_profile", 404)]:
+        with pytest.raises(HTTPException) as exc:
+            files._is_host_file(str(image), profile)
+        assert exc.value.status_code == status
 
 
 class TestConfigMutationLock:

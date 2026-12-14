@@ -4,11 +4,11 @@ Rebound onto server.py's globals at install time (``method_ctx.bind_module``), s
 bodies reference server globals bare (``_ok``, ``_err``, ``_sessions``, ...).
 """
 
-import copy
 import json
 import time
 import threading
 import weakref
+from functools import lru_cache
 from pathlib import Path
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -326,8 +326,11 @@ def _model_skew_err(rid) -> dict | None:
 
 # (profile home, credential-file stamps, picker context, flags) -> (monotonic time, payload). Building
 # the picker is ~1 s of credential-pool and provider probes; the same open within the TTL of unchanged
-# config and credential files is the same answer. ``refresh`` always rebuilds, and stores the result.
+# config and credential files is the same answer. ``refresh`` always rebuilds.
 _MODEL_OPTIONS_CACHE: dict = {}
+_MODEL_OPTIONS_MAX_ENTRIES = 64
+_MODEL_OPTIONS_MAX_BYTES = 8 * 1024 * 1024  # serialized payloads across profiles and variants
+_MODEL_OPTIONS_FILE_REVISIONS: dict = {}  # path -> (settled signature, digest, revision)
 _MODEL_OPTIONS_TTL_S = 300.0
 _MODEL_OPTIONS_STALE_S = 1800.0
 # Locks live only while discovery/requesters hold them; unrelated pickers never queue together.
@@ -345,50 +348,136 @@ def _model_options_lock(key):
 
 
 def _credential_stamp(path: Path):
-    from utils import file_signature
+    """Keep a revision through identical rewrites. Observe A→B→A as three revisions.
+
+    Never retain file contents. Recheck fresh timestamps even at equal size and inode.
+    A missing file is a real state. An unreadable one must bypass the picker cache.
+    """
+    from hashlib import file_digest, sha256
+    from stat import S_ISREG
+    from utils import file_signature, mtime_is_racy
+
     try:
-        return file_signature(path.stat())
-    except OSError:
+        st = path.stat()
+    except FileNotFoundError:
+        signature = digest = None
+    else:
+        if not S_ISREG(st.st_mode):
+            raise OSError("Not a regular credential file")
+        signature = file_signature(st)
+        previous = _MODEL_OPTIONS_FILE_REVISIONS.get(path)
+        racy = mtime_is_racy(max(st.st_mtime_ns, st.st_ctime_ns))
+        if previous and previous[0] == signature and not racy:
+            return previous[2]
+        if st.st_size < 1024 * 1024:
+            digest = sha256(path.read_bytes()).digest()
+        else:
+            with path.open("rb") as source:
+                digest = file_digest(source, "sha256").digest()
+        if file_signature(path.stat()) != signature:
+            raise OSError("Credential file unavailable or changed during read")
+        if racy:
+            signature = None  # verify once more on the first settled read
+
+    with _MODEL_OPTIONS_LOCKS_GUARD:
+        previous = _MODEL_OPTIONS_FILE_REVISIONS.get(path)
+        revision = previous[2] if previous and previous[1] == digest else object()
+        _MODEL_OPTIONS_FILE_REVISIONS[path] = (signature, digest, revision)
+        if len(_MODEL_OPTIONS_FILE_REVISIONS) > 2 * _MODEL_OPTIONS_MAX_ENTRIES + 1:
+            _MODEL_OPTIONS_FILE_REVISIONS.pop(next(iter(_MODEL_OPTIONS_FILE_REVISIONS)))
+        return revision
+
+
+@lru_cache(maxsize=_MODEL_OPTIONS_MAX_ENTRIES)
+def _picker_config_revision(path: Path, parse_version: tuple) -> tuple:
+    """A recent config's parse token changes when it settles. Compare content across
+    that boundary without hashing a settled config again on every warm picker hit."""
+    from hermes_cli.config_backend import config_cache_version, config_change_version
+    revision = config_change_version(path)
+    if config_cache_version(path) != parse_version:
+        raise OSError("Config changed during read")
+    if revision and isinstance(revision[-1], str) and revision[-1].startswith("<"):
+        raise OSError("Config unavailable during read")
+    return revision
+
+
+def _model_options_key(home, ctx, params: dict) -> tuple | None:
+    from hermes_cli.config_backend import ConfigBackendUnavailable, config_cache_version
+    from hermes_constants import get_default_hermes_root
+    from utils import content_digest
+
+    path, root = Path(home), get_default_hermes_root()
+    try:
+        config = path / "config.yaml"
+        try:
+            parse_version = config_cache_version(config)
+        except FileNotFoundError:
+            config_stamp = None
+        else:
+            config_stamp = _picker_config_revision(config, parse_version)
+        # read_credential_pool also consults the root store for missing providers.
+        stamps = (_credential_stamp(path / ".env"), _credential_stamp(path / "auth.json"),
+                  _credential_stamp(root / "auth.json") if root != path else None)
+    except (OSError, ConfigBackendUnavailable):
         return None
-
-
-def _model_options_key(home, ctx, params: dict) -> tuple:
-    stamps = tuple(_credential_stamp(Path(home) / name) for name in (".env", "auth.json", "config.yaml"))
-    return (str(home), stamps, repr(ctx), bool(params.get("explicit_only")), bool(params.get("include_unconfigured")))
-
-
-def _clone_model_options(stored):
-    return json.loads(stored) if isinstance(stored, str) else copy.deepcopy(stored)
+    # ConfigContext carries ordered provider maps and live overrides, but no session ID.
+    # Provider definitions may contain credentials. Keep their fingerprint only.
+    selection = content_digest(repr(ctx).encode("utf-8", "surrogatepass"))
+    return (str(home), config_stamp, stamps, selection,
+            bool(params.get("explicit_only")), bool(params.get("include_unconfigured")))
 
 
 def _store_model_options(key, payload) -> None:
-    if len(_MODEL_OPTIONS_CACHE) >= 16:
-        _MODEL_OPTIONS_CACHE.clear()
     try:
         stored = json.dumps(payload)
     except (TypeError, ValueError):
-        stored = copy.deepcopy(payload)
-    _MODEL_OPTIONS_CACHE[key] = (time.monotonic(), stored)
+        stored = None
+    with _MODEL_OPTIONS_LOCKS_GUARD:
+        # A refresh replaces its own picker even at capacity. New variants
+        # evict just the least recently used one, never every other profile.
+        _MODEL_OPTIONS_CACHE.pop(key, None)
+        # json.dumps emits ASCII. An oversized or non-wire result is returned in full
+        # to the caller, without displacing unrelated cached pickers.
+        if stored is None or len(stored) > _MODEL_OPTIONS_MAX_BYTES:
+            return
+        _MODEL_OPTIONS_CACHE[key] = (time.monotonic(), stored)
+        size = sum(len(value) for _, value in _MODEL_OPTIONS_CACHE.values())
+        while len(_MODEL_OPTIONS_CACHE) > _MODEL_OPTIONS_MAX_ENTRIES or size > _MODEL_OPTIONS_MAX_BYTES:
+            _, removed = _MODEL_OPTIONS_CACHE.pop(next(iter(_MODEL_OPTIONS_CACHE)))
+            size -= len(removed)
 
 
 def _model_options_hit(key, refresh):
-    cached = _MODEL_OPTIONS_CACHE.get(key)
-    if cached is not None and not refresh and time.monotonic() - cached[0] < _MODEL_OPTIONS_TTL_S:
-        return _clone_model_options(cached[1])
-    return None
+    with _MODEL_OPTIONS_LOCKS_GUARD:
+        cached = _MODEL_OPTIONS_CACHE.get(key)
+        if cached is None or refresh or time.monotonic() - cached[0] >= _MODEL_OPTIONS_TTL_S:
+            return None
+        _MODEL_OPTIONS_CACHE[key] = _MODEL_OPTIONS_CACHE.pop(key)
+    return json.loads(cached[1])
 
 
 def _model_options_stale_hit(key, refresh):
     # Only serve stale-while-revalidate when TTL is positive (tests that set TTL=0 expect sync expiry).
     if refresh or _MODEL_OPTIONS_TTL_S <= 0:
         return None
-    cached = _MODEL_OPTIONS_CACHE.get(key)
+    with _MODEL_OPTIONS_LOCKS_GUARD:
+        cached = _MODEL_OPTIONS_CACHE.get(key)
     if cached is None:
         return None
     age = time.monotonic() - cached[0]
     if _MODEL_OPTIONS_TTL_S <= age < _MODEL_OPTIONS_STALE_S:
-        return _clone_model_options(cached[1])
+        return json.loads(cached[1])
     return None
+
+
+def _build_model_options(key, home, ctx, params):
+    from hermes_cli.inventory import build_model_options_payload
+    payload = build_model_options_payload(
+        ctx, explicit_only=bool(params.get("explicit_only")),
+        include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh")))
+    if key is not None and key == _model_options_key(home, ctx, params):
+        _store_model_options(key, payload)
+    return payload
 
 
 def _schedule_model_options_revalidate(key, home, ctx, params) -> None:
@@ -397,22 +486,17 @@ def _schedule_model_options_revalidate(key, home, ctx, params) -> None:
             return
         _MODEL_OPTIONS_REVALIDATING.add(key)
 
-    explicit_only = bool(params.get("explicit_only"))
-    include_unconfigured = bool(params.get("include_unconfigured"))
+    flags = {k: bool(params.get(k)) for k in ("explicit_only", "include_unconfigured")}
 
     import contextvars
     copied_ctx = contextvars.copy_context()
 
     def _refresh_bg():
         try:
-            from hermes_cli.inventory import build_model_options_payload
             with _model_options_lock(key):
                 if _model_options_hit(key, False) is not None:
                     return
-                payload = build_model_options_payload(
-                    ctx, explicit_only=explicit_only,
-                    include_unconfigured=include_unconfigured, refresh=False)
-                _store_model_options(key, payload)
+                _build_model_options(key, home, ctx, flags)
         except Exception:
             pass
         finally:
@@ -423,9 +507,10 @@ def _schedule_model_options_revalidate(key, home, ctx, params) -> None:
 
 
 def _cached_model_options(home, ctx, params):
-    from hermes_cli.inventory import build_model_options_payload
     refresh = bool(params.get("refresh"))
     key = _model_options_key(home, ctx, params)
+    if key is None:
+        return _build_model_options(key, home, ctx, params)
     cached = _model_options_hit(key, refresh)
     if cached is not None:
         return cached
@@ -437,11 +522,7 @@ def _cached_model_options(home, ctx, params):
         cached = _model_options_hit(key, refresh)
         if cached is not None:
             return cached
-        payload = build_model_options_payload(
-            ctx, explicit_only=bool(params.get("explicit_only")),
-            include_unconfigured=bool(params.get("include_unconfigured")), refresh=refresh)
-        _store_model_options(key, payload)
-        return payload
+        return _build_model_options(key, home, ctx, params)
 
 
 @method("model.options")
