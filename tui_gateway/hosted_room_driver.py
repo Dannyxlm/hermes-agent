@@ -170,6 +170,8 @@ class HostedRoomRuntime:
             cast(Callable[[], Iterable[HostedRoomBinding]], rooms) if callable(rooms)
             else (lambda bindings=tuple(rooms): bindings))
         self._stop, self._wake = threading.Event(), threading.Event()
+        # A terminal poll consumes _wake. Only the supervisor may clear a pending room scan.
+        self._supervisor_wake = threading.Event()
         self._thread = self._last_error = None
         self._room_threads: dict[str, threading.Thread] = {}
         self._rooms_needing_reschedule: set[str] = set()
@@ -190,7 +192,7 @@ class HostedRoomRuntime:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
-            self._wake.set()
+            self._wake.clear()
             self._thread = threading.Thread(
                 target=self._worker_loop, name="hosted-room-driver-supervisor", daemon=True)
             self._thread.start()
@@ -199,6 +201,7 @@ class HostedRoomRuntime:
         """Request a bounded clean stop without interrupting accepted turns."""
         self._stop.set()
         self._wake.set()
+        self._supervisor_wake.set()
         with self._status_lock:
             thread = self._thread
         if thread is None:
@@ -218,6 +221,7 @@ class HostedRoomRuntime:
             # the terminal-publication/route-repair race without busy-looping idle rooms.
             self._rooms_needing_reschedule.update(self._room_threads)
         self._wake.set()
+        self._supervisor_wake.set()
 
     def status(self) -> dict[str, Any]:
         """Return a transport-neutral snapshot of runtime health."""
@@ -727,9 +731,11 @@ class HostedRoomRuntime:
     def _worker_loop(self) -> None:
         try:
             delay = self.poll_interval_seconds
-            while not self._stop.is_set():
+            while True:
                 # Clear before work so a write racing the cycle forces a follow-up pass.
-                self._wake.clear()
+                self._supervisor_wake.clear()
+                if self._stop.is_set():
+                    break
                 self._idle_tick = False
                 try:
                     self._run_cycle()
@@ -750,7 +756,7 @@ class HostedRoomRuntime:
                 # A pass that found rooms (or failed) waits the base interval, whatever the idle
                 # streak before it reached; a wakeup ends the streak.
                 delay = delay if self._idle_tick else self.poll_interval_seconds
-                woke = self._wake.wait(delay)
+                woke = self._supervisor_wake.wait(delay)
                 delay = (min(delay * 2.0, self.idle_poll_backoff_max_seconds) if self._idle_tick and not woke
                          else self.poll_interval_seconds)
         finally:
@@ -816,7 +822,9 @@ class HostedRoomRuntime:
                 should_wake = binding.room_id in self._rooms_needing_reschedule
                 self._rooms_needing_reschedule.discard(binding.room_id)
             if should_wake:
-                self.wakeup()
+                # Revisit this freed slot. Treating its completion as another change marks
+                # overlapping replacements dirty, so two idle rooms can rearm one another.
+                self._supervisor_wake.set()
 
     def _process_room(self, binding: HostedRoomBinding) -> None:
         # A persisted Stop must recover before historical publication/checkpoint
@@ -931,6 +939,8 @@ class HostedRoomRuntime:
         profile, submit_attempted = task["payload"]["target_profile"], False
         attachments = task["payload"].get("attachments")
         with self._status_lock:
+            if not self._current_tasks:
+                self._wake.clear()  # This first observer's initial read covers earlier changes.
             self._current_tasks[binding.room_id] = attempt.identity
         try:
             # Inside the try: a member whose destination is gone (an unserved bot) fails its own
