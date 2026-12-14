@@ -817,17 +817,20 @@ def get_profiles_sessions(
     archived: str = "exclude", order: str = "recent", profile: str = "all",
     source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
     search: str | None = None, active_before: float | None = None, max_messages: int | None = Query(None, ge=0),
-    exclude_pinned: bool = False):
+    exclude_pinned: bool = False, titles_only: bool = False):
     """Unified, read-only session list aggregated across ALL profiles (:func:`_profile_sessions_payload`).
 
     Clients revalidate this aggregate with If-None-Match, so it gets the same conditional
     treatment as ``/api/sessions`` (#165247): content ETag + no-cache, and a matching
-    validator answered 304 with zero bytes, also off a reused response."""
+    validator answered 304 with zero bytes, also off a reused response.
+    A single-profile title audit can request ``titles_only`` to omit previews and usage data."""
+    if titles_only and (full or profile.strip() in ("", "all")):
+        raise HTTPException(status_code=400, detail="titles_only requires one profile and full=false")
     return _conditional_listing(request, _profile_sessions_payload(
         limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
         profile=profile, source=source, sources=sources, exclude_sources=exclude_sources, full=full,
         search=search, active_before=active_before, max_messages=max_messages,
-        exclude_pinned=exclude_pinned))
+        exclude_pinned=exclude_pinned, titles_only=titles_only))
 
 
 @profile_sessions_response_cache("sessions")
@@ -836,7 +839,7 @@ def _profile_sessions_payload(
     archived: str = "exclude", order: str = "recent", profile: str = "all",
     source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
     search: str | None = None, active_before: float | None = None, max_messages: int | None = None,
-    exclude_pinned: bool = False, *, snapshot: ListingSnapshot | None = None):
+    exclude_pinned: bool = False, *, titles_only: bool = False, snapshot: ListingSnapshot | None = None):
     """Opens each profile's ``state.db`` directly (no dashboard backend per profile) and tags rows
     with their owning ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``
     — same projection as ``/api/sessions``. ``search`` / ``active_before`` / ``max_messages`` /
@@ -910,7 +913,11 @@ def _profile_sessions_payload(
     totals = {name: group["count"] for name, group in groups.items()}
     window = windows["sessions"]
 
-    if not full:
+    if titles_only:
+        # Project after hydration so compressed tips keep inherited titles and the root's start time.
+        fields = ("id", "profile", "title", "started_at", "pinned", "archived", "_lineage_root_id", "_lineage_ids")
+        window = [{key: row[key] for key in fields if key in row} for row in window]
+    elif not full:
         _strip_session_list_rows(window)
     return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
             "limit": limit, "offset": offset, "errors": errors,
@@ -1114,6 +1121,10 @@ def _merge_profile_tree(
         key = _path_key(project.get("path") or project["id"])
         # A per-profile read is merged again by its caller, which cannot compute this key.
         project["mergeKey"] = key
+        # Session ids are local to a profile. Keep each owner's contiguous slice
+        # even when the preview window contains only rows from another profile.
+        project["sessionIdGroups"] = [
+            {"profile": profile, "projectId": project["id"], "count": len(project.get("sessionIds") or [])}]
         existing = merged.get(key)
         if existing is None:
             merged[key] = project
@@ -1128,6 +1139,8 @@ def _merge_profile_tree(
         repos: dict[str, dict[str, Any]] = {r["id"]: r for r in existing.get("repos") or []}
         _merge_by_id(repos, project.get("repos") or [], "groups")
         existing["repos"] = list(repos.values())
+        existing.setdefault("sessionIds", []).extend(project.get("sessionIds") or [])
+        existing["sessionIdGroups"].extend(project["sessionIdGroups"])
         for total_key in ("sessionCount", "totalTokens", "totalCostUsd"):
             existing[total_key] = (existing.get(total_key) or 0) + (project.get(total_key) or 0)
         existing["lastActive"] = max(existing.get("lastActive") or 0, project.get("lastActive") or 0)

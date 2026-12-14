@@ -11,11 +11,13 @@ vi.mock('@/lib/query-client', () => ({ invalidateProfileScopedQueries: vi.fn() }
 vi.mock('@/store/starmap', () => ({ reloadOpenStarmapGraph: vi.fn(), resetStarmapGraph: vi.fn() }))
 
 const {
+  $activeProfile,
   $profiles,
   $profilesByConnection,
   $unfinishedDeletesByConnection,
   $unfinishedProfileDeletes,
   invalidateProfileListFetches,
+  profileListRead,
   refreshActiveProfile,
   refreshProfiles
 } = await import('./profile')
@@ -48,6 +50,7 @@ function activate(connectionId: string) {
 afterEach(() => {
   _resetFleetRosterForTests()
   invalidateProfileListFetches()
+  $activeProfile.set('default')
   $connection.set(null)
   $profilesByConnection.set(new Map())
   $unfinishedDeletesByConnection.set(new Map())
@@ -103,6 +106,66 @@ it('lets a fresh active-source list land even when the fleet roster arrives firs
 
   expect($profiles.get()).toBe(list)
   expect($profilesByConnection.get().get('source-a')).toBe(list)
+})
+
+it('shares reads in one epoch but never rejoins a pending transport after switching away and back', async () => {
+  const stale = [profile('before')]
+  const current = [profile('after')]
+  const pending = Promise.withResolvers<{ profiles: ProfileInfo[] }>()
+  const api = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({ profiles: current })
+  vi.stubGlobal('window', { hermesDesktop: { api } })
+  activate('source-a')
+  const first = refreshProfiles()
+  expect(refreshProfiles()).toBe(first)
+  activate('source-b')
+  activate('source-a')
+  const next = refreshProfiles()
+  expect(refreshProfiles()).toBe(next)
+  pending.resolve({ profiles: stale })
+  await Promise.all([first, next])
+
+  expect(api).toHaveBeenCalledTimes(2)
+  expect($profiles.get()).toBe(current)
+})
+
+it('only proves the exact current list on its own source and visit', async () => {
+  const profiles = [profile('default'), profile('shared')]
+  vi.stubGlobal('window', { hermesDesktop: { api: async () => ({ profiles }) } })
+  activate('source-a')
+  await refreshProfiles()
+  const list = profileListRead(profiles)
+  expect(list.current('source-a')).toBe(profiles)
+  expect(list.current('source-b')).toBeUndefined()
+  expect(profileListRead([...profiles]).current('source-a')).toBeUndefined()
+  activate('source-b')
+  activate('source-a')
+
+  expect($profiles.get()).toBe(profiles)
+  expect(list.active()).toBe(false)
+  expect(profileListRead(profiles).current('source-a')).toBeUndefined()
+  await refreshProfiles()
+  expect(list.current('source-a')).toBeUndefined()
+  expect(profileListRead(profiles).current('source-a')).toBe(profiles)
+})
+
+it('drops the old active-profile response and its list follow-up after a round trip', async () => {
+  const first = Promise.withResolvers<{ current: string }>()
+  const active = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue({ current: 'after' })
+  const inventory = vi.fn(async () => ({ profiles: [profile('after')] }))
+  const api = ({ path }: { path: string }) => (path === '/api/profiles/active' ? active() : inventory())
+  vi.stubGlobal('window', { hermesDesktop: { api } })
+  activate('source-a')
+  const stale = refreshActiveProfile()
+  activate('source-b')
+  activate('source-a')
+  const live = refreshActiveProfile()
+  expect(active).toHaveBeenCalledTimes(2)
+  await live
+  first.resolve({ current: 'before' })
+  await stale
+
+  expect($activeProfile.get()).toBe('after')
+  expect(inventory).toHaveBeenCalledTimes(1)
 })
 
 it('treats a null descriptor as a reconnect blip, not a source change', async () => {

@@ -1,7 +1,7 @@
 import { LOCAL_CONNECTION_ID, registryBackendScopeKey } from '@hermes/shared'
 import { atom, batch, computed } from 'nanostores'
 
-import { getApiRequestConnection, getApiRequestProfile } from '@/api/client'
+import { getApiRequestConnection, getApiRequestProfile, invalidateProfileListRequests } from '@/api/client'
 import type { HermesConnection } from '@/global'
 import { getProfiles, hermesApi, setApiRequestProfile, STARTUP_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { browserDraftOwnerFromHash } from '@/lib/browser-session-url'
@@ -136,6 +136,18 @@ export function setActiveProfile(name: string): void {
   $activeProfile.set(name || 'default')
 }
 
+/** Capture an ambient delete's owner before awaiting it. Direct remotes without
+ *  a registry id use the same URL bucket as session-states' tileConnectionScopeId. */
+export function profileDeleteSource(): string {
+  const connection = $connection.get()
+
+  return (
+    activeGatewayConnectionId() ||
+    connection?.connectionId ||
+    (connection?.mode === 'remote' ? `url:${connection.baseUrl || 'remote'}` : LOCAL_CONNECTION_ID)
+  )
+}
+
 // ── Stale-fetch invalidation across backend switches ───────────────────────
 // $profiles mirrors the ACTIVE backend's /api/profiles. A connection/mode
 // apply (the soft re-home) or a profile/agent activation changes which backend
@@ -147,9 +159,29 @@ export function setActiveProfile(name: string): void {
 // every in-flight fetch: the response still resolves for its caller, but it
 // no longer writes the shared cache ("guard against the past").
 let profileListEpoch = 0
+let publishedList: ProfileInfo[] | undefined
+
+/** A cached list can paint the rail when returning to a machine. Only a list
+ *  read on this visit proves which profiles are currently installed there. */
+export function profileListRead(profiles: readonly ProfileInfo[]) {
+  const epoch = profileListEpoch
+  const connectionId = getApiRequestConnection() || LOCAL_CONNECTION_ID
+  const active = () =>
+    epoch === profileListEpoch &&
+    profiles === $profiles.get() &&
+    (getApiRequestConnection() || LOCAL_CONNECTION_ID) === connectionId
+  const current = (id: string) =>
+    id === connectionId && publishedList === profiles && profileListSource($connection.get()) === id && active()
+      ? publishedList
+      : undefined
+
+  return { connectionId, active, current }
+}
 
 export function invalidateProfileListFetches(): void {
   profileListEpoch += 1
+  publishedList = undefined
+  invalidateProfileListRequests()
   // Detach the single-flight slot too: a caller arriving AFTER a backend
   // switch must start a fresh fetch against the new backend, not ride the
   // previous backend's in-flight retry chain.
@@ -170,6 +202,7 @@ export function refreshProfiles(): Promise<ProfileInfo[]> {
   const flight = (async () => {
     const epoch = profileListEpoch
     const source = profileListSource($connection.get())
+    const requested = getApiRequestConnection() || LOCAL_CONNECTION_ID
     const MAX_RETRIES = 2
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -179,6 +212,7 @@ export function refreshProfiles(): Promise<ProfileInfo[]> {
         const unfinished = response?.unfinished_deletes?.length ? response.unfinished_deletes : NO_UNFINISHED_DELETES
 
         if (epoch === profileListEpoch && Array.isArray(response?.profiles)) {
+          publishedList = requested === source ? profiles : undefined
           batch(() => {
             if (source !== null) {
               $profilesByConnection.set(new Map($profilesByConnection.get()).set(source, profiles))
@@ -320,6 +354,12 @@ export async function refreshActiveProfile(): Promise<void> {
     }
   } catch {
     // Backend may not be ready; keep the last known value.
+  }
+
+  // An old active-profile request must not start a second inventory read on
+  // the source that replaced it, even after a switch back to the same id.
+  if (epoch !== profileListEpoch) {
+    return
   }
 
   try {

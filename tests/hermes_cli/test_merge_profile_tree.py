@@ -119,3 +119,19 @@ class TestMergeProfileTree:
 
         assert len(merged) == 1
         assert next(iter(merged.values()))["label"] == "My Proj"
+
+    def test_declared_replacement_keeps_earlier_and_later_owners_in_step(self):
+        from hermes_cli.web_routers.profiles import _merge_profile_tree
+
+        merged = {}
+        for profile in ("a", "b", "c", "d"):
+            node = _make_project(path="/shared", pid=profile, is_auto=profile != "c")
+            node.update(sessionCount=2, sessionIds=[profile, "same-id"])
+            _merge_profile_tree(merged, [node], profile, preview_limit=0)
+
+        (project,) = merged.values()
+        assert project["id"] == "c"
+        assert len(project["sessionIds"]) == project["sessionCount"] == 8
+        assert project["sessionIds"] == [item for name in "cabd" for item in (name, "same-id")]
+        assert project["sessionIdGroups"] == [
+            {"profile": name, "projectId": name, "count": 2} for name in "cabd"]

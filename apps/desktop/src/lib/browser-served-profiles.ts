@@ -63,6 +63,12 @@ export function createServedProfiles(
         ownProfile()
       ])
 
+      // A reconnect invalidated this read. A waiting refresh rechecks the
+      // list after we settle, so keep the last known routes until then.
+      if (readFor === null) {
+        return
+      }
+
       // An access token that expired since the tab's last gated request reads as signed out here,
       // and that body omits the set; it is no answer about which profiles are served. Keep the last
       // set, and let the next inventory read ask again once a gated request has rotated the cookies.

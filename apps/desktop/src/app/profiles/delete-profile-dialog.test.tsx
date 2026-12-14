@@ -108,8 +108,8 @@ it('retires a local owner and moves the window off the agent it deleted', async 
   expect($activeGatewayProfile.get()).toBe('default')
 })
 
-it('deletes only the captured gateway owner when a same-named agent is foreground at completion', async () => {
-  const profile = 'delete-owner-regression'
+it.each(['scoped', 'ambient'])('keeps a delayed %s delete on the original gateway after a switch', async mode => {
+  const profile = `delete-owner-regression-${mode}`
   const local = { baseUrl: 'http://localhost:8000', connectionId: 'local', mode: 'local', profile } as HermesConnection
 
   const remote = {
@@ -133,18 +133,23 @@ it('deletes only the captured gateway owner when a same-named agent is foregroun
   })
   const { promise, resolve: finish } = Promise.withResolvers<{ ok: boolean; path: string }>()
   vi.mocked(deleteProfile).mockReturnValueOnce(promise)
+  vi.mocked(activeGatewayConnectionId).mockReturnValueOnce('remote')
   render(
     <DeleteProfileDialog
       onClose={() => {}}
       open
       profile={{ name: profile, path: '/remote/agent' }}
-      scope={{ connectionId: 'remote', profile }}
+      scope={mode === 'scoped' ? { connectionId: 'remote', profile } : undefined}
     />
   )
   fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
   setConnection(local)
   await act(async () => finish({ ok: true, path: '/remote/agent' }))
-  expect(deleteProfile).toHaveBeenCalledWith(profile, { connectionId: 'remote', profile })
+  if (mode === 'scoped') {
+    expect(deleteProfile).toHaveBeenCalledWith(profile, { connectionId: 'remote', profile })
+  } else {
+    expect(deleteProfile).toHaveBeenCalledWith(profile)
+  }
   expect($activeGatewayProfile.get()).toBe(profile)
   expect($sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['keep-local'])
   setConnection(remote)

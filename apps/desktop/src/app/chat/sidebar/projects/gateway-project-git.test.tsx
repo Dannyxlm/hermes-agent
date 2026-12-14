@@ -6,7 +6,7 @@ import { SidebarProvider } from '@/components/ui/sidebar'
 import type { HermesApiRequest } from '@/global'
 import { $confirmRequest } from '@/store/confirm'
 import { $dismissedWorktreeIds, dismissWorktree } from '@/store/layout'
-import { $startWorkSessionRequest, $worktreeDialog } from '@/store/projects'
+import { $startWorkSessionRequest, $worktreeDialog, refreshWorktrees } from '@/store/projects'
 
 import { EnteredProjectContent } from './entered-content'
 import { useRepoWorktreeMap } from './model'
@@ -113,11 +113,34 @@ describe("another gateway's project git", () => {
   it("lists the entered project's worktrees on the owning gateway", async () => {
     const { api, localGit } = installBridge()
 
-    const { result } = renderHook(() => useRepoWorktreeMap(['/code/app'], true, studioApp))
+    const { result, rerender } = renderHook(
+      (profile: string) => useRepoWorktreeMap(['/code/app'], true, { ...studioApp, profile }),
+      { initialProps: STUDIO.profile }
+    )
 
     await waitFor(() => expect(result.current[0]['/code/app']).toHaveLength(1))
+    rerender(STUDIO.profile)
+    expect(api).toHaveBeenCalledTimes(1)
     expect(api.mock.calls[0][0]).toMatchObject({ ...STUDIO, path: '/api/git/worktrees?path=%2Fcode%2Fapp' })
+    rerender('other')
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(2))
+    expect(api.mock.calls[1][0]).toMatchObject({ ...STUDIO, profile: 'other' })
+    refreshWorktrees()
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(3))
     expect(localGit.worktreeList).not.toHaveBeenCalled()
+  })
+
+  it('probes each distinct repo once, ignores reordering and refreshes when the path set changes', async () => {
+    const { api } = installBridge()
+    const { result, rerender } = renderHook((paths: string[]) => useRepoWorktreeMap(paths, true, studioApp), {
+      initialProps: ['/code/app', '/code/web', '/code/app']
+    })
+    await waitFor(() => expect(Object.keys(result.current[0]).sort()).toEqual(['/code/app', '/code/web']))
+    rerender(['/code/web', '/code/app'])
+    expect(api).toHaveBeenCalledTimes(2)
+    rerender(['/code/other'])
+    await waitFor(() => expect(Object.keys(result.current[0])).toEqual(['/code/other']))
+    expect(api).toHaveBeenCalledTimes(3)
   })
 
   it("switches an entered project's lane branch on the owning gateway before its new session", async () => {

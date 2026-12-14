@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
+import { useStore } from '@nanostores/react'
+import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { setApiRequestConnection } from '@/api/client'
+import { useUnservedProfiles } from '@/app/chat/sidebar/unserved-profiles'
 import type { HermesApiRequest, HermesConnection } from '@/global'
 import { disposeActiveBrowserClientLogs } from '@/lib/browser-client-logs'
 import { createBrowserConnectionBridge } from '@/lib/browser-connection'
@@ -30,10 +33,10 @@ function select(connectionId: string) {
   $connection.set({ connectionId, mode: 'remote' } as HermesConnection)
 }
 
-function install() {
+function install(status = async () => installed.filter(id => id !== 'golf')) {
   const api = async <T>(request: HermesApiRequest) => {
     if (request.path === '/api/status') {
-      return { gateway_shared_with: installed.filter(id => id !== 'golf') } as T
+      return { gateway_shared_with: await status() } as T
     }
     if (request.path !== '/api/profiles') {
       throw new Error('unexpected request')
@@ -68,6 +71,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  cleanup()
   disposeActiveBrowserClientLogs()
   vi.unstubAllGlobals()
   document.documentElement.removeAttribute('data-hermes-desktop-host')
@@ -80,6 +84,91 @@ afterEach(() => {
   $lastRoster.set([])
   $profiles.set([])
   Reflect.deleteProperty(window, 'hermesDesktop')
+})
+
+it('starts a fresh profile read after a delete and strands the earlier response', async () => {
+  const stale = Promise.withResolvers<{ profiles: { name: string }[] }>()
+  const api = vi
+    .fn()
+    .mockReturnValueOnce(stale.promise)
+    .mockResolvedValueOnce({ ok: true })
+    .mockResolvedValueOnce({ profiles: [{ name: 'default' }] })
+  window.hermesDesktop.api = api
+  const oldRead = refreshProfiles()
+  const deletion = host.deleteProfile({
+    connectionId: 'local',
+    mode: 'local',
+    profile: 'alpha',
+    targetProfile: 'alpha'
+  })
+  await vi.waitFor(() => expect(api).toHaveBeenCalledTimes(3))
+  expect(api.mock.calls.map(([request]) => request.path)).toEqual([
+    '/api/profiles',
+    '/api/profiles/alpha',
+    '/api/profiles'
+  ])
+  await deletion
+  stale.resolve({ profiles: [{ name: 'default' }, { name: 'alpha' }] })
+  await oldRead
+  expect($profiles.get().map(row => row.name)).toEqual(['default'])
+})
+
+it('uses one fresh read per standalone relay route listing and excludes unserved profiles', async () => {
+  const first = await host.profileRoutes()
+  expect(first.map(route => route.profile)).toEqual(initial.filter(id => id !== 'golf'))
+  expect(reads).toEqual(['local'])
+
+  installed = installed.filter(id => id !== 'alpha')
+  const second = await host.profileRoutes()
+  expect(second.map(route => route.profile)).toEqual(installed.filter(id => id !== 'golf'))
+  expect(reads).toEqual(['local', 'local'])
+})
+
+it('keeps both mounted browser pickers current without another inventory read, including concurrent polls', async () => {
+  document.documentElement.dataset.hermesDesktopHost = 'browser'
+  const menu = renderHook(() => useUnservedProfiles(useStore($profiles)))
+  const rail = renderHook(() => useUnservedProfiles(useStore($profiles)))
+  const poll = rosterQueryOptions('local').queryFn
+  await act(async () => {
+    await poll()
+  })
+
+  expect([...menu.result.current]).toEqual(['golf'])
+  expect([...rail.result.current]).toEqual(['golf'])
+  expect(reads).toEqual(['local'])
+  installed = installed.filter(name => name !== 'golf')
+  await act(async () => {
+    await Promise.all([poll(), poll()])
+  })
+  expect(menu.result.current.size).toBe(0)
+  expect(rail.result.current.size).toBe(0)
+  expect(reads).toEqual(['local', 'local'])
+})
+
+it('discards a delayed served list on reconnect without reviving stale menu or routing state', async () => {
+  document.documentElement.dataset.hermesDesktopHost = 'browser'
+  const stale = deferred<string[]>()
+  const status = vi
+    .fn()
+    .mockReturnValueOnce(stale.promise)
+    .mockResolvedValue(installed.filter(name => name !== 'alpha'))
+  install(status)
+  await refreshProfiles()
+  const menu = renderHook(() => useUnservedProfiles(useStore($profiles)))
+  expect(status).toHaveBeenCalledTimes(1)
+  await act(async () => {
+    await window.hermesDesktop.revalidateConnection()
+    stale.resolve([])
+  })
+  expect(menu.result.current.size).toBe(0)
+  expect((await window.hermesDesktop.getConnection('golf')).sharedPrimary).toBe(true)
+
+  await act(async () => {
+    await refreshProfiles()
+  })
+  expect(status).toHaveBeenCalledTimes(2)
+  expect([...menu.result.current]).toEqual(['alpha'])
+  expect(reads).toEqual(['local', 'local'])
 })
 
 it('uses one fresh serving inventory per poll while retaining rich rows, parked agents and the picker', async () => {
@@ -167,6 +256,17 @@ it('reads each host once per browser poll and refreshes served membership on the
   const next = await poll()
   expect(next.profiles?.find(row => row.name === 'other')?.sourceReachable).toBe(true)
   expect(requests.slice(3).map(read => read.id)).toEqual(['vps', 'local', 'second'])
+})
+
+it('marks unavailable profiles on the selected relay without re-reading the hub or any sibling', async () => {
+  const { requests } = installRelays()
+  await rosterQueryOptions('vps').queryFn()
+  requests.length = 0
+  const menu = renderHook(() => useUnservedProfiles(useStore($profiles)))
+  await act(async () => {})
+
+  expect([...menu.result.current]).toEqual(['other'])
+  expect(requests).toEqual([])
 })
 
 it.each(['new target', 'round trip'])('uses a passive read after an in-flight relay edit (%s)', async change => {

@@ -1,6 +1,6 @@
 import { shellCopy } from '@/lib/shell-copy'
 import { requestGatewayForAgent, requestGatewayForProfile, type SpawnPriority } from '@/store/gateway'
-import { $profiles } from '@/store/profile'
+import { $profiles, normalizeProfileKey } from '@/store/profile'
 
 /** Plugin-facing profile routing for `host.requestProfile` and friends. */
 
@@ -13,6 +13,40 @@ export interface PluginProfileRoute {
   profile: string
   /** Backend Hermes profile served by that route. */
   targetProfile: string
+}
+
+/** Capture the Desktop name and backend target before teardown or any async work. */
+export function pluginProfileDeleteTarget(profile: string | PluginProfileRoute) {
+  let route: PluginProfileRoute | null = null
+  let name: string
+
+  if (typeof profile === 'string') {
+    name = profile.trim()
+  } else {
+    route = {
+      ...profile,
+      connectionId: String(profile.connectionId || '').trim(),
+      profile: String(profile.profile || '').trim(),
+      targetProfile: String(profile.targetProfile || '').trim()
+    }
+
+    if (!route.connectionId || !route.profile || !route.targetProfile) {
+      throw new Error('deleteProfile: route requires connectionId, profile, and targetProfile')
+    }
+
+    name = route.profile
+  }
+
+  if (!name) {
+    throw new Error('deleteProfile: profile name required')
+  }
+
+  const targetProfile = route?.targetProfile || name
+  if (normalizeProfileKey(targetProfile) === 'default') {
+    throw new Error('The default profile cannot be deleted.')
+  }
+
+  return { name, route, targetProfile }
 }
 
 /** Options a plugin may attach to one `host.requestProfile` call. */

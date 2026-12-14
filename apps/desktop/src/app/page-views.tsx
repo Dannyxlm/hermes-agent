@@ -2,6 +2,8 @@
  * The code-split page views, declared once so every mount site (workspace routes, route tiles,
  * overlays) shares one chunk promise, and so the shell can warm them before they are clicked.
  */
+import type { ReadableAtom } from 'nanostores'
+
 import { lazyView } from '@/lib/lazy-view'
 import { $portalShell } from '@/store/shell-variant'
 
@@ -19,25 +21,23 @@ export const SettingsView = lazyView(async () => (await import('./agent-settings
 export const StarmapView = lazyView(async () => (await import('./starmap')).StarmapView)
 export const WebhooksView = lazyView(async () => (await import('./webhooks')).WebhooksView)
 
-/** Each global rail destination's chunks (and the reads its page lays out from), keyed by rail area. */
+const loadInventory = async () => (await import('./capabilities/prefetch')).prefetchCapabilitiesInventory
+const RAIL_READS: Record<string, () => Promise<() => Promise<void>>> = {
+  profiles: async () => (await import('./agent-settings/overview-queries')).prefetchLandingAgentOverview,
+  connections: loadInventory,
+  capabilities: loadInventory
+}
+
+/** Each global rail destination's chunks, keyed by rail area. */
 const RAIL_PAGE_PRELOADS: Record<string, (() => Promise<unknown>)[]> = {
   profiles: [
     ProfilesView.preload,
     async () => (await import('./profiles')).preloadAgentDirectory(),
     SettingsView.preload,
-    async () => (await import('./agent-settings/entry')).preloadAgentSettingsView(),
-    // The landing agent's Overview reads too, so its page paints with data, not placeholders.
-    async () => (await import('./agent-settings/overview-queries')).prefetchLandingAgentOverview()
+    async () => (await import('./agent-settings/entry')).preloadAgentSettingsView()
   ],
-  // Connections and Capabilities read lists before they can lay out; warm those too.
-  connections: [
-    ConnectionsView.preload,
-    async () => (await import('./capabilities/prefetch')).prefetchCapabilitiesInventory()
-  ],
-  capabilities: [
-    CapabilitiesView.preload,
-    async () => (await import('./capabilities/prefetch')).prefetchCapabilitiesInventory()
-  ],
+  connections: [ConnectionsView.preload],
+  capabilities: [CapabilitiesView.preload],
   // Only the chunk: the item index reads chat transcripts, which waits until Library opens (it paints
   // the kept index at once and refreshes it from there).
   artifacts: [ArtifactsView.preload],
@@ -51,9 +51,6 @@ const RAIL_PAGE_PRELOADS: Record<string, (() => Promise<unknown>)[]> = {
   settings: [SettingsView.preload]
 }
 
-/** In likely-click order. */
-const RAIL_PRELOADS = Object.values(RAIL_PAGE_PRELOADS).flat()
-
 /** Warm one rail destination now (the pointer is on its button, or focus is), so a click that lands
  *  before the idle warm-up reached it still paints its page at once. */
 export function preloadRailPage(area: string): void {
@@ -61,6 +58,7 @@ export function preloadRailPage(area: string): void {
     // A failed warm-up is not an error: the click that needs the page loads it again.
     run().catch(() => undefined)
   }
+  void RAIL_READS[area]?.().then(read => read()).catch(() => undefined)
 }
 
 /**
@@ -68,21 +66,47 @@ export function preloadRailPage(area: string): void {
  * frame instead of waiting on a chunk fetch, its evaluation and React's Suspense reveal delay.
  * Returns a canceller.
  */
-export function preloadRailPagesWhenIdle(): () => void {
-  const queue = [...RAIL_PRELOADS]
+export function preloadRailPagesWhenIdle($canWarmInventory: ReadableAtom<boolean>): () => void {
+  // Browser idle time can occur during a slow gateway read. Warm code and
+  // finish routine recovery first. Check priority after each import, just
+  // before the actual inventory request. Both Tools pages use the same read.
+  const queue = Object.values(RAIL_PAGE_PRELOADS).flat()
+  const reads: (() => Promise<void>)[] = []
+  for (const load of new Set(Object.values(RAIL_READS))) {
+    queue.push(async () => {
+      reads.push(await load())
+    })
+  }
   let cancelled = false
 
   let cancelSlice = () => {}
 
   const next = () => {
-    const run = queue.shift()
+    const pending = queue.length ? queue : reads
+    const run = pending[0]
 
     if (!run || cancelled) {
       return
     }
 
     // A failed warm-up is not an error: the click that needs the page loads it again.
-    cancelSlice = whenIdle(() => void run().then(next, next))
+    cancelSlice = whenIdle(() => {
+      if (cancelled) {
+        return
+      }
+      if (pending === reads && !$canWarmInventory.get()) {
+        cancelSlice = $canWarmInventory.listen(ready => {
+          if (ready) {
+            cancelSlice()
+            next()
+          }
+        })
+
+        return
+      }
+      pending.shift()
+      void run().then(next, next)
+    })
   }
 
   next()
@@ -96,12 +120,12 @@ export function preloadRailPagesWhenIdle(): () => void {
 /** Warms the rail destinations while this window renders the redesign, whose global rail they are.
  *  Classic has no rail and loads each page (and its reads) only when it opens, as on main. Returns
  *  a canceller. */
-export function preloadRailPagesInRedesign(): () => void {
+export function preloadRailPagesInRedesign($canWarmInventory: ReadableAtom<boolean>): () => void {
   let cancel: (() => void) | undefined
 
   const stop = $portalShell.subscribe(portal => {
     cancel?.()
-    cancel = portal ? preloadRailPagesWhenIdle() : undefined
+    cancel = portal ? preloadRailPagesWhenIdle($canWarmInventory) : undefined
   })
 
   return () => {

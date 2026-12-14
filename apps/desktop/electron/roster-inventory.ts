@@ -1,0 +1,99 @@
+import {
+  buildAgentRoster,
+  type ConnectionAgents,
+  type ConnectionRegistry,
+  rosterSourceKind
+} from './connection-registry'
+import {
+  buildRegistryProfileRoutes,
+  isLocalEnumerationFailure,
+  localRouteFallbackProfiles,
+  undialedSshRouteSeeds
+} from './plugin-profile-routes'
+import { rosterSourceStatus } from './roster-source-status'
+
+type Source = ConnectionAgents & { needsSignIn?: boolean }
+
+function projectRoster(registry: ConnectionRegistry, sources: Source[]) {
+  const primaryConnectionId = registry.primary
+  const agents = buildAgentRoster(sources, { primaryConnectionId })
+  const roster = {
+    agents,
+    primaryConnectionId,
+    sources: sources.map(({ connection, error, installId, profiles, needsSignIn }) => ({
+      connectionId: connection.id,
+      label: connection.label,
+      kind: connection.kind,
+      ...rosterSourceStatus({ profiles, error, needsSignIn, kind: rosterSourceKind(connection) }),
+      ...(installId ? { installId } : {})
+    }))
+  }
+
+  // Route-only seeds let a plugin dial SSH on demand or recover a failed
+  // local enumeration. Neither proves an agent belongs in the union.
+  const routes = (rawNames: unknown) => {
+    const candidates = Array.isArray(rawNames)
+      ? rawNames
+          .filter(name => typeof name === 'string')
+          .map(name => name.trim())
+          .filter(Boolean)
+          .slice(0, 256)
+      : []
+    const connections = registry.connections.map(({ id, kind, remoteProfile }) => ({ id, kind, remoteProfile }))
+    const local = sources.find(({ connection }) => connection.kind === 'local')
+    const fallback = local
+      ? localRouteFallbackProfiles(agents, local.connection.id, candidates, isLocalEnumerationFailure(local.error)).map(
+          profile => ({ connectionId: local.connection.id, profile })
+        )
+      : []
+
+    return buildRegistryProfileRoutes({
+      agents: [...agents, ...undialedSshRouteSeeds(agents, connections), ...fallback],
+      primaryConnectionId,
+      sources: connections
+    })
+  }
+
+  return { roster, routes }
+}
+
+export function registerRosterIpc(
+  ipc: { handle: (channel: string, listener: (event: unknown, ...args: any[]) => unknown) => void },
+  readRegistry: () => ConnectionRegistry,
+  enumerate: (registry: ConnectionRegistry) => Promise<Source[]>
+): void {
+  // The store returns the same object until a local write or file replacement.
+  // Only the revision crosses IPC. Never retain registry contents or poll results.
+  const revisions = new WeakMap<ConnectionRegistry, number>()
+  let nextRevision = 0
+
+  const read = async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const registry = readRegistry()
+      const sources = await enumerate(registry)
+
+      if (registry === readRegistry()) {
+        const revision = revisions.get(registry) ?? ++nextRevision
+        revisions.set(registry, revision)
+
+        return { ...projectRoster(registry, sources), revision }
+      }
+    }
+    throw new Error('Connections changed while reading the agent roster')
+  }
+
+  ipc.handle('hermes:plugin-profile-routes', async (_event, names) => (await read()).routes(names))
+  ipc.handle('hermes:agents:inventory', async (_event, names) => {
+    const { revision, roster, routes } = await read()
+
+    return { revision, roster, routes: routes(names) }
+  })
+  ipc.handle('hermes:agents:roster', async (_event, revision) => {
+    // The rich profiles.list RPC separates route selection and union publication.
+    if (typeof revision === 'number' && revisions.get(readRegistry()) === revision) {
+      return null
+    }
+
+    return (await read()).roster
+  })
+}

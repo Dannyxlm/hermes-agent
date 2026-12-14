@@ -131,16 +131,17 @@ def test_temporary_enumeration_failure_cannot_cache_a_missing_sibling(
     def transient_failure(**kwargs):
         nonlocal calls
         calls += 1
-        if calls == 3:
+        if calls == 2:  # fail during the publication check
             raise OSError("roster changed during refresh")
         return enumerate_profiles(**kwargs)
 
     monkeypatch.setattr(profiles, "profiles_to_serve", transient_failure)
     first = client.get(path)
     assert first.status_code == 200
-    assert calls >= 3
+    assert calls == 2
     again = client.get(path)
     assert again.status_code == 200
+    assert calls == 4  # the mismatched roster forced a fresh build
     assert "Worker" in again.text
     assert "Worker" in first.text
     assert client.get(path, headers={"If-None-Match": again.headers["etag"]}).status_code == 304
@@ -448,7 +449,7 @@ def test_projects_build_with_the_exclusions_used_for_the_wire_key(client, profil
     def policy():
         nonlocal calls
         calls += 1
-        return {"enabled": True, "roots": [], "exclude_paths": [] if calls == 3 else [str(repo)]}
+        return {"enabled": True, "roots": [], "exclude_paths": [] if calls == 2 else [str(repo)]}
 
     def capture(exclusions):
         applied.append(list(exclusions))
@@ -456,9 +457,10 @@ def test_projects_build_with_the_exclusions_used_for_the_wire_key(client, profil
 
     monkeypatch.setattr(server, "_repo_discovery_policy", policy)
     monkeypatch.setattr(server, "_project_path_excluder", capture)
-    for _ in range(2):
+    for expected_calls in (2, 4, 5):
         result = client.get("/api/profiles/projects/tree?profile=worker")
         assert result.status_code == 200
+        assert calls == expected_calls
     assert applied
     assert all(paths == [str(repo)] for paths in applied)
 
@@ -532,7 +534,7 @@ def test_projects_tree_encodes_once_off_loop_and_revalidates_the_right_profile(
     params = {"profile": "worker", "preview_limit": 2000}
     path = "/api/profiles/projects/tree"
     encoded = []
-    original = cache.jsonable_encoder
+    original = cache.session_json_response
 
     def record(obj):
         with pytest.raises(RuntimeError):
@@ -540,7 +542,7 @@ def test_projects_tree_encodes_once_off_loop_and_revalidates_the_right_profile(
         encoded.append(True)
         return original(obj)
 
-    monkeypatch.setattr(cache, "jsonable_encoder", record)
+    monkeypatch.setattr(cache, "session_json_response", record)
     first = client.get(path, params=params)
     assert first.status_code == 200
     assert first.content == client.get(path, params=params).content

@@ -26,6 +26,7 @@ from typing import Any, Callable
 from hermes_cli.sqlite_safe_read import sqlite_data_version_token
 from hermes_constants import get_hermes_home
 from persistence.core.health import StorageState
+from persistence.core.identity import SessionId
 from persistence_assembly import open_long_read, profile_scope, storage_health, store_home_key, store_location
 from tui_gateway.project_tree import session_order_key, stamp_profile
 
@@ -348,20 +349,41 @@ def _collect_shelf_sessions(
     return shelf
 
 
+def _retained_page(
+    project_id: str, ordered_sessions: list[dict], prior_order: _CursorOrder, anchor: tuple[float, str], limit: int,
+) -> tuple[list[dict], str | None]:
+    # Compression can replace a chat's ID between pages. Resolve only within
+    # this owner's project, keeping the original sort key even for a new tip.
+    current = {row["id"]: row for row in ordered_sessions}
+    for row in ordered_sessions:
+        for alias in row.get("_lineage_ids") or ():
+            current.setdefault(alias, row)
+    rows: list[dict] = []
+    seen: set[str] = set()
+    last = anchor
+    for key in prior_order.keys:
+        row = current.get(key[1])
+        if row is None or row["id"] in seen:
+            continue
+        # Include earlier pages in the deduplication, even when two formerly
+        # separate entries now refer to one logical chat.
+        seen.add(row["id"])
+        if key >= anchor:
+            continue
+        if len(rows) == limit:
+            return rows, encode_cursor(project_id, {"last_active": last[0], "id": last[1]}, prior_order.snapshot_id)
+        rows.append(row)
+        last = key
+    return rows, None
+
+
 def _page_window(project_id: str, ordered_sessions: list[dict], cursor: ParsedCursor | None,
                  snapshot_id: str, limit: int, prior_order: _CursorOrder | None) -> tuple[list[dict], str | None]:
     eligible = ordered_sessions
     if cursor is not None:
         anchor = (cursor.last_active, cursor.session_id)
         if prior_order is not None:
-            current = {row["id"]: row for row in ordered_sessions}
-            keys = [k for k in prior_order.keys if k < anchor and k[1] in current]
-            rows = [current[sid] for _, sid in keys[:limit]]
-            if len(keys) <= limit:
-                return rows, None
-            # The row closing this page can itself have moved above the previous anchor.
-            timestamp, sid = keys[limit - 1]
-            return rows, encode_cursor(project_id, {"last_active": timestamp, "id": sid}, prior_order.snapshot_id)
+            return _retained_page(project_id, ordered_sessions, prior_order, anchor, limit)
         eligible = [s for s in ordered_sessions if session_order_key(s) < anchor]
     rows = eligible[:limit]
     return rows, encode_cursor(project_id, rows[-1], snapshot_id) if len(eligible) > limit else None
@@ -454,54 +476,25 @@ def _normalize_id_set(values: Any) -> set[str]:
     return {str(v).strip() for v in values if isinstance(v, str) and v.strip()}
 
 
-def _collect_returned_session_ids(nodes: list[dict[str, Any]]) -> list[str]:
-    ids: list[str] = []
-    seen: set[str] = set()
-    for node in nodes:
-        for row in (*node.get("previewSessions", ()), *node.get("shelfSessions", ())):
-            sid = row.get("id")
-            if isinstance(sid, str) and sid and sid not in seen:
-                seen.add(sid)
-                ids.append(sid)
-        for repo in node.get("repos", ()):
-            for group in repo.get("groups", ()):
-                for row in group.get("sessions", ()):
-                    sid = row.get("id")
-                    if isinstance(sid, str) and sid and sid not in seen:
-                        seen.add(sid)
-                        ids.append(sid)
-    return ids
+_ProjectRows = dict[str, dict[str, Any]]
+_FetchPreviews = Callable[[_ProjectRows], dict[str, dict[str, str]]]
 
 
-def _hydrate_node_previews(
-    nodes: list[dict[str, Any]],
-    fetch_previews: Callable[[list[str]], dict[str, str]] | None,
-) -> None:
-    """Hydrate ``preview`` on fresh copies of ONLY the returned page/shelf rows so cached
-    full-membership snapshots never retain preview text for unshown rows."""
-    if fetch_previews is None or not nodes:
+def _hydrate_node_previews(nodes: list[dict[str, Any]], fetch_previews: _FetchPreviews | None) -> None:
+    """Only decorate the page, shelf and lane copies made by slice_project_page."""
+    if fetch_previews is None:
         return
-    ids = _collect_returned_session_ids(nodes)
-    if not ids:
-        return
-    previews = fetch_previews(ids)
-    if not previews:
-        return
+    rows = []
     for node in nodes:
-        node["previewSessions"] = [
-            {**r, "preview": previews.get(r["id"], r.get("preview", ""))}
-            for r in node.get("previewSessions", ())
-        ]
-        node["shelfSessions"] = [
-            {**r, "preview": previews.get(r["id"], r.get("preview", ""))}
-            for r in node.get("shelfSessions", ())
-        ]
+        rows.extend(node.get("previewSessions", ()))
+        rows.extend(node.get("shelfSessions", ()))
         for repo in node.get("repos", ()):
             for group in repo.get("groups", ()):
-                group["sessions"] = [
-                    {**r, "preview": previews.get(r["id"], r.get("preview", ""))}
-                    for r in group.get("sessions", ())
-                ]
+                rows.extend(group.get("sessions", ()))
+    if rows:
+        fields = fetch_previews({r["id"]: r for r in rows})
+        for row in rows:
+            row.update(fields[row["id"]])
 
 
 def _rank_projects(
@@ -545,6 +538,7 @@ def _rank_projects(
 def _paged_read(
     db: Any, key: tuple[str, str], session_limit: int | None,
     project_id: str | None = None, cursor: ParsedCursor | None = None,
+    *, fresh: bool = False,
 ):
     """Queue only the immutable ranking. Acquire no long reader while waiting.
 
@@ -556,7 +550,7 @@ def _paged_read(
     if store_home_key(db) != os.path.normcase(key[0]):
         raise ValueError("project store does not belong to the requested profile")
     generation = _generation(key[0])
-    hit = _lookup_snapshot(key, project_id, cursor, session_limit, generation) if project_id else None
+    hit = _lookup_snapshot(key, project_id, cursor, session_limit, generation) if project_id and not fresh else None
     with contextlib.ExitStack() as stack:
         reader = None
 
@@ -584,7 +578,7 @@ def build_paged_tree(
     per_project_limit: int,
     pinned_ids: Any = None,
     running_ids: set[str] | None = None,
-    fetch_previews: Callable[[list[str]], dict[str, str]] | None = None,
+    fetch_previews: _FetchPreviews | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Project caller-specific pages from the shared, fully hydrated lanes."""
     limit = clamp_page_size(per_project_limit)
@@ -630,7 +624,7 @@ def build_paged_project_sessions(
     cursor: ParsedCursor | None,
     pinned_ids: Any = None,
     running_ids: set[str] | None = None,
-    fetch_previews: Callable[[list[str]], dict[str, str]] | None = None,
+    fetch_previews: _FetchPreviews | None = None,
 ) -> dict[str, Any]:
     """Materialize just the requested lanes, keeping the cached rows untouched."""
     sliced = slice_project_page(
@@ -681,15 +675,54 @@ def running_session_ids_for_home(profile_home: str, db: Any = None) -> set[str]:
     return running
 
 
-def _fetch_previews_for_db(server_mod: Any, db: Any, session_ids: list[str]) -> dict[str, str]:
-    from persistence.core.identity import SessionId
+class PreviewSelectionChanged(RuntimeError):
+    """The visible IDs or their branch boundaries changed after ranking."""
 
-    persistence_for = getattr(server_mod, "_persistence_for", None)
-    if persistence_for is None or not session_ids:
-        return {}
-    with persistence_for(db) as persistence:
-        raw = persistence.sessions.previews_for([SessionId(sid) for sid in session_ids])
-    return {str(sid): preview for sid, preview in raw.items()}
+
+def project_preview_fields(store: Any, selected: _ProjectRows) -> dict[str, dict[str, str]]:
+    """Read the tip's preview and the branch root's first new turn for one owner."""
+    ordinary = [SessionId(sid) for sid, row in selected.items() if not row.get("_branched_from")]
+    branches = [{"id": sid, "_lineage_root_id": row.get("_lineage_root_id")}
+                for sid, row in selected.items() if row.get("_branched_from")]
+    plain = store.sessions.previews_for(ordinary) if ordinary else {}
+    fields = {str(sid): {"preview": text} for sid, text in plain.items()}
+    if branches:
+        # A branch may already have rotated. Reading the tip alone loses the
+        # fork boundary, and a copied parent prompt can then become its label.
+        for _ in range(2):
+            with store.messages.read_snapshot() as consistent:
+                projected = store.sessions.hydrate_listing(branches, compact_rows=True)
+                if consistent():
+                    break
+        else:
+            raise PreviewSelectionChanged("Branch changed while reading project previews. Retry the listing.")
+        for row in projected:
+            ranked = selected.get(row["id"])
+            if (not ranked or not ranked.get("_branched_from")
+                    or row.get("_lineage_root_id") != ranked.get("_lineage_root_id")
+                    or row.get("_branched_from") != ranked.get("_branched_from")
+                    or row.get("fork_after_row_id") != ranked.get("fork_after_row_id")):
+                raise PreviewSelectionChanged("Branch changed while reading project previews. Retry the listing.")
+            fields[row["id"]] = {k: row[k] for k in ("preview", "first_branch_message") if k in row}
+    if fields.keys() != selected.keys():
+        raise PreviewSelectionChanged("Session changed while reading project previews. Retry the listing.")
+    return fields
+
+
+def _fetch_previews_for_db(server_mod: Any, db: Any, selected: _ProjectRows) -> dict[str, dict[str, str]]:
+    with server_mod._persistence_for(db) as persistence:
+        return project_preview_fields(persistence, selected)
+
+
+def _render_page(db, key, session_limit, render, project_id=None, cursor=None):
+    try:
+        with _paged_read(db, key, session_limit, project_id, cursor) as page:
+            return render(*page)
+    except PreviewSelectionChanged:
+        # Drop the first reader before reranking. A repeated conflict goes
+        # to the RPC caller instead of looping under sustained writes.
+        with _paged_read(db, key, session_limit, project_id, cursor, fresh=True) as page:
+            return render(*page)
 
 
 def handle_projects_tree_paged(rid: Any, params: dict[str, Any], db: Any) -> dict[str, Any]:
@@ -702,15 +735,18 @@ def handle_projects_tree_paged(rid: Any, params: dict[str, Any], db: Any) -> dic
     page_size = int(params["per_project_limit"])
     raw_session_limit = params.get("session_limit")
     session_limit = int(raw_session_limit) if raw_session_limit is not None else None
-    with _paged_read(db, key, session_limit) as (snapshot, reader):
-        tree, active_id = build_paged_tree(
+
+    def render(snapshot, reader):
+        return build_paged_tree(
             snapshot,
             profile_name=profile_name,
             per_project_limit=page_size,
             pinned_ids=params.get("pinned_ids"),
             running_ids=running_session_ids_for_home(profile_home, db=reader),
-            fetch_previews=lambda sids: _fetch_previews_for_db(server, reader, sids),
+            fetch_previews=lambda rows: _fetch_previews_for_db(server, reader, rows),
         )
+
+    tree, active_id = _render_page(db, key, session_limit, render)
     return server._ok(rid, {"projects": tree["projects"], "active_id": active_id,
                             "scoped_session_ids": tree["scoped_session_ids"]})
 
@@ -731,17 +767,20 @@ def handle_project_sessions_paged(
         cursor = decode_cursor(raw_cursor, project_id) if raw_cursor is not None else None
     except InvalidCursorError as exc:
         return server._err(rid, 5063, str(exc))
-    with _paged_read(db, key, session_limit, project_id, cursor) as (snapshot, reader):
+
+    def render(snapshot, reader):
         entry = snapshot.projects.get(project_id)
         if entry is None:
-            return server._ok(rid, {"project": None})
-        node = build_paged_project_sessions(
+            return None
+        return build_paged_project_sessions(
             entry,
             profile_name=profile_name,
             limit=params.get("limit"),
             cursor=cursor,
             pinned_ids=params.get("pinned_ids"),
             running_ids=running_session_ids_for_home(profile_home, db=reader),
-            fetch_previews=lambda sids: _fetch_previews_for_db(server, reader, sids),
+            fetch_previews=lambda rows: _fetch_previews_for_db(server, reader, rows),
         )
+
+    node = _render_page(db, key, session_limit, render, project_id, cursor)
     return server._ok(rid, {"project": node})

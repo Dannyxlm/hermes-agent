@@ -56,8 +56,21 @@ import { warnIfTerminalBackendUnavailable } from '@/store/terminal-backend-warni
 import { deferred } from '../../../test/deferred'
 import { FakeWebSocket } from '../../../test/fake-gateway-socket'
 
+import {
+  advanceBackoff,
+  backendExit,
+  coderConn,
+  connectionApplied,
+  fakeDesktop,
+  flushAsync,
+  Harness,
+  powerResume,
+  primaryConn,
+  remotePrimaryConn,
+  resetDesktopListeners,
+  sharedPrimaryConn
+} from './gateway-boot-fixture'
 import { takeGatewaySurvivor } from './gateway-hmr-survivor'
-import { useGatewayBoot } from './use-gateway-boot'
 
 vi.mock(import('@/store/notifications'), async importOriginal => ({
   ...(await importOriginal()),
@@ -78,120 +91,6 @@ vi.mock(import('@/store/terminal-backend-warning'), () => ({
 // and asserted the overlays; this one proves the HOOK actually PRODUCES that
 // stuck store combo — closing the "inferred by reading code" gap on the
 // post-boot reconnect loop.
-
-let connectionApplied: null | (() => void) = null
-let powerResume: null | (() => void) = null
-let backendExit: null | ((payload?: unknown) => void) = null
-
-const primaryConn = {
-  authMode: 'token' as 'oauth' | 'token',
-  baseUrl: 'https://vps.example.com',
-  connectionId: 'primary-vps',
-  profile: 'default',
-  token: 't',
-  wsUrl: 'wss://vps.example.com/api/ws?token=t'
-}
-
-const remotePrimaryConn = { ...primaryConn, mode: 'remote' as const }
-
-const coderConn = {
-  authMode: 'token' as const,
-  baseUrl: 'https://coder.example.com',
-  connectionId: 'coder-remote',
-  profile: 'coder',
-  token: 'c',
-  wsUrl: 'wss://coder.example.com/api/ws?token=c'
-}
-
-function fakeDesktop() {
-  let bootProgressHandler: ((payload: Record<string, unknown>) => void) | null = null
-
-  return {
-    api: vi.fn(async ({ path }: { path: string }): Promise<unknown> => {
-      if (path === '/api/profiles/active') {
-        return { active: 'default', current: 'default' }
-      }
-      if (path === '/api/profiles') {
-        return { profiles: [{ is_default: true, name: 'default' }] }
-      }
-
-      throw new Error(`Unexpected gateway boot request: ${path}`)
-    }),
-    getConnection: vi.fn(async (profile?: null | string) => {
-      const key = (profile ?? '').trim()
-
-      return !key || key === 'default' ? primaryConn : coderConn
-    }),
-    getGatewayWsUrl: vi.fn(async (conn?: { wsUrl?: string }) => conn?.wsUrl ?? primaryConn.wsUrl),
-    getBootProgress: vi.fn(async () => ({
-      error: null as null | string,
-      fakeMode: false,
-      message: '',
-      phase: 'init',
-      progress: 0,
-      retryable: false as boolean,
-      running: true as boolean,
-      timestamp: Date.now()
-    })),
-    onBootProgress: vi.fn(callback => {
-      bootProgressHandler = callback
-
-      return () => {
-        bootProgressHandler = null
-      }
-    }),
-    // Test helper: fire a post-boot progress event through the real subscription.
-    emitBootProgress(payload: Record<string, unknown>) {
-      bootProgressHandler?.(payload)
-    },
-    onBackendExit: vi.fn(callback => {
-      backendExit = callback
-
-      return () => {
-        backendExit = null
-      }
-    }),
-    onConnectionApplied: vi.fn(callback => {
-      connectionApplied = callback
-
-      return () => {
-        connectionApplied = null
-      }
-    }),
-    onPowerResume: vi.fn(callback => {
-      powerResume = callback
-
-      return () => {
-        powerResume = null
-      }
-    }),
-    revalidateConnection: vi.fn(async () => ({ ok: true, rebuilt: false })),
-    onWindowStateChanged: vi.fn(() => () => undefined),
-    profile: { get: vi.fn(async () => ({ profile: 'default' })) }
-  }
-}
-
-function Harness({
-  beforeConnectionSwitch = () => undefined,
-  refreshHermesConfig = async () => undefined,
-  refreshSessions
-}: {
-  beforeConnectionSwitch?: () => void
-  refreshHermesConfig?: (force?: boolean, shouldPublish?: () => boolean) => Promise<void>
-  refreshSessions?: (shouldPublish?: () => boolean) => Promise<void>
-} = {}) {
-  useGatewayBoot({
-    beforeConnectionSwitch,
-    handleGatewayEvent: () => undefined,
-    handleServerRequest: () => false,
-    onConnectionReady: () => undefined,
-    onGatewayReady: () => undefined,
-    refreshHermesConfig,
-    refreshSessions: refreshSessions ?? (async () => undefined)
-  })
-
-  return null
-}
 
 const originalWebSocket = globalThis.WebSocket
 
@@ -216,9 +115,7 @@ beforeEach(() => {
   FakeWebSocket.mode = 'open'
   FakeWebSocket.instances = []
   FakeWebSocket.pingMode = 'pong'
-  connectionApplied = null
-  powerResume = null
-  backendExit = null
+  resetDesktopListeners()
   clearNotifications()
   vi.mocked(notifyError).mockReset()
   vi.mocked(warnIfTerminalBackendUnavailable).mockClear()
@@ -272,13 +169,6 @@ afterEach(() => {
   $busy.set(false)
   $awaitingResponse.set(false)
 })
-
-// Let pending microtasks (awaits) AND the queued 0ms socket open/error fire.
-async function flushAsync() {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(0)
-  })
-}
 
 it('loads and tracks saved gateways without mounting the statusbar or Settings', async () => {
   const desktop = fakeDesktop()
@@ -350,15 +240,6 @@ it('loads and tracks saved gateways without mounting the statusbar or Settings',
   view.unmount()
   expect(listeners.size).toBe(0)
 })
-
-// Drive the exponential backoff forward by its full cap so the next scheduled
-// reconnect attempt actually runs (1s,2s,4s,8s,15s,15s…). Returns after the
-// attempt's async work settles.
-async function advanceBackoff() {
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(15_000)
-  })
-}
 
 describe('default-route profile adoption', () => {
   it.each(['peer=1', 'win=secondary&watch=1'])(
@@ -712,17 +593,6 @@ describe('shared host backend event provenance', () => {
   // socket carries profile B's events and no secondary closure exists to stamp
   // them. Unstamped, runtimeSessionOwner() is blank for B and the live
   // sessions/cron sync falls back to slow polling.
-  // A LOCAL host backend: no registry connection id, so ownership can only come
-  // from the stamp (a registry-tagged event already carries its exact owner).
-  const sharedPrimaryConn = {
-    ...primaryConn,
-    baseUrl: 'http://127.0.0.1:8899',
-    connectionId: '',
-    profile: 'beta',
-    sharedPrimary: true,
-    wsUrl: 'ws://127.0.0.1:8899/api/ws?token=t'
-  }
-
   function deliverEvent(socket: FakeWebSocket, frame: Record<string, unknown>) {
     ;(socket as unknown as { emit: (type: string, ev: unknown) => void }).emit('message', {
       data: JSON.stringify({ jsonrpc: '2.0', method: 'event', params: frame })
@@ -1427,6 +1297,131 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
     // Backend B's list replaced A's — the rail survives the switch instead of
     // painting the previous backend's (or an empty) universe.
     expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'cloud-eric'])
+  })
+
+  it.each(['boot', 'switch'])('reconnects once if the socket drops during the %s sidebar read', async phase => {
+    const pending = deferred<void>()
+    const refreshSessions = vi.fn(async () => {})
+    if (phase === 'switch') {
+      refreshSessions.mockResolvedValueOnce(undefined)
+    }
+    refreshSessions.mockReturnValueOnce(pending.promise)
+
+    render(<Harness refreshSessions={refreshSessions} />)
+    await flushAsync()
+    if (phase === 'switch') {
+      act(() => connectionApplied?.())
+      await flushAsync()
+    }
+
+    const sockets = phase === 'boot' ? 1 : 2
+    expect(refreshSessions).toHaveBeenCalledTimes(sockets)
+    expect($gatewayState.get()).toBe('open')
+    act(() => FakeWebSocket.instances[sockets - 1].drop())
+    await advanceBackoff()
+    // Config already succeeded. Only a switch must retain its barrier.
+    expect(FakeWebSocket.instances).toHaveLength(phase === 'boot' ? sockets + 1 : sockets)
+    pending.resolve()
+    await flushAsync()
+    await advanceBackoff()
+
+    expect($gatewayState.get()).toBe('open')
+    expect(FakeWebSocket.instances).toHaveLength(sockets + 1)
+    expect(refreshSessions).toHaveBeenCalledTimes(sockets + 1)
+    expect($desktopBoot.get().error).toBeNull()
+    expect($gatewaySwitching.get()).toBe(false)
+  })
+
+  it('waits for config success to recover an earlier drop', async () => {
+    const config = deferred<void>()
+    const refreshHermesConfig = vi.fn(async () => {}).mockReturnValueOnce(config.promise)
+    render(<Harness refreshHermesConfig={refreshHermesConfig} />)
+    await flushAsync()
+    act(() => FakeWebSocket.instances[0].drop())
+    await advanceBackoff()
+    expect(FakeWebSocket.instances).toHaveLength(1)
+
+    config.resolve()
+    await flushAsync()
+    await advanceBackoff()
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect($gatewayState.get()).toBe('open')
+  })
+
+  it.each(['queued', 'connecting'])('a %s retry and a late sidebar cannot undo a terminal backend exit', async stage => {
+    const pending = deferred<void>()
+    render(<Harness refreshSessions={() => pending.promise} />)
+    await flushAsync()
+    act(() => FakeWebSocket.instances[0].drop())
+    if (stage === 'queued') {
+      act(() => backendExit?.({ code: 1 }))
+    } else {
+      const stop = $gatewayState.listen(state => {
+        if (state === 'connecting') {
+          queueMicrotask(() => backendExit?.({ code: 1 }))
+        }
+      })
+      await advanceBackoff()
+      stop()
+    }
+    expect($desktopBoot.get().error).toBeTruthy()
+    pending.resolve()
+    await flushAsync()
+    await advanceBackoff()
+    expect(FakeWebSocket.instances).toHaveLength(stage === 'queued' ? 1 : 2)
+    expect($gatewayState.get()).toBe('closed')
+    expect($desktopBoot.get().error).toBeTruthy()
+    expect($desktopBoot.get().visible).toBe(true)
+  })
+
+  it.each(['exit', 'switch'])('retires a boot retry still revalidating during a backend %s', async event => {
+    const desktop = fakeDesktop()
+    const revalidation = deferred<{ ok: boolean; rebuilt: boolean }>()
+    desktop.revalidateConnection.mockReturnValueOnce(revalidation.promise)
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+    const sidebar = deferred<void>()
+    const refreshSessions = vi.fn(async () => {}).mockReturnValueOnce(sidebar.promise)
+
+    render(<Harness refreshSessions={refreshSessions} />)
+    await flushAsync()
+    act(() => FakeWebSocket.instances[0].drop())
+    await advanceBackoff()
+    expect(desktop.revalidateConnection).toHaveBeenCalledTimes(1)
+    if (event === 'exit') {
+      act(() => backendExit?.({ code: 1 }))
+    } else {
+      desktop.getConnection.mockResolvedValueOnce(coderConn)
+      act(() => connectionApplied?.())
+      await flushAsync()
+      expect($connection.get()?.connectionId).toBe(coderConn.connectionId)
+    }
+
+    const expected = event === 'exit' ? 1 : 2
+    revalidation.resolve({ ok: true, rebuilt: false })
+    sidebar.resolve()
+    await flushAsync()
+    await advanceBackoff()
+    expect(desktop.getConnection).toHaveBeenCalledTimes(expected)
+    expect(refreshSessions).toHaveBeenCalledTimes(expected)
+    expect(FakeWebSocket.instances).toHaveLength(expected)
+    expect($desktopBoot.get().visible).toBe(event === 'exit')
+  })
+
+  it('does not rearm a superseded switch when its sidebar finishes late', async () => {
+    const held = deferred<void>()
+    const refreshSessions = vi.fn(async () => {}).mockResolvedValueOnce(undefined).mockReturnValueOnce(held.promise)
+    render(<Harness refreshSessions={refreshSessions} />)
+    await flushAsync()
+    act(() => connectionApplied?.())
+    await flushAsync()
+    expect($gatewaySwitching.get()).toBe(true)
+    act(() => FakeWebSocket.instances[1].drop())
+    act(() => endGatewaySwitch(beginGatewaySwitch()))
+    held.resolve()
+    await flushAsync()
+    await advanceBackoff()
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect($gatewaySwitching.get()).toBe(false)
   })
 
   it('a remote that drops post-boot keeps looping with NO boot.error (the dead-end CONNECTING combo)', async () => {

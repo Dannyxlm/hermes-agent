@@ -29,6 +29,7 @@ vi.mock('@/hermes', async importOriginal => {
   }
 })
 
+import { patchProjectTreeSessionRow, removeProjectTreeSessionRow } from './project-tree-delta'
 import { applySessionsChangeDelta } from './session-delta-patch'
 
 function makeSession(overrides: Partial<SessionInfo> & { id: string }): SessionInfo {
@@ -52,6 +53,37 @@ function makeSession(overrides: Partial<SessionInfo> & { id: string }): SessionI
   }
 }
 
+function sharedProject(defaultId: string, workerIds: string[]): SidebarProjectTree {
+  return {
+    id: 'proj',
+    label: 'Shared',
+    path: '/repo',
+    repos: [],
+    sessionCount: 1 + workerIds.length,
+    sessionIds: [defaultId, ...workerIds],
+    sessionIdGroups: [
+      { profile: 'default', projectId: 'proj', count: 1 },
+      { profile: 'worker', projectId: 'other', count: workerIds.length }
+    ]
+  }
+}
+
+function applyLocalSessionChange(sessionId: string) {
+  return applySessionsChangeDelta(
+    [
+      {
+        connectionId: null,
+        deletedIds: new Set(),
+        fullRefresh: false,
+        profile: 'default',
+        sessionIds: new Set([sessionId]),
+        treeChanged: false
+      }
+    ],
+    'local'
+  )
+}
+
 describe('applySessionsChangeDelta (HADESK-357)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -65,6 +97,69 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
     $projectTree.set([])
     $removedSessionIds.set(new Set())
     $archivedSessions.set([])
+  })
+
+  it('uses each contributing profile for hidden rows and evicts only its copy of a repeated id', () => {
+    const worker = { connectionId: null, profile: 'worker' }
+    const first = makeSession({ id: 'shared' })
+    $projectTree.set([{ ...sharedProject('shared', ['shared', 'worker-only']), previewSessions: [first] }])
+    const latest = makeSession({ id: 'worker-only', profile: 'worker', last_active: 2000 })
+    const home = { ...worker, profile: 'default' }
+    expect(patchProjectTreeSessionRow(home, { ...latest, profile: 'default' }).matched).toBe(false)
+    expect(patchProjectTreeSessionRow(worker, latest).matched).toBe(true)
+    expect($projectTree.get()[0].previewSessions).toEqual([latest])
+    expect(removeProjectTreeSessionRow(worker, 'shared').removed).toBe(true)
+    expect($projectTree.get()[0].sessionIds).toEqual(['shared', 'worker-only'])
+    expect($projectTree.get()[0].sessionCount).toBe(2)
+    expect($projectTree.get()[0].sessionIdGroups?.map(group => group.count)).toEqual([1, 1])
+    expect(removeProjectTreeSessionRow(worker, 'shared').removed).toBe(false)
+    expect(patchProjectTreeSessionRow(home, makeSession({ id: 'new', project_id: 'proj' })).matched).toBe(true)
+    expect($projectTree.get()[0].sessionIds).toEqual(['shared', 'new', 'worker-only'])
+    expect($projectTree.get()[0].sessionCount).toBe(3)
+    expect($projectTree.get()[0].sessionIdGroups?.map(group => group.count)).toEqual([2, 1])
+    expect(removeProjectTreeSessionRow(worker, 'worker-only').removed).toBe(true)
+    expect($projectTree.get()[0].sessionIds).toEqual(['shared', 'new'])
+    expect($projectTree.get()[0].sessionCount).toBe(2)
+  })
+
+  it('evicts the stored root when its compressed tip is removed, within the owning profile', () => {
+    const worker = { connectionId: null, profile: 'worker' }
+    const tip = makeSession({ id: 'tip', profile: 'worker', _lineage_root_id: 'root' })
+    const sibling = makeSession({ id: 'root' })
+    $projectTree.set([{ ...sharedProject('root', ['root']), previewSessions: [sibling, tip] }])
+    expect(removeProjectTreeSessionRow(worker, 'tip').removed).toBe(true)
+    const result = $projectTree.get()[0]
+    expect(result.previewSessions).toEqual([sibling])
+    expect(result.sessionIds).toEqual(['root'])
+    expect(result.sessionIdGroups?.map(group => group.count)).toEqual([1, 0])
+    expect(result.sessionCount).toBe(1)
+    expect(removeProjectTreeSessionRow(worker, 'root').removed).toBe(false)
+  })
+
+  it('replaces older lineage rows in previews and shelves without duplicating a compressed chat', () => {
+    const owner = { connectionId: null, profile: 'default' }
+    const root = makeSession({ id: 'root', input_tokens: 10, output_tokens: 0 })
+    const tip = makeSession({ id: 'tip', _lineage_root_id: 'root', input_tokens: 12, output_tokens: 0 })
+    $projectTree.set([{
+      id: 'proj', label: 'Project', path: '/repo', repos: [], previewSessions: [root], shelfSessions: [root],
+      sessionCount: 1, sessionIds: ['root'], totalTokens: 10
+    }])
+    const change = patchProjectTreeSessionRow(owner, tip)
+    const result = $projectTree.get()[0]
+    expect(result.previewSessions?.map(row => row.id)).toEqual(['tip'])
+    expect(result.shelfSessions?.map(row => row.id)).toEqual(['tip'])
+    expect(result.totalTokens).toBe(12)
+    expect(change.needsProjectTreeRefresh).toBe(false)
+  })
+
+  it('refreshes for an unclaimed row on a partial tree only', () => {
+    const tree = sharedProject('a', ['b'])
+    const owner = { connectionId: null, profile: 'worker' }
+    const live = makeSession({ id: 'unclaimed', profile: 'worker' })
+    $projectTree.set([tree])
+    expect(patchProjectTreeSessionRow(owner, live).needsProjectTreeRefresh).toBe(false)
+    $projectTree.set([{ ...tree, sessionCount: 3 }])
+    expect(patchProjectTreeSessionRow(owner, live).needsProjectTreeRefresh).toBe(true)
   })
 
   it('patches only the named session in $sessions, $portalProjectSessions, and $projectTree while preserving untouched references', async () => {
@@ -1828,19 +1923,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
       makeSession({ ended_at: 9000, id: 's-idle', is_active: false, last_active: 1000, title: 'Idle chat', unread: false })
     )
 
-    const result = await applySessionsChangeDelta(
-      [
-        {
-          connectionId: null,
-          deletedIds: new Set(),
-          fullRefresh: false,
-          profile: 'default',
-          sessionIds: new Set(['s-idle']),
-          treeChanged: false
-        }
-      ],
-      'local'
-    )
+    const result = await applyLocalSessionChange(idle.id)
 
     expect(result).toEqual({ fallbackToFullRefresh: false, needsProjectTreeRefresh: false, stalePortalProjects: [], touchedArchived: false })
     const patched = $sessions.get().find(r => r.id === 's-idle')
@@ -1860,19 +1943,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
       unread: undefined
     })
 
-    await applySessionsChangeDelta(
-      [
-        {
-          connectionId: null,
-          deletedIds: new Set(),
-          fullRefresh: false,
-          profile: 'default',
-          sessionIds: new Set(['s-idle-read']),
-          treeChanged: false
-        }
-      ],
-      'local'
-    )
+    await applyLocalSessionChange(idle.id)
 
     const patched = $sessions.get().find(r => r.id === 's-idle-read')
     expect(patched?.unread).toBe(false)
@@ -1900,19 +1971,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
       makeSession({ ended_at: 9000, id: 's-proj-idle', is_active: false, last_active: 1000, title: 'Idle' })
     )
 
-    await applySessionsChangeDelta(
-      [
-        {
-          connectionId: null,
-          deletedIds: new Set(),
-          fullRefresh: false,
-          profile: 'default',
-          sessionIds: new Set(['s-proj-idle']),
-          treeChanged: false
-        }
-      ],
-      'local'
-    )
+    await applyLocalSessionChange(idle.id)
 
     const project = $projectTree.get()[0]
     expect(project?.lastActive).toBe(2000)

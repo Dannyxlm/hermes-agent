@@ -72,6 +72,14 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   getPluginWsUrl: payload => ipcRenderer.invoke('hermes:plugin:ws-url', payload),
   // Union agent roster across every registered connection.
   getAgentRoster: () => ipcRenderer.invoke('hermes:agents:roster'),
+  getRosterInventory: async profiles => {
+    const { revision, roster, routes } = await ipcRenderer.invoke('hermes:agents:inventory', profiles)
+
+    return {
+      routes,
+      agents: async () => (await ipcRenderer.invoke('hermes:agents:roster', revision)) ?? roster
+    }
+  },
   openSessionWindow: (sessionId, opts) => ipcRenderer.invoke('hermes:window:openSession', sessionId, opts),
   openSessionInTerminal: (sessionId, opts) => ipcRenderer.invoke('hermes:window:openInTerminal', sessionId, opts),
   openWindow: (options?: DesktopProfileRoute) => ipcRenderer.invoke('hermes:window:openInstance', options),

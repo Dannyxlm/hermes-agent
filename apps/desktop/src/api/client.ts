@@ -1031,6 +1031,13 @@ export function resolveOwnerNow(owner?: OwnerScope): ResolvedOwner {
  *  named profile is always explicit here, so it carries the foreground
  *  priority `profileScoped` gives explicit profiles (voice is user-driven). */
 const inFlightGetsByTransport = new WeakMap<object, Map<string, Promise<unknown>>>()
+let profileListGeneration = 0
+
+/** After a switch or reconnect, the previous profile and sidebar responses
+ *  can still be on the wire. Keep sharing reads within each visit. */
+export function invalidateProfileListRequests(): void {
+  profileListGeneration++
+}
 
 /** Hermes Cloud machines whose socket is open now, as the gateway store reports them: one that is
  *  answering is not woken by a request. */
@@ -1088,7 +1095,15 @@ function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
     inFlightGetsByTransport.set(transport, inFlight)
   }
 
-  const key = `${resolved.connectionId ?? ''}\0${resolved.profile ?? ''}\0${resolved.passive ? '1' : '0'}\0${resolved.priority ?? ''}\0${resolved.path}`
+  const [pathname] = resolved.path.split('?', 1)
+  const profileList =
+    pathname === '/api/profiles' ||
+    pathname === '/api/profiles/active' ||
+    pathname === '/api/profiles/projects/tree' ||
+    pathname === '/api/profiles/sessions' ||
+    pathname === '/api/profiles/sessions/sidebar'
+  const generation = profileList ? profileListGeneration : ''
+  const key = `${resolved.connectionId ?? ''}\0${resolved.profile ?? ''}\0${resolved.passive ? '1' : '0'}\0${resolved.priority ?? ''}\0${generation}\0${resolved.path}`
   const existing = inFlight.get(key)
 
   if (existing) {

@@ -24,12 +24,14 @@ import { SidebarRowStack } from '../chrome'
 
 import { ownedNewSessionHandlers, projectOwnerRoute } from './gateway-project-rows'
 import { PROJECT_SESSION_PAGE, useRevealedRows, useWorkspaceNodeOpen } from './model'
+import { useSessionOwners } from './use-gateway-project-tree'
 import { SidebarWorkspaceGroup } from './workspace-group'
 import {
   computeProjectPageTail,
   mergeRepoWorktreeGroups,
   overlayRepoLanes,
   type ProjectPageTail,
+  type SessionOwnerKey,
   type SidebarProjectTree,
   type SidebarSessionGroup,
   type SidebarWorkspaceTree
@@ -61,6 +63,7 @@ export function EnteredProjectContent({
   paging?: { hasMore: boolean; loadingMore: boolean; loadOlder: () => void }
 }) {
   const { t } = useI18n()
+  const { ownerKey } = useSessionOwners()
   const knownSnapshotIds = useMemo(() => new Set(project.sessionIds ?? []), [project.sessionIds])
   const hasMore = Boolean(paging?.hasMore)
   const effectiveHasMore = hasMore || Boolean(project.hasMore)
@@ -109,6 +112,7 @@ export function EnteredProjectContent({
           onNewSession={owned.onNewSession}
           onNewSessionSplit={owned.onNewSessionSplit}
           owner={projectOwnerRoute(project)}
+          ownerKey={ownerKey}
           pageTail={pageTail}
           removedSessionIds={removedSessionIds}
           renderRows={renderRows}
@@ -171,6 +175,7 @@ function RepoFlatSection({
   knownSnapshotIds,
   liveSessions,
   owner,
+  ownerKey,
   pageTail,
   removedSessionIds
 }: {
@@ -185,6 +190,7 @@ function RepoFlatSection({
   liveSessions?: SessionInfo[]
   /** Another gateway's project: its worktrees are removed and switched on that gateway. */
   owner?: AgentProfileRoute
+  ownerKey: SessionOwnerKey
   pageTail?: ProjectPageTail | null
   removedSessionIds?: ReadonlySet<string>
 }) {
@@ -196,7 +202,10 @@ function RepoFlatSection({
 
   // The repo's session lanes already come fully built from the backend; this
   // only injects empty VISUAL lanes from a live `git worktree list`.
-  const mergedGroups = useMemo(() => mergeRepoWorktreeGroups(repo, discoveredWorktrees), [repo, discoveredWorktrees])
+  const mergedGroups = useMemo(
+    () => mergeRepoWorktreeGroups(repo, discoveredWorktrees, ownerKey),
+    [repo, discoveredWorktrees, ownerKey]
+  )
 
   // Optimistic placement runs against the MERGED lane set (backend + visual
   // git-worktree lanes) so out-of-tree/sibling worktrees — which exist as visual
@@ -210,11 +219,22 @@ function RepoFlatSection({
     const { groups } = overlayRepoLanes({ ...repo, groups: mergedGroups }, liveSessions ?? [], removedSessionIds, {
       hasMore,
       knownSnapshotIds,
+      ownerKey,
       pageTail
     })
 
-    return mergeRepoWorktreeGroups({ id: repo.id, path: repo.path, groups }, discoveredWorktrees)
-  }, [repo, mergedGroups, discoveredWorktrees, hasMore, knownSnapshotIds, liveSessions, pageTail, removedSessionIds])
+    return mergeRepoWorktreeGroups({ id: repo.id, path: repo.path, groups }, discoveredWorktrees, ownerKey)
+  }, [
+    repo,
+    mergedGroups,
+    discoveredWorktrees,
+    hasMore,
+    knownSnapshotIds,
+    liveSessions,
+    ownerKey,
+    pageTail,
+    removedSessionIds
+  ])
 
   const discoveredWorktreePaths = useMemo(
     () =>

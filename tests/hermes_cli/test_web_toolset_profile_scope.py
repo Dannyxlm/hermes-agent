@@ -58,6 +58,36 @@ def _config(home) -> str:
     return (home / "config.yaml").read_text(encoding="utf-8")
 
 
+def test_a_secondary_plugin_lists_its_own_tools(client):
+    response = client.get("/api/tools/toolsets?profile=work")
+    assert response.status_code == 200
+    row = next(r for r in response.json() if r["name"] == "worktools")
+    assert row["tools"] == ["work_ping"]
+
+
+def test_faulty_toolset_keeps_siblings_and_omits_private_diagnostics(client, monkeypatch, caplog):
+    from tools import toolsets
+
+    class PluginFailure(Exception):
+        pass
+
+    original = toolsets.resolve_toolset
+
+    def resolve(name, *args, **kwargs):
+        if name == "worktools" and not args and not kwargs:
+            raise PluginFailure("private fixture detail")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(toolsets, "resolve_toolset", resolve)
+    response = client.get("/api/tools/toolsets?profile=work")
+    assert response.status_code == 200
+    by_name = {row["name"]: row["tools"] for row in response.json()}
+    assert by_name["worktools"] == []
+    assert any(by_name.values())
+    assert "Toolset lookup failed" in caplog.text
+    assert "private fixture detail" not in caplog.text + response.text
+
+
 def test_a_toolset_installed_only_in_the_target_profile_can_be_enabled_there(client, homes):
     root, work = homes
     listed = client.get("/api/tools/toolsets?profile=work").json()

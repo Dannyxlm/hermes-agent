@@ -242,43 +242,52 @@ async def get_toolsets(profile: Optional[str] = None):
     from utils import is_truthy_value
 
     def _read():
-        with _profile_scope(profile):
-            config = load_config()
-            toolset_rows = _get_effective_configurable_toolsets()
-            target_platforms = {
-                _toolset_configuration_platform(name) for name, _, _ in toolset_rows}
-            enabled_by_platform = {
-                platform: _get_platform_tools(config, platform, include_default_mcp_servers=False)
-                for platform in target_platforms}
-            features = get_nous_subscription_features(config)
-            # Credential presence resolves through the profile's secret scope: outside this block
-            # it read the dashboard process env (another profile's keys) or fails closed.
-            configured = {name: _toolset_has_keys(name, config, features=features) for name, _, _ in toolset_rows}
-        return config, toolset_rows, enabled_by_platform, configured
+        from hermes_cli.web_server_profiles import _SKILLS_PROFILE_LOCK
 
-    config, toolset_rows, enabled_by_platform, configured = await on_profile_pool(_read)
-    result = []
-    for name, label, desc in toolset_rows:
-        try:
-            tools = sorted(set(resolve_toolset(name)))
-        except Exception:
-            tools = []
-        target_platform = _toolset_configuration_platform(name)
-        if name in _CONFIG_ONLY_TOOLSETS:
-            # Config-only capabilities (stt) have no per-platform toolset —
-            # their switch is their own config section (e.g. stt.enabled).
-            section = config.get(name)
-            section = section if isinstance(section, dict) else {}
-            is_enabled = is_truthy_value(section.get("enabled", True), default=True)
-        else:
-            is_enabled = name in enabled_by_platform[target_platform]
-        result.append({
-            "name": name, "label": gui_toolset_label(label), "description": desc,
-            "platform": target_platform,
-            "platform_label": gui_toolset_label(platform_label(target_platform, target_platform)),
-            "enabled": is_enabled, "available": is_enabled,
-            "configured": configured[name], "tools": tools})
-    return result
+        with _config_profile_scope(profile):
+            with _SKILLS_PROFILE_LOCK:
+                config = load_config()
+                toolset_rows = _get_effective_configurable_toolsets()
+                target_platforms = {
+                    _toolset_configuration_platform(name) for name, _, _ in toolset_rows}
+                enabled_by_platform = {
+                    platform: _get_platform_tools(config, platform, include_default_mcp_servers=False)
+                    for platform in target_platforms}
+                features = get_nous_subscription_features(config)
+                # Credential presence resolves through the profile's secret scope: outside this block
+                # it read the dashboard process env (another profile's keys) or fails closed.
+                configured = {name: _toolset_has_keys(name, config, features=features) for name, _, _ in toolset_rows}
+
+            # Tool names come from the selected profile's plugin registry. Resolve
+            # on this worker, outside the settings lock but still under that home.
+            result = []
+            failed = 0
+            for name, label, desc in toolset_rows:
+                try:
+                    tools = sorted(set(resolve_toolset(name)))
+                except Exception:  # health: allow BLE001 -- isolate plugin failures and omit private exception text
+                    failed += 1
+                    tools = []
+                target_platform = _toolset_configuration_platform(name)
+                if name in _CONFIG_ONLY_TOOLSETS:
+                    # Config-only capabilities (stt) have no per-platform toolset —
+                    # their switch is their own config section (e.g. stt.enabled).
+                    section = config.get(name)
+                    section = section if isinstance(section, dict) else {}
+                    is_enabled = is_truthy_value(section.get("enabled", True), default=True)
+                else:
+                    is_enabled = name in enabled_by_platform[target_platform]
+                result.append({
+                    "name": name, "label": gui_toolset_label(label), "description": desc,
+                    "platform": target_platform,
+                    "platform_label": gui_toolset_label(platform_label(target_platform, target_platform)),
+                    "enabled": is_enabled, "available": is_enabled,
+                    "configured": configured[name], "tools": tools})
+            if failed:
+                _log.warning("Toolset lookup failed for %d of %d rows", failed, len(result))
+            return result
+
+    return await on_profile_pool(_read)
 
 
 @router.put("/api/tools/toolsets/{name}")

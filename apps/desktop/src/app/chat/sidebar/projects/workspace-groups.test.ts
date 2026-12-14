@@ -1269,6 +1269,46 @@ describe('overlayLiveLanes', () => {
 })
 
 describe('overlayLivePreviews', () => {
+  it('keeps legacy preview-only ownership when a local row lacks the connection stamp', () => {
+    const live = makeCwdSession(null, { id: 'legacy' })
+    const tree = [projectNode({ id: 'app', previewSessions: [{ ...live, connection_id: 'local' }] })]
+    expect(liveSessionProjectId(live, [], projectOwnerBySessionId(tree))).toBe('app')
+  })
+
+  it('uses visible legacy profiles to resolve duplicate ids without assigning a third profile by tree order', () => {
+    const local = makeCwdSession(null, { id: 'shared' })
+    const worker = { ...local, profile: 'worker' }
+    const tree = [
+      projectNode({ id: 'app', previewSessions: [local], sessionIds: ['shared'] }),
+      projectNode({ id: 'other', shelfSessions: [worker], sessionIds: ['shared', 'unique'] })
+    ]
+    const owners = projectOwnerBySessionId(tree)
+    expect(liveSessionProjectId({ ...local, profile: 'default' }, [], owners)).toBe('app')
+    expect(liveSessionProjectId(worker, [], owners)).toBe('other')
+    expect(liveSessionProjectId({ ...local, profile: 'third' }, [], owners)).toBeNull()
+    expect(liveSessionProjectId({ ...worker, id: 'unique' }, [], owners)).toBe('other')
+  })
+
+  it('resolves colliding ids by profile even with no preview rows', () => {
+    const tree = ['default', 'worker'].map(profile =>
+      projectNode({
+        id: profile,
+        sessionCount: 1,
+        sessionIds: ['shared'],
+        sessionIdGroups: [{ profile, projectId: profile, count: 1 }]
+      })
+    )
+    const live = ['worker', 'default'].map(profile => makeCwdSession(null, { id: 'shared', profile }))
+    const previews = overlayLivePreviews(tree, live, [], 3)
+    expect(previews.default).toEqual([live[1]])
+    expect(previews.worker).toEqual([live[0]])
+    const foreign = { ...live[1], connection_id: 'another' }
+    const elsewhere = projectNode({ id: 'remote', connectionId: 'another', previewSessions: [foreign] })
+    const owners = projectOwnerBySessionId([...tree, elsewhere])
+    expect(liveSessionProjectId(foreign, [], owners)).toBe('remote')
+    expect(liveSessionProjectId(live[1], [], owners)).toBe('default')
+  })
+
   it.each([null, '/work/repos/app'])(
     'shows a backend-owned sibling worktree session only under its repo project (git_repo_root=%s)',
     gitRepoRoot => {

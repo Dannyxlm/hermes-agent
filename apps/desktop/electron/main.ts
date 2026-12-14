@@ -180,7 +180,6 @@ import {
   adoptSshOwnerToken,
   backendScopeKey,
   backendScopePrefix,
-  buildAgentRoster,
   cloudMachineFields,
   connectionDialFieldsChanged,
   connectionIdForPendingLogin,
@@ -441,12 +440,6 @@ import {
 } from './payload-backend'
 import { petOverlayClickThrough, shouldPopInOnOverlayClosed } from './pet-overlay'
 import { placePetOverlay, registerPetOverlayIpc } from './pet-overlay-ipc'
-import {
-  buildRegistryProfileRoutes,
-  isLocalEnumerationFailure,
-  localRouteFallbackProfiles,
-  undialedSshRouteSeeds
-} from './plugin-profile-routes'
 import { resolvePortalBaseUrl } from './portal-session'
 import { readPreUpdateBackupEnabled } from './pre-update-backup-config'
 import { registerPreparedSubmissions } from './prepared-submissions'
@@ -569,8 +562,8 @@ import { missingRendererAssets, presentRendererIndexes } from './renderer-bundle
 import { applyLaunchSwitches, readDesktopLaunchConfig } from './renderer-heap-flags'
 import { loadRendererLoadErrorPage } from './renderer-load-error-page'
 import { attachRendererConsoleCapture, formatRendererBoundaryReport } from './renderer-log'
+import { registerRosterIpc } from './roster-inventory'
 import { fetchRosterSourceData } from './roster-source-fetch'
-import { rosterSourceStatus } from './roster-source-status'
 import { registerSaveDialogIpc } from './save-text-file'
 import {
   classifyStoredSecret,
@@ -14076,78 +14069,6 @@ ipcMain.handle('hermes:local-backend:probe', async () => {
 ipcMain.handle('hermes:connection-config:get', async (_event, profile) =>
   sanitizeDesktopConnectionConfig(readDesktopConnectionConfig(), profile)
 )
-ipcMain.handle('hermes:plugin-profile-routes', async (_event, rawProfileNames) => {
-  const fallbackProfileNames = Array.isArray(rawProfileNames)
-    ? rawProfileNames
-        .filter(name => typeof name === 'string')
-        .map(name => name.trim())
-        .filter(Boolean)
-        .slice(0, 256)
-    : []
-
-  const registry = readDesktopConnectionsRegistry()
-  const enumerations = await enumerateRegistryAgentSources(registry)
-  let agents = buildAgentRoster(enumerations, { primaryConnectionId: registry.primary })
-
-  // Roster enumeration deliberately does not dial connect-on-demand SSH
-  // sources. Publish one credential-free seed route so a plugin can be the
-  // first caller that opens the tunnel.
-  const sshSeeds = undialedSshRouteSeeds(agents, registry.connections)
-
-  if (sshSeeds.length > 0) {
-    agents = [
-      ...agents,
-      ...sshSeeds.map(seed => {
-        const source = registry.connections.find(connection => connection.id === seed.connectionId)!
-
-        return {
-          connectionId: source.id,
-          connectionKind: source.kind,
-          connectionLabel: source.label,
-          handle: seed.profile,
-          profile: seed.profile
-        }
-      })
-    ]
-  }
-
-  // A local enumeration can fail while remote/cloud sources succeed. Preserve
-  // cached v1 profile names as explicitly-local rows so those valid routes do
-  // not disappear and duplicate names remain source-qualified.
-  const localSource = registry.connections.find(source => source.kind === 'local')
-
-  const localEnumeration = localSource
-    ? enumerations.find(({ connection }) => connection.id === localSource.id)
-    : undefined
-
-  const localFallbackProfiles = localSource
-    ? localRouteFallbackProfiles(
-        agents,
-        localSource.id,
-        fallbackProfileNames,
-        isLocalEnumerationFailure(localEnumeration?.error)
-      )
-    : []
-
-  if (localSource && localFallbackProfiles.length > 0) {
-    agents = [
-      ...agents,
-      ...localFallbackProfiles.map(profile => ({
-        connectionId: localSource.id,
-        connectionKind: localSource.kind,
-        connectionLabel: localSource.label,
-        handle: profile,
-        profile
-      }))
-    ]
-  }
-
-  return buildRegistryProfileRoutes({
-    agents,
-    primaryConnectionId: registry.primary,
-    sources: registry.connections
-  })
-})
 ipcMain.handle('hermes:ssh-config:hosts', async () => ({ hosts: collectSshConfigHosts() }))
 ipcMain.handle('hermes:ssh-config:resolve', async (_event, host) => {
   const value = String(host || '').trim()
@@ -14588,27 +14509,7 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
   )
 }
 
-ipcMain.handle('hermes:agents:roster', async () => {
-  const registry = readDesktopConnectionsRegistry()
-  const enumerations = await enumerateRegistryAgentSources(registry)
-
-  return {
-    agents: buildAgentRoster(enumerations, { primaryConnectionId: registry.primary }),
-    // The active gateway owns the renderer's profiles.list — union agents
-    // that report THIS connection are the same identities, not extra rows.
-    // Expose the primary id so the plugin merger can annotate them in place
-    // instead of appending duplicates (remote-only desktops doubled every
-    // bot otherwise; see #88344).
-    primaryConnectionId: registry.primary,
-    sources: enumerations.map(({ connection, error, installId, profiles, needsSignIn }) => ({
-      connectionId: connection.id,
-      label: connection.label,
-      kind: connection.kind,
-      ...rosterSourceStatus({ profiles, error, needsSignIn, kind: rosterSourceKind(connection) }),
-      ...(installId ? { installId } : {})
-    }))
-  }
-})
+registerRosterIpc(ipcMain, readDesktopConnectionsRegistry, enumerateRegistryAgentSources)
 
 // Registry-scoped fresh WS URL: hermes:gateway:ws-url per (connectionId, profile); one-use OAuth tickets.
 const registryGatewayWsUrlHandler = createRegistryGatewayWsUrlHandler({

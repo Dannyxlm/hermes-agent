@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Optional
 
 from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
+from starlette.responses import JSONResponse
 
 from hermes_cli.config_backend import CONFIG_MUTATION_LOCK, ConfigLockedError, ConfigValueError, ConfigWriteError
 from hermes_cli.web_deps import late
@@ -26,6 +28,18 @@ log = logging.getLogger("hermes_cli.web_server")
 _profile_scope = late("_profile_scope", "hermes_cli.web_server_profiles")
 _config_profile_scope = late("_config_profile_scope", "hermes_cli.web_server_profiles")
 _spawn_hermes_action = late("_spawn_hermes_action", "hermes_cli.web_server_gateway")
+
+
+def session_json_response(payload: dict) -> JSONResponse:
+    """Listings and transcripts already contain JSON values. Preserve FastAPI's reserved-key handling."""
+    try:
+        response = JSONResponse(payload)
+    except (TypeError, ValueError):
+        # Preserve normal encoding for extension values like dates and byte strings.
+        return JSONResponse(jsonable_encoder(payload))
+    # FastAPI strips keys starting with _sa even in nested metadata. Only run
+    # its recursive encoder when such a key might be present in the response.
+    return JSONResponse(jsonable_encoder(payload)) if b'"_sa' in response.body else response
 
 
 def client_error(text: Any) -> str:

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, type Mock, vi } from 'vitest'
 
-import { hermesApi, setApiRequestConnection } from './client'
+import { hermesApi, invalidateProfileListRequests, setApiRequestConnection } from './client'
 
 describe('hermesApi in-flight GET coalescing', () => {
   const originalDesktop = window.hermesDesktop
@@ -36,6 +36,33 @@ describe('hermesApi in-flight GET coalescing', () => {
     expect(api).toHaveBeenCalledTimes(2)
     second.resolve({ ok: false })
     expect(await c).toEqual({ ok: false })
+  })
+
+  it.each([
+    '/api/profiles/sessions/sidebar?recents_limit=40',
+    '/api/profiles/sessions?limit=40',
+    '/api/profiles/projects/tree?preview_limit=3',
+    '/api/profiles/projects/tree',
+    '/api/profiles/sessions',
+    '/api/profiles/sessions/sidebar',
+    '/api/profiles?profile=work',
+    '/api/profiles/active?profile=work'
+  ])('shares %s only within one connection generation', async path => {
+    const before = Promise.withResolvers<string>()
+    const after = Promise.withResolvers<string>()
+    const api = vi.fn().mockReturnValueOnce(before.promise).mockReturnValueOnce(after.promise)
+    installMockApi(api)
+
+    const old = hermesApi({ path })
+    invalidateProfileListRequests()
+    const current = hermesApi({ path })
+    expect(api).toHaveBeenCalledTimes(2)
+    before.resolve('old')
+    expect(await old).toBe('old')
+    const alsoCurrent = hermesApi({ path })
+    expect(api).toHaveBeenCalledTimes(2)
+    after.resolve('current')
+    expect(await Promise.all([current, alsoCurrent])).toEqual(['current', 'current'])
   })
 
   it('never coalesces mutations or distinct profile/connection scopes', async () => {

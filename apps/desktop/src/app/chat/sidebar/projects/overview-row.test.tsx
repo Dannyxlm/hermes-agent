@@ -104,6 +104,29 @@ describe('ProjectOverviewRow', () => {
     expect(screen.queryByRole('button', { name: 'Show all 5 sessions' })).toBeNull()
   })
 
+  it('Show all keeps a same-id sibling profile and gateway while preferring the live preview of its own row', async () => {
+    workspaceOpen.value = true
+    const local = { ...session('same', 1), title: 'local' }
+    const stale = { ...session('own', 2), title: 'stale' }
+    const live = { ...stale, connection_id: 'local', profile: 'default', title: 'live' }
+    const worker = { ...local, profile: 'worker', title: 'worker' }
+    const other = { ...local, connection_id: 'studio', title: 'studio' }
+    const busy = { ...project, isNoProject: true, sessionCount: 4 }
+    projectsStore.fetchProjectSessions.mockResolvedValue({
+      ...busy,
+      repos: [{ groups: [{ sessions: [stale, local] }] }]
+    } as unknown as SidebarProjectTree)
+    render(
+      <ProjectOverviewRow
+        previewSessions={[live, other, worker]}
+        project={busy}
+        renderRows={items => <div data-testid="rows">{items.map(item => item.title).join(',')}</div>}
+      />
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Show all 4 sessions' }))
+    await waitFor(() => expect(screen.getByTestId('rows').textContent).toBe('live,studio,worker,local'))
+  })
+
   // A project with hundreds of chats hydrates them all, but the overview must
   // not mount every row at once: it reveals them a page at a time, with a
   // labeled row to the next page, until every session is on screen (#70421).
