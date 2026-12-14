@@ -1,7 +1,6 @@
 """Admitted link evidence and mixed queries over the existing deliverables cache."""
 import base64
 from collections import OrderedDict
-import copy
 import ipaddress
 import threading
 import json
@@ -29,6 +28,7 @@ _QUERY_CACHE_LOCK = threading.Lock()
 _QUERY_CACHE: OrderedDict = OrderedDict()
 _WORKSPACE_COUNTS_CACHE_MAX = 64
 _WORKSPACE_COUNTS_CACHE: OrderedDict = OrderedDict()
+_CACHE_BYTES = 16 * 1024 * 1024
 
 
 def _source_db_fingerprint(index):
@@ -67,16 +67,21 @@ def _cache_get(store: OrderedDict, key):
         if hit is None:
             return None
         store.move_to_end(key)
-        return copy.deepcopy(hit)
+    # Each caller owns a mutable result. Parsing outside the lock lets one
+    # large occurrence history coexist with small reads on other profiles.
+    return json.loads(hit)
 
 
 def _cache_put(store: OrderedDict, key, value, max_entries: int):
-    frozen = copy.deepcopy(value)
+    frozen = json.dumps(value, separators=(',', ':')).encode()
+    if len(frozen) > _CACHE_BYTES:
+        return
     with _QUERY_CACHE_LOCK:
         store[key] = frozen
         store.move_to_end(key)
-        while len(store) > max_entries:
-            store.popitem(last=False)
+        size = sum(map(len, store.values()))
+        while len(store) > max_entries or size > _CACHE_BYTES:
+            size -= len(store.popitem(last=False)[1])
 
 
 def mention(kind, target):
@@ -238,16 +243,13 @@ def _admission(db, index, params):
     if not source.is_file() or source.is_symlink():
         raise HTTPException(503, 'Session store unavailable')
     db.execute('ATTACH DATABASE ? AS source', (read_only_db_uri(source),))
-    columns = {r[1] for r in db.execute('PRAGMA source.table_info(sessions)')}
-    clauses = ['e.generation=?', 'e.private=0', "coalesce(json_extract(e.data,'$.subagent'),0)=0"]
+    visibility, visible_ids = index.visible_sessions(db, attached=True)
+    clauses = ['e.generation=?', 'e.private=0', "coalesce(json_extract(e.data,'$.subagent'),0)=0", *visibility]
     values = []
-    for column in ('archived', 'hidden'):
-        if column in columns:
-            clauses.append('coalesce(s.' + column + ',0)=0')
     sid = params['session_id']
     if sid is not None:
-        where = ' AND '.join(c.replace('s.', '') for c in clauses[3:])
-        row = db.execute('SELECT id FROM source.sessions WHERE id=?' + (' AND ' + where if where else ''), (sid,)).fetchone()
+        where = ' AND '.join(visibility)
+        row = db.execute('SELECT id FROM source.sessions s WHERE id=?' + (' AND ' + where if where else ''), (sid,)).fetchone()
         if row is None:
             raise HTTPException(400, 'Unknown explicit session')
         lineage = sorted(index._lineage(db, sid))
@@ -268,7 +270,7 @@ def _admission(db, index, params):
     clauses.append("o.action NOT IN ('write_failed','pending')")
     if sid is None:
         clauses.append("(e.kind='link' OR o.action IN ('delivered','created','edited') OR o.provenance='user_attachment')")
-    return clauses, values
+    return clauses, values, visible_ids
 
 
 def workspace_children(index, params):
@@ -288,7 +290,7 @@ def workspace_children(index, params):
     path = params.get('directory_path') or ''
     parts(path)
     fd = open_beneath(root, path, directory=True)
-    children = []
+    children: list[dict] = []
     partial = False
     try:
         with os.scandir(fd) as entries:
@@ -325,7 +327,7 @@ def workspace_children(index, params):
 
 def _materialize(db, clauses, args):
     db.execute('''CREATE TEMP TABLE evidence AS
-        SELECT e.sid,e.workspace_id,e.id,e.kind,e.rowid AS entry_rowid,o.value AS occurrence,
+        SELECT e.sid,e.workspace_id,e.id,e.rowid AS entry_rowid,o.rowid AS occurrence_rowid,
                o.sort_null,o.sort_time,o.category,o.oid,o.message_id,o.truncated
         FROM entries e JOIN source.sessions s ON s.id=e.sid JOIN index_occurrences o ON o.sid=e.sid AND o.id=e.id
         WHERE ''' + ' AND '.join(clauses), args)
@@ -336,23 +338,12 @@ def _materialize(db, clauses, args):
     db.execute('CREATE INDEX matched_page ON matched(category,sort_null,sort_time,id)')
 
 
-def file_mention(index, row):
+def mention_target(index, row):
     if row.get('kind') != 'file':
         return mention('url', row.get('url'))
     workspace = next((w for w in index.workspaces if w['id'] == row.get('workspace_id')), None)
-    if workspace is None or not row.get('relative_path'):
+    if not workspace or not row.get('relative_path'):
         return None
-    try:
-        fd = open_beneath(workspace['root_path'], row['relative_path'])
-    except (OSError, HTTPException):
-        return None
-    try:
-        if row.get('width') is None and is_image(row.get('display_name'), row.get('display_type')):
-            dims = probe_fd_dimensions(fd)
-            if dims is not None:
-                row['width'], row['height'] = dims
-    finally:
-        os.close(fd)
     return mention('file', str(Path(workspace['root_path']) / row['relative_path']))
 
 
@@ -367,9 +358,8 @@ def _item(index, raw, occurrence, link):
         keys = ('id', 'profile', 'url', 'title', 'stored_session_id', 'message_id', 'source_chat_title',
                 'observed_at', 'workspace_id', 'author_kind', 'author_profile', 'tag', 'mention_text')
         return {k: row.get(k) for k in keys}
-    row.update(is_directory=False, collection=None)
+    row.update(is_directory=False, collection=None, mention_text=mention_target(index, row))
     row.pop('artifact_first_seen', None)
-    row['mention_text'] = file_mention(index, row)
     row['occurrences'] = [source]
     return row
 
@@ -387,25 +377,28 @@ def workspace_counts(index):
             meta = index.snapshot(db)
             if not (meta.get('generation') and meta.get('source_signature') and meta.get('scan_version') == index.scan_version):
                 return counts
+            params = dict(session_id=None, workspace_id=None, q='', author='all')
+            deadline = time.monotonic() + 0.75
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
+            clauses, values, visible_ids = _admission(db, index, params)
             cache_key = (
                 str(index.home), index.profile, meta.get('index_revision'), meta.get('generation'),
                 meta.get('grant_signature'), digest(index.workspaces), _config_fingerprint(index.home),
-                bool(meta.get('refresh_pending')),
+                visible_ids,
             )
             cached = _cache_get(_WORKSPACE_COUNTS_CACHE, cache_key)
             if cached is not None:
                 return cached
-            params = dict(session_id=None, workspace_id=None, q='', author='all')
-            clauses, values = _admission(db, index, params)
-            deadline = time.monotonic() + 0.75
-            db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
-            _materialize(db, clauses, [meta['generation'], *values])
-            rows = list(db.execute('SELECT workspace_id,count(DISTINCT id) FROM evidence GROUP BY workspace_id'))
+            # Folder totals need no occurrence bodies, ranking or temporary page indexes.
+            rows = db.execute('''SELECT e.workspace_id,count(DISTINCT e.id)
+                    FROM entries e JOIN source.sessions s ON s.id=e.sid
+                    JOIN index_occurrences o ON o.sid=e.sid AND o.id=e.id WHERE '''
+                    + ' AND '.join(clauses) + ' GROUP BY e.workspace_id', [meta['generation'], *values])
             counts = {w['id']: 0 for w in index.workspaces}
             for wid, count in rows:
                 if wid in counts:
                     counts[wid] = count
-            if not meta.get('refresh_pending'):
+            if meta.get('index_revision'):
                 _cache_put(_WORKSPACE_COUNTS_CACHE, cache_key, counts, _WORKSPACE_COUNTS_CACHE_MAX)
     except FileNotFoundError:
         return counts
@@ -417,11 +410,10 @@ def workspace_counts(index):
     return counts
 
 
-def _snapshot(index, principal, meta):
-    from plugins.cloudseed_mobile.deliverables_index import FILES_SCAN_VERSION
+def _snapshot(index, principal, meta, visibility=None):
     revision = meta.get('index_revision') or digest(['cold', index.profile])
     token = digest([principal, str(index.home), index.profile, revision, meta.get('generation'),
-                    digest(index.workspaces), FILES_SCAN_VERSION])
+                    digest(index.workspaces), index.scan_version, visibility])
     return revision, token
 
 
@@ -458,10 +450,23 @@ def _page_candidates(db, index, params, links, after):
     if not links and params.get('category', 'all') != 'all':
         item_filter += ' AND category=?'
         args.append(params['category'])
-    if after:
+    global_after = params.get('_merged_after')
+    if global_after:
+        # Cross-profile order is known timestamps first, newest first,
+        # then descending profile and id. Apply the same fence to every
+        # source, including a sibling that contributed no previous row.
+        missing, timestamp, profile, rid = global_after
+        item_filter += ''' AND ((sort_null,sort_time)>(?,?) OR
+            ((sort_null,sort_time)=(?,?) AND (?,id)<(?,?)))'''
+        args.extend((missing, timestamp, missing, timestamp, index.profile, profile, rid))
+    elif after:
         item_filter += ' AND (sort_null,sort_time,id)>(?,?,?)'
         args.extend(after)
-    fetched = list(db.execute('SELECT id,sort_null,sort_time,(SELECT data FROM entries WHERE rowid=matched.entry_rowid),occurrence FROM matched WHERE ' + item_filter + ' ORDER BY sort_null,sort_time,id LIMIT ?', [*args, params['limit'] + 1]))
+    order = ' ORDER BY sort_null,sort_time,id DESC' if params.get('all_profiles') else ' ORDER BY sort_null,sort_time,id'
+    fetched = db.execute('''SELECT id,sort_null,sort_time,
+            (SELECT data FROM entries WHERE rowid=matched.entry_rowid),
+            (SELECT value FROM index_occurrences WHERE rowid=matched.occurrence_rowid)
+            FROM matched WHERE ''' + item_filter + order + ' LIMIT ?', [*args, params['limit'] + 1])
     return [(null, timestamp, rid, _item(index, data, occurrence, links)) for rid, null, timestamp, data, occurrence in fetched]
 
 
@@ -483,7 +488,9 @@ def _file_metadata(db, index, items, generation):
         return
     ids = [r['id'] for r in items if r['message_id'] is not None]
     if ids:
-        history_sql = "SELECT id,occurrence FROM (SELECT id,occurrence,row_number() OVER (PARTITION BY id ORDER BY sort_null,sort_time) AS ordinal FROM evidence WHERE id IN (" + ','.join('?' for _ in ids) + ')) WHERE ordinal<=101'
+        history_sql = """SELECT id,(SELECT value FROM index_occurrences WHERE rowid=page.occurrence_rowid)
+            FROM (SELECT id,occurrence_rowid,row_number() OVER (PARTITION BY id ORDER BY sort_null,sort_time) AS ordinal
+            FROM evidence WHERE id IN (""" + ','.join('?' for _ in ids) + ')) page WHERE ordinal<=101'
         histories = {}
         for rid, occurrence in db.execute(history_sql, ids):
             histories.setdefault(rid, []).append(json.loads(occurrence))
@@ -502,7 +509,7 @@ def _file_metadata(db, index, items, generation):
 def _backfill_page_image_dimensions(index, items):
     roots = {w['id']: w['root_path'] for w in index.workspaces}
     for row in items:
-        if (row.get('kind') != 'file' or row.get('is_directory') or row.get('width') is not None
+        if (row.get('message_id') is not None or row.get('kind') != 'file' or row.get('is_directory') or row.get('width') is not None
                 or not is_image(row.get('display_name'), row.get('display_type'))):
             continue
         root = roots.get(row.get('workspace_id'))
@@ -519,6 +526,16 @@ def _backfill_page_image_dimensions(index, items):
             os.close(fd)
         if dims is not None:
             row['width'], row['height'] = dims
+
+
+def _live_result(index, result, meta, links):
+    # Cache only published evidence. A refresh may advance its checkpoints
+    # without changing those rows, and paths can change independently.
+    result['coverage'].update(refresh_pending=meta['refresh_pending'], updated_at=meta.get('updated_at'))
+    if not links:
+        index.check_page_files(result['items'])
+        _backfill_page_image_dimensions(index, result['items'])
+    return result
 
 
 def _cold_query_index(index, principal, params, links, children, directory_revision, directory_partial):
@@ -573,49 +590,52 @@ def query_index(index, principal, params, *, links=False):
         with index.connection(read_only=True, allow_temp=True) as db:
             db.execute('BEGIN')
             meta = index.snapshot(db)
-            revision, snapshot = _snapshot(index, principal, meta)
+            deadline = time.monotonic() + 0.75
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
+            clauses, values, visible_ids = _admission(db, index, params)
+            revision, snapshot = _snapshot(index, principal, meta, visible_ids)
             if params['snapshot_id'] is not None and params['snapshot_id'] != snapshot:
                 raise HTTPException(409, 'Stale index snapshot')
-            clauses, values = _admission(db, index, params)
             scope = digest([principal, snapshot, links, params['session_id'], params['workspace_id'], params['q'],
                             params['author'], params.get('category'), params.get('include_workspace'),
                             params.get('directory_path'), directory_revision])
             after = _decode_cursor(params['cursor'], scope)
-            deadline = time.monotonic() + 0.75
-            db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
             cache_key = (
                 scope,
                 params['cursor'],
                 params['limit'],
                 bool(directory_partial),
-                bool(meta['refresh_pending']),
+                bool(params.get('all_profiles')),
+                params.get('_merged_after'),
+                bool(meta.get('source_signature')),
+                meta.get('scan_version'),
                 meta.get('index_revision'),
                 meta.get('grant_signature'),
                 _config_fingerprint(index.home),
             )
             cached = _cache_get(_QUERY_CACHE, cache_key)
             if cached is not None:
-                return cached
+                return _live_result(index, cached, meta, links)
             args = [meta.get('generation'), *values]
             _materialize(db, clauses, args)
             totals, complete = _totals(db, index, params, meta)
             candidates = _page_candidates(db, index, params, links, after)
             if not links:
                 _append_children(db, candidates, children, params, after)
-            candidates.sort(key=lambda r: r[:3])
+            if children:
+                candidates.sort(key=lambda r: r[:3])
             page = candidates[:params['limit']]
             items = [r[3] for r in page]
             if not links:
                 _file_metadata(db, index, items, meta.get('generation'))
-                _backfill_page_image_dimensions(index, items)
             cursor = base64.urlsafe_b64encode(json.dumps({'scope': scope, 'after': page[-1][:3]}).encode()).decode() if len(candidates) > len(page) and page else None
 
             result = {'schema_version': 1, 'profile': index.profile, 'snapshot_id': snapshot, 'index_revision': revision,
                       'items': items, 'next_cursor': cursor, 'totals': totals,
                       'coverage': {'complete': complete and not directory_partial, 'refresh_pending': meta['refresh_pending'], 'updated_at': meta.get('updated_at')}}
-            if not meta.get('refresh_pending'):
+            if meta.get('generation') and meta.get('index_revision') and meta.get('source_signature') and meta.get('scan_version') == index.scan_version:
                 _cache_put(_QUERY_CACHE, cache_key, result, _QUERY_CACHE_MAX)
-            return result
+            return _live_result(index, result, meta, links)
     except FileNotFoundError:
         return _cold_query_index(index, principal, params, links, children, directory_revision, directory_partial)
     except sqlite3.DatabaseError as exc:

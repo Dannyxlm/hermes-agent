@@ -29,11 +29,16 @@ def test_query_and_all_profiles_cache_survive_wal_churn_and_invalidate_on_revisi
     mobile_home, root = multi_profile_indexed
     links_index._QUERY_CACHE.clear()
     methods_files._ALL_PROFILES_CACHE.clear()
-    methods_files._INDEX_META_STAT_CACHE.clear()
+    methods_files._INDEX_META_CACHE.clear()
 
     # 1. Warm all_profiles cache
     res1 = rpc('files.index', profile='default', all_profiles=True, limit=10)
     assert 'result' in res1, res1
+    first = rpc('files.index', profile='default', all_profiles=True, limit=1)['result']
+    following = dict(profile='default', all_profiles=True, limit=1, cursor=first['next_cursor'],
+                     snapshot_id=first['snapshot_id'])
+    page_two = rpc('files.index', **following)['result']
+    assert first['items'] + page_two['items'] == res1['result']['items'][:2]
 
     # Mutate state.db-wal with a non-deliverable write (title touch)
     with sqlite3.connect(mobile_home / 'state.db') as db:
@@ -54,12 +59,21 @@ def test_query_and_all_profiles_cache_survive_wal_churn_and_invalidate_on_revisi
     monkeypatch.setattr(methods_files, '_schedule_refresh', lambda srv, home, idx: scheduled.append(idx.profile))
 
     res2 = rpc('files.index', profile='default', all_profiles=True, limit=10)
-    assert res2['result'] == res1['result']
+
+    def with_freshness(page, *, pending):
+        # Coverage changes independently from the published rows and cursors.
+        updated_at = [index.snapshot()['updated_at'] for index in ap_fixtures.warm_indexes() if index.files_index]
+        return {**page, 'coverage': {**page['coverage'], 'refresh_pending': pending, 'updated_at': max(updated_at)}}
+
+    assert res2['result'] == with_freshness(res1['result'], pending=True)
+    assert rpc('files.index', **following)['result'] == with_freshness(page_two, pending=True)
     assert query_calls == 0
-    assert 'default' in scheduled
+    assert scheduled == ['default', 'default']
 
     # 2. Single-profile _QUERY_CACHE hits when index_revision is unchanged across a no-op refresh
     deliverable_store('default', files_index=True).refresh(max_sessions=50)
+    assert rpc('files.index', **following)['result'] == with_freshness(page_two, pending=False)
+    assert query_calls == 0
     monkeypatch.setattr(methods_files, 'query_index', real_query_index)
     s1 = rpc('files.index', profile='default', limit=10)['result']
     with sqlite3.connect(mobile_home / 'state.db') as db:

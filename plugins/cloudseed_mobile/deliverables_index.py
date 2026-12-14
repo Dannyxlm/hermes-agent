@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import threading
 import time
 from urllib.parse import urlsplit
@@ -20,7 +21,8 @@ from fastapi import HTTPException
 from sqlite_support import read_only_db_uri
 from plugins.cloudseed_mobile.deliverables import delegate_child, earliest, project, decode, MAX_STRING, is_image
 from plugins.cloudseed_mobile.image_probe import probe_fd_dimensions
-from plugins.cloudseed_mobile.workspace_files import digest, open_beneath
+from plugins.cloudseed_mobile.links_index import mention_target
+from plugins.cloudseed_mobile.workspace_files import digest, open_beneath, parts
 
 LOG=logging.getLogger(__name__)
 
@@ -157,6 +159,31 @@ class DeliverablesIndex:
 
     def _meta(self,db):
         return {k:json.loads(v) for k,v in db.execute("SELECT key,value FROM meta WHERE key!='lineage'")}
+
+    @staticmethod
+    def visible_sessions(db, *, attached=False):
+        """Fingerprint live joins, even between publication checkpoints.
+
+        The published revision covers outputs but cannot attest to an archive,
+        hide or deletion in state.db. Read exactly the source predicate used
+        for Files and Links within the same transaction as their evidence.
+        """
+        schema = 'source' if attached else 'main'
+        columns = {r[1] for r in db.execute(f'PRAGMA {schema}.table_info(sessions)')}
+        filters = [f'coalesce(s.{col},0)=0' for col in ('archived', 'hidden') if col in columns]
+        where = ' AND '.join(filters) or '1'
+        if attached:
+            # Bind the publication to withdrawals only. A new, unpublished
+            # chat cannot change a paired snapshot or invalidate its cursor.
+            sql = f'''SELECT json_group_array(sid) FROM (SELECT c.sid FROM index_coverage c
+                      LEFT JOIN source.sessions s ON s.id=c.sid
+                      WHERE s.id IS NULL OR NOT ({where}) ORDER BY c.sid)'''
+        else:
+            # The cross-profile lookup has just the source DB. A newly
+            # inserted session may cost a miss but never a stale snapshot.
+            sql = f'SELECT json_group_array(s.id) FROM sessions s WHERE {where}'
+        ids = db.execute(sql).fetchone()[0]
+        return filters, hashlib.sha256(ids.encode()).hexdigest()
 
     def _save(self,db,meta,previous):
         db.executemany('DELETE FROM meta WHERE key=?',[(k,) for k in previous.keys()-meta.keys()])
@@ -534,6 +561,10 @@ class DeliverablesIndex:
         msg=str(exc).lower()
         return 'no such table' in msg or 'file is not a database' in msg or 'not a database' in msg
 
+    def snapshot_inputs(self):
+        """The parts of a snapshot that can change without an index commit."""
+        return source_signature(self.home, ignore_empty_wal=self.files_index), digest(self.workspaces), self.scan_version
+
     def snapshot(self, connection=None):
         meta={}; legacy=False; publication=None
         if connection is not None:
@@ -551,9 +582,10 @@ class DeliverablesIndex:
             except sqlite3.DatabaseError as exc:
                 if not self._is_missing_schema_error(exc): raise
         source_available=(self.home/'state.db').is_file() and not (self.home/'state.db').is_symlink()
-        grants_current=meta.get('grant_signature')==digest(self.workspaces)
-        source_current=meta.get('source_signature')==source_signature(self.home,ignore_empty_wal=self.files_index)
-        scan_current=not legacy and meta.get('scan_version')==self.scan_version
+        signature, grants, version = self.snapshot_inputs()
+        grants_current=meta.get('grant_signature')==grants
+        source_current=meta.get('source_signature')==signature
+        scan_current=not legacy and meta.get('scan_version')==version
         if not grants_current or not source_available:
             meta.update(partial=True,refresh_status='refresh_pending',generation=None)
         elif not source_current or not scan_current:
@@ -595,6 +627,59 @@ class DeliverablesIndex:
         finally:
             os.close(fd)
         return True
+
+    def check_page_files(self, items):
+        """Recheck mention targets on every page, opening each parent only once.
+
+        Cache entries describe earlier deliveries. Never reuse an open descriptor
+        across requests or take a saved path as evidence that it is still there.
+        """
+        roots = {w['id']: w.get('root_path') for w in self.workspaces}
+        groups = {}
+        for row in items:
+            if row.get('kind') != 'file' or row.get('message_id') is None:
+                continue
+            root = roots.get(row.get('workspace_id'))
+            try:
+                components = parts(row.get('relative_path'))
+            except HTTPException:
+                components = []
+            if not root or not components:
+                row['mention_text'] = None
+                continue
+            parent = (root, '/'.join(components[:-1]))
+            groups.setdefault(parent, []).append((components[-1], row))
+        for (root, directory), entries in groups.items():
+            try:
+                parent_fd = open_beneath(root, directory, directory=True)
+            except (OSError, HTTPException):
+                for _, row in entries:
+                    row['mention_text'] = None
+                continue
+            try:
+                for leaf, row in entries:
+                    self._check_page_file(parent_fd, leaf, row)
+            finally:
+                os.close(parent_fd)
+
+    def _check_page_file(self, parent_fd, leaf, row):
+        try:
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        except OSError:
+            row['mention_text'] = None
+            return
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                row['mention_text'] = None
+                return
+            if not row.get('mention_text'):
+                row['mention_text'] = mention_target(self, row)
+            if row.get('width') is None and is_image(row.get('display_name'), row.get('display_type')):
+                dims = probe_fd_dimensions(fd)
+                if dims is not None:
+                    row['width'], row['height'] = dims
+        finally:
+            os.close(fd)
 
     def _artifacts(self,db,generation,keys):
         """Every published version row of each artifact, as {key: [version, ...]} in

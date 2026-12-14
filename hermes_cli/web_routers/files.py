@@ -27,6 +27,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from agent.file_safety import (
@@ -42,6 +43,7 @@ from hermes_cli.staged_uploads import (
     ensure_profile_subdir, is_staged_upload, removed_on_failure, resolve_upload_home,
 )
 from hermes_cli.web_deps import late
+from hermes_cli.web_routers._common import on_profile_pool
 from hermes_cli.web_server_remote_media import remote_media_response
 from hermes_cli.web_upload_limit import CHAT_IMAGE_MAX_BYTES
 from hermes_cli.web_server_surface import route_on
@@ -513,9 +515,9 @@ def _is_host_file(path: str, profile: Optional[str]) -> bool:
         return False  # not on this host: the workspace's to answer
     from hermes_constants import get_hermes_dir
 
-    with _profile_scope(profile):
-        home = get_hermes_home()
-        caches = [_chat_image_dir(home)] + [get_hermes_dir(new, old, home=home) for new, old in _HOST_MEDIA_CACHES]
+    # Only the home is needed here. Match uploads without hydrating tools or settings.
+    home = resolve_upload_home(profile)
+    caches = [_chat_image_dir(home)] + [get_hermes_dir(new, old, home=home) for new, old in _HOST_MEDIA_CACHES]
     for cache in caches:
         try:
             if target.parent == cache.resolve(strict=True):
@@ -1082,7 +1084,7 @@ async def stream_managed_file(
         target, size = await _ticketed_remote_target(authority, _remote_stream_target)
         return remote_media_response(request, authority.workspace, target, size, _fs_mime_type(Path(target)))
     if authority is None:
-        backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+        backend = await run_in_threadpool(_remote_fs_backend, path, profile)
         if backend is not None:
             target, size = await asyncio.to_thread(_remote_stream_target, backend, path)
             return remote_media_response(request, backend, target, size, _fs_mime_type(Path(target)))
@@ -1251,7 +1253,7 @@ def _fs_list_entries(target: Path) -> list[dict[str, Any]]:
 
 @router.get("/api/fs/list")
 async def fs_list(path: str, request: Request, profile: Optional[str] = None):
-    backend = await asyncio.to_thread(_fs_backend, profile)
+    backend = await run_in_threadpool(_fs_backend, profile)
     if backend is not None:
         try:
             listing = await asyncio.to_thread(backend.list_dir, path, _FS_READDIR_HIDDEN)
@@ -1278,7 +1280,7 @@ async def fs_read_text(
 ):
     session = await _fs_owned_session(session_id, profile)
     # A staged paste or pick previews from this host, as read-data-url reads it back to send.
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await run_in_threadpool(_remote_fs_backend, path, profile)
     if backend is not None:
         try:
             data, size, target = await asyncio.to_thread(
@@ -1349,7 +1351,7 @@ async def fs_write_text(payload: FsWriteText, profile: Optional[str] = None):
         raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
     session = await _fs_owned_session(payload.session_id, profile)
     # Save where read-text read: a staged paste or pick on this host, all else on the SSH machine.
-    backend = await asyncio.to_thread(_remote_fs_backend, payload.path, profile)
+    backend = await run_in_threadpool(_remote_fs_backend, payload.path, profile)
     if backend is not None:
         # The SSH write replaces the lexical path (mv onto a link swaps the link), so judge that
         # path exactly as the adapter writes it: stripped, ``~`` and cwd expanded, ``..`` folded.
@@ -1426,7 +1428,7 @@ async def fs_rename(
     """Rename a workspace file or directory in place (server-backed File Browser rename)."""
     _require_token(request)
     profile_home = _fs_profile_home(profile)
-    backend = await asyncio.to_thread(_fs_backend, profile)
+    backend = await run_in_threadpool(_fs_backend, profile)
     if backend is not None:
         from hermes_cli.ssh_workspace_fs import SshWorkspaceFsError
 
@@ -1445,7 +1447,7 @@ async def fs_rename(
             _raise_fs_backend_error(exc)
         return {"ok": True, "path": renamed}
 
-    configured = await asyncio.to_thread(_configured_terminal_backend, profile)
+    configured = await on_profile_pool(_configured_terminal_backend, profile)
     if configured != "local":
         return JSONResponse(
             status_code=501,
@@ -1538,7 +1540,7 @@ async def fs_read_data_url(
 ):
     from hermes_cli.web_server import _FS_DATA_URL_MAX_BYTES
     session = await _fs_owned_session(session_id, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await run_in_threadpool(_remote_fs_backend, path, profile)
     if backend is not None:
         try:
             data, _size, target = await asyncio.to_thread(
@@ -1667,7 +1669,7 @@ async def fs_stat(
 ):
     """Return lightweight change metadata for a readable file without reading its bytes."""
     session = await _fs_owned_session(session_id, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await run_in_threadpool(_remote_fs_backend, path, profile)
     if backend is not None:
         target, size, stamp = await asyncio.to_thread(_remote_stat_target, backend, path)
         return JSONResponse(
@@ -1727,7 +1729,7 @@ async def _remote_file_authority(
 ) -> Optional[file_tickets.FileAuthority]:
     """A ticket's authority for *path* on the profile's SSH workspace, checked by *inspect*
     (download's or the stream's rules), or None when this host owns the path."""
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await run_in_threadpool(_remote_fs_backend, path, profile)
     if backend is None:
         return None
     target, _size = await asyncio.to_thread(inspect, backend, path)
@@ -1821,7 +1823,7 @@ async def fs_download(
     authority = getattr(getattr(request, "state", None), "file_ticket_authority", None)
     if authority is not None:
         return await _ticketed_fs_download(request, authority, profile)
-    backend = await asyncio.to_thread(_remote_fs_backend, path, profile)
+    backend = await run_in_threadpool(_remote_fs_backend, path, profile)
     if backend is not None:
         target, size = await asyncio.to_thread(_remote_download_target, backend, path)
         return _remote_download_response(request, backend, target, size)
@@ -1839,7 +1841,7 @@ async def fs_download(
 
 @router.get("/api/fs/git-root")
 async def fs_git_root(path: str, profile: Optional[str] = None):
-    backend = await asyncio.to_thread(_fs_backend, profile)
+    backend = await run_in_threadpool(_fs_backend, profile)
     if backend is not None:
         try:
             return {"root": await asyncio.to_thread(backend.git_root, path)}
@@ -1856,7 +1858,7 @@ async def fs_git_root(path: str, profile: Optional[str] = None):
 
 @router.get("/api/fs/default-cwd")
 async def fs_default_cwd(profile: Optional[str] = None):
-    backend = await asyncio.to_thread(_fs_backend, profile)
+    backend = await run_in_threadpool(_fs_backend, profile)
     if backend is not None:
         cwd = backend.cwd
         try:
@@ -1864,5 +1866,5 @@ async def fs_default_cwd(profile: Optional[str] = None):
         except Exception as exc:
             _raise_fs_backend_error(exc)
         return {"cwd": cwd, "branch": branch}
-    cwd = await asyncio.to_thread(_fs_default_cwd, profile)
+    cwd = await on_profile_pool(_fs_default_cwd, profile)
     return {"cwd": cwd, "branch": await asyncio.to_thread(_fs_git_branch, cwd)}  # a git subprocess

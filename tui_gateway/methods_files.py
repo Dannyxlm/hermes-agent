@@ -1,18 +1,22 @@
 """Owner-only Files read RPCs; WebSocket dispatch already runs in a worker thread."""
+import atexit
 import base64
 from collections import OrderedDict
-import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 
 from fastapi import HTTPException
 from pydantic import ValidationError
 
 from hermes_cli.config_backend import config_exists, config_version_or_none
+from hermes_cli.sqlite_safe_read import connect_tracked, sqlite_data_version_token
 from hermes_constants import named_profile_is_live
 from sqlite_support import read_only_db_uri
 from plugins.cloudseed_mobile.dashboard.plugin_api import deliverable_store, owner_config
@@ -24,83 +28,111 @@ _PROFILE_NAME_RE = re.compile(r'^[A-Za-z0-9_-]+$')
 _ALL_PROFILES_CACHE_MAX = 64
 _ALL_PROFILES_CACHE_LOCK = threading.Lock()
 _ALL_PROFILES_CACHE: OrderedDict = OrderedDict()
-_INDEX_META_STAT_CACHE: dict[str, tuple[tuple, tuple]] = {}
+_INDEX_META_CACHE: dict[str, tuple[object, object]] = {}
 _REFRESH_GUARD = threading.Lock()
 _REFRESH_INFLIGHT: set[str] = set()
-_REFRESH_LOCKS: dict[str, threading.Lock] = {}
+# Several profiles can become dirty on the same read. Never let the resulting
+# scans queue in front of a user's next foreground call on the RPC pool.
+_REFRESH_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="files-refresh")
+atexit.register(lambda: _REFRESH_POOL.shutdown(wait=False, cancel_futures=True))
 
 
-def _stat_tuple(path: Path):
-    try:
-        st = path.stat()
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
+def _database_token(path):
+    if not path.exists():
         return None
+    if path.is_symlink():
+        return object()
+    return sqlite_data_version_token(path) or object()
 
 
-def _read_index_meta_keys(index_path: Path):
-    """Read (index_revision, grant_signature) from files-index.sqlite3 ?mode=ro, stat-cached."""
-    db_stat = (_stat_tuple(index_path), _stat_tuple(Path(str(index_path) + '-wal')))
-    if db_stat[0] is None:
-        return (None, None)
-    key = str(index_path)
+def _cached_read(path, token, read):
+    """Trust a read only for the same SQLite file and observed commit."""
+    key = str(path)
     with _ALL_PROFILES_CACHE_LOCK:
-        cached = _INDEX_META_STAT_CACHE.get(key)
-        if cached is not None and cached[0] == db_stat:
-            return cached[1]
-    rev, grant = None, None
-    if not index_path.is_symlink() and index_path.is_file():
+        previous = _INDEX_META_CACHE.get(key)
+        if previous is not None and previous[0] == token:
+            return previous[1]
+    value = read()
+    with _ALL_PROFILES_CACHE_LOCK:
+        if len(_INDEX_META_CACHE) >= 128:
+            _INDEX_META_CACHE.pop(next(iter(_INDEX_META_CACHE)))
+        _INDEX_META_CACHE[key] = (token, value)
+    return value
+
+
+def _visible_ids(index, path, token):
+    def read():
+        conn = connect_tracked(read_only_db_uri(path), tracking_path=path, timeout=0.25, uri=True)
         try:
-            conn = sqlite3.connect(read_only_db_uri(index_path), timeout=0.25, uri=True)
-            try:
-                conn.execute('PRAGMA query_only=1')
-                meta = {k: json.loads(v) for k, v in conn.execute(
-                    "SELECT key, value FROM meta WHERE key IN ('index_revision', 'grant_signature')"
-                )}
-                rev = meta.get('index_revision')
-                grant = meta.get('grant_signature')
-            finally:
-                conn.close()
-        except (OSError, sqlite3.Error, ValueError):
-            rev, grant = None, None
-    val = (rev, grant)
-    with _ALL_PROFILES_CACHE_LOCK:
-        if len(_INDEX_META_STAT_CACHE) > 128:
-            _INDEX_META_STAT_CACHE.clear()
-        _INDEX_META_STAT_CACHE[key] = (db_stat, val)
-    return val
+            conn.execute('BEGIN')
+            deadline = time.monotonic() + 0.75
+            conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 250_000)
+            return index.visible_sessions(conn)[1]
+        finally:
+            conn.close()
+    return _cached_read(path, token, read)
+
+
+def _publication(index):
+    # Check all three inputs to snapshot(). Cache only the publication
+    # coordinates, never an in-progress session or its scan metadata.
+    token = (_database_token(index.path), index.snapshot_inputs())
+
+    def read():
+        meta = index.snapshot()
+        fields = ('generation', 'index_revision', 'source_signature', 'scan_version', 'refresh_pending', 'updated_at')
+        return {key: meta.get(key) for key in fields}
+    return _cached_read(index.path, token, read)
 
 
 def _all_profiles_fingerprint(server, profile_names):
-    """Key all-profiles cache on index_revision + grant_signature + config version/projects mtime (no state.db-wal churn)."""
+    """Profile config and current project registrations."""
     rows = []
-    for p_name in profile_names:
+    for name in profile_names:
         try:
-            home = Path(server._profile_home(p_name) or server._hermes_home)
+            home = Path(server._profile_home(name) or server._hermes_home)
         except server.ProfileUnavailableError:
-            rows.append((p_name, None))
+            rows.append((name, None))
             continue
         cfg_version = config_version_or_none(home / 'config.yaml')
-        proj_stat = _stat_tuple(home / 'projects.db')
-        rev, grant = _read_index_meta_keys(home / 'plugin_data/cloudseed_mobile/files-index.sqlite3')
-        rows.append((p_name, str(home), cfg_version, proj_stat, rev, grant))
+        rows.append((name, str(home), cfg_version, _database_token(home / 'projects.db')))
     return tuple(rows)
 
 
-def _all_profiles_source_stats(server, profile_names):
-    stats = {}
-    for p_name in profile_names:
-        try:
-            home = Path(server._profile_home(p_name) or server._hermes_home)
-        except server.ProfileUnavailableError:
+def _all_profiles_sources(server, fingerprint):
+    """Recheck live grants and visibility before considering a merged cache hit."""
+    sources = {}
+    scope = []
+    complete = True
+    for name, home_path, *_ in fingerprint:
+        if home_path is None:
+            complete = False
             continue
-        stats[p_name] = (str(home), _stat_tuple(home / 'state.db'), _stat_tuple(home / 'state.db-wal'))
-    return stats
+        try:
+            home = Path(home_path)
+            path = home / 'state.db'
+            if not path.is_file() and name != 'default':
+                continue
+            if path.is_symlink() or not path.is_file():
+                complete = False
+                continue
+            with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
+                index = deliverable_store(name, files_index=True)
+                token = _database_token(path)
+                visible = _visible_ids(index, path, token)
+                # snapshot() withdraws the generation on any grant mismatch.
+                meta = _publication(index)
+                known = bool(meta.get('source_signature') and meta.get('scan_version') == index.scan_version)
+                scope.append((name, visible, meta.get('generation'), meta.get('index_revision'), known))
+                sources[name] = (home, index, meta, token)
+        except (PermissionError, server.ProfileUnavailableError, HTTPException, OSError, sqlite3.Error, ValueError):
+            complete = False
+    return tuple(scope), sources, complete
 
 
 def _principal(server):
     identity = getattr(server.current_transport(), 'auth_identity', None)
-    if not _is_authenticated_identity(identity):
+    if identity is None or not _is_authenticated_identity(identity):
         raise PermissionError('Owner login required')
     config = owner_config()
     if not config.get('owner_provider') or not config.get('owner_user_id'):
@@ -114,14 +146,18 @@ def _profile_refresh_key(home) -> str:
     return str(Path(home).resolve())
 
 
-def _refresh(server, home, index):
-    key = _profile_refresh_key(home)
-    with _REFRESH_GUARD:
-        lock = _REFRESH_LOCKS.setdefault(key, threading.Lock())
+def _refresh(server, key, profile):
     try:
-        with lock:
-            with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
-                index.refresh()
+        # A sibling may have been moved, removed or had a workspace revoked
+        # while another profile was using the refresh worker.
+        home = Path(server._profile_home(profile) or server._hermes_home)
+        state = home / 'state.db'
+        if _profile_refresh_key(home) != key or state.is_symlink() or not state.is_file():
+            return
+        with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
+            deliverable_store(profile, files_index=True).refresh()
+    except server.ProfileUnavailableError:
+        return
     finally:
         with _REFRESH_GUARD:
             _REFRESH_INFLIGHT.discard(key)
@@ -134,7 +170,7 @@ def _schedule_refresh(server, home, index):
             return False
         _REFRESH_INFLIGHT.add(key)
     try:
-        server._pool.submit(_refresh, server, home, index)
+        _REFRESH_POOL.submit(_refresh, server, key, index.profile)
         return True
     except Exception:
         with _REFRESH_GUARD:
@@ -166,8 +202,10 @@ def _all_profile_names(server, base_profile):
     return names
 
 
-def _encode_all_profiles_cursor(snapshot_id, query_digest, offset):
-    payload = json.dumps({'v': 1, 's': snapshot_id, 'q': query_digest, 'o': offset}, separators=(',', ':')).encode()
+def _encode_all_profiles_cursor(snapshot_id, query_digest, last):
+    observed = last.get('observed_at')
+    anchor = [int(observed is None), -(observed or 0), last['profile'], last['id']]
+    payload = json.dumps({'v': 2, 's': snapshot_id, 'q': query_digest, 'a': anchor}, separators=(',', ':')).encode()
     return base64.urlsafe_b64encode(payload).decode('ascii')
 
 
@@ -175,12 +213,19 @@ def _decode_all_profiles_cursor(raw):
     try:
         padded = raw + '=' * (-len(raw) % 4)
         obj = json.loads(base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8'))
-        if (not isinstance(obj, dict) or obj.get('v') != 1
+        if (not isinstance(obj, dict) or obj.get('v') != 2
                 or not isinstance(obj.get('s'), str) or not isinstance(obj.get('q'), str)
-                or type(obj.get('o')) is not int or obj['o'] < 0):
+                or not isinstance(obj.get('a'), list) or len(obj['a']) != 4):
             raise ValueError('bad cursor')
+        missing, timestamp, profile, rid = obj['a']
+        if (type(missing) is not int or missing not in (0, 1)
+                or type(timestamp) not in (float, int) or not math.isfinite(timestamp)
+                or (type(timestamp) is int and not -(1 << 63) <= timestamp < (1 << 63))
+                or (missing and timestamp != 0)
+                or not isinstance(profile, str) or not isinstance(rid, str)):
+            raise ValueError('bad cursor anchor')
         return obj
-    except Exception as exc:
+    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise HTTPException(409, 'Stale or invalid cross-profile cursor') from exc
 
 
@@ -188,6 +233,34 @@ def _sum_total(current, incoming):
     if current is None or incoming is None:
         return None
     return current + incoming
+
+
+def _check_snapshot(params, cursor_obj, snapshot_id):
+    if params.get('snapshot_id') is not None and params['snapshot_id'] != snapshot_id:
+        raise HTTPException(409, 'Snapshot stale')
+    if cursor_obj and cursor_obj['s'] != snapshot_id:
+        raise HTTPException(409, 'Cursor snapshot stale')
+
+
+def _merged_hit(server, key, sources, params, cursor_obj):
+    with _ALL_PROFILES_CACHE_LOCK:
+        payload = _ALL_PROFILES_CACHE.get(key)
+        if payload is None:
+            return None
+        _ALL_PROFILES_CACHE.move_to_end(key)
+    result = json.loads(payload)
+    _check_snapshot(params, cursor_obj, result['snapshot_id'])
+    pending = False
+    updated = []
+    for name, (home, index, meta, _) in sources.items():
+        index.check_page_files(row for row in result['items'] if row['profile'] == name)
+        if meta.get('refresh_pending'):
+            pending = True
+            _schedule_refresh(server, home, index)
+        if isinstance(meta.get('updated_at'), (int, float)):
+            updated.append(meta['updated_at'])
+    result['coverage'].update(refresh_pending=pending, updated_at=max(updated, default=None))
+    return result
 
 
 def _rpc_all_profiles(server, links, principal, params):
@@ -200,81 +273,59 @@ def _rpc_all_profiles(server, links, principal, params):
          params.get('q', ''), params.get('author', 'all'), params.get('category', 'all')],
         separators=(',', ':')).encode()).hexdigest()
     cursor_obj = _decode_all_profiles_cursor(params['cursor']) if params.get('cursor') else None
-    offset = cursor_obj['o'] if cursor_obj else 0
+    after = tuple(cursor_obj['a']) if cursor_obj else None
     if cursor_obj and cursor_obj['q'] != query_digest:
         raise HTTPException(409, 'Cursor query mismatch')
 
     profile_names = _all_profile_names(server, params['profile'])
     fp = _all_profiles_fingerprint(server, profile_names)
+    access, sources, complete = _all_profiles_sources(server, fp)
     ap_cache_key = (
         principal,
         bool(links),
         params['profile'],
         query_digest,
-        offset,
+        after,
         limit,
         fp,
+        access,
     )
-    cached_ap = None
-    stale_profiles = []
-    current_source_stats = _all_profiles_source_stats(server, profile_names)
-    with _ALL_PROFILES_CACHE_LOCK:
-        entry = _ALL_PROFILES_CACHE.get(ap_cache_key)
-        if entry is not None:
-            cached_payload, cached_source_stats = entry
-            _ALL_PROFILES_CACHE.move_to_end(ap_cache_key)
-            for p_name, cur_stat in current_source_stats.items():
-                if cached_source_stats.get(p_name) != cur_stat:
-                    stale_profiles.append((p_name, cur_stat[0]))
-            if stale_profiles:
-                _ALL_PROFILES_CACHE[ap_cache_key] = (cached_payload, current_source_stats)
-            cached_ap = copy.deepcopy(cached_payload)
-    if cached_ap is not None:
-        if params.get('snapshot_id') and params['snapshot_id'] != cached_ap['snapshot_id']:
-            raise HTTPException(409, 'Snapshot stale')
-        if cursor_obj and cursor_obj['s'] != cached_ap['snapshot_id']:
-            raise HTTPException(409, 'Cursor snapshot stale')
-        for p_name, home_str in stale_profiles:
-            try:
-                with server._session_profile_runtime_scope({'profile_home': home_str}, hydrate_secrets=False):
-                    _schedule_refresh(server, home_str, deliverable_store(p_name, files_index=True))
-            except (PermissionError, server.ProfileUnavailableError, HTTPException, OSError, sqlite3.Error, ValueError):
-                pass
-        return cached_ap
-    per_profile_limit = min(200, offset + limit + 1)
+    if complete:
+        cached = _merged_hit(server, ap_cache_key, sources, params, cursor_obj)
+        if cached is not None:
+            return cached
+
     revisions = []
+    snapshots = []
     merged_items = []
     totals = {'media': 0, 'files': 0, 'links': 0, 'messages': 0}
-    complete = True
     refresh_pending = False
     latest_updated_at = None
     any_more_upstream = False
 
-    for p_name in profile_names:
-        try:
-            home = server._profile_home(p_name) or server._hermes_home
-        except server.ProfileUnavailableError:
-            continue
-        if p_name != 'default' and not (Path(home) / 'state.db').is_file():
-            continue
+    cacheable = True
+    for p_name, (home, index, meta, token) in sources.items():
         sub_params = {
             **params,
             'profile': p_name,
             'cursor': None,
             'snapshot_id': None,
-            'limit': per_profile_limit,
-            'all_profiles': False,
+            '_merged_after': after,
         }
         try:
             with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
-                index = deliverable_store(p_name, files_index=True)
                 res = query_index(index, principal, sub_params, links=links)
                 if res['coverage']['refresh_pending']:
                     _schedule_refresh(server, home, index)
+                # A writer can commit between the cache probe and the actual query.
+                if (not meta.get('generation') or res['index_revision'] != meta.get('index_revision')
+                        or token != _database_token(home / 'state.db')):
+                    cacheable = False
         except (PermissionError, server.ProfileUnavailableError, HTTPException, OSError, sqlite3.Error, ValueError):
             complete = False
             continue
         revisions.append([p_name, res['index_revision']])
+        snapshots.append([p_name, res['snapshot_id']])
         merged_items.extend(res['items'])
         for key, total in totals.items():
             totals[key] = _sum_total(total, res['totals'].get(key))
@@ -288,12 +339,12 @@ def _rpc_all_profiles(server, links, principal, params):
             any_more_upstream = True
 
     index_revision = hashlib.sha256(json.dumps(['all-profiles-rev-v1', revisions], separators=(',', ':')).encode()).hexdigest()
+    # Recent and search read Files, then Links under the same snapshot.
+    # The cursor remains bound to the method and all its own query filters.
     snapshot_id = hashlib.sha256(json.dumps(
-        ['all-profiles-snap-v1', principal, index_revision, query_digest], separators=(',', ':')).encode()).hexdigest()
-    if params.get('snapshot_id') and params['snapshot_id'] != snapshot_id:
-        raise HTTPException(409, 'Snapshot stale')
-    if cursor_obj and cursor_obj['s'] != snapshot_id:
-        raise HTTPException(409, 'Cursor snapshot stale')
+        ['all-profiles-snap-v2', principal, params['profile'], snapshots,
+         params.get('q', ''), params.get('author', 'all')], separators=(',', ':')).encode()).hexdigest()
+    _check_snapshot(params, cursor_obj, snapshot_id)
 
     merged_items.sort(
         key=lambda item: (
@@ -304,9 +355,9 @@ def _rpc_all_profiles(server, links, principal, params):
         ),
         reverse=True,
     )
-    page_items = merged_items[offset:offset + limit]
-    has_more = (len(merged_items) > offset + limit) or any_more_upstream
-    next_cursor = _encode_all_profiles_cursor(snapshot_id, query_digest, offset + limit) if (has_more and page_items) else None
+    page_items = merged_items[:limit]
+    has_more = len(merged_items) > limit or any_more_upstream
+    next_cursor = _encode_all_profiles_cursor(snapshot_id, query_digest, page_items[-1]) if (has_more and page_items) else None
     result = {
         'schema_version': 1,
         'profile': params['profile'],
@@ -321,9 +372,12 @@ def _rpc_all_profiles(server, links, principal, params):
         },
         'items': page_items,
     }
-    if not refresh_pending:
+    if complete and cacheable:
+        frozen = json.dumps(result, separators=(',', ':')).encode()
+        if len(frozen) > 1024 * 1024:
+            return result
         with _ALL_PROFILES_CACHE_LOCK:
-            _ALL_PROFILES_CACHE[ap_cache_key] = (copy.deepcopy(result), current_source_stats)
+            _ALL_PROFILES_CACHE[ap_cache_key] = frozen
             _ALL_PROFILES_CACHE.move_to_end(ap_cache_key)
             while len(_ALL_PROFILES_CACHE) > _ALL_PROFILES_CACHE_MAX:
                 _ALL_PROFILES_CACHE.popitem(last=False)

@@ -10,6 +10,7 @@ import asyncio
 import copy
 import os
 import shutil
+import threading
 import time
 import weakref
 from functools import partial
@@ -64,8 +65,15 @@ async def _git_status_probe(path, key, flight, after=None):
         if after is not None:
             await asyncio.wait([after])
             flight["running"], flight["queued"] = me, None
-        flight["reading"] = me
-        return await _git_op(_web_git.repo_status, path)
+        # The executor can be busy. Requests arriving while this job is still
+        # queued may share it. Mark the boundary in the worker before any read.
+        started = flight["started"] = threading.Event()
+
+        def read():
+            started.set()
+            return _web_git.repo_status(path)
+
+        return await _git_op(read)
     finally:
         if flight["queued"] is me:
             flight["queued"] = None
@@ -84,14 +92,14 @@ def _git_status_task(path, key, flight, after=None):
 @router.get("/api/git/status")
 async def git_status_route(path: str):
     # Check every caller before joining; filesystem mutations are not cacheable by git stamps.
-    root = str(Path(_git_path(path)).resolve())
+    root = _git_path(path)  # _fs_path already resolves each caller's path.
     key = (asyncio.get_running_loop(), root)
     flight = _git_status_flights.get(key)
     if flight is None:
-        flight = _git_status_flights[key] = {"running": None, "queued": None, "reading": None}
+        flight = _git_status_flights[key] = {"running": None, "queued": None, "started": None}
         task = flight["running"] = _git_status_task(root, key, flight)
-    elif flight["reading"] is not flight["running"]:
-        task = flight["running"]  # created this tick, not reading yet
+    elif flight["started"] is None or not flight["started"].is_set():
+        task = flight["running"]
     else:
         # The running probe may have read before this caller's change: share the next one.
         task = flight["queued"]

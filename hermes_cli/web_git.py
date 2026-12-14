@@ -189,13 +189,28 @@ def _branch_base(cwd: str) -> str | None:
     return next((b for b in (_git_line(cwd, ["merge-base", "HEAD", ref]) for ref in candidates) if b), None)
 
 
-def _default_branch_name(cwd: str) -> str | None:
+def _default_branch_name(cwd: str, *, on_committed_main: bool = False) -> str | None:
     """The repo's trunk name ("main"/"master"/…), preferring origin/HEAD."""
     head = _origin_head_abbrev(cwd)
     if head and head != "origin/HEAD":
         return head.split("/", 1)[-1]
-    for ref in ("refs/heads/main", "refs/heads/master",
-                "refs/remotes/origin/main", "refs/remotes/origin/master"):
+    # Porcelain already proved the highest-priority local ref. An unborn
+    # checkout names its intended branch too, but that ref doesn't exist yet.
+    if on_committed_main:
+        return "main"
+    refs = ("refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master")
+    # Each separate Git read walks the workspace index for submodules. Ask
+    # once, in Git, preserving the original priority even for packed refs.
+    # Include odd aliases rev-parse can resolve (a tag named refs/heads/main)
+    # and case variants on case-insensitive filesystems. Defer those to Git.
+    aliases = ("refs/refs", "refs/tags/refs", "refs/heads/refs", "refs/remotes/refs")
+    code, output, err = _git(cwd, ["for-each-ref", "--format=%(refname)", "--ignore-case",
+                                   f"--count={len(refs) + 1}", *refs, *aliases])
+    names = set(output.splitlines())
+    if code == 0 and not err and names.issubset(refs):
+        return next((ref.split("/")[-1] for ref in refs if ref in names), None)
+    # Warnings, errors and prefix matches like main/topic merit exact checks.
+    for ref in refs:
         if _ref_exists(cwd, ref):
             return ref.split("/")[-1]
     return None
@@ -253,9 +268,12 @@ def repo_status(cwd: str) -> dict | None:
 
     branch: str | None = None
     detached = False
+    committed = False
     ahead = behind = 0
     for rec in raw.split("\0"):
-        if rec.startswith("# branch.head "):
+        if rec.startswith("# branch.oid "):
+            committed = rec != "# branch.oid (initial)"
+        elif rec.startswith("# branch.head "):
             head = rec[len("# branch.head ") :]
             detached = head == "(detached)"
             branch = None if detached else head
@@ -273,7 +291,8 @@ def repo_status(cwd: str) -> dict | None:
     added = sum(a for a, _ in counts)
     added += sum(_untracked_insertions(cwd, f["path"]) for f in files[:_UNTRACKED_SCAN_CAP] if f["untracked"])
     return {
-        "branch": branch, "defaultBranch": _default_branch_name(cwd), "detached": detached,
+        "branch": branch, "defaultBranch": _default_branch_name(cwd, on_committed_main=committed and branch == "main"),
+        "detached": detached,
         "ahead": ahead, "behind": behind,
         **{flag: sum(f[flag] for f in files) for flag in ("staged", "unstaged", "untracked", "conflicted")},
         "changed": len(files), "added": added, "removed": sum(r for _, r in counts), "files": files[:200],

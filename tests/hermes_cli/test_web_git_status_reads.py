@@ -31,6 +31,67 @@ def test_status_still_counts_tracked_and_untracked_changes(repo):
     assert (staged['staged'], staged['added']) == (1, 3)
 
 
+def test_status_resolves_trunk_with_bounded_git_reads_and_no_cache(repo, monkeypatch):
+    _git(repo, 'branch', '-m', 'topic')
+    calls = []
+    run = web_git._run
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(web_git, '_run', counted)
+
+    def check(trunk, budget):
+        calls.clear()
+        result = web_git.repo_status(str(repo))
+        assert result['defaultBranch'] == trunk
+        assert (result['changed'], result['added'], result['removed']) == (2, 3, 0)
+        # Status + tracked numstat, then at most one origin and one fallback read.
+        assert len(calls) <= budget
+
+    check(None, 4)
+    _git(repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    check('main', 4)
+    _git(repo, 'branch', 'master')
+    check('master', 4)
+    _git(repo, 'branch', '-m', 'main')
+    check('main', 3)
+    _git(repo, 'update-ref', 'refs/remotes/origin/release/edge', 'HEAD')
+    _git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/release/edge')
+    check('release/edge', 3)
+
+
+def test_status_does_not_advertise_an_unborn_main_as_an_existing_trunk(tmp_path):
+    _git(tmp_path, 'init', '-q', '-b', 'main')
+    status = web_git.repo_status(str(tmp_path))
+    assert status['branch'] == 'main'
+    assert status['defaultBranch'] is None
+
+
+@pytest.mark.parametrize(('code', 'warning'), [(0, 'partial result'), (1, '')])
+def test_trunk_fallback_retries_individually_on_incomplete_listing(repo, monkeypatch, code, warning):
+    _git(repo, 'branch', '-m', 'topic')
+    _git(repo, 'branch', 'master')
+    run = web_git._git
+
+    def partial(path, args, **kwargs):
+        if args[0] == 'for-each-ref':
+            return code, 'refs/remotes/origin/main\n', warning
+        return run(path, args, **kwargs)
+
+    monkeypatch.setattr(web_git, '_git', partial)
+    assert web_git.repo_status(str(repo))['defaultBranch'] == 'master'
+
+
+@pytest.mark.parametrize('ref', ['refs/heads/Main', 'refs/heads/main/topic', 'refs/tags/refs/heads/main'])
+def test_status_unusual_refs_agree_with_the_hosts_exact_git_lookup(repo, ref):
+    _git(repo, 'branch', '-m', 'topic')
+    _git(repo, 'update-ref', ref, 'HEAD')
+    expected = 'main' if web_git._ref_exists(str(repo), 'refs/heads/main') else None
+    assert web_git.repo_status(str(repo))['defaultBranch'] == expected
+
+
 @pytest.mark.parametrize('linked_worktree', [False, True])
 def test_route_reads_mutations_immediately_after_completed_flight(repo, monkeypatch, linked_worktree):
     import asyncio
@@ -170,3 +231,83 @@ async def test_abandoned_failed_flight_is_observed_and_next_request_retries(repo
     finally:
         release.set()
         loop.set_exception_handler(previous)
+
+
+@pytest.mark.asyncio
+async def test_queued_git_status_shares_a_worker_until_it_starts_reading(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from hermes_cli.web_routers import git as router
+
+    loop = asyncio.get_running_loop()
+    release, scheduled = threading.Event(), asyncio.Event()
+    submit = loop.run_in_executor
+    calls = []
+    marker = tmp_path / 'marker'
+    marker.write_text('before')
+    (tmp_path / 'dir').mkdir()
+
+    def read(path):
+        calls.append(path)
+        return {'files': [marker.read_text()]}
+
+    monkeypatch.setattr(web_git, 'repo_status', read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(release.wait, 10)
+
+        def queued(executor, function, *args):
+            future = submit(pool, function, *args)
+            scheduled.set()
+            return future
+
+        monkeypatch.setattr(loop, 'run_in_executor', queued)
+        first = asyncio.create_task(router.git_status_route(str(tmp_path)))
+        try:
+            await asyncio.wait_for(scheduled.wait(), timeout=5)
+            marker.write_text('after')
+            second = asyncio.create_task(router.git_status_route(str(tmp_path / 'dir' / '..')))
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        a, b = await asyncio.gather(first, second)
+    assert a == b == {'files': ['after']}
+    a['files'].clear()
+    assert b['files'] == ['after']
+    assert len(calls) == 1
+    assert router._git_status_flights == {}
+
+
+@pytest.mark.asyncio
+async def test_later_git_status_still_runs_after_a_started_probe_fails(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from fastapi import HTTPException
+    from hermes_cli.web_routers import git as router
+
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    calls = []
+
+    def read(path):
+        calls.append(path)
+        if len(calls) == 1:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(10)
+            raise RuntimeError('fixture read failed')
+        return {'changed': 1}
+
+    monkeypatch.setattr(web_git, 'repo_status', read)
+    first = asyncio.create_task(router.git_status_route(str(tmp_path)))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        second = asyncio.create_task(router.git_status_route(str(tmp_path)))
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(HTTPException) as failure:
+        await first
+    assert failure.value.status_code == 400
+    assert await second == {'changed': 1}
+    assert len(calls) == 2
+    assert router._git_status_flights == {}
