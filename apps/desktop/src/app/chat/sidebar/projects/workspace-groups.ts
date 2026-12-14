@@ -84,6 +84,9 @@ export interface SidebarProjectTree {
   // Every session id the backend assigned to this project — the authoritative
   // owner set the live overlay keys on (complete, unlike `previewSessions`).
   sessionIds?: string[]
+  // The all-profiles tree concatenates store-local ids. Each group names the
+  // next count entries in sessionIds, independent of the preview sort order.
+  sessionIdGroups?: { profile: string; projectId: string; count: number }[]
   /** True iff older sessions remain on the backend after the loaded page(s). */
   hasMore?: boolean
   /** Opaque cursor pointing after the last session of the latest loaded page. */
@@ -243,7 +246,8 @@ export function sortWorktreeGroups(groups: SidebarSessionGroup[]): SidebarSessio
  */
 export function mergeRepoWorktreeGroups(
   repo: Pick<SidebarWorkspaceTree, 'groups' | 'id' | 'path'>,
-  discoveredWorktrees?: HermesGitWorktree[]
+  discoveredWorktrees?: HermesGitWorktree[],
+  ownerKey: SessionOwnerKey = ONE_OWNER
 ): SidebarSessionGroup[] {
   // Branch-primary labels: a linked worktree's identity in every git UI (VS
   // Code, JetBrains, lazygit, …) is its CHECKED-OUT BRANCH, not the directory it
@@ -306,7 +310,8 @@ export function mergeRepoWorktreeGroups(
     const byId = new Map<string, SessionInfo>()
 
     for (const session of sessions) {
-      byId.set(session.id, byId.get(session.id) ?? session)
+      const key = `${ownerKey(session)}\0${session.id}`
+      byId.set(key, byId.get(key) ?? session)
     }
 
     return [...byId.values()]
@@ -467,7 +472,7 @@ export function liveSessionProjectId(
   explicitProjects: ProjectInfo[],
   owners: ReadonlyMap<string, string> = NO_OWNERS
 ): null | string {
-  const owner = owners.get(session.id)
+  const owner = projectForId(owners, session, session.id)
 
   if (owner && owner !== NO_PROJECT_ID) {
     return owner
@@ -596,21 +601,46 @@ export function sessionProjectColor(
  */
 export function projectOwnerBySessionId(projects: SidebarProjectTree[]): ReadonlyMap<string, string> {
   const owners = new Map<string, string>()
+  // A legacy id can stand in for an unstamped row only if one project claims it.
+  const ambiguous = new Set<string>()
+  const claimLegacy = (id: string, projectId: string) => {
+    const previous = owners.get(id)
+    if (previous !== undefined && previous !== projectId) {
+      ambiguous.add(id)
+    }
+    owners.set(id, projectId)
+  }
 
   for (const project of projects) {
-    const ids = [
-      ...(project.sessionIds ?? []),
-      // Older backends only carry the rows themselves.
-      ...(project.previewSessions ?? []).map(session => session.id),
-      ...(project.shelfSessions ?? []).map(session => session.id),
-      ...project.repos.flatMap(repo => repo.groups.flatMap(group => group.sessions.map(session => session.id)))
-    ]
-
-    for (const id of ids) {
-      owners.set(id, project.id)
+    const ids = project.sessionIds ?? []
+    let offset = 0
+    for (const group of project.sessionIdGroups ?? []) {
+      const end = Math.min(offset + group.count, ids.length)
+      for (; offset < end; offset++) {
+        owners.set(profileSessionKey(group.profile, ids[offset]), project.id)
+      }
+    }
+    if (!project.sessionIdGroups) {
+      for (const id of ids) {
+        claimLegacy(id, project.id)
+      }
+    }
+    // Older backends can omit ids, and a shelf may include rows outside the page.
+    for (const row of [
+      ...(project.previewSessions ?? []),
+      ...(project.shelfSessions ?? []),
+      ...project.repos.flatMap(repo => repo.groups.flatMap(group => group.sessions))
+    ]) {
+      if (!project.sessionIdGroups) {
+        claimLegacy(row.id, project.id)
+      }
+      owners.set(profileSessionKey(row.profile, row.id, row.connection_id), project.id)
     }
   }
 
+  for (const id of ambiguous) {
+    owners.delete(id)
+  }
   return owners
 }
 
@@ -647,10 +677,20 @@ function sameConversationAs(session: SessionInfo, ownerKey?: SessionOwnerKey): (
   return row => conversationIds(row, ownerKey).some(id => ids.has(id))
 }
 
+const profileSessionKey = (profile: string | undefined, id: string, connection?: null | string) =>
+  `${connection || ''}\0${profile || 'default'}\0${id}`
+
+function projectForId(owners: ReadonlyMap<string, string>, session: SessionInfo, id: string) {
+  // Foreign gateway rows arrive with a connection. The window gateway's
+  // unhydrated ids are profile-scoped. Old single-profile trees use bare ids.
+  const exact = session.connection_id && owners.get(profileSessionKey(session.profile, id, session.connection_id))
+  return exact || owners.get(profileSessionKey(session.profile, id)) || owners.get(id)
+}
+
 /** The snapshot's owner for a live row, found by any id its conversation has had. */
 function ownerOf(owners: ReadonlyMap<string, string>, session: SessionInfo): string | undefined {
   for (const id of lineageIds(session)) {
-    const owner = owners.get(id)
+    const owner = projectForId(owners, session, id)
 
     if (owner) {
       return owner
@@ -845,7 +885,12 @@ export function overlayRepoLanes(
   repo: SidebarWorkspaceTree,
   live: SessionInfo[],
   removed: ReadonlySet<string> = NO_REMOVED,
-  options: { hasMore?: boolean; knownSnapshotIds?: ReadonlySet<string>; pageTail?: ProjectPageTail | null } = {}
+  options: {
+    hasMore?: boolean
+    knownSnapshotIds?: ReadonlySet<string>
+    ownerKey?: SessionOwnerKey
+    pageTail?: ProjectPageTail | null
+  } = {}
 ): SidebarWorkspaceTree {
   const repoRootKey = pathKey(repo.path)
   let changed = false
@@ -877,7 +922,7 @@ export function overlayRepoLanes(
       continue
     }
 
-    const isSame = sameConversationAs(session)
+    const isSame = sameConversationAs(session, options.ownerKey)
 
     if (isBehindPagedTail(session, options.hasMore, pageTail, lanes, isSame)) {
       continue
@@ -955,7 +1000,7 @@ export function overlayRepoLanes(
 
     unloaded = nextUnloadedCount(existedInRepo, unloaded, session, pageTail, options.knownSnapshotIds)
 
-    lane.sessions = upsertSession(lane.sessions, session)
+    lane.sessions = upsertSession(lane.sessions, session, options.ownerKey)
     changed = true
   }
 
@@ -1197,6 +1242,7 @@ export function overlayLiveLanes(
     const next = overlayRepoLanes(repo, projectLive, removed, {
       hasMore: project.hasMore,
       knownSnapshotIds,
+      ownerKey,
       pageTail
     })
 

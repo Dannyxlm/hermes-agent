@@ -10,6 +10,7 @@ import { $changeEventsAvailable, notifyProjectsChanged, notifySessionsChanged, r
 import {
   $activeSessionId,
   $selectedStoredSessionId,
+  $sessionsLoading,
   _resetSessionOwnerHintsForTests,
   setBusy,
   setCronSessions,
@@ -26,6 +27,7 @@ import {
   publishSessionState,
   SESSION_WATCHDOG_TIMEOUT_MS
 } from '@/store/session-states'
+import { $sidebarLoading } from '@/store/sidebar-loading'
 import {
   clearTranscriptTailPaging,
   recordTranscriptBackfillPage,
@@ -33,6 +35,7 @@ import {
   rewindTranscriptTail,
   transcriptTailState
 } from '@/store/transcript-tail'
+import { deferred } from '@/test/deferred'
 import { makeSessionInfo } from '@/test/session-info'
 
 import {
@@ -720,25 +723,36 @@ describe('active transcript refresh', () => {
   })
 
   it('only defers an external tick while busy, then refreshes once after idle', async () => {
+    vi.useFakeTimers()
     $changeEventsAvailable.set(true)
+    $activeSessionId.set(ACTIVE_RUNTIME_ID)
+    $selectedStoredSessionId.set(ACTIVE_STORED_ID)
     const refresh = vi.fn(async () => undefined)
 
     renderSync(refresh)
+    await act(async () => Promise.resolve())
     refresh.mockClear() // drop the connect-time pull; this test is about busy transitions
 
     act(() => setBusy(true))
-    act(() => setBusy(false))
+    await act(async () => {
+      setBusy(false)
+    })
     expect(refresh).not.toHaveBeenCalled()
     act(() => setBusy(true))
 
-    act(() => {
-      notifySessionsChanged()
-      notifySessionsChanged()
-    })
+    // A second notice would schedule the list's 10 s fallback and mask a
+    // missed idle transition. The first one alone must drain on the next turn.
+    act(() => notifySessionsChanged())
     expect(refresh).not.toHaveBeenCalled()
 
-    act(() => setBusy(false))
-    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1))
+    await act(async () => {
+      setBusy(false)
+    })
+    expect(refresh).toHaveBeenCalledTimes(1)
+    await act(async () => {
+      vi.advanceTimersByTime(10_000)
+    })
+    expect(refresh).toHaveBeenCalledTimes(1)
   })
 
   it('pulls the open transcript once per (re)connect, not on session switches (#94779)', () => {
@@ -1318,6 +1332,17 @@ describe('typing-aware sessions.changed deferral', () => {
       })
     })
   }
+
+  it('protects the silent connect refresh without bringing back a loading skeleton', async () => {
+    const read = deferred()
+    $sessionsLoading.set(false)
+    const view = renderTypingSync(() => read.promise)
+    expect($sessionsLoading.get()).toBe(false)
+    expect($sidebarLoading.get()).toBe(true)
+    await act(async () => { read.resolve() })
+    expect($sidebarLoading.get()).toBe(false)
+    view.unmount()
+  })
 
   const typeKey = (): void => {
     window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'a' }))

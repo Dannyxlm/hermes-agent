@@ -14,11 +14,11 @@ import weakref
 from pathlib import Path
 from typing import Any, Literal, ParamSpec
 
-from fastapi.encoders import jsonable_encoder
-from starlette.responses import JSONResponse, Response
+from starlette.responses import Response
 
 from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+from hermes_cli.web_routers._common import session_json_response
 from hermes_constants import get_hermes_home_override
 from persistence_assembly import profile_scope, storage_health, store_location
 
@@ -261,12 +261,30 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
         cache = _ResponseBytesCache()
 
         def _build_and_store(arg_key: _Arguments, arguments: Mapping[str, Any],
-                             args: tuple, kwargs: dict) -> Any:
+                             args: tuple, kwargs: dict, *, revalidate: bool = False) -> Any:
             arrived = time.monotonic()
-            with cache.refresh_lock(arg_key):
+
+            def lookup():
                 dependencies = _dependencies(arguments, listing)
                 cached, is_stale = cache.get(dependencies, waiting_since=arrived)
-                if cached is not None and not is_stale:
+                if cached is not None and is_stale:
+                    if revalidate:
+                        return dependencies, None
+                    _schedule_revalidate(arg_key, dependencies, arguments, args, kwargs)
+                return dependencies, cached
+
+            # Resolve owners once before a build and once when publishing.
+            # Readers may still use a hit while the background refresh runs.
+            gate = cache.refresh_lock(arg_key)
+            if not gate.acquire(blocking=False):
+                if not revalidate:
+                    _, cached = lookup()
+                    if cached is not None:
+                        return cached
+                gate.acquire()
+            try:
+                dependencies, cached = lookup()
+                if cached is not None:
                     return cached
                 started = time.time()
                 # A separate read of the roster or policy can fail briefly, then
@@ -276,7 +294,7 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                 result = func(*args, **call_kwargs)
                 if not isinstance(result, dict):
                     return result
-                response = JSONResponse(jsonable_encoder(result))
+                response = session_json_response(result)
                 if result.get("errors") or result.get("storage") or result.get("profiles_failed"):
                     return response
                 if dependencies == _dependencies(arguments, listing):
@@ -289,6 +307,8 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                         bytes(response.body), response.status_code, tuple(response.raw_headers),
                         started, fresh_until, stale_until, time.monotonic()))
                 return response
+            finally:
+                gate.release()
 
         def _schedule_revalidate(arg_key: _Arguments, dependencies: ListingSnapshot,
                                  arguments: Mapping[str, Any], args: tuple, kwargs: dict) -> None:
@@ -299,7 +319,7 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
 
             def _bg() -> None:
                 try:
-                    _build_and_store(arg_key, arguments, args, kwargs)
+                    _build_and_store(arg_key, arguments, args, kwargs, revalidate=True)
                 except Exception:
                     pass
                 finally:
@@ -325,12 +345,6 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
             ):
                 return func(*args, **kwargs)
             arg_key = tuple(arguments.items())
-            dependencies = _dependencies(arguments, listing)
-            cached, is_stale = cache.get(dependencies)
-            if cached is not None:
-                if is_stale:
-                    _schedule_revalidate(arg_key, dependencies, arguments, args, kwargs)
-                return cached
             return _build_and_store(arg_key, arguments, args, kwargs)
 
         return wrapped

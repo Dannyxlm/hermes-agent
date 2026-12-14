@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { deleteProfile, getProfileSoul, updateProfileSoul } from '@/hermes'
 import { en } from '@/i18n/en'
 import { retireLocalProfileGateways } from '@/store/gateway'
-import { refreshProfiles, selectProfile, setActiveProfile } from '@/store/profile'
+import { invalidateProfileListFetches, refreshProfiles, selectProfile, setActiveProfile } from '@/store/profile'
 import { $shellChoice } from '@/store/shell-variant'
 import type { ProfileInfo, UnfinishedProfileDelete } from '@/types/hermes'
 
@@ -77,6 +77,8 @@ vi.mock('@/store/profile', () => ({
   $showAllProfiles,
   $unfinishedProfileDeletes,
   normalizeProfileKey: (name: null | string | undefined) => (name ?? '').trim() || 'default',
+  invalidateProfileListFetches: vi.fn(),
+  profileDeleteSource: () => 'local',
   profileLabel: (profile: { display_name?: string; name: string }) =>
     (profile.display_name ?? '').trim() || profile.name,
   refreshProfiles: vi.fn(async () => [] as ProfileInfo[]),
@@ -228,6 +230,7 @@ describe('ProfilesView', () => {
 
     deleteProfileMock.mockClear()
     retireLocalProfileGatewaysMock.mockClear()
+    vi.mocked(invalidateProfileListFetches).mockClear()
     vi.mocked(refreshProfiles).mockResolvedValue([makeProfile('default', true), makeProfile(NAMED_PROFILE)])
     activeGateway.set(NAMED_PROFILE)
 
@@ -240,6 +243,7 @@ describe('ProfilesView', () => {
       deleteProfileMock.mock.invocationCallOrder[0]
     )
     await waitFor(() => expect(selectProfile).toHaveBeenCalledWith('default'))
+    expect(invalidateProfileListFetches).toHaveBeenCalledTimes(1)
     expect(setActiveProfile).toHaveBeenCalledWith('default')
   })
 

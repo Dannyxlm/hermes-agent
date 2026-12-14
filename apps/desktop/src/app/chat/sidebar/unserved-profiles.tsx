@@ -1,10 +1,10 @@
-import { type ComponentProps, useEffect, useState } from 'react'
+import { type ComponentProps, useEffect, useMemo, useState } from 'react'
 
 import { ProfileGlyph } from '@/components/ui/profile-glyph'
 import { useI18n } from '@/i18n'
 import { hostHas } from '@/lib/host-capabilities'
 import { cn } from '@/lib/utils'
-import { normalizeProfileKey } from '@/store/profile'
+import { normalizeProfileKey, profileListRead } from '@/store/profile'
 import type { ProfileInfo } from '@/types/hermes'
 
 const NONE: ReadonlySet<string> = new Set()
@@ -17,23 +17,38 @@ const NONE: ReadonlySet<string> = new Set()
  * one-gateway Webapp must not join. Native Desktop reads nothing: its rosters never carry the flag.
  */
 export function useUnservedProfiles(profiles: readonly ProfileInfo[]): ReadonlySet<string> {
-  const [unserved, setUnserved] = useState(NONE)
+  const bridge = hostHas('servedProfileRoster') ? window.hermesDesktop : undefined
+  const inspect = bridge?.getUnservedProfiles
+  const roster = bridge?.getAgentRoster
+  const list = useMemo(() => (inspect ? profileListRead(profiles) : null), [inspect, profiles])
+  const [marks, setMarks] = useState<{ owner?: string; names: ReadonlySet<string> }>({ names: NONE })
 
   useEffect(() => {
-    const roster = hostHas('servedProfileRoster') ? window.hermesDesktop?.getAgentRoster : undefined
-
-    if (!roster || !profiles.length) {
+    if (!profiles.length || (!inspect && !roster)) {
       return
     }
 
     let live = true
+    const read = async () => {
+      if (inspect && list) {
+        return inspect(list.connectionId, list.current)
+      }
+
+      // Older browser bridges only expose the full roster.
+      if (roster) {
+        const { agents, primaryConnectionId } = await roster()
+
+        return agents
+          .filter(agent => agent.connectionId === primaryConnectionId && agent.reachable === false)
+          .map(agent => agent.profile)
+      }
+    }
 
     // A failed read keeps the last marks, as the bridge keeps its last served set.
-    void roster()
-      .then(({ agents, primaryConnectionId }) => {
-        if (live) {
-          const own = agents.filter(agent => agent.connectionId === primaryConnectionId)
-          setUnserved(new Set(own.filter(agent => agent.reachable === false).map(agent => normalizeProfileKey(agent.profile))))
+    void read()
+      .then(names => {
+        if (live && names && (!list || list.active())) {
+          setMarks({ owner: list?.connectionId, names: new Set(names.map(normalizeProfileKey)) })
         }
       })
       .catch(() => undefined)
@@ -41,9 +56,9 @@ export function useUnservedProfiles(profiles: readonly ProfileInfo[]): ReadonlyS
     return () => {
       live = false
     }
-  }, [profiles])
+  }, [profiles, list, inspect, roster])
 
-  return unserved
+  return marks.owner === list?.connectionId ? marks.names : NONE
 }
 
 /** A profile menu row's mark, greyed when the row's profile is not served here. Both pickers' rows

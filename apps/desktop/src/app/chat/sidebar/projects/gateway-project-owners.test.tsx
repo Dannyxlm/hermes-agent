@@ -62,15 +62,24 @@ const localApp: SidebarProjectTree = {
 
 afterEach(cleanup)
 
-function renderEntered(project: SidebarProjectTree, tree: SidebarProjectTree[], live: SessionInfo[]) {
+function renderEntered(
+  project: SidebarProjectTree,
+  tree: SidebarProjectTree[],
+  live: SessionInfo[],
+  discovered = false
+) {
   const liveSessions = enteredProjectLiveRows(project, live, owners)
+  const main = { branch: 'main', detached: false, isMain: true, locked: false, path: '/code/app' }
 
   render(
     <SidebarProvider>
       <EnteredProjectContent
         liveSessions={liveSessions}
         project={overlayLiveLanes(project, liveSessions, new Set(), projectOwnerBySessionId(tree), ownerKey)}
-        renderRows={sessions => sessions.map(session => <span key={session.id}>{session.title}</span>)}
+        renderRows={sessions =>
+          sessions.map(session => <span key={ownerKey(session) + session.id}>{session.title}</span>)
+        }
+        repoWorktrees={discovered ? { [main.path]: [main] } : undefined}
       />
     </SidebarProvider>
   )
@@ -113,6 +122,28 @@ describe('projects another gateway owns', () => {
     renderEntered(localApp, tree, [localChat, studioChat])
     expect(screen.getByText('LOCAL')).toBeTruthy()
     expect(screen.queryByText('REMOTE')).toBeNull()
+  })
+
+  it.each([false, true])('keeps both profiles sharing an id and cwd in a merged repo (git probe=%s)', discovered => {
+    const worker = { ...localChat, profile: 'worker', title: 'WORKER' }
+    const shared = {
+      ...localApp,
+      sessionCount: 2,
+      sessionIds: [localChat.id, worker.id],
+      sessionIdGroups: [
+        { profile: 'default', projectId: localApp.id, count: 1 },
+        { profile: 'worker', projectId: 'worker-app', count: 1 }
+      ],
+      repos: localApp.repos.map(repo => ({ ...repo, sessionCount: 2 }))
+    }
+    const live = [localChat, worker]
+    const content = overlayLiveLanes(shared, live, new Set(), projectOwnerBySessionId([shared]), ownerKey)
+    expect(content.repos[0].groups[0].sessions).toHaveLength(2)
+    expect(content.sessionCount).toBe(2)
+
+    renderEntered(shared, [shared], live, discovered)
+    expect(screen.getByText('LOCAL')).toBeTruthy()
+    expect(screen.getByText('WORKER')).toBeTruthy()
   })
 
   it('keep a folder-less chat sharing a durable id with a local one as its own Home row', () => {

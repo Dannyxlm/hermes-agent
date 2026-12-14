@@ -70,6 +70,7 @@ import {
   setSessionStalled
 } from '@/store/session-states'
 import { noteLiveSessionSource } from '@/store/session-unread'
+import { beginSidebarRefresh } from '@/store/sidebar-loading'
 import {
   clearActiveSessionTodos,
   clearSessionTodos,
@@ -1316,7 +1317,8 @@ export function useBackgroundSync({
 
     void refreshCurrentModel()
     void refreshActiveProfile()
-    void refreshSessions()
+    const finish = beginSidebarRefresh()
+    void Promise.resolve(refreshSessions()).then(finish, finish)
 
     // A RELATIVE workspace cwd (config `terminal.cwd: .`) renders as "." in the
     // file tree header — resolve it to the backend's absolute path once.
@@ -1333,6 +1335,8 @@ export function useBackgroundSync({
         })
         .catch(() => undefined)
     }
+
+    return finish
   }, [activeConnectionId, activeGatewayProfile, gatewayState, refreshCurrentModel, refreshSessions, requestGateway])
 
   // Reconnect backstop (#94779): turns that finished while the socket was

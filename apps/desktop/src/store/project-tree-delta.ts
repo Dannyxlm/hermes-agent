@@ -31,12 +31,19 @@ function rowCostUsd(row: Pick<SessionInfo, 'actual_cost_usd' | 'estimated_cost_u
   return actual || finiteNum(row.estimated_cost_usd)
 }
 
+// Either row can be newer after compression. A delete may carry only the id.
+function matchesProjectRow(row: SessionInfo, target: SessionInfo | string): boolean {
+  return typeof target === 'string'
+    ? sessionMatchesStoredId(row, target)
+    : sessionMatchesStoredId(row, target.id) || sessionMatchesStoredId(target, row.id)
+}
+
 function findCachedProjectRow(
   project: SidebarProjectTree,
   owner: { connectionId: null | string; profile: string },
-  sessionId: string
+  target: SessionInfo | string
 ): SessionInfo | undefined {
-  const matches = (row: SessionInfo) => sessionMatchesStoredId(row, sessionId) && rowMatchesOwner(row, owner)
+  const matches = (row: SessionInfo) => matchesProjectRow(row, target) && rowMatchesOwner(row, owner)
   const fromPreview = project.previewSessions?.find(matches)
 
   if (fromPreview) {
@@ -118,21 +125,47 @@ function rowMatchesOwner(row: SessionInfo, owner: { connectionId: null | string;
   )
 }
 
-function projectNodeMatchesOwner(
+interface ProjectSessionScope {
+  start: number
+  end: number
+  projectId: string
+  groupIndex?: number
+}
+
+function projectSessionScope(
   project: SidebarProjectTree,
   owner: { connectionId: null | string; profile: string }
-): boolean {
+): ProjectSessionScope | undefined {
   if (project.connectionId && !changeNoticeConnectionMatches(project.connectionId, owner.connectionId)) {
-    return false
+    return undefined
   }
 
-  if (project.profile) {
-    return normalizeChangeProfile(project.profile) === normalizeChangeProfile(owner.profile)
+  // The newest preview may belong to a sibling. Match the source project id
+  // as well as the source profile, even when an explicit project won the merge.
+  if (project.sessionIdGroups) {
+    let start = 0
+    for (const [groupIndex, group] of project.sessionIdGroups.entries()) {
+      const end = start + group.count
+      if (normalizeChangeProfile(group.profile) === normalizeChangeProfile(owner.profile)) {
+        return { start, end, projectId: group.projectId, groupIndex }
+      }
+      start = end
+    }
+    return undefined
   }
 
   const sampleRow = project.previewSessions?.[0] ?? project.repos[0]?.groups[0]?.sessions[0]
+  const matches = project.profile
+    ? normalizeChangeProfile(project.profile) === normalizeChangeProfile(owner.profile)
+    : !sampleRow || rowMatchesOwner(sampleRow, owner)
 
-  return sampleRow ? rowMatchesOwner(sampleRow, owner) : true
+  return matches ? { start: 0, end: project.sessionIds?.length ?? 0, projectId: project.id } : undefined
+}
+
+function resizedGroups(project: SidebarProjectTree, scope: ProjectSessionScope, delta: number) {
+  return project.sessionIdGroups?.map((group, index) =>
+    index === scope.groupIndex ? { ...group, count: group.count + delta } : group
+  )
 }
 
 function mergePatchedRow(existing: SessionInfo, updated: SessionInfo): SessionInfo {
@@ -153,7 +186,7 @@ function upsertProjectPreviewRow(
 ): SessionInfo[] | undefined {
   const prev = project.previewSessions
   const existingIndex = prev
-    ? prev.findIndex(row => sessionMatchesStoredId(row, updated.id) && rowMatchesOwner(row, owner))
+    ? prev.findIndex(row => matchesProjectRow(row, updated) && rowMatchesOwner(row, owner))
     : -1
 
   if (existingIndex < 0 && !claimedByProject) {
@@ -233,7 +266,7 @@ function patchSessionList(
 
   let matched = false
   const out = list.map(row => {
-    if (!sessionMatchesStoredId(row, updated.id) || !rowMatchesOwner(row, owner)) {
+    if (!matchesProjectRow(row, updated) || !rowMatchesOwner(row, owner)) {
       return row
     }
 
@@ -245,35 +278,44 @@ function patchSessionList(
   return { changed: matched, list: matched ? out : list, matched }
 }
 
-function projectNodeClaim(
-  project: SidebarProjectTree,
-  ownerMatches: boolean,
-  updated: SessionInfo
-): { claimed: boolean; explicitClaim: boolean } {
-  if (!ownerMatches) {
-    return { claimed: false, explicitClaim: false }
+function storedProjectIndex(ids: string[], scope: ProjectSessionScope, sessionId: string, row?: SessionInfo) {
+  const exact = ids.indexOf(sessionId, scope.start)
+  if (exact >= 0 && exact < scope.end) {
+    return exact
+  }
+  if (row?._lineage_root_id || row?._lineage_ids?.length) {
+    for (let i = scope.start; i < scope.end && i < ids.length; i++) {
+      if (sessionMatchesStoredId(row, ids[i])) {
+        return i
+      }
+    }
   }
 
-  const explicitClaim = Boolean(updated.project_id && project.id === updated.project_id)
-  const sessionIdsClaim = Boolean(project.sessionIds?.some(id => sessionMatchesStoredId(updated, id)))
-
-  return { claimed: explicitClaim || sessionIdsClaim, explicitClaim }
+  return -1
 }
 
-function nextProjectSessionIds(
+function projectNodeClaim(
   project: SidebarProjectTree,
-  updated: SessionInfo,
-  explicitClaim: boolean
-): string[] | undefined {
-  if (!explicitClaim || !Array.isArray(project.sessionIds)) {
-    return project.sessionIds
+  scope: ProjectSessionScope | undefined,
+  updated: SessionInfo
+): { claimed: boolean; nextSessionIds: string[] | undefined } {
+  const ids = project.sessionIds
+  if (!scope) {
+    return { claimed: false, nextSessionIds: ids }
   }
 
-  if (project.sessionIds.some(id => sessionMatchesStoredId(updated, id))) {
-    return project.sessionIds
+  const explicit = Boolean(updated.project_id && scope.projectId === updated.project_id)
+  if (!ids) {
+    return { claimed: explicit, nextSessionIds: ids }
+  }
+  if (storedProjectIndex(ids, scope, updated.id, updated) >= 0) {
+    return { claimed: true, nextSessionIds: ids }
+  }
+  if (!explicit) {
+    return { claimed: false, nextSessionIds: ids }
   }
 
-  return [...project.sessionIds, updated.id]
+  return { claimed: true, nextSessionIds: [...ids.slice(0, scope.end), updated.id, ...ids.slice(scope.end)] }
 }
 
 function buildPatchedProjectNode(
@@ -283,6 +325,7 @@ function buildPatchedProjectNode(
     previewSessions: SessionInfo[] | undefined
     repos: SidebarProjectTree['repos']
     sessionIds: string[] | undefined
+    scope: ProjectSessionScope | undefined
     shelfSessions: SessionInfo[] | undefined
     totals: { totalCostUsd?: number; totalTokens?: number }
   }
@@ -303,6 +346,11 @@ function buildPatchedProjectNode(
 
   if (fields.sessionIds) {
     next.sessionIds = fields.sessionIds
+    // A partial page may already count the newly observed id.
+    next.sessionCount = Math.max(project.sessionCount, fields.sessionIds.length)
+    if (fields.scope && project.sessionIdGroups && fields.sessionIds !== project.sessionIds) {
+      next.sessionIdGroups = resizedGroups(project, fields.scope, 1)
+    }
   }
 
   return next
@@ -314,16 +362,15 @@ function patchProjectTreeNode(
   updated: SessionInfo,
   bumpedLastActive: number
 ): { matched: boolean; needsRefresh: boolean; project: SidebarProjectTree; truncatedOwner: boolean } {
-  const ownerMatches = projectNodeMatchesOwner(project, owner)
-  const truncatedOwner = ownerMatches && isProjectNodeTruncated(project)
-  const { claimed, explicitClaim } = projectNodeClaim(project, ownerMatches, updated)
-  const previousRow = findCachedProjectRow(project, owner, updated.id)
+  const scope = projectSessionScope(project, owner)
+  const truncatedOwner = Boolean(scope) && isProjectNodeTruncated(project)
+  const { claimed, nextSessionIds } = projectNodeClaim(project, scope, updated)
+  const previousRow = findCachedProjectRow(project, owner, updated)
   const previewSessions = upsertProjectPreviewRow(project, owner, updated, claimed)
   const shelf = patchSessionList(project.shelfSessions, owner, updated)
   const mapped = mapProjectRepos(project.repos, list => patchSessionList(list, owner, updated).list ?? list)
   const previewChanged = previewSessions !== project.previewSessions
   const matched = claimed || previewChanged || shelf.matched || mapped.changed
-  const nextSessionIds = nextProjectSessionIds(project, updated, explicitClaim)
   const touched = previewChanged || shelf.changed || mapped.changed || claimed
   const needsRefresh = touched && !previousRow && hasFiniteTotals(project)
   const nextLastActive = bumpedLastActive && touched ? Math.max(project.lastActive ?? 0, bumpedLastActive) : project.lastActive
@@ -346,6 +393,7 @@ function patchProjectTreeNode(
       lastActive: nextLastActive,
       previewSessions,
       repos: mapped.repos,
+      scope,
       sessionIds: nextSessionIds,
       shelfSessions: shelf.list,
       totals
@@ -547,18 +595,27 @@ function stripSessionFromProjectRepos(
   return { changed: reposChanged, repos: reposChanged ? nextRepos : repos }
 }
 
-function filterProjectSessionIds(
+function removeStoredProjectId(
   project: SidebarProjectTree,
   owner: { connectionId: null | string; profile: string },
-  sessionId: string
-): { idsChanged: boolean; nextSessionIds: string[] | undefined } {
-  if (!project.sessionIds?.length || !projectNodeMatchesOwner(project, owner)) {
-    return { idsChanged: false, nextSessionIds: project.sessionIds }
+  sessionId: string,
+  previousRow: SessionInfo | undefined
+): Pick<SidebarProjectTree, 'sessionIds' | 'sessionIdGroups'> | undefined {
+  const scope = projectSessionScope(project, owner)
+  const ids = project.sessionIds
+  if (!scope || !ids) {
+    return undefined
   }
 
-  const nextSessionIds = project.sessionIds.filter(id => id !== sessionId)
+  const index = storedProjectIndex(ids, scope, sessionId, previousRow)
+  if (index < 0) {
+    return undefined
+  }
 
-  return { idsChanged: nextSessionIds.length !== project.sessionIds.length, nextSessionIds }
+  return {
+    sessionIds: [...ids.slice(0, index), ...ids.slice(index + 1)],
+    ...(project.sessionIdGroups ? { sessionIdGroups: resizedGroups(project, scope, -1) } : {})
+  }
 }
 
 function removeSessionFromProjectNode(
@@ -575,18 +632,18 @@ function removeSessionFromProjectNode(
     ? stripMatchingRows(project.shelfSessions, owner, sessionId, removedInProject)
     : project.shelfSessions
   const strippedRepos = stripSessionFromProjectRepos(project.repos, owner, sessionId, removedInProject)
-  const { idsChanged, nextSessionIds } = filterProjectSessionIds(project, owner, sessionId)
+  const membership = removeStoredProjectId(project, owner, sessionId, previousRow)
 
   if (
     previewSessions === project.previewSessions &&
     shelfSessions === project.shelfSessions &&
     !strippedRepos.changed &&
-    !idsChanged
+    !membership
   ) {
     return { ambiguous: false, project }
   }
 
-  const projectRemovedCount = removedInProject.size > 0 ? removedInProject.size : idsChanged ? 1 : 0
+  const projectRemovedCount = removedInProject.size || (membership ? 1 : 0)
   const nextProjectCount = Math.max(0, project.sessionCount - projectRemovedCount)
   let nextRepos = strippedRepos.repos
   let ambiguous = !previousRow && nextProjectCount > 0 && hasFiniteTotals(project)
@@ -606,7 +663,7 @@ function removeSessionFromProjectNode(
       ...totals,
       ...(previewSessions ? { previewSessions } : {}),
       ...(shelfSessions ? { shelfSessions } : {}),
-      ...(idsChanged && nextSessionIds ? { sessionIds: nextSessionIds } : {}),
+      ...membership,
       repos: nextRepos,
       sessionCount: nextProjectCount
     }

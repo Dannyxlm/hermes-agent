@@ -9,7 +9,9 @@ import { SidebarProvider } from '@/components/ui/sidebar'
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $projectTree } from '@/store/project-tree'
-import { $gatewayState } from '@/store/session'
+import { $gatewayState, $sessionsLoading } from '@/store/session'
+import { $sidebarLoading } from '@/store/sidebar-loading'
+import { deferred } from '@/test/deferred'
 
 const refreshProjectTree = vi.hoisted(() => vi.fn(async () => undefined))
 const scanAndRecordRepos = vi.hoisted(() => vi.fn(async () => undefined))
@@ -35,8 +37,9 @@ describe('PortalSidebar repo discovery warm-up', () => {
 
   beforeEach(() => {
     vi.useFakeTimers()
-    refreshProjectTree.mockClear()
+    refreshProjectTree.mockReset()
     scanAndRecordRepos.mockClear()
+    $sessionsLoading.set(false)
     $projectTree.set([])
     $activeGatewayProfile.set('default')
     $gatewayState.set('open')
@@ -50,8 +53,8 @@ describe('PortalSidebar repo discovery warm-up', () => {
     $gatewayState.set('closed')
   })
 
-  it('refreshes projects and triggers repo discovery on connect and profile switch', async () => {
-    render(
+  function mountSidebar() {
+    return render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <MemoryRouter>
           <StableNavigateProvider>
@@ -77,7 +80,54 @@ describe('PortalSidebar repo discovery warm-up', () => {
         </MemoryRouter>
       </QueryClientProvider>
     )
+  }
 
+  it('holds optional work across the delayed tree read, even with a warm session list', async () => {
+    const first = deferred()
+    const next = deferred()
+    refreshProjectTree.mockImplementationOnce(async () => { await first.promise })
+      .mockImplementationOnce(async () => { await next.promise })
+    const view = mountSidebar()
+    expect($sidebarLoading.get()).toBe(true)
+    expect($sessionsLoading.get()).toBe(false)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_199) })
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+    expect($sidebarLoading.get()).toBe(true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(refreshProjectTree).toHaveBeenCalledOnce()
+    await act(async () => { $activeGatewayProfile.set('other') })
+    await act(async () => { first.resolve() })
+    expect($sidebarLoading.get()).toBe(true)
+    expect(scanAndRecordRepos).not.toHaveBeenCalled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_200) })
+    await act(async () => { next.resolve() })
+    expect($sidebarLoading.get()).toBe(false)
+    expect(scanAndRecordRepos).toHaveBeenCalledOnce()
+    view.unmount()
+  })
+
+  it('clears a cancelled warm-up without starting a scan', async () => {
+    const view = mountSidebar()
+    expect($sidebarLoading.get()).toBe(true)
+    view.unmount()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500) })
+    expect($sidebarLoading.get()).toBe(false)
+    expect(refreshProjectTree).not.toHaveBeenCalled()
+  })
+
+  it('lets the background work continue after a rejected read without waiting for repo discovery', async () => {
+    const scan = deferred()
+    refreshProjectTree.mockRejectedValueOnce(new Error('offline'))
+    scanAndRecordRepos.mockImplementationOnce(async () => { await scan.promise })
+    mountSidebar()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_200) })
+    expect(scanAndRecordRepos).toHaveBeenCalledOnce()
+    expect($sidebarLoading.get()).toBe(false)
+    scan.resolve()
+  })
+
+  it('refreshes projects and triggers repo discovery on connect and profile switch', async () => {
+    mountSidebar()
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1_250)
     })

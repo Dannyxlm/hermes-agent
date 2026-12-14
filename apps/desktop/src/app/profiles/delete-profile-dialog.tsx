@@ -6,8 +6,15 @@ import { PathText } from '@/components/ui/path-text'
 import { deleteProfile } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
-import { activeGatewayConnectionId, retireLocalProfileGateways } from '@/store/gateway'
-import { $activeGatewayProfile, normalizeProfileKey, selectProfile, setActiveProfile } from '@/store/profile'
+import { retireLocalProfileGateways } from '@/store/gateway'
+import {
+  $activeGatewayProfile,
+  invalidateProfileListFetches,
+  normalizeProfileKey,
+  profileDeleteSource,
+  selectProfile,
+  setActiveProfile
+} from '@/store/profile'
 import { dropTilesForProfile } from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 
@@ -86,7 +93,7 @@ export function DeleteProfileDialog({
         // backend. Capture that before the delete; reset *after* the host's
         // onDeleted refresh so our reset is the last write — a refreshActiveProfile
         // racing the (still-dying) backend can't clobber the pill back to it.
-        const ambient = activeGatewayConnectionId() ?? 'local'
+        const ambient = profileDeleteSource()
         const route = owner ?? (scope == null ? undefined : scopedRoute(scope, profile.name, ambient))
         // An unscoped delete lands on this window's gateway: its local gateways retire only when that
         // gateway is this device's, never a same-named local profile's while a remote is active.
@@ -106,22 +113,26 @@ export function DeleteProfileDialog({
         // The profile is gone. Drop its persisted tiles now — a leftover
         // session/Bot tile restores on relaunch and dials the deleted
         // profile's backend, whose ensure_hermes_home() re-creates the
-        // directory the delete just removed (hermes-agent#94235). Only a
-        // route-less drop reaches id-less Bot tiles, `url:` buckets and
-        // target-matched tiles, so a delete with no owner stays route-less.
+        // directory the delete just removed (hermes-agent#94235). Preserve
+        // legacy alias cleanup while still on that gateway. After a switch,
+        // an unscoped drop would erase the new gateway's same-named tiles.
         if (route) {
           dropTilesForProfile(profile.name, route)
-        } else {
+        } else if (profileDeleteSource() === ambient) {
           dropTilesForProfile(profile.name)
+        } else {
+          dropTilesForProfile(profile.name, { connectionId: ambient, profile: profile.name })
         }
 
+        if ((route?.connectionId ?? ambient) === profileDeleteSource()) {
+          invalidateProfileListFetches()
+        }
         await onDeleted?.()
 
-        // An owner's window may have moved during the delete; only the window still on it resets.
+        // A window can move during either the delete or its refresh.
         const stillActive =
-          !owner ||
-          ((activeGatewayConnectionId() ?? 'local') === ambient &&
-            normalizeProfileKey($activeGatewayProfile.get()) === normalizeProfileKey(profile.name))
+          profileDeleteSource() === ambient &&
+          normalizeProfileKey($activeGatewayProfile.get()) === normalizeProfileKey(profile.name)
 
         if (wasActive && stillActive) {
           // Swap gateway/sidebar to default and set the pill now — the primary

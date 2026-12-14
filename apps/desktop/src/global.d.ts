@@ -87,7 +87,10 @@ declare global {
       }) => Promise<string>
       // Union agent roster across every registered connection.
       getAgentRoster?: () => Promise<DesktopAgentRoster>
-      // Browser-only. Resolve routes and the union roster against one installed list.
+      // The browser profile menu only needs the selected source's unserved names.
+      getUnservedProfiles?: (connectionId: string, current: CurrentProfileList) => Promise<string[] | undefined>
+      // Resolve routes and the union roster from one poll. Only the browser uses
+      // the renderer's current list as proof of installed profiles.
       getRosterInventory?: (
         profiles: string[],
         current: CurrentProfileList

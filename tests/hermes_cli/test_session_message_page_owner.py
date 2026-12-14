@@ -148,14 +148,14 @@ def test_message_page_encoded_on_reader_with_direct_call_parity(tmp_path, monkey
     {"content": "quoted text \"_sa in chat", "history": {"items": ["a", "b"]}},
 ])
 def test_transcript_worker_preserves_framework_wire_format(extension):
-    from hermes_cli.web_routers import sessions
+    from hermes_cli.web_routers import _common
     payload = {"messages": [extension]}
-    response = sessions._message_page_response(payload)
+    response = _common.session_json_response(payload)
     assert response.body == JSONResponse(jsonable_encoder(payload)).body
 
 
 def test_plain_transcript_has_only_one_json_traversal(monkeypatch):
-    from hermes_cli.web_routers import sessions
+    from hermes_cli.web_routers import _common
     payload = {"messages": [{"content": "λ", "id": i, "tool_calls": []} for i in range(120)]}
-    monkeypatch.setattr(sessions, "jsonable_encoder", lambda _: pytest.fail("redundant traversal"))
-    assert sessions._message_page_response(payload).body == JSONResponse(payload).body
+    monkeypatch.setattr(_common, "jsonable_encoder", lambda _: pytest.fail("redundant traversal"))
+    assert _common.session_json_response(payload).body == JSONResponse(payload).body

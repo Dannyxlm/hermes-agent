@@ -10,6 +10,7 @@ import type { SessionInfo } from '@/hermes'
 // suite that partially mocks the gateway. store/projects.ts owns all writes
 // and re-exports the atom so existing call sites keep their import path.
 export const $projectTree = atom<SidebarProjectTree[]>([])
+export const $projectTreeLoading = atom(false)
 
 /** Every session row currently held in `$projectTree` (previews, shelf, and hydrated lanes). */
 export function allProjectTreeSessions(): SessionInfo[] {

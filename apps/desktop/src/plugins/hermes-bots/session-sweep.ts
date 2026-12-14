@@ -488,7 +488,11 @@ async function sweepBotProfileSessions(disposed: () => boolean) {
       }
 
       try {
-        const res = await host.listPersistedSessions(route, { profile, limit: PROFILE_SESSION_LIST_LIMIT })
+        const res = await host.listPersistedSessions(route, {
+          profile,
+          limit: PROFILE_SESSION_LIST_LIMIT,
+          titlesOnly: true
+        })
         const rows = Array.isArray(res?.sessions) ? res.sessions : []
         for (const row of rows) {
           if (current(route) && isBotModeSweepCandidate(row, nowSeconds)) {

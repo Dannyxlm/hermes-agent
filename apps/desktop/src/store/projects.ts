@@ -72,7 +72,7 @@ export const $projects = atom<ProjectInfo[]>([])
 
 // The atom itself lives in ./project-tree (a leaf); re-exported here so every
 // existing import path keeps working — projects.ts remains its only writer.
-import { $projectTree } from './project-tree'
+import { $projectTree, $projectTreeLoading } from './project-tree'
 export { $projectTree }
 
 let projectTreeConnectionId: null | string = null
@@ -87,7 +87,7 @@ export const $activeProjectId = atom<null | string>(null)
 // `projects.tree`. Lanes carry counts + structure; per-project session rows are
 // fetched lazily on drill-in via `fetchProjectSessions`. This is the single
 // source of project membership — the desktop no longer derives it.
-export const $projectTreeLoading = atom(false)
+export { $projectTreeLoading }
 // Backend-resolved session -> project owner, the ONE authority the row
 // classifiers (filter, bucket, color, label) and the lane overlay share, so a
 // sibling worktree the git probe assigned to its repo project never re-files

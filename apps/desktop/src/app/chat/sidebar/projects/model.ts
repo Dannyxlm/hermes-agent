@@ -5,10 +5,11 @@ import type { HermesGitWorktree } from '@/global'
 import type { SessionInfo } from '@/hermes'
 import { desktopGit, desktopGitFor } from '@/lib/desktop-git'
 import { mapPool } from '@/lib/pool'
+import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $sidebarWorkspaceNodeOpen, toggleWorkspaceNodeCollapsed } from '@/store/layout'
 import { $worktreeRefreshToken } from '@/store/projects'
 
-import { projectOwnerRoute } from './gateway-project-rows'
+import { projectOwnerRoute, sessionIdentityKey } from './gateway-project-rows'
 import { sessionRecency, type SidebarProjectTree } from './workspace-groups'
 
 // Page size when revealing more already-loaded rows within a workspace group.
@@ -39,13 +40,6 @@ export function useRevealedRows<T>(rows: T[], first: number): { more: number; sh
 // Max concurrent `git worktree list` probes when a project spans many repos.
 const WORKTREE_PROBE_CONCURRENCY = 4
 
-const pathListKey = (paths: string[]): string =>
-  paths
-    .map(path => path.trim())
-    .filter(Boolean)
-    .sort((a, b) => a.localeCompare(b))
-    .join('\n')
-
 // Every session in a project, across its repos/worktrees (order-agnostic).
 const projectSessions = (project: SidebarProjectTree): SessionInfo[] =>
   project.repos.flatMap(repo => repo.groups.flatMap(group => group.sessions))
@@ -70,9 +64,11 @@ export const latestProjectSessions = (project: SidebarProjectTree, limit: number
 // demand; fold them under the (live-overlaid) preview so a just-created
 // session keeps its place and nothing renders twice.
 export const expandedProjectSessions = (preview: SessionInfo[], hydrated: SidebarProjectTree): SessionInfo[] => {
-  const seen = new Set(preview.map(session => session.id))
+  const primary = $connectionsRegistry.get()?.primary || 'local'
+  const key = (session: SessionInfo) => sessionIdentityKey(session.connection_id?.trim() || primary, session)
+  const seen = new Set(preview.map(key))
 
-  return [...preview, ...latestProjectSessions(hydrated, Infinity).filter(session => !seen.has(session.id))]
+  return [...preview, ...latestProjectSessions(hydrated, Infinity).filter(session => !seen.has(key(session)))]
 }
 
 // Home is a fixture, not a project: it always leads the overview, above the
@@ -158,7 +154,9 @@ export function useRepoWorktreeMap(
 ): [Record<string, HermesGitWorktree[]>, boolean] {
   const [map, setMap] = useState<Record<string, HermesGitWorktree[]>>({})
   const [loading, setLoading] = useState(false)
-  const key = useMemo(() => pathListKey(repoPaths), [repoPaths])
+  // A fresh tree can have identical repo paths. Probe only when the set changes,
+  // preserving paths verbatim (including embedded newlines) in the effect key.
+  const pathsKey = useMemo(() => JSON.stringify([...new Set(repoPaths)].sort()), [repoPaths])
   // Refetch when a worktree is added/removed so a new lane shows immediately.
   const refreshToken = useStore($worktreeRefreshToken)
   const owner = project && projectOwnerRoute(project)
@@ -166,12 +164,13 @@ export function useRepoWorktreeMap(
   const ownerProfile = owner?.profile
 
   useEffect(() => {
+    const paths: string[] = JSON.parse(pathsKey)
     const git =
       ownerConnection && ownerProfile
         ? desktopGitFor({ connectionId: ownerConnection, profile: ownerProfile })
         : desktopGit()
 
-    if (!enabled || !repoPaths.length || !git?.worktreeList) {
+    if (!enabled || !paths.length || !git?.worktreeList) {
       setMap({})
       setLoading(false)
 
@@ -182,7 +181,7 @@ export function useRepoWorktreeMap(
 
     setLoading(true)
     // Bounded so a many-repo project doesn't spawn a `git` process per repo at once.
-    void mapPool(repoPaths, WORKTREE_PROBE_CONCURRENCY, async repoPath => {
+    void mapPool(paths, WORKTREE_PROBE_CONCURRENCY, async repoPath => {
       try {
         return [repoPath, await git.worktreeList(repoPath)] as const
       } catch {
@@ -195,7 +194,7 @@ export function useRepoWorktreeMap(
     return () => {
       cancelled = true
     }
-  }, [enabled, key, ownerConnection, ownerProfile, repoPaths, refreshToken])
+  }, [enabled, ownerConnection, ownerProfile, pathsKey, refreshToken])
 
   return [map, loading]
 }

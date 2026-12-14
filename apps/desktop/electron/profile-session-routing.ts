@@ -1801,6 +1801,8 @@ function mergeProjectInto(existing: any, project: any, previewLimit: number) {
   const repos = new Map<string, any>((existing.repos ?? []).map((repo: any) => [repo.id, repo]))
   mergeTreeById(repos, project.repos ?? [], 'groups')
   existing.repos = [...repos.values()]
+  existing.sessionIds = existing.sessionIds.concat(project.sessionIds)
+  existing.sessionIdGroups.push(...project.sessionIdGroups)
 
   for (const total of ['sessionCount', 'totalTokens', 'totalCostUsd']) {
     existing[total] = (existing[total] || 0) + (project[total] || 0)
@@ -1831,7 +1833,14 @@ function mergeProfileProjectTrees(reads: ProfileRead[], previewLimit: number) {
     errors.push(...(errorsOf(read.data) ?? []))
 
     for (const incoming of Array.isArray(read.data?.projects) ? read.data.projects : []) {
-      let project = incoming
+      // A scoped read identifies its owner even when that profile supplied
+      // no preview rows. A partial legacy list stays shorter than sessionCount.
+      const sessionIds = Array.isArray(incoming.sessionIds) ? incoming.sessionIds : []
+      let project = {
+        ...incoming,
+        sessionIds,
+        sessionIdGroups: [{ profile: read.profile, projectId: incoming.id, count: sessionIds.length }]
+      }
       const key = String(project.mergeKey ?? project.path ?? project.id)
       let existing = merged.get(key)
 

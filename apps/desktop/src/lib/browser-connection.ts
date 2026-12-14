@@ -129,6 +129,7 @@ export function createBrowserConnectionBridge({
 }: BrowserConnectionOptions): Pick<
   Window['hermesDesktop'],
   | 'getAgentRoster'
+  | 'getUnservedProfiles'
   | 'getRosterInventory'
   | 'getAudioWsUrl'
   | 'getConnection'
@@ -157,6 +158,13 @@ export function createBrowserConnectionBridge({
   // The list read in flight. Both mounted pickers read the roster on the same list refresh, so
   // concurrent callers share it; it is dropped once it settles, so no answer outlives its read.
   let profilesRead: null | Promise<string[]> = null
+  let inventoryGeneration = 0
+
+  const invalidateInventory = () => {
+    inventoryGeneration++
+    profilesRead = null
+    served.invalidate()
+  }
 
   const readProfiles = (join: boolean) => {
     if (join && profilesRead) {
@@ -179,8 +187,9 @@ export function createBrowserConnectionBridge({
 
   // Every installed profile, with the served set brought up to date for that list. `join: false`
   // starts a read of its own, for a caller that needs a list newer than the read in flight.
-  const installedProfiles = async (join = true) => {
-    const profiles = await readProfiles(join)
+  const installedProfiles = async (join = true, current?: CurrentProfileList) => {
+    const local = current?.(LOCAL_CONNECTION_ID)
+    const profiles = local ? installedProfileNames(local) : await readProfiles(join)
     await served.refresh(profiles)
 
     return profiles
@@ -354,6 +363,25 @@ export function createBrowserConnectionBridge({
 
   return {
     getAgentRoster: () => agentRoster(installedProfiles()),
+    getUnservedProfiles: async (connectionId, current) => {
+      const generation = inventoryGeneration
+      if (connectionId === LOCAL_CONNECTION_ID) {
+        const installed = await installedProfiles(true, current)
+
+        return generation === inventoryGeneration ? installed.filter(name => !reachesSocket(name)) : undefined
+      }
+
+      // A relay owns its own served set, even for names also installed here.
+      // rosterAgents validates the list against the saved target before reuse.
+      if (!relays?.gateway(connectionId)) {
+        return undefined
+      }
+      const agents = await relays.rosterAgents(connectionId, current)
+
+      return generation === inventoryGeneration
+        ? agents.filter(agent => agent.reachable === false).map(agent => agent.profile)
+        : undefined
+    },
     // Each voice stream dial mints its own ticket: the gateway's opens only `/api/ws`.
     getAudioWsUrl: async (payload: {
       connectionId?: null | string
@@ -442,9 +470,7 @@ export function createBrowserConnectionBridge({
     getRosterInventory: async (profiles, current) => {
       // This closure belongs to one poll. A relay's names can be candidates
       // for a local route, but never prove which profiles are installed here.
-      const local = current(LOCAL_CONNECTION_ID)
-      const installed = local ? installedProfileNames(local) : await readProfiles(true)
-      await served.refresh(installed)
+      const installed = await installedProfiles(true, current)
 
       return {
         routes: profileRoutes(profiles, installed),
@@ -515,7 +541,7 @@ export function createBrowserConnectionBridge({
 
       // A roster read between the profile's create and its adoption cached it as unserved under
       // the list that already names it, so the set's 30 s reuse would refuse the pick on that answer.
-      served.invalidate()
+      invalidateInventory()
       // On a stall or a failed read the cached set stands, so the pick routes on it.
       await withTimeout(installedProfiles(false), SERVED_SET_READ_TIMEOUT_MS, 'served profile refresh timed out').catch(
         () => undefined
@@ -523,7 +549,7 @@ export function createBrowserConnectionBridge({
     },
     // Runs before every redial of the tab's socket: a gateway that restarted may serve another set.
     revalidateConnection: async () => {
-      served.invalidate()
+      invalidateInventory()
 
       return { ok: true, rebuilt: false }
     },

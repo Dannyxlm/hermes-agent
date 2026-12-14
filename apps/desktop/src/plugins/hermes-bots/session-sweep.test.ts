@@ -112,6 +112,11 @@ describe('background visibility sweep', () => {
     await nextTurn()
     const expected = roster.get().map(bot => `${bot.connectionId}:${bot.name}`)
     expect(list.mock.calls.map(([route]) => owner(route)).sort()).toEqual(expected)
+    expect(
+      list.mock.calls.every(
+        ([route, options]) => options.titlesOnly && options.limit === 200 && options.profile === route.targetProfile
+      )
+    ).toBe(true)
     expect(hide.mock.calls.map(([route]) => owner(route)).sort()).toEqual(expected.filter(key => key !== 'a:agent-3'))
     expect(
       hide.mock.calls.every(

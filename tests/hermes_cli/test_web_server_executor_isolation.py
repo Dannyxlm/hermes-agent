@@ -98,14 +98,22 @@ def test_toolsets_route_survives_default_executor_starvation(monkeypatch):
     monkeypatch.setattr(tools_config, "_toolset_has_keys", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(tools_config, "gui_toolset_label", lambda label: label)
     monkeypatch.setattr(platforms, "platform_label", lambda _key, fallback: fallback)
-    monkeypatch.setattr(toolsets, "resolve_toolset", lambda _name: [])
+    loop_thread = threading.get_ident()
+    callers = []
+
+    def resolve(_name):
+        callers.append(threading.get_ident())
+        return ["ping"]
+
+    monkeypatch.setattr(toolsets, "resolve_toolset", resolve)
 
     response = asyncio.run(
         _request_with_wedged_default_executor("/api/tools/toolsets")
     )
 
     assert response.status_code == 200
-    assert isinstance(response.json(), list)
+    assert response.json()[0]["tools"] == ["ping"]
+    assert callers and loop_thread not in callers
 
 
 def test_status_route_survives_default_executor_starvation(monkeypatch):

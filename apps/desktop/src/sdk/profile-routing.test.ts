@@ -107,9 +107,11 @@ vi.mock('@/store/profile', async () => {
     $showAllProfiles: atom(false),
     ensureGatewayAgent: vi.fn(),
     ensureGatewayProfile: vi.fn(),
+    invalidateProfileListFetches: vi.fn(),
     newSessionInAgent: vi.fn(),
     newSessionInProfile: vi.fn(),
     normalizeProfileKey: (value: null | string | undefined) => (value ?? '').trim() || 'default',
+    profileDeleteSource: () => activeGatewayConnectionId() || 'local',
     refreshProfiles: vi.fn(async () => profiles.get()),
     selectProfile: vi.fn(),
     setActiveProfile: vi.fn(),
@@ -166,6 +168,8 @@ const {
   $profiles,
   ensureGatewayProfile,
   refreshProfiles,
+  selectProfile,
+  setActiveProfile,
   setShowAllProfiles
 } = await import('@/store/profile')
 
@@ -257,6 +261,43 @@ describe('connection-aware plugin host APIs', () => {
       connectionId: 'ssh-vps',
       profile: 'worker'
     })
+  })
+
+  it('does not re-home a different profile selected during the post-delete refresh', async () => {
+    $activeGatewayProfile.set('worker')
+    vi.mocked(refreshProfiles).mockImplementationOnce(async () => {
+      $activeGatewayProfile.set('editor')
+
+      return [profile('editor')]
+    })
+    await host.deleteProfile('worker')
+    expect(selectProfile).not.toHaveBeenCalled()
+    expect(setActiveProfile).not.toHaveBeenCalled()
+  })
+
+  it.each(['ambient', 'scoped'])('keeps a delayed %s delete on the source of a same-named profile', async mode => {
+    const remove = Promise.withResolvers<{ ok: boolean; path: string }>()
+    vi.mocked(deleteProfile).mockReturnValueOnce(remove.promise)
+    vi.mocked(activeGatewayConnectionId).mockReturnValue('source-a')
+    $activeGatewayProfile.set('worker')
+    const owner = { connectionId: 'source-a', profile: 'worker' }
+    const route = { ...owner, mode: 'remote' as const, targetProfile: 'worker' }
+    const deletion = host.deleteProfile(mode === 'ambient' ? 'worker' : route)
+    vi.mocked(activeGatewayConnectionId).mockReturnValue('source-b')
+    remove.resolve({ ok: true, path: '/profiles/worker' })
+    await deletion
+    expect(deleteProfile).toHaveBeenCalledWith('worker', owner)
+    expect(dropTilesForProfile).toHaveBeenCalledWith('worker', expect.objectContaining(owner))
+    expect(refreshProfiles).not.toHaveBeenCalled()
+    expect(selectProfile).not.toHaveBeenCalled()
+    expect(setActiveProfile).not.toHaveBeenCalled()
+  })
+
+  it('moves off a deleted profile when it is still active', async () => {
+    $activeGatewayProfile.set('worker')
+    await host.deleteProfile('worker')
+    expect(selectProfile).toHaveBeenCalledWith('default')
+    expect(setActiveProfile).toHaveBeenCalledWith('default')
   })
 
   it('refreshes the profile inventory before asking Electron for routes', async () => {
@@ -371,6 +412,29 @@ describe('connection-aware plugin host APIs', () => {
     expect(vi.mocked(hermesApi).mock.calls.every(([request]) => !('profile' in request))).toBe(true)
     expect(requestGatewayForAgent).not.toHaveBeenCalled()
     expect(requestGatewayForProfile).not.toHaveBeenCalled()
+  })
+
+  it('opts into title pages only on one source and accepts a full page from an older gateway', async () => {
+    const route = {
+      connectionId: 'source-a',
+      mode: 'remote' as const,
+      profile: 'worker',
+      targetProfile: 'backend-worker'
+    }
+    const legacy = { sessions: [{ id: 'tip', title: 'Bot Chat', started_at: 1, preview: 'older backend' }] }
+    vi.mocked(hermesApi).mockResolvedValueOnce(legacy).mockResolvedValueOnce(legacy)
+    const options = { profile: route.targetProfile }
+    const normal = await host.listPersistedSessions(route, options)
+    const titles = await host.listPersistedSessions(route, { ...options, titlesOnly: true })
+    expect(normal.sessions[0].preview).toBe('older backend')
+    expect(titles.sessions[0]).toMatchObject({ id: 'tip', title: 'Bot Chat', started_at: 1 })
+    const [base, audit] = vi.mocked(hermesApi).mock.calls.map(([request]) => request)
+    expect(base.path).not.toContain('titles_only')
+    expect(audit).toEqual({ ...base, path: `${base.path}&titles_only=true` })
+    expect(audit).toMatchObject({ connectionId: 'source-a', passive: true })
+    expect(new URL(audit.path, 'https://example.test').searchParams.get('profile')).toBe('backend-worker')
+    await expect(host.listPersistedSessions(route, { profile: 'all', titlesOnly: true })).rejects.toThrow(/profile/)
+    expect(hermesApi).toHaveBeenCalledTimes(2)
   })
 
   it('keeps an unrouted persisted-session edit on the window primary instead of pinning it to this device', async () => {

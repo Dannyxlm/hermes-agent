@@ -23,7 +23,7 @@ from typing import Annotated, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from tui_gateway import git_probe
 
@@ -35,7 +35,7 @@ from hermes_cli.web_models import (
     BulkDeleteSessions, SessionImport, SessionOwnerBackfill, SessionPrune, SessionRename)
 from hermes_cli.web_routers._common import (
     CORRUPT_STORE_DETAIL, corrupt_store_as_status, corrupt_store_status, log as _log, destructive_profile, http_failure,
-    is_transient_store_error,
+    is_transient_store_error, session_json_response,
 )
 from persistence.conversation.messages import TranscriptCursor, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import SessionCountQuery, SessionOrder, SessionQuery, SessionWindow
@@ -181,9 +181,7 @@ def _conditional_list_response(request: Optional[Request], payload: dict) -> Res
     the saved ETag is exactly the cheap path this route offers. The body is
     encoded exactly as FastAPI's default JSON response would encode it.
     """
-    body = json.dumps(jsonable_encoder(payload), ensure_ascii=False, allow_nan=False,
-                      indent=None, separators=(",", ":")).encode("utf-8")
-    return _conditional_body_response(request, body)
+    return _conditional_body_response(request, bytes(session_json_response(payload).body))
 
 
 def _conditional_body_response(request: Optional[Request], body: bytes) -> Response:
@@ -1178,21 +1176,9 @@ async def get_session_messages(
             mobile_or_display=mobile_or_display, effective_inline_images=effective_inline_images,
             display_only=display_only, tool_preview_chars=tool_preview_chars,
             delta_requested=delta_requested, after_row_id=after_row_id, have_cursor=have_cursor)
-        return _message_page_response(payload) if http else payload
+        return session_json_response(payload) if http else payload
 
     return await _on_transcript_pool(render)
-
-
-def _message_page_response(payload: dict) -> JSONResponse:
-    """Wire rows already contain JSON values. Preserve FastAPI's reserved-key handling."""
-    try:
-        response = JSONResponse(payload)
-    except (TypeError, ValueError):
-        # Preserve normal encoding for extension values like dates and byte strings.
-        return JSONResponse(jsonable_encoder(payload))
-    # FastAPI strips keys starting with _sa even in nested metadata. Only run
-    # its recursive encoder when such a key might be present in the response.
-    return JSONResponse(jsonable_encoder(payload)) if b'"_sa' in response.body else response
 
 
 def _session_messages_payload(

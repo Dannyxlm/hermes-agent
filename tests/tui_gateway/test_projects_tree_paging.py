@@ -151,7 +151,8 @@ def paging_project(tmp_path, monkeypatch):
         build = server._build_project_tree
 
         def count(reader, **kwargs):
-            builds.append((reader.scope.hermes_home_key, kwargs.get("only_project_id"), kwargs["session_limit"]))
+            if reader is not None:  # The REST comparison passes private ranked rows directly.
+                builds.append((reader.scope.hermes_home_key, kwargs.get("only_project_id"), kwargs["session_limit"]))
             return build(reader, **kwargs)
 
         monkeypatch.setattr(server, "_build_project_tree", count)
@@ -160,6 +161,118 @@ def paging_project(tmp_path, monkeypatch):
 
 def _lane_rows(project):
     return [row for repo in project["repos"] for group in repo["groups"] for row in group["sessions"]]
+
+
+@pytest.mark.parametrize("cursor_page", [False, True], ids=["overview", "next-page"])
+def test_project_preview_deleted_after_ranking_reloads_once(paging_project, monkeypatch, cursor_page):
+    from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+    from tests.fixtures.storage_holder import long_reads_held
+
+    home, pid, ids, builds = paging_project
+    params = {"per_project_limit": 2}
+    if cursor_page:
+        first = _ok_rpc("projects.tree", params)["projects"][0]
+        assert first["sessionIds"] == ids[:2]
+        params = {"project_id": pid, "limit": 2, "cursor": first["nextCursor"]}
+
+    offset = 2 if cursor_page else 0
+    attempts = []
+    original = SQLiteSessionRepository.previews_for
+
+    def racing_read(self, selected):
+        attempts.append(list(selected))
+        if len(attempts) == 1:
+            with open_persistence(profile_scope(home=home)) as writer:
+                writer.sessions.delete(ids[offset], media_root=str(home))
+        return original(self, selected)
+
+    monkeypatch.setattr(SQLiteSessionRepository, "previews_for", racing_read)
+    if cursor_page:
+        project = _ok_rpc("projects.project_sessions", params)["project"]
+    else:
+        project = _ok_rpc("projects.tree", params)["projects"][0]
+    assert attempts == [ids[offset:offset+2], ids[offset+1:offset+3]]
+    assert len(builds) == 2
+    assert project["sessionCount"] == 5
+    assert project["sessionIds"] == ids[offset+1:offset+3]
+    assert long_reads_held(server._get_db()) == 0
+    tail = _ok_rpc("projects.project_sessions", {
+        "project_id": pid, "limit": 10, "cursor": project["nextCursor"]})["project"]
+    assert tail["sessionIds"] == ids[offset+3:]
+
+
+def test_paged_preview_failure_is_bounded_and_releases_reader(paging_project, monkeypatch):
+    from tests.fixtures.storage_holder import long_reads_held
+
+    _, pid, ids, builds = paging_project
+
+    def keep_changing(*_args):
+        raise project_tree_paging.PreviewSelectionChanged("Selection moved")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_tree_paging, "_fetch_previews_for_db", keep_changing)
+        assert _rpc("projects.tree", {"per_project_limit": 2})["error"]["code"] == 5061
+    assert len(builds) == 2
+    assert long_reads_held(server._get_db()) == 0
+    result = _ok_rpc("projects.project_sessions", {"project_id": pid, "limit": 2})
+    assert result["project"]["sessionIds"] == ids[:2]
+    assert len(builds) == 3
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_project_pages_preserve_the_first_new_branch_message(paging_project, compressed, monkeypatch):
+    """A branch inherits the parent's preview. Its own first turn names the branch."""
+    home, pid, ids, _ = paging_project
+    parent, branch, tip = ids[-1], ids[-2], ids[-3]
+    visible = tip if compressed else branch
+
+    def fork(conn):
+        copied = conn.execute("SELECT id FROM messages WHERE session_id=?", (branch,)).fetchone()[0]
+        conn.execute("UPDATE sessions SET parent_session_id=?, model_config=?, message_count=3 WHERE id=?",
+                     (parent, json.dumps({"_branched_from": parent, "_fork_after_row_id": copied}), branch))
+        conn.executemany("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+                         [(branch, "New direction", 1700000011), (branch, "Later question", 1700000012)])
+        if compressed:
+            conn.execute("UPDATE sessions SET ended_at=started_at+4, end_reason='compression' WHERE id=?", (branch,))
+            conn.execute("UPDATE sessions SET parent_session_id=? WHERE id=?", (branch, tip))
+
+    with open_persistence(profile_scope(home=home)) as db:
+        raw_holder(db)._execute_write(fork)
+
+    def overview(params):
+        return next(p for p in _ok_rpc("projects.tree", params)["projects"] if p["id"] == pid)
+
+    def target(rows):
+        return next(row for row in rows if row["id"] == visible)
+
+    full = target(overview({"preview_limit": 10})["previewSessions"])
+    assert full["preview"] == f"message body for {visible}"
+    assert full["first_branch_message"] == "New direction"
+    first = overview({"per_project_limit": 1, "pinned_ids": [branch]})
+    tail = _ok_rpc("projects.project_sessions", {
+        "project_id": pid, "limit": 10, "cursor": first["nextCursor"]})["project"]
+    page = overview({"per_project_limit": 10})
+    for rows in (first["shelfSessions"], _lane_rows(tail), page["previewSessions"]):
+        row = target(rows)
+        assert row["preview"] == full["preview"]
+        assert row["first_branch_message"] == full["first_branch_message"]
+    for slot in project_tree_paging._SNAPSHOTS.values():
+        if slot.tree and pid in slot.tree.projects:
+            assert "first_branch_message" not in target(slot.tree.projects[pid].ordered_sessions)
+
+    # A wider cached REST preview must agree with a fresh, complete response.
+    from hermes_cli.web_routers import profiles as routes
+
+    monkeypatch.setattr(routes, "_profile_targets", lambda label: [("default", home)])
+    get = routes.get_profiles_projects_tree
+    narrow = get(preview_limit=1)
+    assert not narrow["errors"]
+    wide = get(preview_limit=10)
+    assert target(wide["projects"][0]["previewSessions"])["first_branch_message"] == "New direction"
+    monkeypatch.setattr(routes, "_SIDEBAR_CACHE_TTL_SECONDS", 0)
+    eager = get(preview_limit=10)
+    assert wide == eager
+    assert json.dumps(wide) == json.dumps(eager)
 
 
 @pytest.mark.parametrize("late_tree", [False, True], ids=["older-active-project", "older-tree-finishes-last"])
@@ -236,6 +349,36 @@ def test_paged_first_page_reuses_only_a_current_complete_project(paging_project)
     assert tail["label"] == "New label"
     assert [row["id"] for row in _lane_rows(tail)] == ids[3:5]
     assert len(builds) == 4
+
+
+@pytest.mark.parametrize("position", [0, 2, 3])
+def test_cursor_matches_a_compressed_chat_by_its_previous_tip(paging_project, position):
+    home, pid, ids, _ = paging_project
+    first = _ok_rpc("projects.tree", {"per_project_limit": 2})["projects"][0]
+    assert first["sessionIds"] == ids[:2]
+    source = ids[position]
+    path = str(home.parent / "repo")
+    tip, = _seed_chats(home, 1, prefix="fresh", base_ts=1_700_100_000, cwd=path, project_id=pid,
+                       git_repo_root=path)
+
+    def compress(conn):
+        conn.execute("UPDATE sessions SET ended_at=started_at+1, end_reason='compression' WHERE id=?", (source,))
+        conn.execute("UPDATE sessions SET parent_session_id=? WHERE id=?", (source, tip))
+
+    with open_persistence(profile_scope(home=home)) as db:
+        raw_holder(db)._execute_write(compress)
+    params = {"project_id": pid, "limit": 2}
+    page = _ok_rpc("projects.project_sessions", {**params, "cursor": first["nextCursor"]})["project"]
+    expected = [tip if sid == source else sid for sid in ids[2:]]
+    assert page["sessionIds"] == expected[:2]
+    assert page["sessionCount"] == 6
+    if position >= 2:
+        row = next(row for row in _lane_rows(page) if row["id"] == tip)
+        assert source in row["_lineage_ids"]
+        assert row["preview"] == f"message body for {tip}"
+    last = _ok_rpc("projects.project_sessions", {**params, "cursor": page["nextCursor"]})["project"]
+    assert last["sessionIds"] == expected[2:]
+    assert last["nextCursor"] is None
 
 
 @pytest.mark.parametrize("from_tree", [False, True], ids=["drill-in", "overview"])

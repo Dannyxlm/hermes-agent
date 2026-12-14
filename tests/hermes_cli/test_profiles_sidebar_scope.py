@@ -151,6 +151,7 @@ class TestCrossProfileProjectTree:
         declared = [project for project in payload["projects"] if not project["isNoProject"]]
         assert [project["path"] for project in declared] == [str(shared)]
         assert declared[0]["sessionCount"] == 2
+        assert set(declared[0]["sessionIds"]) == {"default-chat", "worker-chat"}
 
     def test_group_totals_add_up_the_sessions_the_group_counts(self, client, profiles_on_disk, tmp_path):
         # A header total is only meaningful if it covers exactly what the header
@@ -192,14 +193,20 @@ class TestCrossProfileProjectTree:
     def test_home_is_one_bucket_across_profiles(self, client, profiles_on_disk):
         # Every profile builds its own unowned-sessions bucket. Merging by id is
         # what keeps the sidebar from stacking N identical "Home" rows.
-        for name, home in profiles_on_disk.items():
-            _seed_session(home, f"{name}-chat", source="cli")
+        for home in profiles_on_disk.values():
+            # Durable ids are unique within a store only. Both rows must survive
+            # even if a profile has no visible entry in the preview.
+            _seed_session(home, "same-id", source="cli")
 
-        payload = client.get("/api/profiles/projects/tree").json()
+        payload = client.get("/api/profiles/projects/tree?preview_limit=1").json()
 
         homes = [project for project in payload["projects"] if project["isNoProject"]]
         assert len(homes) == 1
         assert homes[0]["sessionCount"] == 2
+        assert len(homes[0]["previewSessions"]) == 1
+        assert homes[0]["sessionIds"] == ["same-id", "same-id"]
+        assert {(group["profile"], group["count"]) for group in homes[0]["sessionIdGroups"]} == {
+            ("default", 1), ("worker", 1)}
 
     def test_each_profile_contributes_its_own_projects_db(self, client, profiles_on_disk, tmp_path):
         """Proves the per-profile scoping, not just that two trees got merged.

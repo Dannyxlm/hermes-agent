@@ -85,6 +85,18 @@ def _get(route, *, raw=False, **overrides):
     return response
 
 
+def test_single_reader_checks_owners_only_before_and_after_a_build(route, stores):
+    from hermes_cli.web_routers import profiles
+
+    resolver = "_profile_targets" if route.sidebar else "_cron_profile_home"
+    with patch.object(profiles, resolver, wraps=getattr(profiles, resolver)) as owners:
+        warm = _get(route)
+        assert owners.call_count == 2
+        owners.reset_mock()
+        assert _get(route).content == warm.content
+        assert owners.call_count == 1
+
+
 def _rows(route, response):
     payload = response.json()
     return payload["recents"]["sessions"] if route.sidebar else payload["sessions"]
@@ -139,6 +151,11 @@ def _mutate(stores, mutation, monkeypatch):
         assert path.stat().st_size == before.st_size
         assert path.stat().st_mtime_ns == before.st_mtime_ns
         return
+    if mutation == "thread":
+        _sql(stores, "INSERT INTO work_launches(launch_id,kind,launcher_profile,launcher_session_id,"
+             "child_profile,child_session_id,created_at) VALUES('thread:1','thread','default','owner',?,'first',1)",
+             (stores.name,))
+        return
     if mutation == "receipt":
         before = json.dumps({"session_id": "owner", "lineage": ["first", "other"]})
         after = json.dumps({"session_id": "owner", "lineage": ["older", "other"]})
@@ -150,7 +167,7 @@ def _mutate(stores, mutation, monkeypatch):
 
 @pytest.mark.parametrize("mutation", ["archive", "pin", "rename", "delete", "message", "config",
                                       "effective_config", "usage", "heartbeat", "preview",
-                                      "same_mtime", "receipt"])
+                                      "same_mtime", "receipt", "thread"])
 def test_next_call_observes_mutation(route, stores, mutation, monkeypatch):
     if mutation == "effective_config":
         from hermes_cli.config import atomic_config_write
@@ -177,24 +194,49 @@ def test_next_call_observes_mutation(route, stores, mutation, monkeypatch):
         assert [row["id"] for row in _rows(route, changed)] == ["other"]
 
 
+def test_equal_revision_restore_replaces_cached_preview(route, stores, tmp_path):
+    from contextlib import closing
+
+    path = stores.home / "state.db"
+    with closing(sqlite3.connect(path)) as dest, closing(sqlite3.connect(tmp_path / "copy.db")) as src:
+        dest.backup(src)
+        for db, title in ((dest, "before"), (src, "restored")):
+            db.execute("UPDATE sessions SET title=? WHERE id='first'", (title,))
+            db.commit()
+        assert _rows(route, _get(route))[0]["title"] == "before"
+        src.backup(dest)
+        assert _rows(route, _get(route))[0]["title"] == "restored"
+
+
 def test_listing_does_not_cache_a_transient_policy_under_another_key(route, stores, monkeypatch):
     from hermes_cli import session_listing
 
-    # The normal and locked cache checks agree. A separate third read inside
-    # the builder used to omit delegates, then publish those rows under True.
+    # Change visibility on the publication check. A redundant read inside
+    # the builder would instead hide delegates under the original True key.
     calls = 0
 
     def visibility(home):
         nonlocal calls
         assert home == stores.home
         calls += 1
-        return calls != 3
+        return calls != 2
 
     monkeypatch.setattr(session_listing, "show_subagent_sessions", visibility)
     params = {"recents_limit" if route.sidebar else "limit": 10}
-    for _ in range(2):
+    for expected_calls in (2, 4, 5):
         rows = _rows(route, _get(route, **params))
         assert {row["id"] for row in rows} == {"child", "first", "other", "older"}
+        assert calls == expected_calls  # reject the first fill, rebuild, then hit
+
+
+def test_plain_listing_does_not_recursively_reencode_rows(route, stores):
+    import fastapi.encoders
+
+    expected = _get(route, raw=True).content
+    # The framework's recursive encoder recurses via its module attribute.
+    with patch.object(fastapi.encoders, "jsonable_encoder", wraps=fastapi.encoders.jsonable_encoder) as encode:
+        assert _get(route).content == expected
+        assert encode.call_count == 0
 
 
 def test_unchanged_request_skips_reads_and_serialization(route, stores, monkeypatch):

@@ -62,10 +62,12 @@ import {
   ensureGatewayAgent,
   ensureGatewayProfile,
   freshSessionServed,
+  invalidateProfileListFetches,
   newSessionInAgent,
   newSessionInProfile,
   normalizeProfileKey,
   prewarmProfileBackend,
+  profileDeleteSource,
   refreshProfiles,
   selectProfile,
   setActiveProfile,
@@ -100,7 +102,7 @@ import {
 import { $sidebarLoading } from '@/store/sidebar-loading'
 import { runGatewayRestart } from '@/store/system-actions'
 import { redialWindowMachineForUserOpen } from '@/store/window-machine-redial'
-import type { PaginatedSessions, UsageStats } from '@/types/hermes'
+import type { PaginatedSessions, SessionInfo, UsageStats } from '@/types/hermes'
 
 import type { SessionMutationSnapshot } from '../../../shared/src/session-http-mutations'
 
@@ -113,6 +115,7 @@ import { planPluginOpenSession } from './plugin-open-session-plan'
 import { profileBackendHost } from './profile-backend'
 import { dropLeftoverProfilePrefs, warmProfile } from './profile-local'
 import {
+  pluginProfileDeleteTarget,
   type PluginProfileRequestOptions,
   type PluginProfileRoute,
   pluginRouteGoneMessage,
@@ -557,6 +560,13 @@ async function awaitProfileActivation(
   // by mutation: removing it changed no test outcome.
 }
 
+interface SessionTitlePage extends Omit<PaginatedSessions, 'sessions'> {
+  sessions: Pick<
+    SessionInfo,
+    'id' | 'profile' | 'title' | 'started_at' | 'pinned' | 'archived' | '_lineage_root_id' | '_lineage_ids'
+  >[]
+}
+
 export const host = {
   state: {
     /** Runtime id of the active chat session (null on a fresh draft). */
@@ -658,23 +668,8 @@ export const host = {
    *  re-homed to the default profile — same semantics as the core dialog.
    *  Rejects with the backend's error when the delete fails. */
   deleteProfile: async (profile: string | PluginProfileRoute): Promise<void> => {
-    const route =
-      typeof profile === 'string'
-        ? null
-        : {
-            ...profile,
-            connectionId: String(profile.connectionId || '').trim(),
-            profile: String(profile.profile || '').trim(),
-            targetProfile: String(profile.targetProfile || '').trim()
-          }
+    const { name, route, targetProfile } = pluginProfileDeleteTarget(profile)
 
-    const name = typeof profile === 'string' ? profile.trim() : route?.profile || ''
-
-    if (route && (!route.connectionId || !route.profile || !route.targetProfile)) {
-      throw new Error('deleteProfile: route requires connectionId, profile, and targetProfile')
-    }
-
-    const targetProfile = route?.targetProfile || name
     // A name-only call is ambient, not local: Bot Mode's active SSH roster
     // rows deliberately use the ambient gateway door and therefore carry no
     // explicit owner route. Preserve the active registry connection so the
@@ -686,21 +681,13 @@ export const host = {
     const ambientRemoteConnectionId =
       ambientConnectionId && ambientConnectionId !== 'local' ? ambientConnectionId : null
 
-    if (!name) {
-      throw new Error('deleteProfile: profile name required')
-    }
-
-    if (normalizeProfileKey(targetProfile) === 'default') {
-      throw new Error('The default profile cannot be deleted.')
-    }
-
     // Capture before the delete; re-home after so our write is the last one
     // (mirrors DeleteProfileDialog — a refreshActiveProfile racing the dying
     // backend can't clobber the pill back to the deleted profile).
-    const wasActive = route
-      ? route.connectionId === ($activeConnectionId.get() || '') &&
-        normalizeProfileKey(route.profile) === normalizeProfileKey($activeGatewayProfile.get())
-      : normalizeProfileKey(name) === normalizeProfileKey($activeGatewayProfile.get())
+    const owner = route?.connectionId || ambientConnectionId || profileDeleteSource()
+    const onSource = () => owner === profileDeleteSource()
+    const active = () => onSource() && name === normalizeProfileKey($activeGatewayProfile.get())
+    const wasActive = active()
 
     // A hover-warmed Bot Mode row owns a retained renderer socket. Retire it
     // before Electron stops the profile backend so the socket closure cannot
@@ -720,20 +707,24 @@ export const host = {
 
     // The profile is gone. Drop its persisted tiles now — a leftover tile
     // restores on relaunch and re-creates the deleted profile (hermes-agent#94235).
-    dropTilesForProfile(
-      route ? route.profile : name,
-      route
-        ? { connectionId: route.connectionId, profile: route.profile, targetProfile: route.targetProfile }
-        : undefined
-    )
+    const tileOwner = route
+      ? { connectionId: route.connectionId, profile: route.profile, targetProfile: route.targetProfile }
+      : onSource()
+        ? undefined
+        : { connectionId: owner, profile: name }
+    dropTilesForProfile(name, tileOwner)
 
     // The profile rail paints from the shared $profiles cache; without a
     // refresh the deleted profile's badge survives and clicking it starts a
     // doomed spawn-retry loop against Electron's deletion guard (#88769).
     // Best-effort: the delete itself already succeeded.
-    await refreshProfiles().catch(() => undefined)
+    if (onSource()) {
+      // An inventory read sent before DELETE can still list the removed profile.
+      invalidateProfileListFetches()
+      await refreshProfiles().catch(() => undefined)
+    }
 
-    if (wasActive) {
+    if (wasActive && active()) {
       selectProfile('default')
       setActiveProfile('default')
     }
@@ -1304,6 +1295,13 @@ export const host = {
   /** Credential-free routes across every current registry source. Identity is
    *  the (connectionId, profile) pair; endpoint/auth details stay in Electron. */
   profileRoutes: async () => {
+    // A relay refresh can use the same installed list as a roster poll.
+    // Do not ask for the union here or start a second browser list read.
+    const inventory = await rosterInventory()
+    if (inventory) {
+      return inventory.routes
+    }
+
     const desktop = window.hermesDesktop
     const getProfileRoutes = desktop?.getProfileRoutes
 
@@ -1377,18 +1375,19 @@ export const host = {
   },
 
   /** Read persisted sessions from a profile's owning source without dialing
-   *  that profile's gateway. The source primary opens state.db directly. */
-  listPersistedSessions: async (
+   *  that profile's gateway. Older gateways ignore titlesOnly and return a
+   *  full page, a superset of the same title rows. */
+  listPersistedSessions: async <TitlesOnly extends boolean = false>(
     route: PluginProfileRoute | null,
-    options: { profile: string; limit?: number }
-  ): Promise<PaginatedSessions> => {
+    options: { profile: string; limit?: number; titlesOnly?: TitlesOnly }
+  ) => {
     if (route && (!route.connectionId.trim() || !route.profile.trim() || !route.targetProfile.trim())) {
       throw new Error('Profile route must include connectionId, profile, and targetProfile')
     }
 
     const profile = options.profile.trim()
 
-    if (!profile) {
+    if (!profile || (options.titlesOnly && profile === 'all')) {
       throw new Error('Persisted session reads require a profile')
     }
 
@@ -1403,7 +1402,11 @@ export const host = {
       profile
     })
 
-    return hermesApi<PaginatedSessions>({
+    if (options.titlesOnly) {
+      query.set('titles_only', 'true')
+    }
+
+    return hermesApi<TitlesOnly extends true ? SessionTitlePage : PaginatedSessions>({
       ...(route ? { connectionId: route.connectionId } : {}),
       ...(route?.mode === 'remote' ? { passive: true } : {}),
       path: `/api/profiles/sessions?${query.toString()}`,
