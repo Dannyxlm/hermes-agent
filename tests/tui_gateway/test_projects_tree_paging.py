@@ -238,6 +238,40 @@ def test_paged_first_page_reuses_only_a_current_complete_project(paging_project)
     assert len(builds) == 4
 
 
+@pytest.mark.parametrize("from_tree", [False, True], ids=["drill-in", "overview"])
+def test_cursor_keeps_promoted_unseen_chat_and_refreshes_contents(paging_project, from_tree):
+    home, pid, ids, _ = paging_project
+    params = {"project_id": pid, "limit": 2}
+    if from_tree:
+        head = _ok_rpc("projects.tree", {"per_project_limit": 2})["projects"][0]
+    else:
+        head = _ok_rpc("projects.project_sessions", params)["project"]
+    assert head["sessionIds"] == ids[:2]
+
+    # A reply from another client moves the last row of page two above our
+    # anchor. Another unseen chat leaves the project listing entirely.
+    with open_persistence(profile_scope(home=home)) as db:
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET last_activity_at=?, title=? WHERE id=?",
+            (1_700_100_000.0, "New activity", ids[3])))
+        raw_holder(db)._execute_write(lambda conn: conn.execute(
+            "UPDATE sessions SET archived=1 WHERE id=?", (ids[4],)))
+
+    middle = _ok_rpc("projects.project_sessions", {**params, "cursor": head["nextCursor"]})["project"]
+    assert middle["sessionIds"] == ids[2:4]
+    assert [row["id"] for row in _lane_rows(middle)] == ids[2:4]
+    assert middle["sessionCount"] == 5
+    promoted = next(row for row in _lane_rows(middle) if row["id"] == ids[3])
+    assert promoted["title"] == "New activity"
+    assert promoted["last_active"] == 1_700_100_000.0
+    assert middle["hasMore"] and middle["nextCursor"]
+    tail = _ok_rpc("projects.project_sessions", {**params, "cursor": middle["nextCursor"]})["project"]
+    assert tail["sessionIds"] == ids[5:]
+    assert not tail["hasMore"] and tail["nextCursor"] is None
+    refreshed = _ok_rpc("projects.project_sessions", params)["project"]
+    assert refreshed["sessionIds"] == [ids[3], ids[0]]
+
+
 def test_new_first_page_rechecks_git_while_cursor_retains_its_snapshot(paging_project, monkeypatch, tmp_path):
     from types import SimpleNamespace
     from tui_gateway import git_probe

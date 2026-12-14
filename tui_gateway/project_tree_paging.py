@@ -2,9 +2,9 @@
 
 Keeps at most one bounded snapshot slot per ``(profile_home, profile_name)`` so consecutive
 ``Load older`` requests walk a stable page set without repeating DB reads or git probes. Every
-cursor also carries the anchor chat's exact keyset ``(last_active, session_id)``, so even after
-snapshot eviction, TTL expiry, gateway restart, or a new chat arriving mid-scroll, the next page
-resumes strictly after the anchor chat with zero duplicates and zero skipped rows.
+cursor also carries the anchor chat's exact keyset ``(last_active, session_id)``. While a
+cursor's order is retained, replies can move chats without skipping them. After eviction,
+expiry or a restart, resume from the keyset in the current order.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -52,10 +52,24 @@ class ParsedCursor:
 
 
 @dataclass(frozen=True)
+class _CursorOrder:
+    created_at: float
+    snapshot_id: str
+    keys: tuple[tuple[float, str], ...]
+
+
+@dataclass(frozen=True)
 class _ProjectEntry:
     full_node: dict[str, Any]
     ordered_sessions: list[dict[str, Any]]
     snapshot_id: str
+    prior_order: _CursorOrder | None = None
+
+    def retained(self, cursor: ParsedCursor, now: float) -> _CursorOrder | None:
+        prior = self.prior_order
+        if prior and prior.snapshot_id == cursor.snapshot_id and now - prior.created_at < SNAPSHOT_TTL_SECONDS:
+            return prior
+        return None
 
 
 @dataclass(frozen=True)
@@ -65,6 +79,10 @@ class _Generation:
     sessions: tuple
     projects: tuple
     discovery: str
+
+    def same_stores(self, other: _Generation) -> bool:
+        # Only the first part of a data_version token identifies the backing file.
+        return (self.epoch, self.sessions[0], self.projects[0]) == (other.epoch, other.sessions[0], other.projects[0])
 
 
 @dataclass(frozen=True)
@@ -250,7 +268,7 @@ def _lookup_snapshot(
                     return None  # a newer complete overview no longer contains the project
                 continue
             if cursor is not None:
-                return snap if entry.snapshot_id == cursor.snapshot_id else None
+                return snap if entry.snapshot_id == cursor.snapshot_id or entry.retained(cursor, now) else None
             # Discovery-only nodes have no drill-in, and Home / auto buckets
             # depend on current filesystem placement. Never infer completeness.
             if (now - snap.created_at >= _FIRST_PAGE_TTL_SECONDS or snap.truncated
@@ -258,6 +276,33 @@ def _lookup_snapshot(
                 return None
             return snap
         return None
+
+
+def _retain_cursor_order(key: tuple[str, str], snapshot: _SnapshotData, cursor: ParsedCursor) -> _SnapshotData:
+    """Keep at most one previous ordering on a refreshed drill-in, never its row contents."""
+    entry = snapshot.projects.get(cursor.project_id)
+    generation = snapshot.generation
+    if entry is None or generation is None or cursor.snapshot_id == entry.snapshot_id:
+        return snapshot
+    with _SNAPSHOT_LOCK:
+        slot = _SNAPSHOTS.get(key)
+        candidates = (slot.active_project, slot.tree) if slot else ()
+    now = time.monotonic()
+    for old in candidates:
+        if old is None or old.generation is None or old.session_limit != snapshot.session_limit:
+            continue
+        if now - old.created_at >= SNAPSHOT_TTL_SECONDS or not generation.same_stores(old.generation):
+            continue
+        previous = old.projects.get(cursor.project_id)
+        if previous is None:
+            continue
+        order = previous.retained(cursor, now)
+        if previous.snapshot_id == cursor.snapshot_id:
+            order = _CursorOrder(old.created_at, cursor.snapshot_id,
+                                 tuple(map(session_order_key, previous.ordered_sessions)))
+        if order is not None:
+            return replace(snapshot, projects={cursor.project_id: replace(entry, prior_order=order)})
+    return snapshot
 
 
 def _session_matches_ids(session: dict[str, Any], target_ids: set[str]) -> bool:
@@ -287,7 +332,7 @@ def _copy_session_row(session: dict[str, Any], running_ids: set[str]) -> dict[st
 
 def _collect_shelf_sessions(
     ordered_sessions: list[dict[str, Any]],
-    page_ids: set[str],
+    page_ids: dict[str, int],
     pinned_ids: set[str],
     running_ids: set[str],
 ) -> list[dict[str, Any]]:
@@ -303,6 +348,25 @@ def _collect_shelf_sessions(
     return shelf
 
 
+def _page_window(project_id: str, ordered_sessions: list[dict], cursor: ParsedCursor | None,
+                 snapshot_id: str, limit: int, prior_order: _CursorOrder | None) -> tuple[list[dict], str | None]:
+    eligible = ordered_sessions
+    if cursor is not None:
+        anchor = (cursor.last_active, cursor.session_id)
+        if prior_order is not None:
+            current = {row["id"]: row for row in ordered_sessions}
+            keys = [k for k in prior_order.keys if k < anchor and k[1] in current]
+            rows = [current[sid] for _, sid in keys[:limit]]
+            if len(keys) <= limit:
+                return rows, None
+            # The row closing this page can itself have moved above the previous anchor.
+            timestamp, sid = keys[limit - 1]
+            return rows, encode_cursor(project_id, {"last_active": timestamp, "id": sid}, prior_order.snapshot_id)
+        eligible = [s for s in ordered_sessions if session_order_key(s) < anchor]
+    rows = eligible[:limit]
+    return rows, encode_cursor(project_id, rows[-1], snapshot_id) if len(eligible) > limit else None
+
+
 def slice_project_page(
     full_node: dict[str, Any],
     ordered_sessions: list[dict[str, Any]],
@@ -313,24 +377,15 @@ def slice_project_page(
     pinned_ids: set[str],
     running_ids: set[str],
     hydrate_lanes: bool,
+    prior_order: _CursorOrder | None = None,
 ) -> dict[str, Any]:
     """Produce one paged ``ProjectTreeNode`` dict without mutating ``full_node``."""
-    if cursor is None:
-        eligible = ordered_sessions
-    else:
-        anchor = (cursor.last_active, cursor.session_id)
-        eligible = [s for s in ordered_sessions if session_order_key(s) < anchor]
-
-    page_rows = [_copy_session_row(s, running_ids) for s in eligible[:limit]]
-    has_more = len(eligible) > limit
-    next_cursor = (
-        encode_cursor(full_node["id"], page_rows[-1], snapshot_id)
-        if (has_more and page_rows)
-        else None
-    )
-    page_id_set = {s["id"] for s in page_rows if s.get("id")}
+    selected, next_cursor = _page_window(full_node["id"], ordered_sessions, cursor, snapshot_id, limit, prior_order)
+    page_rows = [_copy_session_row(s, running_ids) for s in selected]
+    has_more = next_cursor is not None
+    positions = {row["id"]: i for i, row in enumerate(page_rows) if row.get("id")}
     shelf_rows = (
-        _collect_shelf_sessions(ordered_sessions, page_id_set, pinned_ids, running_ids)
+        _collect_shelf_sessions(ordered_sessions, positions, pinned_ids, running_ids)
         if cursor is None
         else []
     )
@@ -347,12 +402,14 @@ def slice_project_page(
                 "isKanban": bool(group.get("isKanban", False)),
                 "isGit": bool(group.get("isGit", True)),
                 "sessions": (
-                    [_copy_session_row(s, running_ids) for s in group.get("sessions") or [] if s.get("id") in page_id_set]
+                    [_copy_session_row(s, running_ids) for s in group.get("sessions") or [] if s.get("id") in positions]
                     if hydrate_lanes
                     else []
                 ),
                 "sessionCount": int(group.get("sessionCount", len(group.get("sessions") or []))),
             }
+            if prior_order is not None:
+                group_copy["sessions"].sort(key=lambda row: positions[row["id"]])
             groups.append(group_copy)
         repos.append({
             "id": repo["id"],
@@ -511,6 +568,8 @@ def _paged_read(
         # An unreadable token disables reuse, but still goes through the build cap.
         flight = ("paged", key, project_id, session_limit, generation or object())
         snapshot = hit or server._coalesced_tree_build(flight, build)
+        if cursor is not None and hit is None:
+            snapshot = _retain_cursor_order(key, snapshot, cursor)
         if reader is None:
             reader = stack.enter_context(open_long_read(db))
         yield snapshot, reader
@@ -583,6 +642,7 @@ def build_paged_project_sessions(
         pinned_ids=_normalize_id_set(pinned_ids),
         running_ids=set(running_ids or ()),
         hydrate_lanes=True,
+        prior_order=entry.retained(cursor, time.monotonic()) if cursor else None,
     )
     _hydrate_node_previews([sliced], fetch_previews)
     stamp_profile([sliced], profile_name)
