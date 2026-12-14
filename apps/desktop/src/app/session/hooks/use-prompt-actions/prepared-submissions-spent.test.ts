@@ -40,12 +40,12 @@ test('an admitted identity whose journal removal failed stays spent across a rel
   // Renderer reload: module memory is gone, the file entry is not.
   vi.resetModules()
   const reloaded = await import('./prepared-submissions')
-  expect(await reloaded.adoptPreparedSubmission(intent, 'admitted-id')).toBeUndefined()
+  expect(await reloaded.adoptPreparedSubmission(intent, 'admitted-id', { owner: entry.owner, source: entry.owner })).toBeUndefined()
   expect(await reloaded.readPreparedSubmission(intent)).toBeUndefined()
 
   // Storage recovers: the stale file entry is retired instead of lingering.
   journal.state.failing = false
-  await reloaded.listPreparedImageDrafts('stored', 'local::default')
+  await reloaded.listPreparedImageDrafts('stored', 'local::default', 'default')
   expect(journal.file()[intent]).toBeUndefined()
 })
 
@@ -84,8 +84,8 @@ test('two windows retiring different admitted entries keep both tombstones acros
     inWindow(storageView(shared).storage as unknown as Storage)
     vi.resetModules()
     const reloaded = await import('./prepared-submissions')
-    expect(await reloaded.adoptPreparedSubmission(intent('from A'), 'admitted-a')).toBeUndefined()
-    expect(await reloaded.adoptPreparedSubmission(intent('from B'), 'admitted-b')).toBeUndefined()
+    expect(await reloaded.adoptPreparedSubmission(intent('from A'), 'admitted-a', { owner, source: owner })).toBeUndefined()
+    expect(await reloaded.adoptPreparedSubmission(intent('from B'), 'admitted-b', { owner, source: owner })).toBeUndefined()
   } finally {
     inWindow(realStorage)
   }

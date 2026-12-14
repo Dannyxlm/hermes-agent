@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { CanonicalDesktopProtocol } from '@/api/canonical-protocol'
@@ -6,7 +6,9 @@ import { applyRuntimeInfo } from '@/app/session/hooks/use-session-actions/utils'
 import type { HermesGateway } from '@/hermes'
 import { I18nProvider } from '@/i18n/context'
 import { en } from '@/i18n/en'
-import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts } from '@/store/composer-queue'
+import {
+  $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts, isQueueParked, reconcileOwnerQueueHold
+} from '@/store/composer-queue'
 import * as gatewayStore from '@/store/gateway'
 import { reconcilePendingSubmissions } from '@/store/pending-submissions'
 import { $activeGatewayProfile } from '@/store/profile'
@@ -77,6 +79,58 @@ it('Delete on a server-queued card cancels its admission at the authority', asyn
   fireEvent.click(screen.getByRole('button', { name: en.composer.queueDelete }))
 
   await vi.waitFor(() => expect(request).toHaveBeenCalledWith('prompt.cancel', { session_id: 'runtime-1', admission_id: 'adm-1' }))
+})
+
+it('a stale panel cannot cancel, steer or edit a same-id admission on another profile', async () => {
+  const admission = { admission_id: 'shared', status: 'queued', controls: ['steer', 'replace'] }
+  reconcilePendingSubmissions('stored', [{ ...admission, user: 'first profile' }])
+  const request = vi.fn(async () => ({}))
+  const inputs = renderSlot(request)
+  await expand()
+  const row = rowButtons('first profile')
+
+  $activeGatewayProfile.set('second')
+  reconcilePendingSubmissions('stored', [{ ...admission, user: 'second profile' }])
+  fireEvent.click(row.getByRole('button', { name: en.composer.queueDelete }))
+  fireEvent.click(row.getByRole('button', { name: en.composer.queueSteer }))
+  fireEvent.click(row.getByRole('button', { name: en.composer.queueEdit }))
+  expect(request).not.toHaveBeenCalled()
+  expect(inputs.beginQueuedEdit).not.toHaveBeenCalled()
+  expect(inputs.steerQueuedNow).not.toHaveBeenCalled()
+
+  cleanup()
+  renderSlot(request)
+  await expand()
+  expect(screen.queryByText('first profile')).toBeNull()
+  expect(screen.getByText('second profile')).toBeTruthy()
+})
+
+it('a late Resume only releases the original owner and never drains the newly selected profile', async () => {
+  const key = 'resume-switch'
+  const row = { admission_id: 'held', status: 'queued', user: 'paused' }
+  reconcilePendingSubmissions(key, [row], undefined, true)
+  let finish!: () => void
+  const request = vi.fn(() => new Promise<void>(resolve => { finish = resolve }))
+  const inputs = renderSlot(request, {
+    activeQueueSessionKey: key, busy: false, queueParked: true, queuedPrompts: getQueuedPrompts(key)
+  })
+
+  try {
+    fireEvent.click(await screen.findByRole('button', { name: en.composer.queueResume }))
+    expect(request).toHaveBeenCalledWith('prompt.resume_queue', { session_id: 'runtime-1' })
+    $activeGatewayProfile.set('second')
+    reconcilePendingSubmissions(key, [row], undefined, true)
+    await act(async () => { finish() })
+    expect(isQueueParked(key)).toBe(true)
+    expect(inputs.drainNextQueued).not.toHaveBeenCalled()
+    $activeGatewayProfile.set('default')
+    expect(isQueueParked(key)).toBe(false)
+  } finally {
+    $activeGatewayProfile.set('second')
+    reconcileOwnerQueueHold(key, false)
+    $activeGatewayProfile.set('default')
+    reconcileOwnerQueueHold(key, false)
+  }
 })
 
 it('a server-queued card shows the Steer and Edit its owner serves, and never Next (RT-35)', async () => {

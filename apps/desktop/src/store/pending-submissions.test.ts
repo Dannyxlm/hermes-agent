@@ -5,7 +5,8 @@ import { CanonicalDesktopProtocol } from '@/api/canonical-protocol'
 import { handleSessionInfoEvent } from '@/app/session/hooks/use-message-stream/gateway-event/session-info'
 import type { GatewayEventContext } from '@/app/session/hooks/use-message-stream/gateway-event/types'
 import { applyRuntimeInfo } from '@/app/session/hooks/use-session-actions/utils'
-import { isSteerableEntry } from '@/store/composer-queue'
+import { draftStorageKey } from '@/store/composer-draft-owner'
+import { isSteerableEntry, queueCardForDraft } from '@/store/composer-queue'
 import type { SessionInfo } from '@/types/hermes'
 
 import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts, migrateQueuedPrompts, removeQueuedPrompt, simulateComposerQueueReloadForTests } from './composer-queue'
@@ -153,6 +154,40 @@ it('a steer in transfer hides its card without retiring it, so a return to the q
   expect(getQueuedPrompts('chat')).toEqual([])
 })
 
+it('only promotes matching-owner inputs and keeps the server card private after a profile switch', () => {
+  const a = { connectionId: 'mux', profile: 'alpha' }
+  const b = { connectionId: 'mux', profile: 'beta' }
+  const first = draftStorageKey('chat', a)
+  const second = draftStorageKey('chat', b)
+  const local = enqueueQueuedPrompt('chat', { id: 'shared', text: 'alpha only', localDraftKey: first,
+    attachments: [{ id: 'one', label: 'private', kind: 'file', refText: '@file:one' }] })
+  const listed = { admission_id: 'from-b', input_id: 'shared', user: 'beta', status: 'queued' }
+  reconcilePendingSubmissions('chat', [listed], undefined, undefined, b)
+  expect(getQueuedPrompts('chat').filter(entry => queueCardForDraft(entry, first))).toEqual([local])
+  expect(getQueuedPrompts('chat').filter(entry => queueCardForDraft(entry, second))).toMatchObject([
+    { id: 'from-b', text: 'beta', attachments: [], serverStatus: 'queued' }
+  ])
+  reconcilePendingSubmissions('chat', [{ ...listed, admission_id: 'from-a', user: 'alpha only' }], undefined, undefined, a)
+  simulateComposerQueueReloadForTests()
+  const visible = (key: string) => getQueuedPrompts('chat').filter(entry => queueCardForDraft(entry, key))
+  expect(visible(first)).toMatchObject([{ id: 'from-a', serverStatus: 'queued', attachments: [{ label: 'private' }] }])
+  expect(visible(second)).toMatchObject([{ id: 'from-b', text: 'beta', attachments: [] }])
+  reconcilePendingSubmissions('chat', [], undefined, undefined, b)
+  expect(visible(second)).toEqual([])
+  expect(visible(first)).toHaveLength(1)
+})
+
+it('does not inherit a foreign admission’s text when another owner omits its payload', () => {
+  const listed = { admission_id: 'shared', status: 'queued' }
+  reconcilePendingSubmissions('chat', [{ ...listed, user: 'private' }])
+  $activeGatewayProfile.set('beta')
+  reconcilePendingSubmissions('chat', [listed])
+  expect(getQueuedPrompts('chat').filter(entry => queueCardForDraft(entry, draftStorageKey('chat', 'beta'))))
+    .toMatchObject([{ text: '', attachments: [] }])
+  expect(getQueuedPrompts('chat').filter(entry => queueCardForDraft(entry, 'chat')))
+    .toMatchObject([{ text: 'private' }])
+})
+
 it('reconciles server queue by identity without replaying or duplicating local entries', () => {
   enqueueQueuedPrompt('chat', { id: 'one', text: 'same', attachments: [] })
   enqueueQueuedPrompt('chat', { id: 'local', text: 'same', attachments: [] })
@@ -206,7 +241,15 @@ it.each(['profile', 'connection'])('does not borrow controls from a same-id fore
   else { $connection.set({ mode: 'remote', connectionId: 'other' } as never) }
 
   reconcilePendingSubmissions('chat', [{ admission_id: 'foreign', status: 'queued', user: 'old', execution_generation: 1, controls: ['cancel'] }])
-  expect(getQueuedPrompts('chat')).toMatchObject([{ serverStatus: 'unknown', serverControls: [] }])
+  // Each owner gets its own controls, even when the admission id and
+  // transport session collide. No status or generation crosses owners.
+  const target = draftStorageKey('chat', $activeGatewayProfile.get(), $connection.get()?.connectionId)
+  expect(getQueuedPrompts('chat').filter(entry => queueCardForDraft(entry, target))).toMatchObject([
+    { serverStatus: 'queued', serverControls: ['cancel'], serverExecutionGeneration: 1, text: 'old' }
+  ])
+  expect(getQueuedPrompts('chat').filter(entry => queueCardForDraft(entry, 'chat'))).toMatchObject([
+    { serverStatus: 'unknown', serverControls: ['resolve_unknown'], serverExecutionGeneration: 8, text: 'lost' }
+  ])
 })
 
 it('a stale queued frame cannot invent canonical Stop permission or borrow a foreign owner control', () => {
@@ -216,7 +259,9 @@ it('a stale queued frame cannot invent canonical Stop permission or borrow a for
   reconcilePendingSubmissions('chat', [{ admission_id: 'foreign', status: 'unknown', user: 'lost', execution_generation: 8, controls: ['resolve_unknown'] }])
   $activeGatewayProfile.set('foreign')
   reconcilePendingSubmissions('chat', [{ admission_id: 'foreign', status: 'queued', user: 'old', execution_generation: 1, controls: ['cancel'] }])
-  expect(getQueuedPrompts('chat').every(entry => !entry.serverControls?.length)).toBe(true)
+  const visible = getQueuedPrompts('chat').filter(entry => queueCardForDraft(entry, draftStorageKey('chat', 'foreign')))
+  expect(visible).toMatchObject([{ serverControls: ['cancel'] }])
+  expect(visible.every(entry => !entry.serverControls?.includes('resolve_unknown') && !entry.serverControls?.includes('interrupt'))).toBe(true)
 })
 
 it.each([

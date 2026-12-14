@@ -1,9 +1,12 @@
 import { useEffect } from 'react'
 
 import { migrateSessionDraft } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
 import { migrateQueuedPrompts } from '@/store/composer-queue'
-import { shouldMigrateComposerScope } from '@/store/session'
+import { $connection, knownSessionOwner, shouldMigrateComposerScope } from '@/store/session'
 import type { SessionInfo } from '@/types/hermes'
+
+import { useComposerScope } from '../composer/scope'
 
 /**
  * Move a draft and its queued prompts onto the durable lineage key when
@@ -19,12 +22,17 @@ export function useComposerScopeMigration(
   queueSessionKey: null | string,
   sessions: readonly SessionInfo[]
 ): void {
+  const scope = useComposerScope()
   useEffect(() => {
-    if (!shouldMigrateComposerScope(selectedSessionId, queueSessionKey, sessions)) {
+    if (!selectedSessionId || !queueSessionKey || !shouldMigrateComposerScope(selectedSessionId, queueSessionKey, sessions)) {
       return
     }
 
-    migrateSessionDraft(selectedSessionId, queueSessionKey)
+    const owner = scope.connectionId
+      ? { connectionId: scope.connectionId, profile: scope.profile || 'default' }
+      : scope.profile || knownSessionOwner(sessions, selectedSessionId)
+    const ambient = scope.target === 'main' ? $connection.get()?.connectionId : null
+    migrateSessionDraft(draftStorageKey(selectedSessionId, owner, ambient), draftStorageKey(queueSessionKey, owner, ambient))
     migrateQueuedPrompts(selectedSessionId, queueSessionKey)
-  }, [queueSessionKey, selectedSessionId, sessions])
+  }, [queueSessionKey, scope, selectedSessionId, sessions])
 }

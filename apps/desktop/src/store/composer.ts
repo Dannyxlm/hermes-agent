@@ -295,6 +295,13 @@ export const isFreshDraftScope = (key: string | null | undefined): boolean =>
   (key === NEW_SESSION_DRAFT_KEY ||
     (key.startsWith(NEW_SESSION_DRAFT_KEY) && key.length > NEW_SESSION_DRAFT_KEY.length))
 
+/** Unlike the primary fresh chat, each pending tile must keep its own scope in the outbox. */
+export const isTileDraftScope = (key: string | null | undefined): boolean => Boolean(key?.startsWith('__new__:tile:'))
+
+/** Only the primary fresh composer uses a null scope in the send contract. */
+export const submissionScope = (key: string | null | undefined) =>
+  !key || (isFreshDraftScope(key) && !isTileDraftScope(key)) ? null : key
+
 // A null/empty scope IS the current fresh-chat lifecycle — resolve it to that
 // lifecycle's own key so every stash/read/migrate consumer below addresses the
 // active fresh bucket instead of the shared legacy one.
@@ -541,7 +548,7 @@ export function stashSessionDraft(scope: string | null | undefined, text: string
 
   if (text.trim() || attachments.length > 0) {
     draftsBySession.set(key, cloneDraft({ attachments, text }))
-  } else if (isFreshDraftScope(key)) {
+  } else if (isFreshDraftScope(key) && !isTileDraftScope(key)) {
     // The fresh draft was sent or emptied — a restore notice has nothing left
     // to undo.
     $restoredDraftNotice.set(null)
@@ -642,7 +649,7 @@ export const pendingNewSessionDraftKey = (): string | null => announcedNewSessio
 /** Consume the announcement; move the `__new__` draft when it names `toKey`.
  *  True when the announcement named `toKey` (the caller hands the rest of the
  *  pre-session chat over), even if there was no draft text to move. */
-export function adoptNewSessionDraft(toKey: string | null | undefined): boolean {
+export function adoptNewSessionDraft(toKey: string | null | undefined, storageKey = toKey): boolean {
   const announced = announcedNewSessionDraftKey
   announcedNewSessionDraftKey = null
 
@@ -650,7 +657,7 @@ export function adoptNewSessionDraft(toKey: string | null | undefined): boolean 
     return false
   }
 
-  migrateSessionDraft(null, toKey)
+  migrateSessionDraft(null, storageKey)
 
   return true
 }

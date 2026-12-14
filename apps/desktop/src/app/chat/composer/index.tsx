@@ -85,7 +85,6 @@ import { useComposerQueue } from './hooks/use-composer-queue'
 import { useComposerScreenshot } from './hooks/use-composer-screenshot'
 import { useComposerSubmit } from './hooks/use-composer-submit'
 import { triggerKeyUpHandler, useComposerTrigger } from './hooks/use-composer-trigger'
-import { useComposerUndo } from './hooks/use-composer-undo'
 import { useComposerUrlDialog } from './hooks/use-composer-url-dialog'
 import { useComposerVoice } from './hooks/use-composer-voice'
 import { useEmojiCompletions } from './hooks/use-emoji-completions'
@@ -112,7 +111,7 @@ import {
   insertComposerContentsAtCaret,
   RICH_INPUT_SLOT
 } from './rich-editor'
-import { useComposerScope, useComposerSurfaceId } from './scope'
+import { composerDraftKey, useComposerScope, useComposerSurfaceId } from './scope'
 import { SendTargetHint } from './send-target-hint'
 import { ComposerStatusStack } from './status-stack'
 import { SessionStatusDrawer, StatusDrawerToggle } from './status-stack/drawer'
@@ -289,7 +288,6 @@ function composerDockStyle(
 
 /** Coordinates IME composition state and deferred trigger-list dismissal on blur. */
 function useEditorBlurComposition({
-  activeQueueSessionKey,
   clearComposing,
   closeTrigger,
   composingRef,
@@ -298,7 +296,6 @@ function useEditorBlurComposition({
   setComposing,
   voiceConversationActive
 }: {
-  activeQueueSessionKey: string | null
   clearComposing: () => void
   closeTrigger: () => void
   composingRef: { current: boolean }
@@ -320,12 +317,6 @@ function useEditorBlurComposition({
     },
     []
   )
-
-  // A session switch swaps the draft under the editor; any preedit from the old
-  // session is gone, so a flag left true would hide the Portal headline forever.
-  useEffect(() => {
-    clearComposing()
-  }, [activeQueueSessionKey, clearComposing])
 
   // The editor is replaced for a voice conversation and cannot own a
   // composition while disabled; either way any live preedit is gone.
@@ -491,7 +482,9 @@ export function ChatBar({
     gatewayDisabled,
     activeQueueSessionKey,
     sessionId,
-    profile
+    profile,
+    Boolean(scope.awaitingCreate),
+    busy
   )
   const guidedChat = useSetupChatView()
   const statusDrawer = useStatusDrawer(activeQueueSessionKey, { compact: compactSheet.enabled, setupChat: guidedChat })
@@ -583,32 +576,28 @@ export function ChatBar({
     isHelpHint,
     isSteerableText,
     loadIntoComposer,
+    recordUndoPoint,
+    redo,
     rememberDraftRetry,
     requestMainFocus,
     sessionIdRef,
     setComposerText,
     stashAt,
     syncDraftFromEditor,
-    takeDraftRetry
-  } = useComposerDraft({ activeQueueSessionKey, focusKey, inputDisabled, queueEditRef, sessionId })
+    takeDraftRetry,
+    undo
+  } = useComposerDraft({
+    activeQueueSessionKey,
+    focusKey,
+    inputDisabled,
+    onDraftReplaced: clearComposing,
+    queueEditRef,
+    sessionId
+  })
 
   useComposerScreenshot({ sessionKey: activeQueueSessionKey, focusKey, onAttachImageBlob })
 
-  // Undo/redo. The rich editor bypasses Chromium's editing pipeline for speed,
-  // which also bypasses its undo stack — so we own the stack and every edit
-  // path below banks its pre-edit state through `recordUndoPoint`.
-  const { recordUndoPoint, redo, resetUndoHistory, undo, withUndoPoint } = useComposerUndo({
-    editorRef,
-    syncDraftFromEditor
-  })
-
   useComposerImageRequests(scope.target, onAttachImageBlob, activeQueueSessionKey)
-
-  // Prior history belongs to the draft that just left — undoing into another
-  // conversation's text is worse than having none.
-  useEffect(() => {
-    resetUndoHistory()
-  }, [activeQueueSessionKey, resetUndoHistory])
 
   // "Add URL" dialog — open/value state, autofocus, and submit (host onAddUrl or
   // an @url: directive into the draft).
@@ -625,9 +614,11 @@ export function ChatBar({
     drainNextQueued,
     editingQueuedPrompt,
     exitQueuedEdit,
+    hasQueueContent,
     queueCurrentDraft,
     queueEdit,
     queueParked,
+    queueRecovery,
     queuedPrompts,
     sendQueuedNow,
     steerQueuedNow,
@@ -650,7 +641,7 @@ export function ChatBar({
     sessionLoading
   })
 
-  const statusStackVisible = queuedPrompts.length > 0 || statusPresent
+  const statusStackVisible = hasQueueContent || statusPresent
 
   // One polite live region for BOTH bodies, owned here so the Stop button and every Escape path
   // (editor handler + global chat handler) land on the same "Stopped" announcement.
@@ -832,44 +823,34 @@ export function ChatBar({
     scheduleFlushEditorToDraft(event.currentTarget)
   }
 
-  // Native typing/deleting mutates the DOM through Chromium's editing pipeline,
-  // whose undo stack we've taken over — so bank the pre-edit state here, before
-  // the change lands. `beforeinput` is the only hook that still sees the old
-  // text. Consecutive keystrokes coalesce into one entry, so ⌘Z steps back by a
-  // burst rather than a character.
-  const handleEditorBeforeInput = (event: FormEvent<HTMLDivElement>) => {
-    const inputType = (event.nativeEvent as InputEvent).inputType
+  // Capture before the native cut, even on hosts that omit deleteByCut.
 
-    // Undo/redo are ours (handled in useComposerUndo + keydown), and IME preedit
-    // is not a committed edit — compositionend is where that text becomes real.
-    if (inputType === 'historyUndo' || inputType === 'historyRedo' || composingRef.current) {
-      return
-    }
-
-    recordUndoPoint({ coalesce: inputType === 'insertText' || inputType === 'deleteContentBackward' })
-  }
-
-  // Cut never reaches the handler above: React's onBeforeInput is a
-  // keypress/textInput polyfill and does not observe the native
-  // `beforeinput` event, so Chromium's deleteByCut input type is invisible to
-  // it. The native `cut` clipboard event still fires before the DOM mutation,
-  // which is where the pre-edit snapshot has to be banked or ⌘Z skips the cut.
   const handleCut = () => {
     recordUndoPoint()
   }
 
   const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
+    const editor = event.currentTarget
+    const pastedKey = draftScopeRef.current
+    // A delayed paste can follow this exact editor's creation acknowledgement.
+    // A different owner may reuse its stored id but must not receive its chips.
+    const isCurrent = () => {
+      if (!editor.isConnected) {
+        return false
+      }
+
+      if (draftScopeRef.current === pastedKey) {
+        return true
+      }
+
+      const bound = scope.$draftBinding?.get()
+      return Boolean(bound && pastedKey === scope.draftKey &&
+        draftScopeRef.current === composerDraftKey(bound.storedSessionId, scope))
+    }
     const imageBlobs = extractClipboardImageBlobs(event.clipboardData)
 
     if (imageBlobs.length > 0 && onAttachImageBlob) {
       triggerHaptic('selection')
-
-      // Capture the surface and session this paste was aimed at. A paste can
-      // yield the editor before its images finish saving; the remaining blobs
-      // must not land in the composer of another session (or a dead editor).
-      const editor = event.currentTarget
-      const pastedSessionKey = activeQueueSessionKeyRef.current
-      const isCurrent = () => editor.isConnected && activeQueueSessionKeyRef.current === pastedSessionKey
 
       // Serialize a multi-image paste so chips keep clipboard order: attach
       // writes the chip only after its bytes are saved, so firing the saves in
@@ -950,17 +931,14 @@ export function ChatBar({
     // paste is never lost; a paste rejected as too large is dropped after the
     // error toast rather than flooding the editor.
     if (onAttachPastedText && shouldConvertPasteToAttachment(pastedText)) {
-      const editor = event.currentTarget
-      const pastedSessionKey = activeQueueSessionKeyRef.current
-
-      void Promise.resolve(onAttachPastedText(pastedText)).then(attached => {
+      void Promise.resolve(onAttachPastedText(pastedText, isCurrent)).then(attached => {
         if (attached) {
           triggerHaptic('selection')
 
           return
         }
 
-        if (!editor.isConnected || activeQueueSessionKeyRef.current !== pastedSessionKey) {
+        if (!isCurrent()) {
           return
         }
 
@@ -978,10 +956,10 @@ export function ChatBar({
     // A paste into an open `@url:`/`@file:` scope CONSUMES that scope instead of
     // stacking on it — the scope is the browse mode the user is pasting into,
     // not text they typed and want to keep (`@url:@url:\`https://…\``).
-    const scope = openDirectiveScope(event.currentTarget)
+    const directive = openDirectiveScope(event.currentTarget)
 
     recordUndoPoint()
-    insertComposerContentsAtCaret(event.currentTarget, pathifyRefs(linkifyUrls(pastedText)), scope)
+    insertComposerContentsAtCaret(event.currentTarget, pathifyRefs(linkifyUrls(pastedText)), directive)
     scheduleFlushEditorToDraft(event.currentTarget)
   }
 
@@ -1054,7 +1032,7 @@ export function ChatBar({
       !event.metaKey &&
       !event.ctrlKey &&
       !event.altKey &&
-      withUndoPoint(() => deleteChipBeforeCaret(event.currentTarget))
+      deleteChipBeforeCaret(event.currentTarget, recordUndoPoint)
     ) {
       event.preventDefault()
       flushEditorToDraft(event.currentTarget)
@@ -1066,7 +1044,7 @@ export function ChatBar({
     // drafts (Ctrl+A → Delete froze ~1.3s). Collapsed carets fall through.
     if (
       (event.key === 'Backspace' || event.key === 'Delete') &&
-      withUndoPoint(() => deleteSelectionInEditor(event.currentTarget))
+      deleteSelectionInEditor(event.currentTarget, recordUndoPoint)
     ) {
       event.preventDefault()
       flushEditorToDraft(event.currentTarget)
@@ -1074,18 +1052,8 @@ export function ChatBar({
       return
     }
 
-    // A typed link finished with a space chips like a pasted one — the space
-    // itself rides along inside the insert. Same for a bare `@path` — a
-    // hand-typed or Tab-descended path chips into the `@file:`/`@folder:` ref it
-    // means, instead of submitting as plain text the backend never resolves.
-    //
-    // Both conversions only ever run on Space, and both bail before mutating
-    // otherwise. Taking an undo snapshot for every other key (the old shape)
-    // meant cloning the draft's whole snapshot twice per keystroke for edits
-    // that immediately returned false. One snapshot now covers the pair: the
-    // URL attempt does not mutate on its false path, so the same pre-edit state
-    // is still valid when the path attempt runs.
-    if (event.key === ' ' && withUndoPoint(() => chipTypedUrlOnSpace(event) || chipTypedPathOnSpace(event))) {
+    // Commit a typed link or path as one edit. Plain prose stays native.
+    if (chipTypedUrlOnSpace(event, recordUndoPoint) || chipTypedPathOnSpace(event, recordUndoPoint)) {
       event.preventDefault()
       flushEditorToDraft(event.currentTarget)
 
@@ -1338,7 +1306,7 @@ export function ChatBar({
       // fast / via IME while busy still reaches submitDraft() and gets queued
       // instead of being mistaken for an empty Enter.
       if (busy && !hasLivePayload) {
-        const head = queuedPrompts.find(entry => entry.id !== queueEdit?.entryId)
+        const head = queuedPrompts.find(entry => !entry.manualOnly && entry.id !== queueEdit?.entryId)
 
         if (head) {
           void deliverQueuedNow(head.id)
@@ -1502,7 +1470,6 @@ export function ChatBar({
   })
   const inputWidthClass = composerInputWidthClassFor(redesigned, stacked)
   const blurCompositionHandlers = useEditorBlurComposition({
-    activeQueueSessionKey,
     clearComposing,
     closeTrigger,
     composingRef,
@@ -1534,7 +1501,6 @@ export function ChatBar({
         data-placeholder={placeholder}
         data-slot={RICH_INPUT_SLOT}
         dir={textDirection}
-        onBeforeInput={handleEditorBeforeInput}
         {...blurCompositionHandlers}
         onCut={handleCut}
         onDragOver={handleInputDragOver}
@@ -1594,7 +1560,7 @@ export function ChatBar({
             hasComposerPayload={hasComposerPayload}
             onRestoreImage={(text, restored, id) => {
               loadIntoComposer(text, restored)
-              rememberDraftRetry(activeQueueSessionKey, draftRetry(id, text, restored))
+              rememberDraftRetry(draftScopeRef.current, draftRetry(id, text, restored))
             }}
             requestBusyConfig={requestBusyConfig}
             setupGuide={setupGuide}
@@ -1616,6 +1582,7 @@ export function ChatBar({
                 gateway,
                 queueEdit,
                 queueParked,
+                queueRecovery,
                 queuedPrompts,
                 sendQueuedNow,
                 sessionId,

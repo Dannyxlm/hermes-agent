@@ -2,9 +2,11 @@ import type { ReadableAtom } from 'nanostores'
 import { createContext, useContext } from 'react'
 
 import type { ChatMessage } from '@/lib/chat-messages'
-import { type ComposerAttachmentScope, mainComposerScope } from '@/store/composer'
+import { type ComposerAttachmentScope, isFreshDraftScope, mainComposerScope } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
 import { $activeSessionAwaitingInput } from '@/store/prompts'
-import { $messages } from '@/store/session'
+import { $connection, $messages } from '@/store/session'
+import { knownOwnerForSession } from '@/store/session-states'
 
 import type { ComposerTarget } from './focus'
 
@@ -15,9 +17,8 @@ import type { ComposerTarget } from './focus'
  * mounts its ChatBar under its own scope, so N composers coexist: separate
  * attachment chips, separate focus/insert routing, separate Esc semantics.
  *
- * Draft TEXT needs no scoping — it lives in each ChatBar's contentEditable +
- * draftRef and stashes per session key (`stashSessionDraft`), which already
- * differs per surface.
+ * The live text stays in each ChatBar's editor and draftRef. Persisted text,
+ * retry identity and interrupted sends share the owning chat's draft key.
  */
 export interface ComposerScope {
   /** This scope's "turn parked on user input" edge — gates Esc-to-stop. */
@@ -36,6 +37,28 @@ export interface ComposerScope {
   profile?: null | string
   /** Focus-bus routing key (`'main'` | `'tile:<id>'`). */
   target: ComposerTarget
+  /** Isolated local bucket before a tile has a stored session. */
+  draftKey?: string
+  /** Only this pending tile's confirmed session.create can move its editor and held sends. */
+  $draftBinding?: ReadableAtom<{ storedSessionId: string } | null>
+  awaitingCreate?: { preview: string }
+}
+
+/** Freeze the storage destination when its editor mounts or is assigned.
+ *  A delayed submit or debounce must never re-resolve against a new host. */
+export function composerDraftKey(id: string, scope: ComposerScope): string {
+  if (isFreshDraftScope(id)) {
+    return id
+  }
+
+  if (scope.connectionId) {
+    return draftStorageKey(id, { connectionId: scope.connectionId, profile: scope.profile || 'default' })
+  }
+
+  const owner = scope.profile || knownOwnerForSession(id)
+  const connectionId = scope.target === 'main' ? $connection.get()?.connectionId : null
+
+  return draftStorageKey(id, owner, connectionId)
 }
 
 export const MAIN_COMPOSER_SCOPE: ComposerScope = {

@@ -1,5 +1,6 @@
 import { onListedSubmissions } from './admitted-submissions'
-import { draftKey as scopeKey } from './composer'
+import { type ComposerAttachment, isTileDraftScope, revokeAttachmentPreviewUrls, draftKey as scopeKey } from './composer'
+import { draftAddress } from './composer-draft-owner'
 import { type ComposerDraftRetry, draftRetryTextMatches } from './composer-draft-retry'
 import { sendLanded } from './composer-outbox-landed'
 
@@ -35,18 +36,32 @@ interface OutboxEntry {
 // entry as owned by a live page for every other window of the origin.
 const ownedHere = new Map<string, () => void>()
 
+// A refused send can be parked behind newer edits. Keep its live file handles in
+// this page only. A durable journal stays authoritative across windows. Only a
+// send we could not journal can use its in-memory copy without a stored record.
+const deferred = new Map<string, { entry: OutboxEntry; attachments: ComposerAttachment[]; localOnly: boolean }>()
+
 const entryKey = (scope: string, id: string) => `${PREFIX}${JSON.stringify([scope, id])}`
+const scopePrefix = (scope: string) => `${PREFIX}[${JSON.stringify(scope)},`
 const lockName = (key: string) => `${key}:owner`
 
 const locks = () => (typeof navigator === 'undefined' ? undefined : navigator.locks)
 
 function read(key: string): OutboxEntry | undefined {
+  const held = deferred.get(key)
   try {
-    const entry = JSON.parse(window.localStorage.getItem(key) || 'null') as OutboxEntry | null
+    const entry: OutboxEntry | null = held?.localOnly ? held.entry : JSON.parse(window.localStorage.getItem(key) || 'null')
+
+    if (held && (entry?.at !== held.entry.at || Date.now() - held.entry.at >= ENTRY_TTL_MS)) {
+      // Expired, replaced or consumed by a different window.
+      releaseDeferred(key)
+    }
 
     return entry &&
       typeof entry.scope === 'string' &&
       typeof entry.retry?.text === 'string' &&
+      typeof entry.retry.id === 'string' &&
+      entryKey(entry.scope, entry.retry.id) === key &&
       typeof entry.at === 'number' &&
       Date.now() - entry.at < ENTRY_TTL_MS
       ? entry
@@ -56,16 +71,55 @@ function read(key: string): OutboxEntry | undefined {
   }
 }
 
-function write(key: string, entry: OutboxEntry | undefined): void {
+function releaseDeferred(key: string, discard = true) {
+  const held = deferred.get(key)
+  if (held && discard) { revokeAttachmentPreviewUrls(held.attachments) }
+  deferred.delete(key)
+}
+
+function remove(key: string, discard = true) {
+  if (!deferred.get(key)?.localOnly) { write(key, undefined) }
+  releaseDeferred(key, discard)
+}
+
+function write(key: string, entry: OutboxEntry | undefined): 'ok' | 'quota' | 'blocked' {
   try {
     if (entry) {
       window.localStorage.setItem(key, JSON.stringify(entry))
     } else {
       window.localStorage.removeItem(key)
     }
-  } catch {
+
+    return 'ok'
+  } catch (error) {
     // Best-effort like the draft text itself (quota/private mode never blocks a send).
+    return error instanceof DOMException && error.name === 'QuotaExceededError' ? 'quota' : 'blocked'
   }
+}
+
+/** Prefer keeping the old record until the new one exists. Near quota there
+ *  may only be room for one. Retry in that slot and put it back on failure. */
+function transfer(from: string, to: string, entry: OutboxEntry): boolean {
+  const status = write(to, entry)
+  if (status === 'ok') {
+    write(from, undefined)
+
+    return true
+  }
+
+  // Some read-only stores report quota on *every* set, even on the old slot.
+  const original = status === 'quota' && read(from)
+  if (!original || write(from, original) !== 'ok' || write(from, undefined) !== 'ok') {
+    return false
+  }
+
+  if (write(to, entry) === 'ok') {
+    return true
+  }
+
+  write(from, original)
+
+  return false
 }
 
 function hold(key: string): void {
@@ -78,36 +132,73 @@ function hold(key: string): void {
 export interface OutgoingSend {
   /** The send's draft scope changed (a fresh chat's create handoff assigned its session). */
   move: (scope: string | null) => void
+  /** New edits occupy this composer. Offer the interrupted intent on a
+   *  later empty load, after checking whether the owner already admitted it. */
+  defer: (attachments?: ComposerAttachment[]) => void
   /** The composer knows the outcome: drop the entry and release its owner lock. */
   retire: () => void
 }
 
 /** Journal one send synchronously, before any await of the send chain can be cut by unload. */
 export function journalOutgoingSend(scope: string | null, retry: ComposerDraftRetry): OutgoingSend {
-  const at = Date.now()
-  let key = entryKey(scopeKey(scope), retry.id)
-  write(key, { at, scope: scopeKey(scope), retry })
+  const entry = { at: Date.now(), scope: scopeKey(scope), retry }
+  let key = entryKey(entry.scope, retry.id)
+  let saved = key
+  let localOnly = write(key, entry) !== 'ok'
   hold(key)
 
-  const release = () => {
-    write(key, undefined)
-    const unlock = ownedHere.get(key)
-    ownedHere.delete(key)
+  const release = (held: string) => {
+    const unlock = ownedHere.get(held)
+    ownedHere.delete(held)
     unlock?.()
   }
 
+  const saveAssignment = () => {
+    if (saved !== key && transfer(saved, key, entry)) {
+      localOnly = false
+      release(saved)
+      saved = key
+    }
+  }
+
+  const finish = (retire: boolean, attachments: ComposerAttachment[] = []) => {
+    if (retire) {
+      if (!localOnly) { write(saved, undefined) }
+      releaseDeferred(key)
+    } else if (ownedHere.has(key)) {
+      saveAssignment()
+      if (attachments.length || localOnly) {
+        const retainedKey = localOnly ? key : saved
+        deferred.set(retainedKey, { entry, attachments, localOnly })
+      }
+    }
+    release(key)
+    if (saved !== key) {
+      release(saved)
+    }
+  }
+
   return {
+    defer: attachments => finish(false, attachments),
     move: next => {
-      if (!ownedHere.has(key) || entryKey(scopeKey(next), retry.id) === key) {
+      const nextScope = scopeKey(next)
+      const destination = entryKey(nextScope, retry.id)
+      if (!ownedHere.has(key) || destination === key) {
         return
       }
 
-      release()
-      key = entryKey(scopeKey(next), retry.id)
-      write(key, { at, scope: scopeKey(next), retry })
-      hold(key)
+      // Keep the assigned scope live even when only its old record fits.
+      if (saved !== key) {
+        release(key)
+      }
+      key = destination
+      entry.scope = nextScope
+      if (key !== saved) {
+        hold(key)
+        saveAssignment()
+      }
     },
-    retire: release
+    retire: () => finish(true)
   }
 }
 
@@ -116,7 +207,7 @@ export function journalOutgoingSend(scope: string | null, retry: ComposerDraftRe
 // answer: `withdraw` takes the offered draft back if the composer still holds it untouched.
 const WITHDRAW_WATCH_MS = 120_000
 
-function withdrawOnceListed(entry: OutboxEntry, withdraw: (retry: ComposerDraftRetry) => void): void {
+function withdrawOnceListed(entry: OutboxEntry, { current, withdraw }: InterruptedSendHandlers): void {
   let stop = () => {}
   const timer = setTimeout(() => stop(), WITHDRAW_WATCH_MS)
 
@@ -124,36 +215,134 @@ function withdrawOnceListed(entry: OutboxEntry, withdraw: (retry: ComposerDraftR
     if (ids.has(entry.retry.id)) {
       clearTimeout(timer)
       stop()
-      withdraw(entry.retry)
+      if (current()) {
+        withdraw(entry.retry)
+      }
     }
   })
 }
 
-/** Outbox keys no live page of this window holds, oldest first. Expired or unreadable entries are
- *  deleted on the way (`scope` given: only that scope's are returned). */
+/** Outbox keys no live page of this window holds. Sweep expired entries
+ *  only when opening that exact scope. A global inventory is read-only. */
 function orphanKeys(scope?: string): string[] {
   const keys: string[] = []
   const dead: string[] = []
+  const prefix = scope === undefined ? PREFIX : scopePrefix(scope)
 
-  for (let index = 0; index < window.localStorage.length; index += 1) {
-    const key = window.localStorage.key(index)
+  if (scope !== undefined && !draftAddress(scope)) {
+    return keys
+  }
 
-    if (!key?.startsWith(PREFIX) || ownedHere.has(key)) {
+  const candidates = new Set(deferred.keys())
+  try {
+    const storage = window.localStorage
+    const count = storage.length
+    for (let index = 0; index < count; index += 1) {
+      const key = storage.key(index)
+      if (key?.startsWith(prefix)) { candidates.add(key) }
+    }
+  } catch {
+    // A private window may deny even the localStorage getter.
+  }
+
+  for (const key of candidates) {
+    if (!key.startsWith(prefix) || ownedHere.has(key)) {
       continue
     }
 
     const entry = read(key)
 
-    if (!entry) {
+    if (!entry && scope !== undefined) {
       dead.push(key)
-    } else if (scope === undefined || entry.scope === scope) {
+    } else if (entry && (scope !== undefined || draftAddress(entry.scope))) {
       keys.push(key)
     }
   }
 
-  dead.forEach(key => write(key, undefined))
+  dead.forEach(key => remove(key))
 
   return keys.sort()
+}
+
+// A failed create or a reload can leave an earlier send behind a newer
+// draft. The live assignment listener moves only sends this page still owns.
+const tileTransfers = new Map<string, Promise<unknown>>()
+
+export function migrateInterruptedTileSends(from: string, to: string): void {
+  if (!isTileDraftScope(from) || from === to || !draftAddress(to)) {
+    return
+  }
+
+  const move = (key: string) => {
+    const entry = read(key)
+    if (!entry || ownedHere.has(key)) {
+      return
+    }
+
+    const destination = entryKey(to, entry.retry.id)
+    if (!ownedHere.has(destination) && !read(destination)) {
+      const next = { ...entry, scope: to }
+      const held = deferred.get(key)
+      const moved = transfer(key, destination, next)
+      if (held && (moved || held.localOnly)) {
+        deferred.delete(key)
+        deferred.set(destination, { ...held, entry: next, localOnly: !moved })
+      }
+    }
+  }
+
+  try {
+    const keys = orphanKeys(from)
+    const manager = locks()
+    if (!manager || !keys.length) {
+      keys.forEach(move)
+
+      return
+    }
+
+    // Never take an entry from a live window. A freshly mounted empty
+    // composer can wait for the lock check without delaying the tab itself.
+    const done = Promise.allSettled(
+      keys.map(key => manager.request(lockName(key), { ifAvailable: true }, lock => (lock ? move(key) : undefined)))
+    )
+    tileTransfers.set(to, done)
+    void done.then(() => {
+      if (tileTransfers.get(to) === done) {
+        tileTransfers.delete(to)
+      }
+    })
+  } catch {
+    // Blocked storage cannot prevent session creation.
+  }
+}
+
+/** A fresh binding cannot inherit a different chat's in-flight or interrupted
+ *  send. Unlike orphan recovery, this check never adopts or prunes entries. */
+export function hasOutgoingSend(...scopes: string[]): boolean {
+  const prefixes = scopes.map(scope => scopePrefix(scopeKey(scope)))
+  for (const key of ownedHere.keys()) {
+    if (prefixes.some(prefix => key.startsWith(prefix))) {
+      return true
+    }
+  }
+  for (const key of deferred.keys()) {
+    if (prefixes.some(prefix => key.startsWith(prefix)) && read(key)) { return true }
+  }
+
+  try {
+    const storage = window.localStorage
+    const count = storage.length
+    for (let index = 0; index < count; index += 1) {
+      const key = storage.key(index)
+      if (key?.startsWith(PREFIX) && prefixes.some(prefix => key.startsWith(prefix)) && read(key)) {
+        return true
+      }
+    }
+  } catch {
+    // Private windows can lack localStorage. Live sends were checked above.
+  }
+
+  return false
 }
 
 /** Stored-session scopes with an interrupted send (the dead-session prune probes these). */
@@ -163,12 +352,14 @@ export function interruptedSendScopes(): string[] {
 
 /** The session is gone: its interrupted sends can never be offered again. */
 export function dropInterruptedSends(scope: string): void {
-  orphanKeys(scope).forEach(key => write(key, undefined))
+  orphanKeys(scope).forEach(key => remove(key))
 }
 
 export interface InterruptedSendHandlers {
+  /** Invalidated on unmount and on a switch of either session or owner. */
+  current: () => boolean
   /** Put the send in the (empty) composer; false leaves the entry for a later load. */
-  offer: (retry: ComposerDraftRetry) => boolean
+  offer: (retry: ComposerDraftRetry, attachments?: ComposerAttachment[]) => boolean
   /** The owner already holds an adopted send: drop a draft that still is exactly those words. */
   landed: (retry: ComposerDraftRetry) => void
   /** The owner listed it after it was offered: take the offered draft back if untouched. */
@@ -177,11 +368,16 @@ export interface InterruptedSendHandlers {
 
 // Offered or adopted: the composer now holds the send under its identity. Its landed check still
 // runs, so a copy of a send the owner holds is taken back instead of inviting a second Enter.
-async function settleTaken(entry: OutboxEntry, { landed, withdraw }: InterruptedSendHandlers): Promise<void> {
-  if (await sendLanded(entry.scope, entry.retry.id, entry.at)) {
-    landed(entry.retry)
+async function settleTaken(entry: OutboxEntry, handlers: InterruptedSendHandlers): Promise<void> {
+  const held = await sendLanded(entry.scope, entry.retry.id, entry.at, handlers.current)
+  if (!handlers.current()) {
+    return
+  }
+
+  if (held) {
+    handlers.landed(entry.retry)
   } else {
-    withdrawOnceListed(entry, withdraw)
+    withdrawOnceListed(entry, handlers)
   }
 }
 
@@ -199,8 +395,13 @@ export async function adoptInterruptedSend(
   savedAt: number | undefined,
   handlers: InterruptedSendHandlers & { adopt: (retry: ComposerDraftRetry) => boolean }
 ): Promise<void> {
-  if (!text.trim() || savedAt === undefined) {
+  if (!text.trim() || savedAt === undefined || !handlers.current()) {
     return
+  }
+
+  const transfer = tileTransfers.get(scopeKey(scope))
+  if (transfer) {
+    await transfer
   }
 
   const savedBefore = (entry: OutboxEntry | undefined): entry is OutboxEntry =>
@@ -209,8 +410,10 @@ export async function adoptInterruptedSend(
   const take = (key: string) => {
     const entry = read(key)
 
-    if (!ownedHere.has(key) && savedBefore(entry) && handlers.adopt(entry.retry)) {
-      write(key, undefined)
+    // A send explicitly deferred by this page already has a different draft in front of it.
+    if (handlers.current() && !ownedHere.has(key) && !deferred.has(key) &&
+        savedBefore(entry) && handlers.adopt(entry.retry)) {
+      remove(key)
       void settleTaken(entry, handlers)
 
       return true
@@ -239,18 +442,32 @@ export async function restoreInterruptedSend(
   scope: string | null | undefined,
   handlers: InterruptedSendHandlers
 ): Promise<void> {
+  const transfer = tileTransfers.get(scopeKey(scope))
+  if (transfer) {
+    await transfer
+  }
+
   const take = async (key: string) => {
     const entry = read(key)
 
-    if (!entry || ownedHere.has(key)) {
+    if (!entry || ownedHere.has(key) || !handlers.current()) {
       return
     }
 
-    if (await sendLanded(entry.scope, entry.retry.id, entry.at)) {
-      write(key, undefined)
-    } else if (read(key) && handlers.offer(entry.retry)) {
-      write(key, undefined)
-      withdrawOnceListed(entry, handlers.withdraw)
+    const held = await sendLanded(entry.scope, entry.retry.id, entry.at, handlers.current)
+    if (!handlers.current() || ownedHere.has(key) || read(key)?.at !== entry.at) {
+      return
+    }
+
+    if (held) {
+      remove(key)
+      return
+    }
+
+    const attachments = deferred.get(key)?.attachments
+    if (attachments?.length ? handlers.offer(entry.retry, attachments) : handlers.offer(entry.retry)) {
+      remove(key, false)
+      withdrawOnceListed(entry, handlers)
     }
   }
 

@@ -130,14 +130,25 @@ describe('ChatRuntimeBoundary session owner scope', () => {
     expect(screen.getByTestId('scope').dataset.agent).toBe('Beta')
   })
 
-  it('keeps a scoped owner hint ahead of a same-id row from another connection', () => {
+  it('keeps the tagged row ahead of a same-ID sibling hint even while its remote socket is active', () => {
     setSessionOwnerHint('stored-beta', { connectionId: 'remote', profile: 'remote-beta' })
     $sessions.set([makeSessionInfo({ connection_id: 'local', id: 'stored-beta', profile: 'beta' })])
     $activeGatewayProfile.set('remote-beta')
     setConnection({ connectionId: 'remote', mode: 'remote' } as never)
     mountBoundary(atom<string | null>('stored-beta'))
 
+    expect(screen.getByTestId('scope').dataset.connection).toBe('local')
+    expect(screen.getByTestId('scope').dataset.profile).toBe('beta')
+    expect(screen.getByTestId('scope').dataset.agent).toBe('beta')
+  })
+
+  it('prefers the explicitly selected same-ID route over the tagged row and its agreeing hint', () => {
+    setSessionOwnerHint('stored-beta', { connectionId: 'local', profile: 'beta' })
+    $sessions.set([makeSessionInfo({ connection_id: 'local', id: 'stored-beta', profile: 'beta' })])
+    mountBoundary(atom<string | null>('stored-beta'), undefined, { connectionId: 'remote', profile: 'remote-beta' })
+
     expect(screen.getByTestId('scope').dataset.connection).toBe('remote')
+    expect(screen.getByTestId('scope').dataset.profile).toBe('remote-beta')
     expect(screen.getByTestId('scope').dataset.agent).toBe('remote-beta')
   })
 

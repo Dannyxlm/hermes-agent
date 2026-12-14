@@ -10,10 +10,13 @@ import {
   revokeAttachmentPreviewUrls,
   revokeDiscardedAttachmentPreviews
 } from './composer'
+import { draftAddress, draftStorageKey } from './composer-draft-owner'
 import { connectionWire } from './connection-wire'
 import { acknowledgeLocalQueueReceipt } from './pending-submissions'
-import { $connection } from './session'
+import { $activeGatewayProfile } from './profile'
+import { $connection, getSessionOwnerHints, sessionOwnerAmbiguous } from './session'
 import type { SessionControlScope } from './session-control-scope'
+import { ambientGatewayOwnsEverySession } from './session-owner-resolution'
 import { knownOwnerForSession } from './session-states'
 
 /** The owner's connection admits queued input, attachments and rewinds when it negotiated the
@@ -41,10 +44,18 @@ export interface RemoveQueuedPromptOptions {
    * owns the snapshot (drain handoff). Default false = entry discarded.
    */
   retainPreviewUrls?: boolean
+  /** A late acknowledgement must retire only the exact local send, even after a profile switch. */
+  expected?: QueuedPromptEntry
 }
 
 export interface QueuedPromptEntry {
   id: string
+  // Random handle only. Survives a queue move, never contains the terminal selection.
+  transportId?: string
+  /** Renderer-only provenance. Absent on old rows, null when ownership was ambiguous. */
+  localDraftKey?: string | null
+  /** A restored row stays paused across windows and reloads until its own Send is clicked. */
+  manualOnly?: boolean
   serverStatus?: string
   serverExecutionGeneration?: number
   /** Metadata observed on another viewer's barrier, never a submitted input. */
@@ -85,6 +96,8 @@ export const queuedSubmissionId = (entry: Pick<QueuedPromptEntry, 'id' | 'submis
 export interface EnqueueQueuedPromptPayload {
   /** Stable id to reuse (a canonical submission id), else one is minted. */
   id?: string
+  /** A delayed rejection belongs to the original editor, even after a switch. */
+  localDraftKey?: string | null
   text: string
   attachments: ComposerAttachment[]
   displayText?: string
@@ -96,31 +109,20 @@ export interface EnqueueQueuedPromptPayload {
 export type ResolvedQueuedPromptTransport =
   { ok: true; transportText: string; displayText?: string } | { ok: false; reason: 'missing-terminal-payload' }
 
-/**
- * Frozen terminal transport for queued entries, keyed by stable `queuedPromptId`.
- * Memory-only on purpose: persisting selection CONTENTS in
- * `hermes.desktop.composerQueue.v1` would survive renderer restart as stale
- * secrets-adjacent terminal output, and label reuse after reload cannot
- * reconstruct the original pane (#77078).
- */
+// Different owners can enqueue the same submission id. A fresh handle per
+// selection also invalidates a stale window's copy after a remote edit.
 const frozenQueuedTransportById = new Map<string, string>()
 
-export const getFrozenQueuedTransport = (id: string): string | undefined => frozenQueuedTransportById.get(id)
+export const getFrozenQueuedTransport = (entry: QueuedPromptEntry): string | undefined =>
+  entry.transportId ? frozenQueuedTransportById.get(entry.transportId) : undefined
 
-export const setFrozenQueuedTransport = (id: string, transportText: string): void => {
-  const trimmed = transportText.trim()
+function freezeSelection(text: string | null | undefined): string | undefined {
+  const trimmed = text?.trim()
+  if (!trimmed) { return undefined }
 
-  if (!trimmed) {
-    frozenQueuedTransportById.delete(id)
-
-    return
-  }
-
-  frozenQueuedTransportById.set(id, trimmed)
-}
-
-export const clearFrozenQueuedTransport = (id: string): void => {
-  frozenQueuedTransportById.delete(id)
+  const handle = randomUuid()
+  frozenQueuedTransportById.set(handle, trimmed)
+  return handle
 }
 
 export const resetFrozenQueuedTransportsForTests = (): void => {
@@ -139,7 +141,7 @@ export const resolveQueuedPromptTransport = (entry: QueuedPromptEntry): Resolved
     }
   }
 
-  const frozen = frozenQueuedTransportById.get(entry.id)?.trim()
+  const frozen = getFrozenQueuedTransport(entry)?.trim()
 
   if (!frozen) {
     return { ok: false, reason: 'missing-terminal-payload' }
@@ -151,17 +153,17 @@ export const resolveQueuedPromptTransport = (entry: QueuedPromptEntry): Resolved
 }
 
 const dropFrozenTransportsRemovedFrom = (previous: QueuedPromptEntry[], next: QueuedPromptEntry[]) => {
-  const nextIds = new Set(next.map(entry => entry.id))
+  const retained = new Set(next.map(entry => entry.transportId))
 
   for (const entry of previous) {
-    if (!nextIds.has(entry.id)) {
-      frozenQueuedTransportById.delete(entry.id)
+    if (entry.transportId && !retained.has(entry.transportId)) {
+      frozenQueuedTransportById.delete(entry.transportId)
     }
   }
 }
 
 const toPersistedEntry = (entry: QueuedPromptEntry): QueuedPromptEntry => {
-  const frozen = frozenQueuedTransportById.get(entry.id)?.trim()
+  const frozen = getFrozenQueuedTransport(entry)?.trim()
 
   if (!frozen) {
     return entry
@@ -185,10 +187,10 @@ const toPersistedEntry = (entry: QueuedPromptEntry): QueuedPromptEntry => {
 /** Whether a queued entry can ride a mid-turn redirect: text-only, non-empty,
  *  not a slash command — the same gate `steerDraft` applies to the live draft
  *  (attachments can't ride a redirect; slash commands execute, not steer). */
-export const isSteerableEntry = (entry: Pick<QueuedPromptEntry, 'attachments' | 'text' | 'serverStatus'>): boolean => {
+export const isSteerableEntry = (entry: Pick<QueuedPromptEntry, 'attachments' | 'text' | 'serverStatus' | 'manualOnly'>): boolean => {
   const text = entry.text.trim()
 
-  return !entry.serverStatus && Boolean(text) && entry.attachments.length === 0 && !SLASH_COMMAND_RE.test(text)
+  return !entry.serverStatus && !entry.manualOnly && Boolean(text) && entry.attachments.length === 0 && !SLASH_COMMAND_RE.test(text)
 }
 
 type QueueState = Record<string, QueuedPromptEntry[]>
@@ -251,7 +253,8 @@ export const isLostQueueEntry = (entry: Pick<QueuedPromptEntry, 'serverStatus'>)
 
 /** Whether the owner FIFO behind this composer queue key is paused on a lost turn. */
 export function queuePausedOnLostTurn(queueKey: string): boolean {
-  return ($queuedPromptsBySession.get()[queueKey] ?? []).some(isLostQueueEntry)
+  const target = queueDraftKey(queueKey)
+  return ($queuedPromptsBySession.get()[queueKey] ?? []).some(entry => isLostQueueEntry(entry) && queueCardForDraft(entry, target))
 }
 
 /** Drop runtime payloads and rehydrate the atom from localStorage (renderer restart). */
@@ -267,19 +270,24 @@ export const simulateComposerQueueReloadForTests = (): void => {
  * queue all unpark. Deliberately in-memory only: a fresh app process starts
  * unparked, so restored-entry semantics stay a separate concern.
  */
-export const $parkedQueueSessions = atom<Record<string, true>>({})
+export const $parkedQueueSessions = atom<Record<string, number>>({})
+let parkSequence = 0
 
-const setParked = (sid: string, parked: boolean) => {
+// Stop may arrive while an explicit resume is waiting for a claim or an
+// acknowledgement. Only the park seen by that gesture can be released.
+export const queueParkVersion = (target: string | null) => target ? ($parkedQueueSessions.get()[target] ?? 0) : 0
+
+const setParked = (sid: string, parked: boolean, renewed = false) => {
   const current = $parkedQueueSessions.get()
 
-  if (Boolean(current[sid]) === parked) {
+  if (!renewed && Boolean(current[sid]) === parked) {
     return
   }
 
   const next = { ...current }
 
   if (parked) {
-    next[sid] = true
+    next[sid] = ++parkSequence
   } else {
     delete next[sid]
   }
@@ -315,19 +323,26 @@ const mutateSession = (sid: string, op: (queue: QueuedPromptEntry[]) => null | Q
   $queuedPromptsBySession.set(next)
   save(next)
 
-  if (queue.length === 0) {
-    // An empty queue has nothing to hold back — drop the park so it can't
-    // linger as stale state and silently gate entries queued much later.
-    setParked(sid, false)
+  // Emptying one destination must not release another destination's hold.
+  const parks = $parkedQueueSessions.get()
+  if (Object.keys(parks).length) {
+    for (const destination of new Set(previous.map(row => row.localDraftKey ?? sid))) {
+      if (parks[destination] && !queue.some(row => queueCardForDraft(row, destination))) {
+        setParked(destination, false)
+      }
+    }
   }
 
   return true
 }
 
-/** Replace one session's queue wholesale (canonical receipt reconciliation),
- *  through the same live-merge path as every other mutation. */
-export const writeSessionQueue = (sid: string, queue: QueuedPromptEntry[]): boolean =>
-  mutateSession(sid, () => queue)
+// Read inside the mutation so a pending storage event cannot hide another
+// window's enqueue. Projection must leave its input untouched.
+export const projectSessionQueue = (sid: string, project: (queue: QueuedPromptEntry[]) => QueuedPromptEntry[]) =>
+  mutateSession(sid, current => {
+    const next = project(current)
+    return JSON.stringify(current) === JSON.stringify(next) ? null : next
+  })
 
 if (typeof window !== 'undefined') {
   // Cross-window sync (#46732): every desktop window boots the queue atom from
@@ -353,11 +368,81 @@ const sidOf = (key: string | null | undefined): null | string => {
 
 const queueFor = (sid: string) => $queuedPromptsBySession.get()[sid] ?? []
 
+/** A shared queue bucket is indexed by the stored id for gateway reconciliation.
+ * Local prompts also belong to one Webapp mount, connection and backend. */
+export function queueDraftKey(sid: string, runtimeId?: string | null): string | null {
+  if (isFreshDraftScope(sid)) { return sid }
+
+  const owner = knownOwnerForSession(sid)
+  if (!owner && (sessionOwnerAmbiguous(sid) || !ambientGatewayOwnsEverySession())) { return null }
+
+  const connection = $connection.get()?.connectionId
+  const key = draftStorageKey(sid, owner ?? $activeGatewayProfile.get(), connection)
+  const runtimeOwner = runtimeId && runtimeId !== sid ? knownOwnerForSession(runtimeId) : undefined
+
+  return runtimeOwner && draftStorageKey(sid, runtimeOwner, connection) !== key ? null : key
+}
+
+/** Projection and editing share one owner check. Observed barriers carry
+ * their own exact scope, checked by observedUnknownMatches at the slot. */
+export function queueCardForDraft(entry: QueuedPromptEntry, key: string | null): boolean {
+  if (entry.observedUnknown) {
+    const { profile, connectionId } = entry.observedUnknown.scope
+    const sid = key && draftAddress(key)?.sessionId
+    return !!sid && draftStorageKey(sid, profile, connectionId) === key
+  }
+  if (!key) { return false }
+  if (entry.localDraftKey !== undefined) { return entry.localDraftKey === key }
+
+  const address = draftAddress(key)
+
+  return !!address && (isFreshDraftScope(key) ||
+    (!address.owner && ambientGatewayOwnsEverySession() && getSessionOwnerHints(address.sessionId).length < 2))
+}
+
+export function queuedForDraft(entry: QueuedPromptEntry, key: string | null): boolean {
+  return !entry.serverStatus && queueCardForDraft(entry, key)
+}
+
+export const queueRetryKey = (entry: QueuedPromptEntry) =>
+  JSON.stringify([entry.localDraftKey, queuedSubmissionId(entry)])
+
+const sameLocalSend = (entry: QueuedPromptEntry, expected: QueuedPromptEntry) =>
+  !entry.serverStatus && !expected.serverStatus && entry.id === expected.id && entry.queuedAt === expected.queuedAt &&
+  queuedSubmissionId(entry) === queuedSubmissionId(expected)
+
+/** Claim exactly the unassigned row confirmed by the user. A renderer that
+ * has already claimed, changed, or removed it wins. This never dispatches. */
+export function restoreQueuedPrompt(
+  sid: string,
+  expected: QueuedPromptEntry,
+  target: string,
+  runtimeId?: string | null
+): boolean {
+  if (queueDraftKey(sid, runtimeId) !== target || expected.localDraftKey != null || queuedForDraft(expected, target)) {
+    return false
+  }
+
+  return mutateSession(sid, queue => {
+    const entry = queue.find(row => row.localDraftKey == null && sameLocalSend(row, expected))
+    if (!entry || queue.some(row => row.id === entry.id && queuedForDraft(row, target))) { return null }
+
+    return queue.map(row => row === entry ? { ...row, localDraftKey: target, manualOnly: true } : row)
+  })
+}
+
 const nextId = () => `queued-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
 const cloneAttachments = (attachments: ComposerAttachment[]) => attachments.map(a => ({ ...a }))
 
 const attachmentKeys = (attachments: ComposerAttachment[]) => JSON.stringify(attachments.map(a => a.id))
+
+function editedSelection(entry: QueuedPromptEntry, frozen: string | null | undefined, text: string, displayText?: string) {
+  if (frozen !== undefined) {
+    return frozen?.trim() && getFrozenQueuedTransport(entry) === frozen.trim() ? entry.transportId : freezeSelection(frozen)
+  }
+  return queuedEntryHasTerminalChips({ text, displayText }) ? entry.transportId : undefined
+}
 
 // An edited local entry is a new message: it drains under a fresh submission id (see `submissionId`).
 // The frozen `@terminal` transport is part of what is sent: a new selection behind the same chip text
@@ -366,12 +451,12 @@ const editedSubmission = (
   entry: QueuedPromptEntry,
   text: string,
   attachments: ComposerAttachment[],
-  previousTransport: string | undefined
+  transportId: string | undefined
 ) =>
   !entry.serverStatus &&
   (entry.text !== text ||
     attachmentKeys(entry.attachments) !== attachmentKeys(attachments) ||
-    (previousTransport?.trim() ?? '') !== (frozenQueuedTransportById.get(entry.id)?.trim() ?? ''))
+    transportId !== entry.transportId)
     ? { submissionId: randomUuid() }
     : {}
 
@@ -414,6 +499,7 @@ export const enqueueQueuedPrompt = (
 
   const entry: QueuedPromptEntry = {
     id: payload.id ?? nextId(),
+    localDraftKey: payload.localDraftKey === undefined ? queueDraftKey(sid) : payload.localDraftKey,
     text: payload.text,
     ...(payload.displayText ? { displayText: payload.displayText } : {}),
     ...(payload.displayKind ? { displayKind: payload.displayKind } : {}),
@@ -422,7 +508,7 @@ export const enqueueQueuedPrompt = (
   }
 
   if (payload.frozenTransport?.trim()) {
-    setFrozenQueuedTransport(entry.id, payload.frozenTransport)
+    entry.transportId = freezeSelection(payload.frozenTransport)
   }
 
   // Queueing a fresh prompt is fresh intent to keep the conversation
@@ -431,11 +517,13 @@ export const enqueueQueuedPrompt = (
   // against the live persisted queue (mutateSession), so a same-session
   // write from another window that has not fired its storage event yet
   // is merged, not clobbered (#123249).
-  mutateSession(sid, queue => [...queue.map(e => (e.drainFailures ? { ...e, drainFailures: undefined } : e)), entry])
+  mutateSession(sid, queue => [...queue.map(e =>
+    e.drainFailures && queuedForDraft(e, entry.localDraftKey ?? null) ? { ...e, drainFailures: undefined } : e
+  ), entry])
   // Queueing a new prompt is fresh intent to keep the conversation moving —
   // a park from an earlier Stop must not hold this (or the entries ahead of
   // it) back.
-  setParked(sid, false)
+  if (entry.localDraftKey) { setParked(entry.localDraftKey, false) }
 
   return entry
 }
@@ -450,10 +538,11 @@ export const dequeueQueuedPrompt = (key: string | null | undefined): null | Queu
   let head: null | QueuedPromptEntry = null
 
   // Caller takes ownership of head.attachments (including any blob: previews).
-  mutateSession(sid, ([first, ...rest]) => {
-    head = first ?? null
+  const target = queueDraftKey(sid)
+  mutateSession(sid, queue => {
+    head = queue.find(row => queuedForDraft(row, target)) ?? null
 
-    return first ? rest : null
+    return head ? queue.filter(row => row !== head) : null
   })
 
   return head
@@ -474,10 +563,18 @@ export const removeQueuedPrompt = (
 
   // Server-owned (admitted) rows retire through the gateway, never locally.
 
+  const expected = options?.expected
+  const target = expected ? null : queueDraftKey(sid)
   mutateSession(sid, queue => {
-    removed = queue.find(e => e.id === id && (!e.serverStatus || (e.queueReceipt && e.queueReceipt.status !== 'queued')))
+    removed = queue.find(e => {
+      if (e.id !== id) { return false }
+      if (!expected) { return queueCardForDraft(e, target) && (!e.serverStatus || (e.queueReceipt && e.queueReceipt.status !== 'queued')) }
 
-    return removed ? queue.filter(e => e.id !== id) : null
+      return sameLocalSend(e, expected) && (e.localDraftKey === expected.localDraftKey ||
+        (expected.localDraftKey && isFreshDraftScope(expected.localDraftKey)))
+    })
+
+    return removed ? queue.filter(e => e !== removed) : null
   })
 
   if (!removed) {
@@ -512,19 +609,19 @@ export const removeSentQueuedPrompt = (
  *  persist it with the queue (#98015). The in-process retry ladder stays
  *  identical; only its budget survives restarts, so a session that is dead in
  *  this process is not retried four more times on every future launch. */
-export const noteQueuedPromptDrainFailure = (key: string | null | undefined, id: string): void => {
+export const noteQueuedPromptDrainFailure = (key: string | null | undefined, id: string, expected?: QueuedPromptEntry): void => {
   const sid = sidOf(key)
 
   if (!sid) {
     return
   }
 
+  const target = expected ? null : queueDraftKey(sid)
   mutateSession(sid, queue => {
-    if (!queue.some(e => e.id === id)) {
-      return null
-    }
-
-    return queue.map(e => (e.id === id ? { ...e, drainFailures: (e.drainFailures ?? 0) + 1 } : e))
+    const row = queue.find(e => e.id === id && (expected
+      ? sameLocalSend(e, expected) && e.localDraftKey === expected.localDraftKey
+      : queuedForDraft(e, target)))
+    return row ? queue.map(e => e === row ? { ...e, drainFailures: (e.drainFailures ?? 0) + 1 } : e) : null
   })
 }
 
@@ -539,12 +636,10 @@ export const clearQueuedPromptDrainFailures = (key: string | null | undefined, i
     return
   }
 
+  const target = queueDraftKey(sid)
   mutateSession(sid, queue => {
-    if (!queue.some(e => e.id === id && e.drainFailures)) {
-      return null
-    }
-
-    return queue.map(e => (e.id === id ? { ...e, drainFailures: undefined } : e))
+    const row = queue.find(e => e.id === id && e.drainFailures && queuedForDraft(e, target))
+    return row ? queue.map(e => e === row ? { ...e, drainFailures: undefined } : e) : null
   })
 }
 
@@ -555,10 +650,15 @@ export const promoteQueuedPrompt = (key: string | null | undefined, id: string):
     return false
   }
 
+  const target = queueDraftKey(sid)
   return mutateSession(sid, queue => {
-    const index = queue.findIndex(e => e.id === id)
+    const rows = queue.filter(e => queuedForDraft(e, target))
+    const index = rows.findIndex(e => e.id === id)
+    if (index <= 0) { return null }
 
-    return index <= 0 ? null : [queue[index]!, ...queue.slice(0, index), ...queue.slice(index + 1)]
+    rows.unshift(...rows.splice(index, 1))
+    let i = 0
+    return queue.map(e => queuedForDraft(e, target) ? rows[i++]! : e)
   })
 }
 
@@ -579,11 +679,12 @@ export const updateQueuedPrompt = (
     return false
   }
 
+  const target = queueDraftKey(sid)
   return mutateSession(sid, queue => {
     let changed = false
 
     const next = queue.map(entry => {
-      if (entry.id !== id) {
+      if (entry.id !== id || !queuedForDraft(entry, target)) {
         return entry
       }
 
@@ -606,28 +707,13 @@ export const updateQueuedPrompt = (
       }
 
       changed = true
-      const previousTransport = frozenQueuedTransportById.get(entry.id)
-
-      if (update.frozenTransport !== undefined) {
-        const nextFrozen = update.frozenTransport?.trim() ?? ''
-
-        if (nextFrozen) {
-          setFrozenQueuedTransport(entry.id, nextFrozen)
-        } else {
-          clearFrozenQueuedTransport(entry.id)
-        }
-      } else if (!queuedEntryHasTerminalChips({ text: update.text, displayText: nextDisplay })) {
-        clearFrozenQueuedTransport(entry.id)
-      }
-
-      // The user rewrote the text, so any display projection it carried (a
-      // `/skill` invocation standing in for the expanded body) no longer
-      // describes it — unless the caller froze a new chip/display pair.
+      const transportId = editedSelection(entry, update.frozenTransport, update.text, nextDisplay)
       const { displayText: _dropped, ...rest } = entry
 
       return {
         ...rest,
-        ...editedSubmission(entry, update.text, attachments, previousTransport),
+        ...editedSubmission(entry, update.text, attachments, transportId),
+        transportId,
         text: update.text,
         attachments,
         ...(nextDisplay ? { displayText: nextDisplay } : {})
@@ -641,19 +727,29 @@ export const updateQueuedPrompt = (
 export const updateQueuedPromptText = (key: string | null | undefined, id: string, text: string): boolean =>
   updateQueuedPrompt(key, id, { text })
 
-export const clearQueuedPrompts = (key: string | null | undefined) => {
+export const clearQueuedPrompts = (
+  key: string | null | undefined,
+  options?: { target?: string; verifiedDead?: boolean }
+) => {
   const sid = sidOf(key)
 
   if (!sid) {
     return
   }
 
+  const target = options?.target ?? queueDraftKey(sid)
   mutateSession(sid, queue => {
-    for (const entry of queue) {
+    const clearUnassigned = options?.verifiedDead && !sessionOwnerAmbiguous(sid) &&
+      !queue.some(row => row.localDraftKey != null && row.localDraftKey !== target)
+    const remaining = queue.filter(entry => {
+      if (!queueCardForDraft(entry, target) && !(clearUnassigned && entry.localDraftKey == null)) {
+        return true
+      }
       revokeAttachmentPreviewUrls(entry.attachments)
-    }
+      return false
+    })
 
-    return []
+    return remaining.length === queue.length ? null : remaining
   })
 }
 
@@ -664,7 +760,11 @@ export const clearQueuedPrompts = (key: string | null | undefined) => {
  * entries enqueued under the old id would otherwise be stranded under a key
  * nothing reads anymore. No-op unless both keys resolve and differ.
  */
-export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey: string | null | undefined): boolean => {
+export const migrateQueuedPrompts = (
+  fromKey: string | null | undefined,
+  toKey: string | null | undefined,
+  destination?: string
+): boolean => {
   const from = sidOf(fromKey)
   const to = sidOf(toKey)
 
@@ -685,9 +785,22 @@ export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey: 
   const target = live[to] ?? []
   // An entry re-mirrored under the old key after an earlier migration keeps
   // its one row on the target: same id, same submission (#138934).
-  const onTarget = new Set(target.map(entry => entry.id))
-  delete next[from]
-  next[to] = [...target, ...pending.filter(entry => !onTarget.has(entry.id))]
+  const targetKey = destination ?? queueDraftKey(to)
+  const address = targetKey && draftAddress(targetKey)
+  const sourceKey = isFreshDraftScope(from) ? from : address
+    ? draftStorageKey(from, address.owner?.profile ?? 'default', address.owner?.connectionId)
+    : null
+  const moving = pending.filter(entry => queueCardForDraft(entry, sourceKey))
+
+  if (!moving.length) { return false }
+
+  const remaining = pending.filter(entry => !moving.includes(entry))
+  if (remaining.length) { next[from] = remaining } else { delete next[from] }
+
+  const onTarget = new Set(target.filter(entry => queueCardForDraft(entry, targetKey)).map(entry => entry.id))
+  next[to] = [...target, ...moving.filter(entry => !onTarget.has(entry.id)).map(entry =>
+    entry.observedUnknown ? entry : { ...entry, localDraftKey: targetKey }
+  )]
 
   $queuedPromptsBySession.set(next)
   save(next)
@@ -695,9 +808,9 @@ export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey: 
   // The park is a property of the entries the user halted — it re-homes with
   // them. Without this, a backend bounce right after Stop would shed the park
   // and auto-send the exact prompts the user just held back.
-  if ($parkedQueueSessions.get()[from]) {
-    setParked(from, false)
-    setParked(to, true)
+  if (sourceKey && targetKey && $parkedQueueSessions.get()[sourceKey]) {
+    setParked(sourceKey, false)
+    setParked(targetKey, true)
   }
 
   return true
@@ -713,7 +826,8 @@ const ownerHeld = new Set<string>()
 export const ownerHoldsQueueOf = (key: string | null | undefined): boolean => {
   const sid = sidOf(key)
 
-  return Boolean(sid && ownerHoldsQueue.has(sid))
+  const target = sid && queueDraftKey(sid)
+  return Boolean(target && ownerHoldsQueue.has(target))
 }
 
 /**
@@ -726,49 +840,43 @@ export const ownerHoldsQueueOf = (key: string | null | undefined): boolean => {
  */
 export const parkQueuedPrompts = (key: string | null | undefined): boolean => {
   const sid = sidOf(key)
-  const queue = sid ? queueFor(sid) : []
-
-  if (!sid || queue.length === 0 || (!ownerHoldsQueue.has(sid) && queue.every(entry => entry.serverStatus))) {
+  const target = sid && queueDraftKey(sid)
+  if (!sid || !target) { return false }
+  const queue = queueFor(sid).filter(entry => queueCardForDraft(entry, target))
+  if (queue.length === 0 || (!ownerHoldsQueue.has(target) && queue.every(entry => entry.serverStatus))) {
     return false
   }
 
-  setParked(sid, true)
+  setParked(target, true, true)
 
   return true
 }
 
 /** Mirror the owner's `queue_held` (pending snapshots): its hold parks the panel, its release
  *  lifts a park it made. A park this window made for local entries is left alone. */
-export const reconcileOwnerQueueHold = (key: string | null | undefined, held: unknown): void => {
+export const reconcileOwnerQueueHold = (key: string | null | undefined, held: unknown, destination?: string): void => {
   const sid = sidOf(key)
-
-  if (!sid || typeof held !== 'boolean') {
-    return
-  }
-
-  ownerHoldsQueue.add(sid)
-
+  const target = destination ?? (sid && queueDraftKey(sid))
+  if (!target || typeof held !== 'boolean') { return }
+  ownerHoldsQueue.add(target)
   if (held) {
-    ownerHeld.add(sid)
-    setParked(sid, true)
-  } else if (ownerHeld.delete(sid)) {
-    setParked(sid, false)
+    ownerHeld.add(target)
+    setParked(target, true)
+  } else if (ownerHeld.delete(target)) {
+    setParked(target, false)
   }
 }
 
-/** Lift a park (user resumed the queue). Safe to call for any session. */
-export const unparkQueuedPrompts = (key: string | null | undefined): void => {
+export const unparkQueuedPrompts = (key: string | null | undefined, captured?: string | null, expected?: number): void => {
   const sid = sidOf(key)
-
-  if (sid) {
-    setParked(sid, false)
-  }
+  const target = captured === undefined ? sid && queueDraftKey(sid) : captured
+  if (target && (expected === undefined || expected === queueParkVersion(target))) { setParked(target, false) }
 }
 
 export const isQueueParked = (key: string | null | undefined): boolean => {
   const sid = sidOf(key)
-
-  return sid ? Boolean($parkedQueueSessions.get()[sid]) : false
+  const target = sid && queueDraftKey(sid)
+  return Boolean(target && $parkedQueueSessions.get()[target])
 }
 
 /** Inputs to {@link shouldAutoDrain}. */

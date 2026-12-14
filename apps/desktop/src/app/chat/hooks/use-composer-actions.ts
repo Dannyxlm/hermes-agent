@@ -740,7 +740,7 @@ export function useComposerActions({
    * could never be sent, while the same text sends as a message.
    */
   const attachPastedText = useCallback(
-    async (text: string) => {
+    async (text: string, isCurrent: () => boolean = () => true) => {
       const save = window.hermesDesktop?.savePastedText
 
       if (!text || !save) {
@@ -765,7 +765,7 @@ export function useComposerActions({
       try {
         const savedPath = await save(text)
 
-        if (!savedPath) {
+        if (!savedPath || !isCurrent()) {
           return false
         }
 

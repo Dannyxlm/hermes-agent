@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { $busyInputConfig } from '@/store/busy-input-mode'
 import { $connectionWires, recordConnectionWire } from '@/store/connection-wire'
+import { finishFirstPrompt, prioritizeFirstPrompt } from '@/store/first-prompt'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $connection, $gatewayState } from '@/store/session'
 
@@ -24,6 +25,44 @@ afterEach(() => {
   $busyInputConfig.set(null)
   $activeGatewayProfile.set('default')
   $gatewayState.set('closed')
+})
+
+it('holds only first-send policy reads, drops unmounted reads and resumes without guessing the mode', async () => {
+  $gatewayState.set('open')
+  const request = vi.fn().mockResolvedValue({ value: 'steer' })
+  prioritizeFirstPrompt('creating')
+
+  const hook = renderHook(({ sessionId }) => useBusyInputMode({
+    sessionId, storedSessionId: null, requestGateway: request
+  }), { initialProps: { sessionId: 'creating' } })
+
+  expect(request).not.toHaveBeenCalled()
+  expect(hook.result.current).toBeNull()
+  hook.rerender({ sessionId: 'other' })
+  await waitFor(() => expect(hook.result.current).toBe('steer'))
+  expect(request).toHaveBeenCalledWith('config.get', { key: 'busy', session_id: 'other' })
+  hook.rerender({ sessionId: 'creating' })
+  expect(hook.result.current).toBeNull()
+  await act(async () => finishFirstPrompt('creating'))
+  expect(request).toHaveBeenCalledTimes(2)
+  expect(request).toHaveBeenLastCalledWith('config.get', { key: 'busy', session_id: 'creating' })
+  expect(hook.result.current).toBe('steer')
+})
+
+it('releases a lost first send exactly once even when an acknowledgement arrives later', async () => {
+  vi.useFakeTimers()
+  $gatewayState.set('open')
+  const request = vi.fn().mockResolvedValue({ value: 'queue' })
+  prioritizeFirstPrompt('lost')
+  const hook = renderHook(() => useBusyInputMode({ sessionId: 'lost', storedSessionId: null, requestGateway: request }))
+
+  try {
+    expect(request).not.toHaveBeenCalled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+    expect(hook.result.current).toBe('queue')
+    await act(async () => finishFirstPrompt('lost'))
+    expect(request).toHaveBeenCalledTimes(1)
+  } finally { hook.unmount(); vi.useRealTimers() }
 })
 
 it('canonical busy policy is session scoped even with a cached global mode', async () => {

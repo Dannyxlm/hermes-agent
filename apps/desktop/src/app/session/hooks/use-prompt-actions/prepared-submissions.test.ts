@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, expect, test, vi } from 'vitest'
 
+import { en } from '@/i18n/en'
+import { pageStorage } from '@/test/page-storage'
+
 import { listPreparedImageDrafts, type PreparedSubmission, preparedSubmissionKey, readPreparedSubmission, removePreparedSubmission, writePreparedSubmission } from './prepared-submissions'
 import { storedJournal } from './prepared-submissions-test-utils'
 import type { SubmissionDestination } from './submission-destination'
@@ -19,8 +22,8 @@ test('image recovery never offers expanded slash intent as an ordinary draft and
   }
 
   const before = storedJournal()
-  expect((await listPreparedImageDrafts('stored', destination.scopeKey)).map(entry => entry.key)).toEqual([ordinary])
-  expect(await listPreparedImageDrafts('another', destination.scopeKey)).toEqual([])
+  expect((await listPreparedImageDrafts('stored', destination.scopeKey, 'default')).map(entry => entry.key)).toEqual([ordinary])
+  expect(await listPreparedImageDrafts('another', destination.scopeKey, 'default')).toEqual([])
   expect(storedJournal()).toEqual(before)
   expect((await readPreparedSubmission(slash))?.text).toBe('expanded skill instructions')
 })
@@ -34,10 +37,16 @@ test('a browser journal read lists the storage keys once, however many stores it
   }
 
   await removePreparedSubmission('c', 'c')
-  const key = vi.spyOn(window.localStorage, 'key')
-  expect((await readPreparedSubmission('a'))?.text).toBe('a')
-  expect(await readPreparedSubmission('c')).toBeUndefined()
-  expect(key).toHaveBeenCalledTimes(2 * window.localStorage.length)
+  const key = vi.spyOn(pageStorage(), 'key')
+
+  try {
+    expect((await readPreparedSubmission('a'))?.text).toBe('a')
+    expect(await readPreparedSubmission('c')).toBeUndefined()
+    expect(key).toHaveBeenCalledTimes(2 * window.localStorage.length)
+    expect(key.mock.contexts.every(area => area === window.localStorage)).toBe(true)
+  } finally {
+    key.mockRestore()
+  }
 })
 
 test('native preparation waits for acknowledgement and never downgrades a write failure to browser storage', async () => {
@@ -72,6 +81,41 @@ async function openTab() {
   return import('./prepared-submissions')
 }
 
+test.each(['connection', 'session', 'alias', 'mux', 'bare'] as const)(
+  'a queued send with an uncertain outcome cannot switch %s on retry', async changed => {
+    vi.stubGlobal('hermesDesktop', undefined)
+    const tab = await openTab()
+    const owner = { connectionId: 'box', profile: 'dial', targetProfile: 'writer' }
+    const scopeKey = JSON.stringify(['box', 'dial'])
+    const original: SubmissionDestination = { scopeKey, owner, source: owner, connectionAuthority: null, requestGateway: vi.fn() }
+    const moved = {
+      ...original,
+      scopeKey: changed === 'connection' ? 'other-host' : changed === 'alias' ? 'another-dial' : scopeKey,
+      owner: changed === 'bare' ? 'analyst' : { ...owner, targetProfile: changed === 'mux' ? 'analyst' : 'writer' }
+    }
+    const options = { submission_id: 'queued', fromQueue: true }
+    const key = preparedSubmissionKey('same', original, 'held', [], options)
+    const retry = preparedSubmissionKey(changed === 'session' ? 'other' : 'same', moved, 'held', [], options)
+    await tab.writePreparedSubmission(key, { id: 'queued', text: 'held', attachments: [], params: {}, owner, legacyAttempted: true })
+    await expect(tab.adoptPreparedSubmission(retry, 'queued', moved)).rejects.toThrow(en.promptNotices.legacySendUnconfirmed)
+    expect(await tab.adoptPreparedSubmission(retry, 'new-input', moved)).toBeUndefined()
+    expect((await tab.adoptPreparedSubmission(key, 'queued', original))?.entry).toMatchObject({ owner, legacyAttempted: true })
+  }
+)
+
+test('a queued legacy send held by another window cannot be mistaken for a fresh send', async () => {
+  vi.stubGlobal('hermesDesktop', undefined)
+  vi.stubGlobal('navigator', { locks: { request: (_: string, _options: unknown, claim: (lock: null) => unknown) => claim(null) } })
+  const tab = await openTab()
+  const owner = { connectionId: 'remote', profile: 'profile' }
+  const intent = preparedSubmissionKey('stored', { scopeKey: 'remote::profile' } as SubmissionDestination, 'held', [],
+    { fromQueue: true, submission_id: 'same-entry' })
+  await tab.writePreparedSubmission(intent, { id: 'same-entry', text: 'held', attachments: [], params: {}, owner, legacyAttempted: true })
+  await expect(tab.adoptPreparedSubmission(intent, 'same-entry', { owner, source: owner })).rejects.toThrow(en.promptNotices.legacySendUnconfirmed)
+  expect(await tab.adoptPreparedSubmission(intent, 'other-entry', { owner, source: owner })).toBeUndefined()
+  expect(await tab.readPreparedSubmission(intent)).toMatchObject({ legacyAttempted: true })
+})
+
 test('tabs without Web Locks never share one slash command retry record', async () => {
   // A plain-HTTP origin other than loopback: no Web Locks and no crypto.randomUUID.
   Object.defineProperty(navigator, 'locks', { configurable: true, value: undefined })
@@ -95,7 +139,7 @@ test('tabs without Web Locks never share one slash command retry record', async 
     // B and C were acknowledged. A's acknowledgement was lost: its retry still finds its own expansion.
     await tabB.removePreparedSubmission(slotB, 'b')
     await tabC.removePreparedSubmission(slotC, 'c')
-    expect((await tabA.adoptPreparedSubmission(intent, 'a'))?.entry.text).toBe('expansion a')
+    expect((await tabA.adoptPreparedSubmission(intent, 'a', { owner, source: owner }))?.entry.text).toBe('expansion a')
   } finally {
     Reflect.deleteProperty(navigator, 'locks')
   }

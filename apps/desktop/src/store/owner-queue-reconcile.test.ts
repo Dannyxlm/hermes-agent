@@ -7,7 +7,7 @@ import type { SessionInfo } from '@/types/hermes'
 
 import { $queuedPromptsBySession } from './composer-queue'
 import { requestGatewayForProfile } from './gateway'
-import { watchOwnerQueues } from './owner-queue-reconcile'
+import { $pausedQueueSessionIds, reconcileOwnerQueues, sessionsWithOwnerWork, watchOwnerQueues } from './owner-queue-reconcile'
 import { reconcilePendingSubmissions, trackPendingSubmission } from './pending-submissions'
 import { $connection, $gatewayState, $selectedStoredSessionId, $sessions, setSessions } from './session'
 import { $sessionDotStateById } from './session-dot-state'
@@ -44,6 +44,60 @@ afterEach(() => {
   $connection.set(null)
   $gatewayState.set('idle')
   $selectedStoredSessionId.set(null)
+})
+
+it('never resumes or flags a namesake chat for a different connection’s lost prompt', () => {
+  $connection.set({ connectionId: 'alpha', mode: 'local' } as HermesConnection)
+  reconcilePendingSubmissions('chat', pausedSnapshot)
+  expect(sessionsWithOwnerWork()).toEqual(['chat'])
+  expect($pausedQueueSessionIds.get()).toEqual(['chat'])
+  $connection.set({ connectionId: 'beta', mode: 'local' } as HermesConnection)
+  expect(sessionsWithOwnerWork()).toEqual([])
+  expect($pausedQueueSessionIds.get()).toEqual([])
+  $connection.set({ connectionId: 'alpha', mode: 'local' } as HermesConnection)
+  expect(sessionsWithOwnerWork()).toEqual(['chat'])
+  expect($pausedQueueSessionIds.get()).toEqual(['chat'])
+})
+
+const nativeConnection = { ...connectionAt('ws://127.0.0.1:9/api/ws?native_dial=1'), connectionId: 'alpha' }
+
+it('checks the queue owner again between joining a resume flight and dispatch', async () => {
+  $connection.set(nativeConnection)
+  trackPendingSubmission('chat', { id: 'shared', text: 'alpha', status: 'queued' })
+  const request = vi.fn(async () => ({ info: { stored_session_id: 'chat', pending_submissions: pausedSnapshot } }))
+  const reading = reconcileOwnerQueues(request as unknown as Parameters<typeof reconcileOwnerQueues>[0])
+  $connection.set({ ...nativeConnection, connectionId: 'beta' })
+  await reading
+
+  expect(request).not.toHaveBeenCalled()
+  $connection.set(nativeConnection)
+  expect($pausedQueueSessionIds.get()).toEqual([])
+  expect(sessionsWithOwnerWork()).toEqual(['chat'])
+})
+
+it.each([
+  ['a different local owner', { ...nativeConnection, connectionId: 'beta' }],
+  ['a remote route', { ...nativeConnection, mode: 'remote' }],
+  ['a legacy wire', { ...nativeConnection, wsUrl: 'ws://127.0.0.1:9/api/ws' }]
+] as const)('skips a pooled resume when a waiting chat moves to %s', async (_name, next) => {
+  $connection.set(nativeConnection)
+  for (let index = 0; index < 5; index++) {
+    trackPendingSubmission(`waiting-${index}`, { id: 'shared', text: 'alpha', status: 'queued' })
+  }
+
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const request = vi.fn(() => gate)
+  const reading = reconcileOwnerQueues(request as unknown as Parameters<typeof reconcileOwnerQueues>[0])
+  try {
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(4))
+    $connection.set(next)
+  } finally {
+    release()
+    await reading
+  }
+
+  expect(request).toHaveBeenCalledTimes(4)
 })
 
 it('a chat whose queue is paused behind a turn lost in a restart needs the user, unless its turn runs again', () => {

@@ -34,6 +34,10 @@ export interface PaneMirror<T> {
   also?: ReadableAtom<unknown>[]
   /** Stable key + pane-id seed for a tile. */
   key: (tile: T) => string
+  /** Only for pure element factories: the returned element is rendered
+   *  directly inside the pane's error boundary instead of remounting the
+   *  registration's callback as a new React component on every title change. */
+  bodyKey?: (tile: T) => string | undefined
   /** Pane-id namespace — the id is `${prefix}:${key}`. */
   prefix: string
   /** Dock on adoption (default right; `center` = stack into anchor's zone). */
@@ -96,7 +100,7 @@ function sameDock(a: DockHint, b: DockHint) {
 export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
   const registered = new Map<
     string,
-    { collapsible?: boolean; dispose: () => void; dock: DockHint; title: string; width?: string }
+    { bodyKey?: string; collapsible?: boolean; dispose: () => void; dock: DockHint; title: string; width?: string }
   >()
   // Retained tiles, oldest first (Set order = the order they were parked).
   const parked = new Set<string>()
@@ -110,7 +114,8 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
   })
 
   // The tile's tab hooks, bound to its key (absent when the mirror has none).
-  const tabChrome = (key: string) => ({
+  const tabChrome = (key: string, bodyKey?: string) => ({
+    stableBody: bodyKey ? { key: bodyKey, node: cfg.render(key) } : undefined,
     tabActions: cfg.tabActions ? () => cfg.tabActions!(key) : undefined,
     // returns boolean (handled) — see PaneChrome.tabDrag
     tabDrag: cfg.tabDrag
@@ -140,6 +145,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
     for (const tile of tiles) {
       const key = cfg.key(tile)
       const title = cfg.title(key)
+      const bodyKey = cfg.bodyKey?.(tile)
       const collapsible = cfg.collapsible?.(tile)
       const current = registered.get(key)
 
@@ -159,6 +165,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
       if (
         current &&
         current.title === title &&
+        current.bodyKey === bodyKey &&
         current.width === width &&
         current.collapsible === collapsible &&
         sameDock(current.dock, dock)
@@ -171,7 +178,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
         area: 'panes',
         title,
         data: {
-          ...tabChrome(key),
+          ...tabChrome(key, bodyKey),
           collapsible,
           dock,
           lifecycleKeepAlive: cfg.lifecycleKeepAlive?.(key),
@@ -187,7 +194,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
         render: () => cfg.render(key)
       })
 
-      registered.set(key, { collapsible, dispose: disposeRegistration, dock, title, width })
+      registered.set(key, { bodyKey, collapsible, dispose: disposeRegistration, dock, title, width })
 
       if (!current) {
         registerPaneCloser(paneId(key), () => cfg.close(key))

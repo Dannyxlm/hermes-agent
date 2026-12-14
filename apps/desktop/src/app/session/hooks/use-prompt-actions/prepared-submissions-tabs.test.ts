@@ -16,7 +16,7 @@ afterEach(() => { installStorage(realStorage); vi.resetModules(); localStorage.c
 // The single blob an earlier build kept every browser journal entry in.
 const LEGACY_KEY = 'hermes.desktop.preparedSubmissions.v1'
 const owner = { connectionId: 'local', profile: 'default' }
-const destination = { scopeKey: 'webapp::default' } as SubmissionDestination
+const destination: SubmissionDestination = { scopeKey: 'webapp::default', owner, source: owner, connectionAuthority: null, requestGateway: vi.fn() }
 const intent = (text: string) => preparedSubmissionKey('stored', destination, text, [])
 const entry = (id: string, text: string): PreparedSubmission => ({ id, text, attachments: [], params: { submission_id: id }, owner })
 const legacySend = (text: string) => ({ key: intent(text), entry: entry(`${text} id`, text) })
@@ -39,7 +39,7 @@ async function openTab(shared: Map<string, string>) {
 
 // An explicit retry of a retained send: adopt it, journal it again, retire it once acknowledged.
 async function retry(journal: Journal, send: ReturnType<typeof legacySend>, acknowledged: boolean) {
-  const adopted = await journal.adoptPreparedSubmission(send.key, send.entry.id)
+  const adopted = await journal.adoptPreparedSubmission(send.key, send.entry.id, destination)
   await journal.writePreparedSubmission(adopted!.key, adopted!.entry)
 
   if (acknowledged) { await journal.removePreparedSubmission(adopted!.key, adopted!.entry.id) }
@@ -73,13 +73,13 @@ test('an entry an earlier build left in the blob is still offered and adopted, a
   localStorage.setItem(LEGACY_KEY, JSON.stringify({ [key]: legacy }))
   const journal: Journal = await import('./prepared-submissions')
 
-  expect(await journal.listPreparedImageDrafts('stored', destination.scopeKey)).toMatchObject([{ key, id: 'legacy' }])
+  expect(await journal.listPreparedImageDrafts('stored', destination.scopeKey, 'default')).toMatchObject([{ key, id: 'legacy' }])
   await retry(journal, { key, entry: legacy }, true)
 
   vi.resetModules()
   const reloaded: Journal = await import('./prepared-submissions')
-  expect(await reloaded.listPreparedImageDrafts('stored', destination.scopeKey)).toEqual([])
-  expect(await reloaded.adoptPreparedSubmission(key, 'legacy')).toBeUndefined()
+  expect(await reloaded.listPreparedImageDrafts('stored', destination.scopeKey, 'default')).toEqual([])
+  expect(await reloaded.adoptPreparedSubmission(key, 'legacy', destination)).toBeUndefined()
 })
 
 test('two tabs upgrading at once: each legacy entry they retire stays retired, every other stays adoptable', async () => {
@@ -95,7 +95,7 @@ test('two tabs upgrading at once: each legacy entry they retire stays retired, e
   b.flush()
 
   const reloaded = await openTab(shared)
-  const adopt = (send: ReturnType<typeof legacySend>) => reloaded.run(journal => journal.adoptPreparedSubmission(send.key, send.entry.id))
+  const adopt = (send: ReturnType<typeof legacySend>) => reloaded.run(journal => journal.adoptPreparedSubmission(send.key, send.entry.id, destination))
   expect(await adopt(ackedInA)).toBeUndefined()
   expect(await adopt(ackedInB)).toBeUndefined()
   expect(await adopt(untouched)).toEqual(untouched)
@@ -107,11 +107,11 @@ test('a tab of the earlier build still open keeps a newer entry it writes under 
   localStorage.setItem(LEGACY_KEY, JSON.stringify({ [key]: entry('first', 'same words') }))
   const journal: Journal = await import('./prepared-submissions')
   await journal.removePreparedSubmission(key, 'first')
-  expect(await journal.adoptPreparedSubmission(key, 'first')).toBeUndefined()
+  expect(await journal.adoptPreparedSubmission(key, 'first', destination)).toBeUndefined()
 
   // The earlier build retires 'first' in its blob too, then journals a new send of the same words.
   localStorage.setItem(LEGACY_KEY, JSON.stringify({ [key]: entry('second', 'same words') }))
-  expect(await journal.adoptPreparedSubmission(key, 'second')).toEqual({ key, entry: entry('second', 'same words') })
+  expect(await journal.adoptPreparedSubmission(key, 'second', destination)).toEqual({ key, entry: entry('second', 'same words') })
 })
 
 test('retiring an entry never hides a different send the earlier build left under the same key', async () => {
@@ -122,7 +122,7 @@ test('retiring an entry never hides a different send the earlier build left unde
   // A tab of the earlier build, which cannot see the new entry, journals its own send of the same words.
   localStorage.setItem(LEGACY_KEY, JSON.stringify({ [key]: entry('earlier', 'same words') }))
   await journal.removePreparedSubmission(key, 'new')
-  expect(await journal.adoptPreparedSubmission(key, 'earlier')).toEqual({ key, entry: entry('earlier', 'same words') })
+  expect(await journal.adoptPreparedSubmission(key, 'earlier', destination)).toEqual({ key, entry: entry('earlier', 'same words') })
 })
 
 const ENTRY = 'hermes.desktop.preparedSubmissions.v2:'

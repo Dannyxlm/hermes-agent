@@ -10,6 +10,7 @@ import {
 } from '@/store/busy-input-mode'
 import { serverOwnsComposerQueue } from '@/store/composer-queue'
 import { $connectionWires } from '@/store/connection-wire'
+import { afterFirstPrompt } from '@/store/first-prompt'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $connection, $gatewayState, knownSessionOwner, ownerLookupSessionRows } from '@/store/session'
 import { requestForSessionProfile } from '@/store/session-request-router'
@@ -74,10 +75,11 @@ export function useBusyInputMode({
         })
     }
 
-    load()
+    const cancelRead = afterFirstPrompt(sessionId, load)
 
     return () => {
       cancelled = true
+      cancelRead?.()
       clearTimeout(retryTimer)
     }
   }, [

@@ -8,10 +8,14 @@ import { resetBrowseState } from '@/store/composer-input-history'
 import {
   $parkedQueueSessions,
   $queuedPromptsBySession,
+  isQueueParked,
   MAX_AUTO_DRAIN_ATTEMPTS,
   noteQueuedPromptDrainFailure,
+  queuedForDraft,
   type QueuedPromptEntry,
+  queueDraftKey,
   queuedSubmissionId,
+  queueRetryKey,
   removeQueuedPrompt,
   resolveQueuedPromptTransport,
   shouldAutoDrain,
@@ -20,6 +24,7 @@ import {
 import { notify } from '@/store/notifications'
 import { pausedKey, usePausedChats } from '@/store/paused-replies'
 import {
+  $sessionProfilesFailed,
   $sessionProfilesTruncated,
   $sessions,
   $sessionsLoadError,
@@ -117,12 +122,15 @@ export function useBackgroundQueueDrain({
       drainingSessionIdsRef.current.add(sessionKey)
 
       const onFail = () => {
-        const failures = (drainFailuresRef.current.get(entry.id) ?? entry.drainFailures ?? 0) + 1
-        drainFailuresRef.current.set(entry.id, failures)
+        // An unconfirmed delivery parks its queue during submit. Even the last retry must keep it.
+        if (isQueueParked(sessionKey) || !queuedForDraft(entry, queueDraftKey(sessionKey))) { return }
+
+        const failures = (drainFailuresRef.current.get(queueRetryKey(entry)) ?? entry.drainFailures ?? 0) + 1
+        drainFailuresRef.current.set(queueRetryKey(entry), failures)
         // Persist the budget with the queue: a restart must not replay four
         // more rejections (and the exhaustion notice) against a session that
         // is exactly as dead as it was when the process exited (#98015).
-        noteQueuedPromptDrainFailure(sessionKey, entry.id)
+        noteQueuedPromptDrainFailure(sessionKey, entry.id, entry)
 
         if (failures >= MAX_AUTO_DRAIN_ATTEMPTS) {
           // The session rejected every drain attempt. Discovery has settled
@@ -147,10 +155,10 @@ export function useBackgroundQueueDrain({
             getSessionOwnerHints(sessionKey).length > 0
 
           const listIncomplete =
-            $sessionsLoadError.get() || Object.values($sessionProfilesTruncated.get()).some(Boolean)
+            $sessionsLoadError.get() || $sessionProfilesFailed.get().length > 0 || Object.values($sessionProfilesTruncated.get()).some(Boolean)
 
           if (!sessionKnown && !listIncomplete) {
-            removeQueuedPrompt(sessionKey, entry.id)
+            removeQueuedPrompt(sessionKey, entry.id, { expected: entry })
             notify({
               id: `composer-background-queue-stuck-${sessionKey}`,
               kind: 'info',
@@ -181,10 +189,11 @@ export function useBackgroundQueueDrain({
       }
 
       void withQueueDrainClaim(sessionKey, async queue => {
-        const liveEntry = queue.find(candidate => candidate.id === entry.id)
-
-        // Server-owned rows are already admitted to the gateway FIFO.
-        if (!liveEntry || liveEntry.serverStatus) {
+        // Do not charge the retry budget of another backend's entry.
+        const runtimeSessionId = runtimeIdByStoredSessionIdRef.current.get(sessionKey) ?? null
+        const current = queueDraftKey(sessionKey, runtimeSessionId)
+        const liveEntry = queue.find(candidate => candidate.id === entry.id && !candidate.manualOnly && queuedForDraft(candidate, current))
+        if (isQueueParked(sessionKey) || !liveEntry || !queuedForDraft(entry, current)) {
           return true
         }
 
@@ -196,12 +205,10 @@ export function useBackgroundQueueDrain({
             title: t.composer.terminalSelectionMissingTitle,
             message: t.composer.queuedTerminalSelectionExpiredBody
           })
-          drainFailuresRef.current.set(liveEntry.id, MAX_AUTO_DRAIN_ATTEMPTS)
+          drainFailuresRef.current.set(queueRetryKey(liveEntry), MAX_AUTO_DRAIN_ATTEMPTS)
 
           return true
         }
-
-        const runtimeSessionId = runtimeIdByStoredSessionIdRef.current.get(sessionKey) ?? null
 
         const accepted = await Promise.resolve(
           submitTextRef.current(resolved.transportText, {
@@ -219,9 +226,9 @@ export function useBackgroundQueueDrain({
           return false
         }
 
-        drainFailuresRef.current.delete(liveEntry.id)
+        drainFailuresRef.current.delete(queueRetryKey(liveEntry))
         // Submit owns blob: previews after a successful drain handoff.
-        removeQueuedPrompt(sessionKey, liveEntry.id, { retainPreviewUrls: true })
+        removeQueuedPrompt(sessionKey, liveEntry.id, { retainPreviewUrls: true, expected: liveEntry })
         resetBrowseState(runtimeSessionId)
 
         return true
@@ -281,16 +288,17 @@ export function useBackgroundQueueDrain({
         drainingSessionIdsRef.current.has(sessionKey) ||
         !shouldAutoDrain({
           isBusy,
-          parked: Boolean(parkedQueueSessions[sessionKey]),
+          parked: isQueueParked(sessionKey),
           queueLength: entries.length
         })
       ) {
         continue
       }
 
-      const entry = entries.find(candidate => !candidate.serverStatus)
+      const target = queueDraftKey(sessionKey, runtimeIdByStoredSessionIdRef.current.get(sessionKey))
+      const entry = entries.find(candidate => !candidate.manualOnly && queuedForDraft(candidate, target))
 
-      if (!entry || (drainFailuresRef.current.get(entry.id) ?? entry.drainFailures ?? 0) >= MAX_AUTO_DRAIN_ATTEMPTS) {
+      if (!entry || (drainFailuresRef.current.get(queueRetryKey(entry)) ?? entry.drainFailures ?? 0) >= MAX_AUTO_DRAIN_ATTEMPTS) {
         continue
       }
 
@@ -304,6 +312,7 @@ export function useBackgroundQueueDrain({
     pausedChats,
     queuedPromptsBySession,
     retryTick,
+    runtimeIdByStoredSessionIdRef,
     selectedStoredSessionId,
     sessionsLoading,
     workingSessionIds

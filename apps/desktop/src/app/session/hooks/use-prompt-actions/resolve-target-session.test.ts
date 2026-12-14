@@ -1,9 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { $activeGatewayProfile } from '@/store/profile'
+import { $connection } from '@/store/session'
+
+import { resolveSessionOwner } from '../use-session-actions/utils'
+
 import { resolveTargetSessionId } from './resolve-target-session'
+import { captureResumeScope, clearSingleFlightSessionResumeState, registerRecoveredRuntime } from './single-flight-resume'
 
 vi.mock('../use-session-actions/utils', () => ({
-  resolveSessionProfile: vi.fn(async () => 'work')
+  resolveSessionOwner: vi.fn(async () => 'work')
 }))
 
 const RECOVERED = 'rt-recovered'
@@ -142,4 +148,32 @@ describe('resolveTargetSessionId', () => {
 
     expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.objectContaining({ session_id: STORED }))
   })
+})
+
+it('keeps a slash command on its pinned target when the ambient profile owns the same stored id', async () => {
+  const connection = $connection.get()
+  const profile = $activeGatewayProfile.get()
+  const owner = { connectionId: 'mux', profile: 'front', targetProfile: 'beta' }
+  const requestGateway = vi.fn(async () => ({ session_id: 'rt-beta' }))
+  try {
+    $connection.set({ connectionId: 'mux', mode: 'remote' } as never)
+    $activeGatewayProfile.set('alpha')
+    registerRecoveredRuntime(STORED, 'rt-alpha')
+
+    const selected = deps({ routedStoredSessionId: STORED, requestGateway: requestGateway as never })
+    expect(await resolveTargetSessionId({ ...selected, owner })).toBe('rt-beta')
+    expect(requestGateway).toHaveBeenCalledExactlyOnceWith('session.resume', expect.objectContaining({ profile: 'beta' }))
+    // A cold slash command's probe can identify a different machine with
+    // the same profile. It must not claim the ambient host's cached runtime.
+    const other = { connectionId: 'other', profile: 'front', targetProfile: 'alpha' }
+    registerRecoveredRuntime(STORED, 'rt-other', captureResumeScope(STORED, other))
+    vi.mocked(resolveSessionOwner).mockResolvedValueOnce(other)
+    expect(await resolveTargetSessionId(selected)).toBe('rt-other')
+    expect(await resolveTargetSessionId({ ...selected, owner: 'alpha' })).toBe('rt-alpha')
+    expect(requestGateway).toHaveBeenCalledOnce()
+  } finally {
+    clearSingleFlightSessionResumeState()
+    $connection.set(connection)
+    $activeGatewayProfile.set(profile)
+  }
 })

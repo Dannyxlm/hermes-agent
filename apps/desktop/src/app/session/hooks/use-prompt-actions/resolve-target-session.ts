@@ -1,6 +1,6 @@
-import { resolveSessionProfile } from '../use-session-actions/utils'
+import type { SessionOwnerScope } from '@/store/session-request-router'
 
-import { singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
+import { captureResumeTarget, resolveResumeTarget, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
 import type { GatewayRequest } from './utils'
 
 /**
@@ -47,6 +47,7 @@ export interface ResolveTargetSessionDeps {
   createSession: () => Promise<null | string>
   explicitRuntimeId?: null | string
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
+  owner?: SessionOwnerScope
   requestGateway: GatewayRequest
   routedStoredSessionId: null | string
   selectedStoredSessionId: null | string
@@ -92,15 +93,14 @@ export async function resolveTargetSessionId(deps: ResolveTargetSessionDeps): Pr
     try {
       // Reuse a runtime an aborted recovery already minted for this stored
       // session; otherwise resume once, shared across concurrent callers.
-      const cachedRuntimeId = takeRecoveredRuntime(storedTarget)
+      const { scope, profile } = await resolveResumeTarget(storedTarget, captureResumeTarget(storedTarget, deps.owner))
+      const cachedRuntimeId = takeRecoveredRuntime(storedTarget, undefined, scope)
 
       if (cachedRuntimeId) {
         return cachedRuntimeId
       }
 
       const resumed = await singleFlightSessionResume(storedTarget, async () => {
-        const profile = await resolveSessionProfile(storedTarget)
-
         return requestGateway<{ session_id?: string }>('session.resume', {
           session_id: storedTarget,
           source: 'desktop',
@@ -112,7 +112,7 @@ export async function resolveTargetSessionId(deps: ResolveTargetSessionDeps): Pr
           omit_messages: true,
           ...(profile ? { profile } : {})
         })
-      })
+      }, { controlScope: scope })
 
       return resumed?.session_id || null
     } catch {

@@ -1,6 +1,8 @@
 import { defaultNewSessionTarget } from '@/app/session/new-session-route'
 import { noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tree/store'
 import { freshDraftScope, requestComposerDraftSync, takeSessionDraft } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
+import { hasOutgoingSend } from '@/store/composer-outbox'
 import { $queuedPromptsBySession } from '@/store/composer-queue'
 import {
   $activeGatewayProfile,
@@ -16,10 +18,13 @@ import {
   getSessionOwnerHints,
   sessionMatchesStoredId
 } from '@/store/session'
-import { $sessionStates, $sessionTiles, focusOpenSession, type SessionTile } from '@/store/session-states'
+import { $sessionStates, $sessionTiles, focusOpenSession, knownOwnerForSession, type SessionTile } from '@/store/session-states'
+import { sameSessionOwner } from '@/store/session-tile-identity'
 
 import { mainChatOccupied } from '../open-session'
 import { $workspaceIsPage } from '../routes'
+
+import { $pendingSessionTiles, frontPendingSessionTile } from './pending-session-tile'
 
 const hasQueued = (...keys: (string | undefined)[]): boolean => {
   const queues = $queuedPromptsBySession.get()
@@ -29,15 +34,19 @@ const hasQueued = (...keys: (string | undefined)[]): boolean => {
 
 // A composer stashes its text on a debounce, so flush the live editor before
 // reading: a word typed a moment ago still counts as touched.
-const draftIsEmpty = (target: string, scope: string): boolean => {
+const draftIsEmpty = (target: string, ...scopes: string[]): boolean => {
   requestComposerDraftSync('flush', target)
-  const draft = takeSessionDraft(scope)
 
-  return !draft.text.trim() && draft.attachments.length === 0
+  // Enter clears the editor before asynchronous middleware reaches the tile.
+  // That send already owns this tab even if the runtime still looks idle.
+  const blank = scopes.every(scope => {
+    const draft = takeSessionDraft(scope)
+
+    return !draft.text.trim() && draft.attachments.length === 0
+  })
+
+  return blank && !hasOutgoingSend(...scopes)
 }
-
-const sameRoute = (a: AgentProfileRoute, b: AgentProfileRoute): boolean =>
-  a.connectionId === b.connectionId && normalizeProfileKey(a.profile) === normalizeProfileKey(b.profile)
 
 /**
  * A blank draft is only a stand-in for a new session when it already belongs
@@ -51,17 +60,15 @@ const sameRoute = (a: AgentProfileRoute, b: AgentProfileRoute): boolean =>
 function ownedByDefault(routes: AgentProfileRoute[], legacyProfile: string): boolean {
   const target = defaultNewSessionTarget()
 
-  if (!target) {
-    return true
+  const route = target ? target.route : resolveNewChatOwnerRoute()
+
+  if (route) {
+    return routes.some(owner => sameSessionOwner(owner, route))
   }
 
-  if (target.route) {
-    const route = target.route
+  const profile = target?.profile || $newChatProfile.get() || $activeGatewayProfile.get()
 
-    return routes.some(owner => sameRoute(owner, route))
-  }
-
-  return routes.length === 0 && normalizeProfileKey(legacyProfile) === normalizeProfileKey(target.profile)
+  return routes.length === 0 && normalizeProfileKey(legacyProfile) === normalizeProfileKey(profile)
 }
 
 /**
@@ -76,14 +83,21 @@ export function isUntouchedDraftTile(tile: SessionTile): boolean {
   }
 
   const state = $sessionStates.get()[tile.runtimeId]
+  if (!state || state.messages.length || state.busy) {
+    return false
+  }
+
+  // An unlisted legacy tile may only have a profile on its off-list owner stub.
+  // It must not look like the default profile just because its route is blank.
+  const owner = tile.ownerRoute ?? tile.ownerProfile ?? knownOwnerForSession(tile.storedSessionId)
 
   return (
-    Boolean(state) &&
-    state.messages.length === 0 &&
-    !state.busy &&
-    ownedByDefault(getSessionOwnerHints(tile.storedSessionId), tile.ownerProfile || 'default') &&
+    ownedByDefault(
+      owner && typeof owner === 'object' ? [owner] : getSessionOwnerHints(tile.storedSessionId),
+      typeof owner === 'string' ? owner : 'default'
+    ) &&
     !$sessions.get().some(session => sessionMatchesStoredId(session, tile.storedSessionId)) &&
-    draftIsEmpty(`tile:${tile.storedSessionId}`, tile.storedSessionId) &&
+    draftIsEmpty(`tile:${tile.storedSessionId}`, tile.storedSessionId, draftStorageKey(tile.storedSessionId, owner)) &&
     !hasQueued(tile.storedSessionId, tile.runtimeId)
   )
 }
@@ -106,12 +120,39 @@ function mainIsUntouchedDraft(): boolean {
  * instead of minting another identical "New session" tab, so repeated clicks land on the one pending draft (#145594).
  * Returns true when a draft was fronted and the caller must not create one.
  */
-export function frontUntouchedDraftTab(): boolean {
-  if (mainIsUntouchedDraft()) {
+export function frontUntouchedDraftTab(bot?: { route: AgentProfileRoute; workspaceOwnerKey: string }): boolean {
+  if (!bot && mainIsUntouchedDraft()) {
     revealTreePane('workspace')
     noteActiveTreeGroup(null)
 
     return true
+  }
+
+  const pending = $pendingSessionTiles
+    .get()
+    .find(
+      draft =>
+        (bot
+          ? draft.dir === 'center' &&
+            draft.scope.workspaceMode === 'bots' &&
+            draft.scope.workspaceOwnerKey === bot.workspaceOwnerKey &&
+            sameSessionOwner(draft.scope.ownerRoute, bot.route)
+          : draft.generic && ownedByDefault(draft.scope.ownerRoute ? [draft.scope.ownerRoute] : [], draft.profile)) &&
+        draft.canReuse?.() !== false &&
+        draftIsEmpty(`tile:${draft.key}`, draft.key) &&
+        !draft.waiting &&
+        !hasQueued(draft.key)
+    )
+
+  if (pending) {
+    frontPendingSessionTile(pending)
+    pending.retry()
+
+    return true
+  }
+
+  if (bot) {
+    return false
   }
 
   const tile = $sessionTiles.get().find(isUntouchedDraftTile)

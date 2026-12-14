@@ -1,5 +1,7 @@
 import { randomUuid } from '@hermes/shared'
 
+import { translateNow } from '@/i18n/runtime'
+import { effectiveRouteProfile } from '@/lib/route-owner'
 import type { ComposerAttachment } from '@/store/composer'
 import type { SessionOwnerScope } from '@/store/session-request-router'
 
@@ -196,7 +198,7 @@ export function preparedSubmissionKey(
   ])
 }
 
-export async function listPreparedImageDrafts(target: string, scopeKey: string) {
+export async function listPreparedImageDrafts(target: string, scopeKey: string, profile: string, dial = profile) {
   return Object.entries(await readJournal()).flatMap(([key, entry]) => {
     const [scope, session, text, , displayKind, fromQueue, submissionId] = JSON.parse(key)
 
@@ -204,6 +206,7 @@ export async function listPreparedImageDrafts(target: string, scopeKey: string) 
     // explicit retry of that entry. Queue and slash submissions own their recovery
     // (historical slash keys omit submissionId; the retained invocation is excluded).
     return scope === scopeKey && session === target && !displayKind && !fromQueue &&
+      effectiveRouteProfile(entry.owner, dial) === profile &&
       (!submissionId || submissionId === entry.id) && !String(text).trimStart().startsWith('/') &&
       !entry.legacyAttempted && entry.attachments.some(attachment => attachment.kind === 'image')
       ? [{ key, id: entry.id, text: String(text), attachments: entry.attachments }]
@@ -269,16 +272,31 @@ const sameDestination = (intent: string, key: string) => {
  *  uncertain one. With Web Locks, a live other window's uncertain send is never adopted. */
 export async function adoptPreparedSubmission(
   intent: string,
-  submissionId: string
+  submissionId: string,
+  destination: Pick<SubmissionDestination, 'owner' | 'source'>
 ): Promise<{ key: string; entry: PreparedSubmission } | undefined> {
   const journal = await readJournal()
+  const keys = Object.keys(journal).filter(key => journal[key].id === submissionId).sort()
 
-  const keys = Object.keys(journal)
-    .filter(key => journal[key].id === submissionId && sameDestination(intent, key))
-    .sort()
+  // The persisted key predates multiplexing. Keep it compatible, and compare
+  // the actual owner recorded with the wire payload before taking any lock.
+  const dial = destination.source.profile
+  const target = effectiveRouteProfile(destination.owner, dial)
+
+  for (const key of keys) {
+    const entry = journal[key]
+    const sameProfile = effectiveRouteProfile(entry.owner, dial) === target
+
+    if (!sameDestination(intent, key) || !sameProfile) {
+      if (entry.legacyAttempted) { throw new Error(translateNow('promptNotices.legacySendUnconfirmed')) }
+      throw new Error('Submission destination changed; retry from the original session')
+    }
+  }
 
   for (const key of keys) {
     if (await holdPreparedSubmission(key)) { return { key, entry: journal[key] } }
+    // This exact input may already have run. A live window holding its journal is not a fresh send.
+    if (journal[key].legacyAttempted) { throw new Error(translateNow('promptNotices.legacySendUnconfirmed')) }
   }
 
   return undefined

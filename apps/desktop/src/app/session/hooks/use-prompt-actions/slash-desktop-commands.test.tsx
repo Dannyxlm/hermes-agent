@@ -796,6 +796,28 @@ describe('/export and /import across backend versions', () => {
 
   afterEach(() => rememberDesktopCommandsCatalog(undefined))
 
+  it.each(['/backup export', '/export'])('accepts %s on remote native hosts that can save the archive', async command => {
+    if (command === '/export') {rememberDesktopCommandsCatalog(OLDER_BACKEND_CATALOG, RUNTIME_SESSION_ID)}
+    $connection.set({ mode: 'remote', wsUrl: 'wss://example.test/api/ws' } as never)
+    const previousDesktop = window.hermesDesktop
+    window.hermesDesktop = {
+      ...previousDesktop, profile: { ...previousDesktop?.profile, saveArchive: vi.fn() }
+    } as unknown as Window['hermesDesktop']
+    try {
+      const requestGateway = gateway(() => undefined)
+      const handle = await mount(requestGateway)
+      await handle.submitText(command + ' Work')
+      expect(vi.mocked(runExportProfileFlow)).toHaveBeenCalledWith('work')
+      expect(callsOf(requestGateway, 'slash.exec')).toEqual([])
+    } finally {
+      if (previousDesktop) {
+        window.hermesDesktop = previousDesktop
+      } else {
+        Reflect.deleteProperty(window, 'hermesDesktop')
+      }
+    }
+  })
+
   it('keep the local archive flows when the catalog predates `retired` (older backend)', async () => {
     rememberDesktopCommandsCatalog(OLDER_BACKEND_CATALOG, RUNTIME_SESSION_ID)
     const requestGateway = gateway(() => undefined)

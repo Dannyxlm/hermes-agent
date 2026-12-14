@@ -7,6 +7,10 @@ import * as model from '@/components/pane-shell/tree/model'
 import * as tree from '@/components/pane-shell/tree/store'
 import { registry } from '@/contrib/registry'
 import { clearSessionDraft, freshDraftScope, onComposerDraftSyncRequest, stashSessionDraft } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
+import { draftRetry } from '@/store/composer-draft-retry'
+import { journalOutgoingSend } from '@/store/composer-outbox'
+import { $defaultProfileRoute } from '@/store/default-profile'
 import * as session from '@/store/session'
 import * as states from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
@@ -96,6 +100,16 @@ describe('the tab-strip "+" reuses an untouched New session draft (#145594)', ()
     expect(activePane()).toBe('workspace')
   })
 
+  it('does not repurpose main while its first prompt is in middleware', () => {
+    const send = journalOutgoingSend(null, draftRetry('held', 'first chat', []))
+    try {
+      expect(frontUntouchedDraftTab()).toBe(false)
+    } finally {
+      send.retire()
+    }
+    expect(frontUntouchedDraftTab()).toBe(true)
+  })
+
   it('still opens a new tab once every draft has been used', () => {
     session.$selectedStoredSessionId.set('loaded-chat')
     openTile('draft-a', 'rt-a')
@@ -125,6 +139,27 @@ describe('the tab-strip "+" reuses an untouched New session draft (#145594)', ()
       expect(frontUntouchedDraftTab()).toBe(false)
     } finally {
       stop()
+    }
+  })
+
+  it('checks the default host’s saved draft before reusing a same-id tab', () => {
+    const owner = { connectionId: 'first', profile: 'work' }
+    const saved = draftStorageKey('draft-a', owner)
+    const other = draftStorageKey('draft-a', { ...owner, connectionId: 'other' })
+    try {
+      $defaultProfileRoute.set(owner)
+      session.$selectedStoredSessionId.set('loaded-chat')
+      openTile('draft-a', 'rt-a')
+      states.patchSessionTile('draft-a', { ownerRoute: owner })
+      stashSessionDraft(saved, 'unfinished', [])
+      stashSessionDraft(other, 'other host', [])
+      expect(frontUntouchedDraftTab()).toBe(false)
+      clearSessionDraft(saved)
+      expect(frontUntouchedDraftTab()).toBe(true)
+    } finally {
+      $defaultProfileRoute.set(null)
+      clearSessionDraft(saved)
+      clearSessionDraft(other)
     }
   })
 

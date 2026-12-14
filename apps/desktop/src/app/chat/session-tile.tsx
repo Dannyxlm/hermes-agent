@@ -17,7 +17,7 @@
 import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
 import { atom, computed } from 'nanostores'
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 
 import { useGatewayRequest } from '@/app/gateway/hooks/use-gateway-request'
@@ -45,8 +45,10 @@ import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { runtimeTranslations, useI18n } from '@/i18n'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
+import { useStoreSelector } from '@/lib/use-session-slice'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import { createComposerAttachmentScope, draftTitleFor, takeSessionDraft } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
 import { $gatewaySwitching } from '@/store/gateway-switch'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile, $gatewaySwapTarget, $profiles } from '@/store/profile'
@@ -74,6 +76,7 @@ import {
   $sessionTiles,
   closeSessionTile,
   discardSessionTile,
+  knownOwnerForSession,
   patchSessionTile,
   type SessionTile,
   sessionTileDelegate
@@ -85,6 +88,7 @@ import type { SessionDragPayload } from './composer/inline-refs'
 import { type ComposerScope, ComposerScopeProvider } from './composer/scope'
 import { useComposerActions } from './hooks/use-composer-actions'
 import { paneMirror } from './pane-mirror'
+import { $pendingSessionTiles, closePendingSessionTile, type PendingSessionTile } from './pending-session-tile'
 import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
 import { SessionStatusDot } from './session-status-dot'
@@ -98,6 +102,7 @@ import { lastVisibleMessageIsUser } from './thread-loading'
 import { ChatView } from '.'
 
 const NO_MESSAGES: ChatMessage[] = []
+const NO_DRAFT = atom('creating' as const)
 
 export const WRONG_BACKEND_TILE_ERROR =
   'Wrong backend — this session lives on another connection. Reconnect to that backend to open it.'
@@ -197,7 +202,7 @@ export function shouldResumeSessionTile(opts: {
 
 /** The tile's SessionView: the same atom shape the primary chat renders
  *  from, computed from this session's slice of `$sessionStates`. */
-function buildTileView(storedSessionId: string): SessionView {
+function buildTileView(storedSessionId: string, draftCwd?: string): SessionView {
   const $runtimeId = computed(
     $sessionTiles,
     tiles => tiles.find(t => t.storedSessionId === storedSessionId)?.runtimeId ?? null
@@ -213,7 +218,7 @@ function buildTileView(storedSessionId: string): SessionView {
     kind: 'tile',
     $awaitingResponse: computed($state, state => Boolean(state?.awaitingResponse)),
     $busy: computed($state, state => Boolean(state?.busy)),
-    $cwd: computed($state, state => state?.cwd ?? ''),
+    $cwd: computed($state, state => state?.cwd ?? draftCwd ?? ''),
     $fast: computed($state, state => Boolean(state?.fast)),
     $serviceTier: computed($state, state => state?.serviceTier ?? ''),
     $lastVisibleIsUser: computed($messages, lastVisibleMessageIsUser),
@@ -227,8 +232,8 @@ function buildTileView(storedSessionId: string): SessionView {
     $reasoningEffortWire: computed($state, state => state?.reasoningEffortWire ?? ''),
     $runtimeId,
     // Constant for the tile's lifetime — a plain atom, not a computed.
-    $storedId: atom(storedSessionId),
-    $transcriptStoredId: atom(storedSessionId),
+    $storedId: atom(storedSessionId || null),
+    $transcriptStoredId: atom(storedSessionId || null),
     $turnStartedAt: computed($state, state => state?.turnStartedAt ?? null)
   }
 }
@@ -267,10 +272,14 @@ export function toggleTilePin(storedSessionId: string): void {
 }
 
 function TileChat({
+  awaitingCreate,
+  draft,
   runtimeId,
   storedSessionId,
   view
 }: {
+  awaitingCreate?: ComposerScope['awaitingCreate']
+  draft?: PendingSessionTile
   runtimeId: string
   storedSessionId: string
   view: SessionView
@@ -288,10 +297,14 @@ function TileChat({
   const messagingRows = useStore($messagingSessions)
 
   const ownerRoute = useMemo(() => {
+    if (draft) {
+      return draft.scope.ownerRoute
+    }
+
     const rows = cronRows.length || messagingRows.length ? [...sessionRows, ...cronRows, ...messagingRows] : sessionRows
 
     return tileOwnerRoute(tiles, rows, storedSessionId)
-  }, [cronRows, messagingRows, sessionRows, storedSessionId, tiles])
+  }, [cronRows, draft, messagingRows, sessionRows, storedSessionId, tiles])
 
   const requestTileGateway = useCallback(
     <T,>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T> =>
@@ -312,21 +325,31 @@ function TileChat({
 
   // One attachment set + focus key per tile, stable for the tile's lifetime.
   const attachments = useRef(createComposerAttachmentScope()).current
+  const draftProfile = useMemo(
+    () => ownerRoute?.targetProfile || ownerRoute?.profile || draft?.scope.ownerProfile || draft?.profile ||
+      tiles.find(tile => tile.storedSessionId === storedSessionId)?.ownerProfile,
+    [draft, ownerRoute, storedSessionId, tiles]
+  )
 
   const scope = useMemo<ComposerScope>(
     () => ({
-      $awaitingInput: sessionAwaitingInput(runtimeId),
+      $awaitingInput: sessionAwaitingInput(runtimeId || null),
+      awaitingCreate,
+      draftKey: draft?.key,
+      $draftBinding: draft?.$binding,
       $messages: view.$messages,
       attachments,
       connectionId: ownerRoute?.connectionId || undefined,
-      profile: ownerRoute?.targetProfile || ownerRoute?.profile || undefined,
-      target: `tile:${storedSessionId}`
+      profile: draftProfile,
+      target: `tile:${draft?.key ?? storedSessionId}`
     }),
     [
       attachments,
+      awaitingCreate,
+      draft?.key,
+      draft?.$binding,
+      draftProfile,
       ownerRoute?.connectionId,
-      ownerRoute?.profile,
-      ownerRoute?.targetProfile,
       runtimeId,
       storedSessionId,
       view.$messages
@@ -336,12 +359,12 @@ function TileChat({
   // Tile actions must keep the persisted owner route. The ambient gateway hook
   // follows foreground focus and can point at another backend during restore or
   // reconnect, which turns a recoverable stale runtime into "session not found".
-  const actions = useSessionTileActions({ requestGateway: requestTileGateway, runtimeId, scope, storedSessionId })
+  const actions = useSessionTileActions({ draft, requestGateway: requestTileGateway, runtimeId, scope, storedSessionId })
 
   // The same attach/pick/paste/drop pipeline the primary composer uses,
   // pointed at this tile's chips + session.
   const composer = useComposerActions({
-    activeSessionId: runtimeId,
+    activeSessionId: runtimeId || null,
     currentCwd: cwd,
     requestGateway: requestTileGateway,
     scope: {
@@ -351,7 +374,7 @@ function TileChat({
       update: attachments.update,
       updateIfCurrent: attachments.updateIfCurrent
     },
-    storedSessionId
+    storedSessionId: storedSessionId || null
   })
 
   // ChatView is memo()d — every callback prop must be referentially stable or
@@ -434,7 +457,7 @@ function TileChat({
       <ComposerScopeProvider value={scope}>
         <ChatView
           gateway={gateway}
-          modelMenuContent={modelMenuContent}
+          modelMenuContent={draft ? null : modelMenuContent}
           modelOptionsOwnerConnectionId={ownerRoute?.connectionId || undefined}
           modelOptionsProfile={ownerRoute?.targetProfile || ownerRoute?.profile || activeGatewayProfile}
           onAddContextRef={addContextRefAttachment}
@@ -462,7 +485,7 @@ function TileChat({
           onThreadMessagesChange={actions.handleThreadMessagesChange}
           onToggleSelectedPin={onToggleTilePin}
           onTranscribeAudio={tileTranscribeAudio}
-          reasoningMenuContent={reasoningMenuContent}
+          reasoningMenuContent={draft ? null : reasoningMenuContent}
           requestModelOptionsForOwner={requestTileGateway}
         />
       </ComposerScopeProvider>
@@ -470,17 +493,31 @@ function TileChat({
   )
 }
 
-export function SessionTilePane({ storedSessionId }: { storedSessionId: string }) {
+function useOpeningPhase(draft: PendingSessionTile | undefined, boundKey?: string) {
+  // This exact pane survives the switch from draft to stored chat. Keep its
+  // preview through the first submit, until the real transcript replaces it.
+  // Retain only the phase atom, never the gateway or retry closure.
+  const [opening] = useState(() => draft && { key: draft.key, phase: draft.$phase })
+  const handoff = opening && opening.key === boundKey ? opening.phase : undefined
+
+  return useStore(draft?.$phase ?? handoff ?? NO_DRAFT)
+}
+
+export function SessionTilePane({ draftKey, storedSessionId }: { draftKey?: string; storedSessionId: string }) {
+  const draft = useStoreSelector($pendingSessionTiles, pending =>
+    draftKey ? pending.find(candidate => candidate.key === draftKey) : undefined
+  )
   const { t } = useI18n()
   const portal = usePortalShell()
   const tiles = useStore($sessionTiles)
   const tile = tiles.find(t => t.storedSessionId === storedSessionId)
+  const phase = useOpeningPhase(draft, tile?.draftKey)
   const ownerRoute = tile?.ownerRoute
   const runtimeId = tile?.runtimeId ?? null
   const gatewayOpen = useStore($gatewayState) === 'open'
   const delegateRevision = useStore($sessionTileDelegateRevision)
   const resumingRef = useRef(false)
-  const view = useMemo(() => buildTileView(storedSessionId), [storedSessionId])
+  const view = useMemo(() => buildTileView(storedSessionId, draft?.cwd), [draft?.cwd, storedSessionId])
   // Same quiet window as the primary thread: a warm tile resume usually lands
   // before the timer, so it never flashes the loader (HADESK-620).
   const showSessionSpinner = useDelayedLoading(!runtimeId)
@@ -541,6 +578,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (
+      !storedSessionId ||
       !shouldResumeSessionTile({
         gatewayOpen,
         removalPending: isSessionRemovalPending(storedSessionId),
@@ -623,14 +661,31 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
     )
   }
 
-  if (!runtimeId) {
+  if (!runtimeId && !draft) {
     // The SAME session loader the primary thread shows (Thread's
     // loading === 'session' branch) — one loading language everywhere, after
     // the same quiet window.
     return <div className="relative h-full">{showSessionSpinner && <CenteredThreadSpinner />}</div>
   }
 
-  return <TileChat runtimeId={runtimeId} storedSessionId={storedSessionId} view={view} />
+  return (
+    <>
+      <TileChat
+        awaitingCreate={typeof phase === 'object' ? phase : undefined}
+        draft={draft}
+        runtimeId={runtimeId ?? ''}
+        storedSessionId={storedSessionId}
+        view={view}
+      />
+      {draft && typeof phase === 'object' && !phase.preview && showSessionSpinner && <CenteredThreadSpinner />}
+      {draft && (phase === 'failed' || phase === 'interrupted') && (
+        <div className="absolute inset-x-0 top-4 flex items-center justify-center gap-2" role="alert">
+          <span>{phase === 'interrupted' ? t.desktop.sessionUnavailable : t.desktop.createSessionFailed}</span>
+          <Button onClick={draft.retry} size="sm" variant="outline">{t.common.retry}</Button>
+        </div>
+      )}
+    </>
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -703,7 +758,6 @@ export function startUnrestoredTileTitleBackfill(lookup = probeStoredSession): (
       .map(tile =>
         lookup(tile.storedSessionId, tile.ownerRoute)
           .then(result => {
-            const draft = takeSessionDraft(tile.storedSessionId)
             const current = $sessionTiles.get().find(candidate => candidate.storedSessionId === tile.storedSessionId)
 
             if (
@@ -715,8 +769,11 @@ export function startUnrestoredTileTitleBackfill(lookup = probeStoredSession): (
               !current.runtimeId &&
               !tileStoredRow(tile.storedSessionId) &&
               !tileBackendIdentityChanged(tile.ownerRoute?.connectionId, $connection.get()) &&
-              !draft.text.trim() &&
-              draft.attachments.length === 0
+              [tile.storedSessionId, tileDraftKey(tile.storedSessionId, current)].every(key => {
+                const draft = takeSessionDraft(key)
+
+                return !draft.text.trim() && draft.attachments.length === 0
+              })
             ) {
               // Not `closeSessionTile`: a dead id must not sit on the reopen stack.
               discardSessionTile(tile.storedSessionId)
@@ -815,6 +872,10 @@ function tileCaption(storedSessionId: string): string {
   )
 }
 
+function tileDraftKey(id: string, tile?: SessionTile): string {
+  return draftStorageKey(id, tile?.ownerRoute ?? tile?.ownerProfile ?? knownOwnerForSession(id))
+}
+
 /** The `@session` link payload for a tile tab drag — id + owning profile + title.
  *  Resolved at drag time, so an unsent tab drags under its draft name. */
 function tileDragPayload(storedSessionId: string): SessionDragPayload {
@@ -825,7 +886,7 @@ function tileDragPayload(storedSessionId: string): SessionDragPayload {
     stored && !tileAwaitsTitle(stored)
       ? sessionTitle(stored)
       : tile?.workspaceTabTitle ||
-        draftTitleFor(storedSessionId) ||
+        draftTitleFor(tileDraftKey(storedSessionId, tile)) ||
         ($portalShell.get() ? runtimeTranslations().sidebar.row.untitledPlaceholder : NEW_SESSION_TITLE)
 
   return { id: storedSessionId, profile: stored?.profile ?? '', title: workspaceOwnerTitle(title, tile) }
@@ -1094,7 +1155,27 @@ function SessionTileTabLead({ storedSessionId }: { storedSessionId: string }) {
 
 /** Keep pane contributions mirroring `$sessionTiles` (+ titles from
  *  `$sessions`). Tiles dock against main on the chosen edge, flex width. */
-export const watchSessionTiles = paneMirror<SessionTile>({
+export const watchPendingSessionTiles = paneMirror<PendingSessionTile>({
+  source: $pendingSessionTiles,
+  key: tile => tile.key,
+  bodyKey: tile => tile.pane,
+  prefix: 'session-draft',
+  dir: tile => tile.dir,
+  anchor: tile => tile.anchor,
+  before: tile => tile.before,
+  minWidth: '20rem',
+  title: () => NEW_SESSION_TITLE,
+  tabTitle: key => <SessionDraftTitle scope={key} />,
+  render: key => <SessionTilePane draftKey={key} storedSessionId="" />,
+  close: closePendingSessionTile
+})
+
+export function watchSessionTiles() {
+  watchPendingSessionTiles()
+  watchStoredSessionTiles()
+}
+
+const watchStoredSessionTiles = paneMirror<SessionTile>({
   source: $sessionTiles,
   // $projectTree: a tile whose session is older than the recents page resolves
   // its title through the tree, which loads after the tiles register.
@@ -1118,6 +1199,9 @@ export const watchSessionTiles = paneMirror<SessionTile>({
     $workspaceOwnerLabels
   ],
   key: t => t.storedSessionId,
+  // The pane title can arrive during a send even on a restored tab. Keep
+  // the mounted editor and its in-flight recovery callbacks in either case.
+  bodyKey: t => (t.draftKey ? `session-draft:${t.draftKey}` : `session-tile:${t.storedSessionId}`),
   prefix: 'session-tile',
   dir: t => t.dir,
   anchor: t => t.anchor,
@@ -1131,12 +1215,10 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   // send lists the chat; classic keeps the registered placeholder exactly as before.
   tabTitle: storedSessionId => {
     const stored = tileStoredRow(storedSessionId)
-    const explicit = $sessionTiles.get().some(
-      tile => tile.storedSessionId === storedSessionId && tile.workspaceTabTitle
-    )
+    const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
     const awaitsTitle = tileAwaitsTitle(stored)
 
-    if (explicit || (stored && !awaitsTitle)) {
+    if (tile?.workspaceTabTitle || (stored && !awaitsTitle)) {
       return null
     }
 
@@ -1145,7 +1227,7 @@ export const watchSessionTiles = paneMirror<SessionTile>({
       return null
     }
 
-    return <SessionDraftTitle scope={storedSessionId} />
+    return <SessionDraftTitle scope={tileDraftKey(storedSessionId, tile)} />
   },
   render: storedSessionId => <SessionTilePane storedSessionId={storedSessionId} />,
   tabWrap: (storedSessionId, tab) => <SessionTabMenu {...tileTabTarget(storedSessionId)}>{tab}</SessionTabMenu>,

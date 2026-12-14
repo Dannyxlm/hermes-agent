@@ -698,11 +698,16 @@ export class CanonicalDesktopProtocol {
         return { voice_stopped: true, session_id: params.session_id, submission_id: params.submission_id ?? params.input_id }
       }
 
-      if (value.ref?.session_id !== params.session_id || typeof value.admission_id !== 'string') {
+      if (value.ref?.session_id !== params.session_id || typeof value.admission_id !== 'string' || !value.admission_id.trim()) {
         throw new Error('Canonical admission receipt destination mismatch')
       }
 
-      for (const observe of admissionObservers) { observe(value.admission_id, String(value.status ?? '')) }
+      // Notify unread tracking only after validating the same receipt the sender can settle.
+      if (value.voice_stopped === true || !['queued', 'started', 'terminal', 'unknown'].includes(value.status)) {
+        throw new Error('Invalid canonical admission receipt')
+      }
+
+      for (const observe of admissionObservers) { observe(value.admission_id, value.status) }
 
       return { ...value, session_id: value.ref.session_id, submission_id: params.submission_id ?? params.input_id }
     }

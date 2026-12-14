@@ -1,6 +1,7 @@
 import { useCallback, useRef } from 'react'
 
 import { interceptsTypedVoiceStop } from '@/lib/voice-stop-word'
+import { getQueuedPrompts, queuedForDraft, queueDraftKey, queuedSubmissionId } from '@/store/composer-queue'
 
 import { runComposerMiddleware } from '../contrib'
 import type { ChatBarProps } from '../types'
@@ -22,6 +23,16 @@ export function useMiddlewareSubmit(onSubmitProp: ChatBarProps['onSubmit']) {
   // exact pass-through, so surfaces without contributions are byte-identical.
   const onSubmit = useCallback<ChatBarProps['onSubmit']>(
     async (value, options) => {
+      const sid = options?.fromQueue ? options.storedSessionId : null
+      const owner = sid ? queueDraftKey(sid, options?.sessionId) : null
+      const submissionId = options?.submission_id
+      const candidates = sid && submissionId
+        ? getQueuedPrompts(sid).filter(entry => !entry.serverStatus && queuedSubmissionId(entry) === submissionId)
+        : []
+      const queued = candidates.find(entry => queuedForDraft(entry, owner))
+
+      if ((sid && !owner) || (candidates.length && !queued)) { return false }
+
       // Bare stop phrase typed while the voice conversation is live: end the
       // conversation (mic off, pill dismissed) instead of sending "stop" to
       // the agent. Spoken transcripts are already stop-checked inside
@@ -39,7 +50,15 @@ export function useMiddlewareSubmit(onSubmitProp: ChatBarProps['onSubmit']) {
 
       const draft = await runComposerMiddleware({ text: value, attachments: options?.attachments })
 
-      if (!draft) {
+      // A canonical admission has no local row, but still belongs to the
+      // owner that started the send. A local row may also have been edited.
+      if (!draft || (sid && owner !== queueDraftKey(sid, options?.sessionId))) {
+        return false
+      }
+
+      if (sid && queued && !getQueuedPrompts(sid).some(entry =>
+        entry.id === queued.id && entry.queuedAt === queued.queuedAt && queuedSubmissionId(entry) === submissionId &&
+        queuedForDraft(entry, owner))) {
         return false
       }
 

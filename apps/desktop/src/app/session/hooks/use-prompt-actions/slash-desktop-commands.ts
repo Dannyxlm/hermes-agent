@@ -477,13 +477,14 @@ export function desktopReadCommandHandlers<C extends { arg: string }>(env: Deskt
       }
     },
     export: async (ctx: C) => {
-      if (isRemoteGateway() && !window.hermesDesktop?.profile?.downloadArchive) {
+      const profile = window.hermesDesktop?.profile
+      if (isRemoteGateway() && !profile?.downloadArchive && !profile?.saveArchive) {
         const out = await env.withSlashOutput(ctx)
 
         return out?.render(copy().exportRemote)
       }
 
-      await runExportProfileFlow(ctx.arg.trim().split(/\s+/)[0] || undefined)
+      await runExportProfileFlow(ctx.arg.trim().split(/\s+/)[0]?.toLowerCase() || undefined)
     },
     import: async (ctx: C) => {
       if (isRemoteGateway()) {

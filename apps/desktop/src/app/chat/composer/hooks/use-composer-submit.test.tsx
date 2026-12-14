@@ -10,6 +10,7 @@ import {
   type ComposerAttachment,
   setComposerTerminalSelection
 } from '@/store/composer'
+import { draftStorageKey } from '@/store/composer-draft-owner'
 import { $queuedPromptsBySession, clearQueuedPrompts, getQueuedPrompts } from '@/store/composer-queue'
 import { $connectionRequests, type ConnectionRequest } from '@/store/connection-request'
 import { $gateway } from '@/store/gateway'
@@ -25,7 +26,7 @@ import {
   setSudoRequest
 } from '@/store/prompts'
 import { hasOpenServerRequest, rememberServerRequest, resetServerRequestsForTests } from '@/store/server-requests'
-import { $connection } from '@/store/session'
+import { $connection, forgetSessionOwnerHint, setSessionOwnerHint } from '@/store/session'
 import { $setupBeatRequests, parkSetupBeat } from '@/store/setup-beat'
 import { $shellChoice } from '@/store/shell-variant'
 
@@ -145,6 +146,7 @@ function renderSubmitHook({
   )
 
   return {
+    draftScopeRef,
     loadIntoComposer,
     stashAt,
     clearDraft,
@@ -206,6 +208,35 @@ describe('useComposerSubmit external request routing', () => {
     } finally {
       $connection.set(null)
       $queuedPromptsBySession.set({})
+    }
+  })
+
+  it('keeps a late refused canonical steer with its original multiplex target', async () => {
+    const key = 'stored-session'
+    const alpha = { connectionId: 'mux', profile: 'front', targetProfile: 'alpha' }
+    const beta = { ...alpha, targetProfile: 'beta' }
+    const original = draftStorageKey(key, alpha)
+    $connection.set({ mode: 'local', connectionId: 'mux', wsUrl: 'ws://localhost/api/ws?native_dial=unminted' } as never)
+    setSessionOwnerHint(key, alpha)
+    try {
+      const h = renderSubmitHook({ busy: true, text: 'alpha guidance' })
+      h.draftScopeRef.current = original
+      let refuse!: (accepted: boolean) => void
+      h.onSteer.mockReturnValueOnce(new Promise(resolve => { refuse = resolve }))
+      await act(async () => { h.hook.result.current.steerDraft() })
+      expect(h.onSteer).toHaveBeenCalledOnce()
+      forgetSessionOwnerHint(key, alpha)
+      setSessionOwnerHint(key, beta)
+      h.draftScopeRef.current = draftStorageKey(key, beta)
+      await act(async () => { refuse(false) })
+      expect(h.onSubmit).not.toHaveBeenCalled()
+      expect(h.loadIntoComposer).not.toHaveBeenCalled()
+      expect(getQueuedPrompts(key)).toMatchObject([{ localDraftKey: original, text: 'alpha guidance' }])
+    } finally {
+      clearQueuedPrompts(key, { target: original })
+      forgetSessionOwnerHint(key, alpha)
+      forgetSessionOwnerHint(key, beta)
+      $connection.set(null)
     }
   })
 

@@ -32,7 +32,6 @@ import {
   revealTreePane
 } from '@/components/pane-shell/tree/store'
 import { resolveRememberedActivePane, workspaceScopeKey } from '@/components/pane-shell/workspace-scope'
-import type { WorkspaceMode } from '@/contrib/types'
 import { dropBrowserProfilePrefs, migrateBrowserProfilePrefs } from '@/lib/browser-profile-prefs'
 import { finalizeInterruptedMessages, sealOpenToolParts } from '@/lib/chat-messages'
 import { tileFocusStampOnFocusChange } from '@/lib/session-timer-since'
@@ -92,7 +91,7 @@ import {
 } from './session'
 import { $sessionsWaitingOnCard, sessionNeedsInput } from './session-card-wait'
 import { secondaryProfileOwnerForEvent } from './session-event-provenance'
-import { $focusedStoredSessionId, TILE_PANE_PREFIX } from './session-focus'
+import { $focusedSessionIsTile, $focusedStoredSessionId, TILE_PANE_PREFIX } from './session-focus'
 import { turnHasReply, withNoReplyNotice } from './session-no-reply'
 import { assertSessionOwnerResolved } from './session-owner-resolution'
 import {
@@ -107,7 +106,10 @@ import {
   ownerProfileKey,
   parseTileList,
   sameSessionOwner,
+  type SessionTile,
+  type SessionTileWorkspaceScope,
   type StoredTile,
+  type TileDock,
   tilesShareOwner,
   tileWorkspaceMode,
   toStoredTile
@@ -1209,49 +1211,7 @@ export const $draftSessionIds = computed([$sessionStates, $sessions], (states, s
 // Session tiles.
 // ---------------------------------------------------------------------------
 
-/** Edge a tile docks against main when it first joins the tree. Shared by
- *  session tiles and route (page) tiles. */
-export type SplitDir = 'bottom' | 'left' | 'right' | 'top'
-
-/** Where a tile lands on adoption: an edge split, or `center` = stack into
- *  the anchor's zone as a tab (a drop on the zone's tab strip). */
-export type TileDock = 'center' | SplitDir
-
-export interface SessionTile {
-  /** Stored session id — the durable identity (runtime ids are ephemeral). */
-  storedSessionId: string
-  /** Dock against `anchor` on adoption (default right; center = stack). */
-  dir?: TileDock
-  /** Pane to dock against (a drop's target zone) — default the workspace.
-   *  Persisted so a restart re-docks in place; a stale id falls back to the
-   *  workspace (findGroupOfPane misses → the move is skipped). */
-  anchor?: string
-  /** Center docks: stack BEFORE this pane id (`null`/omitted = append) — the
-   *  strip divider's slot. Persisted, like `anchor`; a stale id appends. */
-  before?: null | string
-  /** Live runtime id once the tile's resume has bound one. */
-  runtimeId?: string
-  /** Resume failed terminally (shown in the tile; retryable). */
-  error?: string
-  /** Presentation workspace this tab belongs to. Missing legacy values are Sessions. */
-  workspaceMode?: WorkspaceMode
-  /** Exact opaque owner key for Bot Mode tabs. */
-  workspaceOwnerKey?: string
-  /** Legacy profile-pool owner when no registry connection identifies the route. */
-  ownerProfile?: string
-  /** Credential-free exact route used to resume this tab after relaunch. */
-  ownerRoute?: SessionOwnerRoute
-  /** Stable title for hidden relationship chats absent from the Sessions list. */
-  workspaceTabTitle?: string
-}
-
-export interface SessionTileWorkspaceScope {
-  ownerProfile?: string
-  ownerRoute?: SessionOwnerRoute
-  workspaceMode: WorkspaceMode
-  workspaceOwnerKey?: string
-  workspaceTabTitle?: string
-}
+export type { SessionTile, SessionTileWorkspaceScope, SplitDir, TileDock } from './session-tile-identity'
 
 // Tiles are persisted per connection and profile: same-named profiles on two
 // backends own different sessions. Switching either scope swaps the visible
@@ -1456,7 +1416,11 @@ if (!isSecondaryWindow() && !isBrowserWindow()) {
 }
 
 export function patchSessionTile(storedSessionId: string, patch: Partial<SessionTile>) {
-  saveTiles($sessionTiles.get().map(t => (t.storedSessionId === storedSessionId ? { ...t, ...patch } : t)))
+  const next = $sessionTiles.get().map(t => (t.storedSessionId === storedSessionId ? { ...t, ...patch } : t))
+
+  // A late create may have filled a slot before an earlier response. Store
+  // the user's visible order so a reload never reorders tabs by network time.
+  saveTiles(patch.draftKey ? (orderTilesByTree($layoutTree.get(), next) ?? next) : next)
 }
 
 function tileBelongsToMain(tile: SessionTile, selectedStoredSessionId: string, tileProfile = profileKey()): boolean {
@@ -2826,8 +2790,12 @@ export const $openStoredSessionIds = computed(
 /** Live runtime id of the focused session (a tile's bound runtime, else the
  *  primary's active session). */
 export const $focusedRuntimeId = computed(
-  [$focusedStoredSessionId, $selectedStoredSessionId, $activeSessionId, $sessionTiles],
-  (focused, selected, primaryRuntime, tiles) => {
+  [$focusedStoredSessionId, $selectedStoredSessionId, $activeSessionId, $sessionTiles, $focusedSessionIsTile],
+  (focused, selected, primaryRuntime, tiles, isTile) => {
+    if (isTile && !focused) {
+      return null
+    }
+
     if (focused && focused !== selected) {
       return tiles.find(t => t.storedSessionId === focused)?.runtimeId ?? null
     }
@@ -2863,6 +2831,7 @@ export const $focusedWorkspaceCwd = computed(
     $sessions,
     $currentCwd,
     $workspaceCwdOwner,
+    $focusedSessionIsTile,
     $unlistedSessionOwnerRows,
     $projectTree,
     // focusedSessionRow reads the cron/messaging slices through the owner
@@ -2877,8 +2846,13 @@ export const $focusedWorkspaceCwd = computed(
     focusedSessionState,
     sessions: readonly SessionInfo[],
     currentCwd,
-    workspaceCwdOwner
+    workspaceCwdOwner,
+    tileFocused
   ) => {
+    if (tileFocused && !focusedStoredId) {
+      return ''
+    }
+
     const isTile = Boolean(focusedStoredId && focusedStoredId !== selectedStoredId)
 
     if (isTile && focusedStoredId) {

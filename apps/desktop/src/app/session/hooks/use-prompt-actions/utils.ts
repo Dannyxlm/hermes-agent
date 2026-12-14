@@ -10,10 +10,16 @@ import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { shellCopy } from '@/lib/shell-copy'
 import type { ComposerAttachment } from '@/store/composer'
 import { recordSessionWriteVerdict } from '@/store/read-only-transcript'
-import { captureSessionControlScope } from '@/store/session-control-scope'
+import type { SessionOwnerScope } from '@/store/session-request-router'
 import type { SessionResumeResult } from '@/types/hermes'
 
-import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
+import {
+  captureResumeTarget,
+  registerRecoveredRuntime,
+  resolveResumeTarget,
+  singleFlightSessionResume,
+  takeRecoveredRuntime
+} from './single-flight-resume'
 import type { SubmissionDestination } from './submission-destination'
 
 export type GatewayRequest = <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
@@ -80,6 +86,8 @@ export class SessionRecoveryAborted extends Error {
 }
 
 export interface SessionRecoveryDeps {
+  /** A caller with a pinned request must recover on the same backend profile. */
+  owner?: SessionOwnerScope
   requestGateway: GatewayRequest
   /**
    * Owning profile for a stored session. A resume without it lands on
@@ -107,13 +115,6 @@ export interface SessionRecoveryDeps {
   driftReason?: () => null | string
 }
 
-async function defaultResolveProfile(storedSessionId: string): Promise<string | undefined> {
-  // Lazy so utils.ts has no init-time cycle with use-session-actions.
-  const { resolveSessionProfile } = await import('../use-session-actions/utils')
-
-  return resolveSessionProfile(storedSessionId)
-}
-
 /**
  * Re-register a durable stored session after the gateway dropped its
  * in-memory runtime id (sleep/wake, remote backend restart, long idle).
@@ -121,25 +122,20 @@ async function defaultResolveProfile(storedSessionId: string): Promise<string | 
  */
 export async function resumeStoredRuntimeSession(
   storedSessionId: string,
-  deps: SessionRecoveryDeps
+  deps: SessionRecoveryDeps,
+  target?: ReturnType<typeof captureResumeTarget>
 ): Promise<null | string> {
-  // Single-flight per stored id: after a reconnect many surfaces discover the
-  // same dead runtime at once, and each independent session.resume mints a new
-  // runtime — every loser is an orphan for the reaper. Sharing one in-flight
-  // promise makes concurrent recoveries converge on ONE runtime.
-  const verdictScope = captureSessionControlScope(storedSessionId)
-
+  const { profile, scope: verdictScope } = target ?? await resolveResumeTarget(
+    storedSessionId, captureResumeTarget(storedSessionId, deps.owner), deps.resolveProfile
+  )
   const resumed = await singleFlightSessionResume(storedSessionId, async () => {
-    const resolveProfile = deps.resolveProfile ?? defaultResolveProfile
-    const profile = await resolveProfile(storedSessionId)
-
     return deps.requestGateway<Pick<SessionResumeResult, 'session_id' | 'writable' | 'info'>>('session.resume', {
       session_id: storedSessionId,
       source: 'desktop',
       omit_messages: true,
       ...(profile ? { profile } : {})
     })
-  })
+  }, { controlScope: verdictScope })
 
   recordSessionWriteVerdict(storedSessionId, resumed?.writable ?? resumed?.info?.writable, verdictScope)
 
@@ -170,6 +166,7 @@ export async function withSessionNotFoundResume<T>(
   deps: SessionRecoveryDeps,
   options?: { alsoTimeout?: boolean }
 ): Promise<{ recovered: boolean; result: T; sessionId: string }> {
+  const captured = captureResumeTarget(storedSessionId ?? '', deps.owner)
   try {
     return { recovered: false, result: await call(sessionId), sessionId }
   } catch (err) {
@@ -186,14 +183,16 @@ export async function withSessionNotFoundResume<T>(
     // A previous recovery for this stored session already minted a runtime
     // that its caller drift-aborted away from. Reuse it before resuming
     // again — re-minting would strand yet another runtime for the reaper.
-    const cachedRecoveredId = takeRecoveredRuntime(storedSessionId, sessionId)
+    const target = await resolveResumeTarget(storedSessionId, captured, deps.resolveProfile).catch(() => { throw err })
+    const { scope } = target
+    const cachedRecoveredId = takeRecoveredRuntime(storedSessionId, sessionId, scope)
 
     if (cachedRecoveredId) {
       const cachedDrift = deps.driftReason?.()
 
       if (cachedDrift) {
         // Still drifted: keep the runtime findable for whoever acts next.
-        registerRecoveredRuntime(storedSessionId, cachedRecoveredId)
+        registerRecoveredRuntime(storedSessionId, cachedRecoveredId, scope)
         throw new SessionRecoveryAborted(cachedDrift, cachedRecoveredId)
       }
 
@@ -213,7 +212,7 @@ export async function withSessionNotFoundResume<T>(
     let recoveredId: null | string
 
     try {
-      recoveredId = await resumeStoredRuntimeSession(storedSessionId, deps)
+      recoveredId = await resumeStoredRuntimeSession(storedSessionId, deps, target)
     } catch {
       throw err
     }
@@ -229,7 +228,7 @@ export async function withSessionNotFoundResume<T>(
       // (the user moved on), so record it in the stored->runtime recovery
       // cache. The next action targeting this stored session reuses it
       // instead of minting another orphan (#91276).
-      registerRecoveredRuntime(storedSessionId, recoveredId)
+      registerRecoveredRuntime(storedSessionId, recoveredId, scope)
       throw new SessionRecoveryAborted(drift, recoveredId)
     }
 
@@ -352,6 +351,25 @@ function gatewayReason(error: unknown): unknown {
   return error instanceof JsonRpcGatewayError ? (error.data as { reason?: unknown } | undefined)?.reason : undefined
 }
 
+// A failed worker handoff may have run. The same 5019 code also covers an explicit refusal.
+function uncertainDispatch(error: unknown): error is JsonRpcGatewayError {
+  return error instanceof JsonRpcGatewayError && (error.data as { delivery_uncertain?: unknown } | undefined)?.delivery_uncertain === true
+}
+
+export function dispatchRefused(error: unknown): boolean {
+  const data = error instanceof JsonRpcGatewayError
+    ? (error.data as { delivery_uncertain?: unknown; dispatch_refused?: unknown } | undefined) : undefined
+
+  return data?.dispatch_refused === true && data.delivery_uncertain === false
+}
+
+// Translate before the older session recovery heuristics see the worker's free-form detail.
+export function promptSubmitFailure(error: unknown): unknown {
+  return uncertainDispatch(error)
+    ? new JsonRpcGatewayError(translateNow('promptNotices.legacySendUnconfirmed'), { code: error.code, data: error.data })
+    : error
+}
+
 // Ownership is not execution: only an explicit live-elsewhere verdict offers a new chat.
 // Unavailable/unknown owners need a status refresh, never a blind resend. Older refusals
 // cannot prove a live foreign writer, so they take the same conservative refresh path.
@@ -370,7 +388,7 @@ export function ownershipErrorSurface(error: unknown): { errorSurface?: ErrorSur
     return { errorSurface: { layer: 'gateway', code: 'session_read_only', retryable: false } }
   }
 
-  if (gatewayReason(error) === 'SESSION_OWNER_UNCONFIRMED') {
+  if (gatewayReason(error) === 'SESSION_OWNER_UNCONFIRMED' || uncertainDispatch(error)) {
     // The owner may already hold the send: a Retry would run a second copy.
     return { errorSurface: { layer: 'gateway', code: 'SESSION_OWNER_UNCONFIRMED', retryable: false } }
   }
@@ -871,6 +889,8 @@ export interface SubmitTextOptions {
    *  `auxiliary.voice_chat` (the session model when that slot is on auto). */
   voiceTurn?: boolean
   fromQueue?: boolean
+  /** A deliberate queue send or resume can ask about a lost acknowledgement. Auto-drainers cannot. */
+  manualQueueSend?: boolean
   /** Called once with the EXACT session identity the backend accepted the
    *  prompt into — the live runtime id after any stale-runtime recovery, plus
    *  the durable stored id when the caller knows it. A caller that must prove

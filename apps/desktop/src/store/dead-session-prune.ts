@@ -23,6 +23,7 @@
 import { getSession } from '@/hermes'
 import { mapPool } from '@/lib/pool'
 import { clearSessionDraft, isFreshDraftScope, stashedDraftScopes } from '@/store/composer'
+import { draftAddress, draftStorageKey } from '@/store/composer-draft-owner'
 import { dropInterruptedSends, interruptedSendScopes } from '@/store/composer-outbox'
 import { $queuedPromptsBySession, clearQueuedPrompts } from '@/store/composer-queue'
 import { $connectionsRegistry, hasRegistryTopology } from '@/store/connection-registry-state'
@@ -79,6 +80,22 @@ function isMultiSourceUncovered(id: string): boolean {
   return !exactConnection && hasRegistryTopology() && (!registry || registry.connections.length !== 1)
 }
 
+// A stored draft may belong to a different gateway, Webapp mount or profile.
+// Do not even probe an opaque storage key. Require an independent, exact
+// owner before trusting a 404 for a tagged draft, including after the await.
+function probeAddress(key: string) {
+  const address = draftAddress(key)
+  if (!address?.owner) {
+    return address
+  }
+
+  const owner = knownOwnerForSession(address.sessionId)
+
+  return isSessionOwnerRoute(owner) && owner.connectionId && draftStorageKey(address.sessionId, owner) === key
+    ? address
+    : null
+}
+
 /**
  * A stored id is dead only if a by-id lookup 404s on the active profile AND on
  * every named profile. The active-scope probe covers single-profile installs;
@@ -98,6 +115,21 @@ async function sessionVerdict(id: string): Promise<Verdict> {
   // Skip the probe entirely; there is nothing to gain from a lone unscoped hit.
   if ($profiles.get().length === 0) {
     return 'unknown'
+  }
+
+  const address = probeAddress(id)
+  if (!address) {
+    return 'unknown'
+  }
+
+  if (address.owner) {
+    try {
+      await getSession(address.sessionId, address.owner)
+
+      return 'alive'
+    } catch (error) {
+      return isNotFoundError(error) ? 'dead' : 'unknown'
+    }
   }
 
   // Without an exact connection on a multi-source registry, profile-only 404s on
@@ -168,11 +200,14 @@ function collectCandidates(): string[] {
     }
   }
 
-  for (const scope of stashedDraftScopes()) {
-    if (!covered.has(scope) && !isFreshDraftScope(scope)) {
+  const addDraft = (scope: string) => {
+    const address = probeAddress(scope)
+    if (address && !covered.has(address.sessionId) && !isFreshDraftScope(address.sessionId)) {
       candidates.add(scope)
     }
   }
+
+  stashedDraftScopes().forEach(addDraft)
 
   // A new chat's queue is keyed by its fresh draft scope, never a session id (its first message
   // waits there while the profile's backend restarts).
@@ -183,11 +218,7 @@ function collectCandidates(): string[] {
   }
 
   // Fresh-chat keys are never session references (they expire with the outbox entry instead).
-  for (const scope of interruptedSendScopes()) {
-    if (!covered.has(scope) && !isFreshDraftScope(scope)) {
-      candidates.add(scope)
-    }
-  }
+  interruptedSendScopes().forEach(addDraft)
 
   const now = Date.now()
 
@@ -216,9 +247,8 @@ function dropDeadId(id: string): void {
   // Cheap re-verification before destructive drops: if a row for this id
   // appeared while the probe was in flight (a session resurrected or a slow
   // page landed), the id is no longer dead — keep every entry.
-  const covered = ownerLookupSessionRows().some(row => sessionMatchesStoredId(row, id))
-
-  if (covered) {
+  const address = probeAddress(id)
+  if (!address || ownerLookupSessionRows().some(row => sessionMatchesStoredId(row, address.sessionId))) {
     return
   }
 
@@ -237,7 +267,7 @@ function dropDeadId(id: string): void {
   }
 
   if ($queuedPromptsBySession.get()[id]?.length) {
-    clearQueuedPrompts(id)
+    clearQueuedPrompts(id, { verifiedDead: true })
   }
 
   dropInterruptedSends(id)

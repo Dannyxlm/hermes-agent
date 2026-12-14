@@ -94,7 +94,7 @@ export function captureSteeringSession(deps: SteeringSessionDeps) {
     sessionId,
     storedSessionId,
     requestGateway,
-    resolveProfile: owner ? async () => (typeof owner === 'string' ? owner : owner.profile) : undefined,
+    owner,
     onRecovered: (recoveredId: string) => {
       // Both visible redirect and hidden steer need the binding BEFORE retry:
       // hidden steer has no optimistic row to establish it incidentally.

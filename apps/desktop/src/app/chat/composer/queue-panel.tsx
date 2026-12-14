@@ -10,7 +10,13 @@ import { CornerDownLeft, iconSize, Pencil, SteeringWheel } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { isSteerableEntry, type QueuedPromptEntry } from '@/store/composer-queue'
 
+export interface QueueRecovery {
+  count: number
+  restore?: () => void
+}
+
 interface QueuePanelProps {
+  recovery?: QueueRecovery
   busy: boolean
   editingId: null | string
   entries: QueuedPromptEntry[]
@@ -43,8 +49,12 @@ const queueDismissible = (entry: QueuedPromptEntry) =>
   entry.queueReceipt?.status !== 'queued' && !(entry.serverStatus === 'unknown' && entry.serverControls?.length === 0)
 
 const queueNeedsAttention = (entry: QueuedPromptEntry) =>
-  entry.serverStatus === 'unknown' || entry.serverStatus === 'started' ||
+  entry.manualOnly || entry.serverStatus === 'unknown' || entry.serverStatus === 'started' ||
   Boolean(entry.queueReceipt && entry.queueReceipt.status !== 'queued')
+
+function queueCanSteer(entry: QueuedPromptEntry): boolean {
+  return entry.serverStatus ? Boolean(entry.serverControls?.includes('steer')) : isSteerableEntry(entry)
+}
 
 function QueueReceiptNote({ entry, c }: { entry: QueuedPromptEntry; c: Translations['composer'] }) {
   const note = entry.queueReceipt?.status === 'terminal' ? c.queueRestartCancelled
@@ -64,7 +74,8 @@ export function QueuePanel({
   onResume,
   onSendNow,
   onSteerNow,
-  parked
+  parked,
+  recovery
 }: QueuePanelProps) {
   const { t } = useI18n()
   const c = t.composer
@@ -84,9 +95,20 @@ export function QueuePanel({
     })
   }
 
-  if (entries.length === 0) {
+  if (entries.length === 0 && !recovery) {
     return null
   }
+
+  const recoveryRow = recovery && (
+    <StatusRow
+      trailing={recovery.restore
+        ? <Button onClick={recovery.restore} size="micro" type="button" variant="text">{t.zones.restore}</Button>
+        : <span>{t.desktop.sessionUnavailable}</span>}
+      trailingVisible
+    >
+      {c.queuedPaused(recovery.count)}
+    </StatusRow>
+  )
 
   const renderRow = (entry: QueuedPromptEntry) => {
     const isEditing = editingId === entry.id
@@ -95,10 +117,7 @@ export function QueuePanel({
     // Steer only surfaces where it can actually deliver: a live turn to
     // redirect and an entry the redirect can carry (text-only, no slash).
     // A server row can be steered only when its owner serves the verb for it.
-    const canSteer =
-      busy &&
-      Boolean(onSteerNow) &&
-      (entry.serverStatus ? Boolean(entry.serverControls?.includes('steer')) : isSteerableEntry(entry))
+    const canSteer = busy && Boolean(onSteerNow) && queueCanSteer(entry)
 
     // The owner died mid-turn and recovered this row as `unknown`: the
     // FIFO behind it is paused until someone acknowledges the loss.
@@ -166,9 +185,10 @@ export function QueuePanel({
             {preview}
           </p>
           <QueueReceiptNote c={c} entry={entry} />
-          {(attachmentsCount > 0 || isEditing || lost) && (
+          {(attachmentsCount > 0 || isEditing || lost || entry.manualOnly) && (
             <div className="mt-0.5 flex items-center gap-1.5 text-[0.64rem] text-muted-foreground/75">
               {lost && <span data-slot="queue-lost-note">{c.queueLostNote}</span>}
+              {entry.manualOnly && <span>{c.queuedPaused(1)}</span>}
               {attachmentsCount > 0 && <span>{c.attachments(attachmentsCount)}</span>}
               {isEditing && (
                 <span className="text-[color-mix(in_srgb,var(--dt-composer-ring)_78%,var(--muted-foreground))]">
@@ -205,9 +225,10 @@ export function QueuePanel({
         ) : undefined
       }
       icon={<Codicon className="text-muted-foreground/70" name={paused ? 'debug-pause' : 'layers'} size="0.8rem" />}
-      label={entries.some(entry => entry.queueReceipt || entry.serverStatus === 'started') ? c.queueUpdates : paused ? c.queuedPaused(entries.length) : c.queued(entries.length)}
-      preview={attentionEntries.length > 0 ? attentionEntries.map(renderRow) : undefined}
+      label={recovery || entries.some(entry => entry.manualOnly || entry.queueReceipt || entry.serverStatus === 'started') ? c.queueUpdates : paused ? c.queuedPaused(entries.length) : c.queued(entries.length)}
+      preview={recovery || attentionEntries.length > 0 ? <>{recoveryRow}{attentionEntries.map(renderRow)}</> : undefined}
     >
+      {recoveryRow}
       {entries.map(renderRow)}
     </StatusSection>
   )
@@ -303,7 +324,7 @@ function renderEntryActions({
           <Button
             aria-label={busy ? c.queueSendNext : c.queueSend}
             className="size-5 rounded-md"
-            disabled={isEditing}
+            disabled={isEditing || Boolean(busy && entry.manualOnly)}
             onClick={() => onSendNow(entry.id)}
             size="icon-xs"
             type="button"

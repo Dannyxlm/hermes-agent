@@ -3,6 +3,13 @@ import { atom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ComposerScope } from '@/app/chat/composer/scope'
+import {
+  $pendingSessionTiles,
+  bindPendingSessionTile,
+  closePendingSessionTile,
+  failPendingSessionTile,
+  openPendingSessionTile
+} from '@/app/chat/pending-session-tile'
 import { useSessionTileActions } from '@/app/chat/session-tile-actions'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import {
@@ -11,7 +18,7 @@ import {
   createComposerAttachmentScope
 } from '@/store/composer'
 import { $connection, $sessions } from '@/store/session'
-import { $sessionStates, type SessionTileDelegate, setSessionTileDelegate } from '@/store/session-states'
+import { $sessionStates, $sessionTiles, type SessionTileDelegate, setSessionTileDelegate } from '@/store/session-states'
 
 import { deferred } from '../../test/deferred'
 
@@ -130,6 +137,129 @@ describe('session tile attachment occurrence ownership', () => {
     $connection.set(null)
     $sessions.set([])
     $sessionStates.set({})
+    $sessionTiles.set([])
+    for (const tile of $pendingSessionTiles.get()) {
+      closePendingSessionTile(tile.key)
+    }
+  })
+
+  function draftTile() {
+    const draft = openPendingSessionTile(
+      { cwd: '/root', dir: 'center', generic: true, profile: 'default', scope: { workspaceMode: 'sessions' } },
+      vi.fn()
+    )
+    const scope = createScope()
+    const { result } = renderHook(() =>
+      useSessionTileActions({ draft, requestGateway, runtimeId: '', scope, storedSessionId: '' })
+    )
+
+    return { draft, scope, submit: result.current.submitText }
+  }
+
+  const binding = { runtimeId: RUNTIME_ID, storedSessionId: STORED_ID }
+
+  it('shows only the display text in its own pending tile and never shows a hidden instruction', async () => {
+    const first = draftTile()
+    const second = draftTile()
+    const visible = first.submit('machine context', { displayText: 'my words', attachments: [makeFileAttachment()] })
+    const hidden = second.submit('setup', { displayKind: 'hidden' })
+
+    expect(first.draft.$phase.get()).toEqual({ preview: 'my words\n' + makeFileAttachment().label })
+    expect(second.draft.$phase.get()).toEqual({ preview: '' })
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect($sessionStates.get()[RUNTIME_ID]?.messages).toEqual([])
+    failPendingSessionTile(first.draft)
+    closePendingSessionTile(second.draft.key)
+    await expect(visible).resolves.toBe(false)
+    await expect(hidden).resolves.toBe(false)
+    expect(first.draft.$phase.get()).toBe('failed')
+  })
+
+  it('holds Enter through create, then stages once and sends once on that binding, with the journal identity', async () => {
+    const { draft, submit } = draftTile()
+    const assigned = vi.fn()
+
+    requestGateway.mockImplementation(async (method: string, params: Record<string, unknown>) =>
+      method === 'file.attach'
+        ? { attached: true, ref_text: '@file:report.txt', uploaded: true }
+        : { admission_id: params.submission_id, status: 'started' }
+    )
+    const pending = submit('read this', {
+      attachments: [makeFileAttachment()],
+      onComposerScopeAssigned: assigned,
+      submission_id: 'held-first-send'
+    })
+    await expect(submit('read this')).resolves.toBe(false)
+    expect(requestGateway).not.toHaveBeenCalled()
+    act(() => {
+      bindPendingSessionTile(draft, binding)
+    })
+
+    await expect(pending).resolves.toBe(true)
+    expect(assigned).toHaveBeenCalledExactlyOnceWith(STORED_ID)
+    expect(requestGateway.mock.calls.map(([method, params]) => [method, params.session_id])).toEqual([
+      ['file.attach', RUNTIME_ID],
+      ['prompt.submit', RUNTIME_ID]
+    ])
+    expect(requestGateway.mock.calls[1][1]).toMatchObject({
+      submission_id: 'held-first-send',
+      text: expect.stringContaining('read this')
+    })
+  })
+
+  it.each(['close', 'failure'])(
+    'does not send on %s before create, including after another chat opens',
+    async outcome => {
+      const { draft, submit } = draftTile()
+      const pending = submit('never transfer this')
+      if (outcome === 'close') {
+        closePendingSessionTile(draft.key)
+      } else {
+        failPendingSessionTile(draft)
+      }
+      const other = draftTile()
+      bindPendingSessionTile(other.draft, binding)
+      await expect(pending).resolves.toBe(false)
+      expect(requestGateway).not.toHaveBeenCalled()
+    }
+  )
+
+  it('rejects a binding retired by reconnect before its first pending send', async () => {
+    const { draft, submit } = draftTile()
+    const assigned = vi.fn()
+    const pending = submit('never cross runtimes', { onComposerScopeAssigned: assigned })
+    bindPendingSessionTile(draft, binding)
+    $sessionTiles.set($sessionTiles.get().map(tile => ({ ...tile, runtimeId: 'replacement' })))
+    await expect(pending).resolves.toBe(false)
+    expect(assigned).toHaveBeenCalledExactlyOnceWith(STORED_ID)
+    expect(requestGateway).not.toHaveBeenCalled()
+  })
+
+  it('refuses a held prompt after the same runtime and tile are reassigned to another owner', async () => {
+    const { draft, submit } = draftTile()
+    const pending = submit('belongs to original owner')
+    bindPendingSessionTile(draft, binding)
+    $sessionTiles.set(
+      $sessionTiles.get().map(tile => ({
+        ...tile,
+        ownerRoute: { connectionId: 'replacement', profile: 'default' }
+      }))
+    )
+    await expect(pending).resolves.toBe(false)
+    expect(requestGateway).not.toHaveBeenCalled()
+  })
+
+  it('accepts a submit whose composer middleware resolved just after create', async () => {
+    const { draft, submit } = draftTile()
+    requestGateway.mockImplementation(async (_method: string, params: Record<string, unknown>) => ({
+      admission_id: params.submission_id,
+      status: 'started'
+    }))
+    bindPendingSessionTile(draft, binding)
+    await expect(submit('after middleware')).resolves.toBe(true)
+    expect(requestGateway.mock.calls.map(([method, params]) => [method, params.session_id])).toEqual([
+      ['prompt.submit', RUNTIME_ID]
+    ])
   })
 
   it('preserves a thumbnail that resolves before tile submit staging', async () => {

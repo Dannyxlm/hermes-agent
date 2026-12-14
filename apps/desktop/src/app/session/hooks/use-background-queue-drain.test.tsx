@@ -11,8 +11,12 @@ import {
   getQueuedPrompts,
   MAX_AUTO_DRAIN_ATTEMPTS,
   migrateQueuedPrompts,
+  noteQueuedPromptDrainFailure,
   parkQueuedPrompts,
-  resetFrozenQueuedTransportsForTests
+  queueDraftKey,
+  resetFrozenQueuedTransportsForTests,
+  restoreQueuedPrompt,
+  simulateComposerQueueReloadForTests
 } from '@/store/composer-queue'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import { endReplyPause, markReplyPaused } from '@/store/paused-replies'
@@ -20,6 +24,7 @@ import {
   $sessions,
   _resetSessionOwnerHintsForTests,
   setSessionOwnerHint,
+  setSessionProfilesFailed,
   setSessionProfilesTruncated,
   setSessions,
   setSessionsLoading
@@ -97,6 +102,20 @@ describe('useBackgroundQueueDrain', () => {
     setSessionsLoading(true)
     clearNotifications()
     clearAllSessionStates()
+  })
+
+  it('leaves a restored row paused after a reload while later fresh messages drain normally', async () => {
+    const key = 'stored-session-a'
+    const runtimeMap = { current: new Map([[key, 'rt-session-a']]) }
+    const submitText = vi.fn(async () => true)
+    const held = enqueueQueuedPrompt(key, { text: 'held', attachments: [], localDraftKey: null })!
+    const target = queueDraftKey(key)!
+    expect(restoreQueuedPrompt(key, held, target)).toBe(true)
+    simulateComposerQueueReloadForTests()
+    const fresh = enqueueQueuedPrompt(key, { text: 'next', attachments: [] })!
+    render(<Harness runtimeMap={runtimeMap} submitText={submitText} />)
+    await waitFor(() => expect(getQueuedPrompts(key)).toEqual([{ ...held, localDraftKey: target, manualOnly: true }]))
+    expect(submitText).toHaveBeenCalledExactlyOnceWith(fresh.text, expect.objectContaining({ submission_id: fresh.id }))
   })
 
   it('drains an idle queued prompt for a non-selected background session', async () => {
@@ -255,6 +274,30 @@ describe('useBackgroundQueueDrain', () => {
 
     expect(submitText).not.toHaveBeenCalled()
     expect(getQueuedPrompts('root-a')).toHaveLength(1)
+  })
+
+  it('rechecks Stop inside the background drain claim', async () => {
+    let grant!: () => void
+    const gate = new Promise<void>(resolve => { grant = resolve })
+    const request = vi.fn((_key: string, run: () => Promise<unknown>) => gate.then(run))
+    Object.defineProperty(window.navigator, 'locks', { configurable: true, value: { request } })
+    try {
+      const runtimeMap = { current: new Map([['stored-session-a', 'rt-session-a']]) }
+      const submitText = vi.fn(async () => true)
+      enqueueQueuedPrompt('stored-session-a', { text: 'still waiting', attachments: [] })
+      clearAllSessionStates()
+      render(<Harness runtimeMap={runtimeMap} submitText={submitText} />)
+      expect(request).toHaveBeenCalledOnce()
+      await act(async () => {
+        parkQueuedPrompts('stored-session-a')
+        grant()
+        await gate
+      })
+      expect(submitText).not.toHaveBeenCalled()
+      expect(getQueuedPrompts('stored-session-a')).toHaveLength(1)
+    } finally {
+      delete (window.navigator as { locks?: unknown }).locks
+    }
   })
 
   it('does not drain a parked background session, even when idle', async () => {
@@ -459,6 +502,25 @@ describe('useBackgroundQueueDrain', () => {
     await waitFor(() => expect(getQueuedPrompts('stored-session-a')).toHaveLength(0))
   })
 
+  it('keeps an entry parked for unconfirmed delivery on the last background attempt', async () => {
+    setSessions([])
+    const sid = 'stored-session-a'
+    const entry = enqueueQueuedPrompt(sid, { text: 'check delivery', attachments: [] })!
+    for (let attempt = 1; attempt < MAX_AUTO_DRAIN_ATTEMPTS; attempt++) {
+      noteQueuedPromptDrainFailure(sid, entry.id)
+    }
+    const submitText = vi.fn(async () => {
+      parkQueuedPrompts(sid)
+
+      return false
+    })
+    render(<Harness runtimeMap={{ current: new Map() }} submitText={submitText} />)
+    await act(async () => { await Promise.resolve() })
+    expect(submitText).toHaveBeenCalledTimes(1)
+    expect(getQueuedPrompts(sid).map(item => item.id)).toEqual([entry.id])
+    expect($notifications.get()).toHaveLength(0)
+  })
+
   it("drops a gone session's queued prompt quietly at drain exhaustion instead of erroring (#98015)", async () => {
     vi.useFakeTimers()
 
@@ -551,18 +613,34 @@ describe('useBackgroundQueueDrain', () => {
       })
     }
 
-    expect(submitText).toHaveBeenCalledTimes(MAX_AUTO_DRAIN_ATTEMPTS)
+    // Unknown ownership must stop before transport, without spending the retry budget.
+    expect(submitText).not.toHaveBeenCalled()
     expect(getQueuedPrompts('stored-session-a')).toHaveLength(1)
   })
 
-  it('keeps the queued prompt when the loaded list page cannot prove the session gone (#122083 review)', async () => {
+  it('drains only the matching backend on a shared stored id, leaving foreign rows untouched', async () => {
+    const key = 'stored-session-a'
+    const a = { connectionId: 'mux', profile: 'alias', targetProfile: 'alpha' }
+    setSessionOwnerHint(key, a)
+    const held = enqueueQueuedPrompt(key, { text: 'A', attachments: [] })
+    _resetSessionOwnerHintsForTests({ storage: true })
+    setSessionOwnerHint(key, { ...a, targetProfile: 'beta' })
+    enqueueQueuedPrompt(key, { text: 'B', attachments: [] })
+    const submitText = vi.fn(async () => true)
+    render(<Harness runtimeMap={{ current: new Map() }} submitText={submitText} />)
+    await waitFor(() => expect(getQueuedPrompts(key)).toEqual([held]))
+    expect(submitText).toHaveBeenCalledExactlyOnceWith('B', expect.objectContaining({ storedSessionId: key }))
+  })
+
+  it.each(['truncated', 'partial'])('keeps a queued prompt when a %s page cannot prove the session gone', async kind => {
     vi.useFakeTimers()
 
     // $sessions is one PAGE of the sidebar list: a queued session that simply
     // fell off the loaded window ($sessionProfilesTruncated) is unknown by
     // row and by hint — but "not on this page" is not "deleted". Dropping the
     // entry there destroyed real data.
-    setSessionProfilesTruncated({ default: true })
+    if (kind === 'partial') { setSessionProfilesFailed([{ profile: 'other' }]) }
+    else { setSessionProfilesTruncated({ default: true }) }
     setSessions([])
     const runtimeMap = { current: new Map<string, string>() }
     const submitText = vi.fn(async () => false)
@@ -584,6 +662,7 @@ describe('useBackgroundQueueDrain', () => {
     expect(submitText).toHaveBeenCalledTimes(MAX_AUTO_DRAIN_ATTEMPTS)
     expect(getQueuedPrompts('stored-session-a')).toHaveLength(1)
     setSessionProfilesTruncated({})
+    setSessionProfilesFailed([])
   })
 
   it('does not replay the retry ladder for a queue restored after prior exhaustion (#98015)', async () => {
