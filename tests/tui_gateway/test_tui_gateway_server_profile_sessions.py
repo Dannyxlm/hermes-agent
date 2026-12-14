@@ -24,13 +24,16 @@ _stores_open_as = _base._stores_open_as
 
 def test_session_list_honors_params_profile_opens_profile_db(monkeypatch, tmp_path):
     """Issue #62503: session.list must read the profile's state.db, not launch."""
+    from persistence_assembly import open_persistence, profile_scope
+
     profile_home = tmp_path / "profiles" / "mlperf"
     profile_home.mkdir(parents=True)
-    (profile_home / "state.db").write_bytes(b"")
+    with open_persistence(profile_scope(home=profile_home), eager=True):
+        pass
     seen: dict = {}
 
     class LaunchDB(_HandleRepositories):
-        scope = types.SimpleNamespace(profile_dir=tmp_path)
+        scope = profile_scope(home=tmp_path)
 
         def list_sessions(self, _query, _window, *, compact_rows=False):
             seen["launch"] = True
@@ -39,7 +42,7 @@ def test_session_list_honors_params_profile_opens_profile_db(monkeypatch, tmp_pa
     class ProfileDB(_HandleRepositories):
         def __init__(self, db_path=None):
             seen["db_path"] = db_path
-            self.scope = types.SimpleNamespace(profile_dir=Path(db_path).parent)
+            self.scope = profile_scope(home=Path(db_path).parent)
 
         def list_sessions(self, _query, _window, *, compact_rows=False):
             seen["profile"] = True

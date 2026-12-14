@@ -744,6 +744,20 @@ def test_native_vision_turn_persists_a_renderable_image_ref(tmp_path):
     assert any(part.get("type") == "image_url" for part in agent._persist_user_message_override)
 
 
+def _run_prompts_inline(monkeypatch):
+    """Keep the Darwin SQLite scanner and other independent workers on real threads."""
+    from agent import memory_provider
+
+    spawn = memory_provider.spawn_context_thread
+
+    def start(target, *, name, **options):
+        if name.startswith("prompt-"):
+            return _ImmediateThread(memory_provider.ctx_bound(target))
+        return spawn(target, name=name, **options)
+
+    monkeypatch.setattr(memory_provider, "spawn_context_thread", start)
+
+
 def test_prompt_submit_passes_persist_user_message_to_agent(monkeypatch):
     """#70720: _run_prompt_submit must forward the (image-ref-aware) persisted
     user message to run_conversation via persist_user_message, so the gateway
@@ -758,16 +772,9 @@ def test_prompt_submit_passes_persist_user_message_to_agent(monkeypatch):
                 "messages": [{"role": "assistant", "content": "reply"}],
             }
 
-    class _ImmediateThread:
-        def __init__(self, target=None, daemon=None, **_thread_options):
-            self._target = target
-
-        def start(self):
-            self._target()
-
     server._sessions["sid"] = _session(agent=_Agent())
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        _run_prompts_inline(monkeypatch)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_emit", lambda *a: None)
@@ -1107,13 +1114,6 @@ def test_personality_marker_does_not_shift_truncate_ordinal(monkeypatch):
                 ],
             }
 
-    class _ImmediateThread:
-        def __init__(self, target=None, daemon=None, **_thread_options):
-            self._target = target
-
-        def start(self):
-            self._target()
-
     class _StubDb:
         def __init__(self):
             self.replaced = []
@@ -1159,7 +1159,7 @@ def test_personality_marker_does_not_shift_truncate_ordinal(monkeypatch):
         history_before = list(session["history"])
         third_index = history_before.index({"role": "user", "content": "third"})
 
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        _run_prompts_inline(monkeypatch)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})
         monkeypatch.setattr(server, "render_message", lambda _t, _c: "")
         monkeypatch.setattr(server, "_get_db", lambda: stub_db)
@@ -1222,13 +1222,6 @@ def test_prompt_submit_truncation_archives_instead_of_deleting(monkeypatch):
                 ],
             }
 
-    class _ImmediateThread:
-        def __init__(self, target=None, daemon=None, **_thread_options):
-            self._target = target
-
-        def start(self):
-            self._target()
-
     class _StubDb:
         def read_conversation(self, *_args, **_kwargs):
             return ()
@@ -1249,7 +1242,7 @@ def test_prompt_submit_truncation_archives_instead_of_deleting(monkeypatch):
     )
 
     try:
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        _run_prompts_inline(monkeypatch)
         monkeypatch.setattr(server, "_session_info", lambda *a, **k: {})
         monkeypatch.setattr(server, "_emit", lambda *a: None)
         monkeypatch.setattr(server, "_get_usage", lambda _a: {})

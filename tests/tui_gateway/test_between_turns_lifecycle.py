@@ -7,18 +7,13 @@ from tests.tui_gateway.test_auto_continue import turn_env, marker_home, _session
 from persistence.conversation.messages import NewMessage
 from tests.tui_gateway.test_between_turns_compaction import _fixture, _transcript, conversation, replace_transcript
 
-_REAL_THREAD = threading.Thread
-
-
 def test_trigger_runs_only_after_delivery_and_settlement(turn_env, marker_home, tmp_path, monkeypatch):
     from agent.turn_finalizer import finalize_turn
 
     events = []
-    # Construction starts a logging QueueListener: it must not run inline.
-    monkeypatch.setattr(server.threading, "Thread", _REAL_THREAD)
+    # turn_env already inlines the prompt worker. Keep the logger and macOS
+    # SQLite sidecar scanner on real threads throughout the turn.
     db, agent, base_session, before = _fixture(tmp_path, monkeypatch)
-    from tests.tui_gateway.test_auto_continue import _InlineThread
-    monkeypatch.setattr(server.threading, "Thread", _InlineThread)
     monkeypatch.setattr(server, "_sync_agent_compression_with_config", lambda *a: None)
     monkeypatch.setattr(server, "_emit", lambda kind, *a, **kw: events.append(kind))
     monkeypatch.setattr(server, "_start_usage_ticker", lambda *a: (threading.Event(), SimpleNamespace(join=lambda: None)))
@@ -104,7 +99,6 @@ def test_arriving_prompt_runs_real_tui_turn_once_while_engine_still_blocked(
     turn_env, marker_home, tmp_path, monkeypatch,
 ):
     import time
-    monkeypatch.setattr(server.threading, "Thread", _REAL_THREAD)
     db, agent, base_session, before = _fixture(tmp_path, monkeypatch)
     started, release = threading.Event(), threading.Event()
     original = agent.context_compressor
@@ -115,7 +109,7 @@ def test_arriving_prompt_runs_real_tui_turn_once_while_engine_still_blocked(
     original.compress.side_effect = slow_engine
     def start_work(target, *, name, session=None):
         if name.startswith("between-turns-compaction"):
-            thread = _REAL_THREAD(target=target, daemon=True)
+            thread = threading.Thread(target=target, daemon=True)
             thread.start()
             return thread
         target()

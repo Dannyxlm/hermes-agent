@@ -6,8 +6,7 @@ from types import SimpleNamespace
 
 
 def test_mobile_push_disabled_when_no_background_services_set(tmp_path, monkeypatch):
-    from tui_gateway import methods_mobile_push, mobile_push
-    import tui_gateway.server as server
+    from tui_gateway import methods_mobile_push, mobile_push, server
 
     monkeypatch.setenv("HERMES_DASHBOARD_NO_BACKGROUND_SERVICES", "1")
     monkeypatch.setattr(server, "_hermes_home", tmp_path, raising=False)

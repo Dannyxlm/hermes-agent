@@ -193,7 +193,10 @@ def test_the_plugin_guides_lineage_read_gives_the_root_first_on_a_read_only_hand
         assert reader.lineage.lineage("s1") == ("s1",)
         assert reader.lineage.lineage("no-such-session") == ()
         assert reader.lineage.lineage("fork-child") == ("fork-child",)  # a branch fork starts its own lineage
-        assert reader.lineage.lineage("mid-sibling") == ("mid-sibling",)  # off the oldest-continuation chain
+        # Routing follows the selected path. History must stay on the requested sibling.
+        assert reader.lineage.lineage("mid-sibling") == ("root", "mid", "tip")
+        assert reader.lineage.resume_lineage_ids("mid-sibling") == ("root", "mid-sibling")
+        assert reader.lineage.chain("mid-sibling") == ("mid-sibling",)
         assert reader.lineage.lineage("tool-tip") == ("tool-tip",)  # a tool run is read as a fork
     with pytest.raises(AttributeError, match="hermes_state-deprecated-use-the-storage-interface"):
         legacy.get_compression_lineage("tip")

@@ -90,7 +90,13 @@ def test_approval_pending_lists_approvals_once_agent_is_built(clean_sessions, mo
     resp = server.handle_request(
         {"id": "req-built", "method": "approval.pending", "params": {"session_id": sid}}
     )
-    assert resp == {"jsonrpc": "2.0", "id": "req-built", "result": {"approvals": pending}}
+    expected = {
+        **pending[0],
+        "kind": "terminal",
+        "choices": ["once", "session", "always", "deny"],
+    }
+    assert resp == {"jsonrpc": "2.0", "id": "req-built", "result": {"approvals": [expected]}}
+    assert "kind" not in pending[0] and "choices" not in pending[0]
 
 
 def test_approval_pending_unknown_session_returns_4001():

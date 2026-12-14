@@ -331,13 +331,13 @@ def collapse_id_for(profile: str, item_id: str) -> str:
         and _ASCII_COLLAPSE_SAFE_RE.fullmatch(candidate)
     ):
         return candidate
-    digest = hashlib.sha256(f"{profile}\0{item_id}".encode("utf-8")).hexdigest()[:40]
+    digest = hashlib.sha256(f"{profile}\0{item_id}".encode()).hexdigest()[:40]
     return f"ui:{digest}"
 
 
 def retraction_collapse_id(profile: str, item_id: str) -> str:
     """Deterministic <= 64-byte ``apns-collapse-id`` for a silent retraction push."""
-    digest = hashlib.sha256(f"retract\0{profile}\0{item_id}".encode("utf-8")).hexdigest()[:40]
+    digest = hashlib.sha256(f"retract\0{profile}\0{item_id}".encode()).hexdigest()[:40]
     return f"ui-ret:{digest}"
 
 
@@ -400,7 +400,7 @@ def build_unified_inbox_alert_payload(
     else:
         alert = dict(generic)
 
-    thread_digest = hashlib.sha256(f"unified-inbox\0{profile}".encode("utf-8")).hexdigest()[:16]
+    thread_digest = hashlib.sha256(f"unified-inbox\0{profile}".encode()).hexdigest()[:16]
     aps: dict[str, Any] = {
         "alert": alert,
         "category": category,

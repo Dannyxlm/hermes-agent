@@ -126,17 +126,14 @@ const BOT: RosterRow = { connectionId: 'local', name: 'alpha' } as RosterRow
 function register() {
   listeners.length = 0
 
-  try {
-    plugin.register({
-      i18n: { register: () => () => undefined },
-      onDispose: () => undefined,
-      register: () => () => undefined,
-      storage: { get: async () => undefined, set: async () => undefined }
-    } as never)
-  } catch {
-    // Registration walks UI surfaces the stub does not model; the listener
-    // registered before any throw is what these tests drive.
-  }
+  onEvent.mockClear()
+  plugin.register({
+    i18n: { register: () => () => undefined, t: (key: string) => key },
+    onDispose: () => undefined,
+    register: () => () => undefined,
+    storage: { get: async () => undefined, set: async () => undefined }
+  } as never)
+  expect(onEvent).toHaveBeenCalledWith('session.reclaimed', expect.any(Function))
 }
 
 const reclaim = (storedSessionId: string) => ({

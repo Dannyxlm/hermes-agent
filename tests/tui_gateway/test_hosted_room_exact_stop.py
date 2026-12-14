@@ -126,7 +126,7 @@ def test_authority_change_between_service_preflight_and_transition_is_fenced(roo
     service = service_for(room)
     cancel_exact = service.runtime.cancel_exact
     def change_authority(*args, **kwargs):
-        rooms.claim_authority(room.scope.profile_dir / "state.db", room_id="room-1", expected_gateway_id="gateway-a", expected_epoch=1,
+        rooms.claim_authority(room, placement=P, room_id="room-1", expected_gateway_id="gateway-a", expected_epoch=1,
                               new_gateway_id="gateway-b", event_id="handoff", now=101)
         return cancel_exact(*args, **kwargs)
     monkeypatch.setattr(service.runtime, "cancel_exact", change_authority)

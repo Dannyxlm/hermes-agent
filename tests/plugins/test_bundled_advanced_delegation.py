@@ -75,7 +75,7 @@ def _delegate(task):
 
 
 def _definition():
-    import tools.delegate_task_tool  # noqa: F401 - importing it registers delegate_task
+    import tools.delegate_task_tool  # importing it registers delegate_task
     from tools.registry import registry
     return registry.get_definitions({"delegate_task"})[0]["function"]
 

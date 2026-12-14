@@ -38,7 +38,7 @@ def test_refresh_adds_late_landing_tools(monkeypatch):
 
     new_defs = [_tool(n) for n in ("read_file", "terminal", "mcp_granola_get_account_info")]
     monkeypatch.setattr(mcp_tool, "get_tool_definitions", lambda **kw: new_defs, raising=False)
-    # get_tool_definitions is imported inside the helper from model_tools, so patch there too.
+    # The refresh helper resolves the schema function when called.
     from tools import schemas as tool_schemas
     monkeypatch.setattr(tool_schemas, "get_tool_definitions", lambda **kw: new_defs)
 
@@ -139,10 +139,10 @@ def test_refresh_keeps_registry_ownership_on_memory_name_collision(monkeypatch):
         has_tool=lambda name: name == "shared_search",
     )
 
-    import model_tools
+    from tools import schemas as tool_schemas
 
     monkeypatch.setattr(
-        model_tools,
+        tool_schemas,
         "get_tool_definitions",
         lambda **kw: [_tool("read_file"), _tool("shared_search")],
     )

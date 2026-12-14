@@ -8,7 +8,7 @@ from hermes_state import SessionDB
 from plugins.cloudseed_mobile.deliverables import project
 from plugins.cloudseed_mobile.dashboard.plugin_api import deliverable_store, warm_indexes
 from tui_gateway import server
-from tests.tui_gateway.test_methods_mobile import mobile_home, peer, rpc  # noqa: F401
+from tests.tui_gateway.test_methods_mobile import mobile_home, peer, rpc
 
 
 @pytest.fixture

@@ -12,23 +12,9 @@ from __future__ import annotations
 import threading
 import types
 
+from tests.tui_gateway.test_tui_gateway_server import _inline_prompt_threads
 from tui_gateway import server
 from tui_gateway.hosted_room_driver import ROOM_SESSION_SOURCE
-
-
-class _InlineThread:
-    def __init__(self, target=None, daemon=None, args=(), kwargs=None, name=None):
-        self._target, self._args, self._kwargs = target, args, kwargs or {}
-
-    def start(self):
-        if self._target is not None:
-            self._target(*self._args, **self._kwargs)
-
-    def is_alive(self):
-        return False
-
-    def join(self, timeout=None):
-        return None
 
 
 class _Lease:
@@ -54,7 +40,7 @@ def _session(source: str, lease: _Lease):
 
 
 def _turn_env(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(server.threading, "Thread", _InlineThread)
+    _inline_prompt_threads(monkeypatch)
     monkeypatch.setattr(server, "_emit", lambda event_type, sid, payload=None: None)
     monkeypatch.setattr(server, "_wire_callbacks", lambda sid: None)
     monkeypatch.setattr(server, "_sync_agent_model_with_config", lambda sid, session: None)

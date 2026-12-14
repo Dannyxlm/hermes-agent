@@ -200,7 +200,7 @@ def test_dashboard_lifespan_starts_and_stops_the_warmer(monkeypatch):
 
 
 def test_warmer_start_respects_no_background_services_env(tmp_path, monkeypatch):
-    warmer = DeliverablesWarmer(lambda: [], initial_delay=0)
+    warmer = DeliverablesWarmer(list, initial_delay=0)
     before = [t for t in threading.enumerate() if t.name == 'cloudseed-deliverables-warmer']
     monkeypatch.setenv('HERMES_DASHBOARD_NO_BACKGROUND_SERVICES', '1')
     warmer.start()

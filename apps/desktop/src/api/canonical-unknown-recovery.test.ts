@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { useStore } from '@nanostores/react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { createElement } from 'react'
