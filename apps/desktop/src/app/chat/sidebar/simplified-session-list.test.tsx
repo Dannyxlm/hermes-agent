@@ -98,6 +98,49 @@ afterEach(() => {
   $apiRequestScope.set({ connectionId: null, profile: null })
 })
 
+it('leaves unrelated chat menus alone on selection but calls the newly committed handlers', () => {
+  const sessions = ['one', 'two', 'three'].map(id =>
+    makeCwdSession('/app', { connection_id: 'local', id, profile: 'default', title: id })
+  )
+  $sessions.set(sessions)
+  const branchTags = new Map()
+  const readTag = vi.spyOn(branchTags, 'get')
+  const common = {
+    ambiguousIds: new Set<string>(),
+    branchTags,
+    onArchiveSession: noop,
+    onBranchSession: noop,
+    onDeleteSession: noop,
+    pinnedIds: new Set<string>(),
+    sessions
+  }
+  const list = (selected: string, onResumeSession: typeof noop) => (
+    <MemoryRouter>
+      <StableNavigateProvider>
+        <RootTooltipProvider>
+          <SimplifiedSessionList
+            {...common}
+            activeSessionId={selected}
+            onResumeSession={onResumeSession}
+            onUpdate={() => {}}
+          />
+        </RootTooltipProvider>
+      </StableNavigateProvider>
+    </MemoryRouter>
+  )
+  const old = vi.fn()
+  const latest = vi.fn()
+  const { rerender } = render(list('one', old))
+  expect(readTag).toHaveBeenCalledWith('three')
+  readTag.mockClear()
+  rerender(list('two', latest))
+  expect(readTag).toHaveBeenCalledWith('two')
+  expect(readTag).not.toHaveBeenCalledWith('three')
+  fireEvent.click(screen.getByText('three'))
+  expect(latest).toHaveBeenCalledWith('three', sessions[2])
+  expect(old).not.toHaveBeenCalled()
+})
+
 describe('the settled row mark', () => {
   it('paints the session color where the user picked it, and restores the default ink when cleared', () => {
     const session = makeCwdSession('/www/app', {
@@ -821,6 +864,8 @@ describe('active running indicators (HADESK-284)', () => {
   })
 
   it('reveals the title from the width it had before the status label shrank', () => {
+    // Exercise the synchronous fallback. jsdom's inert observer never reports a size.
+    vi.stubGlobal('ResizeObserver', undefined)
     const session = makeCwdSession('/www/app', {
       connection_id: 'local',
       id: 'reveal-1',
@@ -861,6 +906,7 @@ describe('active running indicators (HADESK-284)', () => {
       expect(title.style.getPropertyValue('--rv-from')).toBe(`${300 - 8 * 'Working'.length + 32}px`)
     } finally {
       vi.restoreAllMocks()
+      vi.unstubAllGlobals()
     }
   })
 })

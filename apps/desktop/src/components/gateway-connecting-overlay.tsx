@@ -7,7 +7,6 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useIsCloudPrimary } from '@/app/gateway/hooks/cloud-primary'
 import wingUrl from '@/assets/wing-engraved.png'
 import { Button } from '@/components/ui/button'
-import { prefersReducedMotion } from '@/hooks/use-media-query'
 import { useI18n } from '@/i18n'
 import { bootLoadingHeadline } from '@/lib/boot-copy'
 import { wakingMessage } from '@/lib/cloud-waking'
@@ -38,7 +37,7 @@ const WING_SETTINGS: DeepPartial<WingBreezeSettings> = {
   wing: { ...WING.wing, dotSize: 1, widthPct: 42, offsetXPct: 3, offsetYPct: 4 }
 }
 
-// Exit choreography (ms): the wing dissolves to nothing while the copy fades, then the screen.
+// The dev preview plays the full exit. A ready app must be clickable immediately.
 const DISSOLVE_OUT_MS = 1000
 const DISSOLVE_DONE_MS = DISSOLVE_OUT_MS + 50
 const OVERLAY_OUT_MS = 450
@@ -182,11 +181,8 @@ export function GatewayConnectingOverlay() {
   const gatewaySwitching = useStore($gatewaySwitching)
   const [preview] = useState(forcedPreview)
   const { holds: onboardingHolds, introStarting, onExit } = useOnboardingHold(preview)
-  const reduce = prefersReducedMotion()
   const { t } = useI18n()
   const wingApi = useRef<MountedWingBreeze | null>(null)
-  // Under reduced motion the exit is skipped outright — no dissolve, no fade — so the screen unmounts
-  // the instant the gateway opens. E2E screenshots rely on that to avoid catching it mid-fade.
   const [phase, setPhase] = useState<Phase>('live')
   // Once cold boot has completed once, never resurrect the fullscreen overlay
   // — soft gateway switches keep the shell and reskeleton the sidebar instead.
@@ -238,9 +234,9 @@ export function GatewayConnectingOverlay() {
     const ready = gatewayState === 'open' || bootDone || cloudPrimary
 
     if (ready && shownRef.current && !onboardingHolds) {
-      setPhase(reduce ? 'gone' : 'art-out')
+      setPhase('gone')
     }
-  }, [phase, preview, gatewayState, bootDone, cloudPrimary, onboardingHolds, reduce])
+  }, [phase, preview, gatewayState, bootDone, cloudPrimary, onboardingHolds])
 
   // The dissolve: the wing sheds its last feathers while the copy fades, then the screen itself goes.
   // The phase advances on the clock rather than on the animation, so a canvas that never mounted
@@ -296,7 +292,7 @@ export function GatewayConnectingOverlay() {
     return null
   }
 
-  // Real connect: once the fade finishes, get out of the way for good.
+  // A reconnect after first boot leaves the user's chat usable.
   if (phase === 'gone' && !preview) {
     return null
   }

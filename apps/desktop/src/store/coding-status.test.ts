@@ -15,6 +15,7 @@ import {
   repoStatusForCwd
 } from './coding-status'
 import { $currentCwd, $selectedStoredSessionId } from './session'
+import { $workspaceChangeTick } from './workspace-events'
 
 const sampleStatus: HermesRepoStatus = {
   branch: 'feature/login',
@@ -59,6 +60,7 @@ describe('refreshRepoStatus', () => {
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     _resetCodingStatusForTests()
     vi.clearAllTimers()
     vi.useRealTimers()
@@ -232,6 +234,88 @@ describe('refreshRepoStatus', () => {
     await vi.runAllTicks()
 
     expect(probe).toHaveBeenCalledWith('/repo')
+  })
+
+  it('defers automatic probes while hidden and refreshes each live worktree once on return', async () => {
+    const probe = vi.fn(async (cwd: string) => (cwd === '/tile' ? otherStatus : sampleStatus))
+    stubProbe(probe)
+    $currentCwd.set('/old')
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+
+    // Hide between scheduling and dispatch. The primary cwd and files keep changing.
+    await vi.advanceTimersByTimeAsync(200)
+    $currentCwd.set('/main')
+    registerRepoStatusCwd('/tile')
+    for (let i = 0; i < 12; i++) {
+      $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+      await vi.advanceTimersByTimeAsync(500)
+    }
+    expect(probe).not.toHaveBeenCalled()
+
+    // Imperative reads must still settle, including when no rail owns this path.
+    await refreshRepoStatus('/explicit')
+    expect(probe.mock.calls).toEqual([['/explicit']])
+    probe.mockClear()
+    visibility.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe.mock.calls.map(([cwd]) => cwd).sort()).toEqual(['/main', '/tile'])
+    expect(repoStatusForCwd('/tile').get()).toEqual(otherStatus)
+    expect($repoStatus.get()).toEqual(sampleStatus)
+  })
+
+  it('drops departed worktrees both before dispatch and behind a slow probe, preserving explicit reads', async () => {
+    const first = Promise.withResolvers<HermesRepoStatus>()
+    const probe = vi.fn(async (_cwd: string) => sampleStatus).mockImplementationOnce(() => first.promise)
+    stubProbe(probe)
+    const drain = refreshRepoStatus('/slow')
+    $currentCwd.set('/transient')
+    $currentCwd.set('/current')
+    const release = registerRepoStatusCwd('/departed')
+    const releaseExplicit = registerRepoStatusCwd('/explicit')
+    void refreshRepoStatus('/explicit')
+    await vi.advanceTimersByTimeAsync(200)
+    release?.()
+    releaseExplicit?.()
+    first.resolve(sampleStatus)
+    await drain
+    expect(probe.mock.calls).toEqual([['/slow'], ['/explicit'], ['/current']])
+    expect(repoStatusForCwd('/explicit').get()).toEqual(sampleStatus)
+    expect($repoStatusLoading.get()).toBe(false)
+  })
+
+  it('stops an automatic queue when hidden mid-probe and resyncs without a focus event', async () => {
+    const first = Promise.withResolvers<HermesRepoStatus>()
+    const probe = vi.fn(async (_cwd: string) => sampleStatus).mockImplementationOnce(() => first.promise)
+    stubProbe(probe)
+    $currentCwd.set('/main')
+    registerRepoStatusCwd('/tile')
+    await vi.advanceTimersByTimeAsync(200)
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    first.resolve(sampleStatus)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect($repoStatusLoading.get()).toBe(false)
+    probe.mockClear()
+    visibility.mockReturnValue('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe.mock.calls.map(([cwd]) => cwd).sort()).toEqual(['/main', '/tile'])
+  })
+
+  it('finishes a manual read when an automatic refresh supersedes it and its tile closes', async () => {
+    const first = Promise.withResolvers<HermesRepoStatus>()
+    const probe = vi.fn(async (_cwd: string) => otherStatus).mockImplementationOnce(() => first.promise)
+    stubProbe(probe)
+    const release = registerRepoStatusCwd('/repo')
+    const manual = refreshRepoStatus('/repo')
+    await vi.advanceTimersByTimeAsync(200)
+    release?.()
+    first.resolve(sampleStatus)
+    await manual
+    expect(repoStatusForCwd('/repo').get()).toEqual(otherStatus)
   })
 
   it('registerRepoStatusCwd keeps that worktree in unscoped refreshes', async () => {

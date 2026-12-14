@@ -26,6 +26,7 @@ import { useSystemResourcesStatusbarItem } from './system-resources-statusbar'
 
 describe('system-resources statusbar polling', () => {
   afterEach(() => {
+    vi.useRealTimers()
     getLocalHardware.mockClear()
     vi.restoreAllMocks()
     $statusbarHiddenIds.set([...STATUSBAR_HIDDEN_BY_DEFAULT])
@@ -82,6 +83,40 @@ describe('system-resources statusbar polling', () => {
 
     await waitFor(() => expect(getLocalHardware).toHaveBeenCalledTimes(1))
     unmount()
+  })
+
+  it('retains a single timer when a visible window resumes mid-request', async () => {
+    vi.useFakeTimers()
+    $localModelsEnabled.set(true)
+    $statusbarHiddenIds.set([])
+    const doc = globalThis.document
+    const visibility = vi.spyOn(doc, 'hidden', 'get').mockReturnValue(false)
+    let resolve!: (value: null) => void
+    getLocalHardware.mockReturnValueOnce(new Promise(done => {
+      resolve = done
+    }))
+    const { unmount } = renderHook(() => useSystemResourcesStatusbarItem())
+    try {
+      await act(async () => {
+        visibility.mockReturnValue(true)
+        doc.dispatchEvent(new Event('visibilitychange'))
+        visibility.mockReturnValue(false)
+        doc.dispatchEvent(new Event('visibilitychange'))
+        resolve(null)
+      })
+      expect(getLocalHardware).toHaveBeenCalledTimes(1)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000)
+      })
+      expect(getLocalHardware).toHaveBeenCalledTimes(4)
+      visibility.mockReturnValue(true)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000)
+      })
+      expect(getLocalHardware).toHaveBeenCalledTimes(4)
+    } finally {
+      unmount()
+    }
   })
 
   it('stops polling and removes the listener on unmount', async () => {

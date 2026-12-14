@@ -37,6 +37,7 @@ import { portalProjectSessionsEntry } from '@/store/portal-projects-local'
 import { syncPortalAgentProjects } from '@/store/portal-projects-sync'
 import { $projectTree, $startWorkSessionRequest } from '@/store/projects'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
+import { deferred } from '@/test/deferred'
 import { stubMenuDomApis } from '@/test/jsdom'
 import { makeSessionInfo } from '@/test/session-info'
 
@@ -195,6 +196,32 @@ afterEach(() => {
 })
 
 describe('PortalAgentProjects (HADESK-230)', () => {
+  it.each([0, 32])('omits an unknown count only while the first tree is pending, then shows %s', async total => {
+    const tree = deferred<{ projects: unknown[] }>()
+    const fresh = { id: 'p_new', name: 'New project' }
+    const cached = { id: 'p_cached', name: 'Cached project' }
+    setPortalProjectSessionsLoaded(remoteOwner, cached.id, [], [], 0)
+    requestGatewayForAgent.mockImplementation((_conn, _profile, method) =>
+      method === 'projects.list' ? Promise.resolve({ projects: [fresh, cached] }) : tree.promise
+    )
+    const job = syncPortalAgentProjects(remoteOwner)
+    await vi.waitFor(() => expect($portalAgentProjects.get()[agentSidebarKey(remoteOwner)]?.projects).toHaveLength(2))
+    const count = (name: string) => screen.getByRole('button', { name: new RegExp('^' + name) })
+      .querySelector('.portal-project-count')?.textContent
+    const first = renderProjectList({})
+    const unknown = count(fresh.name)
+    const known = count(cached.name)
+    first.unmount()
+    tree.resolve({ projects: [fresh, cached].map(p => ({
+      id: p.id, repos: [], sessionCount: p.id === fresh.id ? total : 0, sessionIds: []
+    })) })
+    await job
+    renderProjectList({})
+    expect(unknown).toBeUndefined()
+    expect(known).toBe('0')
+    expect(count(fresh.name)).toBe(String(total))
+  })
+
   it('shows real backend count before expand, shows loading while fetching, then lists older sessions with owner tags', async () => {
     let resolveSessions!: (value: unknown) => void
     const pendingSessions = new Promise(resolve => {

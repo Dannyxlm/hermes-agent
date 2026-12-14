@@ -1,3 +1,4 @@
+import { transcriptProfileMatches } from '@/api/sessions'
 import { getLatestSessionMessages, type ProfileScope } from '@/hermes'
 import { sameTranscriptScope, type TranscriptTailScope } from '@/store/transcript-tail-cache'
 import type { SessionMessagesResponse } from '@/types/hermes'
@@ -38,21 +39,26 @@ export function startHoistedTranscriptPrefetch(
 }
 
 /** Join the early read when its scope matches, else read the resolved scope. */
-export function reuseHoistedTranscriptPrefetch(
+export async function reuseHoistedTranscriptPrefetch(
   storedSessionId: string,
   hoisted: HoistedTranscriptPrefetch | null,
   resolvedScope: ProfileScope
 ): Promise<SessionMessagesResponse | null> {
-  if (hoisted && sameTranscriptScope(hoisted.scope, resolvedScope)) {
-    return hoisted.promise.then(
-      page =>
-        // A pre-dial failure (no owner yet) must not leave the chat blank: retry
-        // once on the RESOLVED owner with a fresh read.
-        page ?? getLatestSessionMessages(storedSessionId, resolvedScope)
-    )
+  const joined = hoisted && sameTranscriptScope(hoisted.scope, resolvedScope)
+  if (joined) {
+    const page = await hoisted.promise
+    if (page && transcriptProfileMatches(resolvedScope, page)) {
+      return page
+    }
   }
 
-  return (async () => getLatestSessionMessages(storedSessionId, resolvedScope, { handoff: 'consume' }))()
+  // A missed or misrouted pre-dial read gets one fresh try on the resolved
+  // owner. A contradictory echo cannot supply this owner's durable history.
+  const page = joined
+    ? await getLatestSessionMessages(storedSessionId, resolvedScope)
+    : await getLatestSessionMessages(storedSessionId, resolvedScope, { handoff: 'consume' })
+
+  return page && transcriptProfileMatches(resolvedScope, page) ? page : null
 }
 
 /** The cold prefetch decision: no read for watch windows or authoritative

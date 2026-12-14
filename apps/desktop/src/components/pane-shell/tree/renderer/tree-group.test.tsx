@@ -77,6 +77,39 @@ afterEach(() => {
 })
 
 describe('TreeGroup', () => {
+  it('keeps the same live editor across a draft binding and subsequent title refresh', () => {
+    stubMenuDomApis()
+    const disposers: (() => void)[] = []
+    disposePane = () => disposers.forEach(dispose => dispose())
+    const show = (id: string, title: string) => {
+      const renderEditor = () => <input aria-label="Draft" data-session={id} />
+
+      act(() => {
+        disposers.push(registry.register({
+          area: 'panes',
+          data: { placement: 'main', stableBody: { key: 'session-draft:local', node: renderEditor() } },
+          id,
+          render: renderEditor,
+          title
+        }))
+      })
+
+      render(<TreeGroup node={group([id], { id: 'zone', active: id })} />)
+    }
+
+    show('session-draft:local', 'New session')
+    const editor = screen.getByRole('textbox', { name: 'Draft' })
+    editor.focus()
+    fireEvent.change(editor, { target: { value: 'next message' } })
+    show('session-tile:stored', 'New session')
+    show('session-tile:stored', 'First message')
+
+    expect(screen.getByRole('textbox', { name: 'Draft' })).toBe(editor)
+    expect(editor.dataset.session).toBe('session-tile:stored')
+    expect((editor as HTMLInputElement).value).toBe('next message')
+    expect(globalThis.document.activeElement).toBe(editor)
+  })
+
   // Titlebar geometry (#112964): tabs sharing the native titlebar band are all
   // `no-drag`, so once the list overflows they can cover every draggable pixel.
   // A window must keep a drag target that no tab can occupy — a fixed-width

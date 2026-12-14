@@ -666,6 +666,18 @@ export function getSession(id: string, profile?: ProfileScope): Promise<SessionI
   })
 }
 
+/** An explicit owner names its backend profile. Bare names can instead be
+ *  Desktop aliases for a differently named SSH profile (#94166). Older
+ *  gateways omit the echo. Only a confirmed contradiction rules out a page. */
+function pinnedTranscriptProfile(scope: ProfileScope): string | undefined {
+  return typeof scope === 'object' && scope?.connectionId?.trim() ? scope.profile?.trim() : undefined
+}
+
+export function transcriptProfileMatches(scope: ProfileScope, page: SessionMessagesResponse): boolean {
+  const expected = pinnedTranscriptProfile(scope)
+  return !expected || !page.profile || page.profile === expected
+}
+
 // Reads another profile's transcript. For a remote profile Electron reroutes
 // this GET to the remote backend (which serves its own state.db); for a local
 // profile the primary opens that profile's state.db via ?profile=. Omit for
@@ -722,6 +734,13 @@ export function getSessionMessages(
     ...sessionScope,
     path: `/api/sessions/${encodeURIComponent(id)}/messages${suffix}`,
     ...(options.passive ? { passive: true } : {})
+  }).then(response => {
+    // Refuse before publishing cursors, seeding a click handoff, or grafting older rows.
+    if (!transcriptProfileMatches(profile, response)) {
+      throw new Error('Transcript belongs to a different profile.')
+    }
+
+    return response
   })
 }
 
@@ -793,9 +812,12 @@ function latestMessagesPrefetchKey(
   connectionId: string,
   profile: string,
   id: string,
-  passive: boolean
+  passive: boolean,
+  pinned: boolean
 ): string {
-  return JSON.stringify([connectionId, profile, id, passive])
+  // A bare local name can dial an SSH override. An explicit local pin with
+  // exactly the same spelling bypasses it and cannot consume that read.
+  return JSON.stringify([connectionId, profile, id, passive, pinned])
 }
 
 function pruneLatestMessagesPrefetch(now: number): void {
@@ -851,7 +873,9 @@ export function getLatestSessionMessages(
   // their own page, and a settled click handoff is adopted exactly once.
   const prefetchKey =
     coalesce && handoff !== undefined
-      ? latestMessagesPrefetchKey(effectiveConnectionId, effectiveProfile, id, Boolean(options.passive))
+      ? latestMessagesPrefetchKey(
+          effectiveConnectionId, effectiveProfile, id, Boolean(options.passive), Boolean(pinnedTranscriptProfile(profile))
+        )
       : null
 
   const recordResolvedPage = (authoritativePage: SessionMessagesResponse) => {

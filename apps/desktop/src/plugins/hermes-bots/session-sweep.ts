@@ -34,54 +34,54 @@ interface HideSweepContext {
  *  reconciliation rather than activating an absent profile backend. */
 export function startHideSweepScheduler(ctx: HideSweepContext) {
   let timer: ReturnType<typeof setTimeout> | null = null
-  let inflight: Promise<unknown> | null = null
-  let pending = false
+  let rooms: Promise<unknown> | null = null
+  let inflight = false
+  let pending = true
   let disposed = false
+  const gatewayOpen = () => !host.state.gateway.get || host.state.gateway.get() === 'open'
 
   const run = () => {
     timer = null
 
-    if (disposed) {
+    if (disposed || !gatewayOpen()) {
       return
     }
 
-    if (inflight) {
-      pending = true
+    // Room ids are known, so reconcile them immediately. Only the per-profile
+    // discovery reads compete with the foreground session list and tree.
+    rooms ??= hideKnownRoomSessions().catch(() => undefined)
 
+    if (host.state.sidebarLoading?.get()) {
       return
     }
 
-    inflight = Promise.resolve()
-      .then(() => hideOwnedBotSessions())
+    pending = false
+    inflight = true
+    void Promise.all([rooms, sweepBotProfileSessions(() => disposed)])
       .catch(() => undefined)
       .finally(() => {
-        inflight = null
-
-        if (pending && !disposed) {
-          pending = false
-          schedule()
-        }
+        inflight = false
+        rooms = null
+        schedule()
       })
   }
 
   const schedule = () => {
-    if (disposed) {
+    if (disposed || !pending || inflight || timer !== null || !gatewayOpen()) {
       return
     }
 
-    try {
-      if (timer !== null) {
-        clearTimeout(timer)
-      }
-
-      timer = setTimeout(run, 0)
-    } catch {
-      run()
-    }
+    timer = setTimeout(run, 0)
   }
 
   const stopGatewayListener = host.state.gateway.listen(state => {
     if (state === 'open') {
+      pending = true
+      schedule()
+    }
+  })
+  const stopSidebarListener = host.state.sidebarLoading?.listen(loading => {
+    if (!loading) {
       schedule()
     }
   })
@@ -89,6 +89,7 @@ export function startHideSweepScheduler(ctx: HideSweepContext) {
   const teardown = () => {
     disposed = true
     stopGatewayListener()
+    stopSidebarListener?.()
 
     if (timer !== null) {
       clearTimeout(timer)
@@ -138,7 +139,7 @@ function withLegacyLocalRoute(owner: Partial<RosterRow>, memberKey: string): Ros
   }
 }
 
-function hideOwnedBotSessions() {
+async function hideKnownRoomSessions() {
   // `.filter(Boolean)` doesn't narrow away the nulls the map returns, so the
   // element type is restated here rather than at every read below.
   const roomEntries = Object.entries($groupChats.get()).flatMap(([group, room]) =>
@@ -195,7 +196,7 @@ function hideOwnedBotSessions() {
   // share ids) — hide each (owner, id) pair exactly once.
   const rooms = [...new Map(roomEntries.map(entry => [entry.dedupe, entry])).values()]
 
-  const known = Promise.all(
+  await Promise.all(
     rooms.map(entry =>
       hidePersistedBotSession(entry.owner, entry.id).catch(error => {
         if (isMissingPersistedSessionError(error)) {
@@ -204,8 +205,6 @@ function hideOwnedBotSessions() {
       })
     )
   )
-
-  return Promise.all([known, sweepBotProfileSessions().catch(() => undefined)])
 }
 
 /** A 404 from the persisted-session endpoint is an authoritative absence.
@@ -395,11 +394,14 @@ interface ProfilesListResult {
  *  Reads and writes go through the owning source's primary REST backend, which
  *  opens persisted state directly and never starts an inactive profile backend.
  *  Feature-detected + fire-and-forget: older Desktop hosts defer the sweep. */
-async function sweepBotProfileSessions(nowSeconds = Date.now() / 1000) {
+async function sweepBotProfileSessions(disposed: () => boolean) {
   if (typeof host.listPersistedSessions !== 'function' || typeof host.setPersistedSessionHidden !== 'function') {
     return
   }
 
+  const nowSeconds = Date.now() / 1000
+  const activeConnectionId = String(host.state.connectionId?.get?.() || '').trim()
+  const activeProfile = String(host.state.profile?.get?.() || 'default').trim() || 'default'
   const cached = $lastRoster.get()
   let roster: RosterRow[] | null = Array.isArray(cached) && cached.length ? cached : null
 
@@ -409,8 +411,6 @@ async function sweepBotProfileSessions(nowSeconds = Date.now() / 1000) {
     // before awaiting so a concurrent switch back to local cannot misroute
     // remote-only profiles onto the local gateway.
     try {
-      const activeConnectionId = String(host.state.connectionId?.get?.() || '').trim()
-      const activeProfile = String(host.state.profile?.get?.() || 'default').trim() || 'default'
       const activeBot = activeConnectionId
         ? {
             connectionId: activeConnectionId,
@@ -454,38 +454,58 @@ async function sweepBotProfileSessions(nowSeconds = Date.now() / 1000) {
     }
   }
 
-  await Promise.all(
-    roster.map(async (bot: RosterRow) => {
-      const name = String(bot?.name || '').trim()
+  // Two readers per source. A slow remote must not prevent another gateway
+  // from making progress, or let eight profiles saturate one multiplexer.
+  type Target = { bot: RosterRow; profile: string; route: null | ProfileRoute }
+  const byConnection = new Map<string, Target[]>()
+  for (const bot of roster) {
+    const { route, skip } = sweepBotRoute(bot)
+    if (skip) {
+      continue
+    }
 
-      if (!name) {
+    const id = route?.connectionId || activeConnectionId
+    const queue = byConnection.get(id) ?? []
+    queue.push({ bot, profile: backendTargetProfile(route, bot.name), route })
+    byConnection.set(id, queue)
+  }
+
+  // Explicit routes remain valid on a focus change. An unscoped legacy
+  // request would follow the window to a different owner, so leave it alone.
+  const current = (route: null | ProfileRoute) =>
+    !disposed() &&
+    (route !== null ||
+      ((host.state.connectionId?.get?.() || '') === activeConnectionId &&
+        (host.state.profile?.get?.() || 'default') === activeProfile))
+
+  const read = async (queue: IterableIterator<Target>) => {
+    for (const { bot, profile, route } of queue) {
+      if (disposed()) {
         return
       }
-
-      const resolved = sweepBotRoute(bot)
-
-      if (resolved.skip) {
-        return
+      if (!current(route)) {
+        continue
       }
 
       try {
-        const route = resolved.route
-        const profile = backendTargetProfile(route, name)
-
-        const res = await host.listPersistedSessions(route, {
-          profile,
-          limit: PROFILE_SESSION_LIST_LIMIT
-        })
-
+        const res = await host.listPersistedSessions(route, { profile, limit: PROFILE_SESSION_LIST_LIMIT })
         const rows = Array.isArray(res?.sessions) ? res.sessions : []
-        await Promise.all(
-          rows
-            .filter(row => isBotModeSweepCandidate(row, nowSeconds))
-            .map(row => Promise.resolve(hidePersistedBotSession(bot, row.id, profile, route)).catch(() => undefined))
-        )
+        for (const row of rows) {
+          if (current(route) && isBotModeSweepCandidate(row, nowSeconds)) {
+            await hidePersistedBotSession(bot, row.id, profile, route).catch(() => undefined)
+          }
+        }
       } catch {
         /* older gateway / unreachable source — leave this profile alone */
       }
+    }
+  }
+
+  await Promise.all(
+    [...byConnection.values()].flatMap(targets => {
+      const queue = targets.values()
+
+      return [read(queue), read(queue)]
     })
   )
 }

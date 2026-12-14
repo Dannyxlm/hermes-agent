@@ -8,10 +8,12 @@ import { type FC, useEffect, useRef } from 'react'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { type SidebarListRow } from '@/lib/session-date-groups'
+import { sessionListRowKey } from '@/lib/session-list-membership'
 import { sessionBucketLabel } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { sessionPinId } from '@/store/session'
 import { $sessionListDensity } from '@/store/session-list-density'
+import { sessionUnread } from '@/store/session-unread-remote'
 
 import { SidebarDateDivider } from './chrome'
 import { SidebarSessionRow } from './session-row'
@@ -54,7 +56,7 @@ export interface VirtualSessionListProps {
   onDeleteSession: (sessionId: string, session?: SessionInfo) => void
   onResumeSession: (sessionId: string, session?: SessionInfo) => void
   onTogglePin: (sessionId: string) => void
-  onToggleUnread: (sessionId: string) => void
+  onToggleUnread: (sessionId: string, session: SessionInfo) => void
   pinned: boolean
   showProfileTags?: boolean
   sortable: boolean
@@ -103,7 +105,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     getItemKey: index => {
       const row = listRows[index]
 
-      return row ? (row.kind === 'divider' ? row.key : row.entry.session.id) : index
+      return row ? (row.kind === 'divider' ? row.key : sessionListRowKey(row.entry.session)) : index
     },
     getScrollElement: () => scrollerRef.current,
     // jsdom-friendly default; the real rect takes over on first observe.
@@ -170,16 +172,14 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
       onBranch: onBranchSession ? () => onBranchSession(session.id, session.profile, session) : undefined,
       onDelete: () => onDeleteSession(session.id, session),
       onPin: () => onTogglePin(sessionPinId(session)),
-      onToggleUnread: () => onToggleUnread(session.id),
+      onToggleUnread: () => onToggleUnread(session.id, session),
       onResume: () => onResumeSession(session.id, session),
       reorderable,
       showProfile: showProfileTags,
-      unread: session.unread === true
+      unread: sessionUnread(session)
     }
 
-    // Key by (profile, id): twins with the same stored id in two profiles are
-    // distinct rows (#92454) — a bare-id key misattributes rendered state.
-    const rowKey = `${session.profile ?? ''}::${session.id}`
+    const rowKey = sessionListRowKey(session)
 
     return reorderable ? (
       <div data-index={virtualItem.index} key={rowKey} ref={virtualizer.measureElement} style={itemStyle}>

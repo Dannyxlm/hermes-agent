@@ -25,54 +25,28 @@ import {
   SIDEBAR_NAV_AREA,
   type SidebarNavContribution,
   STATUSBAR_AREAS,
-  Tip,
-  useQuery,
-  useValue
+  Tip
 } from '@hermes/plugin-sdk'
 
-import { $boardSlug, bindApi, boardKey, fetchBoard, useKanbanScope } from './api'
+import { bindApi } from './api'
 import { KanbanBoardPage } from './board'
 import { KANBAN_LOCALES } from './i18n'
 import { $newTaskLane, useKanban } from './ui'
+import { useBoardActivity } from './use-board-activity'
 
 // Live "N running / ready" pill — one glance at fleet activity from anywhere,
-// clicks through to the board. Shares the board query (one cache, one poll with
-// the page); hidden when nothing is in flight (or unloaded).
+// clicks through to the board. Hidden when nothing is in flight.
 function KanbanCount() {
   const k = useKanban()
-  const scope = useKanbanScope()
-  const slug = useValue($boardSlug)
-
-  // Socket-invalidated like the page (same cache); slow socketless heartbeat.
-  // If the backend does not expose the kanban plugin (404), stop retrying and
-  // polling for this scope so an unused plugin does not hammer the gateway.
-  const isNotFound = (error: unknown): boolean => {
-    const msg = error instanceof Error ? error.message : String(error ?? '')
-    return /(?:^|\b)404(?:\b|:)|not found/i.test(msg)
-  }
-
-  const { data: board } = useQuery({
-    queryFn: () => fetchBoard(false),
-    queryKey: boardKey(scope, slug, false),
-    retry: (failureCount, error) => !isNotFound(error) && failureCount < 2,
-    refetchInterval: query => (isNotFound(query.state.error) ? false : 60_000),
-    refetchIntervalInBackground: false,
-    refetchOnWindowFocus: query => !isNotFound(query.state.error)
-  })
-
-  if (!board) {
-    return null
-  }
-
-  const count = (name: string) => board.columns.find(col => col.name === name)?.tasks.length ?? 0
-  const active = count('running') + count('ready')
+  const { running, ready } = useBoardActivity()
+  const active = running + ready
 
   if (active === 0) {
     return null
   }
 
   return (
-    <Tip label={k.countTip(count('running'), count('ready'))}>
+    <Tip label={k.countTip(running, ready)}>
       <button
         className={cn(
           'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums transition-colors',

@@ -9,6 +9,8 @@ import {
   $itemIndex,
   _resetItemIndexForTests,
   activeItemIndexOwner,
+  ensureChatIndexed,
+  forgetItemIndexOwner,
   ownerIndex,
   ownerItems,
   persistOwner,
@@ -74,6 +76,247 @@ afterEach(() => {
 })
 
 describe('item index', () => {
+  it('stops before page two when the last automatic reader disappears and never stores a partial chat', async () => {
+    const reader = new AbortController()
+
+    getSessionMessages.mockImplementationOnce(async () => {
+      reader.abort()
+
+      return { messages: [{ role: 'assistant', content: 'MEDIA:/work/partial.md' }], pagination: { limit: 1 } }
+    })
+    await ensureChatIndexed(row('last-reader'), 'local', reader.signal)
+    expect(getSessionMessages).toHaveBeenCalledTimes(1)
+    expect(values()).toEqual([])
+    await ensureChatIndexed(row('last-reader'))
+    expect(values()).toEqual(['/work/last-reader.md'])
+  })
+
+  it('leaves no scan behind when a reader disappears before the first microtask', async () => {
+    const reader = new AbortController()
+    const first = ensureChatIndexed(row('fast-switch'), 'local', reader.signal)
+
+    reader.abort()
+    await first
+    expect(getSessionMessages).not.toHaveBeenCalled()
+    await ensureChatIndexed(row('fast-switch'))
+    expect(values()).toEqual(['/work/fast-switch.md'])
+  })
+
+  it.each(['library', 'pane', 'remount'])('finishes a scan shared with a %s after one pane leaves', async kind => {
+    const reader = new AbortController()
+    const replacement = new AbortController()
+    const firstPage = Promise.withResolvers<unknown>()
+    const started = Promise.withResolvers<void>()
+
+    getSessionMessages.mockImplementationOnce(() => {
+      started.resolve()
+
+      return firstPage.promise
+    })
+    const first = ensureChatIndexed(row('shared'), 'local', reader.signal)
+
+    await started.promise
+    if (kind === 'remount') {
+      reader.abort()
+    }
+
+    const second = ensureChatIndexed(row('shared'), 'local', kind === 'library' ? undefined : replacement.signal)
+
+    reader.abort()
+    firstPage.resolve({ messages: [{ role: 'assistant', content: 'First' }], pagination: { limit: 1 } })
+    await Promise.all([first, second])
+    expect(getSessionMessages.mock.calls.map(call => call[2].offset)).toEqual([0, 1])
+    expect(values()).toEqual(['/work/shared.md'])
+  })
+
+  it('shares a complete transcript with a Library refresh starting several pages into the pane scan', async () => {
+    const chat = row('long', 100, { message_count: 1201 })
+    const original = window.hermesDesktop
+    const paused = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const api = vi.fn(async ({ path }: { path: string }) => {
+      const query = new URL(path, 'http://localhost').searchParams
+      const offset = Number(query.get('offset'))
+      const limit = Number(query.get('limit'))
+
+      if (offset === 900) {
+        paused.resolve()
+        await resume.promise
+      }
+
+      return {
+        session_id: chat.id,
+        profile: chat.profile,
+        messages: Array.from({ length: Math.min(limit, 1201 - offset) }, (_, i) => ({
+          role: 'assistant',
+          timestamp: offset + i + 1,
+          content: i ? 'text' : `MEDIA:/work/${offset}.md`
+        })),
+        pagination: { limit, offset }
+      }
+    })
+
+    serveList([chat])
+    // Use the real GET coalescer. It can share an identical pending offset, but it cannot
+    // recover already-settled pages for another caller starting at offset zero.
+    getSessionMessages.mockImplementation((await import('@/api/sessions')).getSessionMessages)
+    Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api }, writable: true })
+
+    try {
+      const panes = Promise.all([ensureChatIndexed(chat), ensureChatIndexed({ ...chat })])
+
+      await Promise.race([paused.promise, panes])
+      const library = refreshItemIndex()
+
+      await Promise.resolve()
+      resume.resolve()
+      await Promise.all([panes, library])
+    } finally {
+      resume.resolve()
+      Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: original, writable: true })
+    }
+
+    const offsets = Array.from({ length: 13 }, (_, i) => i * 100)
+
+    expect(api).toHaveBeenCalledTimes(13)
+    expect(getSessionMessages.mock.calls).toEqual(
+      offsets.map(offset => ['long', 'default', { limit: 100, offset, order: 'oldest', includeCompacted: true }])
+    )
+    expect(values()).toEqual(offsets.reverse().map(offset => `/work/${offset}.md`))
+  })
+
+  it('collapses a burst of changed rows into one trailing read and never publishes the superseded page', async () => {
+    const pending = Promise.withResolvers<unknown>()
+    const started = Promise.withResolvers<void>()
+
+    getSessionMessages.mockImplementationOnce(() => {
+      started.resolve()
+
+      return pending.promise
+    })
+    const first = ensureChatIndexed(row('changed'))
+
+    await started.promise
+    const newer = [200, 300, 400].map(activity => ensureChatIndexed(row('changed', activity)))
+
+    const callsWhileWaiting = getSessionMessages.mock.calls.length
+
+    pending.resolve({
+      messages: [{ role: 'assistant', content: 'MEDIA:/work/superseded.md', timestamp: 1 }],
+      pagination: { limit: 1 }
+    })
+    await Promise.all([first, ...newer])
+    await ensureChatIndexed(row('changed', 400))
+
+    expect(callsWhileWaiting).toBe(1)
+    expect(getSessionMessages).toHaveBeenCalledTimes(2)
+    expect(getSessionMessages.mock.calls.map(call => call[2].offset)).toEqual([0, 0])
+    expect(values()).toEqual(['/work/changed.md'])
+    expect(Object.values(ownerIndex('local').snapshot.chats)[0]?.marker).toBe('400:2')
+  })
+
+  it('keeps equivalent chat ids separate across owning indexes, connection pins and profiles', async () => {
+    const a = row('same', 100, { connection_id: 'one' })
+    const b = { ...a, connection_id: 'two' }
+    const c = { ...a, profile: 'ops' }
+
+    await Promise.all([ensureChatIndexed(a), ensureChatIndexed(b), ensureChatIndexed(c), ensureChatIndexed(a, 'one')])
+
+    expect(getSessionMessages.mock.calls.map(call => call[1])).toEqual([
+      { connectionId: 'one', profile: 'default' },
+      { connectionId: 'two', profile: 'default' },
+      { connectionId: 'one', profile: 'ops' },
+      { connectionId: 'one', profile: 'default' }
+    ])
+    expect(Object.keys(ownerIndex('local').snapshot.chats)).toHaveLength(3)
+    expect(Object.keys(ownerIndex('one').snapshot.chats)).toHaveLength(1)
+  })
+
+  it('does not merge a live artifact into a namesake on a different profile', async () => {
+    await Promise.all([ensureChatIndexed(row('twin')), ensureChatIndexed(row('twin', 100, { profile: 'ops' }))])
+    recordChatMessages({ connectionId: 'local', profile: 'ops', sessionId: 'twin' }, [
+      { role: 'assistant', content: 'MEDIA:/work/ops.md', timestamp: 1000 }
+    ])
+
+    const chats = Object.values(ownerIndex('local').snapshot.chats)
+
+    expect(chats.find(chat => chat.profile === 'ops')?.items.map(item => item.value)).toContain('/work/ops.md')
+    expect(chats.find(chat => chat.profile === 'default')?.items.map(item => item.value)).toEqual(['/work/twin.md'])
+  })
+
+  it('does not let a slower list undo a newer pane scan', async () => {
+    const list = Promise.withResolvers<unknown>()
+
+    listAllProfileSessions.mockReturnValueOnce(list.promise)
+    const refresh = refreshItemIndex()
+
+    await Promise.resolve()
+    await ensureChatIndexed(row('scanned', 200))
+    list.resolve({ sessions: [row('scanned', 100)] })
+    await refresh
+
+    expect(getSessionMessages).toHaveBeenCalledTimes(1)
+    expect(Object.values(ownerIndex('local').snapshot.chats)[0]?.marker).toBe('200:2')
+  })
+
+  it('reports a shared failure to Library without marking the chat read and permits a retry', async () => {
+    serveList([row('broken')])
+    getSessionMessages.mockRejectedValueOnce(new Error('temporarily unavailable'))
+    await Promise.all([refreshItemIndex(), ensureChatIndexed(row('broken'))])
+
+    expect(getSessionMessages).toHaveBeenCalledTimes(1)
+    expect(ownerIndex('local').failures).toHaveLength(1)
+    expect(values()).toEqual([])
+    await ensureChatIndexed(row('broken'))
+    expect(values()).toEqual(['/work/broken.md'])
+  })
+
+  it('drops the unpinned scan before another page can dial a different machine', async () => {
+    getSessionMessages.mockImplementationOnce(async () => {
+      $connection.set(machine('elsewhere'))
+
+      return { messages: [{ role: 'assistant', content: 'MEDIA:/work/a.md', timestamp: 1 }], pagination: { limit: 1 } }
+    })
+    await ensureChatIndexed(row('a'))
+
+    expect(getSessionMessages).toHaveBeenCalledTimes(1)
+    expect(Object.keys(ownerIndex('local').snapshot.chats)).toHaveLength(0)
+    expect(values()).toEqual([])
+  })
+
+  it('does not restore removed rows or forgotten indexes when an old page finishes', async () => {
+    const pending = Promise.withResolvers<unknown>()
+
+    getSessionMessages.mockReturnValue(pending.promise)
+    const chat = ensureChatIndexed(row('gone'))
+    const other = ensureChatIndexed(row('remote', 100, { connection_id: 'one' }), 'one')
+
+    await Promise.resolve()
+    $removedSessionIds.set(new Set(['gone']))
+    forgetItemIndexOwner('one')
+    pending.resolve({ messages: [{ role: 'assistant', content: 'MEDIA:/work/old.md', timestamp: 1 }] })
+    await Promise.all([chat, other])
+
+    expect($itemIndex.get().one).toBeUndefined()
+    expect(values()).toEqual([])
+  })
+
+  it('keeps streamed items when the first history page arrives late', async () => {
+    const pending = Promise.withResolvers<unknown>()
+
+    getSessionMessages.mockReturnValueOnce(pending.promise)
+    const first = ensureChatIndexed(row('live'))
+
+    await Promise.resolve()
+    recordChatMessages({ connectionId: 'local', profile: 'default', sessionId: 'live' }, [
+      { role: 'assistant', content: 'MEDIA:/work/new.md', timestamp: 1000 }
+    ])
+    pending.resolve({ messages: [{ role: 'assistant', content: 'MEDIA:/work/first.md', timestamp: 1 }] })
+    await first
+
+    expect(values()).toEqual(['/work/new.md', '/work/first.md'])
+  })
+
   it('paints the stored list on a cold open before any request', async () => {
     serveList([row('a'), row('b')])
     await refreshItemIndex()

@@ -581,15 +581,6 @@ function useSessionActions({
   // so the menu's order never shifts. A tab surface IS a tab already, so it
   // only offers the window hop (and its own Close, below).
   const openItems: ActionItemSpec[] = [
-    spec({
-      disabled: !sessionId,
-      icon: 'git-branch',
-      label: t.family.title,
-      onSelect: () => {
-        suppressCloseFocusRef.current = true
-        setFamily({ target: familyTarget(sessionId) })
-      }
-    }),
     ...(surface === 'row'
       ? [
           openInNewTabMenuItem({
@@ -618,6 +609,15 @@ function useSessionActions({
           })
         ]
       : []),
+    spec({
+      disabled: !sessionId,
+      icon: 'git-branch',
+      label: t.family.title,
+      onSelect: () => {
+        suppressCloseFocusRef.current = true
+        setFamily({ target: familyTarget(sessionId) })
+      }
+    }),
     // The user's OWN terminal, not the in-app pane: resumes the session in the
     // TUI. Hidden on a remote connection — the emulator we'd open runs on this
     // machine while the session (and its runtime) lives on the remote host.

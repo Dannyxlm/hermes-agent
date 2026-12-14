@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  holdLoadingSwitch,
   holdSessionSwitching,
   SESSION_SWITCHING_ATTRIBUTE,
   SESSION_SWITCHING_SAFETY_MS
@@ -23,6 +24,29 @@ describe('holdSessionSwitching', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('masks a pending load after the focus work and before the next frame', async () => {
+    const { surface, child } = surfaceWithChild()
+    const release = holdLoadingSwitch(child)
+
+    expect(surface.hasAttribute(SESSION_SWITCHING_ATTRIBUTE)).toBe(false)
+    await Promise.resolve()
+    expect(surface.hasAttribute(SESSION_SWITCHING_ATTRIBUTE)).toBe(true)
+    const settled = holdSessionSwitching(child)
+    release()
+    expect(surface.hasAttribute(SESSION_SWITCHING_ATTRIBUTE)).toBe(true)
+    settled()
+    expect(surface.hasAttribute(SESSION_SWITCHING_ATTRIBUTE)).toBe(false)
+  })
+
+  it('never masks a replacement when a load finished or unmounted in the same commit', async () => {
+    const { surface, child } = surfaceWithChild()
+    const release = holdLoadingSwitch(child)
+    release()
+    await Promise.resolve()
+    expect(surface.hasAttribute(SESSION_SWITCHING_ATTRIBUTE)).toBe(false)
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('reveals the transcript via the safety timer when a holder never releases', () => {

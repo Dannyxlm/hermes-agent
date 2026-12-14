@@ -7,7 +7,7 @@ import { createClientSessionState } from '@/lib/chat-runtime'
 import { $pinnedSessionIds } from '@/store/layout'
 import { $selectedStoredSessionId, $sessions, $unlistedSessionOwnerRows, mergeSessionPage } from '@/store/session'
 import { $removedSessionIds } from '@/store/session-removal'
-import { $sessionStates, $sessionTiles } from '@/store/session-states'
+import { $sessionTiles, clearAllSessionStates, publishSessionState, recordSessionEventScope } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
 import { deferred } from '../../../test/deferred'
@@ -56,7 +56,7 @@ afterEach(() => {
   $sessions.set([])
   $unlistedSessionOwnerRows.set([])
   $pinnedSessionIds.set([])
-  $sessionStates.set({})
+  clearAllSessionStates()
   $selectedStoredSessionId.set(null)
   $sessionTiles.set([])
   setApiRequestConnection(null)
@@ -79,7 +79,14 @@ it.each(['pinned', 'working', 'open', 'selected', 'settled'])('refresh evicts a 
   if (reason === 'pinned') { $pinnedSessionIds.set(ids) }
 
   if (reason === 'working') {
-    $sessionStates.set(Object.fromEntries(ids.map(id => [id, { ...createClientSessionState(id), busy: true }])))
+    // Untagged events belong to the local gateway, outside this remote list.
+    for (const session of workers) {
+      const runtimeId = `rt-${session.id}`
+      recordSessionEventScope({
+        connectionId: session.connection_id ?? undefined, profile: session.profile ?? undefined, session_id: runtimeId
+      })
+      publishSessionState(runtimeId, { ...createClientSessionState(session.id), busy: true })
+    }
   }
 
   if (reason === 'selected') {
@@ -195,17 +202,55 @@ it('evicts explicit provenance on refresh without probing, preserving human null
 it('discards membership from an obsolete refresh generation', async () => {
   const pending = deferred<unknown>()
   const worker = row('worker')
-  $sessions.set([worker])
-  $pinnedSessionIds.set(['worker'])
+  $sessions.set([worker, row('other')])
+  $pinnedSessionIds.set(['worker', 'other'])
   transport.api.mockReturnValueOnce(pending.promise).mockResolvedValue({ profile: 'worker', thread_session_ids: [] })
   const { result } = renderHook(() => useSessionListActions({ profileScope: 'worker' }))
   let old!: Promise<void>
   act(() => { old = result.current.refreshSessions() })
   await vi.waitFor(() => expect(transport.api).toHaveBeenCalledTimes(1))
+  // Change the retained set so the second GET can answer independently.
+  $pinnedSessionIds.set(['worker'])
   await act(() => result.current.refreshSessions())
+  expect(transport.api).toHaveBeenCalledTimes(2)
   await act(async () => { pending.resolve({ profile: 'worker', thread_session_ids: ['worker'] }); await old })
   expect($sessions.get()).toEqual([worker])
   expect($unlistedSessionOwnerRows.get()).toEqual([])
+})
+
+it('publishes only the newest page when refreshes share a coalesced membership GET', async () => {
+  const pending = deferred<unknown>()
+  const worker = row('worker')
+  const newest = row('newest')
+  $sessions.set([worker])
+  $pinnedSessionIds.set(['worker'])
+  transport.api.mockReturnValue(pending.promise)
+  transport.page
+    .mockResolvedValueOnce({ ...page(), recents: { sessions: [row('obsolete')] } })
+    .mockResolvedValueOnce({ ...page(), recents: { sessions: [newest] } })
+  const { result } = renderHook(() => useSessionListActions({ profileScope: 'worker' }))
+  let old!: Promise<void>
+  let latest!: Promise<void>
+  const published: string[] = []
+  const stop = $sessions.listen(rows => { published.push(...rows.map(session => session.id)) })
+
+  try {
+    act(() => { old = result.current.refreshSessions() })
+    await vi.waitFor(() => expect(transport.api).toHaveBeenCalledTimes(1))
+    await act(async () => { latest = result.current.refreshSessions() })
+    await act(async () => {
+      pending.resolve({ profile: 'worker', thread_session_ids: ['worker'] })
+      await Promise.all([old, latest])
+    })
+  } finally {
+    stop()
+  }
+
+  expect(transport.page).toHaveBeenCalledTimes(2)
+  expect(transport.api).toHaveBeenCalledTimes(1)
+  expect(published).not.toContain('obsolete')
+  expect($sessions.get()).toEqual([newest])
+  expect($unlistedSessionOwnerRows.get()).toEqual([{ ...worker, _thread_list_excluded: true }])
 })
 
 it.each([{ routed: true, connection: 'rig' }, { routed: false, connection: 'rig' }, { routed: false, connection: 'local' }])('does not reinsert an older unmarked detail reply after membership proved the worker off-list (%j)', async ({ routed, connection }) => {

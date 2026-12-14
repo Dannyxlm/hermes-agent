@@ -35,7 +35,8 @@ vi.mock('@hermes/plugin-sdk', async importOriginal => {
       state: {
         ...sdk.host.state,
         gateway: gatewayState,
-        profile: atom('default')
+        profile: atom('default'),
+        sidebarLoading: atom(false)
       }
     }
   }

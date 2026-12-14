@@ -27,6 +27,26 @@ export const SESSION_SWITCHING_SAFETY_MS = 500
 
 const holders = new WeakMap<Element, Set<symbol>>()
 
+/** Focus and selection run during the commit. Masking the outgoing transcript
+ * before them makes the browser restyle every row just before removing it.
+ * The microtask still runs before paint. A same-commit swap cancels it and
+ * the incoming transcript's scroll restore takes its own synchronous hold. */
+export function holdLoadingSwitch(scroller: HTMLElement | null): () => void {
+  let cancelled = false
+  let release: (() => void) | undefined
+
+  queueMicrotask(() => {
+    if (!cancelled) {
+      release = holdSessionSwitching(scroller)
+    }
+  })
+
+  return () => {
+    cancelled = true
+    release?.()
+  }
+}
+
 /** Mark the chat surface containing `from` as switching; returns the release. */
 export function holdSessionSwitching(from: HTMLElement | null): () => void {
   const surface = from?.closest<HTMLElement>('[data-chat-surface]')

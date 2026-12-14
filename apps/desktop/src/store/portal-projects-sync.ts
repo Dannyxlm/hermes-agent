@@ -1,4 +1,5 @@
 import { isDefinitiveSessionMutationRejection, randomUuid } from '@hermes/shared'
+import { map } from 'nanostores'
 
 import {
   getSession,
@@ -13,6 +14,7 @@ import { isMessagingSource, normalizeSessionSource } from '@/lib/session-source'
 import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
 import {
   deltaSessionExclusionKey,
+  isDeltaTargetCurrent,
   nextDeltaFenceTick,
   recordDeltaRefreshCommit
 } from '@/store/delta-refresh-watermarks'
@@ -105,6 +107,8 @@ interface InFlightPortalJob {
 const SYNC_TIMEOUT_MS = 8_000
 const TREE_SYNC_TIMEOUT_MS = 15_000
 const inFlightSync = new Map<string, InFlightPortalJob>()
+/** Only new labels with no prior tree counts. Never persisted with projects. */
+export const $pendingPortalProjectCounts = map<Record<string, ReadonlySet<string> | undefined>>({})
 const inFlightProjectSessions = new Map<string, InFlightPortalJob>()
 const inFlightProjectSessionsMore = new Map<string, InFlightPortalJob>()
 // Membership writes to one chat can overlap (different targets are different mutation keys) and
@@ -947,8 +951,26 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
   }
 
   const syncEpoch = capturePortalSyncEpoch(owner)
+  const currentRead = () => inFlightSync.get(key)?.epoch === syncEpoch && isPortalSyncCurrent(owner, syncEpoch)
   const job = (async () => {
     const removalSnapshot = captureSessionTombstoneGenerations()
+    // Keep project deletions made while either read was pending. Unknown
+    // tree-only projects must still be accepted, including on list failure.
+    const seen = new Set($portalAgentProjects.get()[key]?.projects.filter(p => p.backend).map(p => p.id))
+    const keepProjects = <T extends { id: string }>(rows: T[]) => {
+      if (!seen.size) {
+        return rows
+      }
+      const current = new Set($portalAgentProjects.get()[key]?.projects.map(p => p.id))
+
+      return rows.filter(row => !seen.has(row.id) || current.has(row.id))
+    }
+    const publishList = (projects: BackendProjectRecord[]) => {
+      mergeBackendPortalProjects(owner, keepProjects(projects))
+      for (const project of projects) {
+        seen.add(project.id)
+      }
+    }
     const paged = (await agentSupportsProjectSessionsPaging?.(owner.connectionId, owner.profile)) === true
     const pinnedIds = paged ? scopedPinnedIdsForConnection(owner.connectionId) : []
     const treeParams = paged
@@ -962,14 +984,33 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
     const treeMembershipEpoch = captureMembershipWriteEpoch()
     const treeCarryClock = portalCarryClock()
 
-    const [listResult, treeResult] = await Promise.allSettled([
+    const [deferredList, treeResult] = await Promise.allSettled([
       requestGatewayForAgent<{ projects?: BackendProjectRecord[] }>(
         owner.connectionId,
         owner.profile,
         'projects.list',
         { profile: owner.profile },
         SYNC_TIMEOUT_MS
-      ),
+      ).then(payload => {
+        if (!currentRead()) {
+          return
+        }
+
+        // Names and folders are useful before the tree arrives. Avoid mounting
+        // cold expanded rows that would fetch a second copy of the incoming page.
+        const projects = payload?.projects ?? []
+        const expanded = $portalProjectExpanded.get()
+        const pages = $portalProjectSessions.get()
+        if (paged && projects.some(p => expanded[p.id] && !pages[portalProjectCacheKey(owner, p.id)]?.sessions)) {
+          return projects
+        }
+
+        const unknown = projects.filter(p => !pages[portalProjectCacheKey(owner, p.id)]).map(p => p.id)
+        if (unknown.length) {
+          $pendingPortalProjectCounts.setKey(key, new Set(unknown))
+        }
+        publishList(projects)
+      }),
       requestGatewayForAgent<{ projects?: SidebarProjectTree[] }>(
         owner.connectionId,
         owner.profile,
@@ -979,20 +1020,27 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
       )
     ])
 
-    if (!isPortalSyncCurrent(owner, syncEpoch)) {
+    if (!currentRead()) {
       return
     }
 
-    if (listResult.status === 'fulfilled') {
-      mergeBackendPortalProjects(owner, listResult.value?.projects ?? [])
+    if (deferredList.status === 'fulfilled' && deferredList.value) {
+      publishList(deferredList.value)
     }
 
     if (treeResult.status === 'fulfilled') {
-      const allNodes = treeResult.value?.projects ?? []
-      const previewRows = allNodes.flatMap(node => [...(node.previewSessions ?? []), ...(node.shelfSessions ?? [])])
-      observePortalBackendSessionsSupport(owner, previewRows)
+      const allNodes = keepProjects(treeResult.value?.projects ?? [])
       const explicit = allNodes.filter(node => !node.isAuto && !node.isNoProject)
-      setPortalProjectTrees(owner, explicit)
+      // A click on a newly visible project may have committed a newer direct
+      // read. Preserve that page and its lanes only for IDs still in this tree.
+      const newer = new Set(explicit
+        .filter(node => !isDeltaTargetCurrent('portalProjects', owner, treeFetchStartedAt, node.id))
+        .map(node => node.id))
+      const previewRows = allNodes.flatMap(node =>
+        newer.has(node.id) ? [] : [...(node.previewSessions ?? []), ...(node.shelfSessions ?? [])]
+      )
+      observePortalBackendSessionsSupport(owner, previewRows)
+      setPortalProjectTrees(owner, explicit, false, newer)
       const nonExplicitShelf = dropTombstonedPortalRows(
         allNodes.filter(node => node.isAuto || node.isNoProject).flatMap(node => node.shelfSessions ?? []),
         removalSnapshot
@@ -1020,10 +1068,10 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
         startedAt: treeFetchStartedAt,
         target: 'portalProjects'
       })
-      const changedHydratedIds = applyBackendProjectTreeCounts(owner, explicit, removalSnapshot)
+      const changedHydratedIds = applyBackendProjectTreeCounts(owner, explicit, removalSnapshot, newer)
 
       for (const node of explicit) {
-        if (node.id && typeof node.hasMore === 'boolean') {
+        if (node.id && !newer.has(node.id) && typeof node.hasMore === 'boolean') {
           recordPortalProjectHeadCommit(
             owner,
             node.id,
@@ -1048,6 +1096,7 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
   })().finally(() => {
     if (inFlightSync.get(key)?.promise === job) {
       inFlightSync.delete(key)
+      $pendingPortalProjectCounts.setKey(key, undefined)
     }
   })
 
@@ -1208,6 +1257,7 @@ export function deletePortalProjectSynced(
     return
   }
 
+  const epoch = capturePortalSyncEpoch(owner)
   void requestGatewayForAgent(
     owner.connectionId,
     owner.profile,
@@ -1220,7 +1270,12 @@ export function deletePortalProjectSynced(
     .then(() => refreshActiveProjectStores(owner))
     .catch(err => {
       notifyError(err, 'Could not delete project')
-      void syncPortalAgentProjects(owner)
+      if (isPortalSyncCurrent(owner, epoch)) {
+        // The prior read saw the optimistic deletion. Re-read the owner now
+        // and keep the older tree from overwriting that recovery.
+        inFlightSync.delete(agentSidebarKey(owner))
+        void syncPortalAgentProjects(owner)
+      }
     })
 }
 

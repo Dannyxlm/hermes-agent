@@ -39,12 +39,13 @@ export async function graftTranscriptPage(
   page: SessionMessagesResponse,
   previousMessages: ChatMessage[],
   storedSessionId: string,
-  scope: ProfileScope
+  scope: ProfileScope,
+  rows = toChatMessages(page.messages)
 ): Promise<GraftedTranscriptPage> {
   // A long turn can push every rendered row off the newest page; read older
   // pages until they overlap so the graft keeps earlier history.
   const tail = await extendRefreshPageToOverlap(
-    toChatMessages(page.messages),
+    rows,
     previousMessages,
     olderPageReader(storedSessionId, scope, page)
   )

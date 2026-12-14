@@ -42,9 +42,11 @@ vi.mock('@/store/profile', async importOriginal => {
 })
 
 import { agentSidebarKey } from '@/store/agent-sidebar-preferences'
+import { $portalProjectTrees } from '@/store/portal-project-trees'
 import {
   $portalAgentProjects,
   $portalNonExplicitShelfSessions,
+  $portalProjectExpanded,
   $portalProjectSessions,
   appendPortalProjectSessionsPage,
   applyBackendProjectTreeCounts,
@@ -57,6 +59,7 @@ import {
   setPortalProjectSessionsLoaded
 } from '@/store/portal-projects'
 import {
+  deletePortalProjectSynced,
   fetchPortalProjectSessions,
   loadMorePortalProjectSessions,
   syncPortalAgentProjects
@@ -129,6 +132,8 @@ describe('store/portal-projects S4 paged sync, shelf, filter, and lifecycle', ()
     $removedSessionIds.set(new Set())
     $portalNonExplicitShelfSessions.set({})
     $portalProjectSessions.set({})
+    $portalProjectExpanded.set({})
+    $portalProjectTrees.set({})
     $portalAgentProjects.set({
       [agentSidebarKey(owner)]: { projects: [project], sessionProject: {} }
     })
@@ -137,6 +142,135 @@ describe('store/portal-projects S4 paged sync, shelf, filter, and lifecycle', ()
   afterEach(() => {
     $connectionsRegistry.set(null)
     $connection.set(null)
+  })
+
+  function heldTree() {
+    const tree = deferred<{ projects: unknown[] }>()
+    const requested = deferred<void>()
+    gatewayMock.requestGatewayForAgent.mockImplementation((_conn: unknown, _profile: string, method: string) => {
+      if (method === 'projects.list') {
+        return Promise.resolve({ projects: [{ id: project.id, name: 'Ready', primary_path: '/ready' }] })
+      }
+      requested.resolve()
+      return tree.promise
+    })
+    const job = syncPortalAgentProjects(owner)
+    return { job, requested, tree }
+  }
+
+  it.each(['paged', 'legacy', 'expanded'])('publishes a usable list before slow tree completion on %s', async mode => {
+    $portalAgentProjects.set({})
+    $portalProjectExpanded.set({ [project.id]: mode === 'expanded' })
+    gatewayMock.gatewayRouteState.mockReturnValue({ gateway: { projectSessionsPaging: mode !== 'legacy' }, open: true })
+    const { job, requested, tree } = heldTree()
+    await requested.promise
+    await Promise.resolve()
+    const before = $portalAgentProjects.get()[agentSidebarKey(owner)]?.projects
+    const duplicate = syncPortalAgentProjects(owner)
+    tree.reject(new Error('tree timeout'))
+    await job
+    expect(duplicate).toBe(job)
+    expect(gatewayMock.requestGatewayForAgent).toHaveBeenCalledTimes(2)
+    const after = $portalAgentProjects.get()[agentSidebarKey(owner)]?.projects
+    expect(after).toMatchObject([{ id: project.id, name: 'Ready', path: '/ready' }])
+    // Never mount an expanded, unhydrated paged row prematurely. Its effect
+    // would start a redundant per-project request before page one arrives.
+    expect(before).toEqual(mode === 'expanded' ? undefined : after)
+  })
+
+  it('keeps a newer project page and lane when a slower tree arrives, but still prunes missing projects', async () => {
+    const old = makeSession('old', 1)
+    const recent = makeSession('recent', 2)
+    const { job, requested, tree } = heldTree()
+    await requested.promise
+    applyBackendProjectTreeCounts(owner, [{ id: 'deleted', sessionCount: 1, sessionIds: ['gone'] }])
+    gatewayMock.requestGatewayForAgent.mockResolvedValueOnce({
+      project: {
+        hasMore: true, id: project.id, nextCursor: 'fresh', sessionCount: 8, sessionIds: [recent.id],
+        repos: [{ id: 'repo', groups: [{ id: 'lane', sessions: [recent] }] }]
+      }
+    })
+    await fetchPortalProjectSessions(owner, project.id)
+    const key = portalProjectCacheKey(owner, project.id)
+    const first = $portalProjectSessions.get()[key]
+    expect(first?.sessions?.map(row => row.id)).toEqual(['recent'])
+    tree.resolve({ projects: [
+      { hasMore: false, id: project.id, previewSessions: [old], repos: [], sessionCount: 1, sessionIds: [old.id] },
+      { hasMore: false, id: 'other', previewSessions: [], sessionCount: 0, sessionIds: [] }
+    ] })
+    await job
+    expect($portalProjectSessions.get()[key]).toEqual(first)
+    expect($portalProjectTrees.get()[agentSidebarKey(owner)]?.[project.id]?.node.repos[0]?.id).toBe('repo')
+    expect($portalProjectSessions.get()[portalProjectCacheKey(owner, 'other')]?.sessionCount).toBe(0)
+    expect($portalProjectSessions.get()[portalProjectCacheKey(owner, 'deleted')]).toBeUndefined()
+  })
+
+  it.each(['profile', 'project'])('does not restore a removed %s between list publication and tree arrival', async kind => {
+    $portalAgentProjects.set({})
+    const { job, requested, tree } = heldTree()
+    await requested.promise
+    await Promise.resolve()
+    const key = agentSidebarKey(owner)
+    expect($portalAgentProjects.get()[key]?.projects[0]?.id).toBe(project.id)
+    if (kind === 'profile') {
+      dropPortalAgentProjects(owner)
+    } else {
+      gatewayMock.activeGatewayConnectionId.mockReturnValue('elsewhere')
+      gatewayMock.requestGatewayForAgent.mockResolvedValueOnce({})
+      deletePortalProjectSynced(owner, project)
+    }
+    tree.resolve({ projects: [
+      { hasMore: false, id: project.id, previewSessions: [makeSession('old', 1)], repos: [], sessionCount: 1 },
+      { hasMore: false, id: 'other', previewSessions: [], repos: [], sessionCount: 0 }
+    ] })
+    await job
+    expect($portalAgentProjects.get()[key]).toBeUndefined()
+    expect($portalProjectSessions.get()[portalProjectCacheKey(owner, project.id)]).toBeUndefined()
+    expect($portalProjectTrees.get()[key]?.[project.id]).toBeUndefined()
+    expect(Boolean($portalProjectSessions.get()[portalProjectCacheKey(owner, 'other')])).toBe(kind === 'project')
+  })
+
+  it('retains cached metadata on list failure while still publishing new tree-only projects', async () => {
+    gatewayMock.requestGatewayForAgent.mockImplementation(async (_conn, _profile, method) => {
+      if (method === 'projects.list') {
+        throw new Error('list timeout')
+      }
+      return { projects: [{ id: 'unknown', hasMore: false, previewSessions: [], repos: [], sessionCount: 7 }] }
+    })
+    await syncPortalAgentProjects(owner)
+    expect($portalAgentProjects.get()[agentSidebarKey(owner)]?.projects).toEqual([project])
+    expect($portalProjectSessions.get()[portalProjectCacheKey(owner, 'unknown')]?.sessionCount).toBe(7)
+  })
+
+  it('recovers a rejected deletion immediately and fences the older tree still outstanding', async () => {
+    gatewayMock.activeGatewayConnectionId.mockReturnValue('elsewhere')
+    const { job, requested, tree } = heldTree()
+    await requested.promise
+    await Promise.resolve()
+    const denied = deferred<void>()
+    gatewayMock.requestGatewayForAgent.mockImplementation((_conn: unknown, _profile: string, method: string) => {
+      if (method === 'projects.delete') {
+        return denied.promise
+      }
+      if (method === 'projects.list') {
+        return Promise.resolve({ projects: [{ id: project.id, name: 'Still present' }] })
+      }
+      return Promise.resolve({ projects: [{ id: project.id, sessionCount: 9, hasMore: false, repos: [] }] })
+    })
+    deletePortalProjectSynced(owner, project)
+    denied.reject(new Error('synthetic refusal'))
+    await denied.promise.catch(() => undefined)
+    await Promise.resolve()
+    const refresh = syncPortalAgentProjects(owner)
+    const replaced = refresh !== job
+    if (replaced) {
+      await refresh
+    }
+    tree.resolve({ projects: [{ id: project.id, sessionCount: 1, hasMore: false, repos: [] }] })
+    await job
+    expect(replaced).toBe(true)
+    expect($portalAgentProjects.get()[agentSidebarKey(owner)]?.projects[0]?.name).toBe('Still present')
+    expect($portalProjectSessions.get()[portalProjectCacheKey(owner, project.id)]?.sessionCount).toBe(9)
   })
 
   it('keeps exact total count (80) on an expanded paged project with 25 loaded rows and surfaces running shelf items when filtering', () => {

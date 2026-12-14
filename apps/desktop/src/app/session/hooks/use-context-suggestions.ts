@@ -1,5 +1,6 @@
 import { type MutableRefObject, useCallback, useEffect } from 'react'
 
+import { afterFirstPrompt } from '@/store/first-prompt'
 import { $currentCwd, setContextSuggestions } from '@/store/session'
 
 import type { ContextSuggestion } from '../../types'
@@ -52,7 +53,7 @@ export function useContextSuggestions({
 
   useEffect(() => {
     if (gatewayState === 'open' && activeSessionId) {
-      void refresh()
+      return afterFirstPrompt(activeSessionId, () => void refresh())
     }
   }, [activeSessionId, gatewayState, refresh])
 }

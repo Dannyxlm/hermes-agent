@@ -255,11 +255,6 @@ it('leaves when the saved rows name a Cloud primary while its first dial is stil
         primary: 'night-owl'
       } as never)
     })
-    // The exit choreography: text out, then the overlay fades.
-    for (let step = 0; step < 3; step += 1) {
-      await act(async () => vi.advanceTimersByTime(1_000))
-    }
-
     expect(loadingShown()).toBe(false)
     expect($desktopBoot.get().running).toBe(true)
   } finally {
@@ -288,11 +283,6 @@ describe('first-run starting screen', () => {
     expect(loadingShown()).toBe(true)
 
     await act(async () => $introView.set('intro'))
-
-    // The exit choreography: text out, then the overlay fades.
-    for (let step = 0; step < 3; step += 1) {
-      await act(async () => vi.advanceTimersByTime(1_000))
-    }
 
     expect(loadingShown()).toBe(false)
   })
@@ -341,11 +331,9 @@ function stubReducedMotion(on: boolean) {
   }))
 }
 
-// Under reduced motion the exit choreography is skipped outright — no dissolve, no fade — so the
-// screen leaves the instant the gateway opens, with no frame or timer to wait on.
-describe('reduced motion', () => {
+describe.each([false, true])('ready with reduced motion = %s', reducedMotion => {
   it('unmounts the loading screen the moment the gateway opens', async () => {
-    stubReducedMotion(true)
+    stubReducedMotion(reducedMotion)
     markOnboardingDecided()
     $desktopBoot.set({ ...$desktopBoot.get(), phase: 'renderer.boot', progress: 4, running: true, visible: true })
     setGatewayState('connecting')

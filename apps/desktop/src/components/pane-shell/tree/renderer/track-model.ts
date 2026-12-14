@@ -57,6 +57,9 @@ export interface PaneSizing {
 
 /** Chrome behavior flags a pane contributes. Read via `paneChrome`. */
 interface PaneChrome extends PaneSizing {
+  /** A keyed element preserves the mounted editor when a pane acquires a
+   *  durable id or refreshes its tab label (a new render callback would remount it). */
+  stableBody?: { key: string; node: React.ReactNode }
   /** Leaves the grid on narrow viewports; revealed as an edge overlay. */
   collapsible?: boolean
   /** A sash drag that would size this pane's zone under this length folds the pane away instead

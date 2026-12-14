@@ -735,7 +735,7 @@ interface PagedPortalHeadInput {
   shelfSessions: SessionInfo[]
 }
 
-function isCachedPortalRowRemoved(
+export function isCachedPortalRowRemoved(
   row: SessionInfo,
   removedNow: ReadonlySet<string>,
   snapshot: SessionTombstoneGenerationSnapshot | undefined
@@ -861,7 +861,8 @@ function buildPagedPortalProjectEntry(
 export function applyBackendProjectTreeCounts(
   owner: AgentSidebarOwner,
   nodes: readonly BackendProjectTreeSummary[],
-  removalSnapshot?: SessionTombstoneGenerationSnapshot
+  removalSnapshot?: SessionTombstoneGenerationSnapshot,
+  newer?: ReadonlySet<string>
 ): string[] {
   const prefix = `${agentSidebarKey(owner)}::`
   const current = $portalProjectSessions.get()
@@ -883,6 +884,12 @@ export function applyBackendProjectTreeCounts(
 
     const key = `${prefix}${node.id}`
     seenKeys.add(key)
+    if (newer?.has(node.id)) {
+      if (current[key]) {
+        next[key] = current[key]
+      }
+      continue
+    }
     const sessionIds = Array.isArray(node.sessionIds) ? node.sessionIds.filter(Boolean) : []
     const sessionCount =
       typeof node.sessionCount === 'number' && Number.isFinite(node.sessionCount)
@@ -906,7 +913,7 @@ export function applyBackendProjectTreeCounts(
         changed = true
         next[key] = { ...prev, sessionCount, sessionIds }
 
-        if (prev.sessions !== null && (idsChanged || countChanged)) {
+        if (prev.sessions !== null) {
           changedHydratedIds.push(node.id)
         }
       }

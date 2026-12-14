@@ -173,6 +173,23 @@ describe('session transcript pagination ownership', () => {
     expect(transcriptBackfillAvailable('stored-session')).toBe(true)
   })
 
+  it('refuses a mismatched profile before warming a pinned transcript or its paging cursor', async () => {
+    const owner = { connectionId: 'source-a', profile: 'work' }
+    const id = 'stored-session'
+    const capture = { capture: vi.fn() }
+    api.mockResolvedValue({ ...page([row(1)]), profile: 'other' })
+
+    await expect(getLatestSessionMessages(id, owner, { handoff: 'seed' })).rejects.toThrow(/profile/i)
+    await expect(getLatestSessionMessages(id, owner, { tailCapture: capture })).rejects.toThrow(/profile/i)
+    expect(capture.capture).not.toHaveBeenCalled()
+    expect(transcriptTailState(id, owner)).toBeUndefined()
+    api.mockResolvedValueOnce({ ...page([row(2)]), profile: 'work' })
+    await expect(getLatestSessionMessages(id, owner, { handoff: 'consume' })).resolves.toMatchObject({
+      messages: [row(2)]
+    })
+    expect(api).toHaveBeenCalledTimes(3)
+  })
+
   it('preserves legacy named-profile routing while the foreground is local', async () => {
     setApiRequestConnection(null)
     const profile = 'remote-alias'
@@ -210,6 +227,17 @@ describe('session transcript pagination ownership', () => {
       possiblyTruncated: false,
       profile: { profile }
     })
+  })
+
+  it('does not pass a settled bare SSH alias read to an explicit local pin with the same spelling', async () => {
+    setApiRequestConnection(null)
+    api.mockResolvedValueOnce({ ...page([row(1)]), profile: 'remote' })
+      .mockResolvedValueOnce({ ...page([row(2)]), profile: 'work' })
+    await getLatestSessionMessages('stored-session', 'work', { handoff: 'seed' })
+    const owner = { connectionId: 'local', profile: 'work' }
+    const result = await getLatestSessionMessages('stored-session', owner, { handoff: 'consume' })
+    expect(result.messages).toEqual([row(2)])
+    expect(api).toHaveBeenCalledTimes(2)
   })
 
   it('isolates an ambient named profile across explicit reads and gateway switches', async () => {

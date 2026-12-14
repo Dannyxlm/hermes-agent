@@ -1,4 +1,5 @@
 import { useStore } from '@nanostores/react'
+import { computed } from 'nanostores'
 import { useMemo } from 'react'
 
 import { tileOwnerRoute } from '@/app/chat/session-tile-owner'
@@ -7,10 +8,12 @@ import { $activeGatewayProfile, $newChatRoute } from '@/store/profile'
 import {
   $cronSessions,
   $messagingSessions,
+  $sessionOwnerHintsVersion,
   $sessions,
   $unlistedSessionOwnerRows,
   knownSessionOwner,
-  sessionMatchesStoredId
+  sessionMatchesStoredId,
+  sessionOwnerAmbiguous
 } from '@/store/session'
 import type { SessionOwnerRoute } from '@/store/session-request-router'
 import { $sessionTiles } from '@/store/session-states'
@@ -23,6 +26,39 @@ export interface ChatOwner {
   profile: string | undefined
   /** The connection that owns it (undefined: the ambient source). */
   connectionId: string | undefined
+  /** Backend name when the desktop routes through a profile alias. */
+  targetProfile?: string
+  /** A bare session id alone cannot identify the displayed items. */
+  needsQualifiedItems?: boolean
+}
+
+function chatRow(
+  matches: SessionInfo[],
+  id: string,
+  route: SessionOwnerRoute | string | undefined,
+  primary: null | string
+): Pick<ChatOwner, 'needsQualifiedItems' | 'row'> {
+  if (!route && sessionOwnerAmbiguous(id, matches)) {
+    return { row: undefined, needsQualifiedItems: true }
+  }
+
+  if (typeof route !== 'object') {
+    return { row: matches[0] }
+  }
+
+  // A foreign namesake cannot supply either the list marker or the transcript for this tile.
+  const target = route.targetProfile || route.profile
+  const candidates = matches.filter(row => (row.connection_id || primary || 'local') === route.connectionId)
+  const row =
+    candidates.find(item => (item.profile || 'default') === target) ??
+    candidates.find(item => (item.profile || 'default') === route.profile)
+
+  return {
+    row: row && (row.profile || 'default') !== target ? { ...row, profile: target } : row,
+    needsQualifiedItems:
+      matches.length > 0 &&
+      (!row || matches.some(item => item.connection_id !== row.connection_id || item.profile !== row.profile))
+  }
 }
 
 /**
@@ -40,38 +76,45 @@ export function chatOwnerRoute(
   }
 }
 
-/** Who owns a chat (or the draft when `sessionId` is null): the tile's own route, else the owner the
- *  lists know, else for a draft the agent pinned for it. An unresolved existing chat never borrows
- *  the ambient agent. */
-export function useChatOwner(sessionId: null | string): ChatOwner {
-  const tiles = useStore($sessionTiles)
-  const profile = useStore($activeGatewayProfile)
-  const primary = useStore($primaryGatewayRoute)
-  // A draft belongs to the agent pinned for it (session.create reads the same route), which the
-  // ambient profile only follows once that agent's backend is in front.
-  const draft = useStore($newChatRoute)
+/** The hints are mutable outside React. Observe their version alongside the rows and tile so
+ *  a new collision invalidates a cached owner even if every list reference stays the same. */
+function chatOwnerStore(sessionId: null | string) {
+  if (!sessionId) {
+    return computed([$newChatRoute, $activeGatewayProfile], (draft, profile): ChatOwner => ({
+      row: undefined,
+      connectionId: draft?.connectionId ?? undefined,
+      profile: draft?.profile ?? profile
+    }))
+  }
 
-  const sessions = useStore($sessions)
-  const cronSessions = useStore($cronSessions)
-  const messagingSessions = useStore($messagingSessions)
-  const unlistedSessionOwnerRows = useStore($unlistedSessionOwnerRows)
+  return computed(
+    [
+      $sessions,
+      $cronSessions,
+      $messagingSessions,
+      $unlistedSessionOwnerRows,
+      $sessionTiles,
+      $primaryGatewayRoute,
+      $sessionOwnerHintsVersion
+    ],
+    (sessions, cron, messaging, unlisted, tiles, primary): ChatOwner => {
+      const rows = [sessions, cron, messaging, unlisted].flatMap(list =>
+        list.filter(row => sessionMatchesStoredId(row, sessionId))
+      )
+      const route = tileOwnerRoute(tiles, rows, sessionId) ?? knownSessionOwner(rows, sessionId) ?? undefined
+      const exact = typeof route === 'object' ? route : undefined
 
-  const rows = useMemo(
-    () => [...sessions, ...cronSessions, ...messagingSessions, ...unlistedSessionOwnerRows],
-    [sessions, cronSessions, messagingSessions, unlistedSessionOwnerRows]
+      return {
+        ...chatRow(rows, sessionId, route, primary.connectionId),
+        profile: typeof route === 'string' ? route : exact?.profile,
+        connectionId: exact?.connectionId ?? primary.connectionId ?? undefined,
+        targetProfile: exact?.targetProfile
+      }
+    }
   )
-  const row = sessionId ? rows.find(session => sessionMatchesStoredId(session, sessionId)) : undefined
-  const route = sessionId ? (tileOwnerRoute(tiles, rows, sessionId) ?? knownSessionOwner(rows, sessionId)) : undefined
+}
 
-  const ownerProfile =
-    typeof route === 'string' ? route : (route?.profile ?? (!sessionId ? (draft?.profile ?? profile) : undefined))
-
-  const connectionId =
-    route && typeof route === 'object'
-      ? route.connectionId
-      : sessionId
-        ? (primary.connectionId ?? undefined)
-        : (draft?.connectionId ?? undefined)
-
-  return { row, profile: ownerProfile, connectionId }
+/** The selected tile outranks the lists. Only a fresh draft may fall back to the active agent. */
+export function useChatOwner(sessionId: null | string): ChatOwner {
+  return useStore(useMemo(() => chatOwnerStore(sessionId), [sessionId]))
 }
