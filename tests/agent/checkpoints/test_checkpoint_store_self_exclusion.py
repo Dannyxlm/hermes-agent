@@ -57,13 +57,13 @@ class TestStageAllArgs:
     def test_store_inside_workdir_is_excluded_by_pathspec(self, tmp_path):
         args = _stage_all_args(tmp_path / "home" / "checkpoints", tmp_path / "home")
         assert args[:3] == ["add", "-A", "--"]
-        assert ":(exclude)checkpoints" in args
-        assert ":(exclude).checkpoints.lock" in args
+        assert ":(exclude,top,literal)checkpoints" in args
+        assert ":(exclude,top,literal).checkpoints.lock" in args
 
     def test_nested_base_uses_relative_posix_path(self, tmp_path):
         args = _stage_all_args(tmp_path / "home" / "state" / "ckpt", tmp_path / "home")
-        assert ":(exclude)state/ckpt" in args
-        assert ":(exclude)state/.ckpt.lock" in args
+        assert ":(exclude,top,literal)state/ckpt" in args
+        assert ":(exclude,top,literal)state/.ckpt.lock" in args
 
     def test_base_equal_to_workdir_is_plain_add(self, tmp_path):
         # Degenerate: excluding "." would stage nothing; leave the add alone.
@@ -91,6 +91,64 @@ class TestStoreNeverStagesItself:
         assert "notes.md" in second
         assert not [p for p in second if p.startswith("checkpoints/")], second
         assert ".checkpoints.lock" not in second
+
+    @pytest.mark.parametrize("has_large_project_file", [False, True])
+    def test_size_preflight_skips_large_store_files(
+        self, home_as_workdir, monkeypatch, has_large_project_file,
+    ):
+        home = home_as_workdir
+        store = _store_path()
+        mgr = CheckpointManager(enabled=True, max_file_size_mb=1)
+        assert mgr.ensure_checkpoint(str(home), "first")
+
+        pack = store / "objects" / "pack" / "large.fixture"
+        pack.write_bytes(b"x" * (1024 * 1024 + 1))
+        if has_large_project_file:
+            (home / "large-project.bin").write_bytes(pack.read_bytes())
+        (home / "notes.md").write_text("changed\n")
+
+        sized = []
+        exceeds_cap = mgr._exceeds_size_cap
+
+        def record_size(path):
+            sized.append(path)
+            return exceeds_cap(path)
+
+        monkeypatch.setattr(mgr, "_exceeds_size_cap", record_size)
+        mgr._checkpointed_dirs.clear()
+        assert mgr.ensure_checkpoint(str(home), "second")
+        assert "notes.md" in _snapshot_paths(store, home)
+        assert "large-project.bin" not in _snapshot_paths(store, home)
+        assert not [path for path in sized if path.is_relative_to(store.parent)]
+        assert home / ".checkpoints.lock" not in sized
+        assert (home / "large-project.bin" in sized) == has_large_project_file
+
+    def test_nested_store_uses_literal_name_and_keeps_neighbor(
+        self, home_as_workdir, monkeypatch,
+    ):
+        home = home_as_workdir
+        base = home / "state[1]" / "checkpoints"
+        neighbor = home / "state1" / "checkpoints"
+        neighbor.mkdir(parents=True)
+        (neighbor / "notes.md").write_text("ordinary project file\n")
+        monkeypatch.setattr(_cm, "_resolve_checkpoint_base", lambda: base)
+        store = _store_path()
+        mgr = CheckpointManager(enabled=True, max_file_size_mb=0)
+
+        # Seed an old snapshot containing both the store and a project path
+        # whose name would also match a glob derived from the store path.
+        with monkeypatch.context() as legacy:
+            legacy.setattr(_cm, "_stage_all_args", lambda *args: ["add", "-A"])
+            legacy.setattr(_cm, "_unstage_store", lambda *args: True)
+            assert mgr.ensure_checkpoint(str(home), "legacy")
+        assert "state[1]/checkpoints/store/HEAD" in _snapshot_paths(store, home)
+
+        (home / "notes.md").write_text("changed\n")
+        mgr._checkpointed_dirs.clear()
+        assert mgr.ensure_checkpoint(str(home), "second")
+        paths = _snapshot_paths(store, home)
+        assert "state1/checkpoints/notes.md" in paths
+        assert not any(path.startswith("state[1]/") for path in paths)
 
     def test_diff_and_restore_paths_do_not_stage_the_store(self, home_as_workdir):
         home = home_as_workdir
