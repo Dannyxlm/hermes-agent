@@ -1,4 +1,4 @@
-import { type RefObject, useCallback, useEffect, useMemo } from 'react'
+import { type RefObject, useCallback, useEffect, useMemo, useRef } from 'react'
 
 import { caretOffsetInEditor, composerPlainText, placeCaretAtOffset, renderComposerContents } from '../rich-editor'
 import { type ComposerSnapshot, createComposerUndoHistory } from '../undo-history'
@@ -30,6 +30,7 @@ interface UseComposerUndoArgs {
  */
 export function useComposerUndo({ editorRef, syncDraftFromEditor }: UseComposerUndoArgs) {
   const history = useMemo(() => createComposerUndoHistory(), [])
+  const composition = useRef<ComposerSnapshot | null>(null)
 
   const snapshot = useCallback((): ComposerSnapshot => {
     const editor = editorRef.current
@@ -46,7 +47,7 @@ export function useComposerUndo({ editorRef, syncDraftFromEditor }: UseComposerU
   const recordUndoPoint = useCallback(
     (options?: { coalesce?: boolean }) => {
       if (editorRef.current) {
-        history.record(snapshot(), options)
+        history.record(snapshot, options)
       }
     },
     [editorRef, history, snapshot]
@@ -110,7 +111,30 @@ export function useComposerUndo({ editorRef, syncDraftFromEditor }: UseComposerU
 
   // A session/draft swap makes prior history meaningless — undoing into another
   // conversation's text is worse than having no history at all.
-  const resetUndoHistory = useCallback(() => history.reset(), [history])
+  const resetUndoHistory = useCallback(() => {
+    composition.current = null
+    history.reset()
+  }, [history])
+
+  const onComposition = useCallback((event: CompositionEvent) => {
+    const editor = editorRef.current
+
+    if (!editor || event.target !== editor) {
+      return
+    }
+
+    if (event.type === 'compositionstart') {
+      composition.current = snapshot()
+
+      return
+    }
+
+    const before = composition.current
+    composition.current = null
+    if (before && before.text !== composerPlainText(editor)) {
+      history.record(before)
+    }
+  }, [editorRef, history, snapshot])
 
   // Electron's Edit menu ships `{ role: 'undo' }`, whose accelerator the macOS
   // menu bar consumes before the web contents sees the keystroke (the same
@@ -118,14 +142,31 @@ export function useComposerUndo({ editorRef, syncDraftFromEditor }: UseComposerU
   // which knows nothing about our stack. Claim it at the document level while
   // the composer holds focus, so the menu item and the keystroke agree.
   useEffect(() => {
-    const onBeforeInput = (event: Event) => {
-      const inputType = (event as InputEvent).inputType
+    // React synthesizes onBeforeInput from keypress/textInput, which can
+    // omit inputType and never fire on a native Backspace. Both the main
+    // composer and the edit composer need the real pre-mutation event.
+    const onBeforeInput = (event: InputEvent) => {
+      const { inputType } = event
+      const editor = editorRef.current
 
-      if (inputType !== 'historyUndo' && inputType !== 'historyRedo') {
+      if (!editor || event.defaultPrevented) {
         return
       }
 
-      if (document.activeElement !== editorRef.current) {
+      if (inputType !== 'historyUndo' && inputType !== 'historyRedo') {
+        if (event.target !== editor || event.isComposing || inputType === 'insertCompositionText') {
+          return
+        }
+
+        // Clipboard cut and drag already capture before their first change.
+        if (inputType !== 'deleteByCut' && inputType !== 'deleteByDrag' && inputType !== 'insertFromDrop') {
+          recordUndoPoint({ coalesce: inputType === 'insertText' || inputType === 'deleteContentBackward' })
+        }
+
+        return
+      }
+
+      if (document.activeElement !== editor) {
         return
       }
 
@@ -139,9 +180,15 @@ export function useComposerUndo({ editorRef, syncDraftFromEditor }: UseComposerU
     }
 
     document.addEventListener('beforeinput', onBeforeInput, true)
+    document.addEventListener('compositionstart', onComposition, true)
+    document.addEventListener('compositionend', onComposition, true)
 
-    return () => document.removeEventListener('beforeinput', onBeforeInput, true)
-  }, [editorRef, redo, undo])
+    return () => {
+      document.removeEventListener('beforeinput', onBeforeInput, true)
+      document.removeEventListener('compositionstart', onComposition, true)
+      document.removeEventListener('compositionend', onComposition, true)
+    }
+  }, [editorRef, onComposition, recordUndoPoint, redo, undo])
 
   return { recordUndoPoint, redo, resetUndoHistory, undo, withUndoPoint }
 }

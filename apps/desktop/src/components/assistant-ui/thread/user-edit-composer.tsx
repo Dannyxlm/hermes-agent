@@ -641,24 +641,8 @@ export const UserEditComposer: FC<UserEditComposerProps> = ({ cwd, gateway, sess
     flushEditorToDraft(event.currentTarget)
   }
 
-  // Native typing/deleting still goes through Chromium's editing pipeline, whose
-  // undo stack we've taken over — bank the pre-edit state here, while
-  // `beforeinput` can still see the old text.
-  const handleBeforeInput = (event: FormEvent<HTMLDivElement>) => {
-    const inputType = (event.nativeEvent as InputEvent).inputType
+  // Capture before the native cut, even on hosts that omit deleteByCut.
 
-    if (inputType === 'historyUndo' || inputType === 'historyRedo') {
-      return
-    }
-
-    recordUndoPoint({ coalesce: inputType === 'insertText' || inputType === 'deleteContentBackward' })
-  }
-
-  // Cut never reaches the handler above: React's onBeforeInput is a
-  // keypress/textInput polyfill and does not observe the native
-  // `beforeinput` event, so Chromium's deleteByCut input type is invisible to
-  // it. The native `cut` clipboard event still fires before the DOM mutation,
-  // which is where the pre-edit snapshot has to be banked or ⌘Z skips the cut.
   const handleCut = () => {
     recordUndoPoint()
   }
@@ -845,17 +829,7 @@ export const UserEditComposer: FC<UserEditComposerProps> = ({ cwd, gateway, sess
       return
     }
 
-    // A typed link finished with a space chips like a pasted one.
-    if (withUndoPoint(() => chipTypedUrlOnSpace(event))) {
-      event.preventDefault()
-      rememberInitialDraft()
-      syncDraftFromEditor(event.currentTarget)
-
-      return
-    }
-
-    // Same for a bare `@path`.
-    if (withUndoPoint(() => chipTypedPathOnSpace(event))) {
+    if (chipTypedUrlOnSpace(event, recordUndoPoint) || chipTypedPathOnSpace(event, recordUndoPoint)) {
       event.preventDefault()
       rememberInitialDraft()
       syncDraftFromEditor(event.currentTarget)
@@ -921,7 +895,6 @@ export const UserEditComposer: FC<UserEditComposerProps> = ({ cwd, gateway, sess
               data-placeholder={copy.editMessage}
               data-slot={RICH_INPUT_SLOT}
               dir={textDirection}
-              onBeforeInput={handleBeforeInput}
               onBlur={() => scheduleTimeout(closeTrigger, 80)}
               onCompositionEnd={event => {
                 composingRef.current = false

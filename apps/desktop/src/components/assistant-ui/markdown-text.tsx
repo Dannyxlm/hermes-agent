@@ -7,7 +7,6 @@ import {
   type SyntaxHighlighterProps,
   tailBoundedRemend
 } from '@assistant-ui/react-streamdown'
-import type { code as streamdownCode } from '@streamdown/code'
 import {
   Children,
   type ComponentProps,
@@ -17,9 +16,7 @@ import {
   type ReactNode,
   useContext,
   useDeferredValue,
-  useEffect,
-  useMemo,
-  useState
+  useMemo
 } from 'react'
 import { defaultRemarkPlugins } from 'streamdown'
 
@@ -84,42 +81,10 @@ import { paragraphPlainText, TranscriptDirectiveLeaf, useResolvedParagraph } fro
 //
 // `singleDollarTextMath: true` enables `$x^2$` for inline math (de-facto
 // LLM convention). The default false-setting only accepts `$$...$$`.
-const mathPlugin = createMemoizedMathPlugin({ singleDollarTextMath: true })
-
-// `@streamdown/code` statically imports ALL of shiki (every grammar + theme —
-// the single largest chunk in the renderer), so it must never sit on the
-// entry graph. Load it on first markdown mount and swap it into the plugin
-// table when it lands; until then fenced code renders through the
-// `SyntaxHighlighter` override's plain path (same output Shiki's own
-// `delay` fallback shows), so nothing flashes or reflows unexpectedly.
-type CodePlugin = typeof streamdownCode
-let codePluginCache: CodePlugin | null = null
-
-function useCodePlugin(): CodePlugin | null {
-  const [plugin, setPlugin] = useState(codePluginCache)
-
-  useEffect(() => {
-    if (plugin) {
-      return
-    }
-
-    let cancelled = false
-
-    void import('@streamdown/code').then(({ code }) => {
-      codePluginCache = code
-
-      if (!cancelled) {
-        setPlugin(code)
-      }
-    })
-
-    return () => {
-      cancelled = true
-    }
-  }, [plugin])
-
-  return plugin
-}
+// MarkdownCodeBlock owns fenced code through assistant-ui's SyntaxHighlighter
+// override. Its viewport gate loads Shiki only for a visible, settled fence.
+// A second code plugin would load all grammars on the first paragraph.
+const MARKDOWN_PLUGINS = { math: createMemoizedMathPlugin({ singleDollarTextMath: true }) }
 
 const REMARK_PLUGINS = [
   ...Object.values(defaultRemarkPlugins),
@@ -715,13 +680,6 @@ function MarkdownTextSurface({
 
   const isStreaming = status.type === 'running'
 
-  // Keep code parsing enabled while streaming so incomplete fenced blocks still
-  // render as code cards. The expensive Shiki pass is deferred by
-  // `MarkdownCodeBlock` while the stream runs, and the code plugin itself
-  // arrives async (useCodePlugin) so shiki never blocks cold start.
-  const code = useCodePlugin()
-  const plugins = useMemo(() => (code ? { math: mathPlugin, code } : { math: mathPlugin }), [code])
-
   const components = useMemo(
     () =>
       ({
@@ -870,7 +828,7 @@ function MarkdownTextSurface({
             parseMarkdownIntoBlocksFn={
               isStreaming ? parseMarkdownIntoBlocksCached : parseSettledMarkdownIntoBlocksCached
             }
-            plugins={plugins}
+            plugins={MARKDOWN_PLUGINS}
             preprocess={preprocessWithTailRepair}
             remarkPlugins={REMARK_PLUGINS}
           />

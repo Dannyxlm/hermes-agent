@@ -22,7 +22,9 @@ export function useComposerAvailability(
   gatewayDisabled: boolean,
   storedId: string | null,
   sessionId: string | null | undefined,
-  profile?: null | string
+  profile?: null | string,
+  awaitingCreate = false,
+  busy = false
 ) {
   const { t } = useI18n()
   const { backendTransition, disabled: connDisabled, inputDisabled: connInputDisabled, reconnecting } =
@@ -39,7 +41,9 @@ export function useComposerAvailability(
 
   return {
     backendTransition,
-    disabled,
+    // Hold a second send until this tab binds. Typing the next draft is safe:
+    // the first is journaled, and late rejection preserves subsequent edits.
+    disabled: disabled || (awaitingCreate && !busy),
     inputDisabled: readOnly || connInputDisabled,
     placeholder: readOnly ? t.desktop.readOnlyTranscriptSendBlocked : ordinary.placeholder,
     reconnecting,

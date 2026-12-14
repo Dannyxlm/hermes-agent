@@ -6,13 +6,19 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 // Streaming render path contracts: what runs at urgent priority per flush, and
 // that the streamed DOM is the DOM a fresh render of the same text produces.
 
-const { codeToHtml } = vi.hoisted(() => ({
+const { adapterLoaded, codeToHtml } = vi.hoisted(() => ({
+  adapterLoaded: vi.fn(),
   codeToHtml: vi.fn((code: string) => {
     const escaped = String(code).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
     return `<pre class="shiki"><code>${escaped}</code></pre>`
   })
 }))
+
+vi.mock('@streamdown/code', async importActual => {
+  adapterLoaded()
+  return importActual()
+})
 
 // jsdom cannot run shiki's wasm engine; a deterministic highlighter keeps the
 // settled DOM comparable and makes "highlighted" observable.
@@ -138,8 +144,7 @@ async function freshHtml(text: string, isRunning: boolean): Promise<string> {
 }
 
 beforeAll(async () => {
-  // Land the lazily imported code plugin (and the shiki chunk) once, so every
-  // render below sees the same plugin table.
+  // Warm the viewport highlighter before comparing streamed and settled markup.
   ;(globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT = false
   await freshHtml(CORPUS, false)
 })
@@ -155,6 +160,13 @@ afterEach(() => {
 })
 
 describe('MarkdownTextContent streaming render path', () => {
+  it('leaves code highlighting to the custom adapter without loading a second highlighter for prose', async () => {
+    const { container } = render(<MarkdownTextContent isRunning={false} text="A normal paragraph." />)
+    await vi.dynamicImportSettled()
+    expect(container.textContent).toContain('A normal paragraph.')
+    expect(adapterLoaded).not.toHaveBeenCalled()
+  })
+
   it('keeps the full-text preprocess off the urgent render of a flush', async () => {
     const before = CORPUS.slice(0, 400)
     const after = CORPUS.slice(0, 480)

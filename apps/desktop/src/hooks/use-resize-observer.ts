@@ -71,6 +71,34 @@ function sharedObserver(): null | ResizeObserver {
   return shared
 }
 
+// Callback refs use this subscription when the DOM node can change while
+// its component stays mounted. Every consumer still shares the one observer.
+export function observeElementResize(element: Element, onResize: Handler) {
+  const observer = sharedObserver()
+
+  if (!observer) {
+    return
+  }
+
+  const existing = handlers.get(element)
+
+  if (existing) {
+    existing.add(onResize)
+  } else {
+    handlers.set(element, new Set([onResize]))
+    observer.observe(element)
+  }
+
+  return () => {
+    const set = handlers.get(element)
+
+    if (set?.delete(onResize) && set.size === 0) {
+      handlers.delete(element)
+      observer.unobserve(element)
+    }
+  }
+}
+
 export function useResizeObserver(
   onResize: (entries: readonly ResizeObserverEntry[]) => void,
   ...refs: readonly RefObject<Element | null>[]
@@ -79,55 +107,25 @@ export function useResizeObserver(
   refsRef.current = refs
 
   useLayoutEffect(() => {
-    const observer = sharedObserver()
-
-    if (!observer) {
+    if (typeof ResizeObserver === 'undefined') {
       onResize([])
 
       return
     }
 
-    const observed: Element[] = []
+    const disposers: Array<() => void> = []
 
     for (const ref of refsRef.current) {
-      const element = ref.current
+      const stop = ref.current && observeElementResize(ref.current, onResize)
 
-      if (!element) {
-        continue
+      if (stop) {
+        disposers.push(stop)
       }
-
-      const existing = handlers.get(element)
-
-      if (existing) {
-        existing.add(onResize)
-      } else {
-        handlers.set(element, new Set([onResize]))
-        // Only the first handler for an element needs to register it; the
-        // observer fires once per element regardless of how many care.
-        observer.observe(element)
-      }
-
-      observed.push(element)
-    }
-
-    if (observed.length === 0) {
-      return
     }
 
     return () => {
-      for (const element of observed) {
-        const set = handlers.get(element)
-
-        if (!set) {
-          continue
-        }
-
-        set.delete(onResize)
-
-        if (set.size === 0) {
-          handlers.delete(element)
-          observer.unobserve(element)
-        }
+      for (const stop of disposers) {
+        stop()
       }
     }
   }, [onResize])

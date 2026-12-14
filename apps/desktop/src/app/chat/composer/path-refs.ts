@@ -67,7 +67,7 @@ export function pathifyRefs(text: string) {
 /** A plain space finishing a typed `@path` commits it as a chip, so a hand-typed
  *  path chips the same way a picked one does. Returns whether it ran, so a
  *  keydown handler can fall through on anything else. */
-export function chipTypedPathOnSpace(event: KeyboardEvent<HTMLDivElement>) {
+export function chipTypedPathOnSpace(event: KeyboardEvent<HTMLDivElement>, beforeEdit?: () => void) {
   if (event.key !== ' ' || event.metaKey || event.ctrlKey || event.altKey) {
     return false
   }
@@ -99,5 +99,5 @@ export function chipTypedPathOnSpace(event: KeyboardEvent<HTMLDivElement>) {
 
   fragment.append(refChipElement(directive[1], directive[2]), document.createTextNode(' '))
 
-  return replaceBeforeCaret(editor, token.length, fragment)
+  return replaceBeforeCaret(editor, token.length, fragment, beforeEdit)
 }
