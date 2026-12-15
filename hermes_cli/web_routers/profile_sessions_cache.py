@@ -166,7 +166,10 @@ def _snapshot_is_strictly_older(candidate: ListingSnapshot, newer: ListingSnapsh
     if candidate.profiles or newer.profiles:
         if len(candidate.profiles) != len(newer.profiles):
             return False
-        if any(a.resolved_home != b.resolved_home for a, b in zip(candidate.profiles, newer.profiles)):
+        if any(
+            a.resolved_home != b.resolved_home or a.db_identity != b.db_identity
+            for a, b in zip(candidate.profiles, newer.profiles)
+        ):
             return False
         def _rev_key(p: _ProfileVersion) -> tuple[tuple[int, int], int] | None:
             if p.list_revision is None:
@@ -183,6 +186,24 @@ def _snapshot_is_strictly_older(candidate: ListingSnapshot, newer: ListingSnapsh
             o < n for o, n in zip(revs_old, revs_new)
         )
     if candidate.projects and newer.projects:
+        if len(candidate.projects) >= 2 and len(newer.projects) >= 2:
+            old_owners, new_owners = candidate.projects[1], newer.projects[1]
+            if (
+                not isinstance(old_owners, tuple)
+                or not isinstance(new_owners, tuple)
+                or len(old_owners) != len(new_owners)
+            ):
+                return False
+            for old_o, new_o in zip(old_owners, new_owners):
+                if (
+                    not isinstance(old_o, tuple)
+                    or not isinstance(new_o, tuple)
+                    or len(old_o) < 4
+                    or len(new_o) < 4
+                    or old_o[2] != new_o[2]
+                    or old_o[3] != new_o[3]
+                ):
+                    return False
         old_rev = candidate.projects[0]
         new_rev = newer.projects[0]
         if (isinstance(old_rev, tuple) and isinstance(new_rev, tuple)
@@ -289,6 +310,13 @@ class _ResponseBytesCache:
             now = self._clock()
             if now < entry.built_at or now >= entry.stale_until or len(entry.body) > _MAX_BODY_BYTES:
                 return
+            expired_keys = [
+                existing_key
+                for existing_key, existing_entry in self.entries.items()
+                if now < existing_entry.built_at or now >= existing_entry.stale_until
+            ]
+            for expired_key in expired_keys:
+                self.body_bytes -= len(self.entries.pop(expired_key).body)
             for existing_key in self.entries:
                 if _snapshot_is_strictly_older(dependencies, existing_key):
                     return

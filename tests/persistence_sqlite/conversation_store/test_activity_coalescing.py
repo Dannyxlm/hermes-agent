@@ -64,7 +64,7 @@ def test_touch_coalesces_identical_shape_and_flushes_latest_ts(holder, monkeypat
     assert len(writes) == 1
 
     wait_until(
-        lambda: get_session(holder, "s-coalesce")["last_activity_at"] == base + 2.0,
+        lambda: len(writes) >= 2 and get_session(holder, "s-coalesce")["last_activity_at"] == base + 2.0,
         timeout=5.0,
         what="coalesced timer flush",
     )
@@ -173,3 +173,62 @@ def test_end_session_cancels_pending_coalesced_touch(holder, monkeypatch):
     assert row["ended_at"] is not None
     assert row["end_reason"] == "completed"
     assert row["last_activity_at"] == base + 4.0
+
+
+def test_worker_activity_clear_cancels_coalesced_touch_and_lifecycle_prunes_dict(holder, monkeypatch):
+    """Group B P2: worker_activity_clear cancels coalesced touches, and clear/end/discard prune entries."""
+    from persistence.sqlite.conversation._store.sessions import discard_unadmitted_session
+    from persistence.sqlite.workers._lifecycle import worker_activity_clear
+
+    monkeypatch.setattr(sess_mod, "_ACTIVITY_COALESCE_INTERVAL_S", 0.08)
+    base = 9000.0
+    touch_session_activity(
+        holder, "s-coalesce", base,
+        description="Working", provenance=ActivityProvenance.AGENT_COMPRESSION,
+        step_kind="thinking",
+    )
+    touch_session_activity(
+        holder, "s-coalesce", base + 3.0,
+        description="Working", provenance=ActivityProvenance.AGENT_COMPRESSION,
+        step_kind="thinking",
+    )
+    assert "s-coalesce" in holder._activity_coalesce_entries
+
+    # Direct worker_activity_clear cancels timer, persists pending_ts, clears labels, and prunes dict entry!
+    holder._execute_write(lambda conn: worker_activity_clear(holder, conn, "s-coalesce", {}))
+    assert "s-coalesce" not in holder._activity_coalesce_entries
+    time.sleep(0.15)  # health: allow HX013 -- wait past coalesce interval to prove cancelled timer never re-stamps
+    row = get_session(holder, "s-coalesce")
+    assert row["last_activity_at"] == base + 3.0
+    assert (row.get("last_activity_description") or "") == ""
+
+    # clear_session_activity_labels prunes entry
+    touch_session_activity(
+        holder, "s-coalesce", base + 4.0,
+        description="Next", provenance=ActivityProvenance.AGENT_COMPRESSION,
+        step_kind="thinking",
+    )
+    assert "s-coalesce" in holder._activity_coalesce_entries
+    clear_session_activity_labels(holder, "s-coalesce")
+    assert "s-coalesce" not in holder._activity_coalesce_entries
+
+    # end_session prunes entry
+    touch_session_activity(
+        holder, "s-coalesce", base + 5.0,
+        description="Ending", provenance=ActivityProvenance.AGENT_COMPRESSION,
+        step_kind="thinking",
+    )
+    assert "s-coalesce" in holder._activity_coalesce_entries
+    end_session(holder, "s-coalesce", "completed")
+    assert "s-coalesce" not in holder._activity_coalesce_entries
+
+    # discard_unadmitted_session prunes entry
+    create_session(holder, "s-discard", "desktop")
+    touch_session_activity(
+        holder, "s-discard", base + 6.0,
+        description="Temp", provenance=ActivityProvenance.AGENT_COMPRESSION,
+        step_kind="thinking",
+    )
+    assert "s-discard" in holder._activity_coalesce_entries
+    discard_unadmitted_session(holder, "s-discard", media_root="/tmp")
+    assert "s-discard" not in holder._activity_coalesce_entries

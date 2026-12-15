@@ -33,6 +33,18 @@ from tui_gateway import ws_read_lane
 
 _log = logging.getLogger(__name__)
 
+
+class _KnownRpcMethods:
+    """Zero-allocation membership view over ``server._methods`` and ``CANONICAL_METHODS``."""
+
+    __slots__ = ()
+
+    def __contains__(self, item: object) -> bool:
+        return item in CANONICAL_METHODS or item in server._methods
+
+
+_KNOWN_RPC_METHODS = _KnownRpcMethods()
+
 # Settings reads and other unrelated work can occupy every default worker. Reserve two
 # threads for authenticated handshakes so a cold first-client MCP start leaves room for
 # another connection's skin reads. Keep heartbeat writes independent of both.
@@ -648,8 +660,7 @@ class _WSDispatchLanes:
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
-        known_methods = (server._methods.keys() if hasattr(server._methods, "keys") else set(server._methods)) | CANONICAL_METHODS.keys()
-        with rpc_dispatch_metrics(req_method, known_methods, arrived_at=arrived_at):
+        with rpc_dispatch_metrics(req_method, _KNOWN_RPC_METHODS, arrived_at=arrived_at):
             try:
                 resp = await _dispatch_request(self.authority_connection, req, req_method, transport, read=read)
             # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603

@@ -278,7 +278,10 @@ class SharedMetricsSubscriber:
                 return
             saved = False
             try:
-                saved = self._record(event)
+                # Drain prior non-ticketed counters via the defer-on-busy path first so a busy
+                # raising flush below only rejects this ticket's rows, never unrelated counters.
+                self.flush()
+                saved = self._record(event, flush_boundary=False)
                 if saved:
                     self.flush(raise_on_error=True)
             except Exception:
@@ -291,7 +294,7 @@ class SharedMetricsSubscriber:
                 if entry.seen >= entry.expected:
                     self._settled.notify_all()
 
-    def _record(self, event: Any) -> bool:
+    def _record(self, event: Any, *, flush_boundary: bool = True) -> bool:
         """Persist every counter ``event`` satisfies; False on a store error or after deactivation."""
         saved = True  # a row the contract rejects is settled too: no retry can change that
         classified = self._classify(event)
@@ -312,7 +315,7 @@ class SharedMetricsSubscriber:
                     logger.warning(
                         "Unable to persist the Hermes shared metric: %s", metric_name, exc_info=True
                     )
-        if saved and boundary:
+        if saved and boundary and flush_boundary:
             try:
                 self.flush()
             except Exception:

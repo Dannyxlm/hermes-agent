@@ -675,3 +675,30 @@ def test_drain_once_throttles_idle_store_maintain_to_30s(delivery, monkeypatch):
     now[0] += 2
     service.drain_once()
     assert len(maintain_calls) == 5
+
+
+def test_drain_once_preserves_maintain_dirty_set_concurrently_during_maintain(delivery, monkeypatch):
+    """PR1 P2: clearing _maintain_dirty before maintain() ensures concurrent register/record is never lost."""
+    service, _sender, now, ids, scope = delivery
+    orig_maintain = service.store.maintain
+    call_count = 0
+
+    def racing_maintain(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        res = orig_maintain(**kwargs)
+        if call_count == 1:
+            # Simulate a concurrent registration arriving while maintain() is running.
+            service.register("p-race", scope, **ids, token="ff" * 32, environment="production")
+        return res
+
+    monkeypatch.setattr(service.store, "maintain", racing_maintain)
+    service.drain_once()
+    assert call_count == 1
+    assert service._maintain_dirty is True
+
+    # Next immediate tick (+2s < 30s) MUST run maintain() again because dirty flag survived.
+    now[0] += 2
+    service.drain_once()
+    assert call_count == 2
+    assert service._maintain_dirty is False

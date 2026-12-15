@@ -597,7 +597,8 @@ def _nvidia_smi_facts() -> dict:
 
 
 _HARDWARE_STATIC_LOCK = threading.Lock()
-_hardware_static_verdict: tuple[tuple, dict[str, Any]] | None = None
+_HARDWARE_STATIC_VERDICT_TTL_S = 60.0
+_hardware_static_verdict: tuple[tuple, float, dict[str, Any]] | None = None
 _ORIG_HW_PROBE_BUDGET = hardware.probe_budget
 _ORIG_HW_RAM_BYTES = hardware._ram_bytes
 
@@ -631,11 +632,36 @@ def _build_hardware_payload() -> dict[str, Any]:
             sys.platform,
             getattr(getattr(hardware, "_ctypes", None), "windll", None) is not None,
         )
+        now_mono = time.monotonic()
         with _HARDWARE_STATIC_LOCK:
             cached = _hardware_static_verdict
-        if cached is not None and cached[0] == cfg_key:
-            verdict = cached[1]
+        if (
+            cached is not None
+            and cached[0] == cfg_key
+            and (now_mono - cached[1]) < _HARDWARE_STATIC_VERDICT_TTL_S
+        ):
+            verdict = cached[2]
             kind = verdict["kind"]
+            if kind == "nvidia_unified":
+                pool = verdict["pool"]
+                vram = hardware._nvidia_vram()
+                ram_total, ram_avail = hardware._ram_bytes()
+                live = (vram[1] + ram_avail) if vram else ram_avail
+                base = min(pool, live)
+                usable = max(0, int(base * (1 - hardware._UMA_HEADROOM_FRACTION)))
+                out = {
+                    "uma": True,
+                    "vram_total_bytes": pool,
+                    "vram_usable_bytes": usable,
+                    "ram_total_bytes": ram_total,
+                    "ram_available_bytes": ram_avail,
+                    "vram_label": _human_gb(pool),
+                    "gpu_name": None,
+                    "gpu_util_percent": None,
+                    "vram_used_bytes": None,
+                }
+                out.update(_quiet(_nvidia_smi_facts, {}))
+                return out
             if kind == "uma_ram":
                 ram_total, ram_avail = hardware._ram_bytes()
                 pool = min(ram_total, verdict["pool_cap"]) if verdict["pool_cap"] is not None else ram_total
@@ -699,10 +725,19 @@ def _build_hardware_payload() -> dict[str, Any]:
     out.update(_quiet(_nvidia_smi_facts, {}))
 
     if unpatched:
-        if budget.uma and not budget.gpu_name and hardware._nvidia_vram() is None and budget.total_device_bytes > 0:
+        vram_now = hardware._nvidia_vram()
+        unified_pool = (
+            hardware._unified_pool_bytes(vram_now[0] if vram_now else 0, ram_total)
+            if budget.uma
+            else None
+        )
+        if budget.uma and unified_pool is not None:
+            # Unified-memory NVIDIA pool must never be clamped to OS RAM (hardware.py:569-572).
+            verdict_info = {"kind": "nvidia_unified", "pool": unified_pool}
+        elif budget.uma and not budget.gpu_name and vram_now is None and budget.total_device_bytes > 0:
             pool_cap = budget.total_device_bytes if budget.total_device_bytes < ram_total else None
             verdict_info = {"kind": "uma_ram", "pool_cap": pool_cap}
-        elif not budget.uma and (budget.gpu_pci_id is not None or hardware._nvidia_vram() is not None):
+        elif not budget.uma and (budget.gpu_pci_id is not None or vram_now is not None):
             verdict_info = {"kind": "nvidia_discrete"}
         elif not budget.uma:
             verdict_info = {
@@ -713,7 +748,7 @@ def _build_hardware_payload() -> dict[str, Any]:
         else:
             verdict_info = {"kind": "other"}
         with _HARDWARE_STATIC_LOCK:
-            _hardware_static_verdict = (cfg_key, verdict_info)
+            _hardware_static_verdict = (cfg_key, time.monotonic(), verdict_info)
     return out
 
 

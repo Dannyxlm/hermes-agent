@@ -215,10 +215,14 @@ class PushService:
                 or not (0 <= now - self._maintained_at < self._MAINTAIN_INTERVAL_S)
             )
             if maintain_due:
-                live = self._live_run_snapshot()
-                self.store.maintain(running=live[1] or ())
-                self._maintained_at = now
                 self._maintain_dirty = False
+                try:
+                    live = self._live_run_snapshot()
+                    self.store.maintain(running=live[1] or ())
+                except Exception:
+                    self._maintain_dirty = True
+                    raise
+                self._maintained_at = now
             self.reconcile()
             mobile_inbox_invalidation.process(self.store)  # Inbox-changed silent hints (KTD9)
             count = 0
@@ -242,12 +246,53 @@ class PushService:
                 count += 1
             return count
 
+    def _maintain_once(self) -> bool:
+        """Maintenance-only pass for external-service mode (no APNs delivery, no ``store.claim()``)."""
+        with self._drain_lock:
+            now = self._clock()
+            produced = False
+            activity_active = getattr(self.store, "_activity_cleanup_active", True) is not False
+            maintain_due = (
+                self._maintain_dirty
+                or activity_active
+                or self._maintained_at is None
+                or not (0 <= now - self._maintained_at < self._MAINTAIN_INTERVAL_S)
+            )
+            if maintain_due:
+                self._maintain_dirty = False
+                try:
+                    live = self._live_run_snapshot()
+                    produced = bool(self.store.maintain(running=live[1] or ()))
+                except Exception:
+                    self._maintain_dirty = True
+                    raise
+                self._maintained_at = now
+            closed = self.reconcile()
+            if produced and not closed:
+                _ping_external_wake(self._external_wake_socket)
+            return produced or bool(closed)
+
     def start(self):
-        if _background_services_disabled() or self.sender is None:
+        if _background_services_disabled():
             return
-        if self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="mobile-push-outbox", daemon=True)
+        if self._thread is not None:
+            return
+        if self.sender is None:
+            self._thread = threading.Thread(
+                target=self._run_maintenance_only, name="mobile-push-maintenance", daemon=True
+            )
             self._thread.start()
+            return
+        self._thread = threading.Thread(target=self._run, name="mobile-push-outbox", daemon=True)
+        self._thread.start()
+
+    def _run_maintenance_only(self):
+        while not self._stop.is_set():
+            try:
+                self._maintain_once()
+            except Exception as error:  # health: allow BLE001 -- maintenance loop boundary must not kill daemon or log token URLs
+                logger.warning("mobile push maintenance unavailable (%s)", type(error).__name__)
+            self._stop.wait(self._MAINTAIN_INTERVAL_S)
 
     def _run(self):
         while not self._stop.is_set():
@@ -318,6 +363,7 @@ def service_for_home(home):
                         environments=environments,
                         external_wake_socket=wake_socket_path(home),
                     )
+                    service.start()
                     atexit.register(service.close)
                 else:
                     provider = APNsProvider(config)

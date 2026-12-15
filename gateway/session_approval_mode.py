@@ -68,8 +68,8 @@ def publish_approval_mode(authority) -> None:
 
 def poll_approval_modes(runner) -> None:
     """One change-watcher pass (its thread): for each served profile, stat-gated config check; the
-    content digest runs only when stat moved (plus one bounded re-check inside the racy-mtime window),
-    and the mode is published only when it changed. First sight seeds."""
+    content digest runs when stat moved or while inside the racy-mtime window (plus one settling check
+    after the window closes), and the mode is published only when it changed. First sight seeds."""
     from agent.safe_worker_policy import worker_config_snapshot
     from gateway.session_authorities import serving_authorities
     from hermes_cli.config_backend import config_cache_version_or_none, supports_file_tooling
@@ -89,32 +89,31 @@ def poll_approval_modes(runner) -> None:
                 if seen is not None and seen[0] == signature:
                     continue
                 stat_key = None
-                next_rechecks = 0
+                is_racy = False
             else:
                 st, stat_key = _config_stat_key(cfg_path)
+                is_racy = (
+                    st is not None
+                    and mtime_is_racy(max(st.st_mtime_ns, getattr(st, 'st_ctime_ns', st.st_mtime_ns)))
+                )
                 with _lock:
                     seen = _seen.get(key)
                     cached_stat = _stat_cache.get(key)
                 if (seen is not None and seen[0] is not _UNREAD
-                        and cached_stat is not None and cached_stat[0] == stat_key):
-                    if cached_stat[1] <= 0:
-                        continue
-                    rechecks_left: int | None = cached_stat[1] - 1
-                else:
-                    rechecks_left = None
+                        and cached_stat is not None and cached_stat[0] == stat_key
+                        and not is_racy and not cached_stat[1]):
+                    continue
                 signature = file_cache_version(cfg_path, st=st, always_digest=True) if st is not None else None
                 if seen is not None and seen[0] == signature:
                     with _lock:
-                        _stat_cache[key] = (stat_key, 0 if rechecks_left is None else rechecks_left)
+                        _stat_cache[key] = (stat_key, is_racy)
                     continue
-                is_racy = st is not None and mtime_is_racy(max(st.st_mtime_ns, getattr(st, 'st_ctime_ns', st.st_mtime_ns)))
-                next_rechecks = 1 if is_racy else 0
             mode = profile_approval_mode(authority)
             with _lock:
                 seen = _seen.get(key)
                 _seen[key] = (signature, mode)
                 if use_stat_cache:
-                    _stat_cache[key] = (stat_key, next_rechecks)
+                    _stat_cache[key] = (stat_key, is_racy)
             if seen is None or seen[1] == mode:
                 continue
             loop = getattr(authority, '_loop', None) or getattr(runner, '_gateway_loop', None)

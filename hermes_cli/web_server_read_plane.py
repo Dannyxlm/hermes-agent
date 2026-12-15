@@ -1,12 +1,12 @@
 """Dedicated strictly read-only HTTP read plane (:9121).
 
 Offloads high-frequency read traffic (sidebar, project tree, session lists, full transcript pages,
-cron read views, git status/branches/worktrees, skills, toolsets) onto a separate single-worker
+git status/branches/worktrees, skills, toolsets) onto a separate single-worker
 process with its own Python GIL while keeping all writes, WebSockets, PTYs, hosted rooms, cron
-scheduling, and mobile-push outbox draining on the primary gateway (:9120) or dedicated daemons.
+reads/scheduling, and mobile-push outbox draining on the primary gateway (:9120) or dedicated daemons.
 
 Security invariants:
-- Default-deny route allowlist: ONLY the 14 allowlisted GET routes + ``GET /api/health`` are mounted
+- Default-deny route allowlist: ONLY the 11 allowlisted GET routes + ``GET /api/health`` are mounted
   (OpenAPI / Swagger docs disabled). Every other path returns 404.
 - Strict HTTP method gate: any method outside ``GET``, ``HEAD``, ``OPTIONS`` returns 405 with
   ``Allow: GET, HEAD, OPTIONS`` before reaching any handler.
@@ -22,6 +22,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import logging
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Optional
@@ -31,6 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
+from hermes_cli.read_plane_mode import is_read_plane_wal_readonly_error
 from hermes_cli.route_metrics import RouteMetrics, RouteMetricsMiddleware
 from hermes_cli.web_server_boundary import (
     DashboardAuthRefusal,
@@ -159,7 +161,6 @@ async def _read_plane_lifespan(app: FastAPI):
 def _mount_allowlisted_routes(app: FastAPI) -> None:
     """Mount ONLY the exact allowlisted read-only GET routes + /api/health."""
     from hermes_cli.web_routers import (
-        cron as cron_routes,
         git as git_routes,
         profiles as profiles_routes,
         sessions as sessions_routes,
@@ -219,9 +220,6 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
         "/api/profiles/sessions/sidebar", profiles_routes.get_profiles_sessions_sidebar, methods=["GET", "HEAD"]
     )
     app.add_api_route("/api/profiles/sessions", profiles_routes.get_profiles_sessions, methods=["GET", "HEAD"])
-    app.add_api_route("/api/cron/jobs", cron_routes.list_cron_jobs, methods=["GET", "HEAD"])
-    app.add_api_route("/api/cron/jobs/{job_id}", cron_routes.get_cron_job, methods=["GET", "HEAD"])
-    app.add_api_route("/api/cron/jobs/{job_id}/runs", cron_routes.list_cron_job_runs, methods=["GET", "HEAD"])
     app.add_api_route("/api/git/status", git_routes.git_status_route, methods=["GET", "HEAD"])
     app.add_api_route("/api/git/worktrees", git_routes.git_worktrees_route, methods=["GET", "HEAD"])
     app.add_api_route("/api/git/branches", git_routes.git_branches_route, methods=["GET", "HEAD"])
@@ -249,6 +247,15 @@ def create_read_plane_app(
     app.state.bound_port = bound_port
     _configure_read_plane_auth(app, bound_host=bound_host, webapp_home=home)
     _mount_allowlisted_routes(app)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def _read_plane_sqlite_readonly_handler(_request: Request, exc: sqlite3.OperationalError):
+        if is_read_plane_wal_readonly_error(exc):
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Read plane cannot read closed WAL database; delegating to primary gateway"},
+            )
+        raise exc
 
     # Middleware registration order (Starlette onion: last added runs first).
     # Execution order on incoming request:

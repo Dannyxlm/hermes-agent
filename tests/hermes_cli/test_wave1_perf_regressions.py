@@ -772,3 +772,173 @@ def test_hardware_probe_budget_and_local_models_static_verdict(monkeypatch):
     assert payload2 == payload1
     assert engine_calls == engine_after_first
     assert meminfo_calls == 1
+
+
+def test_skills_catalog_ttl_expires_for_inplace_edit_despite_revalidations(tmp_path, monkeypatch):
+    """Group B P1-1: signature-match revalidation advances validated_at only, keeping the 30s scan TTL intact."""
+    import tools.skills_tool as st
+    from agent import skill_utils
+
+    skills_dir = tmp_path / "skills"
+    skill_dir = skills_dir / "alpha"
+    skill_dir.mkdir(parents=True)
+    skill_md = skill_dir / "SKILL.md"
+    skill_md.write_text("---\nname: alpha\ndescription: original description\n---\nBody\n", encoding="utf-8")
+
+    now = [1000.0]
+    monkeypatch.setattr(st, "_SKILLS_CACHE", {})
+    monkeypatch.setattr(st, "_SKILLS_CACHE_TTL_SECONDS", 30.0)
+    monkeypatch.setattr(st, "_SKILLS_REVALIDATE_MIN_S", 5.0)
+    monkeypatch.setattr(st.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(st, "skill_search_dirs", lambda: ([(skill_utils.TIER_LOCAL, skills_dir)], skills_dir))
+    monkeypatch.setattr(st, "_get_disabled_skill_names", lambda: set())
+
+    # Freeze scan signature to simulate same-stat / coarse-mtime in-place edit that signature misses.
+    sig_calls = [0]
+    def fixed_sig(dirs, disabled):
+        sig_calls[0] += 1
+        return (tuple((str(d), ("fixed",)) for d in dirs), frozenset(disabled), "linux")
+
+    monkeypatch.setattr(st, "_skills_scan_signature", fixed_sig)
+
+    # Initial scan at t=1000
+    rows0 = st._skill_catalog()
+    assert [r["description"] for r in rows0] == ["original description"]
+    assert sig_calls[0] == 1
+
+    # Edit SKILL.md in-place while signature stays unchanged.
+    skill_md.write_text("---\nname: alpha\ndescription: updated description!\n---\nBody\n", encoding="utf-8")
+
+    # Repeated polls every 6s trigger signature-match revalidation (at t=1006, 1012, 1018, 1024),
+    # advancing validated_at without extending the original 30s scan TTL!
+    for step in (1006.0, 1012.0, 1018.0, 1024.0):
+        now[0] = step
+        rows = st._skill_catalog()
+        assert [r["description"] for r in rows] == ["original description"]
+    assert sig_calls[0] == 5
+
+    # Fast path within 5s of validated_at=1024 skips signature walk.
+    now[0] = 1026.0
+    assert [r["description"] for r in st._skill_catalog()] == ["original description"]
+    assert sig_calls[0] == 5
+
+    # At t=1031 (> 30s since original scan at t=1000), cache MUST expire and rescan SKILL.md!
+    now[0] = 1031.0
+    rows_after = st._skill_catalog()
+    assert [r["description"] for r in rows_after] == ["updated description!"]
+
+
+def test_local_models_hardware_verdict_ttl_and_unified_nvidia_not_clamped(monkeypatch):
+    """Group B P1-6: static hardware verdict expires after 60s TTL and never clamps unified NVIDIA pool to RAM."""
+    from hermes_cli.local_runtime import hardware
+    from hermes_cli.web_routers import local_models as lm
+
+    lm.invalidate_local_hardware_cache()
+    with hardware._ram_cache_lock:
+        hardware._ram_cache = None
+
+    now = [2000.0]
+    monkeypatch.setattr(lm.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(hardware, "_configured_engine", lambda: None)
+    monkeypatch.setattr(hardware, "_accelerator_device", lambda *a, **k: None)
+    monkeypatch.setattr(hardware, "_windows_memory_status", lambda: None)
+    monkeypatch.setattr(hardware, "_RAM_CACHE_TTL_S", 0.0)
+    monkeypatch.setattr(hardware, "_linux_meminfo_text", lambda: "MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n")
+    monkeypatch.setattr(hardware.sys, "platform", "linux")
+    monkeypatch.setattr(hardware, "_cached_nvidia_gpu_query", lambda: None)
+
+    # 1. Transient nvidia-smi miss -> cached as uma_ram, then recovers once 60s TTL elapses.
+    nvidia_state = [None]
+    monkeypatch.setattr(hardware, "_nvidia_vram", lambda: nvidia_state[0])
+    monkeypatch.setattr(hardware, "_unified_pool_bytes", lambda *a: None)
+
+    p1 = lm.local_models_hardware()
+    assert p1["uma"] is True
+
+    # nvidia-smi recovers while within TTL; still cached briefly, then re-probed after 60s TTL.
+    nvidia_state[0] = (24 << 30, 20 << 30, "RTX Test", 1)
+    now[0] = 2010.0
+    p_mid = lm.local_models_hardware()
+    assert p_mid["uma"] is True  # inside 60s TTL
+
+    now[0] = 2061.0
+    p_recovered = lm.local_models_hardware()
+    assert p_recovered["uma"] is False
+    assert p_recovered["vram_total_bytes"] == 24 << 30
+
+    # 2. Unified-memory NVIDIA pool larger than OS RAM (carve-out) must NOT be clamped to ram_total on cache hit!
+    lm.invalidate_local_hardware_cache()
+    unified_bytes = 64 << 30  # larger than 16 GiB OS RAM
+    nvidia_state[0] = (48 << 30, 40 << 30, "GB10 Unified", 2)
+    monkeypatch.setattr(hardware, "_unified_pool_bytes", lambda *a: unified_bytes)
+
+    now[0] = 3000.0
+    u1 = lm.local_models_hardware()
+    assert u1["uma"] is True
+    assert u1["vram_total_bytes"] == unified_bytes
+
+    now[0] = 3005.0
+    u2 = lm.local_models_hardware()
+    assert u2["uma"] is True
+    assert u2["vram_total_bytes"] == unified_bytes
+    assert u2["vram_usable_bytes"] == u1["vram_usable_bytes"]
+
+
+def test_roster_host_coalesced_followers_hit_cache_without_reprobing(monkeypatch):
+    """Group B P2: _ROSTER_HOST_CACHE is populated before waiter.set() so woken followers never re-probe."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from hermes_cli import web_server_gateway as wsg
+
+    wsg.invalidate_roster_host_cache()
+    entered = threading.Event()
+    release = threading.Event()
+    probe_calls = 0
+
+    def slow_probe():
+        nonlocal probe_calls
+        probe_calls += 1
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return ("topo", "host")
+
+    waiters_blocked = [0]
+    waiters_lock = threading.Lock()
+    monkeypatch.setattr(wsg, "_probe_roster_host_uncached", slow_probe)
+    monkeypatch.setattr(wsg, "_ROSTER_HOST_TTL_S", 5.0)
+
+    from tests.waiting import wait_until
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        leader = pool.submit(wsg._roster_host)
+        assert entered.wait(timeout=5.0)
+        with wsg._ROSTER_HOST_LOCK:
+            flight_waiter = next(iter(wsg._ROSTER_HOST_FLIGHTS.values()))
+        orig_wait = flight_waiter.wait
+
+        def counting_wait(timeout=None):
+            with waiters_lock:
+                waiters_blocked[0] += 1
+            return orig_wait(timeout=timeout)
+
+        flight_waiter.wait = counting_wait
+        followers = [pool.submit(wsg._roster_host) for _ in range(3)]
+        wait_until(lambda: waiters_blocked[0] == 3, timeout=5.0, what="followers blocked on leader waiter")
+        release.set()
+        results = [leader.result(timeout=5.0), *[f.result(timeout=5.0) for f in followers]]
+
+    assert results == [("topo", "host")] * 4
+    assert probe_calls == 1, f"expected 1 coalesced probe across 4 callers, got {probe_calls}"
+
+
+def test_ws_known_rpc_methods_zero_alloc_view(monkeypatch):
+    """PR1 P2: ws._KNOWN_RPC_METHODS reflects live server._methods + CANONICAL_METHODS without set union allocs."""
+    from tui_gateway import server as gw_server
+    from tui_gateway import ws
+
+    assert "session.info" in ws._KNOWN_RPC_METHODS
+    assert "nonexistent.method.xyz" not in ws._KNOWN_RPC_METHODS
+    fake_methods = dict(gw_server._methods)
+    fake_methods["custom.dynamic.method"] = lambda *_a: {}
+    monkeypatch.setattr(gw_server, "_methods", fake_methods)
+    assert "custom.dynamic.method" in ws._KNOWN_RPC_METHODS

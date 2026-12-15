@@ -198,8 +198,8 @@ def test_config_set_and_a_hand_edit_repaint_every_open_chat_of_the_profile(tmp_p
 
 
 def test_poll_approval_modes_stat_cache_skips_idle_hashing_and_bounds_racy_recheck(tmp_path, monkeypatch):
-    """Idle 1s watcher ticks must stat-check config.yaml without re-digesting every second,
-    while running at most one bounded re-check inside the racy-mtime window."""
+    """Idle 1s watcher ticks must stat-check config.yaml without re-digesting after settling,
+    while continuing to re-check throughout the racy-mtime window so same-size edits are caught."""
     import os
     import time
     import utils.files as files_mod
@@ -241,15 +241,31 @@ def test_poll_approval_modes_stat_cache_skips_idle_hashing_and_bounds_racy_reche
             sam.poll_approval_modes(runner)
     assert len(digests) == 1
 
-    # Fresh write inside the racy-mtime window hashes on change + 1 bounded re-check, then stops.
-    cfg_path.write_text(yaml.safe_dump({"approvals": {"mode": "manual"}}), encoding="utf-8")
+    # Fresh write inside the racy-mtime window keeps re-checking while mtime_is_racy is True
+    # so a same-mtime, same-size in-place edit later in the 2s window is never missed.
+    cfg_path.write_text("approvals:\n  mode: manual\n", encoding="utf-8")
+    racy_st = cfg_path.stat()
     sam.poll_approval_modes(runner)
     assert len(digests) == 2
     assert sam._seen[str(home)][1] == "manual"
 
-    sam.poll_approval_modes(runner)  # bounded racy re-check
-    assert len(digests) == 3
+    # Two unchanged polls while still inside the racy window keep verifying content.
+    sam.poll_approval_modes(runner)
+    sam.poll_approval_modes(runner)
+    assert len(digests) == 4
 
-    for _ in range(5):  # settled: no further hashing while stat_key stays identical
-        sam.poll_approval_modes(runner)
-    assert len(digests) == 3
+    # Same-size, same-mtime in-place overwrite inside the racy window MUST be caught!
+    cfg_path.write_text("approvals:\n  mode: smart \n", encoding="utf-8")
+    os.utime(cfg_path, ns=(racy_st.st_atime_ns, racy_st.st_mtime_ns))
+    sam.poll_approval_modes(runner)
+    assert len(digests) == 5
+    assert sam._seen[str(home)][1] == "smart"
+
+    # Once the racy window elapses, one settling verification runs and then hashing stops completely.
+    with monkeypatch.context() as m:
+        m.setattr(files_mod, "RACY_MTIME_WINDOW_NS", 0)
+        sam.poll_approval_modes(runner)  # final settling verification after racy window closes
+        assert len(digests) == 6
+        for _ in range(5):  # settled: zero further hashing while stat_key stays identical
+            sam.poll_approval_modes(runner)
+        assert len(digests) == 6

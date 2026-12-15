@@ -61,7 +61,8 @@ def test_external_mobile_push_service_mode_is_enqueue_only_and_pings_wake_socket
         assert service is not None
         try:
             assert service.sender is None
-            assert service._thread is None
+            assert service._thread is not None
+            assert service._thread.name == "mobile-push-maintenance"
             assert service._external_wake_socket == sock_path
             assert service.drain_once() == 0
 
@@ -193,3 +194,69 @@ def test_cli_mobile_push_daemon_parser():
 
     args_custom = parser.parse_args(["mobile-push", "daemon", "--poll-interval", "0.5"])
     assert args_custom.poll_interval == 0.5
+
+
+def test_external_mobile_push_maintenance_loop_heartbeats_and_reconciles_with_wake_ping(tmp_path, monkeypatch):
+    """P1-5: external-service mode runs maintenance+reconcile on 30s cadence (zero claim/APNs) and pings wake.sock."""
+    sock_path = wake_socket_path(tmp_path)
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    listener.bind(str(sock_path))
+    listener.settimeout(1.0)
+
+    now = [10_000.0]
+    service = PushService(
+        tmp_path / "mobile-push" / "outbox.sqlite3",
+        sender=None,
+        clock=lambda: now[0],
+        environments=("production",),
+        external_wake_socket=sock_path,
+    )
+    # Claim must NEVER be called by gateway-side maintenance mode.
+    monkeypatch.setattr(
+        service.store,
+        "claim",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("gateway maintenance loop must never claim()")),
+    )
+
+    try:
+        scope = Scope("native", "default", "sess-maint-1")
+        ids = {"installation_id": str(uuid.uuid4()), "connection_id": str(uuid.uuid4())}
+        run = service.start_run(scope)
+        service.register(
+            "principal-1",
+            scope,
+            **ids,
+            token="dd" * 32,
+            environment="production",
+            kind="activity",
+            activity_id="act-maint-1",
+            run_id=run["run_id"],
+        )
+        # Drain initial registration wake datagrams.
+        while True:
+            listener.setblocking(False)
+            try:
+                listener.recv(64)
+            except BlockingIOError:
+                break
+        listener.setblocking(True)
+        listener.settimeout(1.0)
+
+        # 1. Live run stays active past heartbeat window (>120s) -> maintain() emits heartbeat & pings wake.sock!
+        service.live_runs = lambda: ({run["run_id"]}, {run["run_id"]})
+        service.reconcile_runs = lambda: ({run["run_id"]}, {run["run_id"]})
+        now[0] += 130.0
+        assert service._maintain_once() is True
+        assert listener.recv(16) == b"\x01"
+
+        # 2. Run disappears from gateway live snapshot -> reconcile() closes orphan and pings wake.sock!
+        service.live_runs = lambda: (set(), set())
+        service.reconcile_runs = lambda: (set(), set())
+        now[0] += 65.0
+        assert service._maintain_once() is True
+        assert listener.recv(16) == b"\x01"
+    finally:
+        service.close()
+        listener.close()
+        sock_path.unlink(missing_ok=True)

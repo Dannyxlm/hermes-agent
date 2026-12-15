@@ -566,7 +566,9 @@ class SharedMetricsStore:
     def drain_deferred(self, busy_timeout_ms: int = _SCHEMA_BUSY_TIMEOUT_MS) -> None:
         """Write buffered subscriber counters and deferred writes (process exit / export waits longer)."""
         try:
-            self._run_flush_hooks(raise_on_error=True)
+            # Non-raising flush routes contended subscriber batches into ``self._deferred`` so
+            # the drain transaction below persists them under ``busy_timeout_ms`` instead of dropping them.
+            self._run_flush_hooks()
         except Exception:
             logger.warning("Unable to flush buffered shared-metrics counters", exc_info=True)
         with self._deferred_lock:

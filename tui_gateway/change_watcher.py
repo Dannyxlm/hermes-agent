@@ -923,7 +923,8 @@ def _room_rows_sig(target, placement, _path, _mtime) -> tuple[dict, bool]:
 
 
 _room_store_sig_cache: dict[str, tuple[object, dict | None, bool]] = {}
-_room_store_probes: dict[str, tuple[Any, tuple[int, int]]] = {}
+_room_store_probe_gen = itertools.count(1)
+_room_store_probes: dict[str, tuple[Any, tuple[int, int], int]] = {}
 _room_probe_holdoff_until: dict[str, float] = {}
 _room_observation_locks: dict[str, Any] = {}
 _room_observation_lock = threading.Lock()
@@ -990,10 +991,10 @@ def _open_room_store(key: str):
         return _connect_probe(key), None
     if held is None:
         from hermes_cli.sqlite_safe_read import register_evictor
-        held = _room_store_probes[key] = (_connect_probe(key), identity)
+        held = _room_store_probes[key] = (_connect_probe(key), identity, next(_room_store_probe_gen))
         register_evictor(key, lambda key=key: _release_room_probe(key), owner="room_watcher")
     try:
-        return held[0], (identity, held[0].execute("PRAGMA data_version").fetchone()[0])
+        return held[0], (held[2], identity, held[0].execute("PRAGMA data_version").fetchone()[0])
     except Exception:  # health: allow BLE001 -- any failure on kept handle falls back to a fresh read
         _drop_room_store(key)
         return _connect_probe(key), None
@@ -1045,6 +1046,7 @@ def _cached_room_rows_sig(store: Path, target, placement: str) -> dict | None:
         try:
             rows = room_change_rows(target, placement=placement)
         except Exception:  # health: allow BLE001 -- preserve last good rows on transient store failure
+            _room_store_sig_cache.pop(cache_key, None)
             if cached is not None and not cached[2]:
                 return cached[1]
             _room_store_sig_cache[cache_key] = (None, None, True)
@@ -1067,6 +1069,7 @@ def _cached_room_rows_sig(store: Path, target, placement: str) -> dict | None:
             rows = _read_room_rows_on_conn(conn)
         except Exception:  # health: allow BLE001 -- preserve last good rows on transient DB error
             _drop_room_store(probe_key)
+            _room_store_sig_cache.pop(cache_key, None)
             if cached is not None and not cached[2]:
                 return cached[1]
             _room_store_sig_cache[cache_key] = (None, None, True)
@@ -1378,10 +1381,9 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
 
 
 def _clear_room_watch_state() -> None:
-    if _room_store_probes or _room_store_sig_cache or "groups.changed" in _change_sigs:
+    if _room_store_probes or _room_store_sig_cache:
         _drop_all_room_probes()
         _room_store_sig_cache.clear()
-        _change_sigs.pop("groups.changed", None)
 
 
 def _broadcast_watched_changes(now: float | None = None) -> None:

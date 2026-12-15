@@ -166,3 +166,88 @@ def test_subscriber_flushes_before_package_export_and_close(tmp_path, monkeypatc
     finally:
         subscriber.deactivate()
         store.close()
+
+
+def test_drain_deferred_preserves_contended_subscriber_batch(tmp_path, monkeypatch):
+    """P1-3: drain_deferred uses non-raising flush so busy subscriber batches defer and drain under 5s timeout."""
+    import threading
+
+    store = SharedMetricsStore(tmp_path / "metrics.sqlite3", tmp_path / "outbox")
+    subscriber = SharedMetricsSubscriber(store, "1.2.3")
+    monkeypatch.setattr(subscriber, "_COUNTER_FLUSH_INTERVAL_S", 60.0)
+
+    blocker = sqlite3.connect(store.database_path, isolation_level=None, check_same_thread=False)
+    try:
+        for _ in range(5):
+            subscriber(_tool_event("read_file"))
+        assert _raw_counter_sum(store.database_path, TOOL_CALL_METRIC) == 0
+
+        # Hold an exclusive write lock so the initial non-raising flush hook defers into _deferred,
+        # then release as soon as drain_deferred enters its long-timeout write transaction.
+        entered_drain_write = threading.Event()
+        orig_write = store._write
+
+        def spy_write(*, busy_timeout_ms=None):
+            if busy_timeout_ms == 5000:
+                entered_drain_write.set()
+            return orig_write(busy_timeout_ms=busy_timeout_ms) if busy_timeout_ms is not None else orig_write()
+
+        monkeypatch.setattr(store, "_write", spy_write)
+        blocker.execute("BEGIN IMMEDIATE")
+
+        def _release_on_drain():
+            assert entered_drain_write.wait(timeout=5.0)
+            blocker.execute("ROLLBACK")
+
+        releaser = threading.Thread(target=_release_on_drain, daemon=True)
+        releaser.start()
+        store.drain_deferred(busy_timeout_ms=5000)
+        releaser.join(timeout=5.0)
+
+        assert _raw_counter_sum(store.database_path, TOOL_CALL_METRIC) == 5
+    finally:
+        try:
+            blocker.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        blocker.close()
+        subscriber.deactivate()
+        store.close()
+
+
+def test_ticketed_busy_flush_does_not_drop_prior_non_ticketed_counters(tmp_path, monkeypatch):
+    """P1-3: a busy raising flush on a ticketed event must not discard prior buffered non-ticketed counters."""
+    from hermes_cli.observability.shared_metrics_contract import COMMIT_TICKET_KEY
+
+    store = SharedMetricsStore(tmp_path / "metrics.sqlite3", tmp_path / "outbox")
+    subscriber = SharedMetricsSubscriber(store, "1.2.3")
+    monkeypatch.setattr(subscriber, "_COUNTER_FLUSH_INTERVAL_S", 60.0)
+
+    blocker = sqlite3.connect(store.database_path, isolation_level=None)
+    try:
+        # Buffer non-ticketed counters first.
+        for _ in range(4):
+            subscriber(_tool_event("read_file"))
+        assert len(subscriber._counter_buffer) >= 1
+
+        # Hold DB lock so ticketed flush fails with SQLITE_BUSY.
+        blocker.execute("BEGIN IMMEDIATE")
+        ticket_event = _tool_event("write_file", tool_category="file")
+        ticket_event.metadata[COMMIT_TICKET_KEY] = "ticket-busy-1"
+        with subscriber.awaiting("ticket-busy-1", 1) as wait:
+            subscriber(ticket_event)
+            saved = wait(2.0)
+        assert saved == 0
+
+        # Release lock and drain deferred writes: the 4 prior non-ticketed counters MUST survive!
+        blocker.execute("ROLLBACK")
+        store.drain_deferred(busy_timeout_ms=5000)
+        assert _raw_counter_sum(store.database_path, TOOL_CALL_METRIC) == 4
+    finally:
+        try:
+            blocker.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        blocker.close()
+        subscriber.deactivate()
+        store.close()

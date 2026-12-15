@@ -111,21 +111,43 @@ def test_gateway_bootstrap_skips_cron_ticker_but_keeps_housekeeping_when_externa
     assert hk_kwargs["cron_provider"] is None
 
 
-def test_run_cron_daemon_multiplexes_profiles_and_shuts_down_cleanly(tmp_path):
+def test_run_cron_daemon_multiplexes_profiles_and_shuts_down_cleanly(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("{}\n", encoding="utf-8")
     p_home = tmp_path / "profiles" / "alpha"
     (p_home / "cron").mkdir(parents=True, exist_ok=True)
+    (p_home / "config.yaml").write_text("{}\n", encoding="utf-8")
     (p_home / "cron" / "jobs.json").write_text('{"jobs": []}\n', encoding="utf-8")
+
+    # Parked profile MUST NOT be added when profiles_to_serve succeeds (include_parked=False).
+    parked_home = tmp_path / "profiles" / "parked_prof"
+    parked_home.mkdir(parents=True, exist_ok=True)
+    (parked_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (parked_home / "gateway.parked").write_text("{}\n", encoding="utf-8")
 
     seen: dict = {}
     stop_event = threading.Event()
 
     class _FakeScheduler:
-        def start(self, stop, *, adapters=None, loop=None, interval=60, profile_homes=None):
+        def start(
+            self,
+            stop,
+            *,
+            adapters=None,
+            loop=None,
+            interval=60,
+            profile_homes=None,
+            profile_gate=None,
+            default_profile=None,
+            can_dispatch=None,
+        ):
             seen["adapters"] = adapters
             seen["loop"] = loop
             seen["interval"] = interval
             seen["homes"] = profile_homes() if callable(profile_homes) else profile_homes
+            seen["profile_gate"] = profile_gate
+            seen["default_profile"] = default_profile
+            seen["can_dispatch"] = can_dispatch
             stop.wait(5.0)
 
     def _stop_soon():
@@ -151,9 +173,14 @@ def test_run_cron_daemon_multiplexes_profiles_and_shuts_down_cleanly(tmp_path):
     names = [name for name, _path in seen["homes"]]
     assert "default" in names
     assert "alpha" in names
-    # Direct helper also returns default + alpha
+    assert "parked_prof" not in names
+    assert callable(seen["profile_gate"])
+    assert seen["default_profile"] == "default"
+    assert callable(seen["can_dispatch"])
+    # Direct helper also returns default + alpha and excludes parked_prof
     resolved = resolve_cron_daemon_profile_homes(tmp_path)
     assert any(n == "alpha" and p == p_home.resolve() for n, p in resolved)
+    assert all(n != "parked_prof" for n, _p in resolved)
 
 
 def test_cli_cron_daemon_parser():
@@ -168,3 +195,72 @@ def test_cli_cron_daemon_parser():
     args_custom = parser.parse_args(["cron", "daemon", "--interval", "12"])
     assert args_custom.cron_command == "daemon"
     assert args_custom.interval == 12
+
+
+def test_cron_daemon_profile_gate_stands_down_for_standalone_gateway_and_respects_drain(tmp_path, monkeypatch):
+    """P1-4: hermes-cron stands down for standalone gateways (e.g. atlas/nuru), respects drain, and only falls back on error."""
+    from cron.daemon import _cron_daemon_can_dispatch, _cron_daemon_profile_gate
+    from gateway import drain_control, run_sessions_only, status as gw_status
+    from hermes_cli import profiles as profiles_mod
+
+    root = tmp_path / "hermes"
+    atlas = root / "profiles" / "atlas"
+    muxed = root / "profiles" / "muxed"
+    idle = root / "profiles" / "idle"
+    for d in (root, atlas, muxed, idle):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.yaml").write_text("{}\n", encoding="utf-8")
+
+    host_pid = 11111
+    atlas_pid = 22222
+
+    def fake_running_pid(pid_path, cleanup_stale=True):
+        p = Path(pid_path).resolve()
+        if p == (root / "gateway.pid").resolve():
+            return host_pid
+        if p == (atlas / "gateway.pid").resolve():
+            return atlas_pid
+        return None
+
+    def fake_liveness(*, profile_dir=None, **_kw):
+        p = Path(profile_dir).resolve()
+        if p == atlas.resolve():
+            return SimpleNamespace(running=True, pid=atlas_pid, source="pid")
+        if p == muxed.resolve():
+            return SimpleNamespace(running=True, pid=host_pid, source="multiplexer")
+        return SimpleNamespace(running=False, pid=None, source="none")
+
+    monkeypatch.setattr(gw_status, "get_running_pid", fake_running_pid)
+    monkeypatch.setattr(gw_status, "resolve_gateway_liveness", fake_liveness)
+    monkeypatch.setattr(run_sessions_only, "owner_is_sessions_only", lambda _h, _p=None: False)
+
+    # Default root and multiplexed satellites stay ticked; standalone atlas stands down!
+    assert _cron_daemon_profile_gate("default", root, root_home=root) is True
+    assert _cron_daemon_profile_gate("muxed", muxed, root_home=root) is True
+    assert _cron_daemon_profile_gate("idle", idle, root_home=root) is True
+    assert _cron_daemon_profile_gate("atlas", atlas, root_home=root) is False
+
+    # If standalone gateway is --sessions-only, cron daemon takes over cleanly.
+    monkeypatch.setattr(run_sessions_only, "owner_is_sessions_only", lambda _h, _p=None: True)
+    assert _cron_daemon_profile_gate("atlas", atlas, root_home=root) is True
+
+    # can_dispatch pauses during external drain or stop_event.
+    stop = threading.Event()
+    monkeypatch.setattr(drain_control, "drain_requested", lambda home=None: False)
+    assert _cron_daemon_can_dispatch(stop, root) is True
+    monkeypatch.setattr(drain_control, "drain_requested", lambda home=None: True)
+    assert _cron_daemon_can_dispatch(stop, root) is False
+    monkeypatch.setattr(drain_control, "drain_requested", lambda home=None: False)
+    stop.set()
+    assert _cron_daemon_can_dispatch(stop, root) is False
+
+    # Fallback directory scan runs ONLY when profiles_to_serve raises.
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr(
+        profiles_mod,
+        "profiles_to_serve",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("registry broken")),
+    )
+    fallback = resolve_cron_daemon_profile_homes(root)
+    fallback_names = {name for name, _p in fallback}
+    assert {"default", "atlas", "muxed", "idle"} <= fallback_names

@@ -91,32 +91,102 @@ def resolve_cron_daemon_profile_homes(root_home: Path) -> list[tuple[str, Path]]
         seen.add(resolved)
         homes.append((name, resolved))
 
-    _add("default", resolved_root)
+    registry_ok = False
     try:
         from agent.runtime_scope import bind_profile_scope
         from hermes_cli import profiles as profiles_mod
+        from hermes_constants import named_profile_is_live
 
-        with bind_profile_scope(resolved_root):
-            for name, profile_home in profiles_mod.profiles_to_serve(
-                multiplex=True, include_standalone=True, include_parked=False
-            ):
-                _add(name, profile_home)
+        ambient_default = profiles_mod._get_default_hermes_home().expanduser().resolve()
+        if resolved_root == ambient_default:
+            with bind_profile_scope(resolved_root):
+                served = profiles_mod.profiles_to_serve(
+                    multiplex=True, include_standalone=True, include_parked=False
+                )
+        else:
+            # Explicit --home outside the process default root: apply the exact same live/parked/
+            # run-elsewhere rules anchored to resolved_root without leaking the ambient host home.
+            candidates: list[tuple[str, Path]] = [("default", resolved_root)]
+            profiles_dir = resolved_root / "profiles"
+            if profiles_dir.is_dir():
+                for entry in sorted(profiles_dir.iterdir(), key=lambda p: p.name):
+                    if not entry.is_dir() or entry.name.startswith("."):
+                        continue
+                    if named_profile_is_live(entry) and not profiles_mod.profile_is_parked(entry):
+                        candidates.append((entry.name, entry))
+            served = profiles_mod.without_profiles_run_elsewhere(candidates)
+        for name, profile_home in served:
+            _add(name, profile_home)
+        registry_ok = True
     except Exception:  # health: allow BLE001 -- fall back to scanning profiles/ dir if registry fails
         logger.debug("profiles_to_serve failed in cron daemon; falling back to directory scan", exc_info=True)
 
-    profiles_dir = resolved_root / "profiles"
-    if profiles_dir.is_dir():
-        from hermes_cli.config_backend import config_exists
+    if not registry_ok:
+        _add("default", resolved_root)
+        profiles_dir = resolved_root / "profiles"
+        if profiles_dir.is_dir():
+            from hermes_cli.config_backend import config_exists
 
-        try:
-            for entry in sorted(profiles_dir.iterdir(), key=lambda p: p.name):
-                if not entry.is_dir() or entry.name.startswith("."):
-                    continue
-                if config_exists(entry / "config.yaml") or (entry / "cron" / "jobs.json").is_file():
-                    _add(entry.name, entry)
-        except OSError:
-            logger.debug("Could not scan %s for cron profiles", profiles_dir, exc_info=True)
+            try:
+                for entry in sorted(profiles_dir.iterdir(), key=lambda p: p.name):
+                    if not entry.is_dir() or entry.name.startswith("."):
+                        continue
+                    if config_exists(entry / "config.yaml") or (entry / "cron" / "jobs.json").is_file():
+                        _add(entry.name, entry)
+            except OSError:
+                logger.debug("Could not scan %s for cron profiles", profiles_dir, exc_info=True)
     return homes
+
+
+def _cron_daemon_profile_gate(name: str, home: Path, *, root_home: Path) -> bool:
+    """Tick *home* unless a plugin runs it elsewhere or its own live standalone gateway owns it.
+
+    Matches ``gateway/run.py::_cron_profile_gate``: profiles with their own live non-sessions-only
+    gateway (e.g. standalone ``hermes-gateway-atlas`` / ``hermes-gateway-nuru``) keep ticking their
+    own store with live adapters, while ``root_home`` itself and profiles multiplexed by
+    ``root_home``'s primary gateway (which delegates cron via ``HERMES_CRON_EXTERNAL_SERVICE=1``)
+    remain ticked by this daemon.
+    """
+    from gateway.run_sessions_only import owner_is_sessions_only as sessions_only
+    from gateway.status import get_running_pid, resolve_gateway_liveness
+    from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
+
+    resolved_home = Path(home).expanduser().resolve()
+    resolved_root = Path(root_home).expanduser().resolve()
+    if run_elsewhere_for_home(resolved_home) is not None:
+        return False
+    if resolved_home == resolved_root:
+        return True
+    try:
+        liveness = resolve_gateway_liveness(
+            profile_dir=resolved_home,
+            use_cache=False,
+            pid_probe=lambda path: get_running_pid(path, cleanup_stale=False),
+        )
+    except Exception as exc:  # health: allow BLE001 -- probe failure must not blind cron ticking
+        logger.debug("Cron daemon profile gate probe failed for %s (ticking it): %s", name, exc)
+        return True
+    if not liveness.running or liveness.pid in (None, os.getpid()):
+        return True
+    try:
+        host_pid = get_running_pid(resolved_root / "gateway.pid", cleanup_stale=False)
+    except Exception:  # health: allow BLE001 -- unreadable host pid treats other live gateways as separate
+        host_pid = None
+    if host_pid is not None and liveness.pid == host_pid:
+        return True
+    return bool(sessions_only(resolved_home, liveness.pid))
+
+
+def _cron_daemon_can_dispatch(stop: threading.Event, root_home: Path) -> bool:
+    """Pause cron dispatch while shutdown or an external gateway drain is active."""
+    if stop.is_set():
+        return False
+    try:
+        from gateway.drain_control import drain_requested
+
+        return not drain_requested(home=root_home)
+    except Exception:  # health: allow BLE001 -- unreadable drain marker must not wedge cron
+        return True
 
 
 def run_cron_daemon(
@@ -156,6 +226,9 @@ def run_cron_daemon(
                 except (OSError, ValueError):
                     pass
 
+        from hermes_constants import profile_name_for_home
+
+        default_profile = profile_name_for_home(target_home) or "default"
         try:
             scheduler = (scheduler_factory or InProcessCronScheduler)()
             scheduler.start(
@@ -164,6 +237,11 @@ def run_cron_daemon(
                 loop=None,
                 interval=effective_interval,
                 profile_homes=lambda: resolve_cron_daemon_profile_homes(target_home),
+                profile_gate=lambda name, p_home: _cron_daemon_profile_gate(
+                    name, p_home, root_home=target_home
+                ),
+                default_profile=default_profile,
+                can_dispatch=lambda: _cron_daemon_can_dispatch(stop, target_home),
             )
         finally:
             if installed:

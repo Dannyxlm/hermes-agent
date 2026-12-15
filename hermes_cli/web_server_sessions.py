@@ -399,7 +399,7 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     from contextlib import ExitStack
 
     from fastapi import HTTPException
-    from hermes_cli.read_plane_mode import is_read_plane_only
+    from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
     from hermes_cli.web_routers._common import is_transient_store_error
     from persistence.core.errors import CorruptStoreError, DeclarativeDrift, PersistenceError, StoreReplaced
     from persistence_assembly import open_persistence, open_persistence_reader, open_store_admin, profile_scope
@@ -409,8 +409,8 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     if not read_only:
         if read_plane:
             raise HTTPException(
-                status_code=405,
-                detail="Read-only read plane refuses writable session store access",
+                status_code=503,
+                detail="Read-only read plane delegates writable session store access to primary gateway",
             )
         return open_persistence(profile_scope(home=db_path.parent))
 
@@ -456,6 +456,13 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
         except DeclarativeDrift as drift:
             raise HTTPException(status_code=503, detail=_SCHEMA_UNAVAILABLE) from drift
     except StoreReplaced:
+        raise
+    except sqlite3.OperationalError as exc:
+        if read_plane and is_read_plane_wal_readonly_error(exc):
+            raise HTTPException(
+                status_code=503,
+                detail="Read plane cannot read closed WAL session store; delegating to primary gateway",
+            ) from exc
         raise
     except (PersistenceError, UnicodeDecodeError) as exc:
         cause = exc.__cause__

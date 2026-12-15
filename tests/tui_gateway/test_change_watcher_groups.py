@@ -544,3 +544,75 @@ def test_cached_room_rows_sig_reuses_persistent_ro_handle_when_wal_moves(tmp_pat
         assert not sqlite_safe_read.has_live_connection(db_path)
     finally:
         server._reset_change_notice_state()
+
+
+def test_room_watch_preserves_groups_sig_across_gate_close_and_uses_probe_gen(room_watch, monkeypatch):
+    """PR1 P2: _clear_room_watch_state keeps _change_sigs['groups.changed'] so moves during gate-close emit on reopen."""
+    import asyncio
+    import os
+    from types import SimpleNamespace
+    from gateway import session_group_controls as sgc
+    from tui_gateway import change_watcher as cw
+
+    shared, _tick, _services, events = room_watch
+    server._reset_change_notice_state()
+    monkeypatch.setattr(server, "_stdio_is_rpc_channel", False)
+
+    class _PlainTransport:
+        def write(self, *_a, **_kw):
+            return True
+
+    t1 = _PlainTransport()
+    monkeypatch.setattr(server, "_live_transports", [t1])
+    cw.note_room_subscriber(t1)
+    _room(shared.store, "room-reopen", "shared")
+
+    # Seed groups.changed signature while subscriber is live.
+    server._broadcast_watched_changes(now=100.0)
+    assert "groups.changed" in server._change_sigs
+    events.clear()
+
+    # Close the gate (no live room subscribers): probes/row cache drop, but _change_sigs['groups.changed'] stays!
+    monkeypatch.setattr(server, "_live_transports", [])
+    server._broadcast_watched_changes(now=110.0)
+    assert server._room_store_probes == {}
+    assert server._room_store_sig_cache == {}
+    assert "groups.changed" in server._change_sigs
+
+    # Move the room while the gate is closed.
+    _room(shared.store, "room-moved-while-closed", "shared")
+
+    # Reopen the gate with a new subscriber: groups.changed MUST fire for the missed move!
+    t2 = _PlainTransport()
+    monkeypatch.setattr(server, "_live_transports", [t2])
+    cw.note_room_subscriber(t2)
+    server._broadcast_watched_changes(now=120.0)
+    assert any(ev == "groups.changed" for ev, _ in events), f"expected groups.changed on reopen, got {events}"
+
+    # Monotonic probe gen + clear _room_store_sig_cache entry on failed read.
+    db_path = shared.path
+    rows_ok = server._cached_room_rows_sig(db_path, db_path, "shared")
+    assert rows_ok is not None
+    key = os.path.realpath(db_path)
+    gen1 = server._room_store_probes[key][2]
+    server._drop_room_store(key)
+    _conn2, ver2 = server._open_room_store(key)
+    assert ver2 is not None and ver2[0] > gen1
+
+    # Simulate transient read error: returns preserved last-good rows, drops probe, and pops sig cache entry.
+    monkeypatch.setattr(server, "_read_room_rows_on_conn", lambda _c: (_ for _ in ()).throw(RuntimeError("boom")))
+    server._drop_room_store(key)  # force cache miss via new gen
+    fallback = server._cached_room_rows_sig(db_path, db_path, "shared")
+    assert fallback == rows_ok
+    assert str(db_path) not in server._room_store_sig_cache
+
+    # session_group_controls.dispatch_group_control must tolerate non-weakrefable transport (TypeError).
+    conn_stub = SimpleNamespace(
+        authority=SimpleNamespace(profile_id="p1"),
+        actor=SimpleNamespace(profile_id="p1", capabilities={"session:read"}),
+        _identity={},
+        transport={"not": "weakrefable"},
+    )
+    with pytest.raises(Exception) as exc_info:
+        asyncio.run(sgc.dispatch_group_control(conn_stub, "groups.list", {"bad_param": 1}))
+    assert type(exc_info.value).__name__ != "TypeError"

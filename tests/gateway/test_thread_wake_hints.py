@@ -1090,3 +1090,69 @@ def test_sweep_skips_nested_targeted_calls_when_targets_empty_but_drains_mid_swe
     monkeypatch.setattr(wake, 'deliver', inject_mid_sweep)
     sweeper.sweep()
     assert len(targeted_calls) >= 2
+
+
+def test_discover_cached_uses_conn_gen_and_skips_temporary_holdoff_readers(home, owner, settlement, monkeypatch):
+    """P1-1: _discover_cached keys on monotonic _conn_gen (immune to id(conn) reuse) and skips temp holdoff readers."""
+    import time
+
+    sweeper = wake.Sweeper(lambda: [home])
+    sweeper._keep_readers = True
+    try:
+        with sweeper._readers_for_sweep() as readers:
+            assert isinstance(readers, wake._PersistentWakeReaders)
+            active1 = sweeper._discover_cached(["default"], readers.homes, time.time(), readers, now_mono=100.0)
+            assert "parent" in active1["default"]
+            gen1 = readers._conn_gen[home]
+            key1 = sweeper._discover_cache[home][0]
+            assert key1[0] == gen1
+
+            # Simulate closing/reopening persistent handle (even if data_version and id(conn) collide).
+            readers.close()
+            assert readers._conn_gen == {}
+            other_lead = idle_leads(settlement, count=1)[0]
+            active2 = sweeper._discover_cached(["default"], readers.homes, time.time(), readers, now_mono=101.0)
+            gen2 = readers._conn_gen[home]
+            assert gen2 > gen1
+            assert other_lead in active2["default"]
+
+        # Hold-off temporary ts.WakeReaders() must bypass _discover_cached completely.
+        sweeper._discover_cache.clear()
+        with contextlib.closing(ts.WakeReaders()) as temp_readers:
+            active_temp = sweeper._discover_cached(["default"], temp_readers.homes, time.time(), temp_readers, now_mono=102.0)
+            assert "parent" in active_temp["default"]
+            assert sweeper._discover_cache == {}
+    finally:
+        sweeper._drop_persistent_readers()
+
+
+def test_persistent_readers_recover_after_state_db_os_replace(home, owner, settlement, monkeypatch):
+    """P1-2: os.replace(state.db) invalidates pinned _identities on next sweep so discovery and delivery keep working."""
+    import os
+    import shutil
+
+    sweeper = wake.Sweeper(lambda: [home])
+    sweeper._keep_readers = True
+    try:
+        # Warm persistent readers on the initial state.db inode.
+        assert sweeper.sweep() == 0
+        old_readers = sweeper._persistent_readers
+        assert old_readers is not None
+        old_ino = old_readers._identities[home].st_ino
+
+        # Stage a settled child update into a copied DB file and atomically replace state.db.
+        row = claimed(settlement, "child")
+        complete(settlement, row)
+        replacement = home / "state.db.replacement"
+        shutil.copyfile(home / "state.db", replacement)
+        os.replace(replacement, home / "state.db")
+        new_ino = (home / "state.db").stat().st_ino
+        assert new_ino != old_ino
+
+        # Next sweep detects the replaced inode, drops stale _identities, and delivers cleanly!
+        assert sweeper.sweep() == 1
+        assert sweeper._persistent_readers is not old_readers
+        assert sweeper._persistent_readers is not None
+        assert sweeper._persistent_readers._identities[home].st_ino == new_ino
+    finally:
+        sweeper._drop_persistent_readers()

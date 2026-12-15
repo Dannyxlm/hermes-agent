@@ -754,3 +754,49 @@ def test_all_profile_refresh_does_not_block_a_single_profile(monkeypatch):
         finally:
             release.set()
         assert json.loads(desktop.result(10).body)['profile'] == 'all'
+
+
+def test_cache_put_allows_db_swap_with_lower_revision_and_ignores_expired_entries(monkeypatch):
+    """Group B P2: _snapshot_is_strictly_older checks db_identity, and put() evicts expired entries first."""
+    from hermes_cli.web_routers import profile_sessions_cache as psc
+
+    cache = psc._ResponseBytesCache()
+    now = [1000.0]
+    monkeypatch.setattr(psc.time, "time", lambda: now[0])
+
+    def _snap(db_id, list_rev, rev=(0, 1)):
+        pv = psc._ProfileVersion(
+            name="default",
+            home="/h",
+            resolved_home="/h",
+            db_identity=db_id,
+            revision=rev,
+            storage="ok",
+            subagents=None,
+            list_revision=list_rev,
+        )
+        return psc.ListingSnapshot((("profile", "default"),), (pv,), None, ())
+
+    def _wire(body: bytes, built_at: float, stale_until: float, seq: int):
+        return psc._WireResponse(body, 200, (), built_at, built_at + 5.0, stale_until, built_at, build_seq=seq)
+
+    # 1. DB swap (different db_identity) with a LOWER sessions_list_revision MUST be stored!
+    snap_old_db = _snap((1, 100), list_rev=10)
+    snap_swapped_db = _snap((1, 200), list_rev=1)
+    assert psc._snapshot_is_strictly_older(snap_swapped_db, snap_old_db) is False
+    cache.put(snap_old_db, _wire(b"old-db", 1000.0, 1030.0, 1))
+    now[0] = 1001.0
+    cache.put(snap_swapped_db, _wire(b"new-db", 1001.0, 1031.0, 2))
+    resp, _stale = cache.get(snap_swapped_db)
+    assert resp is not None and resp.body == b"new-db"
+
+    # 2. An expired entry with a higher revision must NOT block put() of a valid entry.
+    snap_higher = _snap((1, 300), list_rev=50, rev=(0, 5))
+    snap_lower = _snap((1, 300), list_rev=2, rev=(0, 1))
+    assert psc._snapshot_is_strictly_older(snap_lower, snap_higher) is True
+    cache.put(snap_higher, _wire(b"expired-high", 1000.0, 1020.0, 3))
+    now[0] = 1050.0  # snap_higher is now expired!
+    cache.put(snap_lower, _wire(b"fresh-low", 1050.0, 1080.0, 4))
+    assert snap_higher not in cache.entries
+    resp2, _stale2 = cache.get(snap_lower)
+    assert resp2 is not None and resp2.body == b"fresh-low"

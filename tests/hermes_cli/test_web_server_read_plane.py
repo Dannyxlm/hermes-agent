@@ -164,6 +164,9 @@ def test_read_plane_health_allowlist_method_and_host_gates(tmp_path, monkeypatch
             "/api/config",
             "/api/files/read",
             "/api/sessions",
+            "/api/cron/jobs",
+            "/api/cron/jobs/job-rp-1",
+            "/api/cron/jobs/job-rp-1/runs",
             "/api/cron/delivery-targets",
             "/openapi.json",
             "/docs",
@@ -235,17 +238,9 @@ def test_read_plane_zero_write_on_chmod_0444_db_and_0555_dir(tmp_path, monkeypat
             assert r_msgs.status_code == 200, r_msgs.text
             assert len(r_msgs.json()["messages"]) == 2
 
-            r_jobs = client.get("/api/cron/jobs", headers=headers)
-            assert r_jobs.status_code == 200, r_jobs.text
-            assert any(j["id"] == "job-rp-1" for j in r_jobs.json())
-
-            r_job = client.get("/api/cron/jobs/job-rp-1", headers=headers)
-            assert r_job.status_code == 200, r_job.text
-            assert r_job.json()["id"] == "job-rp-1"
-
-            r_runs = client.get("/api/cron/jobs/job-rp-1/runs", headers=headers)
-            assert r_runs.status_code == 200, r_runs.text
-            assert "runs" in r_runs.json()
+            # P0-1: cron read routes are NOT mounted on :9121 (handled on :9120 where WAL -shm works).
+            for cron_path in ("/api/cron/jobs", "/api/cron/jobs/job-rp-1", "/api/cron/jobs/job-rp-1/runs"):
+                assert client.get(cron_path, headers=headers).status_code == 404
 
             r_skills = client.get("/api/skills", headers=headers)
             assert r_skills.status_code == 200, r_skills.text
@@ -273,10 +268,10 @@ def test_read_plane_refuses_writable_session_db_and_drift_reconcile(tmp_path, mo
     db_path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 100)
     monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
 
-    # Writable open must be refused with 405
+    # P1-1: writable open in read-plane mode returns 503 so nginx transparently fails over to :9120.
     with pytest.raises(HTTPException) as exc_write:
         _open_session_db_at_path(db_path, read_only=False)
-    assert exc_write.value.status_code == 405
+    assert exc_write.value.status_code == 503
 
     # DeclarativeDrift must NOT call open_store_admin(...).reconcile_drift_for_browse()
     admin_called = []
@@ -482,3 +477,103 @@ def test_cli_read_plane_parser():
     args_custom = parser.parse_args(["read-plane", "--host", "127.0.0.1", "--port", "9199"])
     assert args_custom.host == "127.0.0.1"
     assert args_custom.port == 9199
+
+
+def test_read_plane_maps_closed_wal_readonly_db_to_503_for_failover(tmp_path, monkeypatch):
+    """P1-1: cleanly closed WAL state.db/projects.db on read-only FS must return 503 (never 200 errors or 500)."""
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    # Keep state.db and projects.db in WAL mode and close cleanly (removing -wal/-shm files).
+    for db_file in (root / "state.db", root / "projects.db"):
+        with sqlite3.connect(db_file) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{db_file}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "rp-wal-ro-token")
+
+    locked_files = [root / "state.db", root / "projects.db"]
+    try:
+        for f in locked_files:
+            os.chmod(f, 0o444)
+        os.chmod(root, 0o555)
+
+        app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+        headers = {"Host": "127.0.0.1", "X-Hermes-Session-Token": "rp-wal-ro-token"}
+        with TestClient(app, raise_server_exceptions=False) as client:
+            for endpoint in (
+                "/api/profiles/sessions",
+                "/api/profiles/sessions/sidebar",
+                "/api/profiles/projects/tree",
+                "/api/sessions/sess-rp-1/messages",
+            ):
+                resp = client.get(endpoint, headers=headers)
+                assert resp.status_code == 503, f"expected 503 for closed WAL on {endpoint}, got {resp.status_code}: {resp.text}"
+    finally:
+        os.chmod(root, 0o755)
+        for f in locked_files:
+            os.chmod(f, 0o644)
+
+
+def test_read_plane_delegates_expired_cookie_refresh_to_primary_with_503(tmp_path, monkeypatch):
+    """P1-3: expired access token + refresh cookie returns 503 on read plane without calling refresh_session_coalesced."""
+    from hermes_cli.dashboard_auth import middleware as auth_mw
+
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    (root / "config.yaml").write_text(
+        "webapp:\n  enabled: true\n  host: 127.0.0.1\n  port: 9120\n  public_url: https://ava.example.test\n",
+        encoding="utf-8",
+    )
+    token_a = secrets.token_urlsafe(32)
+    token_file = root / TOKEN_PATH
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text(token_a + "\n", encoding="utf-8")
+    os.chmod(token_file, 0o600)
+
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.delenv("HERMES_DASHBOARD_SESSION_TOKEN", raising=False)
+    _reset_for_tests()
+    clear_providers()
+    register_provider(_StubProvider({"valid-at": "alice"}))
+
+    refresh_calls = []
+    monkeypatch.setattr(
+        auth_mw,
+        "refresh_session_coalesced",
+        lambda *a, **kw: (refresh_calls.append((a, kw)), (_ for _ in ()).throw(AssertionError("must not refresh on read plane")))[1],
+    )
+    try:
+        app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+
+        class _DummyReq:
+            def __init__(self, state):
+                self.app = type("App", (), {"state": state})()
+
+        gw = cookie_gateway(_DummyReq(app.state))
+        at_cookie = gateway_cookie_name("hermes_session_at", gw)
+        rt_cookie = gateway_cookie_name("hermes_session_rt", gw)
+        si_cookie = gateway_cookie_name("hermes_webapp_signin", gw)
+        host_hdr = {"Host": "127.0.0.1"}
+
+        with TestClient(app) as client:
+            # 1. Expired AT + valid RT -> 503 immediately, zero calls to refresh_session_coalesced, cookies preserved.
+            client.cookies.set(at_cookie, "expired-at")
+            client.cookies.set(rt_cookie, "refresh-token-1")
+            client.cookies.set(si_cookie, binding(token_a))
+            r1 = client.get("/api/profiles/sessions", headers=host_hdr)
+            assert r1.status_code == 503
+            assert r1.json() == {"detail": "Read plane delegates token refresh to primary gateway"}
+            assert refresh_calls == []
+            assert "set-cookie" not in {k.lower() for k in r1.headers}
+
+            # 2. Absent AT + present RT (browser evicted AT on Max-Age) -> 503 immediately too.
+            client.cookies.delete(at_cookie)
+            r2 = client.get("/api/profiles/sessions", headers=host_hdr)
+            assert r2.status_code == 503
+            assert refresh_calls == []
+    finally:
+        clear_providers()
+        _reset_for_tests()

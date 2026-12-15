@@ -387,7 +387,10 @@ def _discover_repos_payload(
                         agg = _agg(root)
                         if entry.get("label"):
                             agg["label"] = entry["label"]
-        except Exception:
+        except Exception as exc:
+            from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
+            if is_read_plane_only() and is_read_plane_wal_readonly_error(exc):
+                raise
             logger.debug("failed to read discovered repo cache", exc_info=True)
     out = sorted(repos.values(), key=lambda r: r["last_active"], reverse=True)
     for r in out:
@@ -472,33 +475,42 @@ def _project_tree_inputs(
     # Parallel-warm the git cache so build_tree's resolver doesn't cold-probe each cwd in turn.
     git_probe.warm_roots(s["cwd"] for s in sessions if s.get("cwd"))
     from hermes_cli import projects_db as pdb
-    from hermes_cli.read_plane_mode import is_read_plane_only
+    from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
 
     read_only_projects = (not include_discovered) or is_read_plane_only()
     if include_discovered:
         policy = _repo_discovery_policy()
         policy_key = _repo_discovery_policy_key(policy)
     opener = pdb.connect_readonly_closing if read_only_projects else pdb.connect_closing
-    with opener() as conn:
-        if conn is None:
-            projects, active_id, discovered = [], None, []
-        else:
-            if include_discovered and not read_only_projects:
-                pdb.reconcile_discovered_repos_policy(
-                    conn, policy_key, preserve_unversioned=_repo_discovery_policy_is_default(policy))
-            try:
-                projects = [p.to_dict() for p in pdb.list_projects(conn)]
-                active_id = pdb.get_active_id(conn)
-            except Exception as exc:
-                if _is_missing_projects_table(exc):
-                    projects, active_id = [], None
-                else:
-                    raise
-            # backfill stays off the hot tree path — grouping uses the live resolver.
-            discovered = []
-            if include_discovered:
-                discovered = _discover_repos_payload(
-                    None, conn=conn, backfill=False, include_cached=policy["enabled"], persistence=persistence)
+    try:
+        with opener() as conn:
+            if conn is None:
+                projects, active_id, discovered = [], None, []
+            else:
+                if include_discovered and not read_only_projects:
+                    pdb.reconcile_discovered_repos_policy(
+                        conn, policy_key, preserve_unversioned=_repo_discovery_policy_is_default(policy))
+                try:
+                    projects = [p.to_dict() for p in pdb.list_projects(conn)]
+                    active_id = pdb.get_active_id(conn)
+                except Exception as exc:
+                    if _is_missing_projects_table(exc):
+                        projects, active_id = [], None
+                    else:
+                        raise
+                # backfill stays off the hot tree path — grouping uses the live resolver.
+                discovered = []
+                if include_discovered:
+                    discovered = _discover_repos_payload(
+                        None, conn=conn, backfill=False, include_cached=policy["enabled"], persistence=persistence)
+    except Exception as exc:
+        if is_read_plane_only() and is_read_plane_wal_readonly_error(exc):
+            from fastapi import HTTPException
+            raise HTTPException(
+                status_code=503,
+                detail="Read plane cannot read closed WAL projects store; delegating to primary gateway",
+            ) from exc
+        raise
     return sessions, projects, discovered, active_id
 
 

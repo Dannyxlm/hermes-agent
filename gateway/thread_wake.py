@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -489,13 +490,40 @@ def _cross_thread_reader(home: Path):
         conn.close()
 
 
+_persistent_conn_gen = itertools.count(1)
+
+
 class _PersistentWakeReaders(ts.WakeReaders):
     """WakeReaders subclass keeping persistent RO handles safe for cross-thread eviction."""
+
+    def __init__(self):
+        super().__init__()
+        self._conn_gen: dict[Path, int] = {}
+
+    def close(self):
+        self._conn_gen.clear()
+        super().close()
+
+    def identities_stale(self) -> bool:
+        """True when any pinned ``state.db`` disappeared or changed inode/device (e.g. ``os.replace``)."""
+        for home, identity in self._identities.items():
+            try:
+                current = (home / "state.db").stat()
+            except OSError:
+                return True
+            if not os.path.samestat(identity, current):
+                return True
+        return False
 
     @contextlib.contextmanager
     def read(self, home: Path):
         if home in self._stores or ts.reader is not _UNMODIFIED_TS_READER:
+            prev = self._stores.get(home)
             with super().read(home) as conn:
+                if conn is None:
+                    self._conn_gen.pop(home, None)
+                elif conn is not prev or home not in self._conn_gen:
+                    self._conn_gen[home] = next(_persistent_conn_gen)
                 yield conn
             return
         path = home / "state.db"
@@ -514,6 +542,7 @@ class _PersistentWakeReaders(ts.WakeReaders):
                 self.close()
                 raise sqlite3.OperationalError("thread store replaced during open")
             self._stores[home] = conn
+            self._conn_gen[home] = next(_persistent_conn_gen)
         try:
             yield conn
         except sqlite3.Error:
@@ -534,7 +563,7 @@ class Sweeper:
         self._rechecks: dict[tuple, tuple[float, float, float | None]] = {}
         self._keep_readers = False
         self._readers_lock = threading.RLock()
-        self._persistent_readers: ts.WakeReaders | None = None
+        self._persistent_readers: _PersistentWakeReaders | None = None
         self._holdoff_until: dict[str, float] = {}
         self._discover_cache: dict[Path, tuple[tuple, float, dict[str, set[str]]]] = {}
 
@@ -578,6 +607,7 @@ class Sweeper:
             readers = self._persistent_readers
             if readers is not None and (
                 readers.homes != current_homes
+                or readers.identities_stale()
                 or any(
                     self._holdoff_until.get(os.path.realpath(home / "state.db"), 0.0) > now_mono
                     for home in readers.homes.values()
@@ -608,7 +638,7 @@ class Sweeper:
                     self._register_persistent_evictors(readers)
 
     def _discover_cached(self, profiles, homes, now_wall: float, readers: ts.WakeReaders, *, now_mono: float):
-        if not self._keep_readers:
+        if not self._keep_readers or not isinstance(readers, _PersistentWakeReaders):
             return _discover(profiles, homes, now_wall, readers.read)
         profiles_key = tuple(sorted(profiles))
         found = {profile: set() for profile in profiles_key}
@@ -628,7 +658,12 @@ class Sweeper:
                     dv = conn.execute("PRAGMA data_version").fetchone()[0]
                 except sqlite3.Error:
                     dv = None
-                cache_key = (id(conn), ino_key, dv, profiles_key) if (ino_key is not None and dv is not None) else None
+                conn_gen = readers._conn_gen.get(home)
+                cache_key = (
+                    (conn_gen, ino_key, dv, profiles_key)
+                    if (conn_gen is not None and ino_key is not None and dv is not None)
+                    else None
+                )
                 cached = self._discover_cache.get(home) if cache_key is not None else None
                 if cached is not None and cached[0] == cache_key and now_mono - cached[1] < self._DISCOVER_CACHE_TTL_S:
                     per_profile = cached[2]

@@ -739,17 +739,19 @@ def _roster_host(*, fresh: bool = False):
                 if cached is not None and cached[0] == _ROSTER_HOST_EPOCH and (time.monotonic() - cached[1]) < _ROSTER_HOST_TTL_S:
                     return cached[2]
             continue
+        succeeded = False
+        result = None
         try:
             result = _probe_roster_host_uncached()
+            succeeded = True
         finally:
             with _ROSTER_HOST_LOCK:
+                if succeeded and epoch == _ROSTER_HOST_EPOCH:
+                    if len(_ROSTER_HOST_CACHE) >= 32:
+                        _ROSTER_HOST_CACHE.clear()
+                    _ROSTER_HOST_CACHE[cache_key] = (epoch, time.monotonic(), result)
                 _ROSTER_HOST_FLIGHTS.pop(flight_key, None)
                 waiter.set()
-        with _ROSTER_HOST_LOCK:
-            if epoch == _ROSTER_HOST_EPOCH:
-                if len(_ROSTER_HOST_CACHE) >= 32:
-                    _ROSTER_HOST_CACHE.clear()
-                _ROSTER_HOST_CACHE[cache_key] = (epoch, time.monotonic(), result)
         return result
 
 

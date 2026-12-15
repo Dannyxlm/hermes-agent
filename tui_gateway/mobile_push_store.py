@@ -860,12 +860,19 @@ class PushStore(ActivityPushStore, WidgetPushStore):
     def maintain(self, *, running=()):
         now = self.clock()
         with self.transaction() as db:
+            before = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM outbox WHERE state='pending'"
+            ).fetchone()
             self._maintain_activity_cleanup(db, now, running)
+            after = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM outbox WHERE state='pending'"
+            ).fetchone()
+        produced = bool(after[0] > before[0] or after[1] > before[1])
         with self._lock:
-            if self._retained_at is not None and 0 <= now - self._retained_at < 600:
-                return
-            self._retain(now)
-            self._retained_at = now
+            if self._retained_at is None or not (0 <= now - self._retained_at < 600):
+                self._retain(now)
+                self._retained_at = now
+        return produced
 
     def _retain(self, now):
         with self.transaction() as db:

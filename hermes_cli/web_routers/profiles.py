@@ -39,7 +39,7 @@ from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.profiles import ProfileIdentitySettlementPending
 from hermes_cli.profile_export.server import Download, save_archive
 from hermes_cli.web_server_gateway import _strip_session_list_rows, invalidate_roster_host_cache
-from hermes_cli.read_plane_mode import is_read_plane_only
+from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
 from hermes_cli.web_routers.profile_sessions_cache import (
     db_file_identity, invalidate_profile_cache, invalidate_projects_tree_cache, listing_db_version,
     listing_state_revision, profile_revision, ListingSnapshot, profile_sessions_response_cache)
@@ -543,6 +543,13 @@ def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
         store = _open_session_db_at_path(db_path, read_only=True)
         return fn(store)
     except Exception as exc:
+        if is_read_plane_only() and is_read_plane_wal_readonly_error(exc):
+            if isinstance(exc, HTTPException) and exc.status_code == 503:
+                raise
+            raise HTTPException(
+                status_code=503,
+                detail="Read plane cannot read closed WAL store; delegating to primary gateway",
+            ) from exc
         _warn_profile_read_error(name, exc)
         if errors is not None:
             errors.append({"profile": name, "error": str(exc)})
@@ -1384,6 +1391,13 @@ def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Opti
             try:
                 tree = build(None)
             except Exception as exc:  # health: allow BLE001 -- surface per-owner errors and log once via the shared reader
+                if is_read_plane_only() and is_read_plane_wal_readonly_error(exc):
+                    if isinstance(exc, HTTPException) and exc.status_code == 503:
+                        raise
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Read plane cannot read closed WAL store; delegating to primary gateway",
+                    ) from exc
                 _warn_profile_read_error(name, exc)
                 local_errors.append({"profile": name, "error": str(exc)})
                 tree = None

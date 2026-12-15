@@ -471,7 +471,7 @@ _NON_CONTINUATION_CHILD_FILTER_SQL = _non_continuation_child_sql("{alias}")
 def end_session(holder: StoreHolder, session_id: str, end_reason: str) -> None:
     """Mark a session ended; the first end_reason wins (a compression split must keep
     ``'compression'`` even if a stale end_session() lands later); reopen_session() to re-end."""
-    pending_ts = _cancel_and_drain_coalesced_activity(holder, session_id)
+    pending_ts = _cancel_and_drain_coalesced_activity(holder, session_id, prune=True)
 
     def _finish(conn):
         if pending_ts is not None:
@@ -660,6 +660,7 @@ class _ActivityCoalesceEntry:
     pending_payload: Optional[dict[str, Any]] = None
     timer: Optional[threading.Timer] = None
     flushing: bool = False
+    prune_after_flush: bool = False
 
 
 def _activity_coalesce_state(holder) -> tuple[threading.Condition, dict[str, _ActivityCoalesceEntry]]:
@@ -679,7 +680,22 @@ def _activity_coalesce_state(holder) -> tuple[threading.Condition, dict[str, _Ac
         return cond, entries
 
 
-def _cancel_coalesced_activity_nonblocking(holder, session_id: Optional[str]) -> Optional[float]:
+def _reset_coalesced_entry(state: _ActivityCoalesceEntry, *, prune: bool = False) -> Optional[float]:
+    if state.timer is not None:
+        state.timer.cancel()
+        state.timer = None
+    pending_ts = state.pending_ts
+    state.pending_ts = state.pending_payload = state.last_shape = None
+    state.generation += 1
+    state.last_flush_mono = -1e18
+    if prune:
+        state.prune_after_flush = True
+    return pending_ts
+
+
+def _cancel_coalesced_activity_nonblocking(
+    holder, session_id: Optional[str], *, prune: bool = False,
+) -> Optional[float]:
     """Cancel queued touch timer and invalidate generation without waiting (safe inside holder._lock)."""
     if not session_id:
         return None
@@ -688,21 +704,16 @@ def _cancel_coalesced_activity_nonblocking(holder, session_id: Optional[str]) ->
         state = entries.get(session_id)
         if state is None:
             return None
-        if state.timer is not None:
-            state.timer.cancel()
-            state.timer = None
-        pending_ts = state.pending_ts
-        state.pending_ts = None
-        state.pending_payload = None
-        state.generation += 1
-        state.last_shape = None
-        state.last_flush_mono = -1e18
+        pending_ts = _reset_coalesced_entry(state, prune=prune)
+        if prune and not state.flushing:
+            entries.pop(session_id, None)
         return pending_ts
 
 
-def _cancel_and_drain_coalesced_activity(holder, session_id: Optional[str]) -> Optional[float]:
-    """Cancel any queued touch timer and wait for an in-flight background flush to exit
-    before clearing/ending a session so a delayed touch can never re-stamp a finished turn."""
+def _cancel_and_drain_coalesced_activity(
+    holder, session_id: Optional[str], *, prune: bool = False,
+) -> Optional[float]:
+    """Cancel queued timer and wait for an in-flight flush before clearing/ending a session."""
     if not session_id:
         return None
     cond, entries = _activity_coalesce_state(holder)
@@ -710,21 +721,12 @@ def _cancel_and_drain_coalesced_activity(holder, session_id: Optional[str]) -> O
         state = entries.get(session_id)
         if state is None:
             return None
-        if state.timer is not None:
-            state.timer.cancel()
-            state.timer = None
-        pending_ts = state.pending_ts
-        state.pending_ts = None
-        state.pending_payload = None
-        state.generation += 1
-        state.last_shape = None
-        state.last_flush_mono = -1e18
+        pending_ts = _reset_coalesced_entry(state, prune=prune)
         deadline = time.monotonic() + 5.0
-        while state.flushing:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
+        while state.flushing and (remaining := deadline - time.monotonic()) > 0:
             cond.wait(timeout=remaining)
+        if prune and not state.flushing and entries.get(session_id) is state and state.pending_payload is None and state.timer is None:
+            entries.pop(session_id, None)
         return pending_ts
 
 
@@ -734,20 +736,11 @@ def _close_activity_coalescer(holder) -> None:
     with cond:
         holder._activity_coalesce_closed = True
         for state in entries.values():
-            if state.timer is not None:
-                state.timer.cancel()
-                state.timer = None
-            state.pending_ts = None
-            state.pending_payload = None
-            state.generation += 1
-            state.last_shape = None
-            state.last_flush_mono = -1e18
+            _reset_coalesced_entry(state, prune=True)
         deadline = time.monotonic() + 5.0
-        while any(s.flushing for s in entries.values()):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
+        while any(s.flushing for s in entries.values()) and (remaining := deadline - time.monotonic()) > 0:
             cond.wait(timeout=remaining)
+        entries.clear()
 
 
 def _flush_coalesced_touch(holder_ref: "weakref.ref[StoreHolder]", session_id: str, expected_gen: int) -> None:
@@ -791,6 +784,8 @@ def _flush_coalesced_touch(holder_ref: "weakref.ref[StoreHolder]", session_id: s
             if state.generation == expected_gen and not getattr(holder, "_activity_coalesce_closed", False):
                 state.last_flush_mono = time.monotonic()
                 state.last_shape = shape
+            if state.prune_after_flush and entries.get(session_id) is state and state.pending_payload is None and state.timer is None:
+                entries.pop(session_id, None)
             cond.notify_all()
 
 
@@ -851,6 +846,7 @@ def touch_session_activity(
 
     with cond:
         state = entries.setdefault(session_id, _ActivityCoalesceEntry())
+        state.prune_after_flush = False
         within_window = (
             state.last_shape == shape
             and (now_mono - state.last_flush_mono) < _ACTIVITY_COALESCE_INTERVAL_S
@@ -895,7 +891,7 @@ def touch_session_activity(
         patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
     )
     with cond:
-        if state.generation == write_gen:
+        if state.generation == write_gen and entries.get(session_id) is state:
             state.last_flush_mono = time.monotonic()
             state.last_shape = shape
 
@@ -907,7 +903,7 @@ def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
     from ...workers._lifecycle import worker_activity_clear
     from .activity_steps import read_step
 
-    pending_ts = _cancel_and_drain_coalesced_activity(holder, session_id)
+    pending_ts = _cancel_and_drain_coalesced_activity(holder, session_id, prune=True)
     with holder._read_ctx() as conn:
         row = conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
         if row is None:
@@ -2126,7 +2122,7 @@ def discard_unadmitted_session(holder: StoreHolder, session_id: str, *, media_ro
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return (session_id,) if cur.rowcount > 0 else ()
-    _cancel_and_drain_coalesced_activity(holder, session_id)
+    _cancel_and_drain_coalesced_activity(holder, session_id, prune=True)
     result = holder._execute_write(_do)
     if result is None:
         return delete_session(holder, session_id, media_root=media_root)

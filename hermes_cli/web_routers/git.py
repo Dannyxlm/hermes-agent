@@ -62,41 +62,84 @@ _GIT_STATUS_CACHE_TTL_S = 3.0
 _GIT_STATUS_CACHE_MAX = 128
 _git_status_cache_lock = threading.Lock()
 _git_status_cache: OrderedDict[tuple, tuple[float, tuple[int, int], Any]] = OrderedDict()
-_git_status_epoch: dict[tuple, int] = {}
-_git_status_home_epoch: dict[str, int] = {}
+_git_status_global_epoch = 0
+_git_status_common_epoch: dict[str, int] = {}
 
 
-def _effective_git_home() -> str:
-    from hermes_cli.config import get_hermes_home
-    home = get_hermes_home()
+def _resolve_git_common_dir(path: str) -> str:
+    """Resolve the canonical git common-dir for *path* without spawning git (fallback: resolved path).
+
+    Subdirectories and linked worktrees of the same repository share one common-dir so mutating
+    routes invalidate every view of that repo across subdirectories and profiles.
+    """
     try:
-        return str(home.resolve())
-    except OSError:
-        return str(home)
+        resolved = Path(path).resolve()
+    except (OSError, ValueError):
+        return path
+    start = resolved.parent if resolved.is_file() else resolved
+    for candidate in (start, *start.parents):
+        dot_git = candidate / ".git"
+        try:
+            if dot_git.is_dir():
+                return str(dot_git.resolve())
+            if dot_git.is_file():
+                first = dot_git.read_text(encoding="utf-8-sig").splitlines()
+                if not first or not first[0].startswith("gitdir:"):
+                    break
+                raw_dir = first[0][len("gitdir:"):].strip()
+                if not raw_dir:
+                    break
+                git_dir = Path(raw_dir) if Path(raw_dir).is_absolute() else (candidate / raw_dir)
+                git_dir = git_dir.resolve()
+                commondir_file = git_dir / "commondir"
+                if commondir_file.is_file():
+                    cd_raw = commondir_file.read_text(encoding="utf-8-sig").strip()
+                    if cd_raw:
+                        cd_path = Path(cd_raw) if Path(cd_raw).is_absolute() else (git_dir / cd_raw)
+                        return str(cd_path.resolve())
+                return str(git_dir)
+        except (OSError, UnicodeDecodeError, ValueError):
+            break
+    return str(resolved)
 
 
 def _git_status_cache_key(root: str) -> tuple:
-    return (root, _effective_git_home(), id(_web_git.repo_status))
+    # Keyed by requested path + canonical repo common-dir (no profile home) so cross-profile
+    # mutations and subdirectory queries share invalidation while linked worktrees stay distinct.
+    return (root, _resolve_git_common_dir(root), id(_web_git.repo_status))
+
+
+def _current_git_status_epoch_locked(common_dir: str) -> tuple[int, int]:
+    return (_git_status_global_epoch, _git_status_common_epoch.get(common_dir, 0))
 
 
 def invalidate_git_status_cache(path: Optional[str] = None, *, all_roots: bool = False) -> None:
-    """Invalidate cached display git status for *path* (or all paths in this home)."""
-    home = _effective_git_home()
+    """Invalidate cached display git status for *path*'s repo common-dir (or all repos)."""
+    global _git_status_global_epoch
     target_root: Optional[str] = None
+    target_common: Optional[str] = None
     if path is not None and not all_roots:
         try:
             target_root = _git_path(path)
         except Exception:
-            target_root = path
+            try:
+                target_root = str(Path(path).resolve())
+            except (OSError, ValueError):
+                target_root = path
+        target_common = _resolve_git_common_dir(target_root)
     with _git_status_cache_lock:
+        if all_roots or target_common is None:
+            _git_status_cache.clear()
+            _git_status_global_epoch += 1
+            _git_status_common_epoch.clear()
+            return
         for key in list(_git_status_cache):
-            if key[1] == home and (all_roots or target_root is None or key[0] == target_root):
+            if key[1] == target_common or key[0] == target_root:
                 _git_status_cache.pop(key, None)
-        if all_roots or target_root is None:
-            _git_status_home_epoch[home] = _git_status_home_epoch.get(home, 0) + 1
-        for key in set(list(_git_status_epoch) + ([(target_root, home, id(_web_git.repo_status))] if target_root else [])):
-            if key[1] == home and (all_roots or target_root is None or key[0] == target_root):
-                _git_status_epoch[key] = _git_status_epoch.get(key, 0) + 1
+        if len(_git_status_common_epoch) >= 512 and target_common not in _git_status_common_epoch:
+            _git_status_global_epoch += 1
+            _git_status_common_epoch.clear()
+        _git_status_common_epoch[target_common] = _git_status_common_epoch.get(target_common, 0) + 1
 
 
 async def _git_status_probe(path, key, flight, cache_key, after=None):
@@ -109,7 +152,7 @@ async def _git_status_probe(path, key, flight, cache_key, after=None):
         # queued may share it. Mark the boundary in the worker before any read.
         started = flight["started"] = threading.Event()
         with _git_status_cache_lock:
-            epoch_at_start = (_git_status_home_epoch.get(cache_key[1], 0), _git_status_epoch.get(cache_key, 0))
+            epoch_at_start = _current_git_status_epoch_locked(cache_key[1])
 
         def read():
             started.set()
@@ -118,7 +161,7 @@ async def _git_status_probe(path, key, flight, cache_key, after=None):
         payload = await _git_op(read)
         if _GIT_STATUS_CACHE_TTL_S > 0:
             with _git_status_cache_lock:
-                cur_epoch = (_git_status_home_epoch.get(cache_key[1], 0), _git_status_epoch.get(cache_key, 0))
+                cur_epoch = _current_git_status_epoch_locked(cache_key[1])
                 if cur_epoch == epoch_at_start:
                     _git_status_cache[cache_key] = (
                         time.monotonic(),
@@ -145,14 +188,14 @@ def _git_status_task(path, key, flight, cache_key, after=None):
 
 
 @router.get("/api/git/status")
-async def git_status_route(path: str):
+async def git_status_route(path: str, fresh: bool = False):
     root = _git_path(path)  # _fs_path already resolves each caller's path.
     cache_key = _git_status_cache_key(root)
-    if _GIT_STATUS_CACHE_TTL_S > 0:
+    if not fresh and _GIT_STATUS_CACHE_TTL_S > 0:
         now = time.monotonic()
         with _git_status_cache_lock:
             cached = _git_status_cache.get(cache_key)
-            current_epoch = (_git_status_home_epoch.get(cache_key[1], 0), _git_status_epoch.get(cache_key, 0))
+            current_epoch = _current_git_status_epoch_locked(cache_key[1])
             if cached is not None and cached[1] == current_epoch and (now - cached[0]) < _GIT_STATUS_CACHE_TTL_S:
                 _git_status_cache.move_to_end(cache_key)
                 return copy.deepcopy(cached[2])

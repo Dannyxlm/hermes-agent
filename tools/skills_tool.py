@@ -353,18 +353,21 @@ def _skill_catalog(
     fast_meta = (tuple((tier, str(scan_dir)) for tier, scan_dir in roots), frozenset(disabled), platform)
     now = time.monotonic()
     cached = _SKILLS_CACHE.get(cache_key)
+    validated_at = cached[4] if (cached is not None and len(cached) >= 5) else (cached[1] if cached is not None else 0.0)
     if (
         not force_refresh
         and cached is not None
         and len(cached) >= 4
         and cached[3] == fast_meta
-        and (now - cached[1]) < min(_SKILLS_REVALIDATE_MIN_S, _SKILLS_CACHE_TTL_SECONDS)
+        and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS
+        and (now - validated_at) < min(_SKILLS_REVALIDATE_MIN_S, _SKILLS_CACHE_TTL_SECONDS)
     ):
         return [dict(s) for s in cached[2]]
     signature = _skills_scan_signature([d for _t, d in roots], disabled)
     if not force_refresh and cached is not None and cached[0] == signature and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS:
-        # Refresh the revalidation timestamp so unchanged roots skip the depth-6 walk again.
-        _SKILLS_CACHE[cache_key] = (signature, now, cached[2], fast_meta)
+        # Preserve original scan time (cached[1]) so the 30s TTL still expires for in-place SKILL.md edits;
+        # advance only validated_at so unchanged roots skip the depth-6 walk for the revalidation window.
+        _SKILLS_CACHE[cache_key] = (signature, cached[1], cached[2], fast_meta, now)
         # Shallow copies: callers mutate the returned dicts (web_server annotates
         # s["enabled"]/s["usage"]); handing out cached objects would poison the cache.
         return [dict(s) for s in cached[2]]
@@ -379,7 +382,7 @@ def _skill_catalog(
         root_sig = root_sigs[idx] if (root_sigs is not None and tier != TIER_PROJECT) else None
         root_key = ("_root", tier, str(scan_dir)) if root_sig is not None else None
         cached_root = _SKILLS_CACHE.get(root_key) if root_key is not None else None
-        if cached_root is not None and cached_root[0] == root_sig and (now - cached_root[1]) < _SKILLS_CACHE_TTL_SECONDS:
+        if not force_refresh and cached_root is not None and cached_root[0] == root_sig and (now - cached_root[1]) < _SKILLS_CACHE_TTL_SECONDS:
             rows = cached_root[2]
         else:
             rows = []
@@ -420,7 +423,7 @@ def _skill_catalog(
               if (s.pop("visible") or include_hidden) and not is_disabled_entry(s, disabled)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
-    _SKILLS_CACHE[cache_key] = (signature, now, skills, fast_meta)
+    _SKILLS_CACHE[cache_key] = (signature, now, skills, fast_meta, now)
     return [dict(s) for s in skills]
 
 
