@@ -147,6 +147,8 @@ interface RailButtonProps {
 /** One global nav destination. The same row tree paints at every width (HADESK-326): the icon pill
  *  and its label interpolate from CSS custom properties, so crossing a threshold never remounts or
  *  recentres the glyph. The row's tooltip stays mounted but dormant above p = 0. */
+const RAIL_HOVER_PRELOAD_DELAY_MS = 150
+
 function RailButton({
   active,
   alert,
@@ -161,9 +163,28 @@ function RailButton({
   spot
 }: RailButtonProps) {
   const { t } = useI18n()
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearHoverPreload = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      clearTimeout(hoverTimerRef.current)
+      hoverTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => clearHoverPreload, [clearHoverPreload])
+
+  const scheduleHoverPreload = useCallback(() => {
+    clearHoverPreload()
+    hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null
+      preloadRailPage(area)
+    }, RAIL_HOVER_PRELOAD_DELAY_MS)
+  }, [area, clearHoverPreload])
+
   const description = unreadCount > 0 ? t.inbox.unreadCount(unreadCount) : alert
   const tipLabel = description ? `${label} · ${description}` : label
   const handleClick = () => {
+    clearHoverPreload()
     if (metric) {
       recordIaAction(metric)
     }
@@ -192,8 +213,12 @@ function RailButton({
       data-nav-spot={spot === null ? undefined : (spot ?? area)}
       onClick={handleClick}
       onContextMenu={event => event.preventDefault()}
-      onFocus={() => preloadRailPage(area)}
-      onPointerEnter={() => preloadRailPage(area)}
+      onFocus={() => {
+        clearHoverPreload()
+        preloadRailPage(area)
+      }}
+      onPointerEnter={scheduleHoverPreload}
+      onPointerLeave={clearHoverPreload}
       type="button"
     >
       <span aria-hidden className="portal-nav-row-icon">

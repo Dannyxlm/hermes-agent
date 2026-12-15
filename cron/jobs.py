@@ -1426,8 +1426,12 @@ from cron.launches import remember_jobs
 @remember_jobs
 def load_jobs() -> list[dict[str, Any]]:
     """Load all jobs from storage."""
+    from hermes_cli.read_plane_mode import is_read_plane_only
+
+    read_plane = is_read_plane_only()
     jobs_file = _current_cron_store().jobs_file
-    ensure_dirs()
+    if not read_plane:
+        ensure_dirs()
     # Stamp BEFORE reading (fail-safe, see _record_load_stamp): a racing write then forces the
     # merge.
     pre_read_stamp = _jobs_file_stamp(jobs_file)
@@ -1495,7 +1499,7 @@ def load_jobs() -> list[dict[str, Any]]:
                 rep["completed"] = 0
             repair = repair or "invalid repeat.completed normalized"
     # Persist even an empty result, or an all-junk store repeats the repair on every tick.
-    if repair:
+    if repair and not read_plane:
         if not getattr(_jobs_lock_state, "depth", 0):
             # An unlocked snapshot may predate a locked writer's update to a job it already holds
             # (the shrink-merge only restores missing ids), so re-read and repair under the lock.
@@ -3263,11 +3267,6 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     manual_run = job.get("manual_run_at") == next_run
     from cron.occurrences import completed_occurrence, scheduled_instant
 
-    if not manual_run and completed_occurrence(job, next_run):
-        new_next = d.recompute_next() if recurring else None
-        if new_next:
-            scan.persist(job["id"], next_run_at=new_next)
-        return False
     # The offset-repair path exists to rescue jobs that FOLLOW the profile zone across a zone
     # change. A pinned job's instant legitimately carries its own offset, so repair can only
     # misfire on it — skip it entirely.
@@ -3275,6 +3274,12 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
         return False
     d.next_run_dt = _rearm_stale_error_recurring(d)
     if _instant_after(d.next_run_dt, now):
+        return False
+    effective_next_run = d.job.get("next_run_at") or next_run
+    if not manual_run and completed_occurrence(job, effective_next_run):
+        new_next = d.recompute_next() if recurring else None
+        if new_next:
+            scan.persist(job["id"], next_run_at=new_next)
         return False
 
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.

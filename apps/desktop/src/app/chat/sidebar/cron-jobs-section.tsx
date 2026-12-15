@@ -43,6 +43,9 @@ const PEEK_BACKSTOP_INTERVAL_MS = 60_000
 // steps on demand (mirrors the messaging sections in the sidebar).
 const INITIAL_VISIBLE_JOBS = 3
 const LOAD_MORE_STEP = 10
+const CRON_IDLE_TICK_MS = 15_000
+const CRON_IMMINENT_TICK_MS = 1_000
+const CRON_IMMINENT_WINDOW_MS = 60_000
 
 function nextRunMs(job: CronJob): null | number {
   if (!job.next_run_at) {
@@ -141,18 +144,6 @@ export function SidebarCronJobsSection({
 
   const visible = usePaneVisible()
 
-  // One clock for the whole section (rows are pure) so the countdowns tick
-  // without re-rendering the rest of the sidebar. Only runs while expanded and visible.
-  useEffect(() => {
-    if (!open || !visible) {
-      return
-    }
-
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
-
-    return () => window.clearInterval(id)
-  }, [open, visible])
-
   // Upcoming first (soonest next run), jobs with no next run sink to the bottom,
   // then alphabetical for stability.
   const sorted = useMemo(() => {
@@ -178,6 +169,29 @@ export function SidebarCronJobsSection({
 
   const cap = Math.min(visibleCount, max)
   const shown = sorted.slice(0, cap)
+
+  const hasImminentJob = shown.some(job => {
+    if (INACTIVE_STATES.has(jobState(job))) {
+      return false
+    }
+
+    const next = nextRunMs(job)
+
+    return next !== null && Math.abs(next - nowMs) < CRON_IMMINENT_WINDOW_MS
+  })
+
+  // One clock for the whole section (rows are pure): tick every 15s unless a visible
+  // active job is within 60s of running, where 1s cadence keeps seconds live.
+  useEffect(() => {
+    if (!open || !visible) {
+      return
+    }
+
+    const intervalMs = hasImminentJob ? CRON_IMMINENT_TICK_MS : CRON_IDLE_TICK_MS
+    const id = window.setInterval(() => setNowMs(Date.now()), intervalMs)
+
+    return () => window.clearInterval(id)
+  }, [hasImminentJob, open, visible])
   const hiddenCount = Math.min(sorted.length, max) - shown.length
 
   return (

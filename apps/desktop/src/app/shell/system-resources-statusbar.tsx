@@ -6,6 +6,7 @@ import { getLocalHardware } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { Activity } from '@/lib/icons'
 import { $localModelsEnabled } from '@/store/local-models-flag'
+import { $connection } from '@/store/session'
 import { $statusbarHiddenIds } from '@/store/statusbar-prefs'
 import type { LocalHardware } from '@/types/hermes'
 
@@ -48,14 +49,24 @@ function MeterRow({ label, percent, value }: { label: string; percent: number | 
   )
 }
 
-export function useSystemResourcesStatusbarItem(): StatusbarItem {
+function isActivelyViewedWindow(): boolean {
+  if (typeof document === 'undefined') {
+    return true
+  }
+
+  return !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())
+}
+
+export function useSystemResourcesStatusbarItem(): StatusbarItem | null {
   const { t } = useI18n()
   const copy = t.shell.statusbar.systemResources
+  const connection = useStore($connection)
+  const enabled = useStore($localModelsEnabled)
   const hiddenIds = useStore($statusbarHiddenIds)
-  // Behind the --local launch flag: without it the item is absent from the
-  // bar AND from the customize menu (no toggleLabel), and never polls.
-  const enabled = $localModelsEnabled.get()
-  const shown = enabled && !hiddenIds.includes('system-resources')
+  const isLocalConnection = connection?.mode === 'local'
+  // Behind the --local launch flag AND only on local gateway connections:
+  // remote gateways never poll local hardware, and absent/disabled runs zero timers.
+  const shown = isLocalConnection && enabled && !hiddenIds.includes('system-resources')
   const [hardware, setHardware] = useState<LocalHardware | null>(null)
 
   useEffect(() => {
@@ -68,10 +79,10 @@ export function useSystemResourcesStatusbarItem(): StatusbarItem {
     let timer: number | null = null
 
     const poll = async () => {
-      // Hidden window = nobody watching; resume on visibilitychange instead of
-      // burning a backend spawn per 5s tick in the background (#120262).
+      // Unfocused or hidden window = nobody watching; resume on focus/visibilitychange
+      // instead of burning a backend spawn per 5s tick in the background (#120262).
       // Restoring a window during the read must not start a second timer chain.
-      if (inFlight || (typeof document !== 'undefined' && document.hidden)) {
+      if (inFlight || !isActivelyViewedWindow()) {
         return
       }
 
@@ -95,8 +106,8 @@ export function useSystemResourcesStatusbarItem(): StatusbarItem {
       }
     }
 
-    const onVisibilityChange = () => {
-      if (typeof document !== 'undefined' && !document.hidden && !cancelled) {
+    const onActiveChange = () => {
+      if (!cancelled && isActivelyViewedWindow()) {
         if (timer !== null) {
           window.clearTimeout(timer)
           timer = null
@@ -107,7 +118,11 @@ export function useSystemResourcesStatusbarItem(): StatusbarItem {
     }
 
     if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange)
+      document.addEventListener('visibilitychange', onActiveChange)
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onActiveChange)
     }
 
     void poll()
@@ -116,7 +131,11 @@ export function useSystemResourcesStatusbarItem(): StatusbarItem {
       cancelled = true
 
       if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange)
+        document.removeEventListener('visibilitychange', onActiveChange)
+      }
+
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onActiveChange)
       }
 
       if (timer !== null) {
@@ -124,6 +143,10 @@ export function useSystemResourcesStatusbarItem(): StatusbarItem {
       }
     }
   }, [shown])
+
+  if (!isLocalConnection) {
+    return null
+  }
 
   const hasGpu = Boolean(hardware?.gpu_name)
 

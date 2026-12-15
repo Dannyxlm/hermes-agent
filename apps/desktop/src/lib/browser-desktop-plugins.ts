@@ -37,6 +37,7 @@ export function createBrowserDesktopPluginsBridge({
   previews
 }: BrowserDesktopPluginsOptions): DesktopPluginsBridge {
   let root: null | string = null
+  let rootInFlight: Promise<string> | null = null
 
   const get = <T>(route: string, path: string) =>
     api<T>({ path: `/api/desktop-plugins/${route}?${new URLSearchParams({ path })}` })
@@ -70,9 +71,28 @@ export function createBrowserDesktopPluginsBridge({
 
   return {
     desktopPluginsRoot: async () => {
-      root = (await api<{ root: string }>({ path: '/api/desktop-plugins/root' })).root
+      // Coalesce concurrent callers within one pass, but re-fetch on every poll pass:
+      // GET /api/desktop-plugins/root is where the server reconciles unified desktop halves.
+      // `root` stays cached between passes solely for synchronous `inside()` routing checks.
+      if (rootInFlight) {
+        return rootInFlight
+      }
 
-      return root
+      const pending = api<{ root: string }>({ path: '/api/desktop-plugins/root' })
+        .then(result => {
+          root = result.root
+
+          return root
+        })
+        .finally(() => {
+          if (rootInFlight === pending) {
+            rootInFlight = null
+          }
+        })
+
+      rootInFlight = pending
+
+      return pending
     },
     getPluginWsUrl: createBrowserPluginWsUrl({ api }),
     ...(previews

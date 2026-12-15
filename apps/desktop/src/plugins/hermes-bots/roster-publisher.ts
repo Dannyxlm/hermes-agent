@@ -17,8 +17,10 @@ type RosterSnapshot = Awaited<ReturnType<ReturnType<typeof rosterQueryOptions>['
  * socket opens, and publishes each new `profiles`/`sources` pair exactly as the pane does.
  * Returns the stop function.
  */
+export const BACKGROUND_ROSTER_POLL_MS = 60_000
+
 export function startRosterPublisher(): () => void {
-  const observer = new QueryObserver(queryClient, rosterQueryOptions(host.state.connectionId.get()))
+  const observer = new QueryObserver(queryClient, rosterQueryOptions(host.state.connectionId.get(), BACKGROUND_ROSTER_POLL_MS))
   let published: { profiles?: unknown; sources?: unknown } = {}
 
   const publish = (data: RosterSnapshot | undefined) => {
@@ -44,7 +46,7 @@ export function startRosterPublisher(): () => void {
   publish(observer.getCurrentResult().data)
 
   const stopConnection = host.state.connectionId.listen(connectionId =>
-    observer.setOptions(rosterQueryOptions(connectionId))
+    observer.setOptions(rosterQueryOptions(connectionId, BACKGROUND_ROSTER_POLL_MS))
   )
 
   const stopGateway = host.state.gateway.listen(state => {

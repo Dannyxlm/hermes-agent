@@ -147,14 +147,40 @@ describe('Webapp boot snapshot handoff', () => {
       expect(window.localStorage.getItem(DENSITY)).toBe('compact')
       expect(favorites.$favoriteModels.get()).toEqual(['host::A'])
 
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true)
       window.dispatchEvent(new Event('focus'))
       await tick()
 
       expect(api.getCalls()).toBe(2)
       expect(window.localStorage.getItem(DENSITY)).toBe('compact')
+
+      // Rapid focus bursts within the 10s focus cooldown do not hammer /api/ui-preferences.
+      window.dispatchEvent(new Event('focus'))
+      await tick(10)
+      expect(api.getCalls()).toBe(2)
+
+      // Unfocused tabs pause periodic polls.
+      vi.useFakeTimers()
+      vi.mocked(document.hasFocus).mockReturnValue(false)
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(api.getCalls()).toBe(2)
     } finally {
       stop()
     }
+  })
+
+  it('unblocks boot immediately when cached UI preferences already exist in localStorage', async () => {
+    vi.resetModules()
+    seedWebappSession('webapp-token')
+    window.localStorage.setItem('hermes:ui-preferences:generation', 'gen-cached')
+    window.localStorage.setItem(DENSITY, 'compact')
+
+    const api = stubPreferencesApi(() => new Promise<Response>(() => undefined))
+    const { bootRenderer: freshBoot } = await import('./boot')
+    const booted = await freshBoot(async () => window.localStorage.getItem(DENSITY))
+
+    expect(booted).toBe('compact')
+    expect(api.getCalls()).toBe(0)
   })
 
   it('reuses an empty-store boot snapshot without a second GET and still seeds pre-existing local keys', async () => {

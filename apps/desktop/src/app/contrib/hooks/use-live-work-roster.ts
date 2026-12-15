@@ -5,6 +5,7 @@ import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { $backgroundRunningSessionIds } from '@/store/composer-status'
 import { $gateway, activeGatewayProfileKey, gatewayRouteState, isActivePrimary } from '@/store/gateway'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import { $changeEventsAvailable } from '@/store/live-sync'
 import {
   $liveWorkRoster,
   $liveWorkRosterRoutes,
@@ -28,7 +29,11 @@ import { isSessionOwnerRoute, requestForSessionProfile, type SessionOwnerScope }
 import { $sessionTiles, knownOwnerForSession } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
+import { windowIsActivelyViewed } from './window-actively-viewed'
+
 const POLL_MS = 10_000
+// Quiet open sources when push change_events are active re-sync once a minute.
+const IDLE_BACKSTOP_POLL_MS = 60_000
 // A closed socket whose last read showed work is re-dialed this often, not every tick.
 const COLD_BUSY_MS = 60_000
 // Window focus re-reads every source at most this often (alt-tab bursts).
@@ -161,6 +166,7 @@ function syncRosterRoutes(sources: Map<string, RosterSource>) {
  *  included) and keeps retrying, so a recovered socket comes back on its own. */
 export function useLiveWorkRoster() {
   const gatewayState = useStore($gatewayState)
+  const changeEventsAvailable = useStore($changeEventsAvailable)
   // Route keys (`primary:<profile>`, `ambient`) name a socket, not a backend:
   // a soft re-home of the primary must start over, even while the foreground
   // socket (a secondary) stays open, or old buckets and stops outlive it.
@@ -247,12 +253,15 @@ export function useLiveWorkRoster() {
       for (const [key, source] of sources) {
         const last = sentAt.get(key)
         const due = !inFlight.has(key) && !unsupported.has(key) && now >= (backoff.get(key)?.until ?? 0)
+        const activeWork = rosterSourceHasWork(roster, key) || source.covers.some(id => lit.has(id))
+        const idleBackstopDue =
+          !changeEventsAvailable || activeWork || last === undefined || now - last >= IDLE_BACKSTOP_POLL_MS
 
         const warm =
           hydrate ||
-          source.open ||
+          (source.open && idleBackstopDue) ||
           last === undefined ||
-          ((rosterSourceHasWork(roster, key) || source.covers.some(id => lit.has(id))) && now - last >= COLD_BUSY_MS)
+          (activeWork && now - last >= COLD_BUSY_MS)
 
         if (due && warm) {
           void readSource(key, source, ambient)
@@ -260,7 +269,15 @@ export function useLiveWorkRoster() {
       }
     }
 
+    const isActivelyViewed = () =>
+      typeof document === 'undefined' ||
+      windowIsActivelyViewed({ focused: document.hasFocus(), visibilityState: document.visibilityState })
+
     const hydrate = () => {
+      if (!isActivelyViewed()) {
+        return
+      }
+
       if (Date.now() - lastHydrate >= FOCUS_MIN_GAP_MS) {
         lastHydrate = Date.now()
         refresh(true)
@@ -283,22 +300,25 @@ export function useLiveWorkRoster() {
       $sessionTiles.listen(syncCurrentRoutes)
     ]
 
-    hydrate()
+    lastHydrate = Date.now()
+    refresh(true)
 
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      if (isActivelyViewed()) {
         refresh(false)
       }
     }, POLL_MS)
 
     window.addEventListener('focus', hydrate)
+    document.addEventListener('visibilitychange', hydrate)
 
     return () => {
       cancelled = true
       window.clearInterval(timer)
       window.removeEventListener('focus', hydrate)
+      document.removeEventListener('visibilitychange', hydrate)
       unsubscribers.forEach(unsubscribe => unsubscribe())
       $liveWorkRosterRoutes.set({})
     }
-  }, [gatewayState, primaryConnection, primaryMode])
+  }, [changeEventsAvailable, gatewayState, primaryConnection, primaryMode])
 }

@@ -2,8 +2,6 @@
  * The code-split page views, declared once so every mount site (workspace routes, route tiles,
  * overlays) shares one chunk promise, and so the shell can warm them before they are clicked.
  */
-import type { ReadableAtom } from 'nanostores'
-
 import { lazyView } from '@/lib/lazy-view'
 import { $portalShell } from '@/store/shell-variant'
 
@@ -66,24 +64,15 @@ export function preloadRailPage(area: string): void {
  * frame instead of waiting on a chunk fetch, its evaluation and React's Suspense reveal delay.
  * Returns a canceller.
  */
-export function preloadRailPagesWhenIdle($canWarmInventory: ReadableAtom<boolean>): () => void {
-  // Browser idle time can occur during a slow gateway read. Warm code and
-  // finish routine recovery first. Check priority after each import, just
-  // before the actual inventory request. Both Tools pages use the same read.
-  const queue = Object.values(RAIL_PAGE_PRELOADS).flat()
-  const reads: (() => Promise<void>)[] = []
-  for (const load of new Set(Object.values(RAIL_READS))) {
-    queue.push(async () => {
-      reads.push(await load())
-    })
-  }
+export function preloadRailPagesWhenIdle(): () => void {
+  // Load the preview modules, but leave their returned functions to hover
+  // or focus. An idle skill scan can block live settings on the gateway.
+  const queue = [...Object.values(RAIL_PAGE_PRELOADS).flat(), ...new Set(Object.values(RAIL_READS))]
   let cancelled = false
-
   let cancelSlice = () => {}
 
   const next = () => {
-    const pending = queue.length ? queue : reads
-    const run = pending[0]
+    const run = queue.shift()
 
     if (!run || cancelled) {
       return
@@ -94,17 +83,7 @@ export function preloadRailPagesWhenIdle($canWarmInventory: ReadableAtom<boolean
       if (cancelled) {
         return
       }
-      if (pending === reads && !$canWarmInventory.get()) {
-        cancelSlice = $canWarmInventory.listen(ready => {
-          if (ready) {
-            cancelSlice()
-            next()
-          }
-        })
 
-        return
-      }
-      pending.shift()
       void run().then(next, next)
     })
   }
@@ -120,12 +99,12 @@ export function preloadRailPagesWhenIdle($canWarmInventory: ReadableAtom<boolean
 /** Warms the rail destinations while this window renders the redesign, whose global rail they are.
  *  Classic has no rail and loads each page (and its reads) only when it opens, as on main. Returns
  *  a canceller. */
-export function preloadRailPagesInRedesign($canWarmInventory: ReadableAtom<boolean>): () => void {
+export function preloadRailPagesInRedesign(): () => void {
   let cancel: (() => void) | undefined
 
   const stop = $portalShell.subscribe(portal => {
     cancel?.()
-    cancel = portal ? preloadRailPagesWhenIdle($canWarmInventory) : undefined
+    cancel = portal ? preloadRailPagesWhenIdle() : undefined
   })
 
   return () => {

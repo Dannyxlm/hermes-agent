@@ -84,3 +84,47 @@ def test_live_writer_in_another_process_is_named_by_pid(tmp_path):
         holder.kill()
         holder.wait()
     assert state_db_write_lock_holders(db) == []
+
+
+
+def test_wal_checkpoint_and_fts_merge_set_writer_owner(backend, scope_a, monkeypatch):
+    from persistence.sqlite._schema import _merge_fts_incrementally
+    from persistence.sqlite.conversation._store.messages import append_message
+    from persistence.sqlite.conversation._store.sessions import create_session
+
+    store = backend.open(scope_a)
+    holder = store.holder()
+    create_session(holder, "own-attr", "desktop")
+    append_message(holder, "own-attr", "user", "hello attribution world")
+
+    seen_checkpoint_owners = []
+    seen_fts_owners = []
+
+    real_checkpoint = holder._try_wal_checkpoint.__code__
+
+    class RecordingConn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def execute(self, sql, *args, **kwargs):
+            if "wal_checkpoint" in sql:
+                seen_checkpoint_owners.append(holder._writer_owner)
+            elif "messages_fts" in sql and "merge" in sql:
+                seen_fts_owners.append(holder._writer_owner)
+            return self._conn.execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(holder, "_conn", RecordingConn(holder._conn))
+    holder._try_wal_checkpoint()
+    assert holder._writer_owner is None
+    _merge_fts_incrementally(holder, max_pages=1, max_commands=1)
+    assert holder._writer_owner is None
+
+    assert len(seen_checkpoint_owners) == 1
+    assert seen_checkpoint_owners[0] is not None
+    assert seen_checkpoint_owners[0][1][0] is real_checkpoint
+    assert len(seen_fts_owners) >= 1
+    assert seen_fts_owners[0] is not None
+    assert seen_fts_owners[0][1][0] is _merge_fts_incrementally.__code__

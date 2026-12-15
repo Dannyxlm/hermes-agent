@@ -158,6 +158,7 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         self._lock = threading.RLock()
         self.owner = process_owner()
         self._retained_at = None
+        self._activity_cleanup_active = None
         self._db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
@@ -237,6 +238,8 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             if kind == "widget":
                 self._save_widget_reader(db, principal, installation_id, connection_id, read_token, expires)
             subscription = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
+            if kind == "activity":
+                self._activity_cleanup_active = True
             if run:
                 self._register_activity_cleanup(db, subscription, now)
                 self._enqueue(db, subscription, run, scope, f"{run_id}:registered:{subscription['version']}")
@@ -857,12 +860,19 @@ class PushStore(ActivityPushStore, WidgetPushStore):
     def maintain(self, *, running=()):
         now = self.clock()
         with self.transaction() as db:
+            before = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM outbox WHERE state='pending'"
+            ).fetchone()
             self._maintain_activity_cleanup(db, now, running)
+            after = db.execute(
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM outbox WHERE state='pending'"
+            ).fetchone()
+        produced = bool(after[0] > before[0] or after[1] > before[1])
         with self._lock:
-            if self._retained_at is not None and 0 <= now - self._retained_at < 600:
-                return
-            self._retain(now)
-            self._retained_at = now
+            if self._retained_at is None or not (0 <= now - self._retained_at < 600):
+                self._retain(now)
+                self._retained_at = now
+        return produced
 
     def _retain(self, now):
         with self.transaction() as db:

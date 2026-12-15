@@ -215,6 +215,10 @@ def _room_method(
 
     def dec(fn):
         def handler(rid, params: dict, _active_store=_active_store) -> dict:
+            with contextlib.suppress(Exception):
+                from tui_gateway.change_watcher import note_room_subscriber
+                from tui_gateway.transport import current_transport
+                note_room_subscriber(current_transport())
             if (forwarded := owner_call(rid, name, params)) is not None:
                 return forwarded
             args = (rid, params)

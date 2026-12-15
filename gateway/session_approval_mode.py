@@ -20,6 +20,16 @@ _lock = threading.Lock()
 # when the mode was recorded without one (the owner's own write): the next poll reads it again.
 _UNREAD = object()
 _seen: dict[str, tuple[object, str]] = {}
+# Profile home -> (stat_key, bounded racy-mtime rechecks remaining) so idle polls stay stat-only.
+_stat_cache: dict[str, tuple[tuple[int, int, int, int, int] | None, int]] = {}
+
+
+def _config_stat_key(path: Path):
+    try:
+        st = path.stat()
+    except OSError:
+        return None, None
+    return st, (st.st_dev, st.st_ino, st.st_mtime_ns, getattr(st, 'st_ctime_ns', st.st_mtime_ns), st.st_size)
 
 
 def profile_approval_mode(authority) -> str:
@@ -57,24 +67,53 @@ def publish_approval_mode(authority) -> None:
 
 
 def poll_approval_modes(runner) -> None:
-    """One change-watcher pass (its thread): for each served profile, one config signature read; the
-    mode is read only when that moved, and published only when the mode changed. First sight seeds."""
+    """One change-watcher pass (its thread): for each served profile, stat-gated config check; the
+    content digest runs when stat moved or while inside the racy-mtime window (plus one settling check
+    after the window closes), and the mode is published only when it changed. First sight seeds."""
+    from agent.safe_worker_policy import worker_config_snapshot
     from gateway.session_authorities import serving_authorities
-    from hermes_cli.config_backend import config_cache_version_or_none
+    from hermes_cli.config_backend import config_cache_version_or_none, supports_file_tooling
+    from utils.files import file_cache_version, mtime_is_racy
+    use_stat_cache = supports_file_tooling() and worker_config_snapshot() is None
     served = set()
     for authority in serving_authorities(runner):
         key = str(authority.profile_id)
         served.add(key)
         try:
-            signature = config_cache_version_or_none(Path(key) / 'config.yaml')
-            with _lock:
-                seen = _seen.get(key)
-            if seen is not None and seen[0] == signature:
-                continue
+            cfg_path = Path(key) / 'config.yaml'
+            if not use_stat_cache:
+                signature = config_cache_version_or_none(cfg_path)
+                with _lock:
+                    seen = _seen.get(key)
+                    _stat_cache.pop(key, None)
+                if seen is not None and seen[0] == signature:
+                    continue
+                stat_key = None
+                is_racy = False
+            else:
+                st, stat_key = _config_stat_key(cfg_path)
+                is_racy = (
+                    st is not None
+                    and mtime_is_racy(max(st.st_mtime_ns, getattr(st, 'st_ctime_ns', st.st_mtime_ns)))
+                )
+                with _lock:
+                    seen = _seen.get(key)
+                    cached_stat = _stat_cache.get(key)
+                if (seen is not None and seen[0] is not _UNREAD
+                        and cached_stat is not None and cached_stat[0] == stat_key
+                        and not is_racy and not cached_stat[1]):
+                    continue
+                signature = file_cache_version(cfg_path, st=st, always_digest=True) if st is not None else None
+                if seen is not None and seen[0] == signature:
+                    with _lock:
+                        _stat_cache[key] = (stat_key, is_racy)
+                    continue
             mode = profile_approval_mode(authority)
             with _lock:
                 seen = _seen.get(key)
                 _seen[key] = (signature, mode)
+                if use_stat_cache:
+                    _stat_cache[key] = (stat_key, is_racy)
             if seen is None or seen[1] == mode:
                 continue
             loop = getattr(authority, '_loop', None) or getattr(runner, '_gateway_loop', None)
@@ -85,3 +124,5 @@ def poll_approval_modes(runner) -> None:
     with _lock:
         for key in set(_seen) - served:
             del _seen[key]
+        for key in set(_stat_cache) - served:
+            del _stat_cache[key]

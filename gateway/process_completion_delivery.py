@@ -1,7 +1,10 @@
 """Ordinary-process obligations use the existing session automation FIFO and receipts."""
 import asyncio
+import contextlib
 import logging
 import time
+from pathlib import Path
+from typing import Optional
 
 from tools.process_registry_delivery import admission_process_events, notification_state, settle_notification
 
@@ -114,3 +117,59 @@ async def drain_recovered_process_completions(runner, target_queue):
             event['_process_next_retry_at'] = time.monotonic() + min(2 ** step, 300)
             retry.append(event)
     return retry
+
+
+def validated_process_result_home(runner, evt: dict) -> Optional[Path]:
+    """Return *evt*'s ``_process_result_home`` when it matches a served profile home on this gateway.
+
+    Foreign or parked/unserved homes return ``None`` so unserved receipts keep retry isolation and
+    never misclassify or get dropped under the wrong profile."""
+    raw_home = evt.get("_process_result_home")
+    if not isinstance(raw_home, str) or not raw_home.strip():
+        return None
+    from hermes_constants import hermes_home_key
+    try:
+        target_key = hermes_home_key(raw_home)
+    except OSError:
+        return None
+    registry = getattr(runner, "session_authorities", None)
+    if registry is not None:
+        authority = registry.for_home(target_key)
+        return Path(authority.profile_id) if authority is not None else None
+    authority = getattr(runner, "session_authority", None)
+    if authority is not None and hermes_home_key(authority.profile_id) == target_key:
+        return Path(authority.profile_id)
+    config = getattr(runner, "config", None)
+    if getattr(config, "multiplex_profiles", False):
+        from gateway.run import _multiplex_profile_homes
+        for _name, home in _multiplex_profile_homes(config):
+            if hermes_home_key(home) == target_key:
+                return Path(home)
+    return None
+
+
+def completion_event_scope(runner, evt: dict, raw_sid_fn):
+    """Profile runtime scope of the session a completion event targets (a no-op context when the
+    event is the default profile's or the scope is already installed)."""
+    from gateway.run import _async_profile_runtime_scope
+    from hermes_constants import get_hermes_home_override, hermes_home_key
+    source = runner._build_process_event_source(evt)
+    if source is None or not getattr(source, "profile", None):
+        result_home = validated_process_result_home(runner, evt)
+        if result_home is not None:
+            override = get_hermes_home_override()
+            if override is not None and hermes_home_key(override) == hermes_home_key(result_home):
+                return contextlib.nullcontext()
+            return _async_profile_runtime_scope(result_home)
+        raw_sid = raw_sid_fn(evt)
+        if raw_sid and getattr(getattr(runner, "config", None), "multiplex_profiles", False):
+            return runner._served_api_server_event_scope(evt, raw_sid)
+        # No routed profile: the launch profile's own completion. Bind ITS scope once the
+        # process multiplexes — unscoped, a fail-closed ledger read raises on a legitimate
+        # launch-profile event (no-op while single-profile).
+        from tui_gateway.launch_profile_policy import async_launch_profile_scope_if_multiplexed
+        return async_launch_profile_scope_if_multiplexed()
+    profile_home = runner._resolve_profile_home_for_source(source)
+    if get_hermes_home_override() == str(profile_home):
+        return contextlib.nullcontext()  # already inside this profile's scope
+    return _async_profile_runtime_scope(profile_home)

@@ -1,7 +1,8 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $localModelsEnabled } from '@/store/local-models-flag'
+import { $connection } from '@/store/session'
 import { $statusbarHiddenIds, STATUSBAR_HIDDEN_BY_DEFAULT } from '@/store/statusbar-prefs'
 
 // The poll fires getLocalHardware() every 5s while the item is shown; the
@@ -25,10 +26,16 @@ vi.mock('@/hermes', () => ({ getLocalHardware }))
 import { useSystemResourcesStatusbarItem } from './system-resources-statusbar'
 
 describe('system-resources statusbar polling', () => {
+  beforeEach(() => {
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
+    $connection.set({ mode: 'local' } as never)
+  })
+
   afterEach(() => {
     vi.useRealTimers()
     getLocalHardware.mockClear()
     vi.restoreAllMocks()
+    $connection.set(null)
     $statusbarHiddenIds.set([...STATUSBAR_HIDDEN_BY_DEFAULT])
     $localModelsEnabled.set(true)
   })
@@ -130,5 +137,44 @@ describe('system-resources statusbar polling', () => {
     })
 
     expect(getLocalHardware).not.toHaveBeenCalled()
+  })
+
+  it('returns null and runs zero timers or polls when not on a local gateway', async () => {
+    vi.useFakeTimers()
+    $localModelsEnabled.set(true)
+    $statusbarHiddenIds.set([])
+    $connection.set({ mode: 'remote', connectionId: 'cloud-1' } as never)
+
+    const { result, unmount } = renderHook(() => useSystemResourcesStatusbarItem())
+    expect(result.current).toBeNull()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000)
+    })
+
+    expect(getLocalHardware).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+
+    $connection.set(null)
+    expect(result.current).toBeNull()
+    unmount()
+  })
+
+  it('skips local polling while unfocused even when visible, and polls when focus returns', async () => {
+    const focusSpy = vi.spyOn(window.document, 'hasFocus').mockReturnValue(false)
+    $localModelsEnabled.set(true)
+    $statusbarHiddenIds.set([])
+
+    const { unmount } = renderHook(() => useSystemResourcesStatusbarItem())
+    await act(async () => {})
+    expect(getLocalHardware).not.toHaveBeenCalled()
+
+    focusSpy.mockReturnValue(true)
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+
+    await waitFor(() => expect(getLocalHardware).toHaveBeenCalledTimes(1))
+    unmount()
   })
 })

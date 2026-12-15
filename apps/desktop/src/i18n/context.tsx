@@ -5,7 +5,7 @@ import { createContext, type ReactNode, useCallback, useContext, useEffect, useM
 import { getHermesConfigRecord, type HermesConfigRecord, retainConfigReadOrigin, saveHermesConfig } from '@/hermes'
 import { usePortalPresentation } from '@/store/shell-presentation'
 
-import { TRANSLATIONS } from './catalog'
+import { isBundledLocale, isBundledLocaleLoaded, TRANSLATIONS } from './catalog'
 import {
   DEFAULT_LOCALE,
   isRtlLocale,
@@ -14,7 +14,14 @@ import {
   normalizeLocale,
   resolveInitialLocale
 } from './languages'
-import { $appLocaleVersion, normalizeLocaleId, resolveTranslations, shellWordingFor } from './registry'
+import { isRedesignOverlayLoaded } from './redesign'
+import {
+  $appLocaleVersion,
+  ensureBundledLocaleLoaded,
+  normalizeLocaleId,
+  resolveTranslations,
+  shellWordingFor
+} from './registry'
 import { $requestedLocale, setRuntimeI18nLocale } from './runtime'
 import type { Locale, Translations } from './types'
 
@@ -111,6 +118,8 @@ export function I18nProvider({
   // An explicit pick beats a late read in its own scope, not in other profiles.
   const userLocaleRef = useRef(false)
   const scopeGenerationRef = useRef(0)
+  // Monotonic sequence for explicit locale picks so two rapid async picks can never resolve out of order.
+  const localePickSeqRef = useRef(0)
   // Registered languages (plugin packs, backend `.desktop.yaml`) change the
   // catalog without a locale change; the version keys re-resolution.
   const registryVersion = useStore($appLocaleVersion)
@@ -126,6 +135,7 @@ export function I18nProvider({
     localeRef.current = locale
     setRuntimeI18nLocale(locale)
     applyDocumentLocale(locale, isRtlLocale(locale))
+    void ensureBundledLocaleLoaded(locale).catch(() => false)
   }, [locale, registryVersion])
 
   // A saved `display.language` the app could not render at read time (`pl`
@@ -149,6 +159,7 @@ export function I18nProvider({
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- scope-local request generation and user intent, not an atom mirror
   useEffect(() => {
     scopeGenerationRef.current += 1
+    localePickSeqRef.current += 1
     userLocaleRef.current = false
     requestedRef.current = null
     setSaveError(null)
@@ -189,9 +200,22 @@ export function I18nProvider({
           requestedRef.current = typeof saved === 'string' && saved.trim() ? normalizeLocaleId(saved) : null
           $requestedLocale.set(requestedRef.current)
 
+          const needsLoad = (localeValue: Locale) =>
+            isBundledLocale(localeValue) &&
+            localeValue !== 'en' &&
+            (!isBundledLocaleLoaded(localeValue) || !isRedesignOverlayLoaded(localeValue))
+
           // A saved choice needs no machine probe and always takes precedence.
           if (isSupportedLocaleValue(saved)) {
-            setLocaleState(normalizeLocale(saved))
+            const nextLocale = normalizeLocale(saved)
+
+            if (needsLoad(nextLocale)) {
+              await ensureBundledLocaleLoaded(nextLocale).catch(() => false)
+            }
+
+            if (!cancelled && !userLocaleRef.current) {
+              setLocaleState(nextLocale)
+            }
 
             return
           }
@@ -202,7 +226,15 @@ export function I18nProvider({
           const machineProfile = await window.hermesDesktop?.getMachineProfile?.().catch(() => null)
 
           if (!cancelled && !userLocaleRef.current) {
-            setLocaleState(resolveInitialLocale(requestedRef.current, machineProfile?.locale))
+            const nextLocale = resolveInitialLocale(requestedRef.current, machineProfile?.locale)
+
+            if (needsLoad(nextLocale)) {
+              await ensureBundledLocaleLoaded(nextLocale).catch(() => false)
+            }
+
+            if (!cancelled && !userLocaleRef.current) {
+              setLocaleState(nextLocale)
+            }
           }
         })
         .catch(error => {
@@ -232,6 +264,7 @@ export function I18nProvider({
     return () => {
       cancelled = true
       scopeGenerationRef.current += 1
+      localePickSeqRef.current += 1
 
       if (retryTimer) {
         clearTimeout(retryTimer)
@@ -243,9 +276,26 @@ export function I18nProvider({
     async (next: Locale) => {
       const previousLocale = localeRef.current
       const generation = scopeGenerationRef.current
+      const pickSeq = ++localePickSeqRef.current
+      const isLatestPick = () =>
+        generation === scopeGenerationRef.current && pickSeq === localePickSeqRef.current
 
       userLocaleRef.current = true
       setSaveError(null)
+
+      if (
+        isBundledLocale(next) &&
+        next !== 'en' &&
+        (!isBundledLocaleLoaded(next) || !isRedesignOverlayLoaded(next))
+      ) {
+        await ensureBundledLocaleLoaded(next).catch(() => false)
+      }
+
+      // A newer pick or scope switch superseded this one while the locale chunk was loading.
+      if (!isLatestPick()) {
+        return
+      }
+
       setLocaleState(next)
       requestedRef.current = next
       $requestedLocale.set(next)
@@ -258,6 +308,11 @@ export function I18nProvider({
 
       try {
         const latestConfig = await configClient.getConfig()
+
+        if (!isLatestPick()) {
+          return
+        }
+
         const result = await configClient.saveConfig(withConfigDisplayLanguage(latestConfig, next))
 
         if (!result.ok) {
@@ -267,15 +322,15 @@ export function I18nProvider({
         const nextError = toError(error)
 
         // The write still belongs to the GET's captured origin, but its late
-        // outcome must not roll another profile's chrome back to this one.
-        if (generation === scopeGenerationRef.current) {
+        // outcome must not roll another profile's chrome or a newer pick back.
+        if (isLatestPick()) {
           setLocaleState(previousLocale)
           setSaveError(nextError)
         }
 
         throw nextError
       } finally {
-        if (generation === scopeGenerationRef.current) {
+        if (isLatestPick()) {
           setIsSavingLocale(false)
         }
       }

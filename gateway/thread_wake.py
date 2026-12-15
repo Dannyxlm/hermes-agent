@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -464,8 +465,95 @@ def _deliver(home, profile, lead, trace, readers, served) -> bool:
     return _submit(home, tip, record, profile, trace)
 
 
+_UNMODIFIED_TS_READER = ts.reader
+
+
+@contextlib.contextmanager
+def _cross_thread_reader(home: Path):
+    """Read-only connection safe for cross-thread eviction via ``release_evictable()``."""
+    if ts.reader is not _UNMODIFIED_TS_READER:
+        with ts.reader(home) as conn:
+            yield conn
+        return
+    path = Path(home) / "state.db"
+    if not path.exists():
+        yield None
+        return
+    conn = ts.connect_tracked(
+        ts.read_only_db_uri(path), tracking_path=path, uri=True, timeout=5, check_same_thread=False
+    )
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only=1")
+        yield conn
+    finally:
+        conn.close()
+
+
+_persistent_conn_gen = itertools.count(1)
+
+
+class _PersistentWakeReaders(ts.WakeReaders):
+    """WakeReaders subclass keeping persistent RO handles safe for cross-thread eviction."""
+
+    def __init__(self):
+        super().__init__()
+        self._conn_gen: dict[Path, int] = {}
+
+    def close(self):
+        self._conn_gen.clear()
+        super().close()
+
+    def identities_stale(self) -> bool:
+        """True when any pinned ``state.db`` disappeared or changed inode/device (e.g. ``os.replace``)."""
+        for home, identity in self._identities.items():
+            try:
+                current = (home / "state.db").stat()
+            except OSError:
+                return True
+            if not os.path.samestat(identity, current):
+                return True
+        return False
+
+    @contextlib.contextmanager
+    def read(self, home: Path):
+        if home in self._stores or ts.reader is not _UNMODIFIED_TS_READER:
+            prev = self._stores.get(home)
+            with super().read(home) as conn:
+                if conn is None:
+                    self._conn_gen.pop(home, None)
+                elif conn is not prev or home not in self._conn_gen:
+                    self._conn_gen[home] = next(_persistent_conn_gen)
+                yield conn
+            return
+        path = home / "state.db"
+        try:
+            current = path.stat()
+        except FileNotFoundError:
+            yield None
+            return
+        if not os.path.samestat(self._identities.setdefault(home, current), current):
+            self.close()
+            yield None
+            return
+        conn = self._stack.enter_context(_cross_thread_reader(home))
+        if conn is not None:
+            if not os.path.samestat(current, path.stat()):
+                self.close()
+                raise sqlite3.OperationalError("thread store replaced during open")
+            self._stores[home] = conn
+            self._conn_gen[home] = next(_persistent_conn_gen)
+        try:
+            yield conn
+        except sqlite3.Error:
+            self.close()
+            raise
+
+
 class Sweeper:
     """The owner's thread-update loop for the profiles this gateway serves."""
+
+    _DISCOVER_CACHE_TTL_S = 300.0
 
     def __init__(self, homes):
         self._homes = homes  # () -> [Path]: the served profiles' homes
@@ -473,6 +561,127 @@ class Sweeper:
         self._pruned = 0.0
         # (home, lead) -> (next due, expiry, first hint); all times are monotonic.
         self._rechecks: dict[tuple, tuple[float, float, float | None]] = {}
+        self._keep_readers = False
+        self._readers_lock = threading.RLock()
+        self._persistent_readers: _PersistentWakeReaders | None = None
+        self._holdoff_until: dict[str, float] = {}
+        self._discover_cache: dict[Path, tuple[tuple, float, dict[str, set[str]]]] = {}
+
+    def _drop_persistent_readers(self) -> None:
+        with self._readers_lock:
+            readers = self._persistent_readers
+            self._persistent_readers = None
+            self._discover_cache.clear()
+            if readers is not None:
+                readers.close()
+
+    def _evict_readers(self, db_key: str) -> None:
+        if not self._readers_lock.acquire(timeout=0.5):
+            return
+        try:
+            self._holdoff_until[db_key] = time.monotonic() + 60.0
+            readers = self._persistent_readers
+            self._persistent_readers = None
+            self._discover_cache.clear()
+            if readers is not None:
+                readers.close()
+        finally:
+            self._readers_lock.release()
+
+    def _register_persistent_evictors(self, readers: ts.WakeReaders) -> None:
+        from hermes_cli.sqlite_safe_read import register_evictor
+        owner = f"thread_wake:{id(self)}"
+        for home in list(readers._stores):
+            db_key = os.path.realpath(home / "state.db")
+            register_evictor(db_key, lambda k=db_key: self._evict_readers(k), owner=owner)
+
+    @contextlib.contextmanager
+    def _readers_for_sweep(self):
+        if not self._keep_readers:
+            with contextlib.closing(ts.WakeReaders()) as readers:
+                yield readers
+            return
+        with self._readers_lock:
+            now_mono = time.monotonic()
+            current_homes = ts.homes()
+            readers = self._persistent_readers
+            if readers is not None and (
+                readers.homes != current_homes
+                or readers.identities_stale()
+                or any(
+                    self._holdoff_until.get(os.path.realpath(home / "state.db"), 0.0) > now_mono
+                    for home in readers.homes.values()
+                )
+            ):
+                self._persistent_readers = None
+                self._discover_cache.clear()
+                readers.close()
+                readers = None
+            held_off = any(
+                self._holdoff_until.get(os.path.realpath(home / "state.db"), 0.0) > now_mono
+                for home in current_homes.values()
+            )
+            if held_off:
+                with contextlib.closing(ts.WakeReaders()) as temp:
+                    yield temp
+                return
+            if readers is None:
+                readers = self._persistent_readers = _PersistentWakeReaders()
+                self._discover_cache.clear()
+            try:
+                yield readers
+            except Exception:
+                self._drop_persistent_readers()
+                raise
+            finally:
+                if self._persistent_readers is readers:
+                    self._register_persistent_evictors(readers)
+
+    def _discover_cached(self, profiles, homes, now_wall: float, readers: ts.WakeReaders, *, now_mono: float):
+        if not self._keep_readers or not isinstance(readers, _PersistentWakeReaders):
+            return _discover(profiles, homes, now_wall, readers.read)
+        profiles_key = tuple(sorted(profiles))
+        found = {profile: set() for profile in profiles_key}
+        sql = _LEADS_SQL.format(marks=",".join("?" * len(profiles_key)))
+        params = (ts.LAUNCH_PREFIX, *profiles_key, now_wall - ts.WAKE_LAUNCH_WINDOW_S, now_wall - ts.WAKE_WINDOW_S)
+        active_homes = set(homes.values())
+        for stale_home in set(self._discover_cache) - active_homes:
+            self._discover_cache.pop(stale_home, None)
+        for home in homes.values():
+            with readers.read(home) as conn:
+                if conn is None:
+                    self._discover_cache.pop(home, None)
+                    continue
+                identity = readers._identities.get(home)
+                ino_key = (identity.st_dev, identity.st_ino) if identity is not None else None
+                try:
+                    dv = conn.execute("PRAGMA data_version").fetchone()[0]
+                except sqlite3.Error:
+                    dv = None
+                conn_gen = readers._conn_gen.get(home)
+                cache_key = (
+                    (conn_gen, ino_key, dv, profiles_key)
+                    if (conn_gen is not None and ino_key is not None and dv is not None)
+                    else None
+                )
+                cached = self._discover_cache.get(home) if cache_key is not None else None
+                if cached is not None and cached[0] == cache_key and now_mono - cached[1] < self._DISCOVER_CACHE_TTL_S:
+                    per_profile = cached[2]
+                else:
+                    per_profile = {profile: set() for profile in profiles_key}
+                    try:
+                        for profile, lead in conn.execute(sql, params):
+                            per_profile[profile].add(lead)
+                    except sqlite3.OperationalError as exc:
+                        if "no such table" in str(exc).lower():
+                            logger.debug("thread_wake: skipping uninitialized store %s (%s)", home, exc)
+                            continue
+                        raise
+                    if cache_key is not None:
+                        self._discover_cache[home] = (cache_key, now_mono, per_profile)
+                for profile, leads_set in per_profile.items():
+                    found[profile].update(leads_set)
+        return found
 
     def targeted(self, now=None, seen=None, *, readers=None) -> int:
         """Drain advisory targets, resolving only stores this owner still serves."""
@@ -488,14 +697,15 @@ class Sweeper:
         seen = {} if seen is None else seen
         served = {Path(home).resolve() for home in self._homes()}
         homes = ts.homes()
+        profiles_by_home = {path: prof for prof, path in homes.items()}
         candidates = {}
         for (home, sid), (first, last) in targets.items():
             try:
                 home = Path(home).resolve()
                 if home not in served:
                     continue
-                profile = ts.profile_of(home)
-                if homes.get(profile) != home:
+                profile = profiles_by_home.get(home)
+                if profile is None or homes.get(profile) != home:
                     continue
                 resolved = [((home, profile, sid), False)]
                 with ts.reader(home) as conn:
@@ -525,20 +735,20 @@ class Sweeper:
         if not served:
             return 0
         delivered = self.targeted(now, seen)
-        with contextlib.closing(ts.WakeReaders()) as readers:
+        with self._readers_for_sweep() as readers:
             profiles = {path: profile for profile, path in readers.homes.items() if path in served}
             if not profiles:
                 return delivered
-            active = _discover(profiles.values(), readers.homes, time.time(), readers.read)
+            active = self._discover_cached(profiles.values(), readers.homes, time.time(), readers, now_mono=now)
             for home in served:
                 profile = profiles.get(home)
-                if profile is None or ts.homes().get(profile) != home:
+                if profile is None or readers.homes.get(profile) != home:
                     continue
                 if prune:
                     ts.prune_markers(home)
-                delivered += self.targeted(now, seen, readers=readers)
                 for lead in leads(profile, active=active, home=home):
-                    delivered += self.targeted(now, seen, readers=readers)
+                    if _targets:
+                        delivered += self.targeted(now, seen, readers=readers)
                     delivered += self._one(home, profile, lead, now, seen=seen, readers=readers,
                                            trace={'trigger': 'sweep', 'pass_start': now})
         if prune:
@@ -629,33 +839,38 @@ class Sweeper:
         global _full_hint
         next_periodic = time.monotonic() + interval
         not_before = 0.0
-        while not stop_event.is_set():
-            next_recheck = min((min(due, expiry) for due, expiry, _ in self._rechecks.values()),
-                               default=next_periodic)
-            _changed.wait(max(0.0, min(next_periodic, next_recheck) - time.monotonic()))
-            # Waiting on stop keeps shutdown prompt even during the rate limit.
-            if stop_event.wait(max(0.0, not_before - time.monotonic())):
-                return
-            with _hint_lock:
-                _changed.clear()
-                full = _full_hint or time.monotonic() >= next_periodic
-                _full_hint = False
-            seen = {}
-            try:
-                if full:
-                    self.sweep(seen=seen)
-                    next_periodic = time.monotonic() + interval
-                else:
-                    self.targeted(seen=seen)
-            except Exception:  # health: allow BLE001 -- the owner's only thread-update loop must outlive a bad read
-                logger.warning("thread update sweep failed", exc_info=True)
-                if full:
-                    next_periodic = time.monotonic() + interval
-            try:
-                self.recheck(seen=seen)
-            except Exception:  # health: allow BLE001 -- recheck failures must not stop periodic discovery
-                logger.warning("thread update recheck failed", exc_info=True)
-            not_before = time.monotonic() + HINT_MIN_INTERVAL_S
+        self._keep_readers = True
+        try:
+            while not stop_event.is_set():
+                next_recheck = min((min(due, expiry) for due, expiry, _ in self._rechecks.values()),
+                                   default=next_periodic)
+                _changed.wait(max(0.0, min(next_periodic, next_recheck) - time.monotonic()))
+                # Waiting on stop keeps shutdown prompt even during the rate limit.
+                if stop_event.wait(max(0.0, not_before - time.monotonic())):
+                    return
+                with _hint_lock:
+                    _changed.clear()
+                    full = _full_hint or time.monotonic() >= next_periodic
+                    _full_hint = False
+                seen = {}
+                try:
+                    if full:
+                        self.sweep(seen=seen)
+                        next_periodic = time.monotonic() + interval
+                    else:
+                        self.targeted(seen=seen)
+                except Exception:  # health: allow BLE001 -- the owner's only thread-update loop must outlive a bad read
+                    logger.warning("thread update sweep failed", exc_info=True)
+                    if full:
+                        next_periodic = time.monotonic() + interval
+                try:
+                    self.recheck(seen=seen)
+                except Exception:  # health: allow BLE001 -- recheck failures must not stop periodic discovery
+                    logger.warning("thread update recheck failed", exc_info=True)
+                not_before = time.monotonic() + HINT_MIN_INTERVAL_S
+        finally:
+            self._keep_readers = False
+            self._drop_persistent_readers()
 
 
 def start(stop_event: threading.Event, homes) -> threading.Thread:

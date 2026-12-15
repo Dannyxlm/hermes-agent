@@ -166,7 +166,7 @@ export interface BrowserSavedConnections {
   /** Cached non-local saved connections from the last snapshot, or null before the first list read. */
   cachedGateways: () => DesktopRegistryConnection[] | null
   /** The saved connections other than this machine's own, read fresh. */
-  gateways: () => Promise<DesktopRegistryConnection[]>
+  gateways: (options?: { fresh?: boolean }) => Promise<DesktopRegistryConnection[]>
   /** The bootstrap a request for *connectionId* rides: the serving gateway's, or its relay's. */
   bootstrapFor: (connectionId: null | string | undefined) => BrowserBootstrap
   /** A fresh socket URL on *connectionId* for *path*, admitted by a relay ticket minted for this dial. */
@@ -180,8 +180,12 @@ export interface BrowserSavedConnections {
   refreshServed: (connectionId: string) => Promise<void>
   /** The label this machine's own entry (`local`) carries in the list, once read. */
   localLabel: () => string | undefined
+  /** Drop the cached `/api/gateway-connections` snapshot so the next read re-fetches. */
+  invalidateList: () => void
   connections: Bridge
 }
+
+export const GATEWAY_CONNECTIONS_LIST_TTL_MS = 30_000
 
 /**
  * How long the roster waits for a saved gateway's profiles before listing it unreachable. One that
@@ -222,9 +226,18 @@ export function createBrowserSavedConnections({
   }
 
   let listInFlight: Promise<DesktopConnectionsRegistry> | null = null
+  let listFetchedAt = -Infinity
 
-  const list = () => {
-    if (listInFlight) {
+  const invalidateList = () => {
+    listFetchedAt = -Infinity
+  }
+
+  const list = (options?: { fresh?: boolean }) => {
+    if (!options?.fresh && snapshot && Date.now() - listFetchedAt < GATEWAY_CONNECTIONS_LIST_TTL_MS) {
+      return Promise.resolve(snapshot)
+    }
+
+    if (listInFlight && !options?.fresh) {
       return listInFlight
     }
 
@@ -233,6 +246,8 @@ export function createBrowserSavedConnections({
         if (!Array.isArray(read?.connections)) {
           throw new Error('Hermes did not return the saved connections')
         }
+
+        listFetchedAt = Date.now()
 
         return publish(read)
       })
@@ -248,13 +263,16 @@ export function createBrowserSavedConnections({
   }
 
   const mutated = async <T extends { registry: DesktopConnectionsRegistry }>(request: HermesApiRequest) => {
+    invalidateList()
     const result = await api<T>(request)
+    listFetchedAt = Date.now()
     publish(result.registry)
 
     return result
   }
 
-  const gateways = async () => (await list()).connections.filter(row => row.kind !== 'local')
+  const gateways = async (options?: { fresh?: boolean }) =>
+    (await list(options)).connections.filter(row => row.kind !== 'local')
 
   const bootstrapFor = (connectionId: null | string | undefined) => {
     if (!connectionId || connectionId === LOCAL_CONNECTION_ID) {
@@ -476,6 +494,7 @@ export function createBrowserSavedConnections({
     connections,
     gateway,
     gateways,
+    invalidateList,
     localLabel: () => snapshot?.connections.find(row => row.id === LOCAL_CONNECTION_ID)?.label,
     recordProfileSource,
     refreshServed,

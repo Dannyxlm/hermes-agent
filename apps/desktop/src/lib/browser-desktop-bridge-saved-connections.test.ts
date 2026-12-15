@@ -7,8 +7,18 @@ import { $defaultProfileRoute, setDefaultProfile } from '@/store/default-profile
 import { $connection, workspaceCwdForNewSession } from '@/store/session'
 import { dropTilesForProfile } from '@/store/session-states'
 import { providePortalPresentation } from '@/store/shell-presentation'
+import {
+  installWebappBridge,
+  json,
+  recorded,
+  type RecordedRequest,
+  type RelayWindow,
+  servingGateway,
+  setupWebappBridgeTest,
+  teardownWebappBridgeTest
+} from '@/test/webapp-saved-gateway-harness'
 import { MINI, registryWith, SSH_BOX } from '@/test/webapp-saved-gateways'
-import { clearWebappSession, seedWebappSession } from '@/test/webapp-session'
+import { seedWebappSession } from '@/test/webapp-session'
 import { browserOpensWebappWindows, stubBroadcastChannels } from '@/test/webapp-windows'
 
 import { installBrowserDesktopBridge } from './browser-desktop-bridge'
@@ -18,156 +28,16 @@ import { RELAYED_ROSTER_TIMEOUT_MS } from './browser-saved-connections'
 import { UnservedProfileError } from './browser-served-profiles'
 import { BrowserReauthRequiredError, CloudMachineAsleepError } from './browser-transport'
 
-type RelayWindow = Window & {
-  __HERMES_AUTH_REQUIRED__?: boolean
-  __HERMES_BASE_PATH__?: string
-  __HERMES_UI_SURFACE__?: string
-  hermesDesktop?: Window['hermesDesktop']
-}
-
 const win = window as unknown as RelayWindow
-
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' }, status })
-
-interface RecordedRequest {
-  background: boolean
-  body?: unknown
-  method: string
-  path: string
-  search: string
-}
-
-/** Record one request; whether it carries the Webapp's background marker. */
-function recorded(requests: RecordedRequest[], url: URL, init?: RequestInit): boolean {
-  const background = new Headers(init?.headers).get('X-Hermes-Background') === '1'
-  const body = init?.body ? JSON.parse(String(init.body)) : undefined
-  requests.push({ background, body, method: init?.method || 'GET', path: url.pathname, search: url.search })
-
-  return background
-}
-
-const relayedBackground = (path: string, background: boolean) =>
-  background && path.startsWith('/hermes/api/relay/mini/')
-
-/**
- * The serving gateway at /hermes, whose machine saved Mini; answers by path and records every
- * request. A stalled Mini takes the request and never answers it. `miniServes` is the served set
- * Mini reports (its multiplexer's `gateway_shared_with`); left out, Mini reports none, as an older
- * one does. `miniProfiles` is what Mini has installed. A test changes either array to change Mini,
- * and changes `mini` to point the saved entry elsewhere (`row`) or have it run as another profile.
- */
-function servingGateway({
-  mini = { own: 'default', row: MINI },
-  miniProfiles = ['default', 'research'],
-  miniServes,
-  miniStalled = false,
-  miniAsleep = false
-}: {
-  mini?: { own: string; row: DesktopRegistryConnection }
-  miniProfiles?: string[]
-  miniServes?: string[]
-  miniStalled?: boolean
-  /** Mini is a sleeping Hermes Cloud machine: the relay refuses background reads of it. */
-  miniAsleep?: boolean
-} = {}) {
-  const requests: RecordedRequest[] = []
-  const saved = { rows: [mini.row] }
-
-  const fetchMock = vi.fn(async (url: URL, init?: RequestInit) => {
-    const path = url.pathname
-    const method = init?.method || 'GET'
-    const background = recorded(requests, url, init)
-
-    if (miniAsleep && relayedBackground(path, background)) {
-      return json({ connection_id: 'mini', detail: '"Mini" is asleep', error: 'machine_asleep' }, 409)
-    }
-    saved.rows = saved.rows.map(row => (row.id === 'mini' ? mini.row : row))
-
-    if (path === '/hermes/api/gateway-connections' && method === 'GET') {
-      return json(registryWith(saved.rows))
-    }
-
-    if (path.startsWith('/hermes/api/gateway-connections') && method === 'POST') {
-      return json({ ok: true, registry: registryWith(saved.rows) })
-    }
-
-    if (path === '/hermes/api/gateway-connections/mini' && method === 'DELETE') {
-      saved.rows = []
-
-      return json({ ok: true, registry: registryWith(saved.rows) })
-    }
-
-    if (path === '/hermes/api/relay/mini/api/profiles') {
-      if (miniStalled) {
-        return new Promise<Response>((_resolve, reject) =>
-          init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
-        )
-      }
-
-      return json({ profiles: miniProfiles.map(name => ({ name })) })
-    }
-
-    if (path === '/hermes/api/relay/mini/api/profiles/sessions') {
-      return json({ sessions: [{ id: 'm1', profile: 'research', title: 'On Mini' }], total: 1 })
-    }
-
-    if (path === '/hermes/api/relay/mini/api/status') {
-      return json(miniServes ? { gateway_shared_with: miniServes } : {})
-    }
-
-    if (path === '/hermes/api/relay/mini/api/profiles/active') {
-      return json({ active: mini.own, current: mini.own })
-    }
-
-    if (path === '/hermes/api/profiles') {
-      return json({ profiles: [{ name: 'default' }] })
-    }
-
-    if (path.endsWith('/api/webapp/socket-ticket')) {
-      const socket = url.searchParams.get('socket')
-      const where = path.startsWith('/hermes/api/relay/mini/') ? 'mini' : 'hub'
-
-      return json({ ticket: `${where}-${socket}`, ttl_seconds: 30 })
-    }
-
-    return json({})
-  })
-
-  vi.stubGlobal('fetch', fetchMock)
-
-  return Object.assign(requests, { saved })
-}
-
-function install({ surface = 'webapp' } = {}) {
-  win.__HERMES_AUTH_REQUIRED__ = true
-  win.__HERMES_BASE_PATH__ = '/hermes'
-  win.__HERMES_UI_SURFACE__ = surface
-
-  expect(installBrowserDesktopBridge()).toBe(true)
-
-  return win.hermesDesktop!
-}
+const install = (opts?: { surface?: string }) => installWebappBridge(win, opts)
 
 // Refusal wording below is classic's (`main`'s); shell-copy.test.ts covers the redesign's.
 beforeEach(() => {
-  providePortalPresentation(atom(false))
+  setupWebappBridgeTest()
 })
 
 afterEach(() => {
-  delete win.__HERMES_AUTH_REQUIRED__
-  delete win.__HERMES_BASE_PATH__
-  delete win.__HERMES_UI_SURFACE__
-  clearWebappSession()
-  Reflect.deleteProperty(win, 'hermesDesktop')
-  document.documentElement.removeAttribute('data-hermes-desktop-host')
-  window.localStorage.clear()
-  window.history.replaceState(null, '', '/#/')
-  $connection.set(null)
-  $defaultProfileRoute.set(null)
-  vi.useRealTimers()
-  vi.unstubAllGlobals()
-  vi.restoreAllMocks()
+  teardownWebappBridgeTest(win)
 })
 
 describe('a Webapp on a machine with saved gateway connections', () => {
@@ -211,10 +81,17 @@ describe('a Webapp on a machine with saved gateway connections', () => {
     const events: string[] = []
     desktop.connections!.onChanged!(event => events.push(`${event.connectionId}:${event.reason}`))
 
-    mini.row = { ...MINI, label: 'Mini PC' }
-    await desktop.connections!.list()
-    mini.row = { ...MINI, label: 'Mini PC', url: 'https://mini-2.example.ts.net' }
-    await desktop.connections!.list()
+    let now = Date.now() + 31_000
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      mini.row = { ...MINI, label: 'Mini PC' }
+      await desktop.connections!.list()
+      now += 31_000
+      mini.row = { ...MINI, label: 'Mini PC', url: 'https://mini-2.example.ts.net' }
+      await desktop.connections!.list()
+    } finally {
+      nowSpy.mockRestore()
+    }
 
     expect(events).toEqual(['mini:saved', 'mini:updated'])
   })
@@ -1002,7 +879,12 @@ describe('saved SSH machines in the Webapp', () => {
     box.own = 'research'
     box.row = { ...box.row, ...patch }
     boxServes.splice(0, boxServes.length)
-    await desktop.connections!.list()
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000)
+    try {
+      await desktop.connections!.list()
+    } finally {
+      nowSpy.mockRestore()
+    }
     expect(events).toEqual(['box:updated'])
 
     const roster = await desktop.getAgentRoster!()

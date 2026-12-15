@@ -155,3 +155,65 @@ describe('SidebarCronJobsSection run peek — zombie cron runs (#88443)', () => 
     expect(isStoredTranscriptReadOnly(output.id)).toBe(false)
   })
 })
+
+describe('SidebarCronJobsSection countdown cadence', () => {
+  it('ticks at 15s when no visible active job is <60s away, and switches to 1s when imminent', async () => {
+    vi.useFakeTimers()
+    const baseNow = new Date('2026-12-15T00:00:00Z').getTime()
+    vi.setSystemTime(baseNow)
+    const setIntervalSpy = vi.spyOn(window, 'setInterval')
+
+    try {
+      const distantJob: CronJob = {
+        enabled: true,
+        id: 'job-distant',
+        name: 'Distant job',
+        next_run_at: new Date(baseNow + 10 * 60_000).toISOString(),
+        schedule_display: '0 * * * *'
+      }
+
+      const { rerender } = render(
+        <SidebarCronJobsSection
+          jobs={[distantJob]}
+          label="Cron Jobs"
+          onManageJob={vi.fn()}
+          onOpenRun={vi.fn()}
+          onToggle={vi.fn()}
+          onTriggerJob={vi.fn()}
+          open
+        />
+      )
+
+      const firstInterval = setIntervalSpy.mock.calls.find(([, ms]) => ms === 15_000 || ms === 1_000)
+      expect(firstInterval?.[1]).toBe(15_000)
+
+      setIntervalSpy.mockClear()
+
+      const imminentJob: CronJob = {
+        enabled: true,
+        id: 'job-imminent',
+        name: 'Soon job',
+        next_run_at: new Date(baseNow + 30_000).toISOString(),
+        schedule_display: '* * * * *'
+      }
+
+      rerender(
+        <SidebarCronJobsSection
+          jobs={[imminentJob]}
+          label="Cron Jobs"
+          onManageJob={vi.fn()}
+          onOpenRun={vi.fn()}
+          onToggle={vi.fn()}
+          onTriggerJob={vi.fn()}
+          open
+        />
+      )
+
+      const nextInterval = setIntervalSpy.mock.calls.find(([, ms]) => ms === 15_000 || ms === 1_000)
+      expect(nextInterval?.[1]).toBe(1_000)
+    } finally {
+      vi.restoreAllMocks()
+      vi.useRealTimers()
+    }
+  })
+})

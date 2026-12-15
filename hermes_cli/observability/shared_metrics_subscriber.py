@@ -15,7 +15,8 @@ from hermes_constants import get_hermes_home
 
 from . import shared_metrics_engagement as engagement
 from . import shared_metrics_signals as signals
-from .shared_metrics import SharedMetricsStore
+from . import shared_metrics as _shared_metrics
+from .shared_metrics import SharedMetricsStore, _compact_json
 from .shared_metrics_fields import milestones_for
 from .shared_metrics_install import client_os_name, detect_client_install_method
 from .shared_metrics_contract import (
@@ -26,6 +27,8 @@ from .shared_metrics_contract import (
     FEATURE_USED_MARK,
     INSTALL_SNAPSHOT_METRIC,
     MODEL_ROUTE_METRIC,
+    SESSION_METRIC,
+    TASK_FINISHED_METRIC,
     TOOL_CALL_METRIC,
     TOOL_LATENCY_METRIC,
     TOOL_USAGE_METRIC,
@@ -104,9 +107,58 @@ class SharedMetricsSubscriber:
         self._tickets: dict[str, _Ticket] = {}
         # Events arrive on the Relay thread, which carries no profile binding.
         self._hermes_home = get_hermes_home()
+        self._counter_buffer: dict[tuple[str, str, str, str, str, str, str], int] = {}
+        self._buffer_lock = threading.Lock()
+        self._flush_timer: threading.Timer | None = None
+        store.register_flush_hook(self.flush)
+
+    _COUNTER_FLUSH_INTERVAL_S = 5.0
+    _COUNTER_BUFFER_MAX_ENTRIES = 256
+    _BOUNDARY_METRICS = frozenset({TASK_FINISHED_METRIC, SESSION_METRIC})
+
+    def _arm_flush_timer_locked(self) -> None:
+        if self._flush_timer is None and self._active and self._counter_buffer:
+            timer = threading.Timer(self._COUNTER_FLUSH_INTERVAL_S, self._background_flush)
+            timer.daemon = True
+            self._flush_timer = timer
+            timer.start()
+
+    def _background_flush(self) -> None:
+        with self._buffer_lock:
+            self._flush_timer = None
+        try:
+            self.flush()
+        except Exception:
+            logger.debug("Background shared-metrics subscriber flush failed", exc_info=True)
+
+    def flush(self, *, raise_on_error: bool = False) -> None:
+        """Flush buffered counter increments into one batched WAL store transaction."""
+        with self._buffer_lock:
+            timer = self._flush_timer
+            self._flush_timer = None
+            batch, self._counter_buffer = self._counter_buffer, {}
+        if timer is not None:
+            timer.cancel()
+        if not batch:
+            return
+        rows = [(*key, total) for key, total in batch.items()]
+        try:
+            self.store.record_counters_batch(rows, raise_on_error=raise_on_error)
+        except Exception:
+            if not raise_on_error:
+                with self._buffer_lock:
+                    for key, total in batch.items():
+                        self._counter_buffer[key] = self._counter_buffer.get(key, 0) + total
+                    self._arm_flush_timer_locked()
+            raise
 
     def deactivate(self) -> None:
         """Stop accepting events before telemetry is disabled or torn down."""
+        with self._buffer_lock:
+            timer = self._flush_timer
+            self._flush_timer = None
+        if timer is not None:
+            timer.cancel()
         with self._settled:
             self._active = False
             self._settled.notify_all()  # a ticket waiter must not outlive collection
@@ -154,7 +206,27 @@ class SharedMetricsSubscriber:
         if special is not None:
             special()
         else:
-            store.record_counter(metric_name, dimensions, resource, amount)
+            store._validate_counter(metric_name, dimensions, resource)
+            store._validate_counter_amount(metric_name, amount)
+            period_start = _shared_metrics._utc_now().date().isoformat()
+            key = (
+                period_start,
+                metric_name,
+                resource["hermes_version"],
+                resource["os_family"],
+                resource["architecture"],
+                resource["install_method"],
+                _compact_json(dimensions),
+            )
+            should_flush = False
+            with self._buffer_lock:
+                self._counter_buffer[key] = self._counter_buffer.get(key, 0) + amount
+                if len(self._counter_buffer) >= self._COUNTER_BUFFER_MAX_ENTRIES:
+                    should_flush = True
+                else:
+                    self._arm_flush_timer_locked()
+            if should_flush:
+                self.flush()
 
     def _record_features(self, metric_name: str, dimensions: dict) -> None:
         """Latch each feature's first real use (once per install, with the owning profile's age)."""
@@ -209,7 +281,15 @@ class SharedMetricsSubscriber:
                 return
             saved = False
             try:
-                saved = self._record(event)
+                # Drain prior non-ticketed counters via the defer-on-busy path first so a busy
+                # raising flush below only rejects this ticket's rows, never unrelated counters.
+                self.flush()
+                saved = self._record(event, flush_boundary=False)
+                if saved:
+                    self.flush(raise_on_error=True)
+            except Exception:
+                saved = False
+                logger.warning("Unable to flush shared metric for ticket %s", ticket, exc_info=True)
             finally:
                 # Counted however it ended, so a store error wakes its waiter now, not at the timeout.
                 entry.seen += 1
@@ -217,12 +297,15 @@ class SharedMetricsSubscriber:
                 if entry.seen >= entry.expected:
                     self._settled.notify_all()
 
-    def _record(self, event: Any) -> bool:
+    def _record(self, event: Any, *, flush_boundary: bool = True) -> bool:
         """Persist every counter ``event`` satisfies; False on a store error or after deactivation."""
         saved = True  # a row the contract rejects is settled too: no retry can change that
         classified = self._classify(event)
         self._record_engagement(event, classified)
+        boundary = False
         for metric_name, dimensions, amount in classified:
+            if metric_name in self._BOUNDARY_METRICS:
+                boundary = True
             with self._lock:
                 if not self._active:
                     return False
@@ -235,4 +318,10 @@ class SharedMetricsSubscriber:
                     logger.warning(
                         "Unable to persist the Hermes shared metric: %s", metric_name, exc_info=True
                     )
+        if saved and boundary and flush_boundary:
+            try:
+                self.flush()
+            except Exception:
+                saved = False
+                logger.warning("Unable to flush batched shared-metrics counters", exc_info=True)
         return saved

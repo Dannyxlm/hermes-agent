@@ -1,4 +1,11 @@
-export { BUNDLED_LOCALES, isBundledLocale, TRANSLATIONS } from './catalog'
+export {
+  BUNDLED_LOCALES,
+  getBundledTranslations,
+  isBundledLocale,
+  isBundledLocaleLoaded,
+  loadBundledTranslations,
+  TRANSLATIONS
+} from './catalog'
 export {
   getConfigDisplayLanguage,
   type I18nConfigClient,
@@ -36,6 +43,7 @@ export {
   $appLocaleVersion,
   type AppLocaleRegistration,
   type AppLocaleSource,
+  ensureBundledLocaleLoaded,
   isRegisteredLocale,
   registerAppLocale,
   resolveTranslations,

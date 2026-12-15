@@ -21,6 +21,7 @@ from typing import Any, Callable
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import ClientPresence
+from tui_gateway.contracts.registry import CANONICAL_METHODS
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
 from tui_gateway.transport import serialize_frame
 from hermes_cli.route_metrics import (
@@ -31,6 +32,18 @@ from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allo
 from tui_gateway import ws_read_lane
 
 _log = logging.getLogger(__name__)
+
+
+class _KnownRpcMethods:
+    """Zero-allocation membership view over ``server._methods`` and ``CANONICAL_METHODS``."""
+
+    __slots__ = ()
+
+    def __contains__(self, item: object) -> bool:
+        return item in CANONICAL_METHODS or item in server._methods
+
+
+_KNOWN_RPC_METHODS = _KnownRpcMethods()
 
 # Settings reads and other unrelated work can occupy every default worker. Reserve two
 # threads for authenticated handshakes so a cold first-client MCP start leaves room for
@@ -310,16 +323,27 @@ class WSTransport:
         """``write_async`` for an ordered batch: buffered tokens, then *frames*, in one send batch."""
         return await self.write_many_if_current_async(frames, None)
 
-    async def write_many_if_current_async(self, frames: list[dict], is_current: Callable[[], bool] | None) -> bool:
-        """Recheck the batch's owner at each send without gating other producers' buffered tokens."""
+    async def write_serialized_many_if_current_async(
+        self, lines: list[str], is_current: Callable[[], bool] | None,
+    ) -> bool:
+        """Send pre-serialized frames in FIFO order behind buffered streaming tokens."""
         if self._closed:
             return False
         with self._token_lock:
             batch, self._pending_tokens = self._pending_tokens, []
             unguarded_prefix = len(batch)
-            batch.extend(serialize_frame(frame, self._peer, _log) for frame in frames)
+            batch.extend(lines)
         await self._safe_send_many(batch, is_current=is_current, unguarded_prefix=unguarded_prefix)
         return not self._closed
+
+    async def write_many_if_current_async(self, frames: list[dict], is_current: Callable[[], bool] | None) -> bool:
+        """Recheck the batch's owner at each send without gating other producers' buffered tokens."""
+        if self._closed:
+            return False
+        serialized = [serialize_frame(frame, self._peer, _log) for frame in frames]
+        return await self.write_serialized_many_if_current_async(serialized, is_current)
+
+    _unmodified_write_many_fn = write_many_if_current_async
 
     async def _safe_send_many(self, lines: list[str], *, is_current: Callable[[], bool] | None = None,
                               unguarded_prefix: int = 0, rpc_obs: Any = None) -> None:
@@ -636,7 +660,7 @@ class _WSDispatchLanes:
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
-        with rpc_dispatch_metrics(req_method, server._methods, arrived_at=arrived_at):
+        with rpc_dispatch_metrics(req_method, _KNOWN_RPC_METHODS, arrived_at=arrived_at):
             try:
                 resp = await _dispatch_request(self.authority_connection, req, req_method, transport, read=read)
             # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603

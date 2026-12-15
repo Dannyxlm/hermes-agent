@@ -630,3 +630,75 @@ def test_a_retried_audible_attention_alert_keeps_its_sound(delivery):
     now[0] += 30
     retried = service.store.claim()
     assert retried["job_id"] == first["job_id"] and retried["payload"]["aps"]["sound"] == "default"
+
+
+
+def test_drain_once_throttles_idle_store_maintain_to_30s(delivery, monkeypatch):
+    """Idle 2s drain ticks must not run PushStore.maintain() write txns until 30s elapsed or dirty."""
+    service, _sender, now, ids, scope = delivery
+    maintain_calls = []
+    orig_maintain = service.store.maintain
+
+    def spy_maintain(**kwargs):
+        maintain_calls.append(now[0])
+        return orig_maintain(**kwargs)
+
+    monkeypatch.setattr(service.store, "maintain", spy_maintain)
+
+    # First tick runs maintain cleanly and clears dirty flag when no Live Activities remain open.
+    service.drain_once()
+    assert len(maintain_calls) == 1
+
+    # 14 idle 2s ticks (+28s < 30s) execute zero SQLite maintain write transactions.
+    for _ in range(14):
+        now[0] += 2
+        service.drain_once()
+    assert len(maintain_calls) == 1
+
+    # Crossing the 30s threshold triggers maintain once.
+    now[0] += 2
+    service.drain_once()
+    assert len(maintain_calls) == 2
+
+    # Dirtying state via register/start_run/record bypasses the 30s throttle immediately.
+    service.register("p", scope, **ids, token="dd" * 32, environment="production")
+    now[0] += 2
+    service.drain_once()
+    assert len(maintain_calls) == 3
+
+    # Active Live Activity keeps maintain responsive until finished/cleaned up.
+    run = service.start_run(scope)
+    service.register("p", scope, **ids, token="ee" * 32, environment="production",
+                     kind="activity", activity_id="act-live", run_id=run["run_id"])
+    now[0] += 2
+    service.drain_once()
+    now[0] += 2
+    service.drain_once()
+    assert len(maintain_calls) == 5
+
+
+def test_drain_once_preserves_maintain_dirty_set_concurrently_during_maintain(delivery, monkeypatch):
+    """PR1 P2: clearing _maintain_dirty before maintain() ensures concurrent register/record is never lost."""
+    service, _sender, now, ids, scope = delivery
+    orig_maintain = service.store.maintain
+    call_count = 0
+
+    def racing_maintain(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        res = orig_maintain(**kwargs)
+        if call_count == 1:
+            # Simulate a concurrent registration arriving while maintain() is running.
+            service.register("p-race", scope, **ids, token="ff" * 32, environment="production")
+        return res
+
+    monkeypatch.setattr(service.store, "maintain", racing_maintain)
+    service.drain_once()
+    assert call_count == 1
+    assert service._maintain_dirty is True
+
+    # Next immediate tick (+2s < 30s) MUST run maintain() again because dirty flag survived.
+    now[0] += 2
+    service.drain_once()
+    assert call_count == 2
+    assert service._maintain_dirty is False

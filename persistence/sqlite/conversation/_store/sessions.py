@@ -28,6 +28,10 @@ from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
 from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
 from persistence.sqlite.conversation._store.portability import _compact_session_cols
 from persistence.sqlite.conversation._store.write_guards import _guarded_ids
+from persistence.sqlite.conversation._store._activity_coalescer import (
+    _apply_pending_ts, _cancel_and_drain_coalesced_activity, _cancel_coalesced_activity_nonblocking,
+    _close_activity_coalescer, clear_session_activity_labels_coalesced, touch_session_activity_coalesced,
+)
 
 
 logger = logging.getLogger("hermes_state")
@@ -467,10 +471,14 @@ _NON_CONTINUATION_CHILD_FILTER_SQL = _non_continuation_child_sql("{alias}")
 def end_session(holder: StoreHolder, session_id: str, end_reason: str) -> None:
     """Mark a session ended; the first end_reason wins (a compression split must keep
     ``'compression'`` even if a stale end_session() lands later); reopen_session() to re-end."""
-    holder._execute_write(lambda conn: _end_and_bump(holder,
-        conn, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
-        (time.time(), end_reason, session_id), session_id, end_reason,
-    ))
+    pending_ts = _cancel_and_drain_coalesced_activity(holder, session_id, prune=True)
+    def _finish(conn):
+        _apply_pending_ts(conn, session_id, pending_ts)
+        return _end_and_bump(
+            holder, conn, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
+            (time.time(), end_reason, session_id), session_id, end_reason,
+        )
+    holder._execute_write(_finish)
 
 
 def _end_and_bump(holder: StoreHolder, conn, sql: str, params: tuple, session_id: str, reason: str) -> int:
@@ -629,36 +637,24 @@ def backfill_repo_roots(holder: StoreHolder, cwd_to_root: dict[str, str]) -> Non
         )
 
 
+_ACTIVITY_COALESCE_INTERVAL_S = 3.0
+
+
 def touch_session_activity(
     holder: StoreHolder, session_id: str, ts: Optional[float] = None, *, description: Optional[str] = None,
     provenance: Optional[ActivityProvenance | str] = None, step_kind=None, step_tool=None,
 ) -> None:
-    """Stamp observation labels only when the durable clock moves forward."""
-    if session_id:
-        from ...workers._lifecycle import worker_activity
-        holder._execute_write(lambda conn: worker_activity(holder, conn, session_id, {
-            'ts': ts, 'description': description, 'provenance': provenance,
-            'step_kind': step_kind, 'step_tool': step_tool,
-        }), patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
+    """Stamp observation labels only when the durable clock moves forward, coalescing repeated
+    identical heartbeats within ``_ACTIVITY_COALESCE_INTERVAL_S`` per session."""
+    touch_session_activity_coalesced(
+        holder, session_id, ts, description=description, provenance=provenance,
+        step_kind=step_kind, step_tool=step_tool, interval_s=_ACTIVITY_COALESCE_INTERVAL_S,
+    )
 
 
 def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
-    """Clear labels without moving activity time, avoiding writes for already idle rows."""
-    if not session_id:
-        return
-    from ...workers._lifecycle import worker_activity_clear
-    from .activity_steps import read_step
-    with holder._read_ctx() as conn:
-        row = conn.execute('SELECT * FROM sessions WHERE id=?', (session_id,)).fetchone()
-        if row is None:
-            return
-        labels = dict(row)
-        kind, tool = read_step(conn, session_id, labels)
-        if (not labels['last_activity_description'] and labels['last_activity_provenance'] in (None, '', 'unknown')
-                and kind in (None, 'idle') and tool is None):
-            return
-    holder._execute_write(lambda conn: worker_activity_clear(holder, conn, session_id, {}),
-                          patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
+    """Clear labels without moving activity time, flushing/canceling pending coalesced touches first."""
+    clear_session_activity_labels_coalesced(holder, session_id)
 
 
 
@@ -1845,6 +1841,7 @@ def discard_unadmitted_session(holder: StoreHolder, session_id: str, *, media_ro
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return (session_id,) if cur.rowcount > 0 else ()
+    _cancel_and_drain_coalesced_activity(holder, session_id, prune=True)
     result = holder._execute_write(_do)
     if result is None:
         return delete_session(holder, session_id, media_root=media_root)

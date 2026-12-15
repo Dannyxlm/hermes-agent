@@ -38,10 +38,11 @@ from hermes_cli.config import get_process_hermes_home
 from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.profiles import ProfileIdentitySettlementPending
 from hermes_cli.profile_export.server import Download, save_archive
-from hermes_cli.web_server_gateway import _strip_session_list_rows
+from hermes_cli.web_server_gateway import _strip_session_list_rows, invalidate_roster_host_cache
+from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
 from hermes_cli.web_routers.profile_sessions_cache import (
-    invalidate_profile_cache, invalidate_projects_tree_cache, listing_db_version, profile_revision,
-    ListingSnapshot, profile_sessions_response_cache)
+    db_file_identity, invalidate_profile_cache, invalidate_projects_tree_cache, listing_db_version,
+    listing_state_revision, profile_revision, ListingSnapshot, profile_sessions_response_cache)
 from hermes_constants import get_hermes_home_override
 from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
@@ -234,6 +235,136 @@ def _row_root(row):
     return row.get("_lineage_root_id") or row["id"]
 
 
+_PREVIEW_LRU_MAX_ENTRIES = 4096
+_PREVIEW_LRU: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_PREVIEW_LRU_LOCK = threading.Lock()
+
+
+def _preview_store_identity(home) -> Optional[tuple[str, int, int]]:
+    db_path = _profile_state_db(home)
+    if db_path is None:
+        return None
+    try:
+        stat = db_path.stat()
+        resolved = str(db_path.resolve())
+    except OSError:
+        return None
+    return (resolved, stat.st_dev, stat.st_ino)
+
+
+def _preview_revision_key(row: dict[str, Any]) -> tuple:
+    return (
+        int(row.get("transcript_revision") or 0),
+        int(row.get("message_count") or 0),
+        row.get("_branched_from"),
+        row.get("_lineage_root_id"),
+        row.get("fork_after_row_id"),
+    )
+
+
+def _preview_lru_get(store_id: Optional[tuple[str, int, int]], row: dict[str, Any]) -> Optional[dict[str, Any]]:
+    if store_id is None:
+        return None
+    sid = row.get("id")
+    if not sid:
+        return None
+    key = (store_id, str(sid), _preview_revision_key(row))
+    with _PREVIEW_LRU_LOCK:
+        hit = _PREVIEW_LRU.get(key)
+        if hit is None:
+            return None
+        _PREVIEW_LRU.move_to_end(key)
+        return dict(hit)
+
+
+def _preview_lru_put(store_id: Optional[tuple[str, int, int]], row: dict[str, Any], payload: dict[str, Any]) -> None:
+    if store_id is None:
+        return
+    sid = row.get("id")
+    if not sid:
+        return
+    key = (store_id, str(sid), _preview_revision_key(row))
+    with _PREVIEW_LRU_LOCK:
+        _PREVIEW_LRU[key] = dict(payload)
+        _PREVIEW_LRU.move_to_end(key)
+        while len(_PREVIEW_LRU) > _PREVIEW_LRU_MAX_ENTRIES:
+            _PREVIEW_LRU.popitem(last=False)
+
+
+def _apply_preview_fields(row: dict[str, Any], payload: dict[str, Any]) -> None:
+    if "preview" in payload:
+        row["preview"] = payload["preview"]
+    if "first_branch_message" in payload:
+        row["first_branch_message"] = payload["first_branch_message"]
+    else:
+        row.pop("first_branch_message", None)
+
+
+def _hydrate_preview_batch(store, rows: list[dict[str, Any]], store_id: Optional[tuple[str, int, int]]) -> None:
+    if not rows:
+        return
+    ordinary = [row for row in rows if not row.get("_branched_from")]
+    branches = [row for row in rows if row.get("_branched_from")]
+    if ordinary:
+        if hasattr(store.sessions, "previews_for"):
+            ids = list(dict.fromkeys(SessionId(str(row["id"])) for row in ordinary))
+            plain = store.sessions.previews_for(ids)
+            for row in ordinary:
+                sid = SessionId(str(row["id"]))
+                if sid in plain:
+                    payload = {"preview": plain[sid]}
+                    _apply_preview_fields(row, payload)
+                    _preview_lru_put(store_id, row, payload)
+        else:
+            selected = [{"id": str(r["id"]), "_lineage_root_id": r.get("_lineage_root_id")} for r in ordinary]
+            hydrated = store.sessions.hydrate_listing(selected, compact_rows=True)
+            by_id = {str(h["id"]): h for h in hydrated}
+            for row in ordinary:
+                h = by_id.get(str(row["id"]))
+                if h is not None:
+                    payload = {"preview": h.get("preview", "")}
+                    _apply_preview_fields(row, payload)
+                    _preview_lru_put(store_id, row, payload)
+    if branches:
+        unique_branches = list({
+            str(r["id"]): {"id": str(r["id"]), "_lineage_root_id": r.get("_lineage_root_id")}
+            for r in branches
+        }.values())
+        projected = store.sessions.hydrate_listing(unique_branches, compact_rows=True)
+        by_id = {str(h["id"]): h for h in projected}
+        for row in branches:
+            h = by_id.get(str(row["id"]))
+            if h is not None:
+                payload = {"preview": h.get("preview", "")}
+                if "first_branch_message" in h:
+                    payload["first_branch_message"] = h["first_branch_message"]
+                _apply_preview_fields(row, payload)
+                _preview_lru_put(store_id, row, payload)
+
+
+def _hydrate_rows_from_preview_lru(
+    rows: list[dict[str, Any]], home, store=None, local_errors: Optional[list[dict[str, str]]] = None,
+    name: str = "",
+) -> bool:
+    if not rows:
+        return True
+    store_id = _preview_store_identity(home)
+    missing: list[dict[str, Any]] = []
+    for row in rows:
+        hit = _preview_lru_get(store_id, row)
+        if hit is not None:
+            _apply_preview_fields(row, hit)
+        else:
+            missing.append(row)
+    if not missing:
+        return True
+    if store is not None:
+        _hydrate_preview_batch(store, missing, store_id)
+        return True
+    loaded = _read_profile_db(name, home, local_errors, lambda s: (_hydrate_preview_batch(s, missing, store_id) or True))
+    return bool(loaded)
+
+
 def _hydrate_profile_windows(windows, reads, now, *, read_previews):
     """Hydrate only the visible roots that the ranking reader did not already fill."""
     previews = {r.name: r.slices.setdefault("previews", {}) for r in reads if r.slices is not None}
@@ -331,9 +462,17 @@ def _read_ranked_windows(targets, errors, now, *, snapshot, scope_for, query, ra
         return {r.name: r.slices for r in reads if r.slices is not None}
 
     def read_previews(store, read, slices, selected):
-        rows = store.sessions.hydrate_listing(list(selected.values()), compact_rows=compact_rows)
+        used_no_preview = False
+        try:
+            rows = store.sessions.hydrate_listing(
+                list(selected.values()), compact_rows=compact_rows, include_preview=False)
+            used_no_preview = True
+        except TypeError:
+            rows = store.sessions.hydrate_listing(list(selected.values()), compact_rows=compact_rows)
         previews = {_row_root(row): row for row in rows}
         if selected.keys() <= previews.keys():
+            if used_no_preview and rows:
+                _hydrate_rows_from_preview_lru(rows, read.home, store=store)
             slices.setdefault("previews", {}).update(previews)
             return slices, True
         # A concurrent delete can remove a ranked root without raising a read error.
@@ -404,6 +543,13 @@ def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
         store = _open_session_db_at_path(db_path, read_only=True)
         return fn(store)
     except Exception as exc:
+        if is_read_plane_only() and is_read_plane_wal_readonly_error(exc):
+            if isinstance(exc, HTTPException) and exc.status_code == 503:
+                raise
+            raise HTTPException(
+                status_code=503,
+                detail="Read plane cannot read closed WAL store; delegating to primary gateway",
+            ) from exc
         _warn_profile_read_error(name, exc)
         if errors is not None:
             errors.append({"profile": name, "error": str(exc)})
@@ -519,6 +665,8 @@ def _sidebar_profile_cache_put(key, value, *, extend=False):
 def _sidebar_profile_cache_clear():
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         _SIDEBAR_PROFILE_CACHE.clear()
+    with _PREVIEW_LRU_LOCK:
+        _PREVIEW_LRU.clear()
     invalidate_profile_cache()
 
 def _profile_state_db(home) -> Optional[Path]:
@@ -648,19 +796,35 @@ def _rank_key(name, home, session_limit):
             ("projects", session_limit))
 
 
-def _project_owner_version(name, home):
+def _project_owner_snapshot(name, home):
     from hermes_cli.projects_db import projects_db_path
     from tui_gateway import server as gateway_server
 
     home = Path(home)
     owner = profile_scope(home=home)
-    if storage_health(owner).storage_state() != StorageState.OK:
-        return object(), None
+    storage_state = storage_health(owner).storage_state()
+    if storage_state != StorageState.OK:
+        return object(), None, object()
+    state_db = store_location(owner)
     with _hermes_home_scope(home):
         policy = gateway_server._repo_discovery_policy()
-        version = (name, str(home), str(home.resolve()), listing_db_version(store_location(owner)),
-                   listing_db_version(projects_db_path()), gateway_server._repo_discovery_policy_key(policy))
-        return version, tuple(policy["exclude_paths"])
+        base_version = (
+            name,
+            str(home),
+            str(home.resolve()),
+            db_file_identity(state_db),
+            listing_db_version(projects_db_path()),
+            gateway_server._repo_discovery_policy_key(policy),
+            storage_state.value,
+        )
+        version = (*base_version, listing_state_revision(state_db)) if is_read_plane_only() else base_version
+        soft = (name, listing_db_version(state_db))
+        return version, tuple(policy["exclude_paths"]), soft
+
+
+def _project_owner_version(name, home):
+    version, exclusions, _soft = _project_owner_snapshot(name, home)
+    return version, exclusions
 
 
 def _csv_list(value: Optional[str]) -> list[str]:
@@ -1190,17 +1354,33 @@ def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Opti
         key = _rank_key(name, home, session_limit)
         cached = _sidebar_profile_cache_get(key) if key else None
 
+        def _fetch_project_tree_rows(store):
+            try:
+                return gateway_server._project_tree_rows(store, session_limit, include_preview=False)
+            except TypeError:
+                return gateway_server._project_tree_rows(store, session_limit)
+
         def build(store):
             with _hermes_home_scope(home):
                 rows = cached
-                if key is not None and rows is None:
-                    rows = gateway_server._project_tree_rows(store, session_limit)
-                    if key[1] == _sidebar_version(Path(key[0]), home):
+                if rows is None:
+                    rows = _fetch_project_tree_rows(store)
+                    if key is not None and key[1] == _sidebar_version(Path(key[0]), home):
                         _sidebar_profile_cache_put(key, rows)
                 tree, _active_id = gateway_server._build_project_tree(
                     None, preview_limit=preview_limit, hydrate=False, session_limit=session_limit,
                     include_discovered=False, persistence=store, ranked_sessions=rows,
-                    excluded_paths=exclusions.get(name))
+                    excluded_paths=exclusions.get(name), include_preview=False)
+                visible_rows = [
+                    row
+                    for project in tree.get("projects") or []
+                    for row in project.get("previewSessions") or []
+                    if isinstance(row, dict) and row.get("id")
+                ]
+                if visible_rows and not _hydrate_rows_from_preview_lru(
+                    visible_rows, home, store=store, local_errors=local_errors, name=name
+                ):
+                    return None
                 return tree
 
         if cached is None:
@@ -1211,6 +1391,13 @@ def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Opti
             try:
                 tree = build(None)
             except Exception as exc:  # health: allow BLE001 -- surface per-owner errors and log once via the shared reader
+                if is_read_plane_only() and is_read_plane_wal_readonly_error(exc):
+                    if isinstance(exc, HTTPException) and exc.status_code == 503:
+                        raise
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Read plane cannot read closed WAL store; delegating to primary gateway",
+                    ) from exc
                 _warn_profile_read_error(name, exc)
                 local_errors.append({"profile": name, "error": str(exc)})
                 tree = None
@@ -1344,6 +1531,7 @@ async def create_profile_endpoint(body: ProfileCreate):
             fn=lambda: _spawn_install(ident))}
         for ident in ((i or "").strip() for i in body.hub_skills) if ident]
 
+    invalidate_roster_host_cache()
     invalidate_profile_cache()
     return {"ok": True, "name": body.name, "path": str(path), "model_set": result.model_set,
             "model_error": result.model_error, "mcp_written": result.mcp_written,
@@ -1380,6 +1568,7 @@ async def set_active_profile_endpoint(body: ProfileActiveUpdate):
     with _profile_errors("POST /api/profiles/active failed"):
         # Stats the target, creates the state directory, writes via temp file + replace.
         await run_in_threadpool(profiles_mod.set_active_profile, body.name)
+    invalidate_roster_host_cache()
     invalidate_profile_cache()
     return {"ok": True, "active": profiles_mod.normalize_profile_name(body.name)}
 
@@ -1441,6 +1630,7 @@ async def rename_profile_endpoint(name: str, body: ProfileRename):
         is_default = profiles_mod.normalize_profile_name(name) == "default"
     except ValueError:
         is_default = False
+    invalidate_roster_host_cache()
     invalidate_profile_cache()
     if is_default:
         return {"ok": True, "name": "default", "display_name": body.new_name.strip(), "path": str(path)}
@@ -1465,6 +1655,7 @@ async def delete_profile_endpoint(name: str):
     except ProfileIdentitySettlementPending as exc:
         return {"ok": True, "path": str(exc.path), "identity_settled": False,
                 "settlement_pending": True, "retry_command": exc.retry_command}
+    invalidate_roster_host_cache()
     invalidate_profile_cache()
     return {"ok": True, "path": str(path)}
 
@@ -1618,6 +1809,7 @@ async def import_profile_endpoint(body: ProfileImport):
         desktop_overlay = _best_effort(
             "Reading desktop.json from imported profile %s failed", imported,
             fn=lambda: _read_desktop_overlay(profile_dir))
+    invalidate_roster_host_cache()
     invalidate_profile_cache()
     return {"ok": True, "name": imported, "path": str(profile_dir), "desktop": desktop_overlay}
 

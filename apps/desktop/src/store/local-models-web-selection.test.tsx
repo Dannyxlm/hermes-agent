@@ -222,8 +222,7 @@ describe('Webapp (no Electron preload flag): configured Local models are selecta
 
     const { result: statusbar } = renderHook(() => useSystemResourcesStatusbarItem())
 
-    expect(statusbar.current.hidden).toBe(true)
-    expect(statusbar.current.toggleLabel).toBeUndefined()
+    expect(statusbar.current).toBeNull()
 
     expect(hermes.getLocalModelsStatus).not.toHaveBeenCalled()
     expect(hermes.getLocalModelsJobs).not.toHaveBeenCalled()

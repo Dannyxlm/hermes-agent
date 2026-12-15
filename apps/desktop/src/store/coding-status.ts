@@ -37,6 +37,8 @@ import { $workspaceChangeTick } from './workspace-events'
 // touching the conversation/system-prompt cache.
 
 const REPO_STATUS_REFRESH_DEBOUNCE_MS = 100
+const REPO_STATUS_AUTO_TTL_MS = 5_000
+const REPO_STATUS_FOCUS_COOLDOWN_MS = 5_000
 
 const normalizeCwd = (cwd?: null | string): null | string => cwd?.trim() || null
 
@@ -261,7 +263,8 @@ function setRepoWorktreesEntry(target: string, worktrees: HermesGitWorktree[]): 
 }
 
 interface RepoStatusRefreshRequest {
-  probe: (cwd: string) => Promise<HermesRepoStatus | null>
+  fresh: boolean
+  probe: (cwd: string, options?: { fresh?: boolean }) => Promise<HermesRepoStatus | null>
   seq: number
   target: string
 }
@@ -276,10 +279,14 @@ const pendingByCwd = new Map<string, RepoStatusRefreshRequest>()
 // A later automatic refresh can supersede an explicit read in the same drain.
 // Honor that caller even if the rail disappears before dispatch.
 const explicitCwds = new Set<string>()
+const lastProbedAtByCwd = new Map<string, number>()
+let lastFocusRefreshAt = -Infinity
 let repoStatusRefreshInFlight: Promise<void> | null = null
 let repoStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null
 const scheduledCwds = new Set<string>()
 let scheduledAllTargets = false
+let scheduledBypassTtl = false
+let scheduledFresh = false
 
 const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
 const needsAutomaticRefresh = (target: string) =>
@@ -318,14 +325,14 @@ async function loadWorktrees(target: string, seq: number): Promise<void> {
  * backend, or a missing probe clears that cwd's entry so its rail hides
  * rather than showing stale data.
  */
-async function runRepoStatusRefresh({ probe, seq, target }: RepoStatusRefreshRequest): Promise<void> {
+async function runRepoStatusRefresh({ fresh, probe, seq, target }: RepoStatusRefreshRequest): Promise<void> {
   // A slow preceding status can outlive both a tile and the visible tab.
   if (!explicitCwds.has(target) && !needsAutomaticRefresh(target)) {
     return
   }
 
   try {
-    const status = await probe(target)
+    const status = await (fresh ? probe(target, { fresh: true }) : probe(target))
 
     // Drop the result if a newer refresh for this cwd started while we were
     // probing — the newer probe owns the entry.
@@ -333,6 +340,7 @@ async function runRepoStatusRefresh({ probe, seq, target }: RepoStatusRefreshReq
       return
     }
 
+    lastProbedAtByCwd.set(target, Date.now())
     setRepoStatusEntry(target, status)
 
     // Worktrees only matter inside a repo; clear them otherwise.
@@ -369,10 +377,10 @@ async function drainRepoStatusRefreshes(): Promise<void> {
 }
 
 export function refreshRepoStatus(cwd?: null | string): Promise<void> {
-  return enqueueRepoStatus(cwd, true)
+  return enqueueRepoStatus(cwd, true, true)
 }
 
-function enqueueRepoStatus(cwd: null | string | undefined, explicit: boolean): Promise<void> {
+function enqueueRepoStatus(cwd: null | string | undefined, explicit: boolean, fresh = explicit): Promise<void> {
   const target = normalizeCwd(cwd ?? $currentCwd.get())
   const probe = desktopGit()?.repoStatus
 
@@ -396,14 +404,24 @@ function enqueueRepoStatus(cwd: null | string | undefined, explicit: boolean): P
     return repoStatusRefreshInFlight || Promise.resolve()
   }
 
+  if (!explicit) {
+    const lastProbedAt = lastProbedAtByCwd.get(target)
+
+    if (lastProbedAt !== undefined && Date.now() - lastProbedAt < REPO_STATUS_AUTO_TTL_MS) {
+      return repoStatusRefreshInFlight || Promise.resolve()
+    }
+  }
+
   const seq = (seqByCwd.get(target) ?? 0) + 1
 
   if (explicit) {
     explicitCwds.add(target)
   }
 
+  const mergedFresh = fresh || Boolean(pendingByCwd.get(target)?.fresh)
+
   seqByCwd.set(target, seq)
-  pendingByCwd.set(target, { probe, seq, target })
+  pendingByCwd.set(target, { fresh: mergedFresh, probe, seq, target })
   $repoStatusLoading.set(true)
 
   if (!repoStatusRefreshInFlight) {
@@ -446,10 +464,18 @@ export async function refreshAllRepoStatuses(): Promise<void> {
 // `cwd` scopes the refresh to one worktree; omit it to re-probe every
 // on-screen worktree (turn settle, window focus — the tree may have changed
 // under any of them).
-function scheduleRepoStatusRefresh(cwd?: null | string): void {
+function scheduleRepoStatusRefresh(cwd?: null | string, bypassTtl = false, fresh = false): void {
   // A single visibility return will recompute the complete live set.
   if (isHidden()) {
     return
+  }
+
+  if (bypassTtl) {
+    scheduledBypassTtl = true
+  }
+
+  if (fresh) {
+    scheduledFresh = true
   }
 
   if (cwd === undefined) {
@@ -469,6 +495,8 @@ function scheduleRepoStatusRefresh(cwd?: null | string): void {
   repoStatusRefreshTimer = setTimeout(() => {
     repoStatusRefreshTimer = null
     const targets = new Set(scheduledCwds)
+    const shouldBypassTtl = scheduledBypassTtl
+    const shouldFresh = scheduledFresh
 
     if (scheduledAllTargets) {
       for (const target of refreshTargets()) {
@@ -478,10 +506,15 @@ function scheduleRepoStatusRefresh(cwd?: null | string): void {
 
     scheduledCwds.clear()
     scheduledAllTargets = false
+    scheduledBypassTtl = false
+    scheduledFresh = false
 
     for (const target of targets) {
       if (needsAutomaticRefresh(target)) {
-        void enqueueRepoStatus(target, false)
+        if (shouldBypassTtl) {
+          lastProbedAtByCwd.delete(target)
+        }
+        void enqueueRepoStatus(target, false, shouldFresh)
       }
     }
   }, REPO_STATUS_REFRESH_DEBOUNCE_MS)
@@ -495,44 +528,59 @@ function scheduleRepoStatusRefresh(cwd?: null | string): void {
 // computed re-keys instantly (a keyboard action in the switch-to-probe gap can
 // only ever see the NEW repo's last-known facts, never the previous
 // worktree's), then the debounced probe refreshes that repo's truth.
-$currentCwd.subscribe(cwd => scheduleRepoStatusRefresh(cwd))
+$currentCwd.subscribe(cwd => scheduleRepoStatusRefresh(cwd, true))
 
 // Switching sessions can land on the same cwd but a different checked-out
 // branch (the agent ran `git checkout` in another session's terminal). The cwd
 // subscription above won't fire when the path is identical, so the branch label
 // would stay stale until a window focus or turn-settle triggers a refresh.
 // Treat the stored-session id as a structural edge in its own right.
-$selectedStoredSessionId.subscribe(() => scheduleRepoStatusRefresh())
+$selectedStoredSessionId.subscribe(() => scheduleRepoStatusRefresh(undefined, true))
 
 // A worktree add/remove (desktop op, or the agent's out-of-band git in a settled
 // turn / a window refocus — both already bump this token) → re-probe.
-$worktreeRefreshToken.subscribe(() => scheduleRepoStatusRefresh())
+$worktreeRefreshToken.subscribe(() => scheduleRepoStatusRefresh(undefined, false))
 
-// A file-mutating tool finished (event-driven, not polled) → re-probe so the
-// rails' branch/+/- move exactly when an agent touches a tree. Unscoped on
-// purpose: the tool may belong to a background tile's session, so every
-// on-screen worktree re-probes, not just the primary.
-$workspaceChangeTick.subscribe(() => scheduleRepoStatusRefresh())
+// A file-mutating tool finished (event-driven, not polled) → defer while a turn is
+// actively streaming ($busy) so one trailing turn-settle probe runs instead of
+// spawning git status on every single tool call.
+$workspaceChangeTick.subscribe(() => {
+  if ($busy.get()) {
+    return
+  }
+  scheduleRepoStatusRefresh(undefined, false)
+})
 
-// A turn settling is the backstop for changes no tool diff announced (e.g. a
-// raw `git` in the terminal): one final refresh when the agent goes idle.
+// A turn settling is the backstop for changes inside/outside tools: run one
+// consolidated refresh when the agent goes idle.
 let prevBusy = $busy.get()
 
 $busy.subscribe(busy => {
   if (prevBusy && !busy) {
-    scheduleRepoStatusRefresh()
+    scheduleRepoStatusRefresh(undefined, true, true)
   }
 
   prevBusy = busy
 })
 
-// Window focus: external changes while we were away (an outside terminal).
+// Window focus: external changes while we were away, throttled by a 5s cooldown.
 if (typeof window !== 'undefined') {
-  window.addEventListener('focus', () => scheduleRepoStatusRefresh())
+  window.addEventListener('focus', () => {
+    const now = Date.now()
+    if (now - lastFocusRefreshAt < REPO_STATUS_FOCUS_COOLDOWN_MS) {
+      return
+    }
+    lastFocusRefreshAt = now
+    scheduleRepoStatusRefresh(undefined, false)
+  })
 }
 
 if (typeof document !== 'undefined') {
-  document.addEventListener('visibilitychange', () => scheduleRepoStatusRefresh())
+  document.addEventListener('visibilitychange', () => {
+    if (!isHidden()) {
+      scheduleRepoStatusRefresh(undefined, true)
+    }
+  })
 }
 
 /** Test-only: drop in-flight / pending / registered state so cases don't leak. */
@@ -544,6 +592,10 @@ export function _resetCodingStatusForTests(): void {
 
   scheduledCwds.clear()
   scheduledAllTargets = false
+  scheduledBypassTtl = false
+  scheduledFresh = false
+  lastFocusRefreshAt = -Infinity
+  lastProbedAtByCwd.clear()
   pendingByCwd.clear()
   explicitCwds.clear()
   seqByCwd.clear()

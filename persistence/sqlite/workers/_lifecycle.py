@@ -51,7 +51,13 @@ def worker_create(holder, conn, session_id, payload):
 def worker_end(holder, conn, session_id, payload):
     if set(payload) != {'end_reason'} or not isinstance(payload['end_reason'], str) or not payload['end_reason']:
         raise AuthorityRefusal('invalid_params')
-    from ..conversation._store.sessions import _end_and_bump
+    from ..conversation._store.sessions import _cancel_coalesced_activity_nonblocking, _end_and_bump
+    pending_ts = _cancel_coalesced_activity_nonblocking(holder, session_id, prune=True)
+    if pending_ts is not None:
+        conn.execute(
+            "UPDATE sessions SET last_activity_at=? WHERE id=? AND (last_activity_at IS NULL OR last_activity_at<?)",
+            (pending_ts, session_id, pending_ts),
+        )
     _end_and_bump(holder, conn,
         'UPDATE sessions SET ended_at=?,end_reason=? WHERE id=? AND ended_at IS NULL',
         (time.time(), payload['end_reason'], session_id), session_id, payload['end_reason'])
@@ -148,6 +154,13 @@ def worker_activity_clear(holder, conn, session_id, payload):
     from session_rules.activity import ActivityProvenance
     if payload:
         raise AuthorityRefusal('invalid_params')
+    from ..conversation._store.sessions import _cancel_coalesced_activity_nonblocking
+    pending_ts = _cancel_coalesced_activity_nonblocking(holder, session_id, prune=True)
+    if pending_ts is not None:
+        conn.execute(
+            'UPDATE sessions SET last_activity_at=? WHERE id=? AND (last_activity_at IS NULL OR last_activity_at<?)',
+            (pending_ts, session_id, pending_ts),
+        )
     from ..conversation._store.activity_steps import write_step
     updated = conn.execute('UPDATE sessions SET last_activity_description=?,last_activity_provenance=? WHERE id=?',
                            ('', ActivityProvenance.UNKNOWN.value, session_id))

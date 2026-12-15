@@ -20,7 +20,7 @@ import { $gatewayReadyAt } from './live-sync'
 import { $activeGatewayProfile } from './profile'
 import { $projectScope, ALL_PROJECTS } from './project-scope'
 import * as projects from './projects'
-import { $activeSessionId, $currentCwd, $gatewayState, $selectedStoredSessionId } from './session'
+import { $activeSessionId, $busy, $connection, $currentCwd, $gatewayState, $selectedStoredSessionId } from './session'
 import { $sessionStates } from './session-states'
 import { $workspaceChangeTick } from './workspace-events'
 
@@ -87,7 +87,7 @@ describe('refreshRepoStatus', () => {
     stubProbe(probe)
     $currentCwd.set('/active/repo')
     await refreshRepoStatus()
-    expect(probe).toHaveBeenCalledWith('/active/repo')
+    expect(probe).toHaveBeenCalledWith('/active/repo', { fresh: true })
     expect($repoStatus.get()).toEqual(sampleStatus)
   })
 
@@ -261,7 +261,7 @@ describe('refreshRepoStatus', () => {
 
     // Imperative reads must still settle, including when no rail owns this path.
     await refreshRepoStatus('/explicit')
-    expect(probe.mock.calls).toEqual([['/explicit']])
+    expect(probe.mock.calls).toEqual([['/explicit', { fresh: true }]])
     probe.mockClear()
     visibility.mockReturnValue('visible')
     document.dispatchEvent(new Event('visibilitychange'))
@@ -287,7 +287,7 @@ describe('refreshRepoStatus', () => {
     releaseExplicit?.()
     first.resolve(sampleStatus)
     await drain
-    expect(probe.mock.calls).toEqual([['/slow'], ['/explicit'], ['/current']])
+    expect(probe.mock.calls).toEqual([['/slow', { fresh: true }], ['/explicit', { fresh: true }], ['/current']])
     expect(repoStatusForCwd('/explicit').get()).toEqual(sampleStatus)
     expect($repoStatusLoading.get()).toBe(false)
   })
@@ -497,5 +497,109 @@ describe('detached new-worktree shortcut', () => {
     await openWorktreeDialog({ repoPath: '/chosen' })
     expect(projects.$worktreeDialog.get()?.repoPath).toBe('/chosen')
     expect(read).not.toHaveBeenCalled()
+  })
+})
+
+describe('coding-status throttling and busy deferral', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    _resetCodingStatusForTests()
+    $busy.set(false)
+    $currentCwd.set('')
+    $selectedStoredSessionId.set(null)
+    vi.advanceTimersByTime(200)
+  })
+
+  afterEach(() => {
+    $busy.set(false)
+    _resetCodingStatusForTests()
+    Reflect.deleteProperty(window as unknown as Record<string, unknown>, 'hermesDesktop')
+    vi.useRealTimers()
+  })
+
+  it('defers $workspaceChangeTick probes while $busy is true and runs one trailing probe on settle', async () => {
+    const probe = vi.fn(async () => sampleStatus)
+    stubProbe(probe)
+    $currentCwd.set('/repo')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).toHaveBeenCalledTimes(1)
+    probe.mockClear()
+
+    $busy.set(true)
+    $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+    $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(probe).not.toHaveBeenCalled()
+
+    $busy.set(false)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).toHaveBeenCalledTimes(1)
+  })
+
+  it('applies a 5s per-cwd TTL and 5s focus cooldown on automatic probes while explicit refreshRepoStatus bypasses TTL', async () => {
+    const probe = vi.fn(async () => sampleStatus)
+    stubProbe(probe)
+    $currentCwd.set('/repo')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).toHaveBeenCalledTimes(1)
+    probe.mockClear()
+
+    // Within 5s TTL: repeated worktree/workspace/focus edges do not re-probe.
+    window.dispatchEvent(new Event('focus'))
+    $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).not.toHaveBeenCalled()
+
+    // Explicit refreshRepoStatus bypasses the 5s TTL immediately.
+    await refreshRepoStatus('/repo')
+    expect(probe).toHaveBeenCalledTimes(1)
+  })
+
+  it('passes fresh=1 on explicit and turn-settle probes while omitting it on routine ambient probes', async () => {
+    const api = vi.fn(async ({ path }: { path: string }) =>
+      path.startsWith('/api/git/status') ? sampleStatus : { worktrees: [] }
+    )
+    const statusPaths = () =>
+      api.mock.calls
+        .map(([req]) => req.path)
+        .filter((path: string) => path.startsWith('/api/git/status'))
+
+    ;(window as unknown as { hermesDesktop?: unknown }).hermesDesktop = { api }
+    $connection.set({ mode: 'remote' } as never)
+
+    try {
+      // Routine ambient probe (cwd change) omits fresh=1.
+      $currentCwd.set('/srv/repo')
+      await vi.advanceTimersByTimeAsync(200)
+      expect(statusPaths()).toEqual(['/api/git/status?path=%2Fsrv%2Frepo'])
+      api.mockClear()
+
+      // Routine ambient probe (focus after TTL + cooldown) omits fresh=1.
+      await vi.advanceTimersByTimeAsync(6_000)
+      window.dispatchEvent(new Event('focus'))
+      await vi.advanceTimersByTimeAsync(200)
+      expect(statusPaths()).toEqual(['/api/git/status?path=%2Fsrv%2Frepo'])
+      api.mockClear()
+
+      // Routine ambient probe ($workspaceChangeTick after TTL) omits fresh=1.
+      await vi.advanceTimersByTimeAsync(6_000)
+      $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(statusPaths()).toEqual(['/api/git/status?path=%2Fsrv%2Frepo'])
+      api.mockClear()
+
+      // Turn-settle probe ($busy true -> false) passes fresh=1 to bypass the server 3s cache.
+      $busy.set(true)
+      $busy.set(false)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(statusPaths()).toEqual(['/api/git/status?path=%2Fsrv%2Frepo&fresh=1'])
+      api.mockClear()
+
+      // Explicit refreshRepoStatus passes fresh=1.
+      await refreshRepoStatus('/srv/repo')
+      expect(statusPaths()).toEqual(['/api/git/status?path=%2Fsrv%2Frepo&fresh=1'])
+    } finally {
+      $connection.set(null)
+    }
   })
 })

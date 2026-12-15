@@ -37,6 +37,8 @@ _SYSTEMD_SCOPE_PROBED_AT = 0.0
 # Both verdicts expire: the user bus can vanish after a True (session logout without linger,
 # #110803) and reappear after a False (linger enabled later, #104893).
 _SYSTEMD_SCOPE_PROBE_TTL_SECONDS = 60.0
+_SYSTEMD_SCOPE_FAILURE_PROBE_TTL_SECONDS = 5.0
+_SYSTEMD_SCOPE_PROBE_TIMEOUT_SECONDS = 8
 # systemd >= 254 expands ``$$``/``${X}`` in a ``--scope`` command line itself unless told not to;
 # older systemd-run rejects the option (and never expanded there), so the probe drops it on rejection.
 _SYSTEMD_RUN_NO_EXPAND = True
@@ -187,7 +189,8 @@ def _systemd_scope_cached() -> Optional[bool]:
     """Cached probe verdict, or None when a (re)probe is due."""
     if _SYSTEMD_SCOPE_AVAILABLE is None:
         return None
-    stale = time.monotonic() - _SYSTEMD_SCOPE_PROBED_AT >= _SYSTEMD_SCOPE_PROBE_TTL_SECONDS
+    ttl = _SYSTEMD_SCOPE_PROBE_TTL_SECONDS if _SYSTEMD_SCOPE_AVAILABLE else _SYSTEMD_SCOPE_FAILURE_PROBE_TTL_SECONDS
+    stale = time.monotonic() - _SYSTEMD_SCOPE_PROBED_AT >= ttl
     return None if stale else _SYSTEMD_SCOPE_AVAILABLE
 
 
@@ -222,7 +225,7 @@ def _systemd_run_user_scope_available() -> bool:
                         result = subprocess.run(
                             _systemd_scope_argv(binary, probe_unit, "/bin/sh", "-c", "exit 0"),
                             stdin=subprocess.DEVNULL, capture_output=True,
-                            timeout=3,
+                            timeout=_SYSTEMD_SCOPE_PROBE_TIMEOUT_SECONDS,
                             env=systemd_user_bus_env(),
                             check=False,
                         )

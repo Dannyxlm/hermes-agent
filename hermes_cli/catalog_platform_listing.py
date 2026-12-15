@@ -132,13 +132,13 @@ def available_catalog_platforms(provided: Optional[Collection[str]] = None) -> l
     has not loaded (:func:`installed_catalog_names`). Never raises; an unreadable catalog lists nothing."""
     from hermes_cli.default_plugins import fetch_allowed
     from hermes_cli.memory_provider_migration import _install_command
-    from hermes_cli.plugin_catalog import load_catalog_live, match_removed, resolved_removed_entries
+    from hermes_cli.plugin_catalog import _load_catalog_live_readonly, match_removed, resolved_removed_entries
     from hermes_cli.plugin_catalog_presence import disclosure, first_sentence
     from hermes_constants import get_hermes_home
 
     home = get_hermes_home()
     have = (provided_platforms() if provided is None else frozenset(provided)) | installed_catalog_names()
-    entries = [e for e in load_catalog_live() if e.category == "platform" and e.name not in have]
+    entries = [e for e in _load_catalog_live_readonly() if e.category == "platform" and e.name not in have]
     offered: list[tuple[Any, Badge]] = []
     for entry in entries:
         badge = badge_for(entry)

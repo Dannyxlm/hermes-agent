@@ -96,6 +96,8 @@ def test_status_unusual_refs_agree_with_the_hosts_exact_git_lookup(repo, ref):
 def test_route_reads_mutations_immediately_after_completed_flight(repo, monkeypatch, linked_worktree):
     import asyncio
     from hermes_cli.web_routers import git as router
+    monkeypatch.setattr(router, '_GIT_STATUS_CACHE_TTL_S', 0.0)
+    router.invalidate_git_status_cache(all_roots=True)
     if linked_worktree:
         target = repo.parent / 'linked'
         _git(repo, 'worktree', 'add', '-b', 'linked-status', str(target))
@@ -311,3 +313,115 @@ async def test_later_git_status_still_runs_after_a_started_probe_fails(tmp_path,
     assert await second == {'changed': 1}
     assert len(calls) == 2
     assert router._git_status_flights == {}
+
+
+@pytest.mark.parametrize("linked_worktree", [False, True])
+def test_route_fresh_bypasses_production_ttl_and_refreshes_cache(repo, monkeypatch, linked_worktree):
+    """P1-4: with production 3s TTL, fresh=True bypasses cached status after out-of-band edits and refreshes cache."""
+    import asyncio
+    from hermes_cli.web_routers import git as router
+
+    monkeypatch.setattr(router, "_GIT_STATUS_CACHE_TTL_S", 3.0)
+    router.invalidate_git_status_cache(all_roots=True)
+    if linked_worktree:
+        target = repo.parent / "linked-fresh"
+        _git(repo, "worktree", "add", "-b", "linked-fresh-br", str(target))
+        repo = target
+    else:
+        _git(repo, "checkout", "--", "a.txt")
+        (repo / "new.py").unlink()
+
+    calls = []
+    original = web_git.repo_status
+
+    def counted(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(web_git, "repo_status", counted)
+
+    async def exercise():
+        s1 = await router.git_status_route(str(repo))
+        assert s1["changed"] == 0
+        assert len(calls) == 1
+
+        # Out-of-band edit stays hidden inside production 3s TTL on normal poll...
+        (repo / "a.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+        s_cached = await router.git_status_route(str(repo))
+        assert s_cached["changed"] == 0
+        assert len(calls) == 1
+
+        # ...but fresh=True bypasses the cache immediately and refreshes it!
+        s_fresh = await router.git_status_route(str(repo), fresh=True)
+        assert s_fresh["changed"] == 1
+        assert len(calls) == 2
+
+        # Subsequent normal poll serves the refreshed result from cache (no extra probe).
+        s_after = await router.git_status_route(str(repo))
+        assert s_after["changed"] == 1
+        assert len(calls) == 2
+
+    asyncio.run(exercise())
+
+
+def test_route_mutation_invalidates_subdir_cross_profile_and_linked_worktree(repo, tmp_path, monkeypatch):
+    """P1-4: common-dir cache keying (no home) invalidates subdir, cross-profile, and linked worktree entries."""
+    import asyncio
+    from hermes_cli.web_routers import git as router
+
+    monkeypatch.setattr(router, "_GIT_STATUS_CACHE_TTL_S", 3.0)
+    router.invalidate_git_status_cache(all_roots=True)
+
+    subdir = repo / "nested" / "sub"
+    subdir.mkdir(parents=True)
+    (subdir / "s.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "nested/sub/s.txt")
+    _git(repo, "commit", "-qm", "add nested file")
+    _git(repo, "checkout", "--", "a.txt")
+    (repo / "new.py").unlink()
+
+    linked = repo.parent / "linked-common"
+    _git(repo, "worktree", "add", "-b", "linked-common-br", str(linked))
+    (linked / "linked_dirty.txt").write_text("dirty\n", encoding="utf-8")
+
+    prof_a = tmp_path / "prof-a"
+    prof_b = tmp_path / "prof-b"
+    prof_a.mkdir()
+    prof_b.mkdir()
+
+    calls = []
+    original = web_git.repo_status
+
+    def counted(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(web_git, "repo_status", counted)
+
+    async def exercise():
+        # Warm cache under Profile A for repo root, subdirectory, and linked worktree.
+        monkeypatch.setenv("HERMES_HOME", str(prof_a))
+        s_root = await router.git_status_route(str(repo))
+        s_sub = await router.git_status_route(str(subdir))
+        s_wt = await router.git_status_route(str(linked))
+        assert s_root["changed"] == 0
+        assert s_sub["changed"] == 0
+        assert s_wt["changed"] == 1  # linked worktree keeps its own distinct status!
+        assert len(calls) == 3
+
+        # Mutate under Profile B via subdirectory path: MUST invalidate repo root, subdir, and linked worktree!
+        monkeypatch.setenv("HERMES_HOME", str(prof_b))
+        (subdir / "s.txt").write_text("edited\n", encoding="utf-8")
+        await router.git_stage_route(router.GitFileBody(path=str(subdir), file="s.txt"))
+
+        # Back under Profile A: repo root and subdir immediately reflect the staged change!
+        monkeypatch.setenv("HERMES_HOME", str(prof_a))
+        s_root2 = await router.git_status_route(str(repo))
+        s_sub2 = await router.git_status_route(str(subdir))
+        s_wt2 = await router.git_status_route(str(linked))
+        assert s_root2["staged"] == 1
+        assert s_sub2["staged"] == 1
+        assert s_wt2["changed"] == 1
+        assert len(calls) == 6
+
+    asyncio.run(exercise())

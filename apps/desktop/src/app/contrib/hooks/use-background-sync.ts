@@ -837,8 +837,11 @@ const ACTIVE_MESSAGING_SESSION_BACKSTOP_INTERVAL_MS = 30_000
 const LIVE_SESSION_STATUS_POLL_INTERVAL_MS = 1_500
 // With change events the snapshot re-pulls on every sessions.changed tick, so
 // the interval only covers the degraded-socket edge the stream can't replay
-// (see rehydrateLiveSessionStatuses) — 30s is plenty for that.
-const LIVE_SESSION_STATUS_BACKSTOP_INTERVAL_MS = 30_000
+// (see rehydrateLiveSessionStatuses) — 60s keeps idle backstop quiet.
+const LIVE_SESSION_STATUS_BACKSTOP_INTERVAL_MS = 60_000
+// Coalesce rapid sessions.changed bursts so one turn storm produces a leading
+// and at most one trailing session.active_list RPC inside the cooldown window.
+const LIVE_SESSION_STATUS_CHANGE_TICK_GAP_MS = 2_500
 // Coalesce tick-driven cron refreshes the same way: trailing-edge scheduled and
 // held while the window is not actively viewed.
 const CRON_CHANGE_TICK_GAP_MS = 15_000
@@ -1456,6 +1459,8 @@ export function useBackgroundSync({
     let cancelled = false
     let inFlight = false
     let refreshPending = false
+    let lastChangeTickAt = 0
+    let changeTickTimer: null | number = null
 
     const refreshLiveStatuses = async () => {
       if (cancelled) {
@@ -1499,11 +1504,42 @@ export function useBackgroundSync({
       }
     }
 
+    const scheduleChangeLiveStatuses = () => {
+      if (cancelled) {
+        return
+      }
+
+      const since = Date.now() - lastChangeTickAt
+
+      if (since >= LIVE_SESSION_STATUS_CHANGE_TICK_GAP_MS) {
+        if (changeTickTimer !== null) {
+          window.clearTimeout(changeTickTimer)
+          changeTickTimer = null
+        }
+
+        lastChangeTickAt = Date.now()
+        void refreshLiveStatuses()
+      } else if (changeTickTimer === null) {
+        changeTickTimer = window.setTimeout(() => {
+          changeTickTimer = null
+
+          if (cancelled) {
+            return
+          }
+
+          if (windowIsActivelyViewed({ focused: document.hasFocus(), visibilityState: document.visibilityState })) {
+            lastChangeTickAt = Date.now()
+            void refreshLiveStatuses()
+          }
+        }, LIVE_SESSION_STATUS_CHANGE_TICK_GAP_MS - since)
+      }
+    }
+
     const unsubscribe = $sessionsChangeTick.listen(tick => {
       const notice = sessionsChangeNoticeForTick(tick)
 
       if (sessionsNoticeMatchesOwner(notice, activeConnectionId, activeGatewayProfile)) {
-        void refreshLiveStatuses()
+        scheduleChangeLiveStatuses()
       }
     })
 
@@ -1516,6 +1552,11 @@ export function useBackgroundSync({
 
     return () => {
       cancelled = true
+
+      if (changeTickTimer !== null) {
+        window.clearTimeout(changeTickTimer)
+      }
+
       unsubscribe()
       dispose()
     }
@@ -1617,6 +1658,9 @@ export function useBackgroundSync({
         }
       }
     )
+
+    // Decoupled from refreshSessions(): run one initial cron fetch per open gateway.
+    scheduleCronRefresh()
 
     return () => {
       unsubscribe()

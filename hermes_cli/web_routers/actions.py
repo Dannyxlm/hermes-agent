@@ -175,8 +175,10 @@ def _persisted_action_id(log_dir: Path, name: str) -> Optional[str]:
 async def restart_gateway(profile: Optional[str] = None):
     """Kick off a ``hermes gateway restart --interrupt`` in the background: the user-commanded force
     path that supersedes a drain (D6, 19b26244046), so live sessions do not refuse it."""
+    from hermes_cli.web_server_gateway import invalidate_roster_host_cache
     with http_failure("Failed to spawn gateway restart", 500, "Failed to restart gateway"):
         proc, _reused = _spawn_gateway_restart(profile, interrupt=True)
+    invalidate_roster_host_cache()
     return {"ok": True, "pid": proc.pid, "name": "gateway-restart"}
 
 
@@ -192,9 +194,10 @@ async def gateway_migrate_plan():
 async def gateway_migrate():
     """Run ``hermes gateway migrate --multiplex --yes`` detached; the CLI re-runs the preflight and
     refuses (exit 1 into the action log) when blocked, so the UI should gate on the plan first."""
-    from hermes_cli.web_server_gateway import _spawn_hermes_action
+    from hermes_cli.web_server_gateway import _spawn_hermes_action, invalidate_roster_host_cache
     with http_failure("Failed to spawn gateway migrate", 500, "Failed to start gateway migration"):
         proc = _spawn_hermes_action(["gateway", "migrate", "--multiplex", "--yes"], "gateway-migrate")
+    invalidate_roster_host_cache()
     return {"ok": True, "pid": proc.pid, "name": "gateway-migrate"}
 
 
@@ -229,8 +232,10 @@ async def gateway_drain(request: Request):
     # Attribute to the verified token principal when the token-auth seam attached one.
     principal = getattr(getattr(request.state, "token_principal", None), "principal", None) or "dashboard"
 
+    from hermes_cli.web_server_gateway import invalidate_roster_host_cache
     if action == "cancel":
         existed = clear_drain_request()
+        invalidate_roster_host_cache()
         _log.info("Gateway drain CANCEL requested by %s (existed=%s)", principal, existed)
         return {"ok": True, "action": "cancel", "was_draining": existed}
     if action != "drain":
@@ -239,6 +244,7 @@ async def gateway_drain(request: Request):
     payload = write_drain_request(
         principal=str(principal), suppress_notification=bool(body.get("suppress_notification", False)),
     )
+    invalidate_roster_host_cache()
     _log.info(
         "Gateway drain BEGIN requested by %s (suppress_notification=%s)", principal, payload["suppress_notification"],
     )

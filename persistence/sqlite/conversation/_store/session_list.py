@@ -14,12 +14,12 @@ from .sql_common import _sql_session_last_active
 SELECTION_COLUMNS = 's.id, s.started_at, s.ended_at, s.end_reason, s.archived, s.pinned'
 
 
-def hydrate_listing_rows(db, selected, compact_rows):
+def hydrate_listing_rows(db, selected, compact_rows, *, include_preview: bool = True):
     """Hydrate the selected roots only, retaining the original root/tip field merge."""
     roots = list(dict.fromkeys(row.get('_lineage_root_id') or row['id'] for row in selected))
     from .sessions import session_unread
-    rows = _get_session_rich_rows_batch(db, roots, compact_rows=compact_rows)
-    projected = project_compression_tips(db, list(rows.values()), compact_rows)
+    rows = _get_session_rich_rows_batch(db, roots, compact_rows=compact_rows, include_preview=include_preview)
+    projected = project_compression_tips(db, list(rows.values()), compact_rows, include_preview=include_preview)
     by_root = {row.get('_lineage_root_id') or row['id']: row for row in projected}
     result = []
     for selection in selected:
@@ -76,7 +76,7 @@ def project_compression_tips(
         merged = dict(s)
         for key in (
             "id", "ended_at", "end_reason", "message_count", "tool_call_count", "title", "last_active",
-            "preview", "model", "system_prompt", "cwd", "git_branch", "git_repo_root",
+            "preview", "model", "system_prompt", "cwd", "git_branch", "git_repo_root", "transcript_revision",
         ):
             if key in tip_row:
                 merged[key] = tip_row[key]

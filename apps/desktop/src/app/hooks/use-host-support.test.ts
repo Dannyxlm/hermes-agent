@@ -40,26 +40,51 @@ describe('hostSupportFromStatus', () => {
 })
 
 describe('useHostSupport', () => {
-  it('asks again when the user comes back to the window after fixing the machine', async () => {
-    // The app's client never refetches on focus by default (lib/query-client).
+  it('sets refetchOnWindowFocus: true so focus skips fresh queries within 60s and refetches once stale', async () => {
+    // The app's QueryClient sets refetchOnWindowFocus: false globally (lib/query-client);
+    // host-support opts into refetchOnWindowFocus: true so focus bursts within 60s are free
+    // while returning after >60s still picks up newly-installed browsers or host changes.
+    let now = 1_000_000
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
     const client = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: false, retry: false } } })
     const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children)
-    vi.mocked(getStatus).mockResolvedValueOnce(
-      statusWith({ real_browser_profile: false, real_browser_profile_blocker: 'no_profile' })
-    )
 
-    const { result } = renderHook(() => useHostSupport(), { wrapper })
-    await waitFor(() => expect(result.current.realBrowserProfile).toBe(false))
+    try {
+      vi.mocked(getStatus).mockResolvedValueOnce(
+        statusWith({ real_browser_profile: false, real_browser_profile_blocker: 'no_profile' })
+      )
 
-    // Opened the browser once (its profile now exists), then switched back to Hermes within a minute.
-    vi.mocked(getStatus).mockResolvedValue(statusWith({ real_browser_profile: true }))
-    act(() => {
-      focusManager.setFocused(false)
-      focusManager.setFocused(true)
-    })
+      const { result } = renderHook(() => useHostSupport(), { wrapper })
+      await waitFor(() => expect(result.current.realBrowserProfile).toBe(false))
+      expect(getStatus).toHaveBeenCalledTimes(1)
 
-    await waitFor(() => expect(result.current.realBrowserProfile).toBe(true))
-    client.clear()
+      const observer = client.getQueryCache().getAll()[0]?.observers[0]
+      expect(observer?.options.refetchOnWindowFocus).toBe(true)
+
+      // Focus inside the 60s staleTime window does NOT refetch.
+      vi.mocked(getStatus).mockResolvedValue(statusWith({ real_browser_profile: true }))
+      act(() => {
+        focusManager.setFocused(false)
+        focusManager.setFocused(true)
+      })
+
+      await Promise.resolve()
+      expect(getStatus).toHaveBeenCalledTimes(1)
+      expect(result.current.realBrowserProfile).toBe(false)
+
+      // Focus after the 60s staleTime window DOES refetch even though the client default is false.
+      now += 61_000
+      act(() => {
+        focusManager.setFocused(false)
+        focusManager.setFocused(true)
+      })
+
+      await waitFor(() => expect(result.current.realBrowserProfile).toBe(true))
+      expect(getStatus).toHaveBeenCalledTimes(2)
+    } finally {
+      nowSpy.mockRestore()
+      client.clear()
+    }
   })
 
   it('says it is pending until the first status read settles, answered or failed', async () => {

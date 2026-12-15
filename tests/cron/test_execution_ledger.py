@@ -514,3 +514,36 @@ def test_history_orders_by_instant_across_dst_fall_back(monkeypatch, tmp_path):
     ]
     page = executions.list_executions(job_id="dst-job", before_claimed_at=later["claimed_at"])
     assert [r["id"] for r in page] == [earlier["id"]]
+
+
+
+def test_read_only_execution_queries_never_create_db_or_begin_immediate(monkeypatch, tmp_path):
+    from hermes_cli import web_server_cron_cache
+
+    executions = _point_ledger(monkeypatch, tmp_path)
+    cron_dir = executions.EXECUTIONS_FILE.parent
+    assert not cron_dir.exists()
+
+    opened_uris: list[str] = []
+    real_connect = sqlite3.connect
+
+    def spy_connect(db, *args, **kwargs):
+        opened_uris.append(str(db))
+        return real_connect(db, *args, **kwargs)
+
+    monkeypatch.setattr(executions.sqlite3, "connect", spy_connect)
+    monkeypatch.setattr(executions, "_transaction", lambda: (_ for _ in ()).throw(AssertionError("_transaction called on read")))
+
+    assert executions.latest_executions(["j1"]) == {}
+    latest, live = web_server_cron_cache.execution_snapshot(["j1"])
+    assert latest == {} and live == []
+    assert not cron_dir.exists(), "Read path must never create cron/ directory when executions.db is absent"
+    assert opened_uris == []
+
+    # An empty sqlite file with no executions table still degrades cleanly in read-only mode.
+    cron_dir.mkdir(parents=True)
+    real_connect(executions.EXECUTIONS_FILE).close()
+    assert executions.latest_executions(["j1"]) == {}
+    latest2, live2 = web_server_cron_cache.execution_snapshot(["j1"])
+    assert latest2 == {} and live2 == []
+    assert opened_uris and all("?mode=ro" in uri for uri in opened_uris)

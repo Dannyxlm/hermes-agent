@@ -929,12 +929,8 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
         }
       }
 
-      // Cron *jobs* are a distinct API (getCronJobs), not a session slice.
-      if (shouldPublish() && sidebarFetchProfile(profileScopeRef.current) === sessionProfile) {
-        void refreshCronJobs()
-      }
     },
-    [profileScope, refreshCronJobs]
+    [profileScope]
   )
 
   const loadMoreSessions = useCallback(async () => {

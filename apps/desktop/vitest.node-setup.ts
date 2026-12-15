@@ -1,3 +1,5 @@
+import './src/i18n/preload'
+
 import { setTimeout as nodeSetTimeout } from 'node:timers'
 
 import { afterAll, afterEach, vi } from 'vitest'

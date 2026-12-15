@@ -57,6 +57,8 @@ import { threadJumpAnimation } from './jump-scroll'
 import { responseMessageRole, ResponseMessages } from './response-group'
 import { transcriptIdentitySignature, TranscriptRowKeys, TranscriptRowKeysContext } from './row-keys'
 import { holdLoadingSwitch, holdSessionSwitching } from './session-switching'
+import { SettledTurnAuiProvider } from './settled-row-isolation'
+import { SECONDARY_TITLEBAR_GAP, SecondaryTitlebarStrip, TranscriptEdgeButton } from './thread-list-chrome'
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
@@ -458,6 +460,7 @@ interface TurnRowProps {
   components: ThreadMessageComponents
   group: MessageGroup
   resetKey: string
+  settled: boolean
   virtualized: boolean
 }
 
@@ -488,7 +491,9 @@ interface TurnRowProps {
 // The live tail (newest turns) is exempt: virtualizing a turn whose final
 // size hasn't been remembered yet snaps it to a stale height when it scrolls
 // off, drifting stick-to-bottom up over old turns. See liveTailStart.
-const TurnRow = memo(function TurnRow({ components, group, resetKey, virtualized }: TurnRowProps) {
+const TurnRow = memo(function TurnRow({ components, group, resetKey, settled, virtualized }: TurnRowProps) {
+  const rowIds = useMemo(() => (group.kind === 'turn' ? group.ids : [group.id]), [group])
+
   return (
     <div
       className={cn(
@@ -498,71 +503,22 @@ const TurnRow = memo(function TurnRow({ components, group, resetKey, virtualized
       data-slot="aui_message-group"
     >
       <MessageRenderBoundary resetKey={resetKey}>
-        {group.kind === 'turn' ? (
-          <div
-            className="composer-human-ai-pair-container relative flex min-w-0 flex-col gap-(--conversation-turn-gap)"
-            data-slot="aui_turn-pair"
-          >
-            <ResponseMessages components={components} ids={group.ids} />
-          </div>
-        ) : (
-          <ThreadPrimitive.Unstable_MessageById components={components} messageId={group.id} />
-        )}
+        <SettledTurnAuiProvider ids={rowIds} settled={settled}>
+          {group.kind === 'turn' ? (
+            <div
+              className="composer-human-ai-pair-container relative flex min-w-0 flex-col gap-(--conversation-turn-gap)"
+              data-slot="aui_turn-pair"
+            >
+              <ResponseMessages components={components} ids={group.ids} />
+            </div>
+          ) : (
+            <ThreadPrimitive.Unstable_MessageById components={components} messageId={group.id} />
+          )}
+        </SettledTurnAuiProvider>
       </MessageRenderBoundary>
     </div>
   )
 })
-
-// Secondary windows hide the titlebar chrome, so the scroller runs to
-// the window's top edge and streamed text slides up under the OS
-// traffic lights. Content padding alone scrolls away with the text — a
-// fixed opaque strip (the titlebar's drag region) masks anything behind
-// it and keeps the window draggable, matching the main window's header.
-// NB: CSS calc() requires whitespace around the +/- operator. This string is
-// assigned verbatim to the --sticky-human-top inline style below (it does not
-// go through Tailwind, which would auto-space it), so the spaces are load-
-// bearing — without them the declaration is invalid, gets dropped, and the
-// sticky user bubble falls back to its ~4px default and slides under the OS
-// traffic lights.
-const SECONDARY_TITLEBAR_GAP = 'calc(var(--titlebar-height) + 0.75rem)'
-
-function SecondaryTitlebarStrip() {
-  return (
-    <div
-      aria-hidden="true"
-      className="absolute inset-x-0 top-0 z-10 h-(--titlebar-height) bg-background [-webkit-app-region:drag]"
-    />
-  )
-}
-
-function TranscriptEdgeButton({
-  label,
-  marginClass,
-  onClick,
-  visible
-}: {
-  label: string
-  marginClass: string
-  onClick: () => void
-  visible: boolean
-}) {
-  if (!visible) {
-    return null
-  }
-
-  return (
-    <button
-      className={cn(
-        'mx-auto rounded-full border border-border/65 bg-(--composer-fill) px-3 py-1 text-xs text-muted-foreground hover:text-foreground',
-        marginClass
-      )}
-      onClick={onClick}
-      type="button"
-    >
-      {label}
-    </button>
-  )
-}
 
 function ThreadComposerClearance({
   clearanceRef,
@@ -1911,6 +1867,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       const key = groupRowKey(group, rowKeys)
       keys.push(key)
       const measuringPrepend = prependBaselineKeys !== null && !prependBaselineKeys.has(key)
+      const offTail = !measuringPrepend && indexInVisible < tailStart
+      const settled = !measuringPrepend && indexInVisible < visibleGroups.length - 1
 
       return (
         <TurnRow
@@ -1918,7 +1876,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           group={group}
           key={key}
           resetKey={structuralSignature}
-          virtualized={!measuringPrepend && indexInVisible < tailStart}
+          settled={settled}
+          virtualized={offTail}
         />
       )
     })

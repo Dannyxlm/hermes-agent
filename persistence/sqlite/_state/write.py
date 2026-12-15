@@ -137,3 +137,14 @@ def maintain_after_commit(db):
         db._try_wal_checkpoint()
     if db._write_count % db._FTS_MERGE_EVERY_N_WRITES == 0:
         db._try_incremental_merge_fts()
+
+
+@contextmanager
+def track_writer_owner(db, code):
+    """Record *code* as ``db._writer_owner`` while an internal maintenance block holds ``db._lock``."""
+    prev_owner = getattr(db, "_writer_owner", None)
+    db._writer_owner = (threading.current_thread().name, (code, None), time.monotonic())
+    try:
+        yield
+    finally:
+        db._writer_owner = prev_owner

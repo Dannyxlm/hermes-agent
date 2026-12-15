@@ -8,7 +8,7 @@ import { $gatewayState } from '@/store/session'
 import { requestForOwnedSession } from '@/store/session-states'
 import { sessionBranchLookups, sessionGitOwner, setSessionWorktrees } from '@/store/session-worktrees'
 
-const POLL_MS = 10_000
+const POLL_MS = 30_000
 
 // Shared by every caller of one session (the branches chip, the subagent rows): one request at a time,
 // and a poll within half an interval of the last answer is skipped, so two mounted callers cost one.
@@ -76,7 +76,10 @@ export function useSessionWorktrees(sessionId: null | string | undefined) {
     void refresh(true)
 
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      if (
+        document.visibilityState === 'visible' &&
+        (typeof document.hasFocus !== 'function' || document.hasFocus())
+      ) {
         void refresh()
       }
     }, POLL_MS)

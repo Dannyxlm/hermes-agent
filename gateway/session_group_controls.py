@@ -1,5 +1,6 @@
 """Profile-owned room controls over the canonical hosted service."""
 import asyncio
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -72,6 +73,10 @@ async def dispatch_group_control(connection, method, params):
         raise AuthorityRefusal('permission_denied')
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
+    if method in GROUP_METHODS:
+        from tui_gateway.change_watcher import note_room_subscriber
+        with contextlib.suppress(TypeError):
+            note_room_subscriber(getattr(connection, 'transport', None))
     if method not in _FIELDS or not isinstance(params, dict) or set(params) - (_FIELDS[method] | {'profile'}):
         raise AuthorityRefusal('invalid_params')
     from persistence_assembly import profile_scope

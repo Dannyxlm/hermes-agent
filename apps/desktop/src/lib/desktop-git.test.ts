@@ -182,6 +182,18 @@ describe('desktop git facade', () => {
     })
   })
 
+  it('passes fresh=1 on /api/git/status only when options.fresh is true', async () => {
+    $connection.set({ mode: 'remote' } as never)
+
+    await desktopGit()?.repoStatus('/srv/work')
+    await desktopGit()?.repoStatus('/srv/work', { fresh: false })
+    await desktopGit()?.repoStatus('/srv/work', { fresh: true })
+
+    expect(api).toHaveBeenNthCalledWith(1, { path: '/api/git/status?path=%2Fsrv%2Fwork' })
+    expect(api).toHaveBeenNthCalledWith(2, { path: '/api/git/status?path=%2Fsrv%2Fwork' })
+    expect(api).toHaveBeenNthCalledWith(3, { path: '/api/git/status?path=%2Fsrv%2Fwork&fresh=1' })
+  })
+
   it('degrades remote scanRepos to [] when disabled locally, disabled on host, or unsupported (404)', async () => {
     $connection.set({ mode: 'remote', profile: 'default' } as never)
 

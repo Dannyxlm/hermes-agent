@@ -19,6 +19,7 @@ import copy
 import dataclasses
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -288,6 +289,81 @@ _YAML_CACHE_MAX = 8192
 # the platform reconcile, each served profile's recovery). Without the lock each one missed the cache for
 # every file the others were still parsing, so a boot parsed the ~2,700 files once per thread.
 _YAML_CACHE_LOCK = threading.Lock()
+_ORIG_PATH_STAT = Path.stat
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: dict[Path, tuple[tuple, tuple[PluginCatalogEntry, ...]]] = {}
+_CATALOG_CACHE_MAX = 16
+_LIVE_CATALOG_CACHE_LOCK = threading.Lock()
+_LIVE_CATALOG_CACHE: dict[tuple, tuple[PluginCatalogEntry, ...]] = {}
+_LIVE_CATALOG_CACHE_MAX = 8
+_REMOVED_CACHE_LOCK = threading.Lock()
+_REMOVED_YAML_CACHE: dict[Path, tuple[tuple, tuple[RemovedEntry, ...]]] = {}
+_LIVE_REMOVED_CACHE: dict[tuple, tuple[RemovedEntry, ...]] = {}
+_REMOVED_CACHE_MAX = 16
+
+
+def _clone_entry(entry: PluginCatalogEntry) -> PluginCatalogEntry:
+    """Return an isolated copy so caller mutations never poison cached catalog entries."""
+    caps = entry.capabilities
+    return PluginCatalogEntry(
+        name=entry.name,
+        repo=entry.repo,
+        sha=entry.sha,
+        description=entry.description,
+        maintainer=entry.maintainer,
+        tier=entry.tier,
+        category=entry.category,
+        requires_hermes=entry.requires_hermes,
+        subdir=entry.subdir,
+        docs_url=entry.docs_url,
+        version=entry.version,
+        image=entry.image,
+        screenshots=list(entry.screenshots),
+        readme=entry.readme,
+        platforms=list(entry.platforms),
+        title=entry.title,
+        onboarding=entry.onboarding,
+        default=entry.default,
+        capabilities=CatalogCapabilities(
+            provides_tools=list(caps.provides_tools),
+            provides_hooks=list(caps.provides_hooks),
+            provides_middleware=list(caps.provides_middleware),
+            requires_env=list(caps.requires_env),
+        ),
+        known_issues=list(entry.known_issues),
+        reviewed_scan_findings=entry.reviewed_scan_findings,
+    )
+
+
+def _scan_catalog_dir(root: Path, *, need_paths: bool = True) -> tuple[list[Path], tuple]:
+    """Return sorted catalog ``*.yaml`` paths (when requested) and their dir signature."""
+    from utils import file_cache_version
+
+    if Path.stat is _ORIG_PATH_STAT:
+        items: list[tuple[str, tuple | None]] = []
+        with os.scandir(root) as it:
+            for de in it:
+                name = de.name
+                if not name.endswith(".yaml") or name == "removed.yaml":
+                    continue
+                try:
+                    sig = file_cache_version(de.path, st=de.stat(follow_symlinks=True))
+                except OSError:
+                    sig = None
+                items.append((name, sig))
+        items.sort(key=lambda item: item[0])
+        dir_sig = tuple(items)
+        paths = [root / name for name, _sig in items] if need_paths else []
+        return paths, dir_sig
+
+    paths = [p for p in sorted(root.glob("*.yaml")) if p.name != "removed.yaml"]
+    sigs = []
+    for path in paths:
+        try:
+            sigs.append((path.name, file_cache_version(path)))
+        except OSError:
+            sigs.append((path.name, None))
+    return (paths if need_paths else []), tuple(sigs)
 
 
 def _read_yaml(path: Path) -> Any:
@@ -324,26 +400,72 @@ def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:
 
 # ── In-tree catalog ──────────────────────────────────────────────────────────
 
-def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]:
-    """Every valid ``*.yaml`` entry in the catalog dir (``removed.yaml`` excluded), sorted by file name.
-    Malformed entries are skipped with a warning — never raises."""
+def _load_catalog_tuple(catalog_dir: Optional[Path] = None) -> tuple[PluginCatalogEntry, ...]:
     root = catalog_dir or get_catalog_dir()
     if not root.is_dir():
-        return []
+        return ()
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        resolved_root = root
+    can_cache = entry_from_mapping is _ORIG_ENTRY_FROM_MAPPING and _read_yaml is _ORIG_READ_YAML
+    paths, dir_sig = _scan_catalog_dir(root, need_paths=not can_cache)
+    if can_cache:
+        with _CATALOG_CACHE_LOCK:
+            cached = _CATALOG_CACHE.get(resolved_root)
+            if cached is not None and cached[0] == dir_sig:
+                return cached[1]
+        paths = [root / name for name, _sig in dir_sig]
     entries = []
-    for path in sorted(root.glob("*.yaml")):
-        if path.name == "removed.yaml":
-            continue
+    for path in paths:
         data = _read_yaml(path)
         entry = entry_from_mapping(data, str(path)) if data is not None else None
         if entry is not None:
             entries.append(entry)
-    return entries
+    frozen = tuple(entries)
+    if can_cache:
+        with _CATALOG_CACHE_LOCK:
+            if len(_CATALOG_CACHE) >= _CATALOG_CACHE_MAX:
+                _CATALOG_CACHE.clear()
+            _CATALOG_CACHE[resolved_root] = (dir_sig, frozen)
+    return frozen
+
+
+def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]:
+    """Every valid ``*.yaml`` entry in the catalog dir (``removed.yaml`` excluded), sorted by file name.
+    Malformed entries are skipped with a warning — never raises."""
+    return [_clone_entry(e) for e in _load_catalog_tuple(catalog_dir)]
+
+
+def _clone_removed(entries: tuple[RemovedEntry, ...] | list[RemovedEntry]) -> list[RemovedEntry]:
+    return [RemovedEntry(name=e.name, repo=e.repo, reason=e.reason, date=e.date) for e in entries]
 
 
 def load_removed_list(catalog_dir: Optional[Path] = None) -> list[RemovedEntry]:
     """``removed.yaml``'s ``removed:`` list; missing/malformed → empty."""
+    from utils import file_cache_version
+
     path = (catalog_dir or get_catalog_dir()) / "removed.yaml"
+    if _read_yaml is _ORIG_READ_YAML:
+        try:
+            sig = file_cache_version(path)
+        except OSError:
+            return []
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        with _REMOVED_CACHE_LOCK:
+            cached = _REMOVED_YAML_CACHE.get(resolved)
+            if cached is not None and cached[0] == sig:
+                return _clone_removed(cached[1])
+        data = _read_yaml(path)
+        entries = tuple(_removed_from_list(data.get("removed")) if isinstance(data, dict) else ())
+        with _REMOVED_CACHE_LOCK:
+            if len(_REMOVED_YAML_CACHE) >= _REMOVED_CACHE_MAX:
+                _REMOVED_YAML_CACHE.clear()
+            _REMOVED_YAML_CACHE[resolved] = (sig, entries)
+        return _clone_removed(entries)
     data = _read_yaml(path) if path.is_file() else None
     return _removed_from_list(data.get("removed")) if isinstance(data, dict) else []
 
@@ -697,12 +819,64 @@ def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[l
     return entries_from_live_payload(data)
 
 
+def _load_catalog_live_tuple() -> tuple[PluginCatalogEntry, ...]:
+    unpatched = (
+        load_catalog is _ORIG_LOAD_CATALOG
+        and fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG
+        and entries_from_live_payload is _ORIG_ENTRIES_FROM_LIVE_PAYLOAD
+        and in_tree_catalog_time is _ORIG_IN_TREE_CATALOG_TIME
+        and entry_from_mapping is _ORIG_ENTRY_FROM_MAPPING
+        and _read_yaml is _ORIG_READ_YAML
+    )
+    if unpatched:
+        from utils import file_cache_version
+
+        cache = _live_cache_path()
+        cache_sig = None
+        cache_mode = None
+        now = time.time()
+        try:
+            st = cache.stat()
+            if (now - st.st_mtime) < LIVE_CATALOG_TTL_SECONDS:
+                cache_mode = "fresh"
+                cache_sig = file_cache_version(cache, st=st)
+            elif now < _live_fetch_failed_until:
+                cache_mode = "stale_failed"
+                cache_sig = file_cache_version(cache, st=st)
+        except OSError:
+            if now < _live_fetch_failed_until:
+                return _load_catalog_tuple()
+        if cache_mode is not None:
+            tree_root = get_catalog_dir()
+            tree_sig = _scan_catalog_dir(tree_root, need_paths=False)[1] if tree_root.is_dir() else ()
+            live_key = (cache_mode, str(cache), cache_sig, str(tree_root), tree_sig, LIVE_CATALOG_URL, in_tree_catalog_time())
+            with _LIVE_CATALOG_CACHE_LOCK:
+                cached_live = _LIVE_CATALOG_CACHE.get(live_key)
+                if cached_live is not None:
+                    return cached_live
+            merged = entries_from_live_payload(fetch_live_catalog())
+            frozen = tuple(merged) if merged is not None else _load_catalog_tuple()
+            with _LIVE_CATALOG_CACHE_LOCK:
+                if len(_LIVE_CATALOG_CACHE) >= _LIVE_CATALOG_CACHE_MAX:
+                    _LIVE_CATALOG_CACHE.clear()
+                _LIVE_CATALOG_CACHE[live_key] = frozen
+            return frozen
+    merged = entries_from_live_payload(fetch_live_catalog())
+    return tuple(merged) if merged is not None else _load_catalog_tuple()
+
+
+def _load_catalog_live_readonly() -> tuple[PluginCatalogEntry, ...] | list[PluginCatalogEntry]:
+    """Fast internal read-only accessor (avoids cloning ~3K dataclasses when callers never mutate)."""
+    if load_catalog_live is _ORIG_LOAD_CATALOG_LIVE:
+        return _load_catalog_live_tuple()
+    return load_catalog_live()
+
+
 def load_catalog_live() -> list[PluginCatalogEntry]:
     """Entries from the live (or cached) catalog, else the in-tree catalog. When both name an entry at
     different pins the NEWER source supplies it — right after ``hermes update`` bumps an in-tree pin,
     a cache fetched before the bump must not re-install the old one (see :func:`_prefer_in_tree_entry`)."""
-    merged = entries_from_live_payload(fetch_live_catalog())
-    return merged if merged is not None else load_catalog()
+    return [_clone_entry(e) for e in _load_catalog_live_tuple()]
 
 
 # Curated display fields a published doc older than the field does not carry. ``generated_at`` is the
@@ -720,8 +894,39 @@ def _with_curated_fields(live: PluginCatalogEntry, tree: Optional[PluginCatalogE
 
 
 def live_removed_list() -> list[RemovedEntry]:
+    if fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG:
+        from utils import file_cache_version
+
+        cache = _live_cache_path()
+        now = time.time()
+        try:
+            st = cache.stat()
+            if (now - st.st_mtime) < LIVE_CATALOG_TTL_SECONDS or now < _live_fetch_failed_until:
+                key = (str(cache), file_cache_version(cache, st=st))
+                with _REMOVED_CACHE_LOCK:
+                    cached = _LIVE_REMOVED_CACHE.get(key)
+                    if cached is not None:
+                        return _clone_removed(cached)
+        except OSError:
+            if now < _live_fetch_failed_until:
+                return []
     data = fetch_live_catalog()
-    return _removed_from_list(data.get("removed")) if data else []
+    entries = tuple(_removed_from_list(data.get("removed")) if data else ())
+    if fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG:
+        from utils import file_cache_version
+
+        cache = _live_cache_path()
+        try:
+            sig = file_cache_version(cache)
+        except OSError:
+            sig = None
+        if sig is not None:
+            key = (str(cache), sig)
+            with _REMOVED_CACHE_LOCK:
+                if len(_LIVE_REMOVED_CACHE) >= _REMOVED_CACHE_MAX:
+                    _LIVE_REMOVED_CACHE.clear()
+                _LIVE_REMOVED_CACHE[key] = entries
+    return _clone_removed(entries)
 
 
 def get_live_catalog_entry(name: str) -> Optional[PluginCatalogEntry]:
@@ -761,3 +966,12 @@ def entry_capability_summary(entry: PluginCatalogEntry) -> str:
         # without blocking the install.
         bits.append(f"Known issues: {'; '.join(entry.known_issues)}.")
     return " ".join(bits)
+
+
+_ORIG_ENTRY_FROM_MAPPING = entry_from_mapping
+_ORIG_READ_YAML = _read_yaml
+_ORIG_LOAD_CATALOG = load_catalog
+_ORIG_LOAD_CATALOG_LIVE = load_catalog_live
+_ORIG_FETCH_LIVE_CATALOG = fetch_live_catalog
+_ORIG_ENTRIES_FROM_LIVE_PAYLOAD = entries_from_live_payload
+_ORIG_IN_TREE_CATALOG_TIME = in_tree_catalog_time

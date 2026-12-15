@@ -63,6 +63,8 @@ def roster(tmp_path, monkeypatch):
     monkeypatch.setattr(status, "read_runtime_status", runtime)
     monkeypatch.setattr(status, "get_runtime_status_running_pid", lambda *a, **kw: None)
     monkeypatch.setattr(gateway_multiplex_served, "live_default_gateway_pid", lambda: None)
+    from hermes_cli import web_server_gateway
+    web_server_gateway.invalidate_roster_host_cache()
     return homes, owner, calls
 
 
@@ -92,7 +94,9 @@ async def test_poll_observes_one_host_and_each_home_once(roster):
 
 
 @pytest.mark.asyncio
-async def test_new_poll_cannot_inherit_membership_when_gateway_disappears_or_changes(roster):
+async def test_new_poll_cannot_inherit_membership_when_gateway_disappears_or_changes(roster, monkeypatch):
+    from hermes_cli import web_server_gateway
+    monkeypatch.setattr(web_server_gateway, "_ROSTER_HOST_TTL_S", 0.0)
     homes, owner, _ = roster
     assert (await _rows())["a"]["gateway_shared"]
     owner.live = False
@@ -111,6 +115,8 @@ async def test_new_poll_cannot_inherit_membership_when_gateway_disappears_or_cha
 
 @pytest.mark.asyncio
 async def test_same_path_replacement_and_legacy_membership_are_reread_on_each_poll(roster, monkeypatch):
+    from hermes_cli import web_server_gateway
+    monkeypatch.setattr(web_server_gateway, "_ROSTER_HOST_TTL_S", 0.0)
     homes, owner, _ = roster
     root, home = homes["default"], homes["a"]
     owner.shared = None
@@ -137,8 +143,10 @@ async def test_same_path_replacement_and_legacy_membership_are_reread_on_each_po
 
 
 @pytest.mark.asyncio
-async def test_read_does_not_seed_lifecycle_cache_or_skip_profile_pid_checks(roster):
+async def test_read_does_not_seed_lifecycle_cache_or_skip_profile_pid_checks(roster, monkeypatch):
+    from hermes_cli import web_server_gateway
     from hermes_cli.web_server_gateway import _has_own_gateway
+    monkeypatch.setattr(web_server_gateway, "_ROSTER_HOST_TTL_S", 0.0)
 
     homes, owner, calls = roster
     profile = homes["a"]

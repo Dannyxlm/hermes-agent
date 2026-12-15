@@ -66,3 +66,53 @@ async def test_recovery_cancellation_preserves_snapshot(gateway, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await drain_recovered_process_completions(gateway.runner, waiting)
     assert [waiting.get_nowait() for _ in range(waiting.qsize())] == events
+
+
+
+@pytest.mark.asyncio
+async def test_cross_profile_gone_parent_with_result_home_settles_terminal_without_profile_mismatch(
+    gateway, monkeypatch
+):
+    """Bug 3: A secondary profile completion whose session is deleted in its own DB and whose event
+    lacks an inline profile but carries _process_result_home must scope to the served secondary
+    home and settle terminally, never raising ValueError: process notification profile mismatch
+    or retrying every 256s forever. Unserved/parked _process_result_home still preserves retry isolation."""
+    import sqlite3
+    from pathlib import Path
+    from gateway.session_authorities import owner_scope
+
+    secondary = gateway.secondary
+    local = gateway.create(secondary, gateway.connect(secondary), "sec-gone", "gui")
+    event = finish(gateway, secondary, local.session_id, process="proc_gone_sec")
+    # Strip profile provenance from session_key & session_store so _build_process_event_source sees profile=None,
+    # and permanently delete the parent session from secondary's store and DB.
+    gateway.runner.session_store._entries.pop(event["session_key"], None)
+    event["session_key"] = f"local:{local.session_id}"
+    with owner_scope(secondary):
+        secondary.sessions.pop(local.session_id, None)
+        with sqlite3.connect(secondary.persistence.scope.profile_dir / "state.db") as db:
+            db.execute("DELETE FROM sessions WHERE id = ?", (local.session_id,))
+            db.commit()
+
+    assert str(Path(secondary.profile_id)) in event.get("_process_result_home", "")
+    waiting = queue.Queue()
+    waiting.put(dict(event, _process_completion_recovery=True))
+    await gateway.runner._drain_watch_notifications(waiting)
+
+    assert waiting.empty(), "gone cross-profile receipt remained stuck in infinite retry loop"
+    assert state(secondary, event)["status"] == "terminal"
+    assert gateway.turns == []
+
+    # Parked / unserved _process_result_home must NEVER be dropped or rewritten under the wrong profile.
+    orig_parked = finish(gateway, gateway.primary, gateway.launch.session_id, process="proc_parked")
+    unserved = dict(
+        orig_parked,
+        _process_result_home=str(gateway.tmp_path / "parked-profile"),
+        _process_completion_recovery=True,
+    )
+    unserved["session_key"] = "local:missing-parked"
+    parked_q = queue.Queue()
+    parked_q.put(unserved)
+    await gateway.runner._drain_watch_notifications(parked_q)
+    assert parked_q.qsize() == 1
+    assert state(gateway.primary, orig_parked)["status"] != "terminal"

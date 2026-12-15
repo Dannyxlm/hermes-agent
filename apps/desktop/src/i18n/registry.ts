@@ -30,8 +30,19 @@ import { atom } from 'nanostores'
 
 import { portalPresentation } from '@/store/shell-presentation'
 
-import { isBundledLocale, TRANSLATIONS } from './catalog'
-import { redesignCatalog } from './redesign'
+import {
+  getBundledTranslations,
+  isBundledLocale,
+  isBundledLocaleLoaded,
+  loadBundledTranslations,
+  TRANSLATIONS
+} from './catalog'
+import {
+  clearRedesignCatalogCache,
+  isRedesignOverlayLoaded,
+  loadRedesignOverlay,
+  redesignCatalog
+} from './redesign'
 import type { Locale, Translations } from './types'
 
 /** Who registered a language: the backend's pack layer, a plugin, or app code. */
@@ -85,7 +96,41 @@ export function normalizeLocaleId(id: string): string {
 }
 
 function baseCatalog(id: Locale): Translations {
-  return isBundledLocale(id) ? TRANSLATIONS[id] : TRANSLATIONS.en
+  return isBundledLocale(id) ? (getBundledTranslations(id) ?? TRANSLATIONS.en) : TRANSLATIONS.en
+}
+
+const localeWarmups = new Map<Locale, Promise<boolean>>()
+
+/** Load a non-English bundled locale + its redesign overlay on demand and bump `$appLocaleVersion`. */
+export async function ensureBundledLocaleLoaded(locale: Locale): Promise<boolean> {
+  if (!isBundledLocale(locale) || locale === 'en') {
+    return false
+  }
+
+  if (isBundledLocaleLoaded(locale) && isRedesignOverlayLoaded(locale)) {
+    return false
+  }
+
+  const inFlight = localeWarmups.get(locale)
+
+  if (inFlight) {
+    return inFlight
+  }
+
+  const pending = Promise.all([loadBundledTranslations(locale), loadRedesignOverlay(locale)])
+    .then(() => {
+      clearRedesignCatalogCache()
+      bump()
+
+      return true
+    })
+    .finally(() => {
+      localeWarmups.delete(locale)
+    })
+
+  localeWarmups.set(locale, pending)
+
+  return pending
 }
 
 function toTree(translations: AppLocaleRegistration['translations'], base: Translations): Record<string, unknown> {

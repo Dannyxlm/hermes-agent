@@ -253,8 +253,11 @@ def _invalidate_session_caches(profile: Optional[str] = None) -> None:
     except Exception:
         home = None
     try:
-        from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+        from hermes_cli.web_routers.profile_sessions_cache import (
+            invalidate_profile_cache, invalidate_projects_tree_cache,
+        )
         invalidate_profile_cache(home)
+        invalidate_projects_tree_cache(home)
     except Exception:
         pass
     try:

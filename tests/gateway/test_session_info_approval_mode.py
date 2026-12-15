@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import hermes_yaml as yaml
@@ -193,3 +194,78 @@ def test_config_set_and_a_hand_edit_repaint_every_open_chat_of_the_profile(tmp_p
                 for socket, session in ((ws, sid), (other, peer_sid)):
                     assert await _mode_event(socket, session, 'off'), session
         asyncio.run(probe())
+
+
+
+def test_poll_approval_modes_stat_cache_skips_idle_hashing_and_bounds_racy_recheck(tmp_path, monkeypatch):
+    """Idle 1s watcher ticks must stat-check config.yaml without re-digesting after settling,
+    while continuing to re-check throughout the racy-mtime window so same-size edits are caught."""
+    import os
+    import time
+    import utils.files as files_mod
+    from gateway import session_approval_mode as sam
+    from gateway.session_authorities import SessionAuthorities
+
+    home = tmp_path / "profile-default"
+    home.mkdir(parents=True)
+    cfg_path = home / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump({"approvals": {"mode": "smart"}}), encoding="utf-8")
+    old_ns = time.time_ns() - 60_000_000_000
+    os.utime(cfg_path, ns=(old_ns, old_ns))
+
+    registry = SessionAuthorities(home, multiplexed=False)
+    authority = SimpleNamespace(profile_id=str(home), sessions={}, _loop=None, retired=False)
+    registry.add(home, authority, None)
+    runner = SimpleNamespace(session_authorities=registry, _gateway_loop=None)
+
+    monkeypatch.setattr(sam, "_seen", {})
+    monkeypatch.setattr(sam, "_stat_cache", {})
+    monkeypatch.setattr(
+        sam,
+        "profile_approval_mode",
+        lambda auth: yaml.safe_load((Path(auth.profile_id) / "config.yaml").read_text())["approvals"]["mode"],
+    )
+
+    digests = []
+    real_fcv = files_mod.file_cache_version
+
+    def spy_fcv(path, *, st=None, always_digest=False):
+        digests.append((Path(path), always_digest))
+        return real_fcv(path, st=st, always_digest=always_digest)
+
+    monkeypatch.setattr(files_mod, "file_cache_version", spy_fcv)
+
+    with monkeypatch.context() as m:
+        m.setattr(files_mod, "RACY_MTIME_WINDOW_NS", 0)
+        for _ in range(5):
+            sam.poll_approval_modes(runner)
+    assert len(digests) == 1
+
+    # Fresh write inside the racy-mtime window keeps re-checking while mtime_is_racy is True
+    # so a same-mtime, same-size in-place edit later in the 2s window is never missed.
+    cfg_path.write_text("approvals:\n  mode: manual\n", encoding="utf-8")
+    racy_st = cfg_path.stat()
+    sam.poll_approval_modes(runner)
+    assert len(digests) == 2
+    assert sam._seen[str(home)][1] == "manual"
+
+    # Two unchanged polls while still inside the racy window keep verifying content.
+    sam.poll_approval_modes(runner)
+    sam.poll_approval_modes(runner)
+    assert len(digests) == 4
+
+    # Same-size, same-mtime in-place overwrite inside the racy window MUST be caught!
+    cfg_path.write_text("approvals:\n  mode: smart \n", encoding="utf-8")
+    os.utime(cfg_path, ns=(racy_st.st_atime_ns, racy_st.st_mtime_ns))
+    sam.poll_approval_modes(runner)
+    assert len(digests) == 5
+    assert sam._seen[str(home)][1] == "smart"
+
+    # Once the racy window elapses, one settling verification runs and then hashing stops completely.
+    with monkeypatch.context() as m:
+        m.setattr(files_mod, "RACY_MTIME_WINDOW_NS", 0)
+        sam.poll_approval_modes(runner)  # final settling verification after racy window closes
+        assert len(digests) == 6
+        for _ in range(5):  # settled: zero further hashing while stat_key stays identical
+            sam.poll_approval_modes(runner)
+        assert len(digests) == 6

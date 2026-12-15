@@ -618,6 +618,8 @@ def _spawn_hermes_action(
         _ACTION_IDS[name] = action_id
     else:
         _ACTION_IDS.pop(name, None)
+    if subcommand and any(part in ("gateway", "profile", "update") for part in subcommand):
+        invalidate_roster_host_cache()
     return proc
 
 
@@ -658,7 +660,22 @@ def _profile_is_multiplexed(profile: str) -> bool:
     return named_profile_served_by_running_multiplexer(profile)
 
 
-def _roster_host():
+_ROSTER_HOST_TTL_S = 3.0
+_ROSTER_HOST_LOCK = threading.Lock()
+_ROSTER_HOST_CACHE: dict[tuple, tuple[int, float, tuple[Any, Any]]] = {}
+_ROSTER_HOST_EPOCH = 0
+_ROSTER_HOST_FLIGHTS: dict[tuple[tuple, int], threading.Event] = {}
+
+
+def invalidate_roster_host_cache() -> None:
+    """Drop cached roster host-gateway topology/liveness probes (explicit lifecycle mutations)."""
+    global _ROSTER_HOST_EPOCH
+    with _ROSTER_HOST_LOCK:
+        _ROSTER_HOST_EPOCH += 1
+        _ROSTER_HOST_CACHE.clear()
+
+
+def _probe_roster_host_uncached():
     """Pair a verified host record with a matching live attachment.
 
     A replacement or a profile rescan can land between the two probes. Retry
@@ -685,6 +702,57 @@ def _roster_host():
                 continue
             return topology, host
     return None, None
+
+
+def _roster_host(*, fresh: bool = False):
+    """Coalesced short-TTL host-gateway probe for polled roster liveness."""
+    from gateway import host_attach, host_topology
+    from hermes_cli.gateway import _tenant_gateway
+    from hermes_constants import get_hermes_home
+
+    if fresh or _ROSTER_HOST_TTL_S <= 0:
+        return _probe_roster_host_uncached()
+
+    cache_key = (
+        str(get_hermes_home()),
+        id(host_topology.host_gateway_topology),
+        id(host_attach._probe_host_gateway),
+        id(_tenant_gateway),
+    )
+    while True:
+        with _ROSTER_HOST_LOCK:
+            now = time.monotonic()
+            epoch = _ROSTER_HOST_EPOCH
+            cached = _ROSTER_HOST_CACHE.get(cache_key)
+            if cached is not None and cached[0] == epoch and (now - cached[1]) < _ROSTER_HOST_TTL_S:
+                return cached[2]
+            flight_key = (cache_key, epoch)
+            waiter = _ROSTER_HOST_FLIGHTS.get(flight_key)
+            leader = waiter is None
+            if leader:
+                waiter = threading.Event()
+                _ROSTER_HOST_FLIGHTS[flight_key] = waiter
+        if not leader:
+            waiter.wait(timeout=10.0)
+            with _ROSTER_HOST_LOCK:
+                cached = _ROSTER_HOST_CACHE.get(cache_key)
+                if cached is not None and cached[0] == _ROSTER_HOST_EPOCH and (time.monotonic() - cached[1]) < _ROSTER_HOST_TTL_S:
+                    return cached[2]
+            continue
+        succeeded = False
+        result = None
+        try:
+            result = _probe_roster_host_uncached()
+            succeeded = True
+        finally:
+            with _ROSTER_HOST_LOCK:
+                if succeeded and epoch == _ROSTER_HOST_EPOCH:
+                    if len(_ROSTER_HOST_CACHE) >= 32:
+                        _ROSTER_HOST_CACHE.clear()
+                    _ROSTER_HOST_CACHE[cache_key] = (epoch, time.monotonic(), result)
+                _ROSTER_HOST_FLIGHTS.pop(flight_key, None)
+                waiter.set()
+        return result
 
 
 def populate_roster_liveness(profiles) -> None:

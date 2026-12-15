@@ -84,6 +84,47 @@ describe('browser-hosted Desktop plugins', () => {
     expect(requested.filter(route => route.startsWith('/api/fs/'))).toEqual([])
   })
 
+  it('coalesces concurrent /api/desktop-plugins/root calls and re-fetches on each subsequent poll pass', async () => {
+    let pass = 0
+    const api = vi.fn(async (req: { path: string }) => {
+      if (req.path === '/api/desktop-plugins/root') {
+        pass += 1
+
+        return { root: pass === 1 ? '/srv/.hermes/desktop-plugins' : '/srv/.hermes/desktop-plugins-v2' }
+      }
+
+      return { entries: [] }
+    })
+    const files = { readDir: vi.fn(async () => ({ entries: [] })), readFileText: vi.fn() }
+    const bridge = createBrowserDesktopPluginsBridge({
+      api: api as never,
+      files: files as never
+    })
+
+    const [a, b, c] = await Promise.all([
+      bridge.desktopPluginsRoot!(),
+      bridge.desktopPluginsRoot!(),
+      bridge.desktopPluginsRoot!()
+    ])
+    expect([a, b, c]).toEqual([
+      '/srv/.hermes/desktop-plugins',
+      '/srv/.hermes/desktop-plugins',
+      '/srv/.hermes/desktop-plugins'
+    ])
+    expect(api).toHaveBeenCalledTimes(1)
+
+    // Next poll pass must re-fetch so server-side reconciliation runs, and refresh the cached root used by inside().
+    const next = await bridge.desktopPluginsRoot!()
+    expect(next).toBe('/srv/.hermes/desktop-plugins-v2')
+    expect(api).toHaveBeenCalledTimes(2)
+
+    await bridge.readDir('/srv/.hermes/desktop-plugins-v2/notes')
+    expect(files.readDir).not.toHaveBeenCalled()
+    expect(api).toHaveBeenCalledWith({
+      path: `/api/desktop-plugins/list?${new URLSearchParams({ path: '/srv/.hermes/desktop-plugins-v2/notes' })}`
+    })
+  })
+
   it('names the desktop halves the server refused, so the install tab does not report them installed', async () => {
     const api = vi.fn(async () => ({ refused: [{ name: 'radar', reason: 'links are not installed' }], touched: [] }))
     const files = { readDir: vi.fn(), readFileText: vi.fn() }

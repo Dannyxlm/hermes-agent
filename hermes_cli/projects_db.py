@@ -118,6 +118,12 @@ def connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
     WAL with DELETE fallback for network filesystems (``hermes_state`` helper). Schema init is
     idempotent (``CREATE TABLE IF NOT EXISTS`` + additive migrations) and cached per-path per-process.
     """
+    from hermes_cli.read_plane_mode import is_read_plane_only
+
+    if is_read_plane_only():
+        raise sqlite3.OperationalError(
+            "projects_db.connect() is forbidden in read-plane mode; use connect_readonly()"
+        )
     path = db_path if db_path is not None else projects_db_path()
     resolved = str(path.resolve())
 
@@ -144,6 +150,44 @@ def connect_closing(db_path: Optional[Path] = None):
     finally:
         with contextlib.suppress(Exception):
             conn.close()
+
+
+def connect_readonly(db_path: Optional[Path] = None) -> Optional[sqlite3.Connection]:
+    """Open the per-profile projects DB strictly read-only without creating files, dirs, or DDL.
+
+    Returns ``None`` when the database file does not exist yet. Never runs ``SCHEMA_SQL`` or
+    ``ALTER TABLE`` so ``chmod 0444`` / ``ProtectHome=read-only`` environments stay clean.
+    """
+    path = db_path if db_path is not None else projects_db_path()
+    try:
+        if not path.is_file():
+            return None
+        resolved = path.resolve()
+    except OSError:
+        return None
+    uri = f"{resolved.as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=3.0, check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 3000")
+    except BaseException:
+        with contextlib.suppress(Exception):
+            conn.close()
+        raise
+    return conn
+
+
+@contextlib.contextmanager
+def connect_readonly_closing(db_path: Optional[Path] = None):
+    """Context manager yielding a strictly read-only projects DB connection, or ``None`` if absent."""
+    conn = connect_readonly(db_path=db_path)
+    try:
+        yield conn
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 @dataclass
@@ -511,10 +555,17 @@ def project_for_path(conn: sqlite3.Connection, path: str, *, include_archived: b
 
 
 def _read_project_status(path: Path, cwd: str) -> dict | None:
-    with connect_closing(path) as conn:
-        # Folder selection and project metadata must come from one snapshot.
-        conn.execute("BEGIN")
-        project = project_for_path(conn, cwd)
+    with connect_readonly_closing(path) as conn:
+        if conn is None:
+            return None
+        try:
+            # Folder selection and project metadata must come from one snapshot.
+            conn.execute("BEGIN")
+            project = project_for_path(conn, cwd)
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
     return None if project is None else {
         "id": project.id, "slug": project.slug, "name": project.name, "primary_path": project.primary_path}
 

@@ -324,3 +324,39 @@ def test_drain_lends_routed_platform_to_profile_with_own_bot_on_another_platform
     assert len(drained) == 1 and isinstance(drained[0], SharedRouteAdapters)
     assert drained[0].get(Platform.DISCORD, {"chat_id": "C1"}) is primary
     assert drained[0].get(Platform.SLACK) is own_slack
+
+
+
+def test_delivery_queue_watch_interval_is_3s_and_wakes_cross_process_delivery(tmp_path, monkeypatch):
+    """Cross-process cron delivery queue watch polls on a 3.0s cadence without missing enqueues."""
+    import time
+    from cron import delivery_queue
+    from gateway import run_delivery_queue_watch as qwatch
+
+    assert qwatch.DELIVERY_QUEUE_WATCH_SECONDS == 3.0
+    monkeypatch.setattr(delivery_queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+
+    drained = []
+    watch = qwatch.DeliveryQueueWatch(
+        lambda: [None],
+        lambda: drained.append(delivery_queue.drain(lambda job, content, for_failure: None)),
+    )
+
+    timeouts = []
+
+    class _FakeStop:
+        def __init__(self):
+            self.calls = 0
+
+        def wait(self, timeout):
+            timeouts.append(timeout)
+            self.calls += 1
+            if self.calls == 1:
+                delivery_queue.enqueue("exec-cross-proc", {"id": "job-3s"}, "hi")
+                return False
+            return True
+
+    stop = _FakeStop()
+    qwatch.wait_for_next_tick(stop, 30.0, watch, lambda _lbl, fn: fn())
+    assert timeouts == [3.0, 3.0]
+    assert drained == [1]

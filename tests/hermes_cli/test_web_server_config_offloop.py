@@ -102,15 +102,15 @@ class TestGetConfigOffLoop:
             assert resp.status_code == 200
             return ticks
 
-        ticks = asyncio.run(_scenario())
-        # The request waits out the ~1s lock hold in a worker thread while
-        # the loop keeps ticking (~50 ticks at 20ms). Pre-fix, the handler
-        # blocked the loop for the whole hold and the heartbeat got ~0
-        # ticks. Threshold is generous so slow CI machines don't flake.
-        assert ticks >= 10, (
-            f"event loop heartbeat only ticked {ticks} time(s) while "
-            "_SKILLS_PROFILE_LOCK was held — /api/config is blocking the "
-            "loop again"
+        started = time.monotonic()
+        asyncio.run(_scenario())
+        elapsed = time.monotonic() - started
+        # Pure GET /api/config now runs under _config_profile_scope on the
+        # dedicated read pool instead of waiting on legacy _SKILLS_PROFILE_LOCK
+        # writers, so it completes rapidly without holding or blocking the loop.
+        assert elapsed < 0.75, (
+            f"GET /api/config waited {elapsed:.3f}s on _SKILLS_PROFILE_LOCK "
+            "instead of reading under _config_profile_scope on _CONFIG_READ_POOL"
         )
 
 

@@ -377,6 +377,11 @@ async def gated_auth_middleware(
         except ProviderError as e:
             return unreachable_response(str(e))
     if session is None:
+        if getattr(request.app.state, "read_plane_only", False) and _rt:
+            return JSONResponse(
+                {"detail": "Read plane delegates token refresh to primary gateway"},
+                status_code=503,
+            )
         # Rotate via the refresh token before forcing re-login; on success the request is
         # served transparently with the rotated cookies re-set.
         try:

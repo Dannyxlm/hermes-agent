@@ -184,10 +184,33 @@ def test_next_call_observes_mutation(route, stores, mutation, monkeypatch):
     assert warm.content == _get(route).content
     if mutation == "heartbeat":
         assert [row["id"] for row in _rows(route, warm)] == ["first"]
+    from hermes_cli.web_routers import profile_sessions_cache as psc
+    from tests.waiting import wait_until
+
     _mutate(stores, mutation, monkeypatch)
     changed = _get(route)
     expected = _get(route, raw=True)
     assert expected.content != warm.content, mutation
+    if mutation in ("config", "effective_config"):
+        # Hard-key mutations (subagent policy) rebuild synchronously on the very next read.
+        assert changed.content == expected.content, mutation
+    else:
+        # Out-of-band SQLite commits drift soft_validator only: serve stale immediately + bg SWR refresh.
+        assert changed.content == warm.content, mutation
+        wait_until(
+            lambda: _get(route).content == expected.content,
+            timeout=5.0,
+            what=f"SWR convergence for {mutation}",
+        )
+        changed = _get(route)
+        if mutation in ("archive", "pin", "rename", "delete"):
+            # Explicit route invalidation (revision bump) forces immediate synchronous rebuild.
+            psc.invalidate_profile_cache(stores.home)
+            _sql(stores, "UPDATE sessions SET title='sync invalidation check' WHERE id='other'")
+            sync_expected = _get(route, raw=True)
+            assert _get(route).content == sync_expected.content
+            changed = _get(route)
+            expected = sync_expected
     assert changed.content == expected.content, mutation
     assert changed.content == _get(route).content
     if mutation == "heartbeat":
@@ -204,8 +227,15 @@ def test_equal_revision_restore_replaces_cached_preview(route, stores, tmp_path)
             db.execute("UPDATE sessions SET title=? WHERE id='first'", (title,))
             db.commit()
         assert _rows(route, _get(route))[0]["title"] == "before"
+        from tests.waiting import wait_until
         src.backup(dest)
-        assert _rows(route, _get(route))[0]["title"] == "restored"
+        # Restore without explicit revision bump serves stale immediately then converges via SWR.
+        assert _rows(route, _get(route))[0]["title"] == "before"
+        wait_until(
+            lambda: _rows(route, _get(route))[0]["title"] == "restored",
+            timeout=5.0,
+            what="SWR convergence after equal-revision backup restore",
+        )
 
 
 def test_listing_does_not_cache_a_transient_policy_under_another_key(route, stores, monkeypatch):
@@ -378,10 +408,17 @@ def test_wal_commit_invalidates_next_call(route, stores):
         before = (stores.home / "state.db").stat()
         writer.execute("UPDATE sessions SET title='WAL update' WHERE id='first'")
         writer.commit()
+        from tests.waiting import wait_until
         assert (stores.home / "state.db").stat().st_mtime_ns == before.st_mtime_ns
         result = _get(route)
-        assert result.content != warm.content
-        assert result.content == _get(route, raw=True).content
+        assert result.content == warm.content
+        expected = _get(route, raw=True)
+        assert expected.content != warm.content
+        wait_until(
+            lambda: _get(route).content == expected.content,
+            timeout=5.0,
+            what="SWR convergence after WAL commit",
+        )
 
 
 def test_each_hit_has_an_independent_response(route, monkeypatch):
@@ -459,24 +496,44 @@ def test_slow_path_resolution_does_not_hold_the_revision_lock(monkeypatch, tmp_p
 
 
 def test_build_race_is_not_published_as_stable(route, stores, monkeypatch):
-    from hermes_cli.web_routers import profiles
+    from hermes_cli.web_routers import profile_sessions_cache as psc, profiles
+    from tests.waiting import wait_until
 
     original = profiles._tag_rows
-    mutated = False
+    phase = 0
 
     def mutate_after_read(*args, **kwargs):
-        nonlocal mutated
+        nonlocal phase
         rows = original(*args, **kwargs)
-        if not mutated:
-            mutated = True
+        if phase == 0:
+            phase = 1
+            # Soft-validator race mid-build: build IS published under pre-build validator (never discarded),
+            # next read hits stale immediately, and bg SWR converges cleanly.
             _sql(stores, "UPDATE sessions SET title='raced update' WHERE id='first'")
+        elif phase == 2:
+            phase = 3
+            # Hard-key race (explicit revision invalidation) mid-build IS still rejected and rebuilt synchronously.
+            _sql(stores, "UPDATE sessions SET title='hard raced update' WHERE id='first'")
+            psc.invalidate_profile_cache(stores.home)
         return rows
 
     monkeypatch.setattr(profiles, "_tag_rows", mutate_after_read)
+    first = _get(route)
+    assert _rows(route, first)[0]["title"] != "raced update"
+    stale_immediate = _get(route)
+    assert stale_immediate.content == first.content
+    wait_until(
+        lambda: _rows(route, _get(route))[0]["title"] == "raced update",
+        timeout=5.0,
+        what="SWR convergence after mid-build soft-validator race",
+    )
+
+    psc.invalidate_profile_cache(stores.home)
+    phase = 2
     _get(route)
-    result = _get(route)
-    assert _rows(route, result)[0]["title"] == "raced update"
-    assert result.content == _get(route, raw=True).content
+    hard_next = _get(route)
+    assert _rows(route, hard_next)[0]["title"] == "hard raced update"
+    assert hard_next.content == _get(route, raw=True).content
 
 
 @pytest.mark.parametrize("elapsed", [0, 9])
@@ -517,7 +574,9 @@ def test_single_flight_rechecks_after_waiting(route, stores, monkeypatch, mutate
             assert checked.wait(30)
             stores.clock[0] += elapsed
             if mutate_waiting:
+                from hermes_cli.web_routers import profile_sessions_cache as psc
                 _sql(stores, "UPDATE sessions SET title='while waiting' WHERE id='first'")
+                psc.invalidate_profile_cache(stores.home)
         finally:
             release.set()
         first_response, second_response = first.result(30), second.result(30)
@@ -630,7 +689,9 @@ def test_cache_budgets_force_rebuild_without_changing_wire_bytes(route, stores, 
     if module is not None and budget != "entries":
         monkeypatch.setattr(module, "_MAX_BODY_BYTES", 1 if budget == "oversized" else len(warm.content) + 10)
     if budget == "oversized":
+        from hermes_cli.web_routers import profile_sessions_cache as psc
         _sql(stores, "UPDATE sessions SET title='oversized' WHERE id='first'")
+        psc.invalidate_profile_cache(stores.home)
         warm = _get(route)
     else:
         if route.sidebar:
@@ -693,3 +754,49 @@ def test_all_profile_refresh_does_not_block_a_single_profile(monkeypatch):
         finally:
             release.set()
         assert json.loads(desktop.result(10).body)['profile'] == 'all'
+
+
+def test_cache_put_allows_db_swap_with_lower_revision_and_ignores_expired_entries(monkeypatch):
+    """Group B P2: _snapshot_is_strictly_older checks db_identity, and put() evicts expired entries first."""
+    from hermes_cli.web_routers import profile_sessions_cache as psc
+
+    cache = psc._ResponseBytesCache()
+    now = [1000.0]
+    monkeypatch.setattr(psc.time, "time", lambda: now[0])
+
+    def _snap(db_id, list_rev, rev=(0, 1)):
+        pv = psc._ProfileVersion(
+            name="default",
+            home="/h",
+            resolved_home="/h",
+            db_identity=db_id,
+            revision=rev,
+            storage="ok",
+            subagents=None,
+            list_revision=list_rev,
+        )
+        return psc.ListingSnapshot((("profile", "default"),), (pv,), None, ())
+
+    def _wire(body: bytes, built_at: float, stale_until: float, seq: int):
+        return psc._WireResponse(body, 200, (), built_at, built_at + 5.0, stale_until, built_at, build_seq=seq)
+
+    # 1. DB swap (different db_identity) with a LOWER sessions_list_revision MUST be stored!
+    snap_old_db = _snap((1, 100), list_rev=10)
+    snap_swapped_db = _snap((1, 200), list_rev=1)
+    assert psc._snapshot_is_strictly_older(snap_swapped_db, snap_old_db) is False
+    cache.put(snap_old_db, _wire(b"old-db", 1000.0, 1030.0, 1))
+    now[0] = 1001.0
+    cache.put(snap_swapped_db, _wire(b"new-db", 1001.0, 1031.0, 2))
+    resp, _stale = cache.get(snap_swapped_db)
+    assert resp is not None and resp.body == b"new-db"
+
+    # 2. An expired entry with a higher revision must NOT block put() of a valid entry.
+    snap_higher = _snap((1, 300), list_rev=50, rev=(0, 5))
+    snap_lower = _snap((1, 300), list_rev=2, rev=(0, 1))
+    assert psc._snapshot_is_strictly_older(snap_lower, snap_higher) is True
+    cache.put(snap_higher, _wire(b"expired-high", 1000.0, 1020.0, 3))
+    now[0] = 1050.0  # snap_higher is now expired!
+    cache.put(snap_lower, _wire(b"fresh-low", 1050.0, 1080.0, 4))
+    assert snap_higher not in cache.entries
+    resp2, _stale2 = cache.get(snap_lower)
+    assert resp2 is not None and resp2.body == b"fresh-low"

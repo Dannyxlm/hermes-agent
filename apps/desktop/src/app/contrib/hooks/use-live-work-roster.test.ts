@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesGateway } from '@/hermes'
 import type * as GatewayStore from '@/store/gateway'
+import { $changeEventsAvailable } from '@/store/live-sync'
 import { $liveWorkRoster, $liveWorkRosterRoutes } from '@/store/live-work-roster'
 import type * as SessionStore from '@/store/session'
 import { $delegatingSessionIds } from '@/store/session-dot-state'
@@ -69,6 +70,8 @@ async function tick(ms = 10_000) {
 
 beforeEach(() => {
   vi.useFakeTimers()
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+  $changeEventsAvailable.set(false)
   h.owners.clear()
   h.open.clear()
   h.rows = []
@@ -83,7 +86,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   vi.useRealTimers()
+  $changeEventsAvailable.set(false)
   $gateway.set(null)
   $liveWorkRoster.set({})
   $liveWorkRosterRoutes.set({})
@@ -338,5 +343,22 @@ describe('useLiveWorkRoster', () => {
 
     expect($sessionSubagentSummaryById.get().shared).toBeUndefined()
     expect($delegatingSessionIds.get()).not.toContain('shared')
+  })
+  it('skips interval polling while unfocused even when visible, and stretches quiet open polls to 60s when change events are active', async () => {
+    $changeEventsAvailable.set(true)
+    const focusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    renderHook(() => useLiveWorkRoster())
+    await tick(0)
+    expect(callsFor('ambient')).toBe(1)
+
+    await tick(30_000)
+    expect(callsFor('ambient')).toBe(1)
+
+    focusSpy.mockReturnValue(true)
+    await tick(20_000)
+    expect(callsFor('ambient')).toBe(1)
+
+    await tick(10_000)
+    expect(callsFor('ambient')).toBe(2)
   })
 })

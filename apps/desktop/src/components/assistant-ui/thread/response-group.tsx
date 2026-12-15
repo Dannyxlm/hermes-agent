@@ -8,6 +8,7 @@ import { $toolDisclosureOpen, setToolDisclosureOpen } from '@/store/tool-view'
 
 import { contentHasVisibleText, messageContentText, PROCESS_NOTIFICATION_RE } from './content'
 import { receiptRows, renderedRowIds, responseKeys, TranscriptRowKeysContext } from './row-keys'
+import { threadMessageById } from './settled-row-isolation'
 import {
   finiteSeconds,
   type TurnWorkFold,
@@ -66,19 +67,8 @@ interface ResponseSection {
 
 type ThreadMessages = readonly (GroupMessage & { id: string })[]
 
-const messagesById = new WeakMap<ThreadMessages, Map<string, ThreadMessages[number]>>()
-
 /** One id index per message list, shared by every row that reads that list. */
-function messageById(messages: ThreadMessages, id: string) {
-  let index = messagesById.get(messages)
-
-  if (!index) {
-    index = new Map(messages.map(message => [message.id, message]))
-    messagesById.set(messages, index)
-  }
-
-  return index.get(id)
-}
+const messageById = (messages: ThreadMessages, id: string) => threadMessageById(messages, id)
 
 const sameIds = (a: readonly string[], b: readonly string[]) =>
   a === b || (a.length === b.length && a.every((id, index) => id === b[index]))
@@ -93,27 +83,66 @@ const sameIds = (a: readonly string[], b: readonly string[]) =>
  */
 export const ResponseMessages = memo(
   function ResponseMessages({ components, ids }: ResponseMessagesProps) {
-    const signature = useAuiState(s => {
-      const receipted = receiptRows(s.thread.messages, message => responseMessageRole(message) === 'user')
+    const selectSignature = useMemo(() => {
+      let hasPrev = false
+      let prevIds: readonly string[] = []
+      let prevLength = -1
+      let prevMsgRefs: (ThreadMessages[number] | undefined)[] = []
+      let prevTailTurnRows: unknown
+      let prevTailUserRows: unknown
+      let prevSig = '[]'
 
-      return JSON.stringify(
-        ids.flatMap(id => {
-          const message = messageById(s.thread.messages, id)
+      return (s: { readonly thread: { readonly messages: ThreadMessages } }) => {
+        const messages = s.thread.messages
+        const tail = messages.at(-1)
+        const tailTurnRows = tail?.metadata?.custom?.turnRowIds
+        const tailUserRows = tail?.metadata?.custom?.turnUserRowIds
+        const msgRefs = ids.map(id => messageById(messages, id))
 
-          // A history replacement can notify this row before its parent updates ids.
-          return message
-            ? [
-                {
-                  id,
-                  role: responseMessageRole(message),
-                  hasText: contentHasVisibleText(message.content),
-                  rows: [...renderedRowIds(message), ...(receipted.get(id) ?? [])]
-                }
-              ]
-            : []
-        })
-      )
-    })
+        if (
+          hasPrev &&
+          sameIds(prevIds, ids) &&
+          prevLength === messages.length &&
+          prevTailTurnRows === tailTurnRows &&
+          prevTailUserRows === tailUserRows &&
+          prevMsgRefs.length === msgRefs.length &&
+          prevMsgRefs.every((msg, i) => msg === msgRefs[i])
+        ) {
+          return prevSig
+        }
+
+        const receipted = receiptRows(messages, message => responseMessageRole(message) === 'user')
+        const nextSig = JSON.stringify(
+          ids.flatMap((id, index) => {
+            const message = msgRefs[index]
+
+            // A history replacement can notify this row before its parent updates ids.
+            return message
+              ? [
+                  {
+                    id,
+                    role: responseMessageRole(message),
+                    hasText: contentHasVisibleText(message.content),
+                    rows: [...renderedRowIds(message), ...(receipted.get(id) ?? [])]
+                  }
+                ]
+              : []
+          })
+        )
+
+        hasPrev = true
+        prevIds = ids
+        prevLength = messages.length
+        prevMsgRefs = msgRefs
+        prevTailTurnRows = tailTurnRows
+        prevTailUserRows = tailUserRows
+        prevSig = nextSig
+
+        return nextSig
+      }
+    }, [ids])
+
+    const signature = useAuiState(selectSignature)
 
     const sections = useMemo(() => {
       const rows = JSON.parse(signature) as ResponseRow[]
@@ -236,14 +265,43 @@ export function responseTurnWorkFoldSignature(
  * messages inside it (their elements come from the parent, unchanged).
  */
 function useTurnWorkFold(ids: readonly string[], promptId?: string): null | TurnWorkFold {
-  const signature = useAuiState(s =>
-    responseTurnWorkFoldSignature(
-      s.thread.messages,
-      ids,
-      promptId,
-      s.thread.isRunning ? s.thread.messages.at(-1)?.id : undefined
-    )
-  )
+  const selectSignature = useMemo(() => {
+    let hasPrev = false
+    let prevInTail = false
+    let prevPromptRef: ThreadMessages[number] | undefined
+    let prevMsgRefs: (ThreadMessages[number] | undefined)[] = []
+    let prevSig = ''
+
+    return (s: { readonly thread: { readonly isRunning: boolean; readonly messages: ThreadMessages } }) => {
+      const messages = s.thread.messages
+      const tail = s.thread.isRunning ? messages.at(-1)?.id : undefined
+      const inTail = tail !== undefined && ids.includes(tail)
+      const promptRef = promptId ? messageById(messages, promptId) : undefined
+      const msgRefs = ids.map(id => messageById(messages, id))
+
+      if (
+        hasPrev &&
+        !inTail &&
+        !prevInTail &&
+        prevPromptRef === promptRef &&
+        prevMsgRefs.length === msgRefs.length &&
+        prevMsgRefs.every((msg, i) => msg === msgRefs[i])
+      ) {
+        return prevSig
+      }
+
+      const nextSig = responseTurnWorkFoldSignature(messages, ids, promptId, tail)
+      hasPrev = true
+      prevInTail = inTail
+      prevPromptRef = promptRef
+      prevMsgRefs = msgRefs
+      prevSig = nextSig
+
+      return nextSig
+    }
+  }, [ids, promptId])
+
+  const signature = useAuiState(selectSignature)
 
   return useMemo(() => (signature ? (JSON.parse(signature) as TurnWorkFold) : null), [signature])
 }
