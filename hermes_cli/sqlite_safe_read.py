@@ -498,60 +498,127 @@ def sqlite_data_version_token(
 
     lock = _dv_path_lock(key)
     with lock:
-        with _dv_meta_lock:
-            if _dv_holdoff_until.get(key, 0.0) > time.monotonic():
-                return None
-            entry = _dv_probes.get(key)
-            if entry is not None and entry[1] != identity:
-                _dv_probes.pop(key, None)
-                stale_conn = entry[0]
-                entry = None
-            else:
-                stale_conn = None
-        if stale_conn is not None:
-            _close_probe_quietly(stale_conn)
-
+        entry = _acquire_dv_probe_locked(resolved, key, identity, timeout=timeout)
         if entry is None:
-            with _dv_meta_lock:
-                need_evict = len(_dv_probes) >= _DV_PROBE_MAX
-            if need_evict:
-                _evict_oldest_idle_dv_probe(key)
-            conn: Optional[sqlite3.Connection] = None
-            try:
-                uri = resolved.as_uri() + "?mode=ro"
-                conn = connect_tracked(
-                    uri,
-                    tracking_path=resolved,
-                    uri=True,
-                    timeout=timeout,
-                    check_same_thread=False,
-                    isolation_level=None,
-                )
-                conn.execute("PRAGMA query_only=1")
-                with _dv_meta_lock:
-                    if _dv_holdoff_until.get(key, 0.0) > time.monotonic():
-                        raise sqlite3.OperationalError("probe held off for offline recovery")
-                    _dv_generation += 1
-                    gen = _dv_generation
-                    entry = (conn, identity, gen)
-                    _dv_probes[key] = entry
-            except (sqlite3.Error, OSError, ValueError):
-                _close_probe_quietly(conn)
-                return None
-        else:
-            with _dv_meta_lock:
-                if key in _dv_probes:
-                    _dv_probes.move_to_end(key)
-
+            return None
         try:
             row = entry[0].execute("PRAGMA data_version").fetchone()
             if not row or row[0] is None:
                 raise sqlite3.OperationalError("empty PRAGMA data_version result")
             return (entry[1], entry[2], int(row[0]))
         except (sqlite3.Error, OSError, TypeError, ValueError):
-            with _dv_meta_lock:
-                current = _dv_probes.get(key)
-                if current is entry:
-                    _dv_probes.pop(key, None)
-            _close_probe_quietly(entry[0])
+            _drop_dv_probe_locked(key, entry)
             return None
+
+
+def _drop_dv_probe_locked(
+    key: str, entry: tuple[sqlite3.Connection, tuple[int, int], int],
+) -> None:
+    """Evict and close *entry* if it is still current for *key* (caller holds ``_dv_path_lock``)."""
+    with _dv_meta_lock:
+        current = _dv_probes.get(key)
+        if current is entry:
+            _dv_probes.pop(key, None)
+    _close_probe_quietly(entry[0])
+
+
+def _acquire_dv_probe_locked(
+    resolved: Path, key: str, identity: tuple[int, int], *, timeout: float = 0.05,
+) -> Optional[tuple[sqlite3.Connection, tuple[int, int], int]]:
+    """Return the live tracked RO probe entry for *resolved* (caller holds ``_dv_path_lock``)."""
+    global _dv_generation
+    with _dv_meta_lock:
+        if _dv_holdoff_until.get(key, 0.0) > time.monotonic():
+            return None
+        entry = _dv_probes.get(key)
+        if entry is not None and entry[1] != identity:
+            _dv_probes.pop(key, None)
+            stale_conn = entry[0]
+            entry = None
+        else:
+            stale_conn = None
+    if stale_conn is not None:
+        _close_probe_quietly(stale_conn)
+
+    if entry is None:
+        with _dv_meta_lock:
+            need_evict = len(_dv_probes) >= _DV_PROBE_MAX
+        if need_evict:
+            _evict_oldest_idle_dv_probe(key)
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            uri = resolved.as_uri() + "?mode=ro"
+            conn = connect_tracked(
+                uri,
+                tracking_path=resolved,
+                uri=True,
+                timeout=timeout,
+                check_same_thread=False,
+                isolation_level=None,
+            )
+            conn.execute("PRAGMA query_only=1")
+            with _dv_meta_lock:
+                if _dv_holdoff_until.get(key, 0.0) > time.monotonic():
+                    raise sqlite3.OperationalError("probe held off for offline recovery")
+                _dv_generation += 1
+                gen = _dv_generation
+                entry = (conn, identity, gen)
+                _dv_probes[key] = entry
+        except (sqlite3.Error, OSError, ValueError):
+            _close_probe_quietly(conn)
+            return None
+    else:
+        with _dv_meta_lock:
+            if key in _dv_probes:
+                _dv_probes.move_to_end(key)
+    return entry
+
+
+def sqlite_state_meta_int(
+    db_path: Path | str, meta_key: str, *, timeout: float = 0.05,
+) -> tuple[bool, Optional[int]]:
+    """Lock-safe RO lookup of an integer ``state_meta`` value on *db_path*.
+
+    Reuses the tracked read-only probe connection so cross-process readers (:9121) can read
+    durable revision counters (e.g. ``sessions_list_revision``) with no per-request open/close.
+    Returns ``(True, int_value)`` when found, ``(True, None)`` when the file, table, or row is
+    absent, and ``(False, None)`` on transient/unreadable errors so callers never serve stale.
+    """
+    try:
+        resolved = Path(db_path).resolve()
+    except OSError:
+        return False, None
+    key = str(resolved)
+    try:
+        st = os.stat(resolved)
+    except FileNotFoundError:
+        close_data_version_probes(resolved)
+        return True, None
+    except OSError:
+        return False, None
+    identity = (st.st_dev, st.st_ino)
+
+    lock = _dv_path_lock(key)
+    with lock:
+        entry = _acquire_dv_probe_locked(resolved, key, identity, timeout=timeout)
+        if entry is None:
+            return False, None
+        try:
+            row = entry[0].execute(
+                "SELECT value FROM state_meta WHERE key = ?",
+                (meta_key,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return True, None
+            _drop_dv_probe_locked(key, entry)
+            return False, None
+        except (sqlite3.Error, OSError):
+            _drop_dv_probe_locked(key, entry)
+            return False, None
+        if not row or row[0] is None:
+            return True, None
+        try:
+            return True, int(row[0])
+        except (TypeError, ValueError):
+            return False, None

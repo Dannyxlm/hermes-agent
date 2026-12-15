@@ -4,6 +4,7 @@ import atexit
 import hashlib
 import logging
 import os
+import socket
 import sqlite3
 import threading
 import time
@@ -55,11 +56,61 @@ def _log_alert_delivery(job, outcome, *, reason=""):
     )
 
 
+_MAX_UNIX_SOCKET_PATH = 100  # POSIX sun_path limit (104 macOS/BSD, 108 Linux) minus margin
+
+
+def wake_socket_path(home) -> Path:
+    """Unix datagram socket used to wake an external standalone mobile-push daemon.
+
+    Uses ``<home>/mobile-push/wake.sock`` whenever it fits in POSIX ``sun_path``; falls back
+    deterministically to a short user-scoped runtime path when ``home`` is deeply nested.
+    """
+    resolved = Path(home).expanduser().resolve()
+    direct = resolved / "mobile-push" / "wake.sock"
+    if len(str(direct).encode("utf-8")) <= _MAX_UNIX_SOCKET_PATH:
+        return direct
+    import tempfile
+
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+    uid = os.getuid() if hasattr(os, "getuid") else 0  # windows-footgun: ok -- POSIX-only AF_UNIX path
+    rel = Path(f"hermes-mp-{uid}-{digest}") / "wake.sock"
+    candidates = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg and os.path.isabs(xdg):
+        candidates.append(Path(xdg) / rel)
+    candidates.append(Path(tempfile.gettempdir()) / rel)
+    if os.name != "nt":
+        candidates.append(Path("/tmp") / rel)  # no-tmp: ok -- AF_UNIX 104-byte path limit needs short /tmp fallback
+    return next((c for c in candidates if len(str(c).encode("utf-8")) <= _MAX_UNIX_SOCKET_PATH), direct)
+
+
+def _ping_external_wake(sock_path: Path | None) -> None:
+    """Best-effort non-blocking 1-byte Unix datagram wake ping to the standalone daemon."""
+    if sock_path is None or not hasattr(socket, "AF_UNIX"):
+        return
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        sock.sendto(b"\x01", str(sock_path))
+    except OSError:
+        pass
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class PushService:
-    def __init__(self, path, sender, *, clock=time.time, environments=("production",)):
+    def __init__(
+        self, path, sender, *, clock=time.time, environments=("production",), external_wake_socket=None,
+    ):
         self.store = PushStore(path, clock)
         self.sender = sender
         self.environments = tuple(environments)
+        self._external_wake_socket = Path(external_wake_socket) if external_wake_socket is not None else None
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._drain_lock = threading.Lock()
@@ -74,12 +125,17 @@ class PushService:
         self._maintained_at = None
         self._maintain_dirty = True
 
+    def _notify_wake(self) -> None:
+        self._wake.set()
+        if self._external_wake_socket is not None:
+            _ping_external_wake(self._external_wake_socket)
+
     def register(self, principal, scope, **params):
         if params.get("environment") not in self.environments:
             raise ValueError("delivery environment unavailable")
         receipt = self.store.register(principal, scope, **params)
         self._maintain_dirty = True
-        self._wake.set()
+        self._notify_wake()
         return receipt
 
     def unregister(self, principal, **params):
@@ -90,13 +146,13 @@ class PushService:
             raise ValueError("delivery environment unavailable")
         receipt = self.store.refresh(principal, **params)
         self._maintain_dirty = True
-        self._wake.set()
+        self._notify_wake()
         return receipt
 
     def start_run(self, scope, run_id=None, event_id=None, **options):
         run = self.store.start_run(scope, run_id, event_id, **options)
         self._maintain_dirty = True
-        self._wake.set()
+        self._notify_wake()
         return run
 
     def set_policy(self, principal, **params):
@@ -131,7 +187,7 @@ class PushService:
             logger.warning("mobile push run sweep unavailable (%s)", type(error).__name__)
             return 0
         if closed:
-            self._wake.set()
+            self._notify_wake()
         return closed
 
     def current_run(self, scope):
@@ -141,12 +197,14 @@ class PushService:
     def record(self, scope, run_id, event_id, status, *, preview=None, category=None):
         result = self.store.record(scope, run_id, event_id, status, preview=preview, category=category)
         self._maintain_dirty = True
-        self._wake.set()
+        self._notify_wake()
         return result
 
     _MAINTAIN_INTERVAL_S = 30.0
 
     def drain_once(self):
+        if self.sender is None:
+            return 0
         with self._drain_lock:
             now = self._clock()
             activity_active = getattr(self.store, "_activity_cleanup_active", True) is not False
@@ -185,7 +243,7 @@ class PushService:
             return count
 
     def start(self):
-        if _background_services_disabled():
+        if _background_services_disabled() or self.sender is None:
             return
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, name="mobile-push-outbox", daemon=True)
@@ -212,7 +270,8 @@ class PushService:
         with self._drain_lock:
             if self._closed:
                 return
-            self.sender.close()
+            if self.sender is not None:
+                self.sender.close()
             self.store.close()
             self._closed = True
 
@@ -223,6 +282,12 @@ _services_lock = threading.Lock()
 
 def _background_services_disabled() -> bool:
     return os.environ.get("HERMES_DASHBOARD_NO_BACKGROUND_SERVICES", "").strip().lower() in {"1", "true", "yes", "on"}  # health: allow HX002 -- per-unit systemd flag (:9119 shares config.yaml with gateway :9120)
+
+
+def _external_mobile_push_service_enabled() -> bool:
+    return (
+        os.environ.get("HERMES_MOBILE_PUSH_EXTERNAL_SERVICE", "").strip().lower() in {"1", "true", "yes", "on"}  # health: allow HX002 -- per-unit systemd opt-in for standalone hermes-mobile-push service
+    )
 
 
 def service_for_home(home):
@@ -246,10 +311,19 @@ def service_for_home(home):
                 if (not isinstance(environments, list) or not environments
                         or any(v not in {"production", "sandbox"} for v in environments)):
                     raise ValueError("invalid environments")
-                provider = APNsProvider(config)
-                service = PushService(home / "mobile-push" / "outbox.sqlite3", provider, environments=environments)
-                service.start()
-                atexit.register(service.close)
+                if _external_mobile_push_service_enabled():
+                    service = PushService(
+                        home / "mobile-push" / "outbox.sqlite3",
+                        sender=None,
+                        environments=environments,
+                        external_wake_socket=wake_socket_path(home),
+                    )
+                    atexit.register(service.close)
+                else:
+                    provider = APNsProvider(config)
+                    service = PushService(home / "mobile-push" / "outbox.sqlite3", provider, environments=environments)
+                    service.start()
+                    atexit.register(service.close)
         except (OSError, ValueError, KeyError, ImportError, TypeError, sqlite3.Error) as error:
             if provider is not None:
                 provider.close()

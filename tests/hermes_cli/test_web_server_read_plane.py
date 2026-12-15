@@ -1,0 +1,484 @@
+"""Tests for the dedicated strictly read-only HTTP read plane (:9121)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import sqlite3
+import stat
+from typing import Optional
+
+import pytest
+from fastapi import HTTPException
+from starlette.testclient import TestClient
+
+from hermes_cli import projects_db
+from hermes_cli.dashboard_auth import clear_providers, register_provider
+from hermes_cli.dashboard_auth.base import DashboardAuthProvider, Session
+from hermes_cli.dashboard_auth.cookies import gateway_cookie_name
+from hermes_cli.read_plane_mode import is_read_plane_only
+from hermes_cli.route_metrics import RouteMetrics
+from hermes_cli.web_server_read_plane import create_read_plane_app
+from hermes_cli.webapp_sign_in import RECORD_PATH, TOKEN_PATH, _reset_for_tests, binding, cookie_gateway
+
+
+class _StubProvider(DashboardAuthProvider):
+    name = "stub"
+    display_name = "Stub"
+    interactive_login = True
+
+    def __init__(self, valid_tokens: dict[str, str]):
+        self._valid = valid_tokens
+
+    def _make_session(self, user_id: str, access_token: str) -> Session:
+        return Session(
+            user_id=user_id,
+            email=f"{user_id}@example.test",
+            display_name=user_id,
+            org_id="",
+            provider=self.name,
+            expires_at=0.0,
+            access_token=access_token,
+            refresh_token="",
+        )
+
+    def verify_session(self, access_token: str) -> Optional[Session]:
+        user_id = self._valid.get(access_token)
+        if not user_id:
+            return None
+        return self._make_session(user_id, access_token)
+
+    def start_login(self, callback_url: str, *, state: str, code_challenge: str) -> str:
+        return f"https://example.test/login?state={state}"
+
+    def complete_login(self, *, code: str, code_verifier: str, callback_url: str) -> Session:
+        return self._make_session("alice", "browser-at")
+
+    def refresh_session(self, refresh_token: str) -> Session:
+        return self._make_session("alice", "browser-at")
+
+    def revoke_session(self, access_token: str, refresh_token: Optional[str] = None) -> None:
+        return None
+
+
+def _seed_profile_env(tmp_path: Path, monkeypatch):
+    """Create an isolated default home with state.db, projects.db, cron/jobs.json, and skills."""
+    from hermes_cli import profiles
+    from hermes_cli.sqlite_safe_read import close_data_version_probes
+    from tests.persistence_sqlite.core._fork_store import SessionDB
+
+    close_data_version_probes()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / ".hermes"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: root)
+    monkeypatch.setattr(profiles, "_get_profiles_root", lambda: root / "profiles")
+
+    # Seed state.db with one desktop session + messages
+    db = SessionDB(db_path=root / "state.db")
+    db.create_session("sess-rp-1", source="desktop")
+    db.connection.execute("UPDATE sessions SET title = ? WHERE id = ?", ("Initial Read Plane Title", "sess-rp-1"))
+    db.append_message(session_id="sess-rp-1", role="user", content="hello from read plane")
+    db.append_message(session_id="sess-rp-1", role="assistant", content="world from read plane")
+    db.connection.commit()
+    db.close()
+
+    # Seed projects.db
+    prev_rp = os.environ.pop("HERMES_READ_PLANE_ONLY", None)
+    try:
+        with projects_db.connect_closing(root / "projects.db") as conn:
+            projects_db.create_project(conn, name="Alpha", folders=[str(tmp_path / "repo-alpha")])
+    finally:
+        if prev_rp is not None:
+            os.environ["HERMES_READ_PLANE_ONLY"] = prev_rp
+
+    # Seed cron/jobs.json as a bare list (an auto-repairable shape that must NOT be rewritten on :9121!)
+    cron_dir = root / "cron"
+    cron_dir.mkdir(parents=True, exist_ok=True)
+    jobs_payload = json.dumps(
+        [
+            {
+                "id": "job-rp-1",
+                "name": "Read Plane Job",
+                "prompt": "say hi",
+                "schedule": {"kind": "interval", "minutes": 60, "display": "every 60m"},
+                "enabled": True,
+                "state": "scheduled",
+                "created_at": "2026-12-01T00:00:00+00:00",
+                "next_run_at": "2026-12-16T00:00:00+00:00",
+            }
+        ]
+    )
+    (cron_dir / "jobs.json").write_text(jobs_payload, encoding="utf-8")
+
+    # Seed a skill
+    skill_dir = root / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text("# Demo Skill\n", encoding="utf-8")
+
+    return root
+
+
+def test_read_plane_health_allowlist_method_and_host_gates(tmp_path, monkeypatch):
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "rp-test-secret-token")
+
+    app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+    headers = {"Host": "127.0.0.1", "X-Hermes-Session-Token": "rp-test-secret-token"}
+
+    with TestClient(app) as client:
+        # 1. Public health check (GET & HEAD) with no auth token
+        resp = client.get("/api/health", headers={"Host": "127.0.0.1"})
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "ok", "role": "read_plane", "read_only": True}
+
+        head_resp = client.head("/api/health", headers={"Host": "127.0.0.1"})
+        assert head_resp.status_code == 200
+
+        head_sess = client.head("/api/profiles/sessions", headers=headers)
+        assert head_sess.status_code == 200
+
+        # 2. Private route without auth -> 401
+        unauth = client.get("/api/profiles/sessions", headers={"Host": "127.0.0.1"})
+        assert unauth.status_code == 401
+
+        # 3. Host header check runs first (bad host -> 400 even on POST)
+        bad_host = client.post("/api/cron/jobs", headers={"Host": "evil.attacker.test"})
+        assert bad_host.status_code == 400
+
+        # 4. Strict method gate -> 405 with Allow header for mutating methods (even unauthenticated)
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            m_resp = client.request(method, "/api/cron/jobs", headers={"Host": "127.0.0.1"})
+            assert m_resp.status_code == 405, f"{method} should return 405"
+            assert m_resp.headers.get("allow") == "GET, HEAD, OPTIONS"
+
+        # 5. Default-deny: non-allowlisted routes + OpenAPI docs return 404
+        for blocked_path in (
+            "/api/status",
+            "/api/config",
+            "/api/files/read",
+            "/api/sessions",
+            "/api/cron/delivery-targets",
+            "/openapi.json",
+            "/docs",
+            "/redoc",
+        ):
+            r = client.get(blocked_path, headers=headers)
+            assert r.status_code == 404, f"{blocked_path} must not be mounted on read plane"
+
+        # 6. CORS preflight on trusted loopback origin succeeds
+        preflight = client.options(
+            "/api/profiles/sessions",
+            headers={
+                "Host": "127.0.0.1",
+                "Origin": "http://127.0.0.1:9121",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "http://127.0.0.1:9121"
+
+
+def test_read_plane_zero_write_on_chmod_0444_db_and_0555_dir(tmp_path, monkeypatch):
+    """Real filesystem read-only enforcement: chmod 0444 files + chmod 0555 parent dirs."""
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    # Also create a second profile with NO projects.db and NO cron/executions.db
+    empty_prof = root / "profiles" / "bare"
+    empty_prof.mkdir(parents=True, exist_ok=True)
+    (empty_prof / "config.yaml").write_text("{}\n", encoding="utf-8")
+
+    # Checkpoint state.db & projects.db to DELETE journal so SQLite needs no -wal/-shm creation in 0555 dir
+    for db_file in (root / "state.db", root / "projects.db"):
+        with sqlite3.connect(db_file) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
+
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "rp-ro-token")
+    assert is_read_plane_only() is True
+
+    # Defense-in-depth: projects_db.connect() must refuse in read-plane mode
+    with pytest.raises(sqlite3.OperationalError, match="forbidden in read-plane mode"):
+        projects_db.connect(root / "projects.db")
+
+    jobs_file = root / "cron" / "jobs.json"
+    jobs_before = jobs_file.read_bytes()
+
+    locked_files = [root / "state.db", root / "projects.db", jobs_file]
+    locked_dirs = [root / "cron", empty_prof, root]
+    try:
+        for f in locked_files:
+            os.chmod(f, 0o444)
+        for d in locked_dirs:
+            os.chmod(d, 0o555)
+
+        app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+        headers = {"Host": "127.0.0.1", "X-Hermes-Session-Token": "rp-ro-token"}
+
+        with TestClient(app) as client:
+            r_tree = client.get("/api/profiles/projects/tree", headers=headers)
+            assert r_tree.status_code == 200, r_tree.text
+
+            r_side = client.get("/api/profiles/sessions/sidebar", headers=headers)
+            assert r_side.status_code == 200, r_side.text
+
+            r_sess = client.get("/api/profiles/sessions", headers=headers)
+            assert r_sess.status_code == 200, r_sess.text
+            assert any(s["id"] == "sess-rp-1" for s in r_sess.json()["sessions"])
+
+            r_msgs = client.get("/api/sessions/sess-rp-1/messages", headers=headers)
+            assert r_msgs.status_code == 200, r_msgs.text
+            assert len(r_msgs.json()["messages"]) == 2
+
+            r_jobs = client.get("/api/cron/jobs", headers=headers)
+            assert r_jobs.status_code == 200, r_jobs.text
+            assert any(j["id"] == "job-rp-1" for j in r_jobs.json())
+
+            r_job = client.get("/api/cron/jobs/job-rp-1", headers=headers)
+            assert r_job.status_code == 200, r_job.text
+            assert r_job.json()["id"] == "job-rp-1"
+
+            r_runs = client.get("/api/cron/jobs/job-rp-1/runs", headers=headers)
+            assert r_runs.status_code == 200, r_runs.text
+            assert "runs" in r_runs.json()
+
+            r_skills = client.get("/api/skills", headers=headers)
+            assert r_skills.status_code == 200, r_skills.text
+
+            r_tools = client.get("/api/tools/toolsets", headers=headers)
+            assert r_tools.status_code == 200, r_tools.text
+
+        # Zero side-effects on disk: no created DBs, no rewritten jobs.json
+        assert not (empty_prof / "projects.db").exists()
+        assert not (root / "cron" / "executions.db").exists()
+        assert jobs_file.read_bytes() == jobs_before
+    finally:
+        for d in reversed(locked_dirs):
+            os.chmod(d, 0o755)
+        for f in locked_files:
+            os.chmod(f, 0o644)
+
+
+def test_read_plane_refuses_writable_session_db_and_drift_reconcile(tmp_path, monkeypatch):
+    from hermes_cli.web_server_sessions import _open_session_db_at_path
+    from persistence.core.errors import DeclarativeDrift
+    import persistence_assembly
+
+    db_path = tmp_path / "state.db"
+    db_path.write_bytes(b"SQLite format 3\x00" + b"\x00" * 100)
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+
+    # Writable open must be refused with 405
+    with pytest.raises(HTTPException) as exc_write:
+        _open_session_db_at_path(db_path, read_only=False)
+    assert exc_write.value.status_code == 405
+
+    # DeclarativeDrift must NOT call open_store_admin(...).reconcile_drift_for_browse()
+    admin_called = []
+
+    def _boom_reader(*_args, **_kwargs):
+        raise DeclarativeDrift("missing declared column")
+
+    def _forbid_admin(*_args, **_kwargs):
+        admin_called.append(True)
+        raise AssertionError("open_store_admin must never be called in read-plane mode")
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", _boom_reader)
+    monkeypatch.setattr(persistence_assembly, "open_store_admin", _forbid_admin)
+
+    with pytest.raises(HTTPException) as exc_drift:
+        _open_session_db_at_path(db_path, read_only=True)
+    assert exc_drift.value.status_code == 503
+    assert "missing declared column" in str(exc_drift.value.detail)
+    assert admin_called == []
+
+
+def test_read_plane_refuses_delta_cursor_queries_on_messages(tmp_path, monkeypatch):
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "rp-delta-token")
+
+    app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+    headers = {"Host": "127.0.0.1", "X-Hermes-Session-Token": "rp-delta-token"}
+
+    with TestClient(app) as client:
+        for query in ("after_row_id=1", "have_cursor=abc", "return_cursor=true"):
+            resp = client.get(f"/api/sessions/sess-rp-1/messages?{query}", headers=headers)
+            assert resp.status_code == 400, f"expected 400 for {query}, got {resp.status_code}"
+            assert "primary gateway" in resp.json()["detail"].lower()
+
+        # Standard non-delta query succeeds
+        ok = client.get("/api/sessions/sess-rp-1/messages?limit=10", headers=headers)
+        assert ok.status_code == 200
+        assert len(ok.json()["messages"]) == 2
+
+
+def test_read_plane_cross_process_sessions_list_revision_busts_cache(tmp_path, monkeypatch):
+    from hermes_cli.web_routers.profile_sessions_cache import _dependencies
+
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "rp-cache-token")
+
+    # Outside read-plane mode: list_revision is None (zero overhead on :9120)
+    monkeypatch.delenv("HERMES_READ_PLANE_ONLY", raising=False)
+    snap_gw = _dependencies({"profile": "default", "source": None, "sources": None, "exclude_sources": None}, "sessions")
+    assert snap_gw.profiles[0].list_revision is None
+
+    # Inside read-plane mode: list_revision tracks state_meta['sessions_list_revision']
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+    headers = {"Host": "127.0.0.1", "X-Hermes-Session-Token": "rp-cache-token"}
+
+    with TestClient(app) as client:
+        r1 = client.get("/api/profiles/sessions?profile=default", headers=headers)
+        assert r1.status_code == 200
+        assert r1.json()["sessions"][0]["title"] == "Initial Read Plane Title"
+
+        r1_side = client.get("/api/profiles/sessions/sidebar?recents_profile=default", headers=headers)
+        assert r1_side.status_code == 200
+        assert r1_side.json()["recents"]["sessions"][0]["title"] == "Initial Read Plane Title"
+
+        r1_tree = client.get("/api/profiles/projects/tree?profile=default", headers=headers)
+        assert r1_tree.status_code == 200
+
+        # Simulate primary gateway (:9120) committing a title rename directly into state.db
+        # (triggers bump state_meta['sessions_list_revision'] without in-process invalidation!)
+        with sqlite3.connect(root / "state.db") as conn:
+            conn.execute("UPDATE sessions SET title = ? WHERE id = ?", ("Renamed By Gateway 9120", "sess-rp-1"))
+            conn.commit()
+            rev_row = conn.execute(
+                "SELECT value FROM state_meta WHERE key = 'sessions_list_revision'"
+            ).fetchone()
+            assert rev_row is not None and int(rev_row[0]) >= 2
+
+        # Next request on :9121 immediately reflects the rename (Hard Identity Key changed!)
+        r2 = client.get("/api/profiles/sessions?profile=default", headers=headers)
+        assert r2.status_code == 200
+        assert r2.json()["sessions"][0]["title"] == "Renamed By Gateway 9120"
+
+        r2_side = client.get("/api/profiles/sessions/sidebar?recents_profile=default", headers=headers)
+        assert r2_side.status_code == 200
+        assert r2_side.json()["recents"]["sessions"][0]["title"] == "Renamed By Gateway 9120"
+
+
+def test_read_plane_cross_process_webapp_auth_parity_and_rotation(tmp_path, monkeypatch):
+    """Cross-process native-sign-in-tokens.json reload + webapp/session-token rotation on :9121."""
+    import hashlib
+    import time
+
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    (root / "config.yaml").write_text(
+        "webapp:\n  enabled: true\n  host: 127.0.0.1\n  port: 9120\n  public_url: https://ava.example.test\n",
+        encoding="utf-8",
+    )
+    token_a = secrets.token_urlsafe(32)
+    token_b = secrets.token_urlsafe(32)
+    token_file = root / TOKEN_PATH
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text(token_a + "\n", encoding="utf-8")
+    os.chmod(token_file, 0o600)
+
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.delenv("HERMES_DASHBOARD_SESSION_TOKEN", raising=False)
+    _reset_for_tests()
+    clear_providers()
+    register_provider(_StubProvider({"browser-at": "alice", "native-at": "alice"}))
+    try:
+        app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+        assert app.state.auth_required is True
+        assert app.state.ui_surface == "webapp"
+        assert "ava.example.test" in app.state.trusted_public_hosts
+
+        class _DummyReq:
+            def __init__(self, state):
+                self.app = type("App", (), {"state": state})()
+
+        gw = cookie_gateway(_DummyReq(app.state))
+        at_cookie = gateway_cookie_name("hermes_session_at", gw)
+        si_cookie = gateway_cookie_name("hermes_webapp_signin", gw)
+        host_hdr = {"Host": "127.0.0.1"}
+
+        with TestClient(app) as client:
+            # 1. Public health stays open; private route rejects unauthenticated
+            assert client.get("/api/health", headers=host_hdr).status_code == 200
+            assert client.get("/api/profiles/sessions", headers=host_hdr).status_code == 401
+
+            # 2. Browser cookie bound to token_a passes
+            client.cookies.set(at_cookie, "browser-at")
+            client.cookies.set(si_cookie, binding(token_a))
+            assert client.get("/api/profiles/sessions", headers=host_hdr).status_code == 200
+
+            # 3. Rotate webapp/session-token on disk (simulating `hermes webapp --sign-out` on :9120)
+            tmp_tok = token_file.with_suffix(".tmp")
+            tmp_tok.write_text(token_b + "\n", encoding="utf-8")
+            os.replace(tmp_tok, token_file)
+
+            # Old cookie bound to token_a is IMMEDIATELY rejected without restart!
+            assert client.get("/api/profiles/sessions", headers=host_hdr).status_code == 401
+            # New cookie bound to token_b immediately passes!
+            client.cookies.set(si_cookie, binding(token_b))
+            assert client.get("/api/profiles/sessions", headers=host_hdr).status_code == 200
+
+            # 4. Missing webapp/session-token fails closed and NEVER creates the file
+            token_file.unlink()
+            assert client.get("/api/profiles/sessions", headers=host_hdr).status_code == 401
+            assert not token_file.exists()
+            client.cookies.clear()
+
+            # 5. Cross-process native-sign-in-tokens.json stat-guard reload
+            # Before :9120 records native-at, :9121 rejects it as bearer
+            bearer_hdr = {**host_hdr, "Authorization": "Bearer native-at"}
+            assert client.get("/api/profiles/sessions", headers=bearer_hdr).status_code == 401
+
+            # Simulate :9120 recording native-at into webapp/native-sign-in-tokens.json
+            record_file = root / RECORD_PATH
+            digest = hashlib.sha256(b"native-at").hexdigest()
+            record_file.write_text(json.dumps({digest: int(time.time()) + 3600}) + "\n", encoding="utf-8")
+
+            # Next request on :9121 IMMEDIATELY accepts native-at without restart!
+            assert client.get("/api/profiles/sessions", headers=bearer_hdr).status_code == 200
+    finally:
+        clear_providers()
+        _reset_for_tests()
+
+
+def test_route_metrics_role_tag_only_when_configured(caplog):
+    default_metrics = RouteMetrics()
+    rp_metrics = RouteMetrics(role="read_plane")
+
+    default_metrics.record(("http", "/api/health", "unknown", "unknown", "2xx"), 2.0, 42)
+    rp_metrics.record(("http", "/api/health", "unknown", "unknown", "2xx"), 3.0, 42)
+
+    with caplog.at_level(logging.INFO, logger="hermes_cli.web_server.route_metrics"):
+        default_metrics.emit_summary()
+        rp_metrics.emit_summary()
+
+    payloads = [
+        json.loads(rec.getMessage().split("route_metrics ", 1)[1])
+        for rec in caplog.records
+        if rec.getMessage().startswith("route_metrics ")
+    ]
+    assert len(payloads) == 2
+    assert "role" not in payloads[0][0]
+    assert payloads[1][0]["role"] == "read_plane"
+
+
+def test_cli_read_plane_parser():
+    from hermes_cli.main import _build_cli_parser
+    from hermes_cli.subcommands.read_plane import cmd_read_plane
+
+    parser, _subparsers = _build_cli_parser()
+    args_default = parser.parse_args(["read-plane"])
+    assert args_default.command == "read-plane"
+    assert args_default.host == "127.0.0.1"
+    assert args_default.port == 9121
+    assert args_default.func is cmd_read_plane
+
+    args_custom = parser.parse_args(["read-plane", "--host", "127.0.0.1", "--port", "9199"])
+    assert args_custom.host == "127.0.0.1"
+    assert args_custom.port == 9199

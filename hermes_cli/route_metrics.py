@@ -78,8 +78,9 @@ _RPC_STAGES = {"prompt.submit": _SUBMIT_STAGES, "session.info": _INFO_STAGES}
 class RouteMetrics:
     """One cheap lock per update; bounded storage, fixed histogram buckets."""
 
-    def __init__(self, max_labels=256):
+    def __init__(self, max_labels=256, *, role: str | None = None):
         self.max_labels = max_labels
+        self._role = role
         self._lock = threading.Lock()
         self._rows = {}
 
@@ -132,6 +133,8 @@ class RouteMetrics:
                      "p99_ms": _percentile(durations, _DURATION_MS, count, .99),
                      "p50_bytes": _percentile(sizes, _BYTES, count, .50),
                      "p95_bytes": _percentile(sizes, _BYTES, count, .95)}
+            if self._role is not None:
+                entry["role"] = self._role
             if q_count:
                 entry["queue_p50_ms"] = _percentile(q_hist, _DURATION_MS, q_count, .50)
                 entry["queue_p95_ms"] = _percentile(q_hist, _DURATION_MS, q_count, .95)
@@ -494,8 +497,10 @@ def install_event_loop_lag_monitor(
 class RouteMetricsMiddleware:
     """Pure ASGI counting preserves streaming and never buffers HTTP bodies."""
 
-    def __init__(self, app, metrics=METRICS):
+    def __init__(self, app, metrics=None, *, role: str | None = None):
         self.app = app
+        if metrics is None:
+            metrics = RouteMetrics(role=role) if role is not None else METRICS
         self.metrics = metrics
         self._instrumented_count = -1
         self._instrumentation_disabled = False

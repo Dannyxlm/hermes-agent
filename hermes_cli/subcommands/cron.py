@@ -256,5 +256,16 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
 
     cron_tick = cron_subparsers.add_parser("tick", help="Run due jobs once and exit")
     add_accept_hooks_flag(cron_tick)
+
+    cron_daemon = cron_subparsers.add_parser(
+        "daemon",
+        help="Run the exclusive standalone cron scheduler daemon",
+    )
+    cron_daemon.add_argument(
+        "--interval",
+        type=int,
+        default=60,
+        help="Scheduler tick interval in seconds (default: 60)",
+    )
     add_accept_hooks_flag(cron_parser)
     cron_parser.set_defaults(func=cmd_cron)

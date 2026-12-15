@@ -24,14 +24,26 @@ class _NoProject(Exception):
     """Raised inside a projects handler when ``params['id']`` resolves to None."""
 
 
+def _is_missing_projects_table(exc: Exception) -> bool:
+    import sqlite3
+    return isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower()
+
+
 def _projects_payload(conn) -> dict:
+    if conn is None:
+        return {"projects": [], "active_id": None}
     from hermes_cli import projects_db as pdb
-    return {
-        "projects": [p.to_dict() for p in pdb.list_projects(conn, include_archived=True)],
-        "active_id": pdb.get_active_id(conn)}
+    try:
+        return {
+            "projects": [p.to_dict() for p in pdb.list_projects(conn, include_archived=True)],
+            "active_id": pdb.get_active_id(conn)}
+    except Exception as exc:
+        if _is_missing_projects_table(exc):
+            return {"projects": [], "active_id": None}
+        raise
 
 
-def _projects_method(name: str):
+def _projects_method(name: str, *, read_only: bool = False):
     """Register a projects RPC, injecting (pdb, conn) and unifying error mapping; profile-scoped
     so app-global remote mode reads that profile's ``projects.db``."""
     def decorator(fn):
@@ -40,7 +52,9 @@ def _projects_method(name: str):
         def handler(rid, params: dict) -> dict:
             try:
                 from hermes_cli import projects_db as pdb
-                with pdb.connect_closing() as conn:
+                from hermes_cli.read_plane_mode import is_read_plane_only
+                opener = pdb.connect_readonly_closing if (read_only or is_read_plane_only()) else pdb.connect_closing
+                with opener() as conn:
                     return fn(rid, params, pdb, conn)
             except _NoProject:
                 return _err(rid, _E_NO_PROJECT, "no such project")
@@ -54,7 +68,14 @@ def _projects_method(name: str):
 
 def _require_project(pdb, conn, params: dict):
     """The project named by ``params['id']`` (or raise ``_NoProject``)."""
-    proj = pdb.get_project(conn, str(params.get("id") or ""))
+    if conn is None:
+        raise _NoProject
+    try:
+        proj = pdb.get_project(conn, str(params.get("id") or ""))
+    except Exception as exc:
+        if _is_missing_projects_table(exc):
+            raise _NoProject from exc
+        raise
     if proj is None:
         raise _NoProject
     return proj
@@ -85,12 +106,12 @@ _register_project_mutator("remove_folder", "remove_folder", True, lambda p: {})
 _register_project_mutator("set_primary", "set_primary", True, lambda p: {})
 
 
-@_projects_method("projects.list")
+@_projects_method("projects.list", read_only=True)
 def _(rid, params, pdb, conn) -> dict:
     return _ok(rid, _projects_payload(conn))
 
 
-@_projects_method("projects.get")
+@_projects_method("projects.get", read_only=True)
 def _(rid, params, pdb, conn) -> dict:
     return _ok(rid, {"project": _require_project(pdb, conn, params).to_dict()})
 
@@ -353,8 +374,14 @@ def _discover_repos_payload(
         # `last_seen` is scan time, not user activity — never fold it into `last_active`.
         try:
             from hermes_cli import projects_db as pdb
-            with (contextlib.nullcontext(conn) if conn is not None else pdb.connect_closing()) as c:
-                for entry in pdb.list_discovered_repos(c):
+            from hermes_cli.read_plane_mode import is_read_plane_only
+            opener = (
+                contextlib.nullcontext(conn)
+                if conn is not None
+                else (pdb.connect_readonly_closing() if is_read_plane_only() else pdb.connect_closing())
+            )
+            with opener as c:
+                for entry in (pdb.list_discovered_repos(c) if c is not None else ()):
                     root = str(entry.get("root") or "")
                     if root and not _is_repo_junk(root) and not is_excluded(root):
                         agg = _agg(root)
@@ -445,20 +472,33 @@ def _project_tree_inputs(
     # Parallel-warm the git cache so build_tree's resolver doesn't cold-probe each cwd in turn.
     git_probe.warm_roots(s["cwd"] for s in sessions if s.get("cwd"))
     from hermes_cli import projects_db as pdb
+    from hermes_cli.read_plane_mode import is_read_plane_only
+
+    read_only_projects = (not include_discovered) or is_read_plane_only()
     if include_discovered:
         policy = _repo_discovery_policy()
         policy_key = _repo_discovery_policy_key(policy)
-    with pdb.connect_closing() as conn:
-        if include_discovered:
-            pdb.reconcile_discovered_repos_policy(
-                conn, policy_key, preserve_unversioned=_repo_discovery_policy_is_default(policy))
-        projects = [p.to_dict() for p in pdb.list_projects(conn)]
-        active_id = pdb.get_active_id(conn)
-        # backfill stays off the hot tree path — grouping uses the live resolver.
-        discovered = []
-        if include_discovered:
-            discovered = _discover_repos_payload(
-                None, conn=conn, backfill=False, include_cached=policy["enabled"], persistence=persistence)
+    opener = pdb.connect_readonly_closing if read_only_projects else pdb.connect_closing
+    with opener() as conn:
+        if conn is None:
+            projects, active_id, discovered = [], None, []
+        else:
+            if include_discovered and not read_only_projects:
+                pdb.reconcile_discovered_repos_policy(
+                    conn, policy_key, preserve_unversioned=_repo_discovery_policy_is_default(policy))
+            try:
+                projects = [p.to_dict() for p in pdb.list_projects(conn)]
+                active_id = pdb.get_active_id(conn)
+            except Exception as exc:
+                if _is_missing_projects_table(exc):
+                    projects, active_id = [], None
+                else:
+                    raise
+            # backfill stays off the hot tree path — grouping uses the live resolver.
+            discovered = []
+            if include_discovered:
+                discovered = _discover_repos_payload(
+                    None, conn=conn, backfill=False, include_cached=policy["enabled"], persistence=persistence)
     return sessions, projects, discovered, active_id
 
 

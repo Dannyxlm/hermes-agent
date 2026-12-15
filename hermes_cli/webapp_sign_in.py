@@ -58,10 +58,67 @@ RECORD_PATH = Path("webapp") / "native-sign-in-tokens.json"
 #: the bundled providers issue (the password provider's 30 days) and how long a browser keeps one.
 REFRESH_TOKEN_LIFETIME = 30 * 24 * 60 * 60
 
+#: Where the gateway home keeps the Webapp browser session token (written by ``gateway.webapp_listener``).
+TOKEN_PATH = Path("webapp") / "session-token"
+_MISSING_STAT = object()
+
 _records_lock = threading.Lock()
-#: Per gateway home: token digest -> expiry in Unix seconds. Read from the home's file once per
-#: process; this process is its only writer.
+#: Per gateway home: token digest -> expiry in Unix seconds, stat-guarded so a separate read-plane
+#: process (:9121) immediately sees tokens minted by the primary gateway (:9120).
 _records: dict[Optional[Path], dict[str, int]] = {}
+_record_stats: dict[Optional[Path], object] = {}
+
+_browser_token_lock = threading.Lock()
+#: Per gateway home: ``(stat_sig, token_or_none)`` for strictly read-only disk reads on :9121.
+_browser_tokens: dict[Path, tuple[object, Optional[str]]] = {}
+
+
+def _stat_sig(path: Path) -> tuple[bool, object]:
+    """Return ``(ok, sig)`` where ``sig`` is ``(st_dev, st_ino, st_mtime_ns, st_size)`` or ``_MISSING_STAT``."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return True, _MISSING_STAT
+    except OSError:
+        return False, object()
+    return True, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def read_disk_browser_credential(home: Optional[Path]) -> Optional[str]:
+    """Read ``<home>/webapp/session-token`` strictly read-only with stat-guard caching.
+
+    Never creates or modifies the file or its directory. Returns ``None`` (fail closed) when
+    *home* is None or the token file is missing, empty, or unreadable.
+    """
+    if home is None:
+        return None
+    path = Path(home) / TOKEN_PATH
+    ok, sig = _stat_sig(path)
+    if not ok:
+        return None
+    cache_key = Path(home)
+    with _browser_token_lock:
+        cached = _browser_tokens.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    if sig is _MISSING_STAT:
+        token: Optional[str] = None
+    else:
+        try:
+            raw = path.read_text(encoding="utf-8-sig").strip()
+            token = raw or None
+        except (OSError, ValueError):
+            return None
+    with _browser_token_lock:
+        _browser_tokens[cache_key] = (sig, token)
+    return token
+
+
+def _current_browser_credential(request: Request) -> Optional[str]:
+    """Active browser credential for *request*: stat-guarded disk read in read-plane mode."""
+    if getattr(request.app.state, "read_plane_only", False):
+        return read_disk_browser_credential(_home(request))
+    return browser_credential.current()
 
 
 def binding(token: str) -> str:
@@ -80,7 +137,9 @@ def check(request: Request) -> bool:
     is, records that credential's generation on ``request.state.webapp_sign_in``."""
     from hermes_cli.dashboard_auth.cookies import read_webapp_signin_cookie
 
-    token = browser_credential.current()
+    token = _current_browser_credential(request)
+    if not token:
+        return False
     presented = read_webapp_signin_cookie(request, _gateway(request)) or ""
     if not hmac.compare_digest(presented.encode(), binding(token).encode()):
         return False
@@ -111,7 +170,13 @@ def bind(response: Response, request: Request) -> None:
 def renew(response: Response, request: Request) -> None:
     """Keep the binding as long-lived as the session cookies a refresh just rotated, unless the
     credential it was checked against was replaced while the request ran."""
-    token = browser_credential.current_if(sign_in_of(request))
+    recorded = sign_in_of(request)
+    if getattr(request.app.state, "read_plane_only", False):
+        token = _current_browser_credential(request)
+        if token is None or recorded is None or not hmac.compare_digest(recorded, browser_credential.generation_of(token)):
+            token = None
+    else:
+        token = browser_credential.current_if(recorded)
     if token is not None:
         _set(response, request, token)
 
@@ -164,7 +229,13 @@ def gave_native_app(request: Request, session) -> None:
         for key in [key for key, expires in records.items() if expires <= now]:
             del records[key]
         if home is not None:
-            _write(home / RECORD_PATH, records)
+            record_file = home / RECORD_PATH
+            _write(record_file, records)
+            ok, sig = _stat_sig(record_file)
+            if ok:
+                _record_stats[home] = sig
+            else:
+                _record_stats.pop(home, None)
 
 
 def _digest(token: str) -> str:
@@ -191,21 +262,33 @@ def _gateway(request: Request) -> str:
 
 
 def _loaded(home: Optional[Path]) -> dict[str, int]:
-    """*home*'s record, read from its file on first use (call with ``_records_lock`` held). Without a
-    home it lives in memory only."""
-    if home in _records:
+    """*home*'s record, stat-guarded on ``(st_dev, st_ino, st_mtime_ns, st_size)`` (call with
+    ``_records_lock`` held). Without a home it lives in memory only."""
+    if home is None:
+        if None not in _records:
+            _records[None] = {}
+        return _records[None]
+    record_file = home / RECORD_PATH
+    ok, sig = _stat_sig(record_file)
+    if ok and home in _records and _record_stats.get(home) == sig:
         return _records[home]
     stored: object = {}
-    if home is not None:
+    if sig is not _MISSING_STAT:
         try:
-            stored = json.loads((home / RECORD_PATH).read_text(encoding="utf-8-sig"))
+            stored = json.loads(record_file.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
-            pass
+            sig = _MISSING_STAT
+            ok = True
         except (OSError, ValueError) as exc:  # native apps sign in again
             _log.warning("Could not read the Webapp's record of native sign-ins: %s", exc)
+            ok = False
     records = ({key: value for key, value in stored.items() if isinstance(value, int)}
                if isinstance(stored, dict) else {})
     _records[home] = records
+    if ok:
+        _record_stats[home] = sig
+    else:
+        _record_stats.pop(home, None)
     return records
 
 
@@ -223,3 +306,6 @@ def _reset_for_tests() -> None:
     """Forget every loaded record, as a new process starts with only the files."""
     with _records_lock:
         _records.clear()
+        _record_stats.clear()
+    with _browser_token_lock:
+        _browser_tokens.clear()

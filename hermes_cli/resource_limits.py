@@ -177,7 +177,9 @@ def server_process_argv(argv: list[str]) -> bool:
     args = command_argv(argv)
     if not args:
         return False
-    if args[0] in ("serve", "dashboard"):
+    if args[0] in ("serve", "dashboard", "read-plane"):
+        return True
+    if args[0] in ("cron", "mobile-push") and len(args) >= 2 and args[1] == "daemon":
         return True
     return args[0] == "gateway" and (len(args) == 1 or args[1] == "run" or args[1].startswith("-"))
 

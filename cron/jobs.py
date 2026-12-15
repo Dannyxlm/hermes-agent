@@ -1426,8 +1426,12 @@ from cron.launches import remember_jobs
 @remember_jobs
 def load_jobs() -> list[dict[str, Any]]:
     """Load all jobs from storage."""
+    from hermes_cli.read_plane_mode import is_read_plane_only
+
+    read_plane = is_read_plane_only()
     jobs_file = _current_cron_store().jobs_file
-    ensure_dirs()
+    if not read_plane:
+        ensure_dirs()
     # Stamp BEFORE reading (fail-safe, see _record_load_stamp): a racing write then forces the
     # merge.
     pre_read_stamp = _jobs_file_stamp(jobs_file)
@@ -1495,7 +1499,7 @@ def load_jobs() -> list[dict[str, Any]]:
                 rep["completed"] = 0
             repair = repair or "invalid repeat.completed normalized"
     # Persist even an empty result, or an all-junk store repeats the repair on every tick.
-    if repair:
+    if repair and not read_plane:
         if not getattr(_jobs_lock_state, "depth", 0):
             # An unlocked snapshot may predate a locked writer's update to a job it already holds
             # (the shrink-merge only restores missing ids), so re-read and repair under the lock.

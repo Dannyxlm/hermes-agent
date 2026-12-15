@@ -488,6 +488,13 @@ async def _start_gateway_start_control_socket(runner):
     return _control_server
 
 
+def _cron_external_service_enabled() -> bool:
+    """Return True when cron ticking is delegated to the standalone ``hermes cron daemon`` unit."""
+    return (
+        os.environ.get("HERMES_CRON_EXTERNAL_SERVICE", "").strip().lower() in {"1", "true", "yes", "on"}  # health: allow HX002 -- per-unit systemd opt-in for standalone hermes-cron service
+    )
+
+
 def _start_gateway_start_cron_and_housekeeping(runner):
     """Start the cron scheduler thread + gateway housekeeping thread; returns
     ``(cron_stop, cron_provider, cron_thread, housekeeping_thread)``."""
@@ -513,9 +520,16 @@ def _start_gateway_start_cron_and_housekeeping(runner):
     # The control socket's ``cron-fire`` verb admits fires for THIS scheduler, never a re-resolved one.
     runner._cron_provider = cron_provider
     from gateway.run_sessions_only import runner_sessions_only
-    # Sessions only: manual Run now (``cron-run-now``) admits through the provider above; nothing ticks,
-    # catches up misfires or respawns a ticker in a gateway the dashboard started for its sessions.
-    cron_thread = None if runner_sessions_only(runner) else _start_cron_ticker(
+    external_cron = _cron_external_service_enabled()
+    if external_cron:
+        logger.info(
+            "Cron scheduling delegated to external hermes-cron service "
+            "(HERMES_CRON_EXTERNAL_SERVICE=1); skipping in-process cron ticker "
+            "(housekeeping DeliveryQueueWatch remains active)"
+        )
+    # Sessions only or external cron service: manual Run now (``cron-run-now``) admits through
+    # the provider above; nothing ticks, catches up misfires or respawns an in-process ticker here.
+    cron_thread = None if (runner_sessions_only(runner) or external_cron) else _start_cron_ticker(
         runner, cron_provider, ticker_stop, cron_profile_homes)
     runner._cron_thread = cron_thread
     if cron_thread is not None and cron_provider is not configured:

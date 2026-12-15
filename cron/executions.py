@@ -714,22 +714,36 @@ def list_executions(
     params.append(max(1, min(int(limit), 500)))
     # Stamps carry the local offset, which changes at DST and on a timezone change, so text order
     # is not time order. julianday() compares instants (ms); the text breaks same-ms ties.
-    with _transaction() as conn:
-        rows = conn.execute(
-            "SELECT * FROM executions" + where
-            + " ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT ?",
-            params,
-        ).fetchall()
+    with _readonly_connection() as conn:
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT * FROM executions" + where
+                + " ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
     return [dict(row) for row in rows]
 
 
 def get_execution(execution_id: str) -> Optional[dict[str, Any]]:
     """Return one exact execution attempt, or ``None`` when it is absent."""
-    with _transaction() as conn:
-        row = conn.execute(
-            "SELECT * FROM executions WHERE id=?",
-            (str(execution_id),),
-        ).fetchone()
+    with _readonly_connection() as conn:
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                "SELECT * FROM executions WHERE id=?",
+                (str(execution_id),),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
     return dict(row) if row is not None else None
 
 
@@ -747,12 +761,19 @@ def live_inflight_execution(job_id: str) -> Optional[dict[str, Any]]:
     """
     # A ``missed`` row is the due scan's note about skipped slots, not an attempt: one booked while
     # a long run is still live (machine slept through its next slots) must not hide that run.
-    with _transaction() as conn:
-        row = conn.execute(
-            """SELECT * FROM executions WHERE job_id=? AND status != 'missed'
-               ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT 1""",
-            (job_id,),
-        ).fetchone()
+    with _readonly_connection() as conn:
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                """SELECT * FROM executions WHERE job_id=? AND status != 'missed'
+                   ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT 1""",
+                (job_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
     record = dict(row) if row is not None else None
     if not record or record.get("status") not in ("claimed", "running"):
         return None
@@ -779,12 +800,19 @@ def live_executions(job_ids: list[str]) -> dict[str, dict[str, Any]]:
     if not clean:
         return {}
     placeholders = ",".join("?" for _ in clean)
-    with _transaction() as conn:
-        rows = conn.execute(
-            f"""SELECT * FROM executions WHERE job_id IN ({placeholders}) AND status IN ('claimed', 'running')
-               ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC""",
-            clean,
-        ).fetchall()
+    with _readonly_connection() as conn:
+        if conn is None:
+            return {}
+        try:
+            rows = conn.execute(
+                f"""SELECT * FROM executions WHERE job_id IN ({placeholders}) AND status IN ('claimed', 'running')
+                   ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC""",
+                clean,
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
     live: dict[str, dict[str, Any]] = {}
     for row in rows:
         if row["job_id"] not in live and _row_owner_live(row):

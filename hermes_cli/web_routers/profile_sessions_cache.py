@@ -16,8 +16,9 @@ from typing import Any, Literal, ParamSpec
 
 from starlette.responses import Response
 
+from hermes_cli.read_plane_mode import is_read_plane_only
 from hermes_cli.session_listing import subagent_listing_scope
-from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+from hermes_cli.sqlite_safe_read import sqlite_data_version_token, sqlite_state_meta_int
 from hermes_cli.web_routers._common import session_json_response
 from hermes_constants import get_hermes_home_override
 from persistence_assembly import profile_scope, storage_health, store_location
@@ -115,6 +116,22 @@ def listing_db_version(path: Path | None) -> object:
     return sqlite_data_version_token(path) or object()
 
 
+def listing_state_revision(path: Path | None) -> object:
+    """Durable cross-process ``sessions_list_revision`` for read-plane Hard Identity Keys.
+
+    Returns ``None`` on the primary gateway (:9120) so there is zero extra query overhead.
+    In read-plane mode (:9121), reads ``state_meta['sessions_list_revision']`` read-only;
+    returns ``None`` when the DB/row does not exist and a fresh ``object()`` sentinel on
+    transient errors so errors never match a stale entry.
+    """
+    if not is_read_plane_only():
+        return None
+    if path is None:
+        return object()
+    ok, revision = sqlite_state_meta_int(path, "sessions_list_revision")
+    return revision if ok else object()
+
+
 @dataclass(frozen=True)
 class _ProfileVersion:
     name: str
@@ -124,6 +141,7 @@ class _ProfileVersion:
     revision: tuple[int, int]
     storage: str
     subagents: tuple[bool, tuple[str, ...] | None] | None
+    list_revision: Any = None
 
 
 @dataclass(frozen=True)
@@ -150,8 +168,17 @@ def _snapshot_is_strictly_older(candidate: ListingSnapshot, newer: ListingSnapsh
             return False
         if any(a.resolved_home != b.resolved_home for a, b in zip(candidate.profiles, newer.profiles)):
             return False
-        revs_old = [p.revision for p in candidate.profiles]
-        revs_new = [p.revision for p in newer.profiles]
+        def _rev_key(p: _ProfileVersion) -> tuple[tuple[int, int], int] | None:
+            if p.list_revision is None:
+                return (p.revision, -1)
+            if isinstance(p.list_revision, int) and not isinstance(p.list_revision, bool):
+                return (p.revision, p.list_revision)
+            return None
+
+        revs_old = [_rev_key(p) for p in candidate.profiles]
+        revs_new = [_rev_key(p) for p in newer.profiles]
+        if any(r is None for r in revs_old) or any(r is None for r in revs_new):
+            return False
         return all(o <= n for o, n in zip(revs_old, revs_new)) and any(
             o < n for o, n in zip(revs_old, revs_new)
         )
@@ -356,7 +383,8 @@ def _dependencies(arguments: Mapping[str, Any], listing: _Listing) -> ListingSna
         versions.append(_ProfileVersion(
             name, str(home), _norm_home(home), db_id, profile_revision(home),
             storage_health(owner).storage_state().value,
-            (scope[0], tuple(scope[1]) if scope[1] is not None else None) if scope is not None else None))
+            (scope[0], tuple(scope[1]) if scope[1] is not None else None) if scope is not None else None,
+            list_revision=listing_state_revision(state_db)))
         soft_versions.append((name, db_ver))
     return ListingSnapshot(
         tuple(arguments.items()), tuple(versions), get_hermes_home_override(), tuple(targets),

@@ -39,9 +39,10 @@ from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.profiles import ProfileIdentitySettlementPending
 from hermes_cli.profile_export.server import Download, save_archive
 from hermes_cli.web_server_gateway import _strip_session_list_rows, invalidate_roster_host_cache
+from hermes_cli.read_plane_mode import is_read_plane_only
 from hermes_cli.web_routers.profile_sessions_cache import (
     db_file_identity, invalidate_profile_cache, invalidate_projects_tree_cache, listing_db_version,
-    profile_revision, ListingSnapshot, profile_sessions_response_cache)
+    listing_state_revision, profile_revision, ListingSnapshot, profile_sessions_response_cache)
 from hermes_constants import get_hermes_home_override
 from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
@@ -800,7 +801,7 @@ def _project_owner_snapshot(name, home):
     state_db = store_location(owner)
     with _hermes_home_scope(home):
         policy = gateway_server._repo_discovery_policy()
-        version = (
+        base_version = (
             name,
             str(home),
             str(home.resolve()),
@@ -809,6 +810,7 @@ def _project_owner_snapshot(name, home):
             gateway_server._repo_discovery_policy_key(policy),
             storage_state.value,
         )
+        version = (*base_version, listing_state_revision(state_db)) if is_read_plane_only() else base_version
         soft = (name, listing_db_version(state_db))
         return version, tuple(policy["exclude_paths"]), soft
 

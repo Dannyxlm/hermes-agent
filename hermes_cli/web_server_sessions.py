@@ -399,12 +399,19 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     from contextlib import ExitStack
 
     from fastapi import HTTPException
+    from hermes_cli.read_plane_mode import is_read_plane_only
     from hermes_cli.web_routers._common import is_transient_store_error
     from persistence.core.errors import CorruptStoreError, DeclarativeDrift, PersistenceError, StoreReplaced
     from persistence_assembly import open_persistence, open_persistence_reader, open_store_admin, profile_scope
     from storage_errors import is_malformed_db_error
 
+    read_plane = is_read_plane_only()
     if not read_only:
+        if read_plane:
+            raise HTTPException(
+                status_code=405,
+                detail="Read-only read plane refuses writable session store access",
+            )
         return open_persistence(profile_scope(home=db_path.parent))
 
     try:
@@ -432,15 +439,18 @@ def _open_session_db_at_path(db_path: Path, *, read_only: bool):
     try:
         try:
             return reader()
-        except DeclarativeDrift:
+        except DeclarativeDrift as drift:
+            if read_plane:
+                _log.warning("session store at %s is behind SCHEMA_SQL (read-plane refuses reconciliation): %s", db_path, drift)
+                raise HTTPException(status_code=503, detail=str(drift)) from drift
             # A missing declared table/column is upgrade drift, not corruption (#140315): catch
             # an unowned store up once under its runtime lock, refuse by name when a gateway
             # owns it. Never destructive: additive DDL only, no repair from browse.
             try:
                 open_store_admin(db_path, read_only=False).reconcile_drift_for_browse()
-            except DeclarativeDrift as drift:
-                _log.warning("session store at %s is behind SCHEMA_SQL: %s", db_path, drift)
-                raise HTTPException(status_code=503, detail=str(drift)) from drift
+            except DeclarativeDrift as reconcile_drift:
+                _log.warning("session store at %s is behind SCHEMA_SQL: %s", db_path, reconcile_drift)
+                raise HTTPException(status_code=503, detail=str(reconcile_drift)) from reconcile_drift
         try:
             return reader()
         except DeclarativeDrift as drift:
