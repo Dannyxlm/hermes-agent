@@ -2,7 +2,7 @@ import { isRecord } from '@hermes/shared/i18n'
 import { atom } from 'nanostores'
 
 import { DEFAULT_LOCALE } from './languages'
-import { resolveTranslations } from './registry'
+import { ensureBundledLocaleLoaded, resolveTranslations } from './registry'
 import type { Locale, Translations } from './types'
 
 const $runtimeLocale = atom<Locale>(DEFAULT_LOCALE)
@@ -59,6 +59,7 @@ export function translateFrom(
 
 export function setRuntimeI18nLocale(locale: Locale) {
   $runtimeLocale.set(locale)
+  void ensureBundledLocaleLoaded(locale)
 }
 
 /** Observe changes to the locale used by non-React plugin contributions. */

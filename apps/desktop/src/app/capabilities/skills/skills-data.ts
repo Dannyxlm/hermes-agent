@@ -1,10 +1,13 @@
+import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
 
-import { getSkills, type ProfileScope, profileScopeKey } from '@/hermes'
+import { getSkills, type ProfileScope } from '@/hermes'
 import { normalize } from '@/lib/text'
+import { $activeConnectionId } from '@/store/connections'
 import type { OfficialSkillInfo, SkillInfo } from '@/types/hermes'
 
 import { asText, includesQuery } from '../../settings/helpers'
+import { activeCapabilityConnectionId, capabilityCacheScopeKey } from '../scope-key'
 
 // Skills live in the RQ cache so switching tabs/pages paints the cached list
 // instantly (no reload flash) and mount only fires a deduped background
@@ -17,14 +20,20 @@ export const SKILLS_QUERY_KEY = ['skills-list'] as const
 /** The list key for one scope: the plain key plus the Capabilities scope key,
  *  so every scoped profile keeps its own cached copy (prefix invalidations
  *  still match). */
-export const skillsQueryKey = (profile: ProfileScope) => [...SKILLS_QUERY_KEY, profileScopeKey(profile)]
+export const skillsQueryKey = (
+  profile: ProfileScope,
+  connectionId: null | string | undefined = activeCapabilityConnectionId()
+) => [...SKILLS_QUERY_KEY, capabilityCacheScopeKey(profile, connectionId)]
 
 export function useSkillsQuery(profile: ProfileScope, enabled = true) {
+  const activeConnectionId = useStore($activeConnectionId)
+  const connectionId = activeConnectionId ?? activeCapabilityConnectionId()
+
   return useQuery({
     enabled,
-    queryKey: skillsQueryKey(profile),
+    queryKey: skillsQueryKey(profile, connectionId),
     queryFn: () => getSkills(profile),
-    staleTime: 0
+    staleTime: 60_000
   })
 }
 

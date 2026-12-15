@@ -32,6 +32,7 @@ import {
 } from '@/store/updates'
 
 import { usePageSidebarOpen } from '../../overlays/page-sidebar'
+import * as pageViews from '../../page-views'
 import { $widthClass } from '../../redesign/breakpoints'
 import { sessionRoute } from '../../routes'
 import { $routineSelection, selectRoutine } from '../../routines/routines-store'
@@ -907,5 +908,38 @@ describe('the rail signals a waiting update (HADESK-329)', () => {
     act(() => $updateApply.set({ ...$updateApply.get(), applying: true, stage: 'fetch' }))
     expect(screen.getByRole('button', { name: en.updates.stages.fetch })).toBeTruthy()
     expect(updateRow()?.getAttribute('data-phase')).toBe('installing')
+  })
+})
+
+describe('rail pointer hover dwell debounce', () => {
+  it('cancels preload when pointer sweeps away before 150ms and fires after 150ms dwell', async () => {
+    vi.useFakeTimers()
+    const preloadSpy = vi.spyOn(pageViews, 'preloadRailPage').mockImplementation(() => undefined)
+
+    try {
+      mount('/')
+      const marketButton = screen.getByRole('button', { name: 'Hermes Market' })
+
+      fireEvent.pointerEnter(marketButton)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100)
+      })
+      expect(preloadSpy).not.toHaveBeenCalled()
+
+      fireEvent.pointerLeave(marketButton)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100)
+      })
+      expect(preloadSpy).not.toHaveBeenCalled()
+
+      fireEvent.pointerEnter(marketButton)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150)
+      })
+      expect(preloadSpy).toHaveBeenCalledWith('capabilities')
+    } finally {
+      preloadSpy.mockRestore()
+      vi.useRealTimers()
+    }
   })
 })

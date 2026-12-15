@@ -244,7 +244,7 @@ export function createBrowserConnectionBridge({
       return { agents: [], sources: [] }
     }
 
-    const rows = await relays.gateways().catch(() => [])
+    const rows = await relays.gateways({ fresh: true }).catch(() => [])
 
     const read = await Promise.all(
       rows.map(async row => {
@@ -549,6 +549,7 @@ export function createBrowserConnectionBridge({
     },
     // Runs before every redial of the tab's socket: a gateway that restarted may serve another set.
     revalidateConnection: async () => {
+      relays?.invalidateList()
       invalidateInventory()
 
       return { ok: true, rebuilt: false }

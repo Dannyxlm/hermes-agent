@@ -32,11 +32,6 @@ const $reading = computed(
  *  must not strand reconciliation beyond the foreground request budget. */
 export const $sidebarLoading = atom(false)
 
-export const $canWarmInventory = computed(
-  [$gatewayState, $sidebarLoading],
-  (state, loading) => state === 'open' && !loading
-)
-
 onMount($sidebarLoading, () => {
   let timer: ReturnType<typeof setTimeout> | undefined
   const update = () => {

@@ -13,7 +13,16 @@ import { setBrowserUiPreferencesBootSnapshot } from '@/lib/browser-ui-preference
 
 import { captureOwnPreferences, hydrateFromSnapshot, type UiPreferencesSnapshot } from './sync'
 
-const BROWSER_FIRST_READ_MS = 1500
+const BROWSER_FIRST_READ_MS = 250
+const JOINED_KEY = 'hermes:ui-preferences:generation'
+
+function hasCachedUiPreferences(): boolean {
+  try {
+    return Boolean(window.localStorage.getItem(JOINED_KEY))
+  } catch {
+    return false
+  }
+}
 
 function isUiPreferencesSnapshot(value: unknown): value is UiPreferencesSnapshot {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -67,7 +76,7 @@ export async function bootRenderer<T>(loadApp: () => Promise<T>): Promise<T> {
     captureOwnPreferences()
     setBrowserUiPreferencesBootSnapshot(null)
     const nativeSnapshot = window.hermesDesktop?.uiPreferences?.snapshot
-    const snapshot = nativeSnapshot ?? (await browserSnapshot())
+    const snapshot = nativeSnapshot ?? (hasCachedUiPreferences() ? null : await browserSnapshot())
 
     if (!nativeSnapshot && snapshot) {
       setBrowserUiPreferencesBootSnapshot(snapshot)

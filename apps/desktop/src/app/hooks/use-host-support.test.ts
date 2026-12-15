@@ -40,8 +40,9 @@ describe('hostSupportFromStatus', () => {
 })
 
 describe('useHostSupport', () => {
-  it('asks again when the user comes back to the window after fixing the machine', async () => {
-    // The app's client never refetches on focus by default (lib/query-client).
+  it('respects the 60s stale window on focus bursts instead of forcing GET /api/status on every window focus', async () => {
+    // The app's client never refetches on focus by default (lib/query-client);
+    // removing refetchOnWindowFocus: 'always' keeps focus switches from polling /api/status inside 60s.
     const client = new QueryClient({ defaultOptions: { queries: { refetchOnWindowFocus: false, retry: false } } })
     const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children)
     vi.mocked(getStatus).mockResolvedValueOnce(
@@ -50,15 +51,24 @@ describe('useHostSupport', () => {
 
     const { result } = renderHook(() => useHostSupport(), { wrapper })
     await waitFor(() => expect(result.current.realBrowserProfile).toBe(false))
+    expect(getStatus).toHaveBeenCalledTimes(1)
 
-    // Opened the browser once (its profile now exists), then switched back to Hermes within a minute.
     vi.mocked(getStatus).mockResolvedValue(statusWith({ real_browser_profile: true }))
     act(() => {
       focusManager.setFocused(false)
       focusManager.setFocused(true)
     })
 
+    await Promise.resolve()
+    expect(getStatus).toHaveBeenCalledTimes(1)
+    expect(result.current.realBrowserProfile).toBe(false)
+
+    // Explicit invalidation still refreshes immediately.
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ['host-support'] })
+    })
     await waitFor(() => expect(result.current.realBrowserProfile).toBe(true))
+    expect(getStatus).toHaveBeenCalledTimes(2)
     client.clear()
   })
 

@@ -57,20 +57,25 @@ function projectRoster(registry: ConnectionRegistry, sources: Source[]) {
   return { roster, routes }
 }
 
+export interface PreloadedBackendProfiles {
+  connectionId: string
+  profiles: Array<Record<string, unknown>>
+}
+
 export function registerRosterIpc(
   ipc: { handle: (channel: string, listener: (event: unknown, ...args: any[]) => unknown) => void },
   readRegistry: () => ConnectionRegistry,
-  enumerate: (registry: ConnectionRegistry) => Promise<Source[]>
+  enumerate: (registry: ConnectionRegistry, currentProfiles?: PreloadedBackendProfiles | null) => Promise<Source[]>
 ): void {
   // The store returns the same object until a local write or file replacement.
   // Only the revision crosses IPC. Never retain registry contents or poll results.
   const revisions = new WeakMap<ConnectionRegistry, number>()
   let nextRevision = 0
 
-  const read = async () => {
+  const read = async (currentProfiles?: PreloadedBackendProfiles | null) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const registry = readRegistry()
-      const sources = await enumerate(registry)
+      const sources = await enumerate(registry, currentProfiles)
 
       if (registry === readRegistry()) {
         const revision = revisions.get(registry) ?? ++nextRevision
@@ -83,8 +88,8 @@ export function registerRosterIpc(
   }
 
   ipc.handle('hermes:plugin-profile-routes', async (_event, names) => (await read()).routes(names))
-  ipc.handle('hermes:agents:inventory', async (_event, names) => {
-    const { revision, roster, routes } = await read()
+  ipc.handle('hermes:agents:inventory', async (_event, names, currentProfiles) => {
+    const { revision, roster, routes } = await read(currentProfiles)
 
     return { revision, roster, routes: routes(names) }
   })

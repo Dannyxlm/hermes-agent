@@ -905,7 +905,7 @@ export function useStatusbarItems({
         toggleLabel: planGauge ? copy.togglePlanUsage : undefined,
         variant: 'action'
       },
-      systemResourcesItem,
+      ...(systemResourcesItem ? [systemResourcesItem] : []),
       {
         ...approvalModeItem,
         hidden: gatewayState !== 'open',

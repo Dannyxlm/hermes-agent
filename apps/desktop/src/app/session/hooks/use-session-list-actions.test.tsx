@@ -1753,3 +1753,21 @@ describe('HADESK-439: settled empty lists do not flash loading skeletons on idle
     }
   })
 })
+
+describe('cron decoupling from refreshSessions', () => {
+  it('does not poll /api/cron/jobs unconditionally at the end of refreshSessions()', async () => {
+    listSidebarSessions.mockResolvedValueOnce({
+      cron: { sessions: [], truncated: false },
+      messaging: { sessions: [], truncated: false },
+      recents: { sessions: [row('loc-1')], truncated: false }
+    })
+
+    const { result } = renderHook(() => useSessionListActions({ profileScope: 'default' }))
+    await act(async () => {
+      await result.current.refreshSessions()
+    })
+
+    expect(listSidebarSessions).toHaveBeenCalledTimes(1)
+    expect(getCronJobs).not.toHaveBeenCalled()
+  })
+})

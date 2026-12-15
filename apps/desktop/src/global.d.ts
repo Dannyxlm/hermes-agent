@@ -35,7 +35,18 @@ import type {
 export {}
 
 export type DesktopMachineProfile = MachineProfile
-export type CurrentProfileList = (connectionId: string) => { name: string }[] | undefined
+export interface CurrentProfileSnapshot {
+  name: string
+  display_name?: string | null
+  bot_title?: string | null
+  description?: string | null
+  ui_meta?: Record<string, unknown> | null
+  has_avatar?: boolean
+}
+
+export type CurrentProfileList = ((connectionId: string) => CurrentProfileSnapshot[] | undefined) & {
+  connectionId?: string
+}
 
 declare global {
   interface Window {

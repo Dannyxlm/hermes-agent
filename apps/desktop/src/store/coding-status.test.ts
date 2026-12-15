@@ -20,7 +20,7 @@ import { $gatewayReadyAt } from './live-sync'
 import { $activeGatewayProfile } from './profile'
 import { $projectScope, ALL_PROJECTS } from './project-scope'
 import * as projects from './projects'
-import { $activeSessionId, $currentCwd, $gatewayState, $selectedStoredSessionId } from './session'
+import { $activeSessionId, $busy, $currentCwd, $gatewayState, $selectedStoredSessionId } from './session'
 import { $sessionStates } from './session-states'
 import { $workspaceChangeTick } from './workspace-events'
 
@@ -497,5 +497,61 @@ describe('detached new-worktree shortcut', () => {
     await openWorktreeDialog({ repoPath: '/chosen' })
     expect(projects.$worktreeDialog.get()?.repoPath).toBe('/chosen')
     expect(read).not.toHaveBeenCalled()
+  })
+})
+
+describe('coding-status throttling and busy deferral', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    _resetCodingStatusForTests()
+    $busy.set(false)
+    $currentCwd.set('')
+    $selectedStoredSessionId.set(null)
+    vi.advanceTimersByTime(200)
+  })
+
+  afterEach(() => {
+    $busy.set(false)
+    _resetCodingStatusForTests()
+    Reflect.deleteProperty(window as unknown as Record<string, unknown>, 'hermesDesktop')
+    vi.useRealTimers()
+  })
+
+  it('defers $workspaceChangeTick probes while $busy is true and runs one trailing probe on settle', async () => {
+    const probe = vi.fn(async () => sampleStatus)
+    stubProbe(probe)
+    $currentCwd.set('/repo')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).toHaveBeenCalledTimes(1)
+    probe.mockClear()
+
+    $busy.set(true)
+    $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+    $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(probe).not.toHaveBeenCalled()
+
+    $busy.set(false)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).toHaveBeenCalledTimes(1)
+  })
+
+  it('applies a 5s per-cwd TTL and 5s focus cooldown on automatic probes while explicit refreshRepoStatus bypasses TTL', async () => {
+    const probe = vi.fn(async () => sampleStatus)
+    stubProbe(probe)
+    $currentCwd.set('/repo')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).toHaveBeenCalledTimes(1)
+    probe.mockClear()
+
+    // Within 5s TTL: repeated worktree/workspace/focus edges do not re-probe.
+    window.dispatchEvent(new Event('focus'))
+    $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(probe).not.toHaveBeenCalled()
+
+    // Explicit refreshRepoStatus bypasses the 5s TTL immediately.
+    await refreshRepoStatus('/repo')
+    expect(probe).toHaveBeenCalledTimes(1)
   })
 })

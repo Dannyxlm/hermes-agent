@@ -14356,7 +14356,10 @@ const rosterSourceDeferred = async connection =>
     cloud: () => hermesCloud.machines.shouldDeferRoster(connection)
   })[rosterSourceKind(connection)]?.() ?? false
 
-async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRegistry()) {
+async function enumerateRegistryAgentSources(
+  registry = readDesktopConnectionsRegistry(),
+  currentProfiles: { connectionId: string; profiles: Array<Record<string, unknown>> } | null = null
+) {
   // One dead source must not wedge the whole roster: ensureRegistryBackend on
   // an unreachable remote can block up to the 45s readiness timeout, and the
   // Bot Mode poll runs every 5s — each poll queued behind the dead dial, so
@@ -14439,8 +14442,18 @@ async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRe
               rosterSourceEnumerationTimeoutMs(connection)
             )
 
+            const preloadedProfiles =
+              currentProfiles &&
+              currentProfiles.connectionId === connection.id &&
+              Array.isArray(currentProfiles.profiles)
+                ? currentProfiles.profiles
+                : null
+
             const { body, installId } = await fetchRosterSourceData(
-              () => fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: 8_000 }),
+              () =>
+                preloadedProfiles
+                  ? Promise.resolve({ profiles: preloadedProfiles })
+                  : fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: 8_000 }),
               () => probeConnectionInstallId(connection.id, descriptor)
             )
 

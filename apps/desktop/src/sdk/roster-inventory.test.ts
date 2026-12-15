@@ -279,11 +279,18 @@ it.each(['new target', 'round trip'])('uses a passive read after an in-flight re
   })
   const picker = refreshProfiles()
   await issued.promise
-  targets.vps.url = 'https://replacement.example'
-  await window.hermesDesktop.connections!.list()
-  if (change === 'round trip') {
-    targets.vps.url = 'https://vps.example'
+  let fakeNow = Date.now() + 31_000
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow)
+  try {
+    targets.vps.url = 'https://replacement.example'
     await window.hermesDesktop.connections!.list()
+    if (change === 'round trip') {
+      fakeNow += 31_000
+      targets.vps.url = 'https://vps.example'
+      await window.hermesDesktop.connections!.list()
+    }
+  } finally {
+    nowSpy.mockRestore()
   }
   targets.names = ['default', 'replacement']
   const pending = host.rosterInventory()

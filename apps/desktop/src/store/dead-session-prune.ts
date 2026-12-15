@@ -35,7 +35,8 @@ import { knownOwnerForSession } from '@/store/session-states'
 
 import { forgetPinSyncState } from './session-pin-sync'
 
-const SWEEP_CONCURRENCY = 4
+const SWEEP_CONCURRENCY = 2
+const AUTO_SAME_CANDIDATES_COOLDOWN_MS = 30_000
 // After the first list payload, let boot settle (pin reconcile, resume probes)
 // before probing; later list changes re-sweep debounced.
 const FIRST_PASS_DELAY_MS = 2_000
@@ -58,6 +59,8 @@ const unknown = new Map<string, number>()
 const inFlight = new Set<string>()
 
 let listLoaded = false
+let lastAutoSweepAt = 0
+let lastAutoCandidateKey = ''
 // Bumped by resetDeadSessionPrune: in-flight probes from a pre-reset sweep
 // must not write verdicts (alive cache, drops) that belong to the OLD backend.
 let epoch = 0
@@ -108,7 +111,7 @@ function probeAddress(key: string) {
  * listed profile. When the list is EMPTY (not yet loaded) nothing is declared
  * dead: another profile we can't rule out might own the id.
  */
-async function sessionVerdict(id: string): Promise<Verdict> {
+async function sessionVerdict(id: string, sweepEpoch: number): Promise<Verdict> {
   const activeKey = normalizeProfileKey($activeGatewayProfile.get())
 
   // No known profiles → another profile we can't rule out might own the id.
@@ -159,6 +162,10 @@ async function sessionVerdict(id: string): Promise<Verdict> {
   }
 
   for (const profile of otherProfiles) {
+    if (epoch !== sweepEpoch) {
+      return 'unknown'
+    }
+
     try {
       await getSession(id, profile)
 
@@ -189,6 +196,12 @@ function collectCandidates(): string[] {
 
     if (row._lineage_root_id) {
       covered.add(row._lineage_root_id)
+    }
+
+    for (const lineageId of row._lineage_ids ?? []) {
+      if (lineageId) {
+        covered.add(lineageId)
+      }
     }
   }
 
@@ -289,6 +302,21 @@ async function sweepOnce(requireLoaded = true): Promise<void> {
     return
   }
 
+  if (requireLoaded) {
+    const candidateKey = [...candidates].sort().join(' ')
+    const now = Date.now()
+
+    if (
+      candidateKey === lastAutoCandidateKey &&
+      now - lastAutoSweepAt < AUTO_SAME_CANDIDATES_COOLDOWN_MS
+    ) {
+      return
+    }
+
+    lastAutoCandidateKey = candidateKey
+    lastAutoSweepAt = now
+  }
+
   for (const id of candidates) {
     inFlight.add(id)
   }
@@ -299,7 +327,7 @@ async function sweepOnce(requireLoaded = true): Promise<void> {
         return
       }
 
-      const verdict = await sessionVerdict(id)
+      const verdict = await sessionVerdict(id, sweepEpoch)
 
       // A gateway switch (reset) while this probe was in flight invalidates
       // the verdict — it is about the backend we measured, not the live one.
@@ -383,6 +411,8 @@ export function resetDeadSessionPrune(): void {
   unknown.clear()
   inFlight.clear()
   listLoaded = false
+  lastAutoSweepAt = 0
+  lastAutoCandidateKey = ''
 
   if (sweepTimer) {
     clearTimeout(sweepTimer)

@@ -5,7 +5,7 @@ import { createContext, type ReactNode, useCallback, useContext, useEffect, useM
 import { getHermesConfigRecord, type HermesConfigRecord, retainConfigReadOrigin, saveHermesConfig } from '@/hermes'
 import { usePortalPresentation } from '@/store/shell-presentation'
 
-import { TRANSLATIONS } from './catalog'
+import { isBundledLocale, isBundledLocaleLoaded, TRANSLATIONS } from './catalog'
 import {
   DEFAULT_LOCALE,
   isRtlLocale,
@@ -14,7 +14,14 @@ import {
   normalizeLocale,
   resolveInitialLocale
 } from './languages'
-import { $appLocaleVersion, normalizeLocaleId, resolveTranslations, shellWordingFor } from './registry'
+import { isRedesignOverlayLoaded } from './redesign'
+import {
+  $appLocaleVersion,
+  ensureBundledLocaleLoaded,
+  normalizeLocaleId,
+  resolveTranslations,
+  shellWordingFor
+} from './registry'
 import { $requestedLocale, setRuntimeI18nLocale } from './runtime'
 import type { Locale, Translations } from './types'
 
@@ -126,6 +133,7 @@ export function I18nProvider({
     localeRef.current = locale
     setRuntimeI18nLocale(locale)
     applyDocumentLocale(locale, isRtlLocale(locale))
+    void ensureBundledLocaleLoaded(locale)
   }, [locale, registryVersion])
 
   // A saved `display.language` the app could not render at read time (`pl`
@@ -189,9 +197,22 @@ export function I18nProvider({
           requestedRef.current = typeof saved === 'string' && saved.trim() ? normalizeLocaleId(saved) : null
           $requestedLocale.set(requestedRef.current)
 
+          const needsLoad = (localeValue: Locale) =>
+            isBundledLocale(localeValue) &&
+            localeValue !== 'en' &&
+            (!isBundledLocaleLoaded(localeValue) || !isRedesignOverlayLoaded(localeValue))
+
           // A saved choice needs no machine probe and always takes precedence.
           if (isSupportedLocaleValue(saved)) {
-            setLocaleState(normalizeLocale(saved))
+            const nextLocale = normalizeLocale(saved)
+
+            if (needsLoad(nextLocale)) {
+              await ensureBundledLocaleLoaded(nextLocale)
+            }
+
+            if (!cancelled && !userLocaleRef.current) {
+              setLocaleState(nextLocale)
+            }
 
             return
           }
@@ -202,7 +223,15 @@ export function I18nProvider({
           const machineProfile = await window.hermesDesktop?.getMachineProfile?.().catch(() => null)
 
           if (!cancelled && !userLocaleRef.current) {
-            setLocaleState(resolveInitialLocale(requestedRef.current, machineProfile?.locale))
+            const nextLocale = resolveInitialLocale(requestedRef.current, machineProfile?.locale)
+
+            if (needsLoad(nextLocale)) {
+              await ensureBundledLocaleLoaded(nextLocale)
+            }
+
+            if (!cancelled && !userLocaleRef.current) {
+              setLocaleState(nextLocale)
+            }
           }
         })
         .catch(error => {
@@ -246,6 +275,9 @@ export function I18nProvider({
 
       userLocaleRef.current = true
       setSaveError(null)
+      if (isBundledLocale(next) && next !== 'en' && (!isBundledLocaleLoaded(next) || !isRedesignOverlayLoaded(next))) {
+        await ensureBundledLocaleLoaded(next)
+      }
       setLocaleState(next)
       requestedRef.current = next
       $requestedLocale.set(next)

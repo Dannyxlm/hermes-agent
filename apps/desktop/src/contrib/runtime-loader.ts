@@ -578,6 +578,7 @@ export async function loadRuntimePlugin(
 // ---------------------------------------------------------------------------
 
 const DISK_POLL_MS = 5_000
+const WEB_DISK_POLL_MS = 60_000
 
 interface DiskRoot {
   dir: string
@@ -1187,8 +1188,12 @@ export function watchRuntimePlugins(): void {
       return
     }
 
+    const pollMs = desktop.watchDirectory ? DISK_POLL_MS : WEB_DISK_POLL_MS
     const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') {
+      if (
+        document.visibilityState !== 'visible' ||
+        (typeof document.hasFocus === 'function' && !document.hasFocus())
+      ) {
         return
       }
 
@@ -1196,11 +1201,13 @@ export function watchRuntimePlugins(): void {
 
       // A root may have appeared since — upgrade to the watches and retire
       // this poll once every root is covered.
-      void startDirWatches().then(upgraded => {
-        if (upgraded) {
-          window.clearInterval(timer)
-        }
-      })
-    }, DISK_POLL_MS)
+      if (desktop.watchDirectory) {
+        void startDirWatches().then(upgraded => {
+          if (upgraded) {
+            window.clearInterval(timer)
+          }
+        })
+      }
+    }, pollMs)
   })
 }

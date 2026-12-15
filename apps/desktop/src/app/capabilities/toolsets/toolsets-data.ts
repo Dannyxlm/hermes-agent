@@ -1,12 +1,15 @@
+import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
 
-import { getToolsets, type ProfileScope, profileScopeKey } from '@/hermes'
+import { getToolsets, type ProfileScope } from '@/hermes'
 import { isDesktopToolsetVisible } from '@/lib/desktop-toolsets'
 import { normalize } from '@/lib/text'
+import { $activeConnectionId } from '@/store/connections'
 import type { EnvVarInfo, ToolsetInfo } from '@/types/hermes'
 
 import { includesQuery, toolNames, toolsetDisplayLabel } from '../../settings/helpers'
 import type { KeyGroup } from '../../settings/keys-settings'
+import { activeCapabilityConnectionId, capabilityCacheScopeKey } from '../scope-key'
 
 // Toolsets live in the RQ cache so switching tabs/pages paints the cached list
 // instantly (no reload flash) and mount only fires a deduped background
@@ -17,14 +20,20 @@ export const TOOLSETS_QUERY_KEY = ['toolsets-list'] as const
 /** The list key for one scope: the plain key plus the Capabilities scope key,
  *  so every scoped profile keeps its own cached copy (prefix invalidations
  *  still match). */
-export const toolsetsQueryKey = (profile: ProfileScope) => [...TOOLSETS_QUERY_KEY, profileScopeKey(profile)]
+export const toolsetsQueryKey = (
+  profile: ProfileScope,
+  connectionId: null | string | undefined = activeCapabilityConnectionId()
+) => [...TOOLSETS_QUERY_KEY, capabilityCacheScopeKey(profile, connectionId)]
 
 export function useToolsetsQuery(profile: ProfileScope, enabled = true) {
+  const activeConnectionId = useStore($activeConnectionId)
+  const connectionId = activeConnectionId ?? activeCapabilityConnectionId()
+
   return useQuery({
     enabled,
-    queryKey: toolsetsQueryKey(profile),
+    queryKey: toolsetsQueryKey(profile, connectionId),
     queryFn: () => getToolsets(profile),
-    staleTime: 0
+    staleTime: 60_000
   })
 }
 

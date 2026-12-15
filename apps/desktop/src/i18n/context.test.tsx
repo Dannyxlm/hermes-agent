@@ -3,8 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesConfigRecord } from '@/hermes'
 
-import { TRANSLATIONS } from './catalog'
+import { isBundledLocaleLoaded, TRANSLATIONS } from './catalog'
 import { type I18nConfigClient, I18nProvider, useI18n } from './context'
+import { isRedesignOverlayLoaded, REDESIGN_OVERLAYS } from './redesign'
 import { registerAppLocale } from './registry'
 import { $requestedLocale } from './runtime'
 import type { Locale } from './types'
@@ -406,3 +407,39 @@ describe('I18nProvider', () => {
     vi.useRealTimers()
   })
 })
+
+  it('dynamically loads a non-English locale and its redesign overlay on demand when not preloaded', async () => {
+    const savedCatalog = TRANSLATIONS.ja
+    const savedOverlay = REDESIGN_OVERLAYS.ja
+    Reflect.deleteProperty(TRANSLATIONS, 'ja')
+    Reflect.deleteProperty(REDESIGN_OVERLAYS, 'ja')
+
+    try {
+      expect(isBundledLocaleLoaded('ja')).toBe(false)
+      expect(isRedesignOverlayLoaded('ja')).toBe(false)
+
+      const configClient: I18nConfigClient = {
+        getConfig: vi.fn().mockResolvedValue({ display: { language: 'en' } }),
+        saveConfig: vi.fn().mockResolvedValue({ ok: true })
+      }
+
+      render(
+        <I18nProvider configClient={configClient}>
+          <LanguageProbe target="ja" />
+        </I18nProvider>
+      )
+
+      await waitFor(() => expect(screen.getByTestId('loading').textContent).toBe('false'))
+      expect(screen.getByTestId('locale').textContent).toBe('en')
+
+      fireEvent.click(screen.getByRole('button', { name: 'switch' }))
+
+      await waitFor(() => expect(screen.getByTestId('locale').textContent).toBe('ja'))
+      expect(isBundledLocaleLoaded('ja')).toBe(true)
+      expect(isRedesignOverlayLoaded('ja')).toBe(true)
+      expect(screen.getByTestId('save').textContent).toBe(savedCatalog.common.save)
+    } finally {
+      TRANSLATIONS.ja = savedCatalog
+      REDESIGN_OVERLAYS.ja = savedOverlay
+    }
+  })

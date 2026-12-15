@@ -1235,3 +1235,64 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
     unmount()
   })
 })
+
+describe('session.active_list burst coalescing', () => {
+  it('coalesces rapid sessions.changed notices inside the 2.5s cooldown into at most one trailing active_list RPC', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
+    $changeEventsAvailable.set(true)
+    const requestGateway = vi.fn().mockResolvedValue({ sessions: [] })
+    const noop = async () => undefined
+
+    const { unmount } = renderHook(() =>
+      useBackgroundSync({
+        activeConnectionId: 'local',
+        activeGatewayProfile: 'default',
+        activeIsMessaging: false,
+        activeSessionId: 'rt-1',
+        activeStoredSessionId: 's-def-1',
+        freshDraftReady: false,
+        gatewayState: 'open',
+        refreshActiveTranscript: noop,
+        refreshCronJobs: noop,
+        refreshCurrentModel: noop,
+        refreshHermesConfig: noop,
+        refreshMessagingSessions: noop,
+        refreshSessions: noop,
+        requestGateway,
+        updateSessionState: vi.fn()
+      })
+    )
+
+    await act(async () => {
+      await Promise.resolve()
+    })
+    requestGateway.mockClear()
+
+    // Leading notice fires right away; next 5 rapid bursts inside 2.5s coalesce into 1 trailing call.
+    await act(async () => {
+      for (let i = 1; i <= 6; i += 1) {
+        notifySessionsChanged(
+          {
+            broadcast_id: `burst-${i}`,
+            changes: [{ profile: 'default', seq: i, session_ids: [], tree_changed: false }],
+            profiles: ['default']
+          },
+          { connectionId: 'local', replayEpoch: 'ep-burst' }
+        )
+      }
+      await Promise.resolve()
+    })
+
+    expect(requestGateway.mock.calls.filter(([m]) => m === 'session.active_list')).toHaveLength(1)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_600)
+    })
+
+    expect(requestGateway.mock.calls.filter(([m]) => m === 'session.active_list')).toHaveLength(2)
+
+    unmount()
+    vi.useRealTimers()
+  })
+})

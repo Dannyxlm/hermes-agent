@@ -27,10 +27,17 @@ async function desktop() {
   registerRosterIpc(
     { handle: (channel, listener) => void handlers.set(channel, listener) },
     () => registry,
-    async snapshot =>
+    async (snapshot, currentProfiles) =>
       snapshot.connections.map(connection => {
         if (connection.kind === 'ssh') {
           return { connection, profiles: null, error: 'connect-on-demand' }
+        }
+
+        if (currentProfiles && currentProfiles.connectionId === connection.id) {
+          return {
+            connection,
+            profiles: currentProfiles.profiles.map(p => String(p.name || '')).filter(Boolean)
+          }
         }
 
         reads.push(connection.id)
@@ -89,4 +96,22 @@ it.each(['enumeration', 'rich RPC'])('re-reads a registry replaced during %s', a
   expect(reads).toEqual(['local', 'box', 'local'])
   expect(roster.sources.map(source => source.connectionId)).toEqual(['local', 'lazy'])
   expect(roster.agents).toEqual([])
+})
+
+it('forwards serializable renderer current profiles over IPC to skip re-enumerating the active backend', async () => {
+  const { api, reads } = await desktop()
+  const current = Object.assign(
+    (id: string) =>
+      id === 'box'
+        ? [{ name: 'default', bot_title: 'Main' }, { name: 'alpha', bot_title: 'Alpha' }]
+        : undefined,
+    { connectionId: 'box' }
+  )
+
+  const inventory = await api.getRosterInventory(['cached'], current)
+  const roster = await inventory.agents()
+
+  // Only 'local' had to be enumerated; 'box' reused the renderer's fresh profile list.
+  expect(reads).toEqual(['local'])
+  expect(roster.agents.map(agent => agent.profile)).toEqual(['default', 'alpha'])
 })

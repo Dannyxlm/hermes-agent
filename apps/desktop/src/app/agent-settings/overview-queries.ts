@@ -20,7 +20,7 @@ import {
 } from './data'
 import { $lastViewedAgent, agentMachine } from './landing'
 
-/** The agent page's owner-scoped reads, shared by the page and the idle prefetch so both hit one
+/** The agent page's owner-scoped reads, shared by the page and the rail prefetch so both hit one
  *  cache row: a rail click then paints the Overview from cache in its first frame. */
 export const agentOverviewQueries = {
   routines: (owner: AgentSettingsOwner) => ({
@@ -76,7 +76,7 @@ function landingOwner(): AgentSettingsOwner | null {
 
 /** Warm the landing agent's Overview reads (the classic shell has no Overview). Rows already
  *  cached and fresh are not refetched. */
-const PREFETCH_STALE_MS = 30_000
+const PREFETCH_STALE_MS = 60_000
 
 export async function prefetchLandingAgentOverview(): Promise<void> {
   const owner = $portalShell.get() ? landingOwner() : null

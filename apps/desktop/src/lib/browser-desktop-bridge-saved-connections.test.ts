@@ -211,10 +211,17 @@ describe('a Webapp on a machine with saved gateway connections', () => {
     const events: string[] = []
     desktop.connections!.onChanged!(event => events.push(`${event.connectionId}:${event.reason}`))
 
-    mini.row = { ...MINI, label: 'Mini PC' }
-    await desktop.connections!.list()
-    mini.row = { ...MINI, label: 'Mini PC', url: 'https://mini-2.example.ts.net' }
-    await desktop.connections!.list()
+    let now = Date.now() + 31_000
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      mini.row = { ...MINI, label: 'Mini PC' }
+      await desktop.connections!.list()
+      now += 31_000
+      mini.row = { ...MINI, label: 'Mini PC', url: 'https://mini-2.example.ts.net' }
+      await desktop.connections!.list()
+    } finally {
+      nowSpy.mockRestore()
+    }
 
     expect(events).toEqual(['mini:saved', 'mini:updated'])
   })
@@ -1002,7 +1009,12 @@ describe('saved SSH machines in the Webapp', () => {
     box.own = 'research'
     box.row = { ...box.row, ...patch }
     boxServes.splice(0, boxServes.length)
-    await desktop.connections!.list()
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000)
+    try {
+      await desktop.connections!.list()
+    } finally {
+      nowSpy.mockRestore()
+    }
     expect(events).toEqual(['box:updated'])
 
     const roster = await desktop.getAgentRoster!()
@@ -1990,3 +2002,40 @@ describe('saved SSH machines in the Webapp', () => {
     }
   })
 })
+
+  it('caches GET /api/gateway-connections for 30s and invalidates on mutation and reconnect', async () => {
+    const requests = servingGateway()
+    const desktop = install()
+    const gatewayGets = () =>
+      requests.filter(r => r.method === 'GET' && r.path.endsWith('/api/gateway-connections')).length
+
+    let now = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    try {
+      await desktop.connections!.list()
+      expect(gatewayGets()).toBe(1)
+
+      // Within 30s TTL: cache hit, 0 network requests.
+      now += 15_000
+      await desktop.connections!.list()
+      expect(gatewayGets()).toBe(1)
+
+      // Reconnect invalidates the TTL cache immediately.
+      await desktop.revalidateConnection!()
+      await desktop.connections!.list()
+      expect(gatewayGets()).toBe(2)
+
+      // Mutation updates snapshot and resets TTL clock cleanly.
+      await desktop.connections!.setLastUsed!('mini')
+      await desktop.connections!.list()
+      expect(gatewayGets()).toBe(2)
+
+      // Expiry past 30s re-reads from server.
+      now += 31_000
+      await desktop.connections!.list()
+      expect(gatewayGets()).toBe(3)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })

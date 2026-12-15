@@ -30,7 +30,7 @@ function servedMode(registry: DesktopConnectionsRegistry | null, activeId: null 
 }
 
 /** How often the open page re-reads the saved connections, which native Desktop may change too. */
-const SAVED_CONNECTIONS_POLL_MS = 5_000
+const SAVED_CONNECTIONS_POLL_MS = 30_000
 
 /**
  * Machines in the Webapp: the same Connection mode cards and Hermes Cloud view as native Desktop

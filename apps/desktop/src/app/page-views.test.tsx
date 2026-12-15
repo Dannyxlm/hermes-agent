@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $gatewayState, $sessionsLoading } from '@/store/session'
 import { $shellChoice } from '@/store/shell-variant'
-import { $canWarmInventory } from '@/store/sidebar-loading'
 
 import {
   ArtifactsView,
@@ -93,61 +92,43 @@ async function drainIdle() {
 }
 
 describe('rail page preloading', () => {
-  it('keeps chunks and routine recovery available while optional inventories wait for a connected sidebar', async () => {
+  it('preloads code and recovers routine deletes without reading inventories on idle or reconnect', async () => {
     $gatewayState.set('closed')
-    const stop = preloadRailPagesWhenIdle($canWarmInventory)
+    const stop = preloadRailPagesWhenIdle()
     await drainIdle()
     expect(nested.directory).toHaveBeenCalledOnce()
     expect(nested.routineDeletes).toHaveBeenCalledOnce()
-    expect(nested.agentOverview).not.toHaveBeenCalled()
-    expect(nested.capabilities).not.toHaveBeenCalled()
     $sessionsLoading.set(true)
     $gatewayState.set('open')
     await drainIdle()
+    $sessionsLoading.set(false)
+    await drainIdle()
     expect(nested.agentOverview).not.toHaveBeenCalled()
-    $sessionsLoading.set(false)
-    // A new read can start before the next idle callback.
-    $sessionsLoading.set(true)
-    await drainIdle()
     expect(nested.capabilities).not.toHaveBeenCalled()
-    $sessionsLoading.set(false)
-    await drainIdle()
-    expect(nested.agentOverview).toHaveBeenCalledOnce()
-    expect(nested.capabilities).toHaveBeenCalledOnce()
     stop()
   })
 
-  it('still prioritizes a focused rail page and cancels pending idle reads on unmount', async () => {
+  it.each(['profiles', 'connections', 'capabilities'])('prioritizes %s on hover or focus', async area => {
     $sessionsLoading.set(true)
-    const stop = preloadRailPagesWhenIdle($canWarmInventory)
+    const stop = preloadRailPagesWhenIdle()
+    preloadRailPage(area)
     await drainIdle()
-    expect(nested.capabilities).not.toHaveBeenCalled()
-    preloadRailPage('connections')
-    await drainIdle()
-    expect(nested.capabilities).toHaveBeenCalledOnce()
+    expect(nested.agentOverview).toHaveBeenCalledTimes(area === 'profiles' ? 1 : 0)
+    expect(nested.capabilities).toHaveBeenCalledTimes(area === 'profiles' ? 0 : 1)
     stop()
-    $sessionsLoading.set(false)
-    await drainIdle()
-    expect(nested.capabilities).toHaveBeenCalledOnce()
-    expect(nested.agentOverview).not.toHaveBeenCalled()
   })
 
-  it('rechecks before the next inventory and stops on a shell change', async () => {
-    nested.agentOverview.mockImplementationOnce(async () => { $sessionsLoading.set(true) })
+  it('cancels pending preloads when leaving the redesign', async () => {
     $shellChoice.set(true)
-    const stop = preloadRailPagesInRedesign($canWarmInventory)
-    await drainIdle()
-    expect(nested.agentOverview).toHaveBeenCalledOnce()
-    expect(nested.capabilities).not.toHaveBeenCalled()
+    const stop = preloadRailPagesInRedesign()
     $shellChoice.set(false)
-    $sessionsLoading.set(false)
     await drainIdle()
-    expect(nested.capabilities).not.toHaveBeenCalled()
+    expect(nested.directory).not.toHaveBeenCalled()
     stop()
   })
 
   it('warms every rail destination while idle, so a click paints the page without suspending', async () => {
-    preloadRailPagesWhenIdle($canWarmInventory)
+    preloadRailPagesWhenIdle()
     await drainIdle()
 
     for (const [View, title] of [
@@ -173,9 +154,9 @@ describe('rail page preloading', () => {
     // The Agents page's nested chunks are warmed too, not just its entry.
     expect(nested.directory).toHaveBeenCalled()
     expect(nested.agentSettings).toHaveBeenCalled()
-    // And the data those pages lay out from, so they paint final rows instead of placeholders.
-    expect(nested.agentOverview).toHaveBeenCalled()
-    expect(nested.capabilities).toHaveBeenCalled()
+    // Even an already-connected, idle window waits for intent before fetching the inventories.
+    expect(nested.agentOverview).not.toHaveBeenCalled()
+    expect(nested.capabilities).not.toHaveBeenCalled()
     // Library's chunk is warm, but its item index reads chat transcripts: that waits for Library.
     expect(nested.artifacts).not.toHaveBeenCalled()
   })
@@ -202,7 +183,7 @@ describe('rail page preloading', () => {
   // Classic has no rail: like main, it loads a page and its reads only when the page opens.
   it('warms nothing at launch in classic, and starts once the window flips to the redesign', async () => {
     $shellChoice.set(false)
-    const stop = preloadRailPagesInRedesign($canWarmInventory)
+    const stop = preloadRailPagesInRedesign()
     await drainIdle()
 
     expect(nested.directory).not.toHaveBeenCalled()
@@ -215,7 +196,7 @@ describe('rail page preloading', () => {
   })
 
   it('stops warming when the shell unmounts', async () => {
-    preloadRailPagesWhenIdle($canWarmInventory)()
+    preloadRailPagesWhenIdle()()
     await drainIdle()
 
     expect(nested.directory).not.toHaveBeenCalled()

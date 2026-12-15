@@ -90,9 +90,9 @@ export const useHermesConfigRecord = (profile?: ProfileScope, enabled = true) =>
 
       return getHermesConfigRecord(profile ?? undefined)
     },
-    staleTime: 0,
-    // Keep structural sharing so an unchanged refetch (every consumer mount at
-    // staleTime 0, every invalidate) yields the SAME object and consumers'
+    staleTime: 60_000,
+    // Keep structural sharing so an unchanged refetch (after stale expiry or
+    // explicit invalidate) yields the SAME object and consumers'
     // memos/autosave effects don't re-arm. The read origin lives in a WeakMap
     // keyed by the record, so re-stamp whatever object survives the merge with
     // the origin of the NEW fetch (`next`, bound by getHermesConfigRecord) —

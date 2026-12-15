@@ -57,6 +57,7 @@ import { threadJumpAnimation } from './jump-scroll'
 import { responseMessageRole, ResponseMessages } from './response-group'
 import { transcriptIdentitySignature, TranscriptRowKeys, TranscriptRowKeysContext } from './row-keys'
 import { holdLoadingSwitch, holdSessionSwitching } from './session-switching'
+import { SettledTurnAuiProvider } from './settled-row-isolation'
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
@@ -458,6 +459,7 @@ interface TurnRowProps {
   components: ThreadMessageComponents
   group: MessageGroup
   resetKey: string
+  settled: boolean
   virtualized: boolean
 }
 
@@ -488,7 +490,9 @@ interface TurnRowProps {
 // The live tail (newest turns) is exempt: virtualizing a turn whose final
 // size hasn't been remembered yet snaps it to a stale height when it scrolls
 // off, drifting stick-to-bottom up over old turns. See liveTailStart.
-const TurnRow = memo(function TurnRow({ components, group, resetKey, virtualized }: TurnRowProps) {
+const TurnRow = memo(function TurnRow({ components, group, resetKey, settled, virtualized }: TurnRowProps) {
+  const rowIds = useMemo(() => (group.kind === 'turn' ? group.ids : [group.id]), [group])
+
   return (
     <div
       className={cn(
@@ -498,16 +502,18 @@ const TurnRow = memo(function TurnRow({ components, group, resetKey, virtualized
       data-slot="aui_message-group"
     >
       <MessageRenderBoundary resetKey={resetKey}>
-        {group.kind === 'turn' ? (
-          <div
-            className="composer-human-ai-pair-container relative flex min-w-0 flex-col gap-(--conversation-turn-gap)"
-            data-slot="aui_turn-pair"
-          >
-            <ResponseMessages components={components} ids={group.ids} />
-          </div>
-        ) : (
-          <ThreadPrimitive.Unstable_MessageById components={components} messageId={group.id} />
-        )}
+        <SettledTurnAuiProvider ids={rowIds} settled={settled}>
+          {group.kind === 'turn' ? (
+            <div
+              className="composer-human-ai-pair-container relative flex min-w-0 flex-col gap-(--conversation-turn-gap)"
+              data-slot="aui_turn-pair"
+            >
+              <ResponseMessages components={components} ids={group.ids} />
+            </div>
+          ) : (
+            <ThreadPrimitive.Unstable_MessageById components={components} messageId={group.id} />
+          )}
+        </SettledTurnAuiProvider>
       </MessageRenderBoundary>
     </div>
   )
@@ -1911,6 +1917,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       const key = groupRowKey(group, rowKeys)
       keys.push(key)
       const measuringPrepend = prependBaselineKeys !== null && !prependBaselineKeys.has(key)
+      const offTail = !measuringPrepend && indexInVisible < tailStart
+      const settled = !measuringPrepend && indexInVisible < visibleGroups.length - 1
 
       return (
         <TurnRow
@@ -1918,7 +1926,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
           group={group}
           key={key}
           resetKey={structuralSignature}
-          virtualized={!measuringPrepend && indexInVisible < tailStart}
+          settled={settled}
+          virtualized={offTail}
         />
       )
     })

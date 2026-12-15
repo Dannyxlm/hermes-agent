@@ -72,8 +72,43 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   getPluginWsUrl: payload => ipcRenderer.invoke('hermes:plugin:ws-url', payload),
   // Union agent roster across every registered connection.
   getAgentRoster: () => ipcRenderer.invoke('hermes:agents:roster'),
-  getRosterInventory: async profiles => {
-    const { revision, roster, routes } = await ipcRenderer.invoke('hermes:agents:inventory', profiles)
+  getRosterInventory: async (profiles, current) => {
+    let currentProfiles: {
+      connectionId: string
+      profiles: Array<{
+        name: string
+        display_name?: string
+        bot_title?: string
+        description?: string
+        ui_meta?: Record<string, unknown>
+        has_avatar?: boolean
+      }>
+    } | undefined
+
+    if (typeof current === 'function' && 'connectionId' in current && typeof current.connectionId === 'string') {
+      const connId = current.connectionId.trim()
+      const rawProfiles = connId ? current(connId) : undefined
+
+      if (Array.isArray(rawProfiles)) {
+        currentProfiles = {
+          connectionId: connId,
+          profiles: rawProfiles.map(profile => ({
+            name: String(profile.name || ''),
+            ...(typeof profile.display_name === 'string' ? { display_name: profile.display_name } : {}),
+            ...(typeof profile.bot_title === 'string' ? { bot_title: profile.bot_title } : {}),
+            ...(typeof profile.description === 'string' ? { description: profile.description } : {}),
+            ...(profile.ui_meta && typeof profile.ui_meta === 'object' ? { ui_meta: profile.ui_meta } : {}),
+            ...(typeof profile.has_avatar === 'boolean' ? { has_avatar: profile.has_avatar } : {})
+          }))
+        }
+      }
+    }
+
+    const { revision, roster, routes } = await ipcRenderer.invoke(
+      'hermes:agents:inventory',
+      profiles,
+      currentProfiles
+    )
 
     return {
       routes,

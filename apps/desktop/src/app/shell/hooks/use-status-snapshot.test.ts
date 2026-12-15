@@ -8,6 +8,7 @@ import { NotificationStack } from '@/components/notifications'
 import type * as Hermes from '@/hermes'
 import { getStatus } from '@/hermes'
 import { I18nProvider, type Locale, resolveTranslations, TRANSLATIONS } from '@/i18n'
+import { queryClient } from '@/lib/query-client'
 import { $freeTierStatus } from '@/store/free-tier'
 import { $setupReadyTick, notifySetupReady } from '@/store/live-sync'
 import { $notifications, clearNotifications } from '@/store/notifications'
@@ -50,6 +51,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  queryClient.removeQueries({ queryKey: ['status-snapshot'] })
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
@@ -637,5 +639,29 @@ describe('useStatusSnapshot on a signed-out status read', () => {
     })
     expect(getStatus).toHaveBeenCalledTimes(2)
     expect(result.current.statusSnapshot).toEqual(full)
+  })
+})
+
+describe('useStatusSnapshot shared query & coordinator dedupe', () => {
+  it('shares one GET /api/status and one readiness round across multiple subscribers of the same gatewayScope', async () => {
+    vi.mocked(getStatus).mockResolvedValue({ version: '2.0.0' } as never)
+    const requestGateway = vi.fn(
+      async (method: string) => (method === 'setup.runtime_check' ? { ok: true } : { provider_configured: true }) as never
+    ) as unknown as GatewayRequester
+
+    const first = renderHook(() => useStatusSnapshot('open', requestGateway, 'local\0default'))
+    const second = renderHook(() => useStatusSnapshot('open', requestGateway, 'local\0default'))
+    const third = renderHook(() => useStatusSnapshot('open', requestGateway, 'local\0default'))
+
+    await flushAsync()
+
+    expect(getStatus).toHaveBeenCalledTimes(1)
+    expect(
+      vi.mocked(requestGateway).mock.calls.filter(([m]) => m === 'setup.runtime_check')
+    ).toHaveLength(1)
+    expect(first.result.current.statusSnapshot).toEqual({ version: '2.0.0' })
+    expect(second.result.current.statusSnapshot).toEqual({ version: '2.0.0' })
+    expect(third.result.current.statusSnapshot).toEqual({ version: '2.0.0' })
+    expect(third.result.current.inferenceStatus).toMatchObject({ ready: true })
   })
 })

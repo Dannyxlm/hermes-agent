@@ -78,9 +78,6 @@ export function useHostScopedQuery<T>(
  *  surface whose control starts work (Back up, the Transfer sign-in) holds it until the answer. */
 export function useHostSupport(profile?: ProfileScope): HostSupport & { pending: boolean } {
   const { data, isPending } = useHostScopedQuery('host-support', profile, getStatus, {
-    // The fix for a disabled control happens outside Hermes (open the browser once, install one),
-    // so coming back to the window always asks again, fresh or not; the app default never does.
-    refetchOnWindowFocus: 'always',
     staleTime: 60_000
   })
 

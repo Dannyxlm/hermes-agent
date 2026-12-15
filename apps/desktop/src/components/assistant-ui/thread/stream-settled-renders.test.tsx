@@ -44,8 +44,7 @@ vi.mock('@/components/assistant-ui/thread/use-message-reactions', async importAc
 vi.mock('@assistant-ui/react', async importActual => {
   const actual = await importActual<typeof assistantUiModule>()
 
-  // Every text-part consumer (the part component and the markdown surface
-  // under it) reads its text through this hook, so a call is a text-part render.
+  // Track both text renders AND raw `useAuiState` selector callbacks per settled off-tail row.
   function useMessagePartText() {
     const id = actual.useAuiState(s => s.message.id)
     bump(textRenders, id)
