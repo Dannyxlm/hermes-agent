@@ -17,21 +17,32 @@ Result: `estimated_cost_usd:0.305`, `status:"est"`, `reason:null`,
 Count parameters are optional nonnegative integers (default zero). `input_tokens` is
 uncached input; cache read/write are disjoint. Output already includes reasoning.
 
-The offline table in `agent/api_value_pricing.py` records published standard API rates,
-including OpenAI/Codex and Claude, independently of subscription billing. Exact model ids
-only; unknown model/provider/rate returns null cost and a reason. No request-time network
-pricing lookup. The existing server-verified Codex context-variant canonicalizer is reused.
+The offline table in `agent/api_value_pricing.py` records published standard API rates
+across first-party vendors (OpenAI/Codex, Anthropic/Claude, Google Gemini, xAI Grok, and
+Meta/OpenRouter), independently of subscription billing. Exact model ids only; unknown
+model/provider/rate returns null cost and a reason. No request-time network pricing lookup.
+The existing server-verified Codex context-variant canonicalizer is reused.
 
-Sources, retrieved 2026-10-19:
+An optional profile-scoped offline overlay at `<HERMES_HOME>/pricing_snapshot.json`
+(refreshed out-of-band by `python -m agent.pricing_refresh` from `models.dev` and OpenRouter)
+prices newly released models without request-time network I/O. Lookup precedence is always:
+bundled curated rate card > explicit `reference_overrides` > refreshed catalog overlay.
+
+Bundled baseline sources (initial 2026-10-19; GPT-6.2 2026-11-18; multi-vendor refresh 2026-12-15):
 - https://developers.openai.com/api/docs/pricing
 - https://developers.openai.com/api/docs/models/gpt-6.1-sol
 - https://developers.openai.com/api/docs/models/gpt-5.3-codex
 - https://platform.claude.com/docs/en/about-claude/pricing
+- https://ai.google.dev/gemini-api/docs/pricing
+- https://docs.grok.com/developers/pricing
+- https://dev.meta.ai/docs/pricing-rate-limits
 
 This is **EST / standard API value**, not billed spend or remaining plan allowance.
 Discounts, speed tiers, regional processing, tools and tax are excluded. Claude cache writes
-use published 5-minute rates. Published OpenAI long-context multipliers apply to the whole
-request above 272K input/cache tokens, not to a sum across requests.
+support published 5-minute and 1-hour rates when a TTL split is available (defaulting to
+5-minute rates for stored single-bucket events). Published whole-request long-context tiers
+(OpenAI >272K, Claude Haiku 5.5 >100K, xAI Grok >=200K, Gemini 3.1 Pro >200K) apply per
+request, never to a sum across requests.
 
 ## Windowed usage
 

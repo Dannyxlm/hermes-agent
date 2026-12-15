@@ -32,9 +32,10 @@ OPENAI_SOURCE = "https://developers.openai.com/api/docs/pricing"
 ANTHROPIC_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
 GOOGLE_SOURCE = "https://ai.google.dev/gemini-api/docs/pricing"
 XAI_SOURCE = "https://docs.grok.com/developers/pricing"
-META_SOURCE = "https://openrouter.ai/meta/muse-spark-1.3"
+META_SOURCE = "https://dev.meta.ai/docs/pricing-rate-limits"
 
 _ONE_MILLION = Decimal(1_000_000)
+_MAX_RATE_PER_MILLION = Decimal(10_000)
 _OVERLAY_RESTAT_SECONDS = 1.0
 
 
@@ -79,7 +80,7 @@ def _dec(value: Any) -> Optional[Decimal]:
         parsed = Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         return None
-    if not parsed.is_finite() or parsed < 0:
+    if not parsed.is_finite() or parsed < 0 or parsed > _MAX_RATE_PER_MILLION:
         return None
     return parsed
 
@@ -135,8 +136,8 @@ _OPENAI_CARDS: dict[str, RateCard] = {
                        pricing_date=PRICING_DATE, tiers=_openai_tier("2", "10", "0.2", "2.5")),
     "gpt-6-luna": _card("0.1", "0.5", "0.01", "0.125", write_12h="0.25", source_url=OPENAI_SOURCE,
                         pricing_date=PRICING_DATE, tiers=_openai_tier("0.1", "0.5", "0.01", "0.125", "0.25")),
-    "gpt-5.6-sol": _card("4", "20", "0.4", "5", source_url=OPENAI_SOURCE,
-                         pricing_date=PRICING_DATE, tiers=_openai_tier("4", "20", "0.4", "5")),
+    "gpt-5.6-sol": _card("5", "30", "0.5", "6.25", source_url=OPENAI_SOURCE,
+                         pricing_date=REFRESH_PRICING_DATE, tiers=_openai_tier("5", "30", "0.5", "6.25")),
     "gpt-5.6-terra": _card("2", "12", "0.2", "2.5", source_url=OPENAI_SOURCE,
                            pricing_date=PRICING_DATE, tiers=_openai_tier("2", "12", "0.2", "2.5")),
     "gpt-5.6-luna": _card("0.2", "1.2", "0.02", "0.25", source_url=OPENAI_SOURCE,
@@ -198,9 +199,6 @@ _ANTHROPIC_CARDS: dict[str, RateCard] = {
 _GEMINI_31_PRO_TIER = (ContextTier(
     threshold_tokens=200_000, input=Decimal(4), output=Decimal(18), cache_read=Decimal("0.4"),
 ),)
-_GEMINI_25_PRO_TIER = (ContextTier(
-    threshold_tokens=200_000, input=Decimal("2.5"), output=Decimal(15), cache_read=Decimal("0.125"),
-),)
 
 _GOOGLE_CARDS: dict[str, RateCard] = {
     "gemini-4-neon": _card("3", "15", "0.15", None, source_url=GOOGLE_SOURCE, pricing_date=REFRESH_PRICING_DATE),
@@ -213,9 +211,6 @@ _GOOGLE_CARDS: dict[str, RateCard] = {
                             tiers=_GEMINI_31_PRO_TIER),
     "gemini-3.1-pro-preview": _card("2", "12", "0.2", None, source_url=GOOGLE_SOURCE, pricing_date=REFRESH_PRICING_DATE,
                                     tiers=_GEMINI_31_PRO_TIER),
-    "gemini-2.5-pro": _card("1.25", "10", "0.125", None, source_url=GOOGLE_SOURCE, pricing_date=REFRESH_PRICING_DATE,
-                            tiers=_GEMINI_25_PRO_TIER),
-    "gemini-2.5-flash": _card("0.15", "0.6", "0.015", None, source_url=GOOGLE_SOURCE, pricing_date=REFRESH_PRICING_DATE),
 }
 
 _GROK_47_TIER = (ContextTier(
@@ -259,6 +254,7 @@ _PROVIDER_TO_VENDOR: dict[str, str] = {
     "openai-codex": "openai",
     "openai-api": "openai",
     "anthropic": "anthropic",
+    # Deployment-specific custom provider alias used for direct Anthropic API key routing.
     "claude-api": "anthropic",
     "custom:claude-api": "anthropic",
     "google": "google",
@@ -267,9 +263,6 @@ _PROVIDER_TO_VENDOR: dict[str, str] = {
     "google-account": "google",
     "google-gemini": "google",
     "google-ai-studio": "google",
-    "google-vertex": "google",
-    "vertex": "google",
-    "vertex-ai": "google",
     "xai": "xai",
     "xai-oauth": "xai",
     "x-ai": "xai",
@@ -323,7 +316,8 @@ def _parse_rate_card(raw: Any, *, default_date: str) -> Optional[RateCard]:
     if inp is None or out is None:
         return None
     tiers: list[ContextTier] = []
-    for item in raw.get("tiers") or ():
+    raw_tiers = raw.get("tiers")
+    for item in (raw_tiers if isinstance(raw_tiers, (list, tuple)) else ()):
         parsed = _parse_tier(item)
         if parsed is not None:
             tiers.append(parsed)
@@ -347,11 +341,7 @@ def _parse_rate_card(raw: Any, *, default_date: str) -> Optional[RateCard]:
     )
 
 
-def _load_overlay_file(path: Path) -> dict[str, dict[str, RateCard]]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, TypeError):
-        return {}
+def _parse_overlay_payload(payload: Any) -> dict[str, dict[str, RateCard]]:
     if not isinstance(payload, dict):
         return {}
     default_date = str(payload.get("pricing_date") or REFRESH_PRICING_DATE)
@@ -378,6 +368,15 @@ def _load_overlay_file(path: Path) -> dict[str, dict[str, RateCard]]:
             if card is not None:
                 override_bucket[key.strip().lower()] = card
     return tables
+
+
+def _load_overlay_file(path: Path) -> dict[str, dict[str, RateCard]]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        return _parse_overlay_payload(payload)
+    except Exception:
+        logger.warning("Ignoring malformed pricing overlay at %s", path, exc_info=True)
+        return {}
 
 
 def _overlay_tables() -> dict[str, dict[str, RateCard]]:
@@ -418,10 +417,9 @@ def _normalize_model_for_vendor(model: str, vendor: str, raw_provider: str) -> s
     return cleaned
 
 
-def _lookup_in_vendor(vendor: str, model: str, overlay: dict[str, dict[str, RateCard]]) -> Optional[RateCard]:
-    bundled = _BUNDLED_TABLES.get(vendor)
-    if bundled and model in bundled:
-        return bundled[model]
+def _lookup_overlay_in_vendor(
+    vendor: str, model: str, overlay: dict[str, dict[str, RateCard]],
+) -> Optional[RateCard]:
     overrides = overlay.get("__overrides__")
     if overrides:
         card = overrides.get(f"{vendor}/{model}") or overrides.get(model)
@@ -433,16 +431,10 @@ def _lookup_in_vendor(vendor: str, model: str, overlay: dict[str, dict[str, Rate
     return None
 
 
-def _lookup_openrouter(model: str, overlay: dict[str, dict[str, RateCard]]) -> Optional[RateCard]:
-    cleaned = (model or "").strip().lower()
+def _lookup_bundled_unambiguous_bare(cleaned: str) -> tuple[bool, Optional[RateCard]]:
+    """Return (resolved, card) from curated tables without reading the disk overlay."""
     if not cleaned:
-        return None
-    # Explicit human-reviewed reference override first, then vendor-canonical bundled card, then live overlay.
-    overrides = overlay.get("__overrides__")
-    if overrides:
-        card = overrides.get(f"openrouter/{cleaned}") or overrides.get(cleaned)
-        if card is not None:
-            return card
+        return True, None
     if "/" in cleaned:
         prefix, bare = cleaned.split("/", 1)
         vendor = _PROVIDER_TO_VENDOR.get(prefix)
@@ -450,42 +442,30 @@ def _lookup_openrouter(model: str, overlay: dict[str, dict[str, RateCard]]) -> O
             normalized = _normalize_model_for_vendor(bare, vendor, vendor)
             bundled = _BUNDLED_TABLES.get(vendor, {}).get(normalized)
             if bundled is not None:
-                return bundled
-    else:
-        unambiguous = _lookup_unambiguous_bare(cleaned, overlay)
-        if unambiguous is not None:
-            return unambiguous
-    or_overlay = overlay.get("openrouter")
-    if or_overlay and cleaned in or_overlay:
-        return or_overlay[cleaned]
-    if "/" in cleaned:
-        prefix, bare = cleaned.split("/", 1)
-        vendor = _PROVIDER_TO_VENDOR.get(prefix)
-        if vendor and vendor != "openrouter":
-            normalized = _normalize_model_for_vendor(bare, vendor, vendor)
-            return overlay.get(vendor, {}).get(normalized)
-    return None
-
-
-def _lookup_unambiguous_bare(model: str, overlay: dict[str, dict[str, RateCard]]) -> Optional[RateCard]:
-    """Exact match across first-party tables only when one vendor owns the model id."""
-    cleaned = (model or "").strip().lower()
-    if not cleaned:
-        return None
-    if "/" in cleaned:
-        prefix, bare = cleaned.split("/", 1)
-        vendor = _PROVIDER_TO_VENDOR.get(prefix)
-        if vendor and vendor != "openrouter":
-            return _lookup_in_vendor(vendor, _normalize_model_for_vendor(bare, vendor, vendor), overlay)
+                return True, bundled
+        return False, None
     matches: list[RateCard] = []
     for vendor, table in _BUNDLED_TABLES.items():
         candidate = _normalize_model_for_vendor(cleaned, vendor, vendor)
         if candidate in table:
             matches.append(table[candidate])
     if len(matches) == 1:
-        return matches[0]
+        return True, matches[0]
     if matches:
+        return True, None
+    return False, None
+
+
+def _lookup_overlay_unambiguous_bare(
+    cleaned: str, overlay: dict[str, dict[str, RateCard]],
+) -> Optional[RateCard]:
+    if not cleaned:
         return None
+    if "/" in cleaned:
+        prefix, bare = cleaned.split("/", 1)
+        vendor = _PROVIDER_TO_VENDOR.get(prefix)
+        if vendor and vendor != "openrouter":
+            return _lookup_overlay_in_vendor(vendor, _normalize_model_for_vendor(bare, vendor, vendor), overlay)
     overrides = overlay.get("__overrides__")
     if overrides and cleaned in overrides:
         return overrides[cleaned]
@@ -499,20 +479,61 @@ def _lookup_unambiguous_bare(model: str, overlay: dict[str, dict[str, RateCard]]
     return overlay_matches[0] if len(overlay_matches) == 1 else None
 
 
+def _lookup_openrouter(model: str) -> Optional[RateCard]:
+    cleaned = (model or "").strip().lower()
+    if not cleaned:
+        return None
+    # Precedence matches direct vendors: curated bundled card > reference_overrides > live overlay.
+    if "/" in cleaned:
+        prefix, bare = cleaned.split("/", 1)
+        vendor = _PROVIDER_TO_VENDOR.get(prefix)
+        if vendor and vendor != "openrouter":
+            normalized = _normalize_model_for_vendor(bare, vendor, vendor)
+            bundled = _BUNDLED_TABLES.get(vendor, {}).get(normalized)
+            if bundled is not None:
+                return bundled
+    else:
+        resolved, bundled = _lookup_bundled_unambiguous_bare(cleaned)
+        if resolved:
+            return bundled
+    overlay = _overlay_tables()
+    overrides = overlay.get("__overrides__")
+    if overrides:
+        card = overrides.get(f"openrouter/{cleaned}") or overrides.get(cleaned)
+        if card is not None:
+            return card
+    or_overlay = overlay.get("openrouter")
+    if or_overlay and cleaned in or_overlay:
+        return or_overlay[cleaned]
+    if "/" in cleaned:
+        prefix, bare = cleaned.split("/", 1)
+        vendor = _PROVIDER_TO_VENDOR.get(prefix)
+        if vendor and vendor != "openrouter":
+            normalized = _normalize_model_for_vendor(bare, vendor, vendor)
+            return overlay.get(vendor, {}).get(normalized)
+    return _lookup_overlay_unambiguous_bare(cleaned, overlay)
+
+
 def _api_value_rate_card(model: str, *, provider: str) -> tuple[str, Optional[RateCard], Optional[str]]:
     raw_provider = (provider or "").strip().lower()
-    overlay = _overlay_tables()
     if raw_provider in {"", "unknown"}:
-        card = _lookup_unambiguous_bare(model, overlay)
-        return (model or "").strip().lower(), card, card.source_url if card else None
+        cleaned = (model or "").strip().lower()
+        resolved, bundled = _lookup_bundled_unambiguous_bare(cleaned)
+        if resolved:
+            return cleaned, bundled, bundled.source_url if bundled else None
+        card = _lookup_overlay_unambiguous_bare(cleaned, _overlay_tables())
+        return cleaned, card, card.source_url if card else None
     vendor = _PROVIDER_TO_VENDOR.get(raw_provider)
     if vendor is None:
         return (model or "").strip().lower(), None, None
     if vendor == "openrouter":
-        card = _lookup_openrouter(model, overlay)
+        card = _lookup_openrouter(model)
         return (model or "").strip().lower(), card, card.source_url if card else None
     normalized = _normalize_model_for_vendor(model, vendor, raw_provider)
-    card = _lookup_in_vendor(vendor, normalized, overlay)
+    bundled = _BUNDLED_TABLES.get(vendor, {}).get(normalized)
+    if bundled is not None:
+        return normalized, bundled, bundled.source_url
+    card = _lookup_overlay_in_vendor(vendor, normalized, _overlay_tables())
     default_source = card.source_url if card else _VENDOR_SOURCES.get(vendor)
     return normalized, card, default_source
 

@@ -58,6 +58,13 @@ from tui_gateway import server
     ("grok-4.7", "xai-oauth",
      CanonicalUsage(input_tokens=200_000, output_tokens=10_000),
      Decimal("0.92")),
+    # GPT-5.6 Sol updated vendor list rates ($5/$30/$0.50/$6.25, >272K tier)
+    ("gpt-5.6-sol", "openai-codex",
+     CanonicalUsage(input_tokens=100_000, output_tokens=10_000, cache_read_tokens=100_000, cache_write_tokens=10_000),
+     Decimal("0.9125")),
+    ("gpt-5.6-sol", "openai-codex",
+     CanonicalUsage(input_tokens=300_000, output_tokens=10_000),
+     Decimal("3.45")),
     # Meta Muse Spark 1.3 via OpenRouter
     ("meta/muse-spark-1.3", "openrouter",
      CanonicalUsage(input_tokens=100_000, output_tokens=20_000, cache_read_tokens=100_000),
@@ -119,6 +126,15 @@ def test_missing_provider_resolves_unambiguous_exact_model_but_local_and_mismatc
     assert estimate_api_value("claude-opus-5-5", CanonicalUsage(input_tokens=100_000), provider="unknown")["status"] == "est"
     assert estimate_api_value("gpt-6.3-astra", CanonicalUsage(input_tokens=100_000), provider="local")["status"] == "unknown"
     assert estimate_api_value("gemini-4-neon", CanonicalUsage(input_tokens=100_000), provider="anthropic")["status"] == "unknown"
+    # Vertex is intentionally excluded (Google Cloud platform rates can diverge from Gemini Developer API).
+    assert estimate_api_value("gemini-4-neon", CanonicalUsage(input_tokens=100_000), provider="vertex")["status"] == "unknown"
+    assert estimate_api_value("gemini-4-neon", CanonicalUsage(input_tokens=100_000), provider="google-vertex")["status"] == "unknown"
+    # Meta official pricing URL is cited (not OpenRouter).
+    meta_rates = get_api_value_rates("meta/muse-spark-1.3", provider="openrouter")
+    assert meta_rates is not None and meta_rates["source_url"] == "https://dev.meta.ai/docs/pricing-rate-limits"
+    # Deprecated Gemini 2.5 rows are not hardcoded (overlay supplies current redirected rates).
+    assert get_api_value_rates("gemini-2.5-pro", provider="google") is None
+    assert get_api_value_rates("gemini-2.5-flash", provider="google") is None
 
 
 def test_usage_pricing_direct_routes_reflect_new_models_and_post_intro_gemini():
@@ -136,6 +152,13 @@ def test_usage_pricing_direct_routes_reflect_new_models_and_post_intro_gemini():
     carbon = estimate_usage_cost("gemini-4-carbon", CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000),
                                  provider="gemini")
     assert carbon.status == "estimated" and carbon.amount_usd == Decimal("24.00")
+
+    terra = estimate_usage_cost("gpt-5.6-terra", CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000),
+                                provider="openai-api")
+    luna = estimate_usage_cost("gpt-5.6-luna", CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000),
+                               provider="openai-api")
+    assert terra.status == "estimated" and terra.amount_usd == Decimal("14.00")
+    assert luna.status == "estimated" and luna.amount_usd == Decimal("1.40")
 
 
 def test_overlay_prices_new_models_reprices_historical_nulls_and_isolates_profiles(tmp_path, monkeypatch):
@@ -216,3 +239,52 @@ def test_overlay_prices_new_models_reprices_historical_nulls_and_isolates_profil
         monkeypatch.setenv("HERMES_HOME", str(home_b))
         invalidate_pricing_overlay_cache()
         assert get_api_value_rates("gpt-7.0-nova", provider="openai-codex") is None
+
+
+def test_malformed_overlay_never_raises_and_curated_precedence_holds_under_openrouter(tmp_path, monkeypatch):
+    home = tmp_path / "malformed"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    invalidate_pricing_overlay_cache()
+
+    # Scalar tiers (hand-edit mistake), implausible 1e400 rate, and override attempt on curated claude-opus-5-5.
+    bad_snapshot = {
+        "schema_version": 1,
+        "pricing_date": "2026-12-22",
+        "providers": {
+            "openai": {
+                "gpt-7.0-scalar-tiers": {"input": "3", "output": "15", "tiers": 5},
+                "gpt-7.0-huge": {"input": "1e400", "output": "15"},
+                "gpt-7.0-over-cap": {"input": "50000", "output": "15"},
+            },
+        },
+        "reference_overrides": {
+            "claude-opus-5-5": {"input": "123", "output": "456", "tiers": True},
+            "anthropic/claude-opus-5.5": {"input": "123", "output": "456"},
+        },
+    }
+    (home / PRICING_SNAPSHOT_FILENAME).write_text(json.dumps(bad_snapshot), encoding="utf-8")
+    invalidate_pricing_overlay_cache()
+
+    # Curated models price normally without raising, even inside a real token-recording write txn.
+    sol = estimate_api_value("gpt-6.2-sol", CanonicalUsage(input_tokens=100_000, output_tokens=10_000), provider="openai-codex")
+    assert sol["status"] == "est" and sol["estimated_cost_usd"] == pytest.approx(0.30)
+    # Scalar tiers on an overlay model is ignored rather than raising TypeError.
+    scalar = get_api_value_rates("gpt-7.0-scalar-tiers", provider="openai-codex")
+    assert scalar is not None and scalar["input_usd_per_million"] == 3.0
+    # Implausible rates (> $10,000/M or 1e400) are rejected cleanly.
+    assert get_api_value_rates("gpt-7.0-huge", provider="openai-codex") is None
+    assert get_api_value_rates("gpt-7.0-over-cap", provider="openai-codex") is None
+    # OpenRouter precedence matches direct vendors: curated claude-opus-5-5 beats reference_overrides.
+    assert get_api_value_rates("claude-opus-5-5", provider="openrouter")["input_usd_per_million"] == 4.0
+    assert get_api_value_rates("anthropic/claude-opus-5.5", provider="openrouter")["input_usd_per_million"] == 4.0
+
+    # Corrupt JSON also never breaks token recording.
+    (home / PRICING_SNAPSHOT_FILENAME).write_text("{not valid json", encoding="utf-8")
+    invalidate_pricing_overlay_cache()
+    with open_persistence(profile_scope(home=home), eager=True) as db:
+        seed_session(db, "safe-chat", "desktop")
+        seed_usage(db, "safe-chat", model="gpt-6.2-sol", billing_provider="openai-codex",
+                   input_tokens=100_000, output_tokens=10_000, api_call_count=1, turn_id="t1")
+        cost = raw_holder(db)._read_one("SELECT estimated_cost_usd FROM usage_events")[0]
+        assert cost == pytest.approx(0.30)
