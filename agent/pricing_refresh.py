@@ -27,10 +27,11 @@ from typing import Any, Optional
 from agent.api_value_pricing import (
     PRICING_SNAPSHOT_FILENAME,
     bundled_rate_cards,
-    get_api_value_rates,
+    estimate_aggregate_api_value_decimal,
     invalidate_pricing_overlay_cache,
 )
 from agent.runtime_scope import bind_profile_scope
+from agent.usage_pricing import CanonicalUsage
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write
 
@@ -41,6 +42,7 @@ OPENROUTER_SOURCE = "https://openrouter.ai/api/v1/models"
 SCHEMA_VERSION = 1
 
 _ONE_MILLION = Decimal(1_000_000)
+_MAX_RATE_PER_MILLION = Decimal(10_000)
 _FIRST_PARTY_VENDORS = ("openai", "anthropic", "google", "xai", "meta", "deepseek")
 _OPENROUTER_VENDOR_MAP = {
     "openai": "openai",
@@ -52,16 +54,10 @@ _OPENROUTER_VENDOR_MAP = {
 }
 _EXCLUDED_VARIANT_SUFFIXES = (":batch", ":free", ":exacto", ":extended", "-contributor", "-healthcare")
 _DOTTED_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
-_SQL_DENIED_WRITE_ACTIONS = frozenset({
-    sqlite3.SQLITE_INSERT,
-    sqlite3.SQLITE_UPDATE,
-    sqlite3.SQLITE_DELETE,
-    sqlite3.SQLITE_CREATE_TABLE,
-    sqlite3.SQLITE_CREATE_INDEX,
-    sqlite3.SQLITE_DROP_TABLE,
-    sqlite3.SQLITE_DROP_INDEX,
-    sqlite3.SQLITE_ALTER_TABLE,
-})
+
+
+class PricingRefreshError(RuntimeError):
+    """Raised when catalog input or an existing snapshot fails safety validation."""
 
 
 @dataclass(frozen=True)
@@ -74,6 +70,7 @@ class UnpricedModelRow:
     events: int
     calls: int
     total_tokens: int
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -104,8 +101,8 @@ class RefreshReport:
     written_paths: tuple[str, ...]
 
 
-def _parse_nonneg_decimal(value: Any) -> Optional[Decimal]:
-    """Non-negative finite Decimal, or None for missing / sentinel (e.g. '-1', NaN, Inf)."""
+def _parse_nonneg_decimal(value: Any, *, max_value: Optional[Decimal] = _MAX_RATE_PER_MILLION) -> Optional[Decimal]:
+    """Non-negative finite Decimal within plausibility ceiling, or None for sentinel/invalid values."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, str) and not value.strip():
@@ -115,6 +112,8 @@ def _parse_nonneg_decimal(value: Any) -> Optional[Decimal]:
     except (InvalidOperation, ValueError, TypeError):
         return None
     if not parsed.is_finite() or parsed < 0:
+        return None
+    if max_value is not None and parsed > max_value:
         return None
     return parsed
 
@@ -234,8 +233,13 @@ def _per_million_from_token_rate(pricing: dict[str, Any], *keys: str) -> tuple[O
             raw = pricing[key]
             if _is_sentinel(raw):
                 return None, True
-            parsed = _parse_nonneg_decimal(raw)
-            return (parsed * _ONE_MILLION if parsed is not None else None), False
+            parsed = _parse_nonneg_decimal(raw, max_value=None)
+            if parsed is None:
+                return None, True
+            per_million = parsed * _ONE_MILLION
+            if not per_million.is_finite() or per_million > _MAX_RATE_PER_MILLION:
+                return None, True
+            return per_million, False
     return None, False
 
 
@@ -422,22 +426,24 @@ def _read_local_json(path: Path) -> Any:
 
 
 def _open_readonly_state_db(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     conn.execute("PRAGMA query_only=ON")
 
     def _authorize(action: int, arg1: Optional[str], *_rest: Any) -> int:
-        if action in _SQL_DENIED_WRITE_ACTIONS:
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_READ and arg1 == "messages":
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            return sqlite3.SQLITE_DENY if (arg1 or "").lower() == "messages" else sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
 
     conn.set_authorizer(_authorize)
     return conn
 
 
-def _read_used_models(db_path: Path, *, days: int, now: float) -> list[tuple[str, str, int, int, int]]:
-    """Return content-free (provider, model, events, calls, total_tokens) for the last ``days`` days."""
+def _read_used_models(
+    db_path: Path, *, days: int, now: float,
+) -> list[tuple[str, str, int, int, int, int, int, int]]:
+    """Return content-free (provider, model, events, calls, input, output, cache_read, cache_write)."""
     if not db_path.is_file():
         return []
     since = now - days * 86400
@@ -450,37 +456,49 @@ def _read_used_models(db_path: Path, *, days: int, now: float) -> list[tuple[str
                 SELECT COALESCE(provider, ''), COALESCE(model, ''),
                        COUNT(*),
                        SUM(COALESCE(api_call_count, 0)),
-                       SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
-                           + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0))
+                       SUM(COALESCE(input_tokens, 0)),
+                       SUM(COALESCE(output_tokens, 0)),
+                       SUM(COALESCE(cache_read_tokens, 0)),
+                       SUM(COALESCE(cache_write_tokens, 0))
                 FROM usage_events
                 WHERE occurred_at >= ?
                 GROUP BY COALESCE(provider, ''), COALESCE(model, '')
                 HAVING SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
                            + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0
-                ORDER BY 5 DESC
+                ORDER BY SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                             + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) DESC
                 """,
                 (since,),
             ).fetchall()
             if rows:
-                return [(str(r[0]), str(r[1]), int(r[2]), int(r[3]), int(r[4])) for r in rows]
+                return [
+                    (str(r[0]), str(r[1]), int(r[2]), int(r[3]), int(r[4]), int(r[5]), int(r[6]), int(r[7]))
+                    for r in rows
+                ]
         if "sessions" in tables:
             rows = conn.execute(
                 """
                 SELECT COALESCE(billing_provider, ''), COALESCE(model, ''),
                        COUNT(*),
                        SUM(COALESCE(api_call_count, 0)),
-                       SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
-                           + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0))
+                       SUM(COALESCE(input_tokens, 0)),
+                       SUM(COALESCE(output_tokens, 0)),
+                       SUM(COALESCE(cache_read_tokens, 0)),
+                       SUM(COALESCE(cache_write_tokens, 0))
                 FROM sessions
                 WHERE started_at >= ?
                 GROUP BY COALESCE(billing_provider, ''), COALESCE(model, '')
                 HAVING SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
                            + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) > 0
-                ORDER BY 5 DESC
+                ORDER BY SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                             + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)) DESC
                 """,
                 (since,),
             ).fetchall()
-            return [(str(r[0]), str(r[1]), int(r[2]), int(r[3]), int(r[4])) for r in rows]
+            return [
+                (str(r[0]), str(r[1]), int(r[2]), int(r[3]), int(r[4]), int(r[5]), int(r[6]), int(r[7]))
+                for r in rows
+            ]
         return []
     finally:
         conn.close()
@@ -493,20 +511,30 @@ def scan_unpriced_usage(
     days: int = 30,
     now: Optional[float] = None,
 ) -> list[UnpricedModelRow]:
-    """Audit ``state.db`` read-only and return used (provider, model) pairs missing a list price."""
+    """Audit ``state.db`` read-only with the real estimator on summed token buckets."""
     used = _read_used_models(db_path, days=days, now=time.time() if now is None else now)
     unpriced: list[UnpricedModelRow] = []
-    for provider, model, events, calls, total_tokens in used:
+    for provider, model, events, calls, inp, out, cache_read, cache_write in used:
         if not model:
             continue
-        if get_api_value_rates(model, provider=provider) is None:
+        usage = CanonicalUsage(
+            input_tokens=inp,
+            output_tokens=out,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+        )
+        estimate = estimate_aggregate_api_value_decimal(
+            model, usage, provider=provider, api_call_count=max(1, calls),
+        )
+        if estimate["status"] == "unknown":
             unpriced.append(UnpricedModelRow(
                 profile=profile,
                 provider=provider or "unknown",
                 model=model,
                 events=events,
                 calls=calls,
-                total_tokens=total_tokens,
+                total_tokens=usage.total_tokens,
+                reason=str(estimate.get("reason") or ""),
             ))
     return unpriced
 
@@ -525,11 +553,46 @@ def _target_profiles(*, home: Optional[Path], all_profiles: bool) -> list[tuple[
     return targets
 
 
-def _preserve_reference_overrides(snapshot_path: Path) -> dict[str, Any]:
-    existing = _read_local_json(snapshot_path)
-    if isinstance(existing, dict) and isinstance(existing.get("reference_overrides"), dict):
-        return dict(existing["reference_overrides"])
-    return {}
+def _load_existing_snapshot(snapshot_path: Path) -> dict[str, Any]:
+    """Load an existing snapshot strictly; abort instead of silently dropping reference_overrides."""
+    if not snapshot_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(snapshot_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise PricingRefreshError(
+            f"Existing pricing snapshot at {snapshot_path} failed to parse ({exc}); aborting to preserve reference_overrides."
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise PricingRefreshError(
+            f"Existing pricing snapshot at {snapshot_path} is not a JSON object; aborting to preserve reference_overrides."
+        )
+    return parsed
+
+
+def _validate_catalog_counts(
+    *, md_count: int, or_count: int, existing_snapshots: dict[str, dict[str, Any]],
+) -> None:
+    if md_count == 0 or or_count == 0:
+        raise PricingRefreshError(
+            f"Refusing to write degenerate pricing snapshot: models.dev={md_count}, openrouter={or_count} rows."
+        )
+    for profile_name, existing in existing_snapshots.items():
+        sources = existing.get("sources")
+        if not isinstance(sources, dict):
+            continue
+        for key, current_count in (("models_dev", md_count), ("openrouter", or_count)):
+            meta = sources.get(key)
+            if not isinstance(meta, dict):
+                continue
+            prev_count = meta.get("model_count")
+            if isinstance(prev_count, int) and not isinstance(prev_count, bool) and prev_count >= 2:
+                floor = (prev_count + 1) // 2
+                if current_count < floor:
+                    raise PricingRefreshError(
+                        f"Refusing to write pricing snapshot for profile '{profile_name}': "
+                        f"{key} row count dropped from {prev_count} to {current_count} (< {floor})."
+                    )
 
 
 def _build_snapshot_document(
@@ -597,6 +660,12 @@ def refresh_pricing_snapshot(
     or_count = len(or_providers.get("openrouter") or {})
     overlay_count = sum(len(rows) for rows in merged.values())
 
+    existing_snapshots: dict[str, dict[str, Any]] = {
+        profile_name: _load_existing_snapshot(profile_home / PRICING_SNAPSHOT_FILENAME)
+        for profile_name, profile_home in targets
+    }
+    _validate_catalog_counts(md_count=md_count, or_count=or_count, existing_snapshots=existing_snapshots)
+
     # Capture which used models were unpriced BEFORE writing the new snapshot.
     before_unpriced: dict[tuple[str, str, str], UnpricedModelRow] = {}
     after_unpriced: list[UnpricedModelRow] = []
@@ -612,7 +681,8 @@ def refresh_pricing_snapshot(
                 for row in scan_unpriced_usage(db_path, profile=profile_name, days=scan_days, now=now_ts):
                     before_unpriced[(row.profile, row.provider, row.model)] = row
 
-                overrides = _preserve_reference_overrides(snapshot_path)
+                raw_overrides = existing_snapshots[profile_name].get("reference_overrides")
+                overrides = dict(raw_overrides) if isinstance(raw_overrides, dict) else {}
                 doc = _build_snapshot_document(
                     pricing_date=pricing_date,
                     generated_at=generated_at,
@@ -697,8 +767,10 @@ def format_refresh_report(report: RefreshReport) -> str:
     if report.unpriced_used_models:
         lines.append(f"ALERT — Unpriced used models remaining ({len(report.unpriced_used_models)}):")
         for row in report.unpriced_used_models:
+            reason_suffix = f" — {row.reason}" if row.reason else ""
             lines.append(
-                f"  ! [{row.profile}] {row.provider}/{row.model}: {row.total_tokens:,} tokens ({row.events} events)"
+                f"  ! [{row.profile}] {row.provider}/{row.model}: "
+                f"{row.total_tokens:,} tokens ({row.events} events){reason_suffix}"
             )
     else:
         lines.append("All used models in the audit window have list prices.")
@@ -721,20 +793,31 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="Exit with code 2 when any used model still has no list price",
     )
-    args = parser.parse_args(argv)
-    report = refresh_pricing_snapshot(
-        home=args.home,
-        all_profiles=args.all_profiles,
-        local_cache_only=args.local_cache_only,
-        scan_days=max(1, args.days),
-        dry_run=args.dry_run,
+    parser.add_argument(
+        "--alert-on-drift",
+        action="store_true",
+        help="Exit with code 3 when bundled curated rates differ from live catalog rates",
     )
+    args = parser.parse_args(argv)
+    try:
+        report = refresh_pricing_snapshot(
+            home=args.home,
+            all_profiles=args.all_profiles,
+            local_cache_only=args.local_cache_only,
+            scan_days=max(1, args.days),
+            dry_run=args.dry_run,
+        )
+    except PricingRefreshError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if args.as_json:
         print(json.dumps(asdict(report), indent=2))
     else:
         print(format_refresh_report(report))
     if args.alert_on_unpriced and report.unpriced_used_models:
         return 2
+    if args.alert_on_drift and report.bundled_drift:
+        return 3
     return 0
 
 
