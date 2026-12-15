@@ -519,6 +519,25 @@ def _run_git(
         return False, "", str(exc)
 
 
+def _reseed_checkpoint_index(
+    store: Path, working_dir: str, index_file: Path, commit: str,
+) -> tuple[bool, str]:
+    """Restore the exact tree, reusing stat data if Git can read the old index."""
+    deadline = time.monotonic() + _GIT_TIMEOUT
+    ok, _, err = _run_git(
+        ["read-tree", "--reset", commit], store, working_dir,
+        index_file=index_file, allowed_returncodes={1, 128},
+    )
+    remaining = deadline - time.monotonic()
+    if not ok and remaining > 0:
+        # Plain read-tree can rebuild a damaged index. Let Git acquire its
+        # usual lock and share the original timeout; never remove a lock here.
+        ok, _, err = _run_git(
+            ["read-tree", commit], store, working_dir, index_file=index_file, timeout=remaining,
+        )
+    return ok, err
+
+
 def _git_out(args: list[str], store: Path, working_dir: str, rc: Optional[set[int]] = None) -> str:
     """stdout of a successful git call, else ``""``."""
     ok, out, _ = _run_git(args, store, working_dir, allowed_returncodes=rc)
@@ -1603,9 +1622,7 @@ class CheckpointManager:
                 allowed_returncodes={128},
             )
             if ok_ref and ref_commit:
-                seeded, _, err = _run_git(
-                    ["read-tree", "--reset", ref_commit], store, working_dir, index_file=index_file,
-                )
+                seeded, err = _reseed_checkpoint_index(store, working_dir, index_file, ref_commit)
                 if not seeded:
                     logger.debug("Checkpoint could not seed the index from the previous snapshot: %s", err)
                     return False
