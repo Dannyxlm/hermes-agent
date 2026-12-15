@@ -12,6 +12,7 @@ from pathlib import Path
 from agent.checkpoints.manager import (
     CheckpointManager,
     _init_store,
+    _index_path,
     _run_git,
     _git_env,
     _project_hash,
@@ -72,6 +73,73 @@ def disabled_mgr(checkpoint_base, monkeypatch):
 # =========================================================================
 # Store path + project hash
 # =========================================================================
+
+class TestCheckpointStatCache:
+    @pytest.mark.parametrize("operation", ["take", "diff", "safe_restore_plan"])
+    def test_unchanged_file_keeps_stat_across_index_reset(
+        self, work_dir, mgr, checkpoint_base, monkeypatch, operation,
+    ):
+        workdir = str(work_dir)
+        store = _store_path(checkpoint_base)
+        stable = work_dir / "README.md"
+        stable.write_bytes(b"unchanged content\n")
+        assert mgr.ensure_checkpoint(workdir, "before")
+        before = mgr.list_checkpoints(workdir)[0]["hash"]
+        index = _index_path(store, _project_hash(workdir))
+
+        def stat_size():
+            ok, details, err = _run_git(
+                ["ls-files", "--debug", "--", stable.name], store, workdir,
+                index_file=index,
+            )
+            assert ok, err
+            size_line = next(line for line in details.splitlines() if "size:" in line)
+            return int(size_line.split("size:", 1)[1].split()[0])
+
+        assert stat_size() == stable.stat().st_size
+        modified = work_dir / "main.py"
+        modified.write_text("print('new content')\n")
+        if operation == "take":
+            # Force the file-backed staging path while sampling the actual Git
+            # index immediately before add can repopulate its stat data.
+            mgr.max_file_size_mb = 1
+            (work_dir / "oversized.bin").write_bytes(b"\0" * (1024 * 1024 + 1))
+            sizes_before_add = []
+
+            def observe_add(args, *other, **kwargs):
+                if args[:2] == ["add", "-A"]:
+                    assert any(arg.startswith("--pathspec-from-file=") for arg in args)
+                    sizes_before_add.append(stat_size())
+                return _run_git(args, *other, **kwargs)
+
+            monkeypatch.setattr("agent.checkpoints.manager._run_git", observe_add)
+            mgr.new_turn()
+            assert mgr.ensure_checkpoint(workdir, "after")
+            after = mgr.list_checkpoints(workdir)[0]["hash"]
+            ok, content, err = _run_git(["show", f"{after}:main.py"], store, workdir)
+            assert ok, err
+            assert content == "print('new content')"
+            assert sizes_before_add == [stable.stat().st_size]
+            return
+
+        mgr.record_agent_write(str(modified))
+        if operation == "diff":
+            result = mgr.diff(workdir, before)
+            assert "+print('new content')" in result["diff"]
+        else:
+            result = mgr._safe_restore_plan(workdir, before)
+            assert result["restore"] == ["main.py"]
+        assert result["success"], result
+        # The temporary current-tree comparison must restore the prior tree
+        # without discarding matching stat entries or reverting project files.
+        ok, _, err = _run_git(
+            ["diff-index", "--cached", "--quiet", before], store, workdir,
+            index_file=index,
+        )
+        assert ok, err
+        assert modified.read_text() == "print('new content')\n"
+        assert stat_size() == stable.stat().st_size
+
 
 class TestStorePath:
 
