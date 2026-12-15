@@ -34,6 +34,7 @@ from fastapi.responses import JSONResponse
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.read_plane_mode import is_read_plane_wal_readonly_error
 from hermes_cli.route_metrics import RouteMetrics, RouteMetricsMiddleware
+from hermes_cli.web_routers.sessions import _ToolPreviewChars
 from hermes_cli.web_server_boundary import (
     DashboardAuthRefusal,
     _dashboard_public_hosts,
@@ -183,7 +184,7 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
         inline_images: Optional[bool] = Query(None),
         display_only: bool = Query(False),
         source: Optional[str] = Query(None),
-        tool_preview_chars: sessions_routes._ToolPreviewChars = None,
+        tool_preview_chars: _ToolPreviewChars = None,
         before_cursor: Optional[str] = None,
         after_row_id: Optional[int] = None,
         have_cursor: Optional[str] = None,
