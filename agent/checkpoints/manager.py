@@ -1011,8 +1011,8 @@ class CheckpointManager:
              *_exclude_store_args(store.parent, abs_dir)],
             store, abs_dir, index_file=index_file,
         )
-        # Reset the index back to the project ref so it doesn't drift.
-        _run_git(["read-tree", _ref_name(dir_hash)], store, abs_dir,
+        # Reset to the project ref, keeping stat data for matching entries.
+        _run_git(["read-tree", "--reset", _ref_name(dir_hash)], store, abs_dir,
                  index_file=index_file, allowed_returncodes={128})
         if not ok:
             return {"success": False, "error": f"Could not compute changed files: {err}"}
@@ -1205,10 +1205,9 @@ class CheckpointManager:
             store, abs_dir, index_file=index_file,
         )
 
-        # Reset staged tree back to the project's last checkpoint so the
-        # index doesn't drift out of sync with the ref.
+        # Reset the staged tree without discarding matching entries' stat data.
         ref = _ref_name(dir_hash)
-        _run_git(["read-tree", ref], store, abs_dir,
+        _run_git(["read-tree", "--reset", ref], store, abs_dir,
                  index_file=index_file,
                  allowed_returncodes={128})
 
@@ -1595,7 +1594,9 @@ class CheckpointManager:
         # diff/commit machinery sees only changes since then.  On first call,
         # clear the index so ``git add -A`` produces a clean tree.
         if index_file.exists():
-            # Reset index to current ref tip to avoid accumulating stale paths.
+            # Reset to the ref without flushing matching stat entries. A plain read-tree
+            # discards that cache, causing add -A to reread even unchanged file contents.
+            # No -u: this resets only the alternate index, never the worktree.
             ok_ref, ref_commit, _ = _run_git(
                 ["rev-parse", "--verify", ref + "^{commit}"],
                 store, working_dir,
@@ -1603,7 +1604,7 @@ class CheckpointManager:
             )
             if ok_ref and ref_commit:
                 seeded, _, err = _run_git(
-                    ["read-tree", ref_commit], store, working_dir, index_file=index_file,
+                    ["read-tree", "--reset", ref_commit], store, working_dir, index_file=index_file,
                 )
                 if not seeded:
                     logger.debug("Checkpoint could not seed the index from the previous snapshot: %s", err)
