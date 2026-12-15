@@ -13,9 +13,10 @@ import shutil
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from functools import partial
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -57,9 +58,48 @@ def _git_path(path: str) -> str:
 # (loop, repo root) -> flight. A caller shares a probe only when that probe begins reading
 # after the caller arrived, so a status never predates the caller's own change.
 _git_status_flights = {}
+_GIT_STATUS_CACHE_TTL_S = 3.0
+_GIT_STATUS_CACHE_MAX = 128
+_git_status_cache_lock = threading.Lock()
+_git_status_cache: OrderedDict[tuple, tuple[float, tuple[int, int], Any]] = OrderedDict()
+_git_status_epoch: dict[tuple, int] = {}
+_git_status_home_epoch: dict[str, int] = {}
 
 
-async def _git_status_probe(path, key, flight, after=None):
+def _effective_git_home() -> str:
+    from hermes_cli.config import get_hermes_home
+    home = get_hermes_home()
+    try:
+        return str(home.resolve())
+    except OSError:
+        return str(home)
+
+
+def _git_status_cache_key(root: str) -> tuple:
+    return (root, _effective_git_home(), id(_web_git.repo_status))
+
+
+def invalidate_git_status_cache(path: Optional[str] = None, *, all_roots: bool = False) -> None:
+    """Invalidate cached display git status for *path* (or all paths in this home)."""
+    home = _effective_git_home()
+    target_root: Optional[str] = None
+    if path is not None and not all_roots:
+        try:
+            target_root = _git_path(path)
+        except Exception:
+            target_root = path
+    with _git_status_cache_lock:
+        for key in list(_git_status_cache):
+            if key[1] == home and (all_roots or target_root is None or key[0] == target_root):
+                _git_status_cache.pop(key, None)
+        if all_roots or target_root is None:
+            _git_status_home_epoch[home] = _git_status_home_epoch.get(home, 0) + 1
+        for key in set(list(_git_status_epoch) + ([(target_root, home, id(_web_git.repo_status))] if target_root else [])):
+            if key[1] == home and (all_roots or target_root is None or key[0] == target_root):
+                _git_status_epoch[key] = _git_status_epoch.get(key, 0) + 1
+
+
+async def _git_status_probe(path, key, flight, cache_key, after=None):
     me = asyncio.current_task()
     try:
         if after is not None:
@@ -68,12 +108,27 @@ async def _git_status_probe(path, key, flight, after=None):
         # The executor can be busy. Requests arriving while this job is still
         # queued may share it. Mark the boundary in the worker before any read.
         started = flight["started"] = threading.Event()
+        with _git_status_cache_lock:
+            epoch_at_start = (_git_status_home_epoch.get(cache_key[1], 0), _git_status_epoch.get(cache_key, 0))
 
         def read():
             started.set()
             return _web_git.repo_status(path)
 
-        return await _git_op(read)
+        payload = await _git_op(read)
+        if _GIT_STATUS_CACHE_TTL_S > 0:
+            with _git_status_cache_lock:
+                cur_epoch = (_git_status_home_epoch.get(cache_key[1], 0), _git_status_epoch.get(cache_key, 0))
+                if cur_epoch == epoch_at_start:
+                    _git_status_cache[cache_key] = (
+                        time.monotonic(),
+                        epoch_at_start,
+                        copy.deepcopy(payload),
+                    )
+                    _git_status_cache.move_to_end(cache_key)
+                    while len(_git_status_cache) > _GIT_STATUS_CACHE_MAX:
+                        _git_status_cache.popitem(last=False)
+        return payload
     finally:
         if flight["queued"] is me:
             flight["queued"] = None
@@ -82,8 +137,8 @@ async def _git_status_probe(path, key, flight, after=None):
                 del _git_status_flights[key]
 
 
-def _git_status_task(path, key, flight, after=None):
-    task = asyncio.create_task(_git_status_probe(path, key, flight, after))
+def _git_status_task(path, key, flight, cache_key, after=None):
+    task = asyncio.create_task(_git_status_probe(path, key, flight, cache_key, after))
     # The last shielded waiter can leave before a failing probe finishes.
     task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
     return task
@@ -91,20 +146,30 @@ def _git_status_task(path, key, flight, after=None):
 
 @router.get("/api/git/status")
 async def git_status_route(path: str):
-    # Check every caller before joining; filesystem mutations are not cacheable by git stamps.
     root = _git_path(path)  # _fs_path already resolves each caller's path.
+    cache_key = _git_status_cache_key(root)
+    if _GIT_STATUS_CACHE_TTL_S > 0:
+        now = time.monotonic()
+        with _git_status_cache_lock:
+            cached = _git_status_cache.get(cache_key)
+            current_epoch = (_git_status_home_epoch.get(cache_key[1], 0), _git_status_epoch.get(cache_key, 0))
+            if cached is not None and cached[1] == current_epoch and (now - cached[0]) < _GIT_STATUS_CACHE_TTL_S:
+                _git_status_cache.move_to_end(cache_key)
+                return copy.deepcopy(cached[2])
+            if cached is not None and (cached[1] != current_epoch or (now - cached[0]) >= _GIT_STATUS_CACHE_TTL_S):
+                _git_status_cache.pop(cache_key, None)
     key = (asyncio.get_running_loop(), root)
     flight = _git_status_flights.get(key)
     if flight is None:
         flight = _git_status_flights[key] = {"running": None, "queued": None, "started": None}
-        task = flight["running"] = _git_status_task(root, key, flight)
+        task = flight["running"] = _git_status_task(root, key, flight, cache_key)
     elif flight["started"] is None or not flight["started"].is_set():
         task = flight["running"]
     else:
         # The running probe may have read before this caller's change: share the next one.
         task = flight["queued"]
         if task is None:
-            task = flight["queued"] = _git_status_task(root, key, flight, after=flight["running"])
+            task = flight["queued"] = _git_status_task(root, key, flight, cache_key, after=flight["running"])
     return copy.deepcopy(await asyncio.shield(task))
 
 
@@ -285,51 +350,86 @@ async def git_pr_list_route(body: GitPrListBody):
 
 @router.post("/api/git/review/stage")
 async def git_stage_route(body: GitFileBody):
-    return await _git_op(_web_git.review_stage, _git_path(body.path), body.file)
+    root = _git_path(body.path)
+    try:
+        return await _git_op(_web_git.review_stage, root, body.file)
+    finally:
+        invalidate_git_status_cache(root)
 
 
 @router.post("/api/git/review/unstage")
 async def git_unstage_route(body: GitFileBody):
-    return await _git_op(_web_git.review_unstage, _git_path(body.path), body.file)
+    root = _git_path(body.path)
+    try:
+        return await _git_op(_web_git.review_unstage, root, body.file)
+    finally:
+        invalidate_git_status_cache(root)
 
 
 @router.post("/api/git/review/revert")
 async def git_revert_route(body: GitFileBody):
-    return await _git_op(_web_git.review_revert, _git_path(body.path), body.file)
+    root = _git_path(body.path)
+    try:
+        return await _git_op(_web_git.review_revert, root, body.file)
+    finally:
+        invalidate_git_status_cache(root)
 
 
 @router.post("/api/git/review/commit")
 async def git_commit_route(body: GitCommitBody):
-    return await _git_op(_web_git.review_commit, _git_path(body.path), body.message, body.push)
+    root = _git_path(body.path)
+    try:
+        return await _git_op(_web_git.review_commit, root, body.message, body.push)
+    finally:
+        invalidate_git_status_cache(root)
 
 
 @router.post("/api/git/review/push")
 async def git_push_route(body: GitPathBody):
-    return await _git_op(_web_git.review_push, _git_path(body.path))
+    root = _git_path(body.path)
+    try:
+        return await _git_op(_web_git.review_push, root)
+    finally:
+        invalidate_git_status_cache(root)
 
 
 @router.post("/api/git/review/create-pr")
 async def git_create_pr_route(body: GitPathBody):
-    return await _git_op(_web_git.review_create_pr, _git_path(body.path))
+    root = _git_path(body.path)
+    try:
+        return await _git_op(_web_git.review_create_pr, root)
+    finally:
+        invalidate_git_status_cache(root)
 
 
 @router.post("/api/git/worktree/add")
 async def git_worktree_add_route(body: GitWorktreeAddBody):
+    root = _git_path(body.path)
     options = {
         key: value
         for key, value in body.model_dump(include={"name", "branch", "base", "existingBranch"}).items()
         if value
     }
-    return await _git_op(_web_git.worktree_add, _git_path(body.path), options)
+    try:
+        return await _git_op(_web_git.worktree_add, root, options)
+    finally:
+        invalidate_git_status_cache(all_roots=True)
 
 
 @router.post("/api/git/worktree/remove")
 async def git_worktree_remove_route(body: GitWorktreeRemoveBody):
-    return await _git_op(
-        _web_git.worktree_remove, _git_path(body.path), _git_path(body.worktreePath), body.force
-    )
+    root = _git_path(body.path)
+    wt_root = _git_path(body.worktreePath)
+    try:
+        return await _git_op(_web_git.worktree_remove, root, wt_root, body.force)
+    finally:
+        invalidate_git_status_cache(all_roots=True)
 
 
 @router.post("/api/git/branch/switch")
 async def git_branch_switch_route(body: GitBranchSwitchBody):
-    return await _git_op(_web_git.branch_switch, _git_path(body.path), body.branch)
+    root = _git_path(body.path)
+    try:
+        return await _git_op(_web_git.branch_switch, root, body.branch)
+    finally:
+        invalidate_git_status_cache(root)

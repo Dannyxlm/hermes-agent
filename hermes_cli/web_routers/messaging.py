@@ -156,9 +156,15 @@ def _require_platform(platform_id: str) -> dict[str, Any]:
     return entry
 
 
+_CONFIG_UNSET = object()
+
+
 def _platform_enablement(
     platform_id: str, entry: dict[str, Any], env_on_disk: dict[str, str], scoped: bool,
     source_keys: Collection[str] = (),
+    *,
+    gateway_config: Any = _CONFIG_UNSET,
+    profile_config: Any = _CONFIG_UNSET,
 ) -> tuple[bool, bool, dict | None]:
     """(enabled, configured, home_channel). Profile-scoped: the profile's config.yaml, .env and
     enabled secret sources only, never ``load_gateway_config()`` (see ``builtin_platform_status``)."""
@@ -167,7 +173,9 @@ def _platform_enablement(
         # ``source_keys``: names the profile's enabled secret sources resolved (1Password, Bitwarden, a plugin).
         configured = bool(required) and all(env_on_disk.get(key) or key in source_keys for key in required)
         try:
-            config = load_config()
+            config = load_config() if profile_config is _CONFIG_UNSET else profile_config
+            if config is None:
+                raise RuntimeError("profile config unavailable")
             plat_cfg = (config.get("platforms") or {}).get(platform_id)
             plat_cfg = plat_cfg if isinstance(plat_cfg, dict) else {}
             hc = plat_cfg.get("home_channel")
@@ -186,7 +194,10 @@ def _platform_enablement(
     try:
         from gateway.config import Platform, load_gateway_config
 
-        gateway_config = load_gateway_config()
+        gw_cfg = load_gateway_config() if gateway_config is _CONFIG_UNSET else gateway_config
+        if gw_cfg is None:
+            raise RuntimeError("gateway config unavailable")
+        gateway_config = gw_cfg
         platform = Platform(platform_id)
         platform_config = gateway_config.platforms.get(platform)
         enabled = bool(platform_config and platform_config.enabled)
@@ -198,7 +209,11 @@ def _platform_enablement(
     return enabled, configured, home_channel
 
 
-def _relay_disabled_platform_ids(scoped: bool) -> frozenset[str]:
+def _relay_disabled_platform_ids(
+    scoped: bool,
+    *,
+    gateway_config: Any = _CONFIG_UNSET,
+) -> frozenset[str]:
     """Platforms the GATEWAY_RELAY_URL relay-exclusive rule switches off at gateway load
     (#141175), read from the same load_gateway_config() the unscoped enablement arm uses, so the
     page can say "Team Gateway" instead of a bare "Disabled" that reverts every restart.
@@ -206,9 +221,12 @@ def _relay_disabled_platform_ids(scoped: bool) -> frozenset[str]:
     if scoped:
         return frozenset()
     try:
-        from gateway.config import load_gateway_config
-
-        platforms = load_gateway_config().platforms
+        if gateway_config is _CONFIG_UNSET:
+            from gateway.config import load_gateway_config
+            gateway_config = load_gateway_config()
+        if gateway_config is None:
+            return frozenset()
+        platforms = gateway_config.platforms
         return frozenset(p.value for p, cfg in platforms.items() if cfg.disabled_by_relay)
     except Exception:  # health: allow BLE001 -- advisory label; an unreadable config keeps the plain state
         _log.debug("relay-disabled platform lookup failed", exc_info=True)
@@ -219,6 +237,9 @@ def _messaging_platform_payload(
     entry: dict[str, Any], env_on_disk: dict[str, str], runtime: dict | None,
     scoped: bool = False, profile_home: Optional[Path] = None, source_keys: Collection[str] = (),
     relay_disabled: frozenset[str] = frozenset(), relay_view: tuple[frozenset[str], bool] = (frozenset(), False),
+    *,
+    gateway_config: Any = _CONFIG_UNSET,
+    profile_config: Any = _CONFIG_UNSET,
 ) -> dict[str, Any]:
     platform_id = entry["id"]
     rt = runtime if isinstance(runtime, dict) else {}
@@ -258,7 +279,10 @@ def _messaging_platform_payload(
             "value": value if info["is_list"] else None, **info,
         })
 
-    enabled, configured, home_channel = _platform_enablement(platform_id, entry, env_on_disk, scoped, source_keys)
+    enabled, configured, home_channel = _platform_enablement(
+        platform_id, entry, env_on_disk, scoped, source_keys,
+        gateway_config=gateway_config, profile_config=profile_config,
+    )
     if gateway_running and runtime_platform.get("mirrored_from") and platform_id in _LISTENER_MIRRORS:
         # Served secondary: the default's shared listener already answers this platform at
         # /p/<profile>/... (enabling it locally 409s), so the secondary's own empty config
@@ -328,11 +352,27 @@ def _platform_payloads(scoped_dir: Optional[Path], entries) -> list[dict[str, An
     scoped = scoped_dir is not None
     source_values = get_secret_source_values(scoped_dir) if scoped else {}
     source_keys = frozenset(key for key, value in source_values.items() if str(value).strip())
-    relay_disabled = _relay_disabled_platform_ids(scoped)
+    gateway_config: Any = _CONFIG_UNSET
+    profile_config: Any = _CONFIG_UNSET
+    if scoped:
+        try:
+            profile_config = load_config()
+        except Exception:  # health: allow BLE001 -- per-platform error handling keeps page intact
+            _log.debug("Profile-scoped config load failed for messaging platforms", exc_info=True)
+            profile_config = None
+    else:
+        try:
+            from gateway.config import load_gateway_config
+            gateway_config = load_gateway_config()
+        except Exception:  # health: allow BLE001 -- fallback env check handles unreadable config
+            _log.debug("Unscoped gateway config load failed for messaging platforms", exc_info=True)
+            gateway_config = None
+    relay_disabled = _relay_disabled_platform_ids(scoped, gateway_config=gateway_config)
     relay_view = _relay_channel_view(own_home)
     return [_messaging_platform_payload(entry, env_on_disk, runtime, scoped=scoped, profile_home=scoped_dir,
                                         source_keys=source_keys, relay_disabled=relay_disabled,
-                                        relay_view=relay_view)
+                                        relay_view=relay_view,
+                                        gateway_config=gateway_config, profile_config=profile_config)
             for entry in entries]
 
 

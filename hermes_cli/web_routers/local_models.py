@@ -14,6 +14,7 @@ import contextlib
 import json
 import logging
 import os
+import sys
 import re
 import shutil
 import threading
@@ -37,6 +38,7 @@ from hermes_cli.local_runtime import (
     load_progress, presets, supervisor,
 )
 from agent.memory_provider import spawn_context_thread
+from hermes_constants import get_hermes_home
 from pm.downloader import Download, DownloadPaused, Source
 
 from hermes_cli.local_runtime.endpoint import _state_endpoint, child_query
@@ -594,9 +596,99 @@ def _nvidia_smi_facts() -> dict:
     )
 
 
-@router.get("/api/local-models/hardware")
-def local_models_hardware():
-    """The budget as plain facts, polled by the pane and statusbar. Sync def: shells out to nvidia-smi — threadpool."""
+_HARDWARE_STATIC_LOCK = threading.Lock()
+_hardware_static_verdict: tuple[tuple, dict[str, Any]] | None = None
+_ORIG_HW_PROBE_BUDGET = hardware.probe_budget
+_ORIG_HW_RAM_BYTES = hardware._ram_bytes
+
+
+def invalidate_local_hardware_cache() -> None:
+    """Clear cached static GPU/accelerator verdict on engine install/toggle changes."""
+    global _hardware_static_verdict
+    with _HARDWARE_STATIC_LOCK:
+        _hardware_static_verdict = None
+
+
+def _build_hardware_payload() -> dict[str, Any]:
+    global _hardware_static_verdict
+    unpatched = (
+        hardware.probe_budget is _ORIG_HW_PROBE_BUDGET
+        and hardware._ram_bytes is _ORIG_HW_RAM_BYTES
+    )
+    if unpatched:
+        cfg_key = (
+            id(hardware._configured_engine),
+            id(hardware._accelerator_device),
+            id(hardware._nvidia_vram),
+            id(hardware._unified_pool_bytes),
+            id(hardware._model_engine_backend),
+            id(hardware._windows_igpu_bytes),
+            id(hardware._windows_memory_status),
+            id(hardware._stdout),
+            id(hardware._cached_nvidia_gpu_query),
+            id(hardware._linux_meminfo_text),
+            str(get_hermes_home()),
+            sys.platform,
+            getattr(getattr(hardware, "_ctypes", None), "windll", None) is not None,
+        )
+        with _HARDWARE_STATIC_LOCK:
+            cached = _hardware_static_verdict
+        if cached is not None and cached[0] == cfg_key:
+            verdict = cached[1]
+            kind = verdict["kind"]
+            if kind == "uma_ram":
+                ram_total, ram_avail = hardware._ram_bytes()
+                pool = min(ram_total, verdict["pool_cap"]) if verdict["pool_cap"] is not None else ram_total
+                usable = max(0, int(min(pool, ram_avail) * (1 - hardware._UMA_HEADROOM_FRACTION)))
+                out = {
+                    "uma": True,
+                    "vram_total_bytes": pool,
+                    "vram_usable_bytes": usable,
+                    "ram_total_bytes": ram_total,
+                    "ram_available_bytes": ram_avail,
+                    "vram_label": _human_gb(pool),
+                    "gpu_name": None,
+                    "gpu_util_percent": None,
+                    "vram_used_bytes": None,
+                }
+                out.update(_quiet(_nvidia_smi_facts, {}))
+                return out
+            if kind == "nvidia_discrete":
+                vram = hardware._nvidia_vram()
+                if vram is not None:
+                    ram_total, ram_avail = hardware._ram_bytes()
+                    total = vram[0]
+                    margin = max(hardware._MARGIN_FLOOR, int(total * hardware._MARGIN_FRACTION))
+                    usable = max(0, vram[1] - margin)
+                    out = {
+                        "uma": False,
+                        "vram_total_bytes": total,
+                        "vram_usable_bytes": usable,
+                        "ram_total_bytes": ram_total,
+                        "ram_available_bytes": ram_avail,
+                        "vram_label": _human_gb(total),
+                        "gpu_name": None,
+                        "gpu_util_percent": None,
+                        "vram_used_bytes": None,
+                    }
+                    out.update(_quiet(_nvidia_smi_facts, {}))
+                    return out
+            if kind == "discrete_static":
+                ram_total, ram_avail = hardware._ram_bytes()
+                out = {
+                    "uma": False,
+                    "vram_total_bytes": verdict["total"],
+                    "vram_usable_bytes": verdict["usable"],
+                    "ram_total_bytes": ram_total,
+                    "ram_available_bytes": ram_avail,
+                    "vram_label": _human_gb(verdict["total"]),
+                    "gpu_name": None,
+                    "gpu_util_percent": None,
+                    "vram_used_bytes": None,
+                }
+                out.update(_quiet(_nvidia_smi_facts, {}))
+                return out
+
     budget = hardware.probe_budget()
     ram_total, ram_avail = hardware._ram_bytes()
     out = {
@@ -605,7 +697,30 @@ def local_models_hardware():
         "gpu_name": None, "gpu_util_percent": None, "vram_used_bytes": None,
     }
     out.update(_quiet(_nvidia_smi_facts, {}))
+
+    if unpatched:
+        if budget.uma and not budget.gpu_name and hardware._nvidia_vram() is None and budget.total_device_bytes > 0:
+            pool_cap = budget.total_device_bytes if budget.total_device_bytes < ram_total else None
+            verdict_info = {"kind": "uma_ram", "pool_cap": pool_cap}
+        elif not budget.uma and (budget.gpu_pci_id is not None or hardware._nvidia_vram() is not None):
+            verdict_info = {"kind": "nvidia_discrete"}
+        elif not budget.uma:
+            verdict_info = {
+                "kind": "discrete_static",
+                "total": budget.total_device_bytes,
+                "usable": budget.usable_vram_bytes,
+            }
+        else:
+            verdict_info = {"kind": "other"}
+        with _HARDWARE_STATIC_LOCK:
+            _hardware_static_verdict = (cfg_key, verdict_info)
     return out
+
+
+@router.get("/api/local-models/hardware")
+def local_models_hardware():
+    """The budget as plain facts, polled by the pane and statusbar. Sync def: shells out to nvidia-smi — threadpool."""
+    return _build_hardware_payload()
 
 
 # ── catalog: priced for THIS machine before download ─────────
@@ -743,6 +858,7 @@ def local_models_runtime_install(body: RuntimeInstallBody, profile: Optional[str
                       if stale else "Restarting the local server")
                 bootstrap.refresh_local_runtime()
                 owed["restart"] = False
+        invalidate_local_hardware_cache()
         _finish(job, f"llama.cpp {tag} ready ({backend})")
 
     _spawn_job(job, "lr-runtime-install", run, fail_msg="runtime install failed: %s", resumable=True)
@@ -935,6 +1051,7 @@ async def local_models_server(body: ServerActionBody):
         raise HTTPException(status_code=400, detail="action must be 'stop' or 'start'")
     try:
         await asyncio.to_thread(_SERVER_ACTIONS[action])
+        invalidate_local_hardware_cache()
     except HTTPException:
         raise
     except Exception as exc:

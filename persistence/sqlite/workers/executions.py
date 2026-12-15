@@ -250,6 +250,8 @@ class SQLiteWorkerExecutionRepository:
                                      sequence))
 
     def end_session(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int, end_reason: str) -> None:
+        from persistence.sqlite.conversation._store.sessions import _cancel_and_drain_coalesced_activity
+        _cancel_and_drain_coalesced_activity(self._store.holder(), str(session_id))
         self._value('session.end', {'end_reason': end_reason}, epoch, execution_id, session_id, generation, sequence)
 
     def session_lifecycle(self, *, epoch: AuthorityEpoch, execution_id: WorkerExecutionId, session_id: SessionId, generation: ExecutionGeneration, sequence: int) -> SessionLifecycleStatus:

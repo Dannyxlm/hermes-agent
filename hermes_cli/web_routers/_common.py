@@ -81,6 +81,9 @@ async def scoped_to_thread(profile: Optional[str], fn: Callable[[], Any]) -> Any
     return await on_profile_pool(_run)
 
 
+_CONFIG_READ_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="config-read")
+
+
 async def config_scoped_to_thread(profile: Optional[str], fn: Callable[[], Any]) -> Any:
     """Run ``fn()`` inside ``_config_profile_scope(profile)`` on a worker thread —
     home + secret scope without the process-wide lock ``_profile_scope`` takes."""
@@ -90,6 +93,18 @@ async def config_scoped_to_thread(profile: Optional[str], fn: Callable[[], Any])
             return fn()
 
     return await asyncio.to_thread(_run)
+
+
+async def config_read_scoped_to_thread(profile: Optional[str], fn: Callable[[], Any]) -> Any:
+    """Run pure config reads inside ``_config_profile_scope(profile)`` on a dedicated small
+    read pool so neither ``_SKILLS_PROFILE_LOCK`` nor the default executor blocks GET /api/config."""
+
+    def _run():
+        with _config_profile_scope(profile):
+            return fn()
+
+    return await asyncio.get_running_loop().run_in_executor(
+        _CONFIG_READ_POOL, contextvars.copy_context().run, _run)
 
 
 def destructive_profile(profile: Optional[str], route: str) -> Optional[str]:

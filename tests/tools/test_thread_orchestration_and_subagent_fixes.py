@@ -59,13 +59,18 @@ def test_skills_cache_isolates_profiles_and_kanban_and_invalidates_on_write(tmp_
                 a3 = skills_tool.find_all_skills()
                 assert scan_calls == before_return  # still cached after visiting profile_b
 
-                # Adding a new SKILL.md invalidates immediately via directory signature
+                # Adding a new SKILL.md stays throttled inside the 5s revalidation floor,
+                # skipping redundant depth-6 walks, while force_refresh=True sees it immediately.
                 new_dir = home_a / "skills" / "ops" / "gamma-skill"
                 new_dir.mkdir(parents=True)
                 (new_dir / "SKILL.md").write_text(
                     "---\nname: gamma-skill\ndescription: fresh\n---\nbody\n", encoding="utf-8"
                 )
-                a4 = skills_tool.find_all_skills()
+                before_throttle = scan_calls
+                a_throttled = skills_tool.find_all_skills()
+                assert scan_calls == before_throttle
+                assert [s["name"] for s in a_throttled] == [s["name"] for s in a3]
+                a4 = skills_tool.find_all_skills(force_refresh=True)
                 assert any(s["name"] == "gamma-skill" for s in a4)
             finally:
                 reset_hermes_home_override(tok_a)
@@ -336,3 +341,34 @@ def test_thread_wake_deliver_scans_threads_of_once(tmp_path, monkeypatch):
 
     assert thread_wake.deliver(home, "default", "lead-1") is True
     assert calls == 1
+
+
+
+def test_skills_cache_retains_more_than_64_roots_up_to_512(tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from tools import skills_tool
+
+    skills_tool.clear_skills_cache()
+    try:
+        homes = []
+        for idx in range(80):
+            home = tmp_path / f"prof-{idx}"
+            sdir = home / "skills" / "ops" / f"skill-{idx}"
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text(
+                f"---\nname: skill-{idx}\ndescription: d\n---\nb\n", encoding="utf-8"
+            )
+            homes.append(home)
+
+        for home in homes:
+            tok = set_hermes_home_override(str(home))
+            try:
+                assert any(s["name"].startswith("skill-") for s in skills_tool.find_all_skills())
+            finally:
+                reset_hermes_home_override(tok)
+
+        root_keys = [k for k in skills_tool._SKILLS_CACHE if isinstance(k, tuple) and k and k[0] == "_root"]
+        assert len(root_keys) >= 80
+        skills_tool._SKILLS_CACHE.pop(("foo",), None)
+    finally:
+        skills_tool.clear_skills_cache()

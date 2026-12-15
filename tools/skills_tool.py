@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 # edits, which no directory signature can see.
 _SKILLS_CACHE: dict = {}
 _SKILLS_CACHE_TTL_SECONDS = 30.0
+_SKILLS_REVALIDATE_MIN_S = 5.0
 # Deepest directory the signature descends to below a root (a skill sits at <cat>/<sub>/<skill>/).
 _SIGNATURE_MAX_DEPTH = 6
 
@@ -327,11 +328,14 @@ def skill_search_dirs() -> tuple[list[tuple[int, Path]], Path]:
     return roots, active_skills_dir
 
 
-def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False) -> list[dict[str, Any]]:
+def _skill_catalog(
+    *, skip_disabled: bool = False, include_hidden: bool = False, force_refresh: bool = False,
+) -> list[dict[str, Any]]:
     """Every scanned skill resolved by ``agent.skill_utils.resolve_skill_catalog`` (status /
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
     Resolution runs over ALL files first — skill_view ignores platform/disabled gates when
     collecting candidates, so it asks for hidden rows too."""
+    from agent import skill_utils as _skill_utils
     from agent.skill_utils import (
         TIER_PROJECT, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
     from tools.kanban_toolset_context import kanban_toolset_requested
@@ -345,10 +349,22 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
         str(active_skills_dir.resolve()),
         kanban_toolset_requested(),
     )
-    signature = _skills_scan_signature([d for _t, d in roots], disabled)
+    platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
+    fast_meta = (tuple((tier, str(scan_dir)) for tier, scan_dir in roots), frozenset(disabled), platform)
     now = time.monotonic()
     cached = _SKILLS_CACHE.get(cache_key)
-    if cached is not None and cached[0] == signature and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS:
+    if (
+        not force_refresh
+        and cached is not None
+        and len(cached) >= 4
+        and cached[3] == fast_meta
+        and (now - cached[1]) < min(_SKILLS_REVALIDATE_MIN_S, _SKILLS_CACHE_TTL_SECONDS)
+    ):
+        return [dict(s) for s in cached[2]]
+    signature = _skills_scan_signature([d for _t, d in roots], disabled)
+    if not force_refresh and cached is not None and cached[0] == signature and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS:
+        # Refresh the revalidation timestamp so unchanged roots skip the depth-6 walk again.
+        _SKILLS_CACHE[cache_key] = (signature, now, cached[2], fast_meta)
         # Shallow copies: callers mutate the returned dicts (web_server annotates
         # s["enabled"]/s["usage"]); handing out cached objects would poison the cache.
         return [dict(s) for s in cached[2]]
@@ -390,7 +406,7 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                 _SKILLS_CACHE.pop(root_key, None)
                 _SKILLS_CACHE[root_key] = (root_sig, now, rows)
                 root_keys = [k for k in list(_SKILLS_CACHE) if isinstance(k, tuple) and k and k[0] == "_root"]
-                for stale_key in root_keys[:-64]:
+                for stale_key in root_keys[:-512]:
                     _SKILLS_CACHE.pop(stale_key, None)
         for skill_md, frontmatter, name, description in rows:
             scanned.append({
@@ -404,16 +420,16 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
               if (s.pop("visible") or include_hidden) and not is_disabled_entry(s, disabled)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
-    _SKILLS_CACHE[cache_key] = (signature, now, skills)
+    _SKILLS_CACHE[cache_key] = (signature, now, skills, fast_meta)
     return [dict(s) for s in skills]
 
 
-def find_all_skills(*, skip_disabled: bool = False) -> list[dict[str, Any]]:
+def find_all_skills(*, skip_disabled: bool = False, force_refresh: bool = False) -> list[dict[str, Any]]:
     """Loadable skills (name, description, category): ``name`` is what skill_view() accepts —
     the declared name, or the exact relative path for a same-tier duplicate. Shadowed and
     unloadable copies are left out. ``skip_disabled=True`` ignores disabled state (config UI)."""
     return [{"name": s["load_name"], "description": s["description"], "category": s["category"]}
-            for s in _skill_catalog(skip_disabled=skip_disabled) if s["load_name"]]
+            for s in _skill_catalog(skip_disabled=skip_disabled, force_refresh=force_refresh) if s["load_name"]]
 
 
 def sort_skills(skills: list[dict[str, Any]]) -> list[dict[str, Any]]:

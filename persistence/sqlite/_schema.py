@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -1913,16 +1914,25 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
         conn = holder._conn
         if conn is None or holder._quarantine_reason() is not None:
             return 0
-        for tbl in _present_fts_tables(holder):
-            if not holder._fts_usermerge_floor_applied:
-                conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")
-            for _ in range(max_commands):
-                before = conn.total_changes
-                conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('merge', ?)", (max_pages,))
-                executed += 1
-                if conn.total_changes - before < 2:
-                    break
-        holder._fts_usermerge_floor_applied = True
+        prev_owner = getattr(holder, "_writer_owner", None)
+        holder._writer_owner = (
+            threading.current_thread().name,
+            (_merge_fts_incrementally.__code__, None),
+            time.monotonic(),
+        )
+        try:
+            for tbl in _present_fts_tables(holder):
+                if not holder._fts_usermerge_floor_applied:
+                    conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")
+                for _ in range(max_commands):
+                    before = conn.total_changes
+                    conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('merge', ?)", (max_pages,))
+                    executed += 1
+                    if conn.total_changes - before < 2:
+                        break
+            holder._fts_usermerge_floor_applied = True
+        finally:
+            holder._writer_owner = prev_owner
     return executed
 
 

@@ -96,6 +96,8 @@ def test_status_unusual_refs_agree_with_the_hosts_exact_git_lookup(repo, ref):
 def test_route_reads_mutations_immediately_after_completed_flight(repo, monkeypatch, linked_worktree):
     import asyncio
     from hermes_cli.web_routers import git as router
+    monkeypatch.setattr(router, '_GIT_STATUS_CACHE_TTL_S', 0.0)
+    router.invalidate_git_status_cache(all_roots=True)
     if linked_worktree:
         target = repo.parent / 'linked'
         _git(repo, 'worktree', 'add', '-b', 'linked-status', str(target))

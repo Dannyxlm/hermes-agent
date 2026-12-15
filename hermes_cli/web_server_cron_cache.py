@@ -49,12 +49,22 @@ def execution_snapshot(ids):
         saved = _ledgers.get(key)
         raw = saved[1] if saved is not None and saved[0] == before else None
     if raw is None:
-        latest = executions.latest_executions(clean)
+        import sqlite3
         marks = ",".join("?" for _ in clean)
-        with executions._transaction() as conn:
-            rows = [dict(row) for row in conn.execute(
-                f"SELECT * FROM executions WHERE job_id IN ({marks}) AND status IN ('claimed','running') "
-                "ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC", clean).fetchall()]
+        with executions._readonly_connection() as conn:
+            if conn is None:
+                latest, rows = {}, []
+            else:
+                latest = executions.latest_executions(clean, conn=conn)
+                try:
+                    rows = [dict(row) for row in conn.execute(
+                        f"SELECT * FROM executions WHERE job_id IN ({marks}) AND status IN ('claimed','running') "
+                        "ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC", clean).fetchall()]
+                except sqlite3.OperationalError as exc:
+                    if "no such table" in str(exc).lower():
+                        rows = []
+                    else:
+                        raise
         after = _stamp(path), _stamp(Path(str(path) + "-wal"))
         if before == after:
             _retain(_ledgers, key, before, json.dumps((latest, rows)).encode())

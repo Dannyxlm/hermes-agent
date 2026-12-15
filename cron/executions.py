@@ -148,6 +148,37 @@ def _transaction() -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+@contextmanager
+def _readonly_connection() -> Iterator[Optional[sqlite3.Connection]]:
+    """Open ``cron/executions.db`` strictly read-only without creating files/dirs or running DDL.
+    Yields ``None`` if the database file does not exist yet."""
+    path = EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if not resolved.exists():
+        yield None
+        return
+    try:
+        conn = sqlite3.connect(
+            f"{resolved.as_uri()}?mode=ro",
+            uri=True,
+            timeout=LEDGER_BUSY_TIMEOUT_MS / 1000.0,
+            check_same_thread=False,
+        )
+    except sqlite3.OperationalError:
+        yield None
+        return
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout={int(LEDGER_BUSY_TIMEOUT_MS)}")
+        conn.execute("PRAGMA query_only=1")
+        yield conn
+    finally:
+        conn.close()
+
+
 def _fetch(conn: sqlite3.Connection, execution_id: str) -> Optional[dict[str, Any]]:
     row = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
     return dict(row) if row is not None else None
@@ -761,24 +792,36 @@ def live_executions(job_ids: list[str]) -> dict[str, dict[str, Any]]:
     return live
 
 
-def latest_executions(job_ids: list[str]) -> dict[str, dict[str, Any]]:
-    """Load latest execution for many jobs in one query."""
+def latest_executions(
+    job_ids: list[str], *, conn: Optional[sqlite3.Connection] = None,
+) -> dict[str, dict[str, Any]]:
+    """Load latest execution for many jobs in one read-only query."""
     clean = [str(job_id) for job_id in dict.fromkeys(job_ids) if job_id]
     if not clean:
         return {}
     placeholders = ",".join("?" for _ in clean)
+    sql = f"""SELECT e.* FROM executions e WHERE e.id IN (
+              SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (
+                         PARTITION BY job_id
+                         ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC
+                       ) AS rn
+                FROM executions WHERE job_id IN ({placeholders}))
+              WHERE rn=1)"""
     # One windowed sort: a per-row correlated ORDER BY julianday() cannot use the index and
     # grows quadratically with history (~90 ms at 1000 rows).
-    with _transaction() as conn:
-        rows = conn.execute(
-            f"""SELECT e.* FROM executions e WHERE e.id IN (
-                  SELECT id FROM (
-                    SELECT id, ROW_NUMBER() OVER (
-                             PARTITION BY job_id
-                             ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC
-                           ) AS rn
-                    FROM executions WHERE job_id IN ({placeholders}))
-                  WHERE rn=1)""",
-            clean,
-        ).fetchall()
-    return {row["job_id"]: dict(row) for row in rows}
+    def _run_query(ro_conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+        try:
+            rows = ro_conn.execute(sql, clean).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return {}
+            raise
+        return {row["job_id"]: dict(row) for row in rows}
+
+    if conn is not None:
+        return _run_query(conn)
+    with _readonly_connection() as ro_conn:
+        if ro_conn is None:
+            return {}
+        return _run_query(ro_conn)

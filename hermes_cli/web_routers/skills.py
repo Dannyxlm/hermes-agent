@@ -90,6 +90,11 @@ def _clear_skills_prompt_cache() -> None:
     up by the next session without a manual cache reset.
     """
     try:
+        from tools.skills_tool import clear_skills_cache
+        clear_skills_cache()
+    except Exception:
+        pass
+    try:
         from agent.prompt_builder import clear_skills_system_prompt_cache
         clear_skills_system_prompt_cache(clear_snapshot=True)
     except Exception:
@@ -450,6 +455,7 @@ async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
             else:
                 disabled.add(body.name)
             save_disabled_skills(config, disabled)
+        _clear_skills_prompt_cache()
         return {"ok": True, "name": body.name, "enabled": body.enabled}
 
     return await asyncio.to_thread(_run)

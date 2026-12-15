@@ -55,7 +55,9 @@ def client(profiles_on_disk):
 
 def _seed_session(home: Path, session_id: str, *, source: str = "desktop",
                   cwd: Path | None = None, parent_session_id: str | None = None,
-                  title: str | None = None, model_config: dict | None = None) -> None:
+                  title: str | None = None, model_config: dict | None = None,
+                  notify: bool = True) -> None:
+    from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
     from persistence_assembly import open_persistence, profile_scope
     from tests.fixtures.storage_seed import seed_messages, seed_session
 
@@ -65,13 +67,18 @@ def _seed_session(home: Path, session_id: str, *, source: str = "desktop",
             parent_session_id=parent_session_id, title=title, model_config=model_config,
         )
         seed_messages(store, session_id, {"role": "user", "content": "hi"})
+    if notify:
+        invalidate_profile_cache(home)
 
 
-def _rename_session(home: Path, session_id: str, title: str) -> None:
+def _rename_session(home: Path, session_id: str, title: str, *, notify: bool = True) -> None:
+    from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
     from persistence_assembly import open_persistence, profile_scope
 
     with open_persistence(profile_scope(home=home)) as store:
         store.sessions.set_title(session_id, title)
+    if notify:
+        invalidate_profile_cache(home)
 
 
 def _seed_project(home: Path, name: str, folder: Path) -> str:
@@ -247,6 +254,8 @@ def test_sidebar_sessions_invalidates_with_live_open_writer(
             title="branch", model_config={"_branched_from": "live-parent"},
         )
         seed_messages(store, "live-branch", {"role": "user", "content": "branch turn"})
+        from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+        invalidate_profile_cache(default_home)
 
         after_branch = client.get("/api/profiles/sessions/sidebar", params=params).json()
         assert _recent_ids(after_branch) == {"live-parent", "live-branch"}
@@ -424,14 +433,24 @@ def test_paging_keeps_owner_tip_and_pin_identity_without_a_watcher(client, profi
     assert [p["sessions"][0]["id"] for p in pages] == ["old-2", "old-1"]
     assert all(ids(p["sessions"][1:]) == {("worker", "same")} for p in pages)
 
-    _rename_session(profiles_on_disk["worker"], "same", "Updated")
+    _rename_session(profiles_on_disk["worker"], "same", "Updated", notify=False)
     with open_persistence(profile_scope(home=profiles_on_disk["worker"])) as store:
         store.sessions.set_archived("old-2", False)
+    # Without a watcher, the first request triggers background SWR convergence and subsequent reads settle.
+    wait_until(
+        lambda: ids(fetch("/sidebar?recents_limit=20")["sessions"]) == expected | {("worker", "old-2")},
+        timeout=5.0,
+        what="SWR convergence for unnotified DB rename+unarchive",
+    )
     after = fetch("/sidebar?recents_limit=20")["sessions"]
     assert ids(after) == expected | {("worker", "old-2")}
     assert {r["profile"]: r["title"] for r in after if r["id"] == "same"} == {
         "default": "default-same", "worker": "Updated"}
-    assert archived(0)["total"] == 1
+    wait_until(
+        lambda: archived(0)["total"] == 1,
+        timeout=5.0,
+        what="SWR convergence for archived count",
+    )
 
 
 def test_projects_build_with_the_exclusions_used_for_the_wire_key(client, profiles_on_disk, tmp_path, monkeypatch):
@@ -666,6 +685,8 @@ def test_group_listing_reranks_only_changed_profile_and_refills_visible_previews
     ranks.clear()
     with open_persistence(profile_scope(home=first)) as store:
         store.sessions.set_archived("latest", True)
+    from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+    invalidate_profile_cache(first)
     moved = client.get(url)
     assert ranks == [first.resolve()] * (3 if sidebar else 1)
     data = moved.json()
@@ -706,6 +727,8 @@ def test_newly_visible_sibling_preview_is_reused_until_its_store_changes(
     assert titles() == {"Middle": "hi", "Top": "hi"}
     with open_persistence(profile_scope(home=first)) as store:
         store.sessions.set_archived("top", True)
+    from hermes_cli.web_routers.profile_sessions_cache import invalidate_profile_cache
+    invalidate_profile_cache(first)
     assert titles() == {"Middle": "hi", "Hidden": "hi"}
     opened.clear()
     _rename_session(first, "middle", "Changed")

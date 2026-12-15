@@ -8,8 +8,13 @@ stripped PATH — gateway and service sessions don't inherit the interactive env
 
 from __future__ import annotations
 
+from typing import Any
+
 from contextlib import suppress
+import contextvars
 import csv
+import ctypes as _ctypes
+import threading
 import logging
 import os
 import re
@@ -143,8 +148,49 @@ def _windows_memory_status():
         return None
 
 
+_RAM_CACHE_TTL_S = 3.0
+_ram_cache_lock = threading.Lock()
+_ram_cache: tuple[tuple, float, tuple[int, int]] | None = None
+_CONFIGURED_ENGINE_MEMO: contextvars.ContextVar[list[Any] | None] = contextvars.ContextVar(
+    "hermes_hw_configured_engine_memo", default=None,
+)
+
+
+def _memoized_configured_engine():
+    slot = _CONFIGURED_ENGINE_MEMO.get()
+    if slot is None:
+        return _configured_engine()
+    key = id(_configured_engine)
+    if slot and slot[0] == key:
+        return slot[1]
+    val = _configured_engine()
+    slot[:] = [key, val]
+    return val
+
+
 def _ram_bytes() -> tuple[int, int]:
-    """(total, available) physical memory, cross-platform stdlib."""
+    """(total, available) physical memory, cross-platform stdlib (cached on a short 3s TTL)."""
+    global _ram_cache
+    cache_key = (
+        sys.platform,
+        getattr(_ctypes, "windll", None) is not None,
+        id(_linux_meminfo_text),
+        id(_windows_memory_status),
+        id(_stdout),
+    )
+    if _RAM_CACHE_TTL_S > 0:
+        with _ram_cache_lock:
+            now = time.monotonic()
+            if _ram_cache is not None and _ram_cache[0] == cache_key and (now - _ram_cache[1]) < _RAM_CACHE_TTL_S:
+                return _ram_cache[2]
+    result = _read_ram_bytes_uncached()
+    if _RAM_CACHE_TTL_S > 0:
+        with _ram_cache_lock:
+            _ram_cache = (cache_key, time.monotonic(), result)
+    return result
+
+
+def _read_ram_bytes_uncached() -> tuple[int, int]:
     stat = _windows_memory_status()
     if stat is not None:
         return stat.ullTotalPhys, stat.ullAvailPhys
@@ -334,7 +380,7 @@ def _engine_device_pool() -> tuple[int, bool | None] | None:
     fallback when the driver API is unreachable: asks the exact binary that will do the
     allocating. Carries no integrated verdict — callers must gate it."""
     with suppress(Exception):  # a probe miss must never block budgeting
-        engine = _configured_engine()
+        engine = _memoized_configured_engine()
         if engine is None:
             return None
         exe = engine.binary
@@ -378,7 +424,7 @@ def _accelerator_device(*, fresh: bool = False) -> dict | None:
     with suppress(Exception):  # a probe miss must never block budgeting
         from hermes_cli.local_runtime.devices import probe_devices
 
-        engine = _configured_engine()
+        engine = _memoized_configured_engine()
         if engine is None or engine.backend not in _GPU_ENGINE_BACKENDS:
             return None
         key, now = str(engine.binary), time.monotonic()
@@ -469,7 +515,7 @@ def _model_engine_backend() -> str | None:
     """Backend of the engine that runs the model: the serving or installed engine, else the one
     setup would install for ``local_runtime.backend``. None when the engine can't be resolved."""
     with suppress(Exception):
-        engine = _configured_engine()
+        engine = _memoized_configured_engine()
         if engine is not None:
             return engine.backend
         from hermes_cli.config import load_config_readonly
@@ -507,6 +553,14 @@ def probe_budget(*, planning: bool = False) -> HardwareBudget:
     selection — pricing against live-free while a model was loaded made every row read as too
     large. The managed server unloads/relaunches itself, so capacity is real.
     """
+    memo_token = _CONFIGURED_ENGINE_MEMO.set([])
+    try:
+        return _probe_budget_inner(planning=planning)
+    finally:
+        _CONFIGURED_ENGINE_MEMO.reset(memo_token)
+
+
+def _probe_budget_inner(*, planning: bool = False) -> HardwareBudget:
     ram_total, ram_avail = _ram_bytes()
     vram = _nvidia_vram()
 

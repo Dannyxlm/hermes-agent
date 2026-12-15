@@ -1020,10 +1020,11 @@ class SQLiteSessionRepository:
 
     def hydrate_listing(
         self, selected: Sequence[Mapping[str, JsonValue]], *, compact_rows: bool,
+        include_preview: bool = True,
     ) -> list[dict[str, JsonValue]]:
         holder = self._store.holder()
         with refusals(holder):
-            return hydrate_listing_rows(holder, selected, compact_rows)
+            return hydrate_listing_rows(holder, selected, compact_rows, include_preview=include_preview)
 
     def listing_counts(self, query: SessionCountQuery, *, exclude_threads: bool = False) -> tuple[int, int]:
         holder = self._store.holder()

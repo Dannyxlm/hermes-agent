@@ -121,7 +121,14 @@ def test_profile_sessions_cache_ignores_uncommitted_wal_churn_and_refreshes_on_c
     writer.execute("INSERT INTO sample VALUES (1)")
     writer.commit()
     assert wal.stat().st_size == spilled
-    assert json.loads(fake_sidebar().body)["recents"]["sessions"][0]["id"] == "s-4"
+    # Pure data_version commit only drifts soft_validator: serves stale immediately and converges via bg SWR.
+    assert json.loads(fake_sidebar().body)["recents"]["sessions"][0]["id"] == "s-2"
+    from tests.waiting import wait_until
+    wait_until(
+        lambda: json.loads(fake_sidebar().body)["recents"]["sessions"][0]["id"] == "s-4",
+        timeout=5.0,
+        what="SWR background refresh after WAL commit",
+    )
 
 
 def test_profile_fanout_keeps_two_readers_busy_and_preserves_order():
