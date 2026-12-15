@@ -57,9 +57,18 @@ export function translateFrom(
   return key
 }
 
+let runtimeLocaleSeq = 0
+
 export function setRuntimeI18nLocale(locale: Locale) {
+  const seq = ++runtimeLocaleSeq
   $runtimeLocale.set(locale)
-  void ensureBundledLocaleLoaded(locale)
+  void ensureBundledLocaleLoaded(locale).catch(() => {
+    // Keep English fallback strings when a lazy locale chunk fails to load;
+    // ignore stale or failed loads without raising an unhandled rejection.
+    if (seq !== runtimeLocaleSeq) {
+      return
+    }
+  })
 }
 
 /** Observe changes to the locale used by non-React plugin contributions. */

@@ -562,7 +562,7 @@ import { missingRendererAssets, presentRendererIndexes } from './renderer-bundle
 import { applyLaunchSwitches, readDesktopLaunchConfig } from './renderer-heap-flags'
 import { loadRendererLoadErrorPage } from './renderer-load-error-page'
 import { attachRendererConsoleCapture, formatRendererBoundaryReport } from './renderer-log'
-import { registerRosterIpc } from './roster-inventory'
+import { type PreloadedBackendProfiles, registerRosterIpc } from './roster-inventory'
 import { fetchRosterSourceData } from './roster-source-fetch'
 import { registerSaveDialogIpc } from './save-text-file'
 import {
@@ -14358,7 +14358,7 @@ const rosterSourceDeferred = async connection =>
 
 async function enumerateRegistryAgentSources(
   registry = readDesktopConnectionsRegistry(),
-  currentProfiles: { connectionId: string; profiles: Array<Record<string, unknown>> } | null = null
+  currentProfiles: PreloadedBackendProfiles | null = null
 ) {
   // One dead source must not wedge the whole roster: ensureRegistryBackend on
   // an unreachable remote can block up to the 45s readiness timeout, and the

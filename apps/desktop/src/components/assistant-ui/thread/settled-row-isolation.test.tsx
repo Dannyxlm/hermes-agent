@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type * as assistantUiModule from '@assistant-ui/react'
-import { AssistantRuntimeProvider, type ThreadMessage } from '@assistant-ui/react'
+import { AssistantRuntimeProvider, type ThreadMessage, useAui } from '@assistant-ui/react'
 import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -9,6 +9,8 @@ import type { ChatMessage } from '@/lib/chat-messages'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
 
 import { stubThreadEnvironment, stubThreadViewportSize } from '../test-utils'
+
+import { findUseEffectsSymbol, SettledTurnAuiProvider } from './settled-row-isolation'
 
 import { Thread } from '.'
 
@@ -125,5 +127,51 @@ describe('SettledTurnAuiProvider selector isolation', () => {
       })
       expect(getByDisplayValue('question 0')).toBeTruthy()
     }
+  })
+
+  it('finds the real assistant-ui.store.useEffects symbol on the pinned @assistant-ui/store client and masks it on settled children', () => {
+    let parentClient: assistantUiModule.AssistantClient | undefined
+    let settledClient: assistantUiModule.AssistantClient | undefined
+
+    function ChildProbe() {
+      settledClient = useAui()
+
+      return null
+    }
+
+    function ParentProbe() {
+      parentClient = useAui()
+
+      return (
+        <SettledTurnAuiProvider ids={['u0']} settled>
+          <ChildProbe />
+        </SettledTurnAuiProvider>
+      )
+    }
+
+    function SymbolHarness() {
+      const messageRepository = useRuntimeMessageRepository([msg('u0', 'user', 'hello')])
+      const runtime = useIncrementalExternalStoreRuntime<ThreadMessage>({
+        messageRepository,
+        isRunning: false,
+        onNew: async () => {}
+      })
+
+      return (
+        <AssistantRuntimeProvider runtime={runtime}>
+          <ParentProbe />
+        </AssistantRuntimeProvider>
+      )
+    }
+
+    render(<SymbolHarness />)
+
+    expect(parentClient).toBeDefined()
+    expect(settledClient).toBeDefined()
+    const sym = findUseEffectsSymbol(parentClient!)
+    expect(sym).toBeTypeOf('symbol')
+    expect(sym?.description).toBe('assistant-ui.store.useEffects')
+    expect(typeof (parentClient as unknown as Record<symbol, unknown>)[sym!]).toBe('function')
+    expect((settledClient as unknown as Record<symbol, unknown>)[sym!]).toBeUndefined()
   })
 })

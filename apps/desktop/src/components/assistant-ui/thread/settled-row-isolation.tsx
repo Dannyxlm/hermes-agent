@@ -103,7 +103,7 @@ function sameSnapshot(a: SettledSnapshot, b: SettledSnapshot, ids: readonly stri
   return true
 }
 
-function findUseEffectsSymbol(client: AssistantClient): symbol | undefined {
+export function findUseEffectsSymbol(client: AssistantClient): symbol | undefined {
   return Object.getOwnPropertySymbols(client).find(sym => sym.description === 'assistant-ui.store.useEffects')
 }
 

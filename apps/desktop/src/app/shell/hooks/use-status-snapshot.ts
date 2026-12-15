@@ -62,6 +62,9 @@ class StatusScopeCoordinator {
   private disposed = false
   private lastGatewayState: string | undefined
   private refreshPromise: Promise<void> | null = null
+  private refreshIncludesReadiness = false
+  private pendingReadiness = false
+  private pendingForce = false
   private unsubscribers: Array<() => void> = []
   private readonly scope: string
 
@@ -182,10 +185,24 @@ class StatusScopeCoordinator {
     }
 
     if (this.refreshPromise && !invalidate) {
+      // Never swallow a readiness request behind an in-flight status-only refresh
+      // (or a forced auth-recovery check behind a pre-auth readiness poll): queue
+      // one follow-up readiness pass once the in-flight refresh settles.
+      if (readiness && (!this.refreshIncludesReadiness || force)) {
+        this.pendingReadiness = true
+        this.pendingForce = this.pendingForce || force
+      }
+
       return this.refreshPromise
     }
 
     let promise: Promise<void>
+    this.refreshIncludesReadiness = readiness
+
+    if (readiness) {
+      this.pendingReadiness = false
+      this.pendingForce = false
+    }
 
     const run = async () => {
       try {
@@ -226,11 +243,28 @@ class StatusScopeCoordinator {
           this.publishState()
         }
       } finally {
+        let queuedReadinessForce: boolean | null = null
+
         if (this.refreshPromise === promise) {
           this.refreshPromise = null
+          this.refreshIncludesReadiness = false
+
+          if (this.pendingReadiness && !this.disposed && this.subscribers.size > 0) {
+            const pendingForce = this.pendingForce
+            this.pendingReadiness = false
+            this.pendingForce = false
+
+            if (pendingForce || this.isViewed()) {
+              queuedReadinessForce = pendingForce
+            }
+          }
         }
 
-        this.scheduleRefresh()
+        if (queuedReadinessForce !== null) {
+          void this.refresh({ force: queuedReadinessForce, readiness: true })
+        } else {
+          this.scheduleRefresh()
+        }
       }
     }
 
@@ -293,6 +327,10 @@ class StatusScopeCoordinator {
 
   private stop(): void {
     this.disposed = true
+    this.refreshPromise = null
+    this.refreshIncludesReadiness = false
+    this.pendingReadiness = false
+    this.pendingForce = false
     this.unsubscribers.forEach(fn => fn())
     this.unsubscribers = []
     this.clearTimer()

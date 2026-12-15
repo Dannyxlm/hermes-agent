@@ -208,7 +208,7 @@ export default defineConfig(({ command }) => ({
             // chunk, and a group would merge them back into one.
             {
               name: 'shiki',
-              test: /node_modules[\\/](shiki|@shikijs[\\/](?!langs[\\/]|themes[\\/])|react-shiki|@streamdown[\\/]code|oniguruma-to-es|oniguruma-parser|regex(-[^\\/]+)?)[\\/]/
+              test: /node_modules[\\/](shiki|@shikijs[\\/](?!langs[\\/]|themes[\\/])[^\\/]+|react-shiki|@streamdown[\\/]code|oniguruma-to-es|oniguruma-parser|regex(-[^\\/]+)?)[\\/]/
             },
             { name: 'katex', test: /node_modules[\\/]katex[\\/]/ }
           ]

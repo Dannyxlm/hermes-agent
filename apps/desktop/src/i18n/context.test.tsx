@@ -6,8 +6,9 @@ import type { HermesConfigRecord } from '@/hermes'
 import { isBundledLocaleLoaded, TRANSLATIONS } from './catalog'
 import { type I18nConfigClient, I18nProvider, useI18n } from './context'
 import { isRedesignOverlayLoaded, REDESIGN_OVERLAYS } from './redesign'
+import * as localeRegistry from './registry'
 import { registerAppLocale } from './registry'
-import { $requestedLocale } from './runtime'
+import { $requestedLocale, setRuntimeI18nLocale } from './runtime'
 import type { Locale } from './types'
 
 function LanguageProbe({ target = 'zh' }: { target?: Locale }) {
@@ -406,7 +407,6 @@ describe('I18nProvider', () => {
 
     vi.useRealTimers()
   })
-})
 
   it('dynamically loads a non-English locale and its redesign overlay on demand when not preloaded', async () => {
     const savedCatalog = TRANSLATIONS.ja
@@ -443,3 +443,136 @@ describe('I18nProvider', () => {
       REDESIGN_OVERLAYS.ja = savedOverlay
     }
   })
+
+  it('keeps the latest locale pick when two rapid async locale loads resolve out of order', async () => {
+    const savedJa = TRANSLATIONS.ja
+    const savedFr = TRANSLATIONS.fr
+    const savedJaOverlay = REDESIGN_OVERLAYS.ja
+    const savedFrOverlay = REDESIGN_OVERLAYS.fr
+    Reflect.deleteProperty(TRANSLATIONS, 'ja')
+    Reflect.deleteProperty(TRANSLATIONS, 'fr')
+    Reflect.deleteProperty(REDESIGN_OVERLAYS, 'ja')
+    Reflect.deleteProperty(REDESIGN_OVERLAYS, 'fr')
+
+    const jaDeferred = Promise.withResolvers<boolean>()
+    const frDeferred = Promise.withResolvers<boolean>()
+    const saveConfig = vi.fn().mockResolvedValue({ ok: true })
+    const configClient: I18nConfigClient = {
+      getConfig: vi.fn().mockResolvedValue({ display: { language: 'en' } }),
+      saveConfig
+    }
+
+    vi.spyOn(localeRegistry, 'ensureBundledLocaleLoaded').mockImplementation(async loc => {
+      if (loc === 'ja') {
+        await jaDeferred.promise
+        TRANSLATIONS.ja = savedJa
+        REDESIGN_OVERLAYS.ja = savedJaOverlay
+
+        return true
+      }
+
+      if (loc === 'fr') {
+        await frDeferred.promise
+        TRANSLATIONS.fr = savedFr
+        REDESIGN_OVERLAYS.fr = savedFrOverlay
+
+        return true
+      }
+
+      return false
+    })
+
+    function DualPicker() {
+      const { locale, setLocale } = useI18n()
+
+      return (
+        <div>
+          <p data-testid="locale">{locale}</p>
+          <button onClick={() => void setLocale('ja')} type="button">
+            pick-ja
+          </button>
+          <button onClick={() => void setLocale('fr')} type="button">
+            pick-fr
+          </button>
+        </div>
+      )
+    }
+
+    try {
+      render(
+        <I18nProvider configClient={configClient}>
+          <DualPicker />
+        </I18nProvider>
+      )
+
+      await waitFor(() => expect(screen.getByTestId('locale').textContent).toBe('en'))
+
+      // Rapid picks: ja starts first (slow), fr starts second (fast).
+      fireEvent.click(screen.getByRole('button', { name: 'pick-ja' }))
+      fireEvent.click(screen.getByRole('button', { name: 'pick-fr' }))
+
+      frDeferred.resolve(true)
+      await waitFor(() => expect(screen.getByTestId('locale').textContent).toBe('fr'))
+      await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1))
+
+      // Slow first pick finally settles: must NOT clobber fr or save ja.
+      jaDeferred.resolve(true)
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(screen.getByTestId('locale').textContent).toBe('fr')
+      expect(saveConfig).toHaveBeenCalledTimes(1)
+      expect(saveConfig).toHaveBeenCalledWith(expect.objectContaining({ display: { language: 'fr' } }))
+    } finally {
+      TRANSLATIONS.ja = savedJa
+      TRANSLATIONS.fr = savedFr
+      REDESIGN_OVERLAYS.ja = savedJaOverlay
+      REDESIGN_OVERLAYS.fr = savedFrOverlay
+    }
+  })
+
+  it('handles rejected lazy locale loads without unhandled rejections in provider or runtime', async () => {
+    const savedDe = TRANSLATIONS.de
+    const savedDeOverlay = REDESIGN_OVERLAYS.de
+    Reflect.deleteProperty(TRANSLATIONS, 'de')
+    Reflect.deleteProperty(REDESIGN_OVERLAYS, 'de')
+
+    vi.spyOn(localeRegistry, 'ensureBundledLocaleLoaded').mockRejectedValue(new Error('chunk failed'))
+
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+
+    try {
+      setRuntimeI18nLocale('de')
+
+      const configClient: I18nConfigClient = {
+        getConfig: vi.fn().mockResolvedValue({ display: { language: 'de' } }),
+        saveConfig: vi.fn().mockResolvedValue({ ok: true })
+      }
+
+      render(
+        <I18nProvider configClient={configClient}>
+          <LanguageProbe target="de" />
+        </I18nProvider>
+      )
+
+      await waitFor(() => expect(screen.getByTestId('loading').textContent).toBe('false'))
+      expect(screen.getByTestId('locale').textContent).toBe('de')
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      TRANSLATIONS.de = savedDe
+      REDESIGN_OVERLAYS.de = savedDeOverlay
+      setRuntimeI18nLocale('en')
+    }
+  })
+})

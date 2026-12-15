@@ -72,10 +72,30 @@ export function registerRosterIpc(
   const revisions = new WeakMap<ConnectionRegistry, number>()
   let nextRevision = 0
 
+  const normalizePreloaded = (raw: unknown): PreloadedBackendProfiles | null => {
+    if (!raw || typeof raw !== 'object') {
+      return null
+    }
+
+    const candidate = raw as { connectionId?: unknown; profiles?: unknown }
+    const connectionId = typeof candidate.connectionId === 'string' ? candidate.connectionId.trim() : ''
+
+    if (!connectionId || !Array.isArray(candidate.profiles)) {
+      return null
+    }
+
+    return {
+      connectionId,
+      profiles: candidate.profiles.filter(
+        (entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object')
+      )
+    }
+  }
+
   const read = async (currentProfiles?: PreloadedBackendProfiles | null) => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const registry = readRegistry()
-      const sources = await enumerate(registry, currentProfiles)
+      const sources = await enumerate(registry, attempt === 0 ? currentProfiles : null)
 
       if (registry === readRegistry()) {
         const revision = revisions.get(registry) ?? ++nextRevision
@@ -89,7 +109,7 @@ export function registerRosterIpc(
 
   ipc.handle('hermes:plugin-profile-routes', async (_event, names) => (await read()).routes(names))
   ipc.handle('hermes:agents:inventory', async (_event, names, currentProfiles) => {
-    const { revision, roster, routes } = await read(currentProfiles)
+    const { revision, roster, routes } = await read(normalizePreloaded(currentProfiles))
 
     return { revision, roster, routes: routes(names) }
   })

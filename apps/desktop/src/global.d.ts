@@ -44,8 +44,15 @@ export interface CurrentProfileSnapshot {
   has_avatar?: boolean
 }
 
-export type CurrentProfileList = ((connectionId: string) => CurrentProfileSnapshot[] | undefined) & {
-  connectionId?: string
+export type CurrentProfileList = (connectionId: string) => CurrentProfileSnapshot[] | undefined
+
+export interface RosterInventoryCurrentProfiles {
+  connectionId: string
+  profiles: CurrentProfileSnapshot[]
+}
+
+export interface RosterInventoryOptions {
+  currentProfiles?: RosterInventoryCurrentProfiles
 }
 
 declare global {
@@ -100,11 +107,14 @@ declare global {
       getAgentRoster?: () => Promise<DesktopAgentRoster>
       // The browser profile menu only needs the selected source's unserved names.
       getUnservedProfiles?: (connectionId: string, current: CurrentProfileList) => Promise<string[] | undefined>
-      // Resolve routes and the union roster from one poll. Only the browser uses
-      // the renderer's current list as proof of installed profiles.
+      // Resolve routes and the union roster from one poll. The browser uses
+      // `current` (same-world WeakMap proof); Electron reads the plain
+      // serializable `options.currentProfiles` object because `contextBridge`
+      // wraps functions in proxies without own properties.
       getRosterInventory?: (
         profiles: string[],
-        current: CurrentProfileList
+        current: CurrentProfileList,
+        options?: RosterInventoryOptions
       ) => Promise<{
         routes: DesktopPluginProfileRoute[]
         agents: () => Promise<DesktopAgentRoster>
@@ -679,7 +689,7 @@ declare global {
         baseBranchList: (repoPath: string) => Promise<HermesGitBaseBranch[]>
         // Compact working-tree status for the composer coding rail. Null on a
         // non-repo / remote backend (where the Electron probe can't run).
-        repoStatus: (repoPath: string) => Promise<HermesRepoStatus | null>
+        repoStatus: (repoPath: string, options?: { fresh?: boolean }) => Promise<HermesRepoStatus | null>
         // Working-tree-vs-HEAD unified diff for one file (the preview's diff
         // view). Empty string when the file is unchanged or not in a repo.
         fileDiff: (repoPath: string, filePath: string) => Promise<string>

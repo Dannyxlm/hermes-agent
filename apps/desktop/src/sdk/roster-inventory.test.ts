@@ -358,3 +358,24 @@ it('recovers from refused inventory without reusing a previous successful read a
   expect(recovered.profiles?.map(row => row.name)).toEqual(installed)
   expect(reads).toEqual(['local'])
 })
+
+it('passes explicit serializable options.currentProfiles to getRosterInventory for Electron contextBridge', async () => {
+  const getRosterInventory = vi.fn<NonNullable<Window['hermesDesktop']['getRosterInventory']>>(async () => ({
+    agents: async () => ({ agents: [], primaryConnectionId: 'local', sources: [] }),
+    routes: []
+  }))
+  window.hermesDesktop.getRosterInventory = getRosterInventory
+
+  await host.rosterInventory()
+
+  expect(getRosterInventory).toHaveBeenCalledTimes(1)
+  const [names, current, options] = getRosterInventory.mock.calls[0]!
+  expect(names).toEqual(initial)
+  expect('connectionId' in current).toBe(false)
+  expect(options).toEqual({
+    currentProfiles: {
+      connectionId: 'local',
+      profiles: initial.map(name => ({ name }))
+    }
+  })
+})

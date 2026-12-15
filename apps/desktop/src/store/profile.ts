@@ -170,13 +170,10 @@ export function profileListRead(profiles: readonly ProfileInfo[]) {
     epoch === profileListEpoch &&
     profiles === $profiles.get() &&
     (getApiRequestConnection() || LOCAL_CONNECTION_ID) === connectionId
-  const current = Object.assign(
-    (id: string) =>
-      id === connectionId && publishedList === profiles && profileListSource($connection.get()) === id && active()
-        ? publishedList
-        : undefined,
-    { connectionId }
-  )
+  const current = (id: string) =>
+    id === connectionId && publishedList === profiles && profileListSource($connection.get()) === id && active()
+      ? publishedList
+      : undefined
 
   return { connectionId, active, current }
 }

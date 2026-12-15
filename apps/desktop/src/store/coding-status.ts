@@ -263,7 +263,8 @@ function setRepoWorktreesEntry(target: string, worktrees: HermesGitWorktree[]): 
 }
 
 interface RepoStatusRefreshRequest {
-  probe: (cwd: string) => Promise<HermesRepoStatus | null>
+  fresh: boolean
+  probe: (cwd: string, options?: { fresh?: boolean }) => Promise<HermesRepoStatus | null>
   seq: number
   target: string
 }
@@ -285,6 +286,7 @@ let repoStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null
 const scheduledCwds = new Set<string>()
 let scheduledAllTargets = false
 let scheduledBypassTtl = false
+let scheduledFresh = false
 
 const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
 const needsAutomaticRefresh = (target: string) =>
@@ -323,14 +325,14 @@ async function loadWorktrees(target: string, seq: number): Promise<void> {
  * backend, or a missing probe clears that cwd's entry so its rail hides
  * rather than showing stale data.
  */
-async function runRepoStatusRefresh({ probe, seq, target }: RepoStatusRefreshRequest): Promise<void> {
+async function runRepoStatusRefresh({ fresh, probe, seq, target }: RepoStatusRefreshRequest): Promise<void> {
   // A slow preceding status can outlive both a tile and the visible tab.
   if (!explicitCwds.has(target) && !needsAutomaticRefresh(target)) {
     return
   }
 
   try {
-    const status = await probe(target)
+    const status = await (fresh ? probe(target, { fresh: true }) : probe(target))
 
     // Drop the result if a newer refresh for this cwd started while we were
     // probing — the newer probe owns the entry.
@@ -375,10 +377,10 @@ async function drainRepoStatusRefreshes(): Promise<void> {
 }
 
 export function refreshRepoStatus(cwd?: null | string): Promise<void> {
-  return enqueueRepoStatus(cwd, true)
+  return enqueueRepoStatus(cwd, true, true)
 }
 
-function enqueueRepoStatus(cwd: null | string | undefined, explicit: boolean): Promise<void> {
+function enqueueRepoStatus(cwd: null | string | undefined, explicit: boolean, fresh = explicit): Promise<void> {
   const target = normalizeCwd(cwd ?? $currentCwd.get())
   const probe = desktopGit()?.repoStatus
 
@@ -416,8 +418,10 @@ function enqueueRepoStatus(cwd: null | string | undefined, explicit: boolean): P
     explicitCwds.add(target)
   }
 
+  const mergedFresh = fresh || Boolean(pendingByCwd.get(target)?.fresh)
+
   seqByCwd.set(target, seq)
-  pendingByCwd.set(target, { probe, seq, target })
+  pendingByCwd.set(target, { fresh: mergedFresh, probe, seq, target })
   $repoStatusLoading.set(true)
 
   if (!repoStatusRefreshInFlight) {
@@ -460,7 +464,7 @@ export async function refreshAllRepoStatuses(): Promise<void> {
 // `cwd` scopes the refresh to one worktree; omit it to re-probe every
 // on-screen worktree (turn settle, window focus — the tree may have changed
 // under any of them).
-function scheduleRepoStatusRefresh(cwd?: null | string, bypassTtl = false): void {
+function scheduleRepoStatusRefresh(cwd?: null | string, bypassTtl = false, fresh = false): void {
   // A single visibility return will recompute the complete live set.
   if (isHidden()) {
     return
@@ -468,6 +472,10 @@ function scheduleRepoStatusRefresh(cwd?: null | string, bypassTtl = false): void
 
   if (bypassTtl) {
     scheduledBypassTtl = true
+  }
+
+  if (fresh) {
+    scheduledFresh = true
   }
 
   if (cwd === undefined) {
@@ -488,6 +496,7 @@ function scheduleRepoStatusRefresh(cwd?: null | string, bypassTtl = false): void
     repoStatusRefreshTimer = null
     const targets = new Set(scheduledCwds)
     const shouldBypassTtl = scheduledBypassTtl
+    const shouldFresh = scheduledFresh
 
     if (scheduledAllTargets) {
       for (const target of refreshTargets()) {
@@ -498,13 +507,14 @@ function scheduleRepoStatusRefresh(cwd?: null | string, bypassTtl = false): void
     scheduledCwds.clear()
     scheduledAllTargets = false
     scheduledBypassTtl = false
+    scheduledFresh = false
 
     for (const target of targets) {
       if (needsAutomaticRefresh(target)) {
         if (shouldBypassTtl) {
           lastProbedAtByCwd.delete(target)
         }
-        void enqueueRepoStatus(target, false)
+        void enqueueRepoStatus(target, false, shouldFresh)
       }
     }
   }, REPO_STATUS_REFRESH_DEBOUNCE_MS)
@@ -547,7 +557,7 @@ let prevBusy = $busy.get()
 
 $busy.subscribe(busy => {
   if (prevBusy && !busy) {
-    scheduleRepoStatusRefresh(undefined, true)
+    scheduleRepoStatusRefresh(undefined, true, true)
   }
 
   prevBusy = busy
@@ -583,6 +593,7 @@ export function _resetCodingStatusForTests(): void {
   scheduledCwds.clear()
   scheduledAllTargets = false
   scheduledBypassTtl = false
+  scheduledFresh = false
   lastFocusRefreshAt = -Infinity
   lastProbedAtByCwd.clear()
   pendingByCwd.clear()

@@ -78,6 +78,7 @@ export function useHostScopedQuery<T>(
  *  surface whose control starts work (Back up, the Transfer sign-in) holds it until the answer. */
 export function useHostSupport(profile?: ProfileScope): HostSupport & { pending: boolean } {
   const { data, isPending } = useHostScopedQuery('host-support', profile, getStatus, {
+    refetchOnWindowFocus: true,
     staleTime: 60_000
   })
 

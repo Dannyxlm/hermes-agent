@@ -71,10 +71,9 @@ export function createBrowserDesktopPluginsBridge({
 
   return {
     desktopPluginsRoot: async () => {
-      if (root !== null) {
-        return root
-      }
-
+      // Coalesce concurrent callers within one pass, but re-fetch on every poll pass:
+      // GET /api/desktop-plugins/root is where the server reconciles unified desktop halves.
+      // `root` stays cached between passes solely for synchronous `inside()` routing checks.
       if (rootInFlight) {
         return rootInFlight
       }

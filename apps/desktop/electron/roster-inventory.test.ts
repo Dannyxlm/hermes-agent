@@ -98,17 +98,22 @@ it.each(['enumeration', 'rich RPC'])('re-reads a registry replaced during %s', a
   expect(roster.agents).toEqual([])
 })
 
-it('forwards serializable renderer current profiles over IPC to skip re-enumerating the active backend', async () => {
+it('forwards explicit options.currentProfiles over contextBridge IPC without relying on bridged function properties', async () => {
   const { api, reads } = await desktop()
-  const current = Object.assign(
-    (id: string) =>
-      id === 'box'
-        ? [{ name: 'default', bot_title: 'Main' }, { name: 'alpha', bot_title: 'Alpha' }]
-        : undefined,
-    { connectionId: 'box' }
-  )
+  // Simulate Electron contextBridge: function args lose own properties and preload never invokes them.
+  const current = () => {
+    throw new Error('preload must read options.currentProfiles, never invoke bridged current')
+  }
 
-  const inventory = await api.getRosterInventory(['cached'], current)
+  const inventory = await api.getRosterInventory(['cached'], current, structuredClone({
+    currentProfiles: {
+      connectionId: 'box',
+      profiles: [
+        { name: 'default', bot_title: 'Main' },
+        { name: 'alpha', bot_title: 'Alpha' }
+      ]
+    }
+  }))
   const roster = await inventory.agents()
 
   // Only 'local' had to be enumerated; 'box' reused the renderer's fresh profile list.

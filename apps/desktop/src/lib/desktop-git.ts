@@ -187,7 +187,11 @@ function remoteGitVia(api: GitApi): GitBridge {
     baseBranchList: async repoPath =>
       (await gitGet<{ branches: HermesGitBaseBranch[] }>('base-branches', { path: repoPath })).branches,
 
-    repoStatus: repoPath => gitGet<HermesRepoStatus | null>('status', { path: repoPath }),
+    repoStatus: (repoPath, options) =>
+      gitGet<HermesRepoStatus | null>('status', {
+        path: repoPath,
+        ...(options?.fresh ? { fresh: '1' } : {})
+      }),
 
     fileDiff: async (repoPath, filePath) =>
       (await gitGet<{ diff: string }>('file-diff', { file: filePath, path: repoPath })).diff,
