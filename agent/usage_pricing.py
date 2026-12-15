@@ -202,14 +202,16 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
     ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-06-intro", {
         "claude-sonnet-5": ("2.00", "10.00", "0.20", "2.50"),
     }),
-    # Opus 5.5 cache hits are 0.05x input (every other Opus: 0.1x).
+    # Opus 5.5 and Sonnet 5.5 cache hits are 0.05x input (every other Opus/Sonnet: 0.1x).
     ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-09", {
         "claude-opus-5": _OPUS,
         "claude-opus-5-5": _OPUS_5_5,
+        "claude-sonnet-5-5": ("2.00", "10.00", "0.10", "2.50"),
     }),
-    # Fable 5.2 and Mythos 5.2 share rates; cache hits are 0.025x input.
+    # Fable 5.2 and Mythos 5.2 share rates; Fable 5.1 is $10/$50; cache hits are 0.025x input.
     ("anthropic", _ANTHROPIC_URL, "anthropic-pricing-2026-11", {
         ("claude-fable-5-2", "claude-mythos-5-2"): _FABLE_5_2,
+        "claude-fable-5-1": ("10.00", "50.00", "0.25", "12.50"),
     }),
     ("openai", "https://openai.com/api/pricing/", "openai-pricing-2026-03-16", {
         "gpt-4o": ("2.50", "10.00", "1.25"), "gpt-4o-mini": ("0.15", "0.60", "0.075"),
@@ -229,12 +231,10 @@ _SNAPSHOTS: tuple[tuple[str, Optional[str], str, dict], ...] = (
     ("google", "https://ai.google.dev/gemini-api/docs/pricing", "google-pricing-2026-11-12", {
         "gemini-4-hydrogen": ("1.50", "7.50", "0.075"),
     }),
-    # Gemini 4 introductory rates through 2026-11-30; from 2026-12-01 they double ($4 / $20 / $0.20).
-    ("google", "https://ai.google.dev/gemini-api/docs/pricing", "google-pricing-2026-11-10", {
-        "gemini-4-carbon": ("2.00", "10.00", "0.10"),
-    }),
-    ("google", "https://ai.google.dev/gemini-api/docs/pricing", "google-pricing-2026-10-13", {
-        "gemini-4-argon": ("2.00", "10.00", "0.10"),
+    # Gemini 4 Carbon / Argon: post-introductory rates effective 2026-12-01 ($4 / $20 / $0.20).
+    # Argon redirects to Carbon effective 2026-12-15 at Carbon rates.
+    ("google", "https://ai.google.dev/gemini-api/docs/pricing", "google-pricing-2026-12-01", {
+        ("gemini-4-carbon", "gemini-4-argon"): ("4.00", "20.00", "0.20"),
     }),
     ("google", "https://ai.google.dev/gemini-api/docs/pricing", "google-pricing-2026-09-02", {
         ("gemini-3.8-flash", "gemini-3.7-flash"): ("0.75", "3.75", "0.075"),
@@ -350,6 +350,42 @@ _OFFICIAL_DOCS_PRICING[("openai", "gpt-6.2-sol")] = _snap(
     output_cost_per_million_above=Decimal("15.00"),
     cache_read_cost_per_million_above=Decimal("0.20"),
     cache_write_cost_per_million_above=Decimal("5.00"),
+)
+
+# GPT-6.3 Astra keeps 6.2 Astra's standard rates and 272K whole-request tier.
+_OFFICIAL_DOCS_PRICING[("openai", "gpt-6.3-astra")] = _snap(
+    "8.00", "40.00", "0.40", "10.00",
+    url="https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+    version="openai-gpt-6.3-2026-12-15",
+    tier_threshold_tokens=272_000,
+    input_cost_per_million_above=Decimal("16.00"),
+    output_cost_per_million_above=Decimal("60.00"),
+    cache_read_cost_per_million_above=Decimal("0.80"),
+    cache_write_cost_per_million_above=Decimal("20.00"),
+)
+
+# GPT-6.1 Terra: $1/$5/$0.05/$1.25 standard, 2x input/cache and 1.5x output above 272K.
+_OFFICIAL_DOCS_PRICING[("openai", "gpt-6.1-terra")] = _snap(
+    "1.00", "5.00", "0.05", "1.25",
+    url="https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+    version="openai-gpt-6.1-terra-2026-12-15",
+    tier_threshold_tokens=272_000,
+    input_cost_per_million_above=Decimal("2.00"),
+    output_cost_per_million_above=Decimal("7.50"),
+    cache_read_cost_per_million_above=Decimal("0.10"),
+    cache_write_cost_per_million_above=Decimal("2.50"),
+)
+
+# Claude Haiku 5.5: 5x whole-request tier above 100K prompt tokens (1h cache writes scale via _cache_write_buckets).
+_OFFICIAL_DOCS_PRICING[("anthropic", "claude-haiku-5-5")] = _snap(
+    "0.10", "0.50", "0.01", "0.125",
+    url=_ANTHROPIC_URL,
+    version="anthropic-haiku-5.5-2026-12-15",
+    tier_threshold_tokens=100_000,
+    input_cost_per_million_above=Decimal("0.50"),
+    output_cost_per_million_above=Decimal("2.50"),
+    cache_read_cost_per_million_above=Decimal("0.05"),
+    cache_write_cost_per_million_above=Decimal("0.625"),
 )
 
 # OpenAI Ultrafast (``service_tier: "ultrafast"``): 6x Standard on every bucket (3x launch promo for
