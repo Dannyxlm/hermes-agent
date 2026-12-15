@@ -706,6 +706,7 @@ class _Runtime:
         mid-request — the common case for this feature's one cadence.
         """
         self._join_send_thread()
+        self._safe(self.subscriber.store.close)
         with contextlib.suppress(Exception):
             atexit.unregister(self.shutdown)
 

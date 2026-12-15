@@ -209,3 +209,49 @@ def test_completed_occurrence_skip_names_job_slot_and_row(tmp_path, monkeypatch,
     assert stored['id'] in skip[0]
     from cron.occurrences import scheduled_instant
     assert scheduled_instant(slot) in skip[0]
+
+
+
+def test_pre_due_jobs_skip_completed_occurrence_executions_db_lookup(tmp_path, monkeypatch):
+    """Jobs whose next_run_at is still in the future must exit before opening executions.db,
+    while due jobs still deduplicate against completed_occurrence (#pre-due DB storm)."""
+    from datetime import timedelta
+
+    from cron import executions, jobs, occurrences
+    from hermes_time import now
+
+    monkeypatch.setattr(executions, 'EXECUTIONS_FILE', tmp_path / 'executions.db')
+    checks = []
+    real_completed = occurrences.completed_occurrence
+
+    def spy_completed(job, slot):
+        checks.append((job['id'], slot))
+        return real_completed(job, slot)
+
+    monkeypatch.setattr(occurrences, 'completed_occurrence', spy_completed)
+
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        for idx in range(3):
+            jobs.create_job(prompt=f'future-{idx}', schedule='every 4h')
+        rows = jobs.load_jobs()
+        future_slot = (now() + timedelta(minutes=30)).isoformat()
+        for item in rows:
+            item['next_run_at'] = future_slot
+        jobs.save_jobs(rows)
+
+        assert jobs.get_due_jobs() == []
+        assert checks == []
+        assert not (tmp_path / 'executions.db').exists()
+
+        due_job = jobs.create_job(prompt='due-completed', schedule='every 4h')
+        due_slot = (now() - timedelta(minutes=5)).isoformat()
+        rows = jobs.load_jobs()
+        for item in rows:
+            if item['id'] == due_job['id']:
+                item['next_run_at'] = due_slot
+        jobs.save_jobs(rows)
+        completed = executions.create_execution(due_job['id'], source='builtin', scheduled_instant=due_slot)
+        executions.finish_execution(completed['id'], success=True)
+
+        assert jobs.get_due_jobs() == []
+        assert [job_id for job_id, _slot in checks] == [due_job['id']]

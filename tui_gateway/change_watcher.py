@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 import time as _time_mod
 from typing import TYPE_CHECKING
@@ -718,6 +719,10 @@ def _reset_change_notice_state() -> None:
     _change_backoff.clear()
     _resolved_paths_cache.clear()
     _watched_homes_cache = None
+    _drop_all_room_probes()
+    _room_store_sig_cache.clear()
+    with _room_subscribers_lock:
+        _room_subscribers.clear()
 
 
 def _sessions_sig():
@@ -918,6 +923,160 @@ def _room_rows_sig(target, placement, _path, _mtime) -> tuple[dict, bool]:
 
 
 _room_store_sig_cache: dict[str, tuple[object, dict | None, bool]] = {}
+_room_store_probes: dict[str, tuple[Any, tuple[int, int]]] = {}
+_room_probe_holdoff_until: dict[str, float] = {}
+_room_observation_locks: dict[str, Any] = {}
+_room_observation_lock = threading.Lock()
+# Transports that have queried hosted rooms on this process; shared by reference via bind_module.
+_room_subscribers: weakref.WeakSet = weakref.WeakSet()
+_room_subscribers_lock = threading.Lock()
+
+
+def note_room_subscriber(transport) -> None:
+    """Mark *transport* as subscribed to hosted-room updates while it remains live."""
+    if transport is None:
+        return
+    with _room_subscribers_lock:
+        _room_subscribers.add(transport)
+
+
+def _has_live_room_subscribers(live: list) -> bool:
+    if not live:
+        return False
+    with _room_subscribers_lock:
+        return any(transport in _room_subscribers for transport in live)
+
+
+def _room_probe_lock(key: str) -> threading.Lock:
+    with _room_observation_lock:
+        return _room_observation_locks.setdefault(key, threading.Lock())
+
+
+def _drop_room_store(key: str) -> None:
+    held = _room_store_probes.pop(key, None)
+    if held is not None:
+        with contextlib.suppress(Exception):
+            held[0].close()
+
+
+def _release_room_probe(key: str) -> None:
+    lock = _room_observation_locks.get(key)
+    if lock is None or not lock.acquire(timeout=0.5):
+        return
+    try:
+        _room_probe_holdoff_until[key] = time.monotonic() + _PROBE_HOLDOFF_S
+        _drop_room_store(key)
+        _room_store_sig_cache.pop(key, None)
+    finally:
+        lock.release()
+
+
+def _drop_all_room_probes() -> None:
+    for key in list(_room_store_probes):
+        lock = _room_probe_lock(key)
+        with lock:
+            _drop_room_store(key)
+
+
+def _open_room_store(key: str):
+    """Keep one read-only connection per room store so quiet passes run only stat + ``PRAGMA data_version``."""
+    from sqlite_support import stat_db_file_identity
+    identity = stat_db_file_identity(key)
+    held = _room_store_probes.get(key)
+    if held is not None and held[1] != identity:
+        _drop_room_store(key)
+        held = None
+    if identity is None or _room_probe_holdoff_until.get(key, 0.0) > time.monotonic():
+        return _connect_probe(key), None
+    if held is None:
+        from hermes_cli.sqlite_safe_read import register_evictor
+        held = _room_store_probes[key] = (_connect_probe(key), identity)
+        register_evictor(key, lambda key=key: _release_room_probe(key), owner="room_watcher")
+    try:
+        return held[0], (identity, held[0].execute("PRAGMA data_version").fetchone()[0])
+    except Exception:  # health: allow BLE001 -- any failure on kept handle falls back to a fresh read
+        _drop_room_store(key)
+        return _connect_probe(key), None
+
+
+def _read_room_rows_on_conn(conn) -> dict:
+    from gateway.hosted_room_driver import RoomChangeRows, SHOWN_TASK_STATUSES
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosted_rooms'"
+    ).fetchone() is None:
+        return {}
+    rooms_rows = conn.execute(
+        "SELECT room_id, next_seq, revision FROM hosted_rooms WHERE disbanded_at IS NULL"
+    ).fetchall()
+    if not rooms_rows:
+        return {}
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosted_room_driver_tasks'"
+    ).fetchone() is None:
+        return {room_id: RoomChangeRows(next_seq, revision, ()) for room_id, next_seq, revision in rooms_rows}
+    statuses = tuple(SHOWN_TASK_STATUSES)
+    marks = ",".join("?" * len(statuses))
+    query = (
+        "SELECT task_id, status, execution_generation, cancel_generation "
+        f"FROM hosted_room_driver_tasks WHERE room_id=? AND status IN ({marks})"
+    )
+    return {
+        room_id: RoomChangeRows(
+            next_seq,
+            revision,
+            tuple(sorted(tuple(r) for r in conn.execute(query, (room_id, *statuses)))),
+        )
+        for room_id, next_seq, revision in rooms_rows
+    }
+
+
+def _cached_room_rows_sig(store: Path, target, placement: str) -> dict | None:
+    cache_key = str(store)
+    cached = _room_store_sig_cache.get(cache_key)
+    if not isinstance(target, Path):
+        from gateway.hosted_room_driver import room_change_rows
+        from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+        version = None
+        with contextlib.suppress(OSError):
+            if store.stat().st_size >= 100:
+                version = sqlite_data_version_token(store)
+        if version is not None and cached is not None and cached[0] == version and not cached[2]:
+            return cached[1]
+        try:
+            rows = room_change_rows(target, placement=placement)
+        except Exception:  # health: allow BLE001 -- preserve last good rows on transient store failure
+            if cached is not None and not cached[2]:
+                return cached[1]
+            _room_store_sig_cache[cache_key] = (None, None, True)
+            return None
+        _room_store_sig_cache[cache_key] = (version, rows, False)
+        return rows
+
+    probe_key = os.path.realpath(store)
+    with _room_probe_lock(probe_key):
+        cached = _room_store_sig_cache.get(cache_key)
+        if not store.exists():
+            _drop_room_store(probe_key)
+            _room_store_sig_cache[cache_key] = (None, None, True)
+            return None
+        conn = None
+        try:
+            conn, version = _open_room_store(probe_key)
+            if version is not None and cached is not None and cached[0] == version and not cached[2]:
+                return cached[1]
+            rows = _read_room_rows_on_conn(conn)
+        except Exception:  # health: allow BLE001 -- preserve last good rows on transient DB error
+            _drop_room_store(probe_key)
+            if cached is not None and not cached[2]:
+                return cached[1]
+            _room_store_sig_cache[cache_key] = (None, None, True)
+            return None
+        finally:
+            kept = _room_store_probes.get(probe_key)
+            if conn is not None and (kept is None or kept[0] is not conn):
+                conn.close()
+        _room_store_sig_cache[cache_key] = (version, rows, False)
+        return rows
 
 
 def _groups_sig() -> dict:
@@ -927,8 +1086,6 @@ def _groups_sig() -> dict:
     member progress (``live_progress``: tool, live confirmation, progress), signed once. Key ``""`` is
     process-wide (a worker started or stopped). Cron, the CLI and other gateways append to
     these stores from their own processes, so the files are the shared signal."""
-    from functools import partial
-
     from gateway.hosted_rooms import default_db_path
     from persistence_assembly import profile_scope, store_location
     from tui_gateway.hosted_room_service import live_room_services
@@ -940,10 +1097,16 @@ def _groups_sig() -> dict:
           for location in (store_location(profile_scope(home=root)) for root in _watched_homes())),
         (default_db_path(), (store_location(profile_scope()), "shared")),
         *((service.db_path, (service.store, service.placement)) for service in services)) if path is not None and reader[0] is not None}
+    active_cache_keys = {str(s) for s in stores}
+    active_probe_keys = {os.path.realpath(s) for s in stores}
+    for stale_cache in set(_room_store_sig_cache) - active_cache_keys:
+        _room_store_sig_cache.pop(stale_cache, None)
+    for stale_probe in set(_room_store_probes) - active_probe_keys:
+        with _room_probe_lock(stale_probe):
+            _drop_room_store(stale_probe)
     rooms: dict[str, list] = {}
     for store, (target, placement) in stores.items():
-        read = partial(_room_rows_sig, target, placement)
-        for room_id, part in (_db_content_sig(store, _room_store_sig_cache, read) or {}).items():
+        for room_id, part in (_cached_room_rows_sig(store, target, placement) or {}).items():
             rooms.setdefault(room_id, []).append((str(store), part))
     for service in services:
         with contextlib.suppress(Exception):  # health: allow BLE001 -- one broken service must not blind the rest
@@ -968,6 +1131,9 @@ def _wake_room_drivers() -> None:
     pass, at most one per watch tick); ``wakeup`` only sets an event. Reads the store signatures the
     groups watch already cached: no store access of its own."""
     from tui_gateway.hosted_room_service import live_room_services
+    services = live_room_services()
+    if not services:
+        return
     # An empty store is kept as {}: the first room another process creates there is a move, which an
     # idle driver (backed off toward a minute) must see now. A store first seen is the baseline.
     heads = {store: {room_id: part.next_seq for room_id, part in (rows or {}).items()}
@@ -975,7 +1141,7 @@ def _wake_room_drivers() -> None:
     moved = {store for store, rooms in heads.items() if _groups_woken_heads.get(store, rooms) != rooms}
     _groups_woken_heads.clear()
     _groups_woken_heads.update(heads)
-    for service in live_room_services():
+    for service in services:
         with contextlib.suppress(Exception):  # health: allow BLE001 -- a stopped service must not stop the watcher
             if str(_resolve_path_cached(Path(service.db_path))) in moved:
                 service.wakeup()
@@ -1211,6 +1377,13 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
             _broadcast_global_event(event, payload)
 
 
+def _clear_room_watch_state() -> None:
+    if _room_store_probes or _room_store_sig_cache or "groups.changed" in _change_sigs:
+        _drop_all_room_probes()
+        _room_store_sig_cache.clear()
+        _change_sigs.pop("groups.changed", None)
+
+
 def _broadcast_watched_changes(now: float | None = None) -> None:
     """One pass: recompute due signatures, broadcast events whose signature moved.
     First sighting seeds silently so a gateway boot never fires a refresh storm. *now* pins the
@@ -1227,12 +1400,18 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
     if not publishing:
         from tui_gateway.hosted_room_service import live_room_services
         if not live_room_services():
+            _clear_room_watch_state()
             session_change_cursor.pump(_send_session_cursor_frames, live, now)
             return
     clock = time.monotonic if now is None else (lambda: now)
     for event, (interval, sig_fn, payload_fn, *diff_slot) in _CHANGE_WATCHES.items():
         if not publishing and event != "groups.changed":
             continue
+        if event == "groups.changed" and not _stdio_is_rpc_channel:
+            from tui_gateway.hosted_room_service import live_room_services
+            if not live_room_services() and not _has_live_room_subscribers(live):
+                _clear_room_watch_state()
+                continue
         if event == "sessions.changed":
             interval = session_change_cursor.watch_interval(interval)
         check_now = clock()

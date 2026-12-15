@@ -217,6 +217,10 @@ class ActivityPushStore:
                            (sub["id"],))
                 self._queue_activity_end(db, sub, sub["cleanup_until"], json.loads(sub["end_payload"]), now)
         db.execute("DELETE FROM subscriptions WHERE id IN (SELECT subscription_id FROM activity_cleanup WHERE cleanup_until<=?)", (now,))
+        self._activity_cleanup_active = any(
+            not sub["finished_at"] or (not sub["completed"] and not self._end_ready(sub, now))
+            for sub in rows
+        )
 
     @staticmethod
     def _end_ready(sub, now):

@@ -185,3 +185,51 @@ def test_isolated_submit_omits_inline_stages_and_keeps_reply(monkeypatch, tmp_pa
     finally:
         server._sessions.pop(sid, None)
         db.close()
+
+
+
+def test_canonical_methods_are_attributed_in_ws_metrics_not_unknown_method(monkeypatch, caplog):
+    """Canonical RPCs absent from server._methods (e.g. client.hello / inbox.list) must be
+    attributed under their own method name in RouteMetrics instead of 'unknown_method'."""
+    from types import SimpleNamespace
+    from tui_gateway.contracts.registry import CANONICAL_METHODS
+
+    method = "client.hello"
+    assert method in CANONICAL_METHODS and method not in server._methods
+
+    metrics = RouteMetrics()
+    app = FastAPI()
+    app.add_middleware(RouteMetricsMiddleware, metrics=metrics)
+    for name in ("_ensure_skin_watcher", "_ensure_lease_watcher", "_start_backend_heartbeat_refresher",
+                 "_schedule_startup_orphan_sweep"):
+        monkeypatch.setattr(server, name, lambda: None)
+    monkeypatch.setattr(ws, "_note_dashboard_client_activity", lambda **kw: None)
+
+    async def fake_dispatch_request(authority_connection, req, req_method, transport, *, read=False):
+        return {"jsonrpc": "2.0", "id": req.get("id"), "result": {"ok": True}}
+
+    monkeypatch.setattr(ws, "_dispatch_request", fake_dispatch_request)
+    monkeypatch.setattr(ws, "_authority_connection_for_ws", lambda *_a, **_kw: SimpleNamespace(
+        actor=SimpleNamespace(profile_id="default", capabilities=frozenset({"session:read"})),
+        authority=SimpleNamespace(profile_id="default", sessions={}),
+    ), raising=False)
+
+    @app.websocket("/api/ws")
+    async def endpoint(socket: WebSocket):
+        await ws.handle_ws(socket)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/ws", headers={"User-Agent": "HermesMobile/123"}) as socket:
+            assert socket.receive_json()["method"] == "event"
+            socket.send_json({"jsonrpc": "2.0", "id": "canon-1", "method": method, "params": {}})
+            reply = json.loads(socket.receive_text())
+            assert reply == {"jsonrpc": "2.0", "id": "canon-1", "result": {"ok": True}}
+
+    with caplog.at_level("INFO", logger="hermes_cli.web_server.route_metrics"):
+        metrics.emit_summary()
+    logs = [r.message for r in caplog.records if r.name == "hermes_cli.web_server.route_metrics"]
+    assert logs
+    rows = json.loads(logs[-1].split("route_metrics ", 1)[1])
+    labels = [row["label"] for row in rows]
+    assert ["rpc", method, "phone", "123", "success"] in labels
+    assert not any(label[1] == "unknown_method" for label in labels), labels

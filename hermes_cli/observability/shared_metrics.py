@@ -5,10 +5,12 @@ from __future__ import annotations
 import atexit
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone, UTC
@@ -161,6 +163,8 @@ logger = logging.getLogger(__name__)
 # store). ``os._exit`` skips each store's atexit drain, so a hard exit drains this set instead.
 _DEFERRING_STORES: list[SharedMetricsStore] = []
 _DEFERRING_STORES_LOCK = threading.Lock()
+_LIVE_STORES: weakref.WeakSet[SharedMetricsStore] = weakref.WeakSet()
+_LIVE_STORES_LOCK = threading.Lock()
 
 
 def drain_deferring_stores(deadline: float) -> None:
@@ -215,10 +219,18 @@ class SharedMetricsStore:
         _ensure_private(self.database_path.parent, 0o700)
         _ensure_private(self.outbox_directory, 0o700)
         _ensure_private(self.database_path, 0o600)
-        self._ensure_schema()
         self._deferred: list[Callable[[sqlite3.Connection], None]] = []
         self._deferred_lock = threading.Lock()
         self._drain_at_exit = False
+        self._flush_hooks: list[weakref.ref] = []
+        self._flush_hooks_lock = threading.Lock()
+        self._write_conn: sqlite3.Connection | None = None
+        self._write_conn_identity: tuple[int, int] | None = None
+        self._write_conn_busy_ms: int | None = None
+        self._write_conn_lock = threading.Lock()
+        self._ensure_schema()
+        with _LIVE_STORES_LOCK:
+            _LIVE_STORES.add(self)
 
     def record_model_call(self, dimensions: dict[str, str], resource: dict[str, str]) -> None:
         """Increment the terminal model-call counter for the current UTC day."""
@@ -279,20 +291,102 @@ class SharedMetricsStore:
             )
         return True
 
+    def _ensure_exit_flush_registered(self) -> None:
+        with self._deferred_lock:
+            register, self._drain_at_exit = not self._drain_at_exit, True
+        if register:
+            atexit.register(self.drain_deferred)
+            with _DEFERRING_STORES_LOCK:
+                _DEFERRING_STORES.append(self)
+
+    def register_flush_hook(self, callback: Callable[..., None]) -> None:
+        """Register a subscriber flush callback (weakly held) invoked before reads/exports/exit."""
+        ref = weakref.WeakMethod(callback) if hasattr(callback, "__self__") else weakref.ref(callback)
+        with self._flush_hooks_lock:
+            self._flush_hooks = [r for r in self._flush_hooks if r() is not None]
+            self._flush_hooks.append(ref)
+        self._ensure_exit_flush_registered()
+
+    def _run_flush_hooks(self, *, raise_on_error: bool = False) -> None:
+        with self._flush_hooks_lock:
+            live_refs = [r for r in self._flush_hooks if r() is not None]
+            self._flush_hooks = live_refs
+        for ref in live_refs:
+            cb = ref()
+            if cb is not None:
+                cb(raise_on_error=raise_on_error)
+
+    def _flush_matching_subscribers(self) -> None:
+        target = os.path.realpath(self.database_path)
+        with _LIVE_STORES_LOCK:
+            stores = [store for store in _LIVE_STORES if os.path.realpath(store.database_path) == target]
+        for store in stores:
+            store._run_flush_hooks()
+
+    def flush(self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS, raise_on_error: bool = False) -> None:
+        """Flush subscriber counter buffers attached to this store."""
+        del busy_timeout_ms
+        self._run_flush_hooks(raise_on_error=raise_on_error)
+
+    def close(self) -> None:
+        """Flush attached subscriber buffers and close the persistent WAL write connection."""
+        try:
+            self._run_flush_hooks()
+        finally:
+            with self._write_conn_lock:
+                self._close_write_conn_locked()
+
+    @staticmethod
+    def _validate_counter_amount(metric_name: str, amount: int) -> None:
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1 or (
+            amount != 1 and metric_name not in SUM_METRICS
+        ):
+            raise ValueError(f"Unsupported amount for shared metric: {metric_name}")
+
+    def record_counters_batch(
+        self,
+        rows: list[tuple[str, str, str, str, str, str, str, int]],
+        *,
+        busy_timeout_ms: int = _BUSY_TIMEOUT_MS,
+        raise_on_error: bool = False,
+    ) -> None:
+        """Write pre-validated ``(period_start, metric_name, *resource_cols, dimensions_json, amount)``
+        increments in one batched WAL transaction."""
+        if not rows:
+            return
+        if getattr(self.record_counter, "__func__", None) is not SharedMetricsStore._UNMODIFIED_RECORD_COUNTER:
+            for row in rows:
+                period_start, metric_name, hv, osf, arch, im, dims_json, total = row
+                del period_start
+                resource = {
+                    "hermes_version": hv, "os_family": osf, "architecture": arch, "install_method": im,
+                }
+                self.record_counter(metric_name, json.loads(dims_json), resource, total)
+            return
+
+        def _write_batch(connection: sqlite3.Connection) -> None:
+            self._install_id(connection)
+            connection.executemany(_INCREMENT_COUNTER_SQL, rows)
+
+        if raise_on_error:
+            with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
+                _write_batch(connection)
+        else:
+            self._write_or_defer(_write_batch)
+
     def record_counter(
         self, metric_name: str, dimensions: dict[str, str], resource: dict[str, str],
         amount: int = 1,
     ) -> None:
         """Add ``amount`` (1 for event counters, a token count for sums) for the current UTC day."""
         self._validate_counter(metric_name, dimensions, resource)
-        if isinstance(amount, bool) or not isinstance(amount, int) or amount < 1 or (
-            amount != 1 and metric_name not in SUM_METRICS
-        ):
-            raise ValueError(f"Unsupported amount for shared metric: {metric_name}")
+        self._validate_counter_amount(metric_name, amount)
         period_start = _utc_now().date().isoformat()
         self._write_or_defer(lambda connection: self._record_counter_in_transaction(
             connection, metric_name, dimensions, resource, period_start, amount
         ))
+
+    _UNMODIFIED_RECORD_COUNTER = record_counter
 
     def update_rollup_state(
         self, state_key: str,
@@ -442,6 +536,7 @@ class SharedMetricsStore:
 
     def create_and_export_package(self) -> list[Path]:
         """Commit every pending delta package (one per period), then export the outbox."""
+        self._flush_matching_subscribers()
         with self._connection() as connection:
             row = connection.execute(_PENDING_PERIOD_COUNT_SQL).fetchone()
         for _ in range(int(row["period_count"]) if row is not None else 0):
@@ -464,16 +559,16 @@ class SharedMetricsStore:
             with self._deferred_lock:
                 # A failure that is not contention drops only this write: the earlier ones stay queued.
                 self._deferred = [*(pending if busy else pending[:-1]), *self._deferred][-_DEFERRED_WRITES_MAX:]
-                register, self._drain_at_exit = not self._drain_at_exit, True
-            if register:
-                atexit.register(self.drain_deferred)
-                with _DEFERRING_STORES_LOCK:
-                    _DEFERRING_STORES.append(self)
+            self._ensure_exit_flush_registered()
             if not busy:
                 raise
 
     def drain_deferred(self, busy_timeout_ms: int = _SCHEMA_BUSY_TIMEOUT_MS) -> None:
-        """Write the deferred writes (process exit / export waits longer than the user's path does)."""
+        """Write buffered subscriber counters and deferred writes (process exit / export waits longer)."""
+        try:
+            self._run_flush_hooks(raise_on_error=True)
+        except Exception:
+            logger.warning("Unable to flush buffered shared-metrics counters", exc_info=True)
         with self._deferred_lock:
             pending, self._deferred = self._deferred, []
         if not pending:
@@ -491,6 +586,7 @@ class SharedMetricsStore:
 
     def create_and_export_package_if_due(self) -> list[Path]:
         """Create pending packages at most once per UTC day, then export them."""
+        self._flush_matching_subscribers()
         self.drain_deferred(_BUSY_TIMEOUT_MS)
         self._create_pending_packages_if_due()
         return self._export_and_prune()
@@ -505,6 +601,7 @@ class SharedMetricsStore:
 
     def counter_snapshot(self) -> list[dict[str, Any]]:
         """Return cumulative counters for focused tests and local inspection."""
+        self._flush_matching_subscribers()
         with self._connection() as connection:
             rows = connection.execute(
                 """
@@ -524,16 +621,13 @@ class SharedMetricsStore:
             for row in rows
         ]
 
-    @contextmanager
-    def _connection(
-        self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS
-    ) -> Iterator[sqlite3.Connection]:
+    def _open_store_db(self, *, busy_timeout_ms: int) -> sqlite3.Connection:
         # Rollback-journal readers block consent/export/claim commits. Use the common
         # WAL policy, including its vulnerable-SQLite and unsupported-filesystem fallbacks.
         try:
-            connection = open_db(
+            return open_db(
                 self.database_path, db_label="shared_metrics/metrics.sqlite3",
-                busy_timeout_ms=busy_timeout_ms,
+                busy_timeout_ms=busy_timeout_ms, check_same_thread=False,
             )
         except sqlite3.OperationalError as exc:
             # Policy refusals can be hand-built errors without a SQLite result code.
@@ -543,10 +637,44 @@ class SharedMetricsStore:
                 raise
             # A first opener can block the journal-mode switch without honoring the busy
             # timeout. Keep the schema/exit-drain wait; a later open can upgrade the mode.
-            connection = open_db(
+            return open_db(
                 self.database_path, db_label="shared_metrics/metrics.sqlite3",
-                busy_timeout_ms=busy_timeout_ms, wal=False,
+                busy_timeout_ms=busy_timeout_ms, wal=False, check_same_thread=False,
             )
+
+    def _close_write_conn_locked(self) -> None:
+        conn = self._write_conn
+        self._write_conn = None
+        self._write_conn_identity = None
+        self._write_conn_busy_ms = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _open_write_conn_locked(self, busy_timeout_ms: int) -> sqlite3.Connection:
+        from sqlite_support import stat_db_file_identity
+        identity = stat_db_file_identity(self.database_path)
+        if self._write_conn is not None and (
+            identity != self._write_conn_identity or self._write_conn.in_transaction
+        ):
+            self._close_write_conn_locked()
+        if self._write_conn is None:
+            conn = self._open_store_db(busy_timeout_ms=busy_timeout_ms)
+            self._write_conn = conn
+            self._write_conn_identity = stat_db_file_identity(self.database_path)
+            self._write_conn_busy_ms = busy_timeout_ms
+        elif self._write_conn_busy_ms != busy_timeout_ms:
+            self._write_conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+            self._write_conn_busy_ms = busy_timeout_ms
+        return self._write_conn
+
+    @contextmanager
+    def _connection(
+        self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS
+    ) -> Iterator[sqlite3.Connection]:
+        connection = self._open_store_db(busy_timeout_ms=busy_timeout_ms)
         try:
             with connection:
                 yield connection
@@ -555,10 +683,15 @@ class SharedMetricsStore:
 
     @contextmanager
     def _write(self, *, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> Iterator[sqlite3.Connection]:
-        """A connection inside one write transaction."""
-        with self._connection(busy_timeout_ms=busy_timeout_ms) as connection:
-            with write_txn(connection):
-                yield connection
+        """A persistent WAL connection inside one write transaction."""
+        with self._write_conn_lock:
+            connection = self._open_write_conn_locked(busy_timeout_ms)
+            try:
+                with write_txn(connection):
+                    yield connection
+            except sqlite3.Error:
+                self._close_write_conn_locked()
+                raise
 
     def _ensure_schema(self) -> None:
         # Serialize first-run creation and upgrades across Hermes processes.

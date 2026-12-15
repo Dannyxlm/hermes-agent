@@ -447,3 +447,100 @@ def test_a_room_service_starting_or_stopping_moves_its_live_signature(tmp_path):
         assert service.stop(timeout=5)
     assert running[""] != idle[""]
     assert service.live_status_sig() == idle
+
+
+
+
+def test_groups_sig_skips_when_no_room_services_and_no_room_subscribers(room_watch, monkeypatch):
+    """Non-room UI clients must not trigger hosted_rooms DB scans while preserving sessions.changed."""
+    from tui_gateway import change_watcher as cw
+    from tui_gateway import event_replay
+
+    _shared, _tick, _services, _events = room_watch
+    server._reset_change_notice_state()
+    monkeypatch.setattr(server, "_stdio_is_rpc_channel", False)
+    class _PlainTransport:
+        def write(self, *_a, **_kw):
+            return True
+
+    plain_transport = _PlainTransport()
+    monkeypatch.setattr(server, "_live_transports", [plain_transport])
+
+    session_calls = []
+    group_calls = []
+    orig_sessions_sig = server._sessions_sig
+    orig_groups_sig = server._groups_sig
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {
+        "sessions.changed": (0.0, lambda: (session_calls.append(1), orig_sessions_sig())[1], dict, server._sessions_changed_payload),
+        "groups.changed": (0.0, lambda: (group_calls.append(1), orig_groups_sig())[1], dict, server._groups_changed_payload),
+    })
+
+    epoch_before = event_replay.replay_epoch()
+    server._broadcast_watched_changes(now=100.0)
+    server._broadcast_watched_changes(now=110.0)
+    assert len(session_calls) == 2
+    assert group_calls == []
+    assert event_replay.replay_epoch() >= epoch_before
+
+    cw.note_room_subscriber(plain_transport)
+    server._broadcast_watched_changes(now=120.0)
+    assert len(group_calls) == 1
+
+    monkeypatch.setattr(server, "_live_transports", [])
+    server._broadcast_watched_changes(now=130.0)
+    assert len(group_calls) == 1
+    assert server._room_store_probes == {}
+
+
+def test_cached_room_rows_sig_reuses_persistent_ro_handle_when_wal_moves(tmp_path, monkeypatch):
+    """Quiet room DB probes keep one RO SQLite handle instead of reopening state.db on -wal racy mtimes."""
+    import os
+    import time
+    import persistence_assembly
+    from hermes_cli import sqlite_safe_read
+
+    server._reset_change_notice_state()
+    home = tmp_path / "room-home"
+    home.mkdir()
+    store = storage_handle(home)
+    db_path = store_location(store.scope)
+    _room(store, "room-cached", "profile")
+    store.close()
+
+    probe_opens = []
+    reader_opens = []
+    orig_connect = server._connect_probe
+    orig_open_reader = persistence_assembly.open_persistence_reader
+
+    def spy_connect(key):
+        probe_opens.append(key)
+        return orig_connect(key)
+
+    def spy_open_reader(*args, **kwargs):
+        reader_opens.append(args)
+        return orig_open_reader(*args, **kwargs)
+
+    monkeypatch.setattr(server, "_connect_probe", spy_connect)
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", spy_open_reader)
+
+    try:
+        rows1 = server._cached_room_rows_sig(db_path, db_path, "profile")
+        assert set(rows1) == {"room-cached"}
+        assert len(probe_opens) == 1
+        assert reader_opens == []
+
+        wal = db_path.parent / f"{db_path.name}-wal"
+        wal.write_bytes(b"frame")
+        for step in range(5):
+            now_ns = time.time_ns() + step
+            os.utime(wal, ns=(now_ns, now_ns))
+            rows_n = server._cached_room_rows_sig(db_path, db_path, "profile")
+            assert rows_n == rows1
+        assert len(probe_opens) == 1, "reopened DB probe across quiet -wal touches"
+        assert reader_opens == []
+
+        sqlite_safe_read.release_evictable(db_path)
+        assert server._room_store_probes == {}
+        assert not sqlite_safe_read.has_live_connection(db_path)
+    finally:
+        server._reset_change_notice_state()

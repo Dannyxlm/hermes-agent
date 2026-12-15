@@ -132,12 +132,13 @@ def _success_response(rid, method, result) -> dict:
 # ``session.detach end_reason``: a short snake_case label, stored verbatim as ``sessions.end_reason``.
 _END_REASON = re.compile(r'[a-z][a-z_]{0,31}')
 # Verbs whose param sets are closed and never carried a ``profile`` key.
+_BOT_RELAY_IMPLICIT = frozenset({'bot_relay.roster.sync', 'bot_relay.outbox.drain', 'bot_relay.reply'})
 _PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info', 'session.resume', 'session.detach',
                                'prompt.submit', 'prompt.receipt', 'prompt.cancel', 'prompt.resolve_unknown',
                                'prompt.steer_queued', 'prompt.replace_queued', 'prompt.resume_queue',
                                'session.interrupt', 'session.events.since', 'session.mutate', 'session.stats',
                                'session.account_usage',
-                               'approval.respond', 'clarify.respond'})
+                               'approval.respond', 'clarify.respond'}) | _BOT_RELAY_IMPLICIT
 
 
 def display_projection(history, profile_home, image_urls=True, *, image_dimensions: bool = False):
@@ -413,6 +414,8 @@ class AuthorityConnection:
             # unknown keys; every other handler validates ``profile`` itself.
             if method in _PROFILE_IMPLICIT:
                 params = {key: value for key, value in params.items() if key != 'profile'}
+        elif method in _BOT_RELAY_IMPLICIT and 'profile' in params and params['profile'] in (None, ''):
+            params = {key: value for key, value in params.items() if key != 'profile'}
         if getattr(self.authority, 'retired', False):
             # Retirement closed this authority's store reference: refuse so the client re-attaches.
             exc = AuthorityRefusal('runtime_retired')

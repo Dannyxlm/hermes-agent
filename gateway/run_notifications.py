@@ -1225,6 +1225,34 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             claim.proceed, claim.early_result, claim.defer = False, False, True
         return claim
 
+    def _validated_process_result_home(self, evt: dict) -> Optional[Path]:
+        """Return *evt*'s ``_process_result_home`` when it matches a served profile home on this gateway.
+
+        Foreign or parked/unserved homes return ``None`` so unserved receipts keep retry isolation and
+        never misclassify or get dropped under the wrong profile."""
+        raw_home = evt.get("_process_result_home")
+        if not isinstance(raw_home, str) or not raw_home.strip():
+            return None
+        from hermes_constants import hermes_home_key
+        try:
+            target_key = hermes_home_key(raw_home)
+        except OSError:
+            return None
+        registry = getattr(self, "session_authorities", None)
+        if registry is not None:
+            authority = registry.for_home(target_key)
+            return Path(authority.profile_id) if authority is not None else None
+        authority = getattr(self, "session_authority", None)
+        if authority is not None and hermes_home_key(authority.profile_id) == target_key:
+            return Path(authority.profile_id)
+        config = getattr(self, "config", None)
+        if getattr(config, "multiplex_profiles", False):
+            from gateway.run import _multiplex_profile_homes
+            for _name, home in _multiplex_profile_homes(config):
+                if hermes_home_key(home) == target_key:
+                    return Path(home)
+        return None
+
     def _completion_event_scope(self, evt: dict):
         """Profile runtime scope of the session a completion event targets (a no-op context when the
         event is the default profile's or the scope is already installed).
@@ -1235,9 +1263,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         the ROOT scope, so a secondary profile's completion was looked up in the DEFAULT profile's
         state.db — classified ``terminal`` and dropped, its ledger row stranded ``pending`` forever."""
         from gateway.run import _async_profile_runtime_scope
-        from hermes_constants import get_hermes_home_override
+        from hermes_constants import get_hermes_home_override, hermes_home_key
         source = self._build_process_event_source(evt)
         if source is None or not getattr(source, "profile", None):
+            result_home = self._validated_process_result_home(evt)
+            if result_home is not None:
+                override = get_hermes_home_override()
+                if override is not None and hermes_home_key(override) == hermes_home_key(result_home):
+                    return contextlib.nullcontext()
+                return _async_profile_runtime_scope(result_home)
             raw_sid = _raw_process_event_session_id(evt)
             if raw_sid and getattr(getattr(self, "config", None), "multiplex_profiles", False):
                 return self._served_api_server_event_scope(evt, raw_sid)

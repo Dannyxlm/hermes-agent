@@ -158,6 +158,7 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         self._lock = threading.RLock()
         self.owner = process_owner()
         self._retained_at = None
+        self._activity_cleanup_active = None
         self._db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
@@ -237,6 +238,8 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             if kind == "widget":
                 self._save_widget_reader(db, principal, installation_id, connection_id, read_token, expires)
             subscription = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
+            if kind == "activity":
+                self._activity_cleanup_active = True
             if run:
                 self._register_activity_cleanup(db, subscription, now)
                 self._enqueue(db, subscription, run, scope, f"{run_id}:registered:{subscription['version']}")

@@ -71,11 +71,14 @@ class PushService:
         self.reconcile_runs = None
         self._clock = clock
         self._reconciled_at = 0.0
+        self._maintained_at = None
+        self._maintain_dirty = True
 
     def register(self, principal, scope, **params):
         if params.get("environment") not in self.environments:
             raise ValueError("delivery environment unavailable")
         receipt = self.store.register(principal, scope, **params)
+        self._maintain_dirty = True
         self._wake.set()
         return receipt
 
@@ -86,11 +89,13 @@ class PushService:
         if params.get("environment") not in self.environments:
             raise ValueError("delivery environment unavailable")
         receipt = self.store.refresh(principal, **params)
+        self._maintain_dirty = True
         self._wake.set()
         return receipt
 
     def start_run(self, scope, run_id=None, event_id=None, **options):
         run = self.store.start_run(scope, run_id, event_id, **options)
+        self._maintain_dirty = True
         self._wake.set()
         return run
 
@@ -135,13 +140,27 @@ class PushService:
 
     def record(self, scope, run_id, event_id, status, *, preview=None, category=None):
         result = self.store.record(scope, run_id, event_id, status, preview=preview, category=category)
+        self._maintain_dirty = True
         self._wake.set()
         return result
 
+    _MAINTAIN_INTERVAL_S = 30.0
+
     def drain_once(self):
         with self._drain_lock:
-            live = self._live_run_snapshot()
-            self.store.maintain(running=live[1] or ())
+            now = self._clock()
+            activity_active = getattr(self.store, "_activity_cleanup_active", True) is not False
+            maintain_due = (
+                self._maintain_dirty
+                or activity_active
+                or self._maintained_at is None
+                or not (0 <= now - self._maintained_at < self._MAINTAIN_INTERVAL_S)
+            )
+            if maintain_due:
+                live = self._live_run_snapshot()
+                self.store.maintain(running=live[1] or ())
+                self._maintained_at = now
+                self._maintain_dirty = False
             self.reconcile()
             mobile_inbox_invalidation.process(self.store)  # Inbox-changed silent hints (KTD9)
             count = 0
@@ -161,6 +180,7 @@ class PushService:
                 audit_send(self.store.path, job, result.outcome, sent_at, reason=result.reason)
                 _log_alert_delivery(job, result.outcome, reason=result.reason)
                 self.store.finish(job, result)
+                self._maintain_dirty = True
                 count += 1
             return count
 

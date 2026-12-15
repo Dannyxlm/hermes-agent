@@ -985,3 +985,108 @@ def test_failed_busy_recheck_waits_before_retry(home, owner, settlement, monkeyp
         clock[0] = due + wake.BUSY_RECHECK_S
         sweeper.recheck()
     assert len(owner.submits()) == 1
+
+
+
+def test_sweeper_run_reuses_persistent_readers_and_discover_cache(home, owner, settlement, monkeypatch):
+    """Periodic sweep passes inside Sweeper.run() reuse persistent RO handles and skip repeated
+    _LEADS_SQL scans on quiet stores, releasing cleanly on eviction or shutdown."""
+    from hermes_cli import sqlite_safe_read
+    from tests.waiting import wait_until
+
+    sweeper = wake.Sweeper(lambda: [home])
+    stop = threading.Event()
+    passes = []
+    orig_sweep = sweeper.sweep
+
+    def counted_sweep(*args, **kwargs):
+        res = orig_sweep(*args, **kwargs)
+        passes.append(sweeper._persistent_readers)
+        return res
+
+    monkeypatch.setattr(sweeper, 'sweep', counted_sweep)
+    monkeypatch.setattr(wake, 'HINT_MIN_INTERVAL_S', 0.0)
+    worker = threading.Thread(target=sweeper.run, args=(stop, 60.0), daemon=True)
+    worker.start()
+    try:
+        for expected in (1, 2, 3):
+            wake.hint()
+            wait_until(lambda n=expected: len(passes) >= n, timeout=5.0, what=f'sweep pass {expected}')
+        assert len(passes) == 3
+        assert passes[0] is not None and passes[0] is passes[1] is passes[2], 'WakeReaders was not reused'
+        assert home in sweeper._discover_cache
+        cache_entry = sweeper._discover_cache[home]
+        before_ts = cache_entry[1]
+
+        # Subsequent sweep on a quiet store hits _discover_cached with same readers identity.
+        cache_calls = []
+        orig_dc = sweeper._discover_cached
+
+        def spy_dc(*args, **kwargs):
+            res = orig_dc(*args, **kwargs)
+            cache_calls.append(sweeper._discover_cache.get(home))
+            return res
+
+        monkeypatch.setattr(sweeper, '_discover_cached', spy_dc)
+        wake.hint()
+        wait_until(lambda: len(passes) >= 4, timeout=5.0, what='sweep pass 4 (cached)')
+        assert cache_calls[-1] is not None and cache_calls[-1][1] == before_ts
+
+        # New DB commit bumps data_version -> cache misses and refreshes timestamp on next sweep.
+        claimed(settlement, 'child')
+        wake.hint()
+        wait_until(lambda: len(passes) >= 5, timeout=5.0, what='sweep pass 5 (invalidated)')
+        assert cache_calls[-1] is not None and cache_calls[-1][1] > before_ts
+
+        # Single-writer discipline: cross-thread release_evictable closes the persistent handle cleanly.
+        import sqlite3
+        kept_conns = list(sweeper._persistent_readers._stores.values())
+        assert kept_conns
+        sqlite_safe_read.release_evictable(home / 'state.db')
+        assert sweeper._persistent_readers is None
+        for conn in kept_conns:
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn.execute('SELECT 1')
+    finally:
+        stop.set()
+        wake.hint()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+    assert sweeper._persistent_readers is None
+    assert sweeper._discover_cache == {}
+
+
+def test_sweep_skips_nested_targeted_calls_when_targets_empty_but_drains_mid_sweep_hints(
+    home, owner, settlement, monkeypatch
+):
+    """sweep() runs targeted() once upfront when _targets stays empty instead of per home/lead,
+    while still servicing a hint arriving mid-sweep."""
+    others = idle_leads(settlement, count=3)
+    row = claimed(settlement, 'child')
+    complete(settlement, row)
+
+    sweeper = wake.Sweeper(lambda: [home])
+    targeted_calls = []
+    orig_targeted = sweeper.targeted
+
+    def spy_targeted(*args, **kwargs):
+        targeted_calls.append(len(wake._targets))
+        return orig_targeted(*args, **kwargs)
+
+    monkeypatch.setattr(sweeper, 'targeted', spy_targeted)
+    with wake._hint_lock:
+        wake._targets.clear()
+    sweeper.sweep()
+    assert len(targeted_calls) == 1, f'expected 1 targeted() call when _targets empty, got {targeted_calls}'
+
+    targeted_calls.clear()
+    orig_deliver = wake.deliver
+
+    def inject_mid_sweep(home_, profile, lead, *args, **kwargs):
+        if lead == others[0]:
+            wake.hint(str(home), 'parent')
+        return orig_deliver(home_, profile, lead, *args, **kwargs)
+
+    monkeypatch.setattr(wake, 'deliver', inject_mid_sweep)
+    sweeper.sweep()
+    assert len(targeted_calls) >= 2

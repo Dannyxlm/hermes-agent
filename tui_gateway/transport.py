@@ -240,6 +240,7 @@ class FanoutTransport:
                 # Duck-typed on purpose: importing ``tui_gateway.ws`` here would pull
                 # ``tui_gateway.server`` in on this drain thread, racing any concurrent
                 # importer with a partially initialized module.
+                write_serialized = getattr(peer.transport, "write_serialized_many_if_current_async", None)
                 write_current = getattr(peer.transport, "write_many_if_current_async", None)
                 write_many = write_current or getattr(peer.transport, "write_many_async", None)
                 loop = getattr(peer.transport, "_loop", None)
@@ -248,18 +249,24 @@ class FanoutTransport:
                     # progress. Await the real send so WS cannot move an
                     # unbounded backlog underneath this bounded mailbox.
                     from agent.async_utils import safe_schedule_threadsafe
-                    frames = [frame for frame, _size in batch]
-                    if write_current is not None:
-                        send = write_current(frames, lambda generation=generation: self._is_current(peer, generation))
-                    elif self._is_current(peer, generation):
-                        send = write_many(frames)
+                    unmodified = getattr(type(peer.transport), "_unmodified_write_many_fn", None)
+                    current_fn = getattr(write_current, "__func__", None) if write_current is not None else None
+                    if write_serialized is not None and current_fn is not None and current_fn is unmodified:
+                        lines = [item for item, _size in batch]
+                        send = write_serialized(lines, lambda generation=generation: self._is_current(peer, generation))
                     else:
-                        continue
+                        frames = [json.loads(item) for item, _size in batch]
+                        if write_current is not None:
+                            send = write_current(frames, lambda generation=generation: self._is_current(peer, generation))
+                        elif self._is_current(peer, generation):
+                            send = write_many(frames)
+                        else:
+                            continue
                     future = safe_schedule_threadsafe(send, loop)
                     ok = future is not None and future.result()
                 else:
-                    ok = all(not self._is_current(peer, generation) or peer.transport.write(frame)
-                             for frame, _size in batch)
+                    ok = all(not self._is_current(peer, generation) or peer.transport.write(json.loads(item))
+                             for item, _size in batch)
             except Exception:
                 logger.debug("fanout write failed; pruning peer", exc_info=True)
                 ok = False
@@ -287,11 +294,11 @@ class FanoutTransport:
         replaces the dropped backlog, so a socket that is still healthy learns it must resume
         rather than silently continuing with partial history. Without such a notice the peer's
         transport is closed so the client notices, reconnects and replays."""
-        # Freeze the queued frame so a caller cannot mutate it after admission. Same serialization
-        # guard as the single-peer transports: an unserializable frame reaches every peer as -32603.
+        # Serialize once and store the immutable JSON wire text directly: WS peers write it without
+        # round-tripping through json.loads() + a second json.dumps(), and caller mutations after
+        # admission cannot affect any queued peer. Unserializable objects still become -32603.
         encoded = serialize_frame(obj, "fanout", logger)
-        size = len(encoded.encode("utf-8", errors="surrogatepass"))
-        frame = json.loads(encoded)
+        size = len(encoded) if encoded.isascii() else len(encoded.encode("utf-8", errors="surrogatepass"))
         overflowed: list[Transport] = []
         with self._lock:
             for peer in list(self._peers):
@@ -305,7 +312,7 @@ class FanoutTransport:
                     if notice is None:
                         overflowed.append(peer.transport)
                     else:
-                        peer.pending.append((notice, 0))
+                        peer.pending.append((serialize_frame(notice, "fanout", logger), 0))
                         if peer not in self._peers:
                             self._peers.append(peer)
                         if not peer.writing:
@@ -313,7 +320,7 @@ class FanoutTransport:
                             threading.Thread(target=self._drain, args=(peer,),
                                              name="tui-fanout", daemon=True).start()
                     continue
-                peer.pending.append((frame, size))
+                peer.pending.append((encoded, size))
                 peer.pending_bytes += size
                 if not peer.writing:
                     peer.writing = True

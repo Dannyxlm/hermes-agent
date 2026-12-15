@@ -100,3 +100,94 @@ def test_a_viewer_a_turn_of_streamed_text_behind_keeps_its_subscription():
         loop.call_soon_threadsafe(loop.stop)
         runner.join(5)
         loop.close()
+
+
+
+def test_fanout_to_ws_transport_serializes_once_without_json_loads(monkeypatch):
+    """FanoutTransport -> WSTransport sends immutable pre-serialized JSON directly without
+    json.loads round-trips, preserving FIFO order behind buffered tokens, UTF-8 byte caps,
+    post-write mutation isolation, and -32603 fallback."""
+    from tui_gateway import transport as transport_mod
+    from tui_gateway import ws as ws_mod
+
+    loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=loop.run_forever, daemon=True)
+    runner.start()
+
+    class _FakeWS:
+        def __init__(self, hold_first: bool = False):
+            self.scope = {"headers": []}
+            self.hold_first = hold_first
+            self.release = asyncio.Event()
+            self.first_entered = threading.Event()
+            self.sent = []
+            self._calls = 0
+
+        async def send_text(self, text: str):
+            self._calls += 1
+            if self.hold_first and self._calls == 1:
+                self.first_entered.set()
+                await self.release.wait()
+            self.sent.append(text)
+
+    loads_calls = []
+    orig_loads = transport_mod.json.loads
+
+    def spy_loads(*args, **kwargs):
+        loads_calls.append(args[0])
+        return orig_loads(*args, **kwargs)
+
+    monkeypatch.setattr(transport_mod.json, "loads", spy_loads)
+
+    fake_ws = _FakeWS(hold_first=True)
+    ws_transport = ws_mod.WSTransport(fake_ws, loop, peer="test-ws")
+    serialized_batches = []
+    orig_write_ser = ws_transport.write_serialized_many_if_current_async
+
+    async def spy_write_ser(lines, is_current):
+        serialized_batches.append(list(lines))
+        return await orig_write_ser(lines, is_current)
+
+    ws_transport.write_serialized_many_if_current_async = spy_write_ser
+
+    fake_ws2 = _FakeWS(hold_first=False)
+    ws2 = ws_mod.WSTransport(fake_ws2, loop, peer="test-ws2")
+    try:
+        # 1. Mutation isolation + UTF-8 multi-byte overflow cap while first send is in flight.
+        fanout = FanoutTransport(ws_transport)
+        mutable = {"jsonrpc": "2.0", "method": "event", "params": {"type": "notice", "payload": {"text": "initial"}}}
+        assert fanout.write(mutable) is True
+        mutable["params"]["payload"]["text"] = "MUTATED_BY_CALLER"
+        assert fake_ws.first_entered.wait(10), "first frame never started sending"
+
+        gaps = []
+        assert fanout.write(
+            {"jsonrpc": "2.0", "method": "event", "params": {"text": "é" * (FanoutTransport._MAX_PENDING_BYTES // 2 + 10)}},
+            overflow=lambda t: gaps.append(t) or None,
+        ) is False
+        assert len(gaps) == 1 and not fanout.contains(ws_transport)
+        loop.call_soon_threadsafe(fake_ws.release.set)
+        wait_until(lambda: len(fake_ws.sent) >= 1, timeout=10, what="initial frame sent")
+        assert orig_loads(fake_ws.sent[0])["params"]["payload"]["text"] == "initial"
+        assert len(serialized_batches) >= 1
+
+        # 2. Buffered streaming tokens + multi-byte frame + unserializable -32603 maintain FIFO wire order.
+        fanout2 = FanoutTransport(ws2)
+        assert ws2.write({
+            "jsonrpc": "2.0", "method": "event",
+            "params": {"type": "message.delta", "session_id": "s2", "payload": {"text": "first-tok"}},
+        }) is True
+        assert fanout2.write({"jsonrpc": "2.0", "method": "event", "params": {"type": "notice", "payload": {"text": "café-2"}}}) is True
+        assert fanout2.write({"jsonrpc": "2.0", "method": "event", "params": {"bad": object()}}) is True
+        wait_until(lambda: len(fake_ws2.sent) == 3, timeout=10, what="FIFO token + fanout batch delivered")
+        decoded = [orig_loads(s) for s in fake_ws2.sent]
+        assert decoded[0]["params"]["payload"]["text"] == "first-tok"
+        assert decoded[1]["params"]["payload"]["text"] == "café-2"
+        assert decoded[2]["error"]["code"] == -32603
+        assert loads_calls == [], f"json.loads called on FanoutTransport->WSTransport path: {loads_calls}"
+    finally:
+        ws_transport.close()
+        ws2.close()
+        loop.call_soon_threadsafe(loop.stop)
+        runner.join(5)
+        loop.close()

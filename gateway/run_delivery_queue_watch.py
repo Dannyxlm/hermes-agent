@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 # How often the housekeeping thread looks at the queue file between its ticks.
-DELIVERY_QUEUE_WATCH_SECONDS = 1.0
+DELIVERY_QUEUE_WATCH_SECONDS = 3.0
 DRAIN_LABEL = "Cron durable delivery queue drain"
 
 
