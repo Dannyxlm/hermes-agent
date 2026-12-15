@@ -562,7 +562,7 @@ import { missingRendererAssets, presentRendererIndexes } from './renderer-bundle
 import { applyLaunchSwitches, readDesktopLaunchConfig } from './renderer-heap-flags'
 import { loadRendererLoadErrorPage } from './renderer-load-error-page'
 import { attachRendererConsoleCapture, formatRendererBoundaryReport } from './renderer-log'
-import { type PreloadedBackendProfiles, registerRosterIpc } from './roster-inventory'
+import { type PreloadedBackendProfiles, registerRosterIpc, rosterProfilesFetcher } from './roster-inventory'
 import { fetchRosterSourceData } from './roster-source-fetch'
 import { registerSaveDialogIpc } from './save-text-file'
 import {
@@ -14356,10 +14356,7 @@ const rosterSourceDeferred = async connection =>
     cloud: () => hermesCloud.machines.shouldDeferRoster(connection)
   })[rosterSourceKind(connection)]?.() ?? false
 
-async function enumerateRegistryAgentSources(
-  registry = readDesktopConnectionsRegistry(),
-  currentProfiles: PreloadedBackendProfiles | null = null
-) {
+async function enumerateRegistryAgentSources(registry = readDesktopConnectionsRegistry(), currentProfiles: PreloadedBackendProfiles | null = null) {
   // One dead source must not wedge the whole roster: ensureRegistryBackend on
   // an unreachable remote can block up to the 45s readiness timeout, and the
   // Bot Mode poll runs every 5s — each poll queued behind the dead dial, so
@@ -14442,18 +14439,8 @@ async function enumerateRegistryAgentSources(
               rosterSourceEnumerationTimeoutMs(connection)
             )
 
-            const preloadedProfiles =
-              currentProfiles &&
-              currentProfiles.connectionId === connection.id &&
-              Array.isArray(currentProfiles.profiles)
-                ? currentProfiles.profiles
-                : null
-
             const { body, installId } = await fetchRosterSourceData(
-              () =>
-                preloadedProfiles
-                  ? Promise.resolve({ profiles: preloadedProfiles })
-                  : fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: 8_000 }),
+              rosterProfilesFetcher(connection.id, currentProfiles, () => fetchJsonForBackend(descriptor, '/api/profiles', { timeoutMs: 8_000 })),
               () => probeConnectionInstallId(connection.id, descriptor)
             )
 

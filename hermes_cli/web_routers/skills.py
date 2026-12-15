@@ -92,8 +92,8 @@ def _clear_skills_prompt_cache() -> None:
     try:
         from tools.skills_tool import clear_skills_cache
         clear_skills_cache()
-    except Exception:
-        pass
+    except (ImportError, AttributeError):
+        _log.debug("skills cache clear skipped", exc_info=True)
     try:
         from agent.prompt_builder import clear_skills_system_prompt_cache
         clear_skills_system_prompt_cache(clear_snapshot=True)

@@ -652,8 +652,8 @@ class SharedMetricsStore:
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
-                pass
+            except sqlite3.Error:
+                logger.debug("shared metrics write connection close failed", exc_info=True)
 
     def _open_write_conn_locked(self, busy_timeout_ms: int) -> sqlite3.Connection:
         from sqlite_support import stat_db_file_identity

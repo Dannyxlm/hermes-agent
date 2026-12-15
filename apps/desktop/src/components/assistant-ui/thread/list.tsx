@@ -58,6 +58,7 @@ import { responseMessageRole, ResponseMessages } from './response-group'
 import { transcriptIdentitySignature, TranscriptRowKeys, TranscriptRowKeysContext } from './row-keys'
 import { holdLoadingSwitch, holdSessionSwitching } from './session-switching'
 import { SettledTurnAuiProvider } from './settled-row-isolation'
+import { SECONDARY_TITLEBAR_GAP, SecondaryTitlebarStrip, TranscriptEdgeButton } from './thread-list-chrome'
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
 import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
@@ -518,57 +519,6 @@ const TurnRow = memo(function TurnRow({ components, group, resetKey, settled, vi
     </div>
   )
 })
-
-// Secondary windows hide the titlebar chrome, so the scroller runs to
-// the window's top edge and streamed text slides up under the OS
-// traffic lights. Content padding alone scrolls away with the text — a
-// fixed opaque strip (the titlebar's drag region) masks anything behind
-// it and keeps the window draggable, matching the main window's header.
-// NB: CSS calc() requires whitespace around the +/- operator. This string is
-// assigned verbatim to the --sticky-human-top inline style below (it does not
-// go through Tailwind, which would auto-space it), so the spaces are load-
-// bearing — without them the declaration is invalid, gets dropped, and the
-// sticky user bubble falls back to its ~4px default and slides under the OS
-// traffic lights.
-const SECONDARY_TITLEBAR_GAP = 'calc(var(--titlebar-height) + 0.75rem)'
-
-function SecondaryTitlebarStrip() {
-  return (
-    <div
-      aria-hidden="true"
-      className="absolute inset-x-0 top-0 z-10 h-(--titlebar-height) bg-background [-webkit-app-region:drag]"
-    />
-  )
-}
-
-function TranscriptEdgeButton({
-  label,
-  marginClass,
-  onClick,
-  visible
-}: {
-  label: string
-  marginClass: string
-  onClick: () => void
-  visible: boolean
-}) {
-  if (!visible) {
-    return null
-  }
-
-  return (
-    <button
-      className={cn(
-        'mx-auto rounded-full border border-border/65 bg-(--composer-fill) px-3 py-1 text-xs text-muted-foreground hover:text-foreground',
-        marginClass
-      )}
-      onClick={onClick}
-      type="button"
-    >
-      {label}
-    </button>
-  )
-}
 
 function ThreadComposerClearance({
   clearanceRef,

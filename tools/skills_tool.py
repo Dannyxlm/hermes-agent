@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from hermes_constants import get_hermes_home
 from tools.registry import registry, tool_error
 from hermes_cli.config import cfg_get
+from agent import skill_utils as _skill_utils
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS as _EXCLUDED_SKILL_DIRS,
     SKILL_SUPPORT_DIRS as _SKILL_SUPPORT_DIRS,
@@ -158,7 +159,6 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     directory (deduplicated by path string and ``(st_dev, st_ino)``) and reused for every scope
     that references it. Outside one, every root is walked per call, exactly as before.
     """
-    from agent import skill_utils as _skill_utils
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
     memo = _ROOT_SIG_MEMO.get()
     sig: list = []
@@ -335,7 +335,6 @@ def _skill_catalog(
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
     Resolution runs over ALL files first — skill_view ignores platform/disabled gates when
     collecting candidates, so it asks for hidden rows too."""
-    from agent import skill_utils as _skill_utils
     from agent.skill_utils import (
         TIER_PROJECT, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
     from tools.kanban_toolset_context import kanban_toolset_requested

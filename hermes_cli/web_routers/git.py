@@ -121,7 +121,7 @@ def invalidate_git_status_cache(path: Optional[str] = None, *, all_roots: bool =
     if path is not None and not all_roots:
         try:
             target_root = _git_path(path)
-        except Exception:
+        except (HTTPException, OSError, ValueError, RuntimeError):
             try:
                 target_root = str(Path(path).resolve())
             except (OSError, ValueError):

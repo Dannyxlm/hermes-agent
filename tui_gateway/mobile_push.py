@@ -278,8 +278,9 @@ class PushService:
         if self._thread is not None:
             return
         if self.sender is None:
-            self._thread = threading.Thread(
-                target=self._run_maintenance_only, name="mobile-push-maintenance", daemon=True
+            from agent.memory_provider import spawn_context_thread
+            self._thread = spawn_context_thread(
+                self._run_maintenance_only, name="mobile-push-maintenance", daemon=True
             )
             self._thread.start()
             return

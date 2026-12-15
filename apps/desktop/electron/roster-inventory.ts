@@ -62,6 +62,19 @@ export interface PreloadedBackendProfiles {
   profiles: Array<Record<string, unknown>>
 }
 
+export function rosterProfilesFetcher<T>(
+  connectionId: string,
+  currentProfiles: PreloadedBackendProfiles | null,
+  fetchLive: () => Promise<T>
+): () => Promise<T | { profiles: Array<Record<string, unknown>> }> {
+  const preloaded =
+    currentProfiles && currentProfiles.connectionId === connectionId && Array.isArray(currentProfiles.profiles)
+      ? currentProfiles.profiles
+      : null
+
+  return preloaded ? () => Promise.resolve({ profiles: preloaded }) : fetchLive
+}
+
 export function registerRosterIpc(
   ipc: { handle: (channel: string, listener: (event: unknown, ...args: any[]) => unknown) => void },
   readRegistry: () => ConnectionRegistry,

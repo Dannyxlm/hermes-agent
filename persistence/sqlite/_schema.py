@@ -17,7 +17,6 @@ import re
 import sqlite3
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from pathlib import Path
@@ -31,6 +30,7 @@ from persistence.sqlite._state.common import (
     escape_like as _escape_like, fts_rebuild_admission,
 )
 from persistence.sqlite._state.holders import _read_proc_argv
+from persistence.sqlite._state.write import track_writer_owner
 from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from ._schema_ddl import (
@@ -1906,21 +1906,14 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
     tables are skipped (optimize_fts_storage drops + backfills them live); other SQLite
     errors propagate. Returns commands executed."""
     _positive_int("max_pages", max_pages)
-    if max_commands is None:
-        max_commands = holder._FTS_MERGE_COMMANDS_PER_PASS
+    max_commands = holder._FTS_MERGE_COMMANDS_PER_PASS if max_commands is None else max_commands
     _positive_int("max_commands", max_commands)
     executed = 0
     with holder._lock:
         conn = holder._conn
         if conn is None or holder._quarantine_reason() is not None:
             return 0
-        prev_owner = getattr(holder, "_writer_owner", None)
-        holder._writer_owner = (
-            threading.current_thread().name,
-            (_merge_fts_incrementally.__code__, None),
-            time.monotonic(),
-        )
-        try:
+        with track_writer_owner(holder, _merge_fts_incrementally.__code__):
             for tbl in _present_fts_tables(holder):
                 if not holder._fts_usermerge_floor_applied:
                     conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")
@@ -1931,8 +1924,6 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
                     if conn.total_changes - before < 2:
                         break
             holder._fts_usermerge_floor_applied = True
-        finally:
-            holder._writer_owner = prev_owner
     return executed
 
 
@@ -1941,7 +1932,6 @@ def _title_rank(source: Optional[str]) -> int:
     manual ``/title`` of that era, so it ranks as ``user``."""
     rank = _TITLE_SOURCE_RANK
     return rank[TITLE_SOURCE_USER] if source is None else rank.get(str(source), 0)
-
 
 def _reap_inactive_orphan_desktop_holders(
     holder: StoreHolder, holders: list[tuple[int, str]], *, min_age_seconds: float) -> list[int]:

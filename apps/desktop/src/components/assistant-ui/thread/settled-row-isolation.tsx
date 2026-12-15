@@ -65,14 +65,12 @@ interface SettledSnapshot {
   tailReceiptB: unknown
 }
 
-function sameSnapshot(a: SettledSnapshot, b: SettledSnapshot, ids: readonly string[]): boolean {
+function sameSnapshotFlags(a: SettledSnapshot, b: SettledSnapshot): boolean {
+  return !a.isEditing && !b.isEditing && !a.hasLastMessage && !b.hasLastMessage && !a.isTailInGroup && !b.isTailInGroup
+}
+
+function sameSnapshotMeta(a: SettledSnapshot, b: SettledSnapshot, ids: readonly string[]): boolean {
   if (
-    a.isEditing ||
-    b.isEditing ||
-    a.hasLastMessage ||
-    b.hasLastMessage ||
-    a.isTailInGroup ||
-    b.isTailInGroup ||
     a.isRunning !== b.isRunning ||
     a.isDisabled !== b.isDisabled ||
     a.firstIndex !== b.firstIndex ||
@@ -83,13 +81,12 @@ function sameSnapshot(a: SettledSnapshot, b: SettledSnapshot, ids: readonly stri
     return false
   }
 
-  if (
-    a.latestUser !== b.latestUser &&
-    (ids.includes(a.latestUser ?? '') || ids.includes(b.latestUser ?? ''))
-  ) {
-    return false
-  }
+  return (
+    a.latestUser === b.latestUser || (!ids.includes(a.latestUser ?? '') && !ids.includes(b.latestUser ?? ''))
+  )
+}
 
+function sameSnapshotRefs(a: SettledSnapshot, b: SettledSnapshot): boolean {
   if (a.msgRefs.length !== b.msgRefs.length) {
     return false
   }
@@ -101,6 +98,10 @@ function sameSnapshot(a: SettledSnapshot, b: SettledSnapshot, ids: readonly stri
   }
 
   return true
+}
+
+function sameSnapshot(a: SettledSnapshot, b: SettledSnapshot, ids: readonly string[]): boolean {
+  return sameSnapshotFlags(a, b) && sameSnapshotMeta(a, b, ids) && sameSnapshotRefs(a, b)
 }
 
 export function findUseEffectsSymbol(client: AssistantClient): symbol | undefined {

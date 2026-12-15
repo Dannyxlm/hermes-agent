@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from gateway.session_controls import AuthorityConnection
-from tests.gateway.test_local_producer_admission import gateway
+pytest_plugins = ["tests.gateway.test_local_producer_admission"]
 
 
 def _conn(authority, *, host_scoped: bool = True, capabilities=("session:read", "session:submit", "session:control", "session:create")):

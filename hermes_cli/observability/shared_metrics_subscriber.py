@@ -16,7 +16,7 @@ from hermes_constants import get_hermes_home
 from . import shared_metrics_engagement as engagement
 from . import shared_metrics_signals as signals
 from . import shared_metrics as _shared_metrics
-from .shared_metrics import _RESOURCE_COLUMNS, SharedMetricsStore, _compact_json
+from .shared_metrics import SharedMetricsStore, _compact_json
 from .shared_metrics_fields import milestones_for
 from .shared_metrics_install import client_os_name, detect_client_install_method
 from .shared_metrics_contract import (
@@ -212,7 +212,10 @@ class SharedMetricsSubscriber:
             key = (
                 period_start,
                 metric_name,
-                *(resource[column] for column in _RESOURCE_COLUMNS),
+                resource["hermes_version"],
+                resource["os_family"],
+                resource["architecture"],
+                resource["install_method"],
                 _compact_json(dimensions),
             )
             should_flush = False

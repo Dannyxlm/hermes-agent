@@ -178,9 +178,11 @@ def _snapshot_is_strictly_older(candidate: ListingSnapshot, newer: ListingSnapsh
                 return (p.revision, p.list_revision)
             return None
 
-        revs_old = [_rev_key(p) for p in candidate.profiles]
-        revs_new = [_rev_key(p) for p in newer.profiles]
-        if any(r is None for r in revs_old) or any(r is None for r in revs_new):
+        revs_old_raw = [_rev_key(p) for p in candidate.profiles]
+        revs_new_raw = [_rev_key(p) for p in newer.profiles]
+        revs_old = [r for r in revs_old_raw if r is not None]
+        revs_new = [r for r in revs_new_raw if r is not None]
+        if len(revs_old) != len(revs_old_raw) or len(revs_new) != len(revs_new_raw):
             return False
         return all(o <= n for o, n in zip(revs_old, revs_new)) and any(
             o < n for o, n in zip(revs_old, revs_new)

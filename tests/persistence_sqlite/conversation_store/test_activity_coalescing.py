@@ -102,7 +102,7 @@ def test_clear_session_activity_labels_cancels_pending_timer_and_prevents_restam
     assert row.get("last_activity_kind") in (None, "idle")
 
     # Even after the coalesce interval elapses, the delayed timer MUST NOT re-stamp the cleared turn.
-    time.sleep(0.25)
+    time.sleep(0.25)  # health: allow HX013 -- wait past coalesce interval to prove cancelled timer never re-stamps
     after = get_session(holder, "s-coalesce")
     assert after["last_activity_at"] == base + 5.0
     assert (after.get("last_activity_description") or "") == ""
@@ -143,7 +143,7 @@ def test_clear_session_activity_drains_inflight_flush_and_never_restamps(holder,
 
     t = threading.Thread(target=do_clear)
     t.start()
-    time.sleep(0.05)
+    time.sleep(0.05)  # health: allow HX013 -- hold window while in-flight flush is gated to prove clear blocks until drain
     assert not clear_done.is_set(), "clear_session_activity_labels must drain in-flight flush"
     release.set()
     t.join(timeout=5.0)
@@ -168,7 +168,7 @@ def test_end_session_cancels_pending_coalesced_touch(holder, monkeypatch):
         step_kind="thinking",
     )
     end_session(holder, "s-coalesce", "completed")
-    time.sleep(0.25)
+    time.sleep(0.25)  # health: allow HX013 -- wait past coalesce interval to prove cancelled timer never re-stamps
     row = get_session(holder, "s-coalesce")
     assert row["ended_at"] is not None
     assert row["end_reason"] == "completed"

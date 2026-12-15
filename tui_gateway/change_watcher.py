@@ -15,13 +15,14 @@ import time
 import weakref
 from pathlib import Path
 import time as _time_mod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from .change_notice_log import ChangeNoticeLog
 from .method_ctx import HandlerRegistry, bind_module
 
 if TYPE_CHECKING:
     _served_profile_homes: set[Path]
+    _stdio_is_rpc_channel: bool
 
     def profile_name_for_home(home: Path) -> str | None: ...
     def _launch_home() -> Path: ...
@@ -1044,7 +1045,7 @@ def _cached_room_rows_sig(store: Path, target, placement: str) -> dict | None:
         if version is not None and cached is not None and cached[0] == version and not cached[2]:
             return cached[1]
         try:
-            rows = room_change_rows(target, placement=placement)
+            rows = room_change_rows(target, placement=cast(Literal["profile", "shared"], placement))
         except Exception:  # health: allow BLE001 -- preserve last good rows on transient store failure
             _room_store_sig_cache.pop(cache_key, None)
             if cached is not None and not cached[2]:

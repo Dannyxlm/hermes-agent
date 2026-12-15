@@ -51,7 +51,7 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
-from persistence.sqlite._state.write import WriterMutexTimeout, read_site, write_site, writer_mutex_until
+from persistence.sqlite._state.write import WriterMutexTimeout, read_site, track_writer_owner, write_site, writer_mutex_until
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -1464,20 +1464,12 @@ class StoreHolder:
             with self._lock:
                 if self._conn is None or self._quarantine_reason() is not None:
                     return
-                prev_owner = getattr(self, "_writer_owner", None)
-                self._writer_owner = (
-                    threading.current_thread().name,
-                    (self._try_wal_checkpoint.__code__, None),
-                    time.monotonic(),
-                )
-                try:
+                with track_writer_owner(self, self._try_wal_checkpoint.__code__):
                     if self._wal_lock_guard:
                         _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
                     result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                     if result and result[1] > 0:
                         logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
-                finally:
-                    self._writer_owner = prev_owner
         except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
             logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
 

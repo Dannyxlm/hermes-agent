@@ -308,7 +308,7 @@ def test_swr_soft_drift_rate_limits_bg_refresh_and_evicts_on_corrupt_or_error(tm
         conn.commit()
     clock[0] = 1004.0
     assert json.loads(fake_sessions().body)["sessions"][0]["id"] == "build-2"
-    time.sleep(0.05)
+    time.sleep(0.05)  # health: allow HX013 -- brief grace window to prove throttled background rebuild does not fire
     assert builds == 2
 
     # 4. Past min interval (>= 1007.0), bg revalidation failure EVICTS the stale healthy entry!
