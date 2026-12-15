@@ -577,3 +577,53 @@ def test_read_plane_delegates_expired_cookie_refresh_to_primary_with_503(tmp_pat
     finally:
         clear_providers()
         _reset_for_tests()
+
+
+def test_read_plane_all_routes_have_fully_defined_pydantic_validators(tmp_path, monkeypatch):
+    """Every mounted read-plane route parameter must resolve without ForwardRef/MockValSer."""
+    from fastapi.routing import APIRoute
+    from pydantic._internal._mock_val_ser import MockValSer
+
+    _seed_profile_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "test-rp-token-validators")
+    app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121)
+
+    api_routes = [route for route in app.routes if isinstance(route, APIRoute)]
+    assert len(api_routes) >= 12
+    unresolved = []
+    for route in api_routes:
+        dep = route.dependant
+        for group in ("path_params", "query_params", "header_params", "cookie_params", "body_params"):
+            for field in getattr(dep, group, ()):
+                ta = getattr(field, "_type_adapter", None)
+                if ta is None:
+                    continue
+                if isinstance(getattr(ta, "validator", None), MockValSer):
+                    unresolved.append((route.path, group, field.name, repr(field.field_info.annotation)))
+                _ = ta.core_schema
+    assert unresolved == [], f"Unresolved ForwardRef params on read plane: {unresolved}"
+
+
+def test_read_plane_session_messages_validates_tool_preview_chars(tmp_path, monkeypatch):
+    """GET /api/sessions/{id}/messages?tool_preview_chars=400 must succeed (no PydanticUserError)."""
+    _seed_profile_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "test-rp-token-preview")
+    app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121)
+    headers = {"Host": "127.0.0.1:9121", "X-Hermes-Session-Token": "test-rp-token-preview"}
+    with TestClient(app) as client:
+        ok = client.get(
+            "/api/sessions/sess-rp-1/messages?tool_preview_chars=400&display_only=true&limit=50",
+            headers=headers,
+        )
+        assert ok.status_code == 200, ok.text
+        body = ok.json()
+        assert body["session_id"] == "sess-rp-1"
+        assert len(body["messages"]) == 2
+
+        invalid = client.get(
+            "/api/sessions/sess-rp-1/messages?tool_preview_chars=0",
+            headers=headers,
+        )
+        assert invalid.status_code == 422
