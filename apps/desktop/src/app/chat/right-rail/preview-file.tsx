@@ -8,7 +8,7 @@ import type {
   MouseEvent as ReactMouseEvent,
   ReactNode
 } from 'react'
-import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { defaultRehypePlugins, defaultRemarkPlugins, Streamdown } from 'streamdown'
 
 import { getApiRequestConnection } from '@/api/client'
@@ -35,7 +35,13 @@ import {
 } from '@/lib/desktop-fs'
 import { ExternalLink } from '@/lib/external-link'
 import { Check, Pencil, X } from '@/lib/icons'
-import { createMemoizedMathPlugin } from '@/lib/katex-memo'
+import {
+  createMemoizedMathPlugin,
+  ensureKatexLoaded,
+  hasPotentialMath,
+  isKatexLoaded,
+  subscribeKatexLoaded
+} from '@/lib/katex-memo'
 import { isComposerChord } from '@/lib/keybinds/chords'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { shikiLanguageForFilename } from '@/lib/markdown-code'
@@ -72,7 +78,8 @@ const SOURCE_OVERSCAN_LINES = 400
 // Math plugin for the static file preview, configured once at module scope.
 // Mirrors the chat transcript's plugin (`markdown-text.tsx`) — same memoized
 // KaTeX wrapper, with `singleDollarTextMath: true` so `$x$` renders inline.
-const previewMathPlugin = createMemoizedMathPlugin({ singleDollarTextMath: true })
+const previewMathPluginPending = createMemoizedMathPlugin({ singleDollarTextMath: true })
+const previewMathPluginLoaded = createMemoizedMathPlugin({ singleDollarTextMath: true })
 
 type EmptyStateTone = 'neutral' | 'warning'
 
@@ -498,6 +505,14 @@ const PREVIEW_REHYPE_PLUGINS = [...Object.values(defaultRehypePlugins), rehypePr
 
 export function MarkdownPreview({ filePath, text }: { filePath?: string; text: string }) {
   const mathText = useMemo(() => normalizeFilePreviewMath(text), [text])
+  const katexLoaded = useSyncExternalStore(subscribeKatexLoaded, isKatexLoaded, isKatexLoaded)
+  const mayContainMath = !katexLoaded && hasPotentialMath(mathText)
+
+  useEffect(() => {
+    if (mayContainMath) {
+      void ensureKatexLoaded().catch(() => {})
+    }
+  }, [mayContainMath])
 
   return (
     <PreviewNoteContext.Provider value={filePath}>
@@ -511,7 +526,7 @@ export function MarkdownPreview({ filePath, text }: { filePath?: string; text: s
           controls={false}
           mode="static"
           parseIncompleteMarkdown={false}
-          plugins={{ math: previewMathPlugin }}
+          plugins={{ math: katexLoaded ? previewMathPluginLoaded : previewMathPluginPending }}
           rehypePlugins={PREVIEW_REHYPE_PLUGINS}
           remarkPlugins={PREVIEW_REMARK_PLUGINS}
         >

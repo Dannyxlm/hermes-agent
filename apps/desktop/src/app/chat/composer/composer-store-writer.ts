@@ -1,4 +1,5 @@
 import { SLASH_COMMAND_RE } from '@hermes/shared'
+import { atom, type ReadableAtom } from 'nanostores'
 
 /**
  * Every fact the app derives from the assistant-ui composer text through
@@ -25,6 +26,8 @@ export function composerTextEdges(text: string): string {
 export const TYPING_STORE_IDLE_MS = 180
 
 export interface ComposerStoreWriter {
+  /** Isolated draft atom updated on every keystroke without waking thread-wide `useAuiState` subscribers. */
+  readonly draft: ReadableAtom<string>
   /** Write now, superseding any pending typed text. */
   now: (text: string) => void
   /** Per-keystroke path: write only when an edge flips, else after a typing pause. */
@@ -44,13 +47,17 @@ export interface ComposerStoreWriter {
  * and re-checks every `useAuiState` selector of every mounted message, so its
  * cost grows with the transcript (live: 19 ms of main-thread time per
  * keystroke once a long session's history is mounted, vs 0.5 ms on a short
- * one). Keystrokes go through `typing`, which coalesces a burst into one write.
+ * one). Keystrokes update the isolated `draft` atom immediately and go through
+ * `typing`, which coalesces a burst into one store write while keeping every
+ * `composerTextEdges` flush edge intact.
  */
 export function createComposerStoreWriter(
   write: (text: string) => void,
   idleMs = TYPING_STORE_IDLE_MS
 ): ComposerStoreWriter {
+  const $draft = atom('')
   let written = ''
+  let writtenEdges = composerTextEdges('')
   let pendingText: string | null = null
   let timer: ReturnType<typeof setTimeout> | undefined
 
@@ -65,7 +72,9 @@ export function createComposerStoreWriter(
 
   const now = (text: string) => {
     clear()
+    $draft.set(text)
     written = text
+    writtenEdges = composerTextEdges(text)
     write(text)
   }
 
@@ -76,9 +85,16 @@ export function createComposerStoreWriter(
   }
 
   const typing = (text: string) => {
-    if (composerTextEdges(text) !== composerTextEdges(written)) {
+    $draft.set(text)
+    const nextEdges = composerTextEdges(text)
+
+    if (nextEdges !== writtenEdges) {
       now(text)
 
+      return
+    }
+
+    if (text === written && pendingText === null) {
       return
     }
 
@@ -94,8 +110,10 @@ export function createComposerStoreWriter(
   const observed = (text: string) => {
     if (pendingText === null) {
       written = text
+      writtenEdges = composerTextEdges(text)
+      $draft.set(text)
     }
   }
 
-  return { cancel: clear, flush, now, observed, pending: () => pendingText !== null, typing }
+  return { cancel: clear, draft: $draft, flush, now, observed, pending: () => pendingText !== null, typing }
 }
