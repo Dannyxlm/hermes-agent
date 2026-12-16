@@ -20,6 +20,11 @@ import { $archivedSessions } from '@/store/sidebar-archive'
 
 const getSessionMock = vi.fn()
 
+vi.mock('@/api/sessions', async importOriginal => ({
+  ...await importOriginal<Record<string, unknown>>(),
+  getSessionsBatch: vi.fn(async () => null)
+}))
+
 vi.mock('@/hermes', async importOriginal => {
   const actual = await importOriginal<Record<string, unknown>>()
 
@@ -450,6 +455,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
       ],
       'local'
     )
+    await Promise.resolve()
     await applySessionsChangeDelta(
       [
         {
@@ -481,6 +487,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
       ],
       'local'
     )
+    await Promise.resolve()
     await applySessionsChangeDelta(
       [
         {
@@ -512,6 +519,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
       ],
       'local'
     )
+    await Promise.resolve()
     tombstoneSessions(['s-aba'])
     setSessions($sessions.get().filter(r => r.id !== 's-aba'))
     untombstoneSessions(['s-aba'])
@@ -699,6 +707,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
       ],
       'local'
     )
+    await Promise.resolve()
 
     // 2. A newer sequence-gap refresh commits fresh data to BOTH recents and projectTree.
     const treeStartedAt = nextDeltaFenceTick()
@@ -776,6 +785,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
 
     // User switches connections while row 1's GET is in flight -> resetLiveSync() bumps boot generation
     // and the sidebar now holds the new connection's chat.
+    await Promise.resolve()
     resetLiveSync()
     setSessions([makeSession({ id: 's-new-conn', last_active: 5000, title: 'New connection chat' })])
 
@@ -783,8 +793,8 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
     const result = await pendingBatch
 
     expect(result).toEqual({ fallbackToFullRefresh: false, needsProjectTreeRefresh: false, stalePortalProjects: [], touchedArchived: false })
-    // Neither row 1 nor row 2 from the outgoing connection should be fetched/inserted, and s-new-conn must remain intact.
-    expect(getSessionMock).toHaveBeenCalledTimes(1)
+    // Both reads started together. Neither may overwrite the new connection.
+    expect(getSessionMock).toHaveBeenCalledTimes(2)
     expect($sessions.get().map(r => r.id)).toEqual(['s-new-conn'])
   })
 
@@ -997,6 +1007,7 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
       ],
       'local'
     )
+    await Promise.resolve()
 
     // Fresher recents and non-explicit portal shelf refreshes commit while the delta GET is in flight.
     recordDeltaRefreshCommit({

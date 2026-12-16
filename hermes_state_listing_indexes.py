@@ -1,12 +1,9 @@
-"""Optional listing accelerators. Install only after draining the profile offline."""
+"""Install the pinned listing index on a drained profile before its next writable open."""
 from pathlib import Path
 import sqlite3
 
 
 LISTING_INDEX_SQL = (
-    """CREATE INDEX IF NOT EXISTS idx_sessions_listing_scope
-    ON sessions(archived, source, hidden, message_count, parent_session_id, model_config,
-                session_key, created_source, cwd, id, started_at, last_activity_at)""",
     """CREATE INDEX IF NOT EXISTS idx_sessions_listing_pinned
     ON sessions(pinned, started_at DESC) WHERE pinned = 1""",
 )

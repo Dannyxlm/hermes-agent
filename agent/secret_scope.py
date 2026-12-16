@@ -398,6 +398,10 @@ def refresh_installed_secret_scope(hermes_home: Path) -> bool:
     values into the scope this fire already holds. True when a scope was updated; False when none
     is installed, or when the installed scope belongs to another home than *hermes_home* (its stamp;
     unstamped means the process home): another home's secrets never replace it."""
+    # Plugin reconciliation replaces external values without a file write, even
+    # when discovery runs outside a bind. Retire both task and worker snapshots
+    # through their shared generation before any early return.
+    invalidate_env_file_cache(Path(hermes_home) / ".env")
     bound = _bound_secrets()
     scope = bound.mapping if bound is not None else None
     if not isinstance(scope, dict):

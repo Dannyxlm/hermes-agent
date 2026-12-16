@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import logging
 import math
+import sqlite3
 import threading
 import time
 import weakref
@@ -272,10 +273,33 @@ def touch_session_activity_coalesced(
 
 def _apply_pending_ts(conn, session_id: str, pending_ts: Optional[float]) -> None:
     if pending_ts is not None:
-        conn.execute(
+        from ..._schema_ddl import SESSIONS_LIST_REVISION_KEY
+        before_row = None
+        try:
+            before_row = conn.execute(
+                "SELECT value FROM state_meta WHERE key = ?",
+                (SESSIONS_LIST_REVISION_KEY,),
+            ).fetchone()
+        except sqlite3.Error:
+            before_row = None
+        cur = conn.execute(
             "UPDATE sessions SET last_activity_at=? WHERE id=? AND (last_activity_at IS NULL OR last_activity_at<?)",
             (pending_ts, session_id, pending_ts),
         )
+        if cur.rowcount > 0:
+            try:
+                after_row = conn.execute(
+                    "SELECT value FROM state_meta WHERE key = ?",
+                    (SESSIONS_LIST_REVISION_KEY,),
+                ).fetchone()
+                if after_row == before_row:
+                    conn.execute(
+                        "INSERT INTO state_meta(key, value) VALUES (?, 1) "
+                        "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+                        (SESSIONS_LIST_REVISION_KEY,),
+                    )
+            except sqlite3.Error:
+                pass
 
 
 def clear_session_activity_labels_coalesced(holder: StoreHolder, session_id: str) -> None:

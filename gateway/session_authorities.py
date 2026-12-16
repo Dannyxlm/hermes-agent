@@ -257,6 +257,28 @@ def require_serving(authority):
         raise AuthorityRefusal('runtime_retired')
 
 
+def resume_stamp(authority, ref):
+    """Loop-side identity of the mount and the route a worker is reading."""
+    require_serving(authority)
+    epoch = getattr(authority, 'epoch', None)
+    live = authority.sessions.get(ref.session_id)
+    if live is None:
+        return epoch, None
+    route = live.route
+    store = getattr(getattr(authority, 'runner', None), 'session_store', None)
+    target = getattr(getattr(store, '_entries', {}).get(route), 'session_id', None)
+    # Claims and settlements on the same mount advance the durable watermark.
+    # The attach loop retries those reads, while a replaced route is never reusable.
+    # The stream object identifies the mount. Its replay epoch can roll during the join.
+    return (epoch, live.event_stream, route, getattr(authority, '_route_epochs', {}).get(route, 0),
+            target, getattr(authority, 'rotated_owners', {}).get(ref.session_id))
+
+
+def check_resume(authority, ref, stamp):
+    if resume_stamp(authority, ref) != stamp:
+        raise AuthorityRefusal('stale_generation' if ref.session_id in authority.sessions else 'not_found')
+
+
 def admission_owner(authority, session_id):
     """The admission identity a physical store row answers to: its compression root, then the
     local creation id a canonical reset forks under (a reset child is not a compression child, so
@@ -316,7 +338,12 @@ async def async_owner_scope(authority):
     if not home.is_absolute():
         yield  # owner_scope binds nothing for a symbolic id
         return
-    prepared = await asyncio.to_thread(_prepare_owner_scope, home)
+    from agent.prepared_scopes import cached_owner_scope, scope_generation
+    while True:
+        generation = scope_generation()
+        prepared = await asyncio.to_thread(cached_owner_scope, home, _prepare_owner_scope)
+        if generation == scope_generation():
+            break
     if prepared is None:
         yield
         return

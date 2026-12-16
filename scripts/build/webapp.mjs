@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Pure browser-renderer compilation. The workspace is prepared by the caller
 // (apps/desktop/scripts/build-webapp.mjs); the receipt certifies the checkout.
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { constants as zlibConstants, gzipSync } from 'node:zlib'
 import { frontendArgs, isMain, productOutput, withProduct, workspaceTool } from './frontend-common.mjs'
 import { buildInputs, outputIntact, recordProduct, sourceHash } from './freshness.mjs'
 
@@ -64,6 +65,37 @@ export function keepPreviousGeneration(previous, next) {
   return kept
 }
 
+const compressibleAssetExtensions = new Set(['.js', '.css', '.svg', '.json'])
+
+// Emit deterministic level-9 `.gz` sidecars alongside `assets/` `.js`, `.css`, `.svg`, and `.json`
+// files for nginx `gzip_static on`. Originals are preserved and symlinks are skipped.
+export function compressStaticAssets(productDir) {
+  const assetsDir = join(productDir, 'assets')
+  if (!existsSync(assetsDir)) return []
+  const emitted = []
+  const walk = dir => {
+    for (const name of readdirSync(dir).sort()) {
+      const full = join(dir, name)
+      const stat = lstatSync(full)
+      if (stat.isSymbolicLink()) continue
+      if (stat.isDirectory()) {
+        walk(full)
+        continue
+      }
+      if (!stat.isFile()) continue
+      if (!compressibleAssetExtensions.has(extname(name).toLowerCase())) continue
+      const compressed = gzipSync(readFileSync(full), { level: zlibConstants.Z_BEST_COMPRESSION })
+      // Normalize RFC 1952 OS byte (offset 9) to Unix (0x03) so macOS/Linux/Windows emit identical bytes.
+      if (compressed.length >= 10) compressed[9] = 0x03
+      const gzPath = `${full}.gz`
+      writeFileSync(gzPath, compressed)
+      emitted.push(relative(productDir, gzPath).replaceAll('\\', '/'))
+    }
+  }
+  walk(assetsDir)
+  return emitted
+}
+
 export async function buildWebapp({ source, workspace, out }) {
   if (!workspace) throw new Error('A prepared Webapp workspace is required')
   const app = 'apps/desktop'
@@ -92,8 +124,9 @@ export async function buildWebapp({ source, workspace, out }) {
       build: { outDir: product, emptyOutDir: true, manifest: manifestName },
     })
     if (!existsSync(join(product, 'index.html'))) throw new Error('Webapp build did not produce index.html')
-    // Before the receipt, whose output hash covers the kept files too.
+    // Before the receipt, whose output hash covers the kept files and pre-compressed .gz sidecars too.
     keepPreviousGeneration(out, product)
+    compressStaticAssets(product)
     recordProduct({ source, product: 'webapp', out: product, inputs })
   }, { source })
   return { out, index: join(out, 'index.html') }

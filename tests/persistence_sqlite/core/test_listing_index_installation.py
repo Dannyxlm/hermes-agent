@@ -1,12 +1,17 @@
-"""Listing accelerators never install during a user's browse or chat open."""
+"""Writable opens install partial indexes. Offline maintenance can prebuild the pin index."""
 import sqlite3
 
 import pytest
 
 from tests.persistence_sqlite.core._fork_store import SessionDB
 
-# idx_state_meta_local_lineage is created by schema init (upstream expression index), not here.
-INDEXES = {'idx_sessions_listing_scope', 'idx_sessions_listing_pinned'}
+PINNED = 'idx_sessions_listing_pinned'
+INDEXES = {
+    PINNED,
+    'idx_work_launches_thread_child',
+    'idx_sessions_visible_msg1_source',
+    'idx_sessions_delegate_from',
+}
 
 
 def index_names(path):
@@ -15,7 +20,7 @@ def index_names(path):
 
 
 @pytest.mark.parametrize('reopen', [False, True])
-def test_optional_listing_indexes_are_not_installed_by_writable_open(tmp_path, reopen):
+def test_writable_open_installs_partial_listing_indexes(tmp_path, reopen):
     path = tmp_path / 'state.db'
     with SessionDB(db_path=path) as db:
         db.create_session('chat', 'mobile')
@@ -25,7 +30,15 @@ def test_optional_listing_indexes_are_not_installed_by_writable_open(tmp_path, r
             db.append_message('chat', 'assistant', 'world')
     with SessionDB(db_path=path, read_only=True) as db:
         assert db.list_sessions_rich()[0]['preview'] == 'hello'
-    assert not INDEXES.intersection(index_names(path)), 'opening or browsing must not build optional indexes'
+    names = index_names(path)
+    assert INDEXES <= names
+    assert 'idx_sessions_listing_scope' not in names
+
+
+def remove_pin_index(path):
+    # Simulate a drained store from before writable opens installed the pin index.
+    with sqlite3.connect(path) as conn:
+        conn.execute('DROP INDEX idx_sessions_listing_pinned')
 
 
 def test_offline_install_is_idempotent_and_preserves_fallback_rows(tmp_path):
@@ -35,12 +48,18 @@ def test_offline_install_is_idempotent_and_preserves_fallback_rows(tmp_path):
     with SessionDB(db_path=path) as db:
         db.create_session('chat', 'mobile')
         db.append_message('chat', 'user', 'hello')
-        before = db.list_sessions_rich()
+        db.set_session_pinned('chat', True)
+    remove_pin_index(path)
+    with SessionDB(db_path=path, read_only=True) as db:
+        before = db.list_sessions_rich(limit=0, include_pinned=True)
+    assert [row['id'] for row in before] == ['chat']
+    names = index_names(path)
+    assert PINNED not in names
     install_listing_indexes(tmp_path)
-    assert INDEXES.issubset(index_names(path))
+    assert index_names(path) == names | {PINNED}
     install_listing_indexes(tmp_path)
     with SessionDB(db_path=path, read_only=True) as db:
-        assert db.list_sessions_rich() == before
+        assert db.list_sessions_rich(limit=0, include_pinned=True) == before
     with sqlite3.connect(path) as conn:
         assert conn.execute('PRAGMA quick_check').fetchall() == [('ok',)]
 
@@ -65,15 +84,17 @@ def test_offline_install_refuses_writer_and_rolls_back_partial_ddl(tmp_path, mon
     path = tmp_path / 'state.db'
     with SessionDB(db_path=path):
         pass
+    remove_pin_index(path)
+    before = index_names(path)
     with sqlite3.connect(path) as writer:
         writer.execute('BEGIN IMMEDIATE')
         with pytest.raises(sqlite3.OperationalError, match='locked'):
             indexes.install_listing_indexes(tmp_path)
-    assert not INDEXES.intersection(index_names(path))
+    assert index_names(path) == before
     monkeypatch.setattr(indexes, 'LISTING_INDEX_SQL', (*indexes.LISTING_INDEX_SQL, 'CREATE INDEX bad ON missing_table(x)'))
     with pytest.raises(sqlite3.OperationalError, match='no such table'):
         indexes.install_listing_indexes(tmp_path)
-    assert not INDEXES.intersection(index_names(path))
+    assert index_names(path) == before
 
 
 def test_offline_install_does_not_create_missing_store(tmp_path):
@@ -91,9 +112,9 @@ def test_offline_install_refuses_unknown_same_name_index_without_rebuilding(tmp_
     with SessionDB(db_path=path):
         pass
     with sqlite3.connect(path) as conn:
-        conn.execute('CREATE INDEX idx_sessions_listing_scope ON sessions(id)')
+        conn.execute('DROP INDEX idx_sessions_listing_pinned')
+        conn.execute('CREATE INDEX idx_sessions_listing_pinned ON sessions(id)')
     with pytest.raises(ValueError, match='Unexpected definition'):
         install_listing_indexes(tmp_path)
-    assert INDEXES.intersection(index_names(path)) == {'idx_sessions_listing_scope'}
     with sqlite3.connect(path) as conn:
-        assert conn.execute("PRAGMA index_info('idx_sessions_listing_scope')").fetchall() == [(0, 0, 'id')]
+        assert conn.execute("PRAGMA index_info('idx_sessions_listing_pinned')").fetchall() == [(0, 0, 'id')]

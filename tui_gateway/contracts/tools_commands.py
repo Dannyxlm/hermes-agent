@@ -212,6 +212,7 @@ class CommandsCatalogParams(Params):
     session_id: str | None = None
     profile: str | None = None
     since_revision: str | None = None
+    known_revision: str | None = None
     include_entries: bool = False
 
 
@@ -255,6 +256,7 @@ class CommandsCatalogResult(Result):
     catalog_version: int | None = None
     profile: str | None = None
     revision: str | None = None
+    unchanged: bool | None = None
     observed_at: str | None = None
     entries: list[LiveCatalogEntry] = Field(default_factory=list)
     pairs: list[list[str]] = Field(default_factory=list)

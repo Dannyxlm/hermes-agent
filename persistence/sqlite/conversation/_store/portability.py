@@ -190,6 +190,7 @@ get_session_rich_row = _get_session_rich_row
 
 def _get_session_rich_rows_batch(
     holder: StoreHolder, session_ids, compact_rows: bool = False, *, include_preview: bool = True,
+    flush_tokens: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Enriched rows for many sessions in one query, keyed by id; missing ids are absent
     (a page of compression tips resolves in one round trip)."""
@@ -204,12 +205,15 @@ def _get_session_rich_rows_batch(
         for start in range(0, len(ids), _CHUNK):
             result.update(
                 _get_session_rich_rows_batch(
-                    holder, ids[start:start + _CHUNK], compact_rows=compact_rows, include_preview=include_preview,
+                    holder, ids[start:start + _CHUNK], compact_rows=compact_rows,
+                    include_preview=include_preview, flush_tokens=flush_tokens,
                 )
             )
         return result
-    # Same read-your-writes guarantee as list_sessions_rich.
-    holder.flush_token_counts()
+    # Same read-your-writes guarantee as list_sessions_rich for exact-usage callers;
+    # barrier-free compact-batch readers opt out via ``flush_tokens=False``.
+    if flush_tokens:
+        holder.flush_token_counts()
     query = _rich_select(
         _compact_session_cols(holder.db_path.parent) if compact_rows else "s.*", f"s.id IN ({','.join('?' for _ in ids)})",
         prompt_select=None if compact_rows else f", {_PROMPT_RESOLVED_SQL}",
@@ -219,6 +223,15 @@ def _get_session_rich_rows_batch(
     if include_preview:
         hydrate_branch_first_messages(holder, rows)
     return {s["id"]: s for s in rows}
+
+
+def get_session_compact_rows_batch(
+    holder: StoreHolder, session_ids, *, include_preview: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Pure-read compact session rows for *session_ids* without invoking ``flush_token_counts()``."""
+    return _get_session_rich_rows_batch(
+        holder, session_ids, compact_rows=True, include_preview=include_preview, flush_tokens=False,
+    )
 
 
 def list_skill_scaffolded_sessions(holder: StoreHolder, limit: int = 200) -> list[dict[str, Any]]:

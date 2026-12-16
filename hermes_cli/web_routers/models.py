@@ -8,9 +8,11 @@ import asyncio
 import concurrent.futures
 import contextvars
 import logging
-from typing import Optional
+from pathlib import Path
+from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
+from hermes_constants import get_hermes_home
 
 from hermes_cli.web_deps import LateState, late
 from hermes_cli.web_server_config import (
@@ -172,37 +174,132 @@ def get_model_info(profile: Optional[str] = None):
         return dict(_EMPTY_MODEL_INFO)
 
 
+def _model_options_data_generation(profile: Optional[str]) -> tuple[Any, ...]:
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+
+    def _stamp(path: Path) -> Optional[tuple[int, int, int, int]]:
+        try:
+            st = path.stat()
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    with _config_profile_scope(profile):
+        home = get_hermes_home()
+        return (
+            WEB_SWR_CACHE.route_epoch("/api/model/options"),
+            _stamp(home / "config.yaml"),
+            _stamp(home / ".env"),
+            _stamp(home / "auth.json"),
+        )
+
+
+def _build_model_options_fast_or_refresh(
+    *, explicit_only: bool, include_unconfigured: bool, refresh: bool,
+) -> dict:
+    """When ``refresh=False``, avoid blocking on custom endpoint HTTP probes (fast non-blocking read).
+    Respects ``monkeypatch.setattr(hermes_cli.inventory, 'build_model_options_payload', ...)`` seams."""
+    from hermes_cli import inventory as inv
+
+    build_fn = inv.build_model_options_payload
+    if refresh or getattr(build_fn, "__module__", "") != "hermes_cli.inventory":
+        return build_fn(
+            inv.load_picker_context(),
+            explicit_only=bool(explicit_only),
+            include_unconfigured=bool(include_unconfigured),
+            refresh=bool(refresh),
+        )
+    ctx = inv.load_picker_context()
+    payload = inv.build_models_payload(
+        ctx,
+        explicit_only=bool(explicit_only),
+        include_unconfigured=bool(include_unconfigured),
+        picker_hints=True,
+        canonical_order=True,
+        pricing=True,
+        pricing_cache_only=True,
+        capabilities=True,
+        featured=True,
+        for_picker=True,
+        fast_custom_probe=True,
+        refresh=False,
+        probe_custom_providers=False,
+        probe_current_custom_provider=False,
+        non_blocking_catalogs=True,
+    )
+    inv._apply_limits(payload["providers"])
+    inv._apply_usage(payload["providers"])
+    inv._prewarm_pricing_async(
+        payload["providers"],
+        current_provider=ctx.current_provider,
+        current_base_url=ctx.current_base_url,
+    )
+    return payload
+
+
 @router.get("/api/model/options")
 async def get_model_options(
     profile: Optional[str] = None,
     refresh: bool = False,
     include_unconfigured: bool = False,
     explicit_only: bool = False,
+    request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
 ):
     """Authenticated providers + curated model lists — REST twin of the ``model.options``
     JSON-RPC on tui_gateway, same response shape so ``ModelPickerDialog`` shares the types.
     ``profile`` scopes the picker context so the Models page reads the SAME profile
     /api/model/set writes. ``refresh`` busts the per-provider model-id disk cache
     (picker's explicit "Refresh Models"); normal opens stay on the 1h cache."""
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        WEB_SWR_CACHE,
+        canonical_args,
+        verify_request_scope,
+        workspace_scope_id,
+    )
+
+    # Auth MUST be verified BEFORE cache lookup.
+    scope = verify_request_scope(request)
+
     with http_failure("GET /api/model/options failed", 500, detail="Failed to list model options"):
         skew_msg = _dashboard_code_skew_guard()
         if skew_msg:
             _log.warning("GET /api/model/options refused: %s", skew_msg)
             raise HTTPException(status_code=503, detail=f"Restart required: {skew_msg}")
 
-        from hermes_cli.inventory import build_model_options_payload, load_picker_context
+        data_gen = await run_in_threadpool(lambda: _model_options_data_generation(profile))
+        cache_key = SwrRepresentationKey(
+            route="/api/model/options",
+            operation="get_model_options",
+            scope=scope,
+            workspace=workspace_scope_id(profile),
+            args=canonical_args(
+                profile=(profile or "").strip(),
+                include_unconfigured=bool(include_unconfigured),
+                explicit_only=bool(explicit_only),
+            ),
+            data_generation=data_gen,
+        )
 
-        def _build_payload_scoped() -> dict:
-            # Full sync picker build off the event loop under the requested profile.
-            # _config_profile_scope (contextvar only, no skill-module lock): the build can
-            # block 15s on a models.dev cache miss, and _profile_scope's RLock held across
-            # that starves concurrent /api/config and freezes the server.
-            with _config_profile_scope(profile):
-                return build_model_options_payload(
-                    load_picker_context(), explicit_only=bool(explicit_only),
-                    include_unconfigured=bool(include_unconfigured), refresh=bool(refresh))
+        async def _build_payload_scoped() -> dict:
+            def _sync() -> dict:
+                with _config_profile_scope(profile):
+                    return _build_model_options_fast_or_refresh(
+                        explicit_only=bool(explicit_only),
+                        include_unconfigured=bool(include_unconfigured),
+                        refresh=bool(refresh),
+                    )
 
-        return await run_in_threadpool(_build_payload_scoped)
+            return await run_in_threadpool(_sync)
+
+        return await WEB_SWR_CACHE.get_or_fetch(
+            cache_key,
+            _build_payload_scoped,
+            fresh_ttl_s=15.0,
+            stale_ttl_s=60.0,
+            bypass_cache=bool(refresh),
+            is_complete=lambda v: isinstance(v, dict) and "providers" in v,
+        )
 
 
 def _nous_recommended_default() -> dict:
@@ -462,4 +559,7 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
                         scope, provider, model, task, base_url, api_key,
                         reasoning_effort=reasoning_effort, prepared=prepared)
 
-        return await asyncio.to_thread(_apply_assignment)
+        result = await asyncio.to_thread(_apply_assignment)
+        from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+        WEB_SWR_CACHE.bump_epoch("/api/model/options")
+        return result

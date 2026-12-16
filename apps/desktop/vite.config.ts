@@ -170,7 +170,8 @@ export default defineConfig(({ command }) => ({
     chunkSizeWarningLimit: 25000,
     rolldownOptions: {
       output: {
-        advancedChunks: {
+        codeSplitting: {
+          minSize: 40_000,
           groups: [
             // Shared foundations FIRST (first match wins): an unmatched
             // module shared by the entry and a heavy chunk gets merged INTO
@@ -192,14 +193,22 @@ export default defineConfig(({ command }) => ({
               test: /node_modules[\\/](react|react-dom|scheduler|react-router|@tanstack[\\/]react-query)[\\/]/
             },
             {
+              name: 'vendor-ui',
+              test: /node_modules[\\/](radix-ui|@radix-ui|lucide-react|@tabler[\\/]icons-react|motion|framer-motion|cmdk|@dnd-kit|use-stick-to-bottom|@nanostores|nanostores|class-variance-authority|tailwind-merge)[\\/]/
+            },
+            {
+              name: 'vendor-assistant',
+              test: /node_modules[\\/](@assistant-ui|streamdown|remend|marked)[\\/]/
+            },
+            {
               name: 'vendor-md',
-              test: /node_modules[\\/](property-information|hast-util-[^\\/]+|mdast-util-[^\\/]+|micromark[^\\/]*|unist-util-[^\\/]+|vfile[^\\/]*|unified|stringify-entities|space-separated-tokens|comma-separated-tokens|zwitch|html-void-elements|devlop|style-to-js|style-to-object|clsx)[\\/]/
+              test: /node_modules[\\/](property-information|hast-util-[^\\/]+|mdast-util-[^\\/]+|micromark[^\\/]*|unist-util-[^\\/]+|vfile[^\\/]*|unified|remark-[^\\/]+|rehype-[^\\/]+|stringify-entities|space-separated-tokens|comma-separated-tokens|zwitch|html-void-elements|devlop|style-to-js|style-to-object|clsx)[\\/]/
             },
             // Shared utility packages the entry ALSO uses — kept out of the
             // heavy groups for the same boot-path reason.
             {
               name: 'vendor-util',
-              test: /node_modules[\\/](lodash-es|es-toolkit|dayjs|d3-array|d3-color|d3-force|d3-interpolate|d3-time[^\\/]*|dompurify)[\\/]/
+              test: /node_modules[\\/](lodash-es|es-toolkit|dayjs|d3-array|d3-color|d3-force|d3-interpolate|d3-time[^\\/]*|dompurify|js-yaml|yaml|semver|fflate|ignore)[\\/]/
             },
             // One chunk per heavyweight, lazy-only library family.
             // @streamdown/code lives WITH shiki because it statically imports
@@ -210,7 +219,36 @@ export default defineConfig(({ command }) => ({
               name: 'shiki',
               test: /node_modules[\\/](shiki|@shikijs[\\/](?!langs[\\/]|themes[\\/])[^\\/]+|react-shiki|@streamdown[\\/]code|oniguruma-to-es|oniguruma-parser|regex(-[^\\/]+)?)[\\/]/
             },
-            { name: 'katex', test: /node_modules[\\/]katex[\\/]/ }
+            {
+              name: 'codemirror',
+              test: /node_modules[\\/](@codemirror|@lezer)[\\/]/
+            },
+            { name: 'katex', test: /node_modules[\\/]katex[\\/]/ },
+            { name: 'xterm', test: /node_modules[\\/]@xterm[\\/]/ },
+            // Coalesce core app micro-chunks (store/api/lib/ui/en-i18n) that
+            // are already on the eager boot graph so the browser fetches ~20-30
+            // chunks instead of ~200 tiny shared files, without pulling lazy
+            // routes, plugins, non-English locales, or heavy embeds into boot.
+            {
+              name: 'app-i18n-en',
+              test: /src[\\/]i18n[\\/](en(?:_[^\\/]+)?|index|context|catalog|backend-packs)\.tsx?$/
+            },
+            {
+              name: 'app-core',
+              test: /src[\\/](store|api|contrib|hooks|themes|hermes)[\\/]/
+            },
+            {
+              name: 'app-lib',
+              test: /src[\\/]lib[\\/](?!tour[\\/]|katex-memo)/
+            },
+            {
+              name: 'app-ui',
+              test: /src[\\/]components[\\/](ui|pane-shell)[\\/]/
+            },
+            {
+              name: 'app-shell',
+              test: /src[\\/]app[\\/](chat[\\/](?!right-rail[\\/]preview-file)|shell|session|gateway|contrib|hooks|overlays|redesign[\\/](?!design-system[\\/]))/
+            }
           ]
         }
       }

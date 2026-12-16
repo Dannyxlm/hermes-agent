@@ -3,9 +3,11 @@ import { atom } from 'nanostores'
 import { clearLatestSessionMessagesPrefetch } from '@/api/sessions'
 import { resetLiveRuntimeTracking } from '@/app/contrib/hooks/use-background-sync'
 import { resetSidebarBatchCapability } from '@/hermes'
+import { wipeAuthBoundCaches } from '@/lib/auth-cache-lifecycle'
 import { resetGithubPrPreviews } from '@/lib/github-pr-links'
 import { resetLinearIssuePreviews } from '@/lib/linear-issue-links'
 import { invalidateProfileScopedQueries } from '@/lib/query-client'
+import { wipeSwrIdb } from '@/lib/swr-idb'
 import { clearArtifactRegistry } from '@/store/artifacts'
 import { invalidateCronJobsRequests, setCronJobs } from '@/store/cron'
 import { resetDeadSessionPrune } from '@/store/dead-session-prune'
@@ -43,6 +45,7 @@ import { resetSidebarSnapshotLiveState } from '@/store/sidebar-snapshot'
 import { reloadOpenStarmapGraph, resetStarmapGraph } from '@/store/starmap'
 import { clearAllSessionTodos } from '@/store/todos'
 import { clearToolOutputExpansions } from '@/store/tool-output-expansion'
+import { clearTranscriptHoverPrefetch } from '@/store/transcript-hover-prefetch'
 import { clearTranscriptTailPaging } from '@/store/transcript-tail'
 import { clearTranscriptTails } from '@/store/transcript-tail-cache'
 
@@ -302,12 +305,15 @@ export function wipeSessionListsForGatewaySwitch(): void {
   // registry and any rail tab pointing into it go with them.
   clearArtifactRegistry()
 
-  // Cached transcript tails belong to the PREVIOUS backend's sessions; a
-  // different backend can recycle stored ids, and painting another machine's
-  // conversation under a same-named id is worse than a loader. Wipe both the
-  // persisted cache and the in-memory paging entries — the latter are keyed by
-  // owner, so a survivor from the old backend would sit beside the new one and
-  // fail the unique-match lookup that shows "Show earlier".
+  // Cached transcript tails, sidebar snapshots, and any registered auth-bound
+  // caches (e.g. Wave 3 IDB/hover caches) belong to the PREVIOUS backend's
+  // sessions; a different backend can recycle stored ids, and painting another
+  // machine's conversation under a same-named id is worse than a loader. Wipe
+  // all auth-bound caches (bumping logoutEpoch to block stale/other-tab writes
+  // while re-arming this tab for the incoming gateway) plus in-memory paging.
+  wipeAuthBoundCaches({ rearmTab: true, reason: 'gateway-switch' })
+  void wipeSwrIdb()
+  clearTranscriptHoverPrefetch()
   clearTranscriptTails()
   clearLatestSessionMessagesPrefetch()
   clearTranscriptTailPaging()

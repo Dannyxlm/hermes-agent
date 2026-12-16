@@ -147,8 +147,40 @@ describe('useBackgroundSync profile-scoped session refresh', () => {
     expect(refreshSessions).toHaveBeenCalledTimes(1)
   })
 
+  it('issues no idle live-status or inventory reads over five focused minutes with push', async () => {
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
+    $changeEventsAvailable.set(true)
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({
+      connections: [], gateway_shared_with: ['default'], profiles: [{ name: 'default' }]
+    }))
+    const request = vi.fn(async () => ({ sessions: [] }))
+    const inventory = () => fetch.mock.calls.map(([url]) => new URL(String(url), window.location.href).pathname)
+      .filter(path => /\/api\/(profiles|status|gateway-connections)$/.test(path))
+    vi.stubGlobal('__HERMES_UI_SURFACE__', 'webapp')
+    seedWebappSession('served-token')
+    try {
+      expect(installBrowserDesktopBridge()).toBe(true)
+      const desktop = window.hermesDesktop
+      await desktop.connections?.list()
+      await desktop.getAgentRoster?.()
+      render('default', 'local', async () => undefined, request as GatewayRequestMock)
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(inventory()).toEqual(expect.arrayContaining(['/api/profiles', '/api/status', '/api/gateway-connections']))
+      request.mockClear()
+      fetch.mockClear()
+      await act(async () => { await vi.advanceTimersByTimeAsync(300_000) })
+      expect(request).not.toHaveBeenCalled()
+      expect(inventory()).toEqual([])
+    } finally {
+      fetch.mockRestore()
+      clearWebappSession()
+      vi.unstubAllGlobals()
+      Reflect.deleteProperty(window, 'hermesDesktop')
+    }
+  })
+
   it('reloads archived sessions after an external session change while the Archived view is open', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
     $changeEventsAvailable.set(true)
     $sidebarShowArchived.set(true)
     render('default', 'local', async () => undefined)
@@ -161,7 +193,7 @@ describe('useBackgroundSync profile-scoped session refresh', () => {
   })
 
   it('defers heavy session-list refreshes while unfocused and catches up on focus', async () => {
-    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    const hasFocus = vi.spyOn(window.document, 'hasFocus').mockReturnValue(false)
     const refreshSessions = vi.fn(async () => undefined)
     $changeEventsAvailable.set(true)
     render('default', 'local', refreshSessions)
@@ -350,7 +382,7 @@ describe('useBackgroundSync keeps a quiet working turn live', () => {
   })
 
   it('while the window is not focused', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(false)
     startQuietTurn()
     render('default', 'local', async () => undefined, working)
 
@@ -364,7 +396,7 @@ describe('useBackgroundSync keeps a quiet working turn live', () => {
   })
 
   it('on battery, where the backstop poll is slower than the silence window', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
     $onBattery.set(true)
     startQuietTurn()
     render('default', 'local', async () => undefined, working)
@@ -378,7 +410,7 @@ describe('useBackgroundSync keeps a quiet working turn live', () => {
   })
 
   it('while the gateway stops answering', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(false)
     startQuietTurn()
     const request = vi.fn(working)
     render('default', 'local', async () => undefined, request as GatewayRequestMock)
@@ -397,7 +429,7 @@ describe('useBackgroundSync keeps a quiet working turn live', () => {
   })
 
   it('and settles it once the backend reports it over', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(false)
     startQuietTurn()
     const request = vi.fn(working)
     render('default', 'local', async () => undefined, request as GatewayRequestMock)

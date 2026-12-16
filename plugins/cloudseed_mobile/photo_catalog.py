@@ -63,7 +63,10 @@ def integer(value, low, high):
 
 
 class PhotoCatalog:
-    def __init__(self, path: Path, free_bytes=None):
+    def __init__(self, path: Path, free_bytes=None, *, pooled=False):
+        self._pooled = pooled
+        self._connections = {}
+        self._locks = {False: threading.Lock(), True: threading.Lock()}
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.free_bytes = free_bytes or (
@@ -75,6 +78,17 @@ class PhotoCatalog:
             if identity is None or _INITIALIZED.get(key) != identity:
                 self._initialize()
                 _INITIALIZED[key] = _catalog_identity(self.path)
+            self._identity = _INITIALIZED[key]
+
+    def current(self):
+        return self._identity == _catalog_identity(self.path)
+
+    def close(self):
+        for readonly, lock in self._locks.items():
+            with lock:
+                db = self._connections.pop(readonly, None)
+                if db is not None:
+                    db.close()
 
     def _initialize(self):
         with self.connection() as db:
@@ -104,25 +118,43 @@ class PhotoCatalog:
             """)
         self.path.chmod(0o600)
 
-    @contextmanager
-    def connection(self, readonly=False):
+    def _connect(self, readonly):
+        # health: allow HX015 -- private catalog.sqlite3, never a byte-probed state.db
         db = sqlite3.connect(
             read_only_db_uri(self.path) if readonly else self.path,
-            uri=readonly, timeout=15, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        if not readonly:
-            db.execute("PRAGMA secure_delete=ON")
+            uri=readonly, timeout=15, isolation_level=None, check_same_thread=not self._pooled)
         try:
-            # A deferred read transaction keeps multi-query projections coherent
-            # without taking the writer reservation held by BEGIN IMMEDIATE.
-            db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
-            yield db
-            db.commit()
+            db.row_factory = sqlite3.Row
+            if not readonly:
+                db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA secure_delete = FAST")
+            return db
         except BaseException:
-            db.rollback()
-            raise
-        finally:
             db.close()
+            raise
+
+    @contextmanager
+    def connection(self, readonly=False):
+        # One exclusive checkout per mode. A WAL reader can run beside the writer.
+        with self._locks[readonly]:
+            db = self._connections.get(readonly) or self._connect(readonly)
+            try:
+                db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
+                yield db
+                db.commit()
+            except BaseException:
+                # Discard even if rollback itself fails. Never lend a dirty transaction.
+                self._connections.pop(readonly, None)
+                try:
+                    db.rollback()
+                finally:
+                    db.close()
+                raise
+            else:
+                if self._pooled:
+                    self._connections[readonly] = db
+                else:
+                    db.close()
 
     def _device(self, db, device, profile, principal=None, secret=None, disabled=False):
         try:

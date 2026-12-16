@@ -15,7 +15,7 @@ import time
 import weakref
 from pathlib import Path
 import time as _time_mod
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 
 from .change_notice_log import ChangeNoticeLog
 from .method_ctx import HandlerRegistry, bind_module
@@ -46,8 +46,25 @@ def wake_change_watcher() -> None:
     _watcher_wakeup.set()
 
 
+def _watch_config() -> dict:
+    """Borrow the effective user snapshot on a warm hit, preserving missing-key semantics."""
+    from agent.safe_worker_policy import worker_config_snapshot
+    from hermes_cli import config, config_effective
+    from hermes_cli.config_backend import user_config_ignored
+
+    if worker_config_snapshot() is None and not user_config_ignored():
+        path = _active_config_path()
+        try:
+            sig = config._load_config_cache_sig(path)[1]
+        except OSError:
+            return _load_cfg()
+        if sig and (hit := config_effective._effective_cache_hit(str(path), sig)):
+            return hit[0]
+    return _load_cfg()
+
+
 def resolve_skin() -> dict:
-    return skin_payload(_load_cfg())
+    return skin_payload(_watch_config())
 
 
 def skin_payload(config: dict) -> dict:
@@ -179,7 +196,7 @@ def _skin_sig() -> tuple[str, float | None]:
     their name moves; a user skin's mtime lets an in-place color edit repaint too."""
     from hermes_cli.skin_engine import configured_skin_name
 
-    name = configured_skin_name(_load_cfg())
+    name = configured_skin_name(_watch_config())
     try:
         return name, (_watcher_home() / "skins" / f"{name}.yaml").stat().st_mtime
     except OSError:
@@ -421,7 +438,7 @@ def _active_pet():
 
 def _pet_sig() -> tuple:
     """(slug, spritesheet revision, scale) of the active pet — ("off",) when none."""
-    display = _load_cfg().get("display") or {}
+    display = _watch_config().get("display") or {}
     pet_cfg = display.get("pet") if isinstance(display.get("pet"), dict) else {}
     if not pet_cfg or not is_truthy_value(pet_cfg.get("enabled"), default=False):
         return ("off",)
@@ -583,9 +600,13 @@ def _read_session_db_content_sig(db_path: Path):
                 signature = observation.signature
                 if "id" in observation.fields and (removed is None or observed or removed):
                     from tui_gateway import session_change_cursor
+                    from tui_gateway.change_notice_log import read_store_revisions_from_conn
+                    list_rev, struct_rev, schema_cookie = read_store_revisions_from_conn(conn)
                     session_change_cursor.observe(
                         db_path, observation.fields, observed, removed_ids=removed,
-                        delegate_ids=lambda ids: reader.delegate_session_ids(ids, available))
+                        delegate_ids=lambda ids: reader.delegate_session_ids(ids, available),
+                        list_revision=list_rev, structure_revision=struct_rev,
+                        store_schema_cookie=schema_cookie)
         if version is not None and observation is not None:
             _session_projection_cache[cache_key] = observation
     except Exception:
@@ -726,6 +747,17 @@ def _reset_change_notice_state() -> None:
         _room_subscribers.clear()
 
 
+_watch_hub = None
+
+
+def _dirty_stores(group: str, paths: set[Path]) -> set[Path]:
+    # Requests and push workers always take a live sample. Only the watcher
+    # consumes hints, and each signature still retries failed/busy reads.
+    if _watch_hub is None or threading.current_thread() is not _change_watcher_thread:
+        return paths
+    return _watch_hub.poll(group, paths)
+
+
 def _sessions_sig():
     """Per-profile session-table signatures across the active and served profile stores.
 
@@ -738,10 +770,20 @@ def _sessions_sig():
     from tui_gateway.change_notice_log import ProfileSessionSig
 
     sigs: dict[str, ProfileSessionSig] = {}
-    for profile, root in _watched_profile_homes().items():
-        location = store_location(profile_scope(home=root))
-        db_identity = None if location is None else _db_identity(location)
-        content_sig = None if location is None else _session_db_content_sig(location)
+    stores = {name: store_location(profile_scope(home=root))
+              for name, root in _watched_profile_homes().items()}
+    dirty = _dirty_stores("sessions", {path for path in stores.values() if path is not None})
+    for profile, location in stores.items():
+        db_identity = content_sig = None
+        if location is not None:
+            key = str(_resolve_path_cached(location))
+            cached = _sessions_db_sig_cache.get(key)
+            if location not in dirty and cached and (held := _store_probes.get(key)):
+                db_identity, content_sig = held[1], cached[1]
+                _note_observed(key)
+            else:
+                db_identity = _db_identity(location)
+                content_sig = _session_db_content_sig(location)
         sigs[profile] = ProfileSessionSig(
             db_path=location,
             db_identity=db_identity,
@@ -804,8 +846,15 @@ def _projects_sig():
 
     sigs: dict[str, tuple] = {}
     observed = {}
-    for profile, root in _watched_profile_homes().items():
+    homes = _watched_profile_homes()
+    dirty = _dirty_stores("projects", {root / "projects.db" for root in homes.values()})
+    for profile, root in homes.items():
         db = root / "projects.db"
+        previous = _project_observations.get(root)
+        if db not in dirty and previous and previous[0] is not None:
+            observed[root] = previous
+            sigs[profile] = (root, previous[0][0], previous[2])
+            continue
         version = None
         # During creation the file may not even have its SQLite header yet.
         with contextlib.suppress(OSError):
@@ -1032,7 +1081,7 @@ def _read_room_rows_on_conn(conn) -> dict:
     }
 
 
-def _cached_room_rows_sig(store: Path, target, placement: str) -> dict | None:
+def _cached_room_rows_sig(store: Path, target, placement: Literal["profile", "shared"]) -> dict | None:
     cache_key = str(store)
     cached = _room_store_sig_cache.get(cache_key)
     if not isinstance(target, Path):
@@ -1045,7 +1094,7 @@ def _cached_room_rows_sig(store: Path, target, placement: str) -> dict | None:
         if version is not None and cached is not None and cached[0] == version and not cached[2]:
             return cached[1]
         try:
-            rows = room_change_rows(target, placement=cast(Literal["profile", "shared"], placement))
+            rows = room_change_rows(target, placement=placement)
         except Exception:  # health: allow BLE001 -- preserve last good rows on transient store failure
             _room_store_sig_cache.pop(cache_key, None)
             if cached is not None and not cached[2]:
@@ -1109,8 +1158,12 @@ def _groups_sig() -> dict:
         with _room_probe_lock(stale_probe):
             _drop_room_store(stale_probe)
     rooms: dict[str, list] = {}
+    dirty = _dirty_stores("rooms", set(stores))
     for store, (target, placement) in stores.items():
-        for room_id, part in (_cached_room_rows_sig(store, target, placement) or {}).items():
+        cached = _room_store_sig_cache.get(str(store))
+        rows = (cached[1] if store not in dirty and cached and cached[0] is not None and not cached[2]
+                else _cached_room_rows_sig(store, target, placement))
+        for room_id, part in (rows or {}).items():
             rooms.setdefault(room_id, []).append((str(store), part))
     for service in services:
         with contextlib.suppress(Exception):  # health: allow BLE001 -- one broken service must not blind the rest
@@ -1375,6 +1428,8 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
     _change_broadcast_at[event] = finished
     if event == "skills.changed":
         from tui_gateway.command_discovery import note_skills_changed
+        from tools.skills_tool import clear_skills_cache
+        clear_skills_cache()
         note_skills_changed()
     if publish:
         with contextlib.suppress(Exception):
@@ -1452,19 +1507,192 @@ def _push_approval_mode_changes() -> None:
     poll_approval_modes(runner)
 
 
+_watcher_start_lock = threading.Lock()
 _skin_watcher_started = False
+
+
+_LEASE_POLL_S = 0.5
+_lease_watcher_started = threading.Event()
+# profile key → last epoch broadcast or seen (in-process transitions record theirs too, so a change
+# made by THIS process is not re-broadcast when its file write is noticed a tick later).
+_lease_epochs: dict[str, int] = {}
+_lease_mtimes: dict[str, int | None] = {}
+# profile key → (env mtime, launcher.pid mtime, launcher alive): the screen's running/display
+# identity. A start or stop made by another process (CLI, gateway auto-start) moves a file; a crash
+# leaves both files and only flips liveness.
+_runtime_marks: dict[str, tuple] = {}
+
+
+def _lease_event_payload(profile_key: str, lease) -> dict:
+    # Same shape and the same redaction (viewer_hash, never the raw id) as the in-process broadcast.
+    from bots.desktop.lease import public_view
+    return {"profile_key": profile_key, "lease": public_view(lease)}
+
+
+def _watched_lease_homes() -> list[Path]:
+    return [Path(_hermes_home), *_served_profile_homes]
+
+
+def _mtime(path: Path):
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _notify_agents_of_screen_change(profile_key: str, payload: dict) -> None:
+    """Stage the Bot Screen line as a per-turn note on that profile's live agents (#125830).
+
+    The system prompt is byte-stable and only rebuilt at compaction, so a screen started or
+    stopped mid-session would otherwise stay unknown to the model until then. The note rides
+    the one-shot user-message channel (``_gateway_turn_context_notes``, consumed by
+    ``agent/turn_context.py``), landing behind the cached prefix. Sessions may hold a fresh
+    agent per turn, so the note is staged on every live session of the profile, not just one.
+    ``payload`` is the just-broadcast display.status snapshot (``running``/``display`` and the
+    lease's public view), already read under the profile's home override."""
+    from hermes_constants import hermes_home_key
+    try:
+        from agent.prompt_builder import bot_screen_note
+        lease_view = payload.get("lease") if isinstance(payload.get("lease"), dict) else {}
+        line = bot_screen_note(bool(payload.get("running")), payload.get("display"),
+                               str(lease_view.get("holder") or ""))
+    except Exception:
+        return
+    if not line:
+        return
+    with _sessions_lock:
+        sids = [sid for sid, sess in _sessions.items() if isinstance(sess, dict) and sess.get("agent") is not None
+                and hermes_home_key(sess.get("profile_home") or get_process_hermes_home()) == profile_key]
+    for sid in sids:
+        agent = _sessions[sid]["agent"]
+        try:
+            prior = getattr(agent, "_gateway_turn_context_notes", "") or ""
+            agent._gateway_turn_context_notes = f"{prior}\n\n{line}" if prior else line
+        except Exception:
+            logger.debug("could not stage Bot Screen note on session %s", sid, exc_info=True)
+
+
+def _poll_runtime_files() -> None:
+    """Broadcast ``display.status`` when a home's screen started/stopped outside this process — a
+    file move (start/stop by the CLI or gateway) or the launcher dying without touching its files
+    (Xvnc crash: env and launcher.pid stay put, only the pid stops being live)."""
+    from hermes_constants import hermes_home_key, reset_hermes_home_override, set_hermes_home_override
+    from bots.desktop import runtime as _bd_runtime
+    for home in _watched_lease_homes():
+        key = hermes_home_key(home)
+        sd = home / "bot-desktop"
+        token = set_hermes_home_override(home)
+        try:
+            mark = (_mtime(sd / "env"), _mtime(sd / "launcher.pid"), _bd_runtime._launcher_pid() is not None)
+            first = key not in _runtime_marks
+            if _runtime_marks.get(key) == mark:
+                continue
+            _runtime_marks[key] = mark
+            if first:  # seeding: display.status carries the current state
+                continue
+            payload = _display_snapshot()
+        finally:
+            reset_hermes_home_override(token)
+        _broadcast_global_event("display.status", payload)
+        _notify_agents_of_screen_change(key, payload)
+
+
+_IDLE_CHECK_S = 30.0
+_last_idle_check = 0.0
+
+
+def _poll_idle_screens() -> None:
+    """Every _IDLE_CHECK_S: stop screens idle past ``bot_desktop.idle_stop_minutes`` (runtime.stop_if_idle
+    holds the rules). The stop moves the runtime files, so _poll_runtime_files broadcasts display.status."""
+    global _last_idle_check
+    if time.monotonic() - _last_idle_check < _IDLE_CHECK_S:
+        return
+    _last_idle_check = time.monotonic()
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from bots.desktop import runtime as _bd_runtime
+    for home in _watched_lease_homes():
+        token = set_hermes_home_override(home)
+        try:
+            _bd_runtime.stop_if_idle()
+        finally:
+            reset_hermes_home_override(token)
+
+
+def _poll_lease_files() -> None:
+    """One pass: read a home's lease only when its file mtime moved; broadcast when the epoch did."""
+    from hermes_constants import hermes_home_key
+    from bots.desktop import lease as _bd_lease
+    for home in _watched_lease_homes():
+        key = hermes_home_key(home)
+        try:
+            mtime = (home / "bot-desktop" / "lease.json").stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if mtime == _lease_mtimes.get(key, 0):
+            continue
+        _lease_mtimes[key] = mtime
+        lease = _bd_lease.get(str(home))
+        if key not in _lease_epochs:  # first sighting seeds silently: display.status carries it
+            _lease_epochs[key] = lease.epoch
+            continue
+        if lease.epoch == _lease_epochs[key]:
+            continue
+        _lease_epochs[key] = lease.epoch
+        _broadcast_global_event("display.lease", _lease_event_payload(key, lease))
+
+
+def _ensure_lease_watcher() -> None:
+    """Once per process, from the first display.* call: enable the shared watcher and mark
+    in-process transitions as seen so they broadcast exactly once (via the in-process listener)."""
+    with _watcher_start_lock:
+        if _lease_watcher_started.is_set():
+            return
+        _lease_watcher_started.set()
+    from bots.desktop import lease as _bd_lease
+
+    def _seen_locally(profile_key: str, lease) -> None:
+        # methods_display's listener broadcasts in-process transitions; only then is the file
+        # move ours to skip. Before display.status installed it, the poll below carries them.
+        if _lease_listener_installed.is_set():
+            _lease_epochs[profile_key] = lease.epoch
+    _bd_lease.on_change(_seen_locally)
+
+    _ensure_skin_watcher()
+    wake_change_watcher()
+
+
+def _poll_display_changes() -> None:
+    if _lease_watcher_started.is_set():
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+        try:
+            _poll_lease_files()
+            _poll_idle_screens()
+            _poll_runtime_files()
+        except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a display failure must not silence session changes
+            logger.debug("lease watcher poll failed", exc_info=True)
 
 
 def _ensure_skin_watcher() -> None:
     """Start the process's one change watcher (named for its original skin-only duty): cheap
     on-disk signatures → broadcast events, so changes go live without client polling. Idempotent."""
     global _skin_watcher_started
-    if _skin_watcher_started:
-        return
-    _skin_watcher_started = True
+    with _watcher_start_lock:
+        if _skin_watcher_started:
+            return
+        _skin_watcher_started = True
     _note_skin_broadcast()  # seed the baseline so only a real change repaints
 
     def _loop() -> None:
+        global _watch_hub
+        from hermes_cli.sqlite_safe_read import DataVersionHub
+        _watch_hub = DataVersionHub()
+        try:
+            _watch_loop()
+        finally:
+            _watch_hub.close()
+            _watch_hub = None
+
+    def _watch_loop() -> None:
         last_skin_check = 0.0
         while True:
             with _live_transports_lock:
@@ -1475,6 +1703,8 @@ def _ensure_skin_watcher() -> None:
                 has_rooms = bool(live_room_services())
             active = has_clients or _stdio_is_rpc_channel or has_rooms
             poll_s = _WATCHER_ACTIVE_POLL_S if active else _WATCHER_IDLE_POLL_S
+            if _lease_watcher_started.is_set():
+                poll_s = min(poll_s, _LEASE_POLL_S)
             if time.sleep is not _ORIG_TIME_SLEEP:
                 time.sleep(poll_s)
                 woken = False
@@ -1486,6 +1716,7 @@ def _ensure_skin_watcher() -> None:
                 last_skin_check = now_mono
                 with contextlib.suppress(Exception):  # health: allow BLE001 -- the next pass re-reads every skin signature
                     _broadcast_skin_if_changed()
+            _poll_display_changes()
             _broadcast_watched_changes()
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs
                 _wake_room_drivers()

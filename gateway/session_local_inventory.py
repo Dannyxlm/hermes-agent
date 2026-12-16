@@ -308,7 +308,7 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
     inflight = getattr(authority, '_inventory_inflight', None)
     if inflight is None:
         inflight = authority._inventory_inflight = {}
-    key = _inventory_cache_key(authority, policy, agent, cwd)
+    key = await asyncio.to_thread(_inventory_cache_key, authority, policy, agent, cwd)
     now = time.monotonic()
     entry = cache.get(key)
     if entry is not None:
@@ -327,7 +327,7 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
         async def _build():
             try:
                 result = await asyncio.to_thread(session_inventory, authority, policy, agent, cwd)
-                post_key = _inventory_cache_key(authority, policy, agent, cwd)
+                post_key = await asyncio.to_thread(_inventory_cache_key, authority, policy, agent, cwd)
                 if post_key == key or not schemas_loaded_before:
                     cache[post_key] = (time.monotonic(), copy.deepcopy(result))
                     cache.move_to_end(post_key)
@@ -341,7 +341,7 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
         task = loop.create_task(_build())
         task.add_done_callback(_consume_unobserved)
         inflight[key] = task
-    if entry is not None and serve_stale:
+    if entry is not None and serve_stale and now - entry[0] < max_age_s + _RECONNECT_INVENTORY_TTL_S:
         return copy.deepcopy(entry[1]), True
     return copy.deepcopy(await asyncio.shield(task)), False
 

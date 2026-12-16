@@ -26,8 +26,9 @@ from hermes_cli.dashboard_auth import list_interactive_providers, list_session_p
 from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
 from hermes_cli.dashboard_auth.base import ProviderError
 from hermes_cli.dashboard_auth.cookies import (
-    clear_session_cookies, clear_sso_attempt_cookie, detect_https, read_session_cookies,
-    read_session_provider, read_sso_attempt_cookie, set_session_cookies,
+    _RT_MAX_AGE, clear_cache_scope_cookie, clear_session_cookies, clear_sso_attempt_cookie,
+    detect_https, read_cache_scope_cookie, read_session_cookies, read_session_provider,
+    read_sso_attempt_cookie, set_cache_scope_cookie, set_session_cookies,
     set_session_provider_cookie, set_sso_attempt_cookie)
 from hermes_cli.dashboard_auth.prefix import prefix_from_request
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
@@ -255,12 +256,21 @@ async def _serve_refreshed(request: Request, call_next, new_session, provider: s
     revoke the session."""
     request.state.session = new_session
     response = await call_next(request)
+    use_https = detect_https(request)
+    prefix = prefix_from_request(request)
     set_session_cookies(
         response, access_token=new_session.access_token, refresh_token=new_session.refresh_token,
-        access_token_expires_in=_expires_in_seconds(new_session), use_https=detect_https(request),
-        prefix=prefix_from_request(request), provider=provider,
+        access_token_expires_in=_expires_in_seconds(new_session), use_https=use_https,
+        prefix=prefix, provider=provider,
         gateway=webapp_sign_in.cookie_gateway(request))
     webapp_sign_in.renew(response, request)
+    set_cache_scope_cookie(
+        response,
+        value=read_cache_scope_cookie(request),
+        max_age=_RT_MAX_AGE if new_session.refresh_token else _expires_in_seconds(new_session),
+        use_https=use_https,
+        prefix=prefix,
+    )
     audit_log(AuditEvent.REFRESH_SUCCESS, provider=provider, user_id=new_session.user_id,
               ip=_client_ip(request))
     return response
@@ -271,9 +281,11 @@ def _session_expired_response(request: Request) -> Response:
     active prefix so the deletion Path matches the set Path."""
     audit_log(AuditEvent.SESSION_VERIFY_FAILURE, reason="no_provider_recognises",
               ip=_client_ip(request))
+    prefix = prefix_from_request(request)
     response = _unauth_response(request, reason="invalid_or_expired_session")
-    clear_session_cookies(response, prefix=prefix_from_request(request),
+    clear_session_cookies(response, prefix=prefix,
                           gateway=webapp_sign_in.cookie_gateway(request))
+    clear_cache_scope_cookie(response, prefix=prefix)
     return response
 
 

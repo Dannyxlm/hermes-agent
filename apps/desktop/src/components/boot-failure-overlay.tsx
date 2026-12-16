@@ -10,6 +10,7 @@ import { Loader } from '@/components/ui/loader'
 import { LogView } from '@/components/ui/log-view'
 import type { DesktopConnectionConfig, DesktopOauthLoginResult } from '@/global'
 import { useI18n } from '@/i18n'
+import { wipeAuthBoundCaches } from '@/lib/auth-cache-lifecycle'
 import { WEBAPP_LAUNCH_REQUIRED } from '@/lib/browser-launch-session'
 import { reestablishCloudAgentSession } from '@/lib/cloud-agent-session'
 import { DESKTOP_DOCS_URL } from '@/lib/docs'
@@ -19,7 +20,6 @@ import { ChevronLeft, ExternalLink, FileText, Loader2, LogIn, RefreshCw, Sliders
 import { $desktopBoot, triggerInPlaceBootRetry } from '@/store/boot'
 import { notify, notifyError } from '@/store/notifications'
 import { $desktopOnboarding } from '@/store/onboarding'
-import { clearAllSidebarSnapshots } from '@/store/sidebar-snapshot'
 
 import { classifyLocalBootFailure, type LocalBootFailureCopy, localBootFailureCopy } from './boot-failure-cause'
 import { BootFailureModal } from './boot-failure-modal'
@@ -459,7 +459,7 @@ export function BootFailureOverlay() {
       } else {
         await desktop?.oauthLogoutConnectionConfig?.(remoteReauth.url)
         // Re-authenticating may land a different account on this gateway.
-        clearAllSidebarSnapshots()
+        wipeAuthBoundCaches({ reason: 'logout' })
 
         const result: DesktopOauthLoginResult | undefined = await desktop?.oauthLoginConnectionConfig(remoteReauth.url)
 
@@ -474,6 +474,7 @@ export function BootFailureOverlay() {
 
       if (connected) {
         if (connectionConfig?.mode === 'cloud') {
+          wipeAuthBoundCaches({ reason: 'reauth' })
           await desktop?.resetBootstrap().catch(() => undefined)
         }
 

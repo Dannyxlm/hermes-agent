@@ -26,8 +26,10 @@ cache declared there would be written to one copy and read from another.
 from __future__ import annotations
 
 import copy
+from collections import OrderedDict
+import time
 from concurrent.futures import Future
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 import threading
 from typing import Any, Callable, Optional
@@ -47,6 +49,54 @@ _LOCK = threading.Lock()
 _FLIGHTS: dict[tuple, Future] = {}
 _GENERATION = 0
 _READ_COMPLETE: ContextVar[bool | None] = ContextVar("roster_read_complete", default=None)
+
+
+_PROJECTIONS = OrderedDict()
+_REFRESHING = set()
+
+
+def cached_projection(key, build, *, fresh=2.0, stale=10.0):
+    """Worker-side SWR for derived fields only. Keys include the scope and
+    visibility inputs. Cold misses run inline, never wait on their own pool."""
+    from agent.prepared_scopes import scope_generation
+    from hermes_constants import get_hermes_home
+    from tui_gateway.ws_read_lane import _POOL
+    scope = (get_hermes_home(), scope_generation())
+    with _LOCK:
+        generation = _GENERATION
+        key = (generation, scope, key)
+        hit = _PROJECTIONS.get(key)
+        age = time.monotonic() - hit[0] if hit else stale
+        refresh = fresh <= age < stale and key not in _REFRESHING and len(_REFRESHING) < 2
+        if refresh:
+            _REFRESHING.add(key)
+
+    def load():
+        value = build()
+        snapshot = copy.deepcopy(value)
+        with _LOCK:
+            if generation == _GENERATION and _PROJECTIONS.get(key) is hit:
+                _PROJECTIONS[key] = time.monotonic(), snapshot
+                _PROJECTIONS.move_to_end(key)
+                while len(_PROJECTIONS) > 64:
+                    _PROJECTIONS.popitem(last=False)
+        return value
+
+    def finished(done):
+        with _LOCK:
+            _REFRESHING.discard(key)
+        if not done.cancelled():
+            done.exception()  # stale value expires even if a refresh failed
+
+    if refresh:
+        try:
+            _POOL.submit(copy_context().run, load).add_done_callback(finished)
+        except RuntimeError:  # pool shutdown
+            with _LOCK:
+                _REFRESHING.discard(key)
+    if age < stale:
+        return copy.deepcopy(hit[1])
+    return load()
 
 
 def _file_parts(path: Path) -> Optional[tuple]:
@@ -190,6 +240,7 @@ def invalidate(profile_path: str | Path | None = None) -> None:
     from hermes_cli.sqlite_safe_read import close_data_version_probes
     with _LOCK:
         _GENERATION += 1
+        _PROJECTIONS.clear()
         for cache in (_SESSION_CACHE, _UI_META_CACHE, _MOBILE_BOT_CANONICAL_CACHE):
             if profile_path is None:
                 cache.clear()

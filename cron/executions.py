@@ -501,6 +501,16 @@ def _row_owner_live(row) -> bool:
     return _owner_is_live(int(row['pid']), row['process_started_at'])
 
 
+def filter_live_execution_rows(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Return the first live-owned candidate execution per ``job_id`` without re-querying SQLite."""
+    live: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        job_id = row.get("job_id")
+        if job_id and job_id not in live and _row_owner_live(row):
+            live[job_id] = row
+    return live
+
+
 def execution_owner_live(execution_id: str, job_id: str) -> bool:
     """True while the attempt's own firer (this process included) can still finish it, so receipt
     recovery must not act for it: no output re-save, no job mark, no ledger write."""

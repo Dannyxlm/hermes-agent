@@ -87,11 +87,39 @@ def _safe_call(mod, fn_name: str, default):
         return default
 
 
-def _fresh_count(db_path: Path) -> int | None:
+def _status_count_signature(path: Path) -> Optional[tuple[Any, ...]]:
+    """Cheap DB identity + SQLite ``data_version`` token that catches every commit,
+    including same-tick edits and atomic file replacements, without opening the full store."""
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+
+    resolved = path.resolve()
+    stamps: list[Any] = []
+    for file in (resolved, Path(str(resolved) + "-wal")):
+        try:
+            st = file.stat()
+        except FileNotFoundError:
+            stamps.append(None)
+        except OSError:
+            return None
+        else:
+            stamps.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    ver = sqlite_data_version_token(resolved)
+    if ver is None:
+        return None
+    return (str(resolved), tuple(stamps), ver)
+
+
+def _fresh_count(db_path: Path, signature: Any = None) -> int | None:
     cached = _status_counts.get(db_path)
-    if cached is not None and time.monotonic() - cached[0] < _STATUS_ACTIVE_SESSIONS_TTL:
-        return cached[1]
-    return None
+    if cached is None or time.monotonic() - cached[0] >= _STATUS_ACTIVE_SESSIONS_TTL:
+        return None
+    if len(cached) == 3:
+        _ts, cached_sig, activity = cached
+        if signature is None or cached_sig is None or cached_sig != signature:
+            return None
+        now = time.time()
+        return sum(1 for last_active in activity if now - last_active < 300)
+    return cached[1]
 
 
 def _count_status_active_sessions() -> int:
@@ -107,13 +135,26 @@ def _count_status_active_sessions() -> int:
     from hermes_cli.web_status_activity import activity_signature, status_activity_times
 
     path = Path(db_path)
+    sig_before = _status_count_signature(path)
+    fresh = _fresh_count(path, sig_before)
+    if fresh is not None:
+        return fresh
     # wait_for() in _status_active_sessions cancels the await, never this worker thread: without the
     # flight lock every poll behind a slow count starts another full count beside it (#160281).
     flight = _status_count_flights.setdefault(path, threading.Lock())
     if not flight.acquire(blocking=False):
         stale = _status_counts.get(path)
-        return stale[1] if stale is not None else 0
+        if stale is None:
+            return 0
+        if len(stale) == 3:
+            now = time.time()
+            return sum(1 for last_active in stale[2] if now - last_active < 300)
+        return stale[1]
     try:
+        sig_before = _status_count_signature(path)
+        fresh = _fresh_count(path, sig_before)
+        if fresh is not None:
+            return fresh
         before = activity_signature(path)
         store = _open_session_db_for_profile(None, read_only=True)
         try:
@@ -122,8 +163,11 @@ def _count_status_active_sessions() -> int:
         finally:
             store.close()
         now = time.time()
-        count = sum(1 for last_active in activity if now - last_active < 300)
-        _status_counts[path] = (time.monotonic(), count)
+        activity_tuple = tuple(activity)
+        count = sum(1 for last_active in activity_tuple if now - last_active < 300)
+        sig_after = _status_count_signature(path)
+        if sig_before is not None and sig_after is not None and sig_before[2] == sig_after[2]:
+            _status_counts[path] = (time.monotonic(), sig_after, activity_tuple)
         return count
     finally:
         flight.release()
@@ -516,27 +560,33 @@ async def _add_component_health(status: dict[str, Any], gateway: dict[str, Any])
                          else "degraded")
 
 
+def _collect_advisory_pressure_sync(home: Path) -> dict[str, Any]:
+    """Collect memory, disk, and deferred FTS rebuild progress in one worker-thread call."""
+    out: dict[str, Any] = {}
+    for key, mod_name, fn_name in (("memory", "gateway.memory_status", "collect_memory_status"),
+                                   ("disk", "gateway.disk_status", "collect_disk_status")):
+        try:
+            collect = getattr(importlib.import_module(mod_name), fn_name)
+            out[key] = collect(home)
+        except Exception:  # health: allow BLE001 -- advisory pressure probe is best-effort and must never fail /api/status
+            _log.debug("Advisory %s pressure probe unavailable", key, exc_info=True)
+            out[key] = {"pressure": "unknown"}
+    try:
+        _rebuild = _fts_rebuild_status()
+        if _rebuild is not None:
+            out["fts_rebuild"] = _rebuild
+    except Exception:  # health: allow BLE001 -- advisory FTS rebuild probe is best-effort and must never fail /api/status
+        _log.debug("Deferred FTS rebuild status probe unavailable", exc_info=True)
+    return out
+
+
 async def _advisory_pressure(status: dict[str, Any], home: Path) -> None:
     """Memory / disk pressure rollups + deferred FTS rebuild progress (coarse numbers/enums
     only; public payload). Deliberately NOT folded into components/overall: pressure is
     advisory, not a liveness verdict, and flipping ``overall`` on it would page NAS's
     availability sweep for a condition the valve is already handling. Read-only, never raise.
     """
-    for key, mod_name, fn_name in (("memory", "gateway.memory_status", "collect_memory_status"),
-                                   ("disk", "gateway.disk_status", "collect_disk_status")):
-        try:
-            collect = getattr(importlib.import_module(mod_name), fn_name)
-            status[key] = await run_in_threadpool(collect, home)
-        except Exception:
-            status[key] = {"pressure": "unknown"}
-
-    try:
-        # SQLite open + read: off the loop like the rest of the probe.
-        _rebuild = await run_in_threadpool(_fts_rebuild_status)
-        if _rebuild is not None:
-            status["fts_rebuild"] = _rebuild
-    except Exception:
-        pass
+    status.update(await run_in_threadpool(_collect_advisory_pressure_sync, home))
 
 
 def _status_local_reads() -> dict[str, Any]:
@@ -626,6 +676,116 @@ def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
             and bool(getattr(request.app.state, "auth_required", False)))
 
 
+def _fast_file_stamp(path: Path) -> Optional[tuple[int, int, int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _status_batch_reads_sync(
+    *,
+    verified: bool,
+    requested_profile: str,
+    check_hosted_move: bool,
+) -> dict[str, Any]:
+    """Batch synchronous local status reads into a single off-loop worker call."""
+    from hermes_cli.shared_profile_warning import shared_profile_warning
+
+    local = _status_local_reads()
+    topology = _collect_profile_gateway_topology_cached()
+    restart_drain_timeout = _resolve_restart_drain_timeout()
+    install_id = get_install_id()
+    shared_warning = bool(shared_profile_warning())
+
+    verified_extras: dict[str, Any] = {}
+    if verified:
+        verified_extras["config_file_tooling"] = supports_file_tooling()
+        blocker = real_profile_blocker()
+        verified_extras["real_browser_profile"] = blocker is None
+        if blocker:
+            verified_extras["real_browser_profile_blocker"] = blocker
+        terminal_cfg = dict(load_config().get("terminal") or {})
+        backend_kind = str(terminal_cfg.get("backend") or "local").strip().lower()
+        if backend_kind == "local":
+            verified_extras["fs_rename"] = True
+        elif backend_kind == "ssh":
+            from hermes_cli.ssh_workspace_fs import probe_ssh_rename_support_nonblocking
+            from hermes_cli.web_routers.files import resolve_ssh_terminal_config
+
+            ssh_profile_key, ssh_terminal = resolve_ssh_terminal_config(requested_profile or None)
+            ssh_rename = probe_ssh_rename_support_nonblocking(ssh_profile_key, ssh_terminal)
+            verified_extras["fs_rename"] = bool(ssh_rename)
+            if ssh_rename is None:
+                verified_extras["fs_rename_pending"] = True
+        else:
+            verified_extras["fs_rename"] = False
+
+    hosted_move = _hosted_webapp_move() if check_hosted_move else None
+    return {
+        "local": local,
+        "topology": topology,
+        "restart_drain_timeout": restart_drain_timeout,
+        "install_id": install_id,
+        "shared_warning": shared_warning,
+        "verified_extras": verified_extras,
+        "hosted_move": hosted_move,
+    }
+
+
+def _status_signed_out_batch_sync() -> dict[str, Any]:
+    return {
+        "version": get_version_info().base_version,
+        "topology": _collect_profile_gateway_topology_cached(),
+    }
+
+
+def _status_data_generation(
+    home: Path,
+    auth_snapshot: dict[str, Any],
+    gateway: dict[str, Any],
+    active_sessions: Optional[int],
+    request: Optional[Request],
+) -> tuple[Any, ...]:
+    import json
+    from gateway import readiness
+    import hermes_cli.web_server_gateway as _wsg
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+
+    relay = getattr(request.app.state, "session_relay", None) if request is not None else None
+    relay_snap = json.dumps(relay.snapshot(), sort_keys=True, default=str) if relay is not None else None
+    gateway_fp = json.dumps(
+        {
+            "gateway_running": gateway.get("gateway_running"),
+            "gateway_state": gateway.get("gateway_state"),
+            "gateway_exit_reason": gateway.get("gateway_exit_reason"),
+            "gateway_updated_at": gateway.get("gateway_updated_at"),
+            "gateway_heartbeat_stale_s": gateway.get("gateway_heartbeat_stale_s"),
+            "gateway_pid": gateway.get("gateway_pid"),
+            "gateway_shared_with": gateway.get("gateway_shared_with"),
+            "gateway_platforms": gateway.get("gateway_platforms"),
+            "active_agents": (gateway.get("runtime") or {}).get("active_agents", 0),
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return (
+        WEB_SWR_CACHE.route_epoch("/api/status"),
+        _fast_file_stamp(home / "gateway_state.json"),
+        _fast_file_stamp(home / "config.yaml"),
+        _fast_file_stamp(home / "state.db"),
+        bool(auth_snapshot.get("auth_required")),
+        tuple(auth_snapshot.get("auth_providers") or ()),
+        tuple(auth_snapshot.get("auth_flows") or ()),
+        id(getattr(_wsg, "_collect_profile_gateway_topology_cached", None)),
+        id(getattr(readiness, "_probe_state_db", None)),
+        gateway_fp,
+        active_sessions,
+        relay_snap,
+    )
+
+
 @router.get("/api/status")
 async def get_status(profile: Optional[str] = None,
                      request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
@@ -637,169 +797,167 @@ async def get_status(profile: Optional[str] = None,
     process-wide lock that must never be held across an await.
     """
     from hermes_cli.web_server import _GATEWAY_HEALTH_URL
+    from hermes_cli.web_server_surface import surface
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        VerifiedRequestScope,
+        WEB_SWR_CACHE,
+        canonical_args,
+        verify_request_scope,
+        workspace_scope_id,
+    )
+
+    # Auth MUST be verified BEFORE cache lookup.
     verified = await _status_caller_verified(request)
     signed_out = _webapp_caller_signed_out(request, verified)
-    status_scope = None
+    base_scope = verify_request_scope(request, allow_unverified=True)
+    auth_variant = "signed_out" if signed_out else ("verified" if verified else "unverified")
+    scope = VerifiedRequestScope(
+        principal_id=base_scope.principal_id if verified else auth_variant,
+        auth_variant=auth_variant,
+        auth_required=base_scope.auth_required,
+        surface=base_scope.surface,
+        cache_scope_cookie=base_scope.cache_scope_cookie if verified else "",
+    )
+
     # A signed-out caller's ``?profile=`` is ignored: an unknown name's 404 would tell it which exist.
     requested_profile = "" if signed_out else (profile or "").strip()
     profile_dir: Optional[Path] = None
+    status_scope = None
     if requested_profile and requested_profile.lower() != "current":
         profile_dir = _resolve_profile_dir(requested_profile)
         status_scope = _config_profile_scope(requested_profile)
         status_scope.__enter__()
 
     try:
-        if signed_out:
-            local = {"version": (await run_in_threadpool(get_version_info)).base_version}
-        else:
-            local = await run_in_threadpool(_status_local_reads)
-        gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
-        gateway_running, gateway_state = gateway["gateway_running"], gateway["gateway_state"]
-
-        # Topology (cached, TTL 10s) is fetched before the platform rollup so per-profile
-        # gateway failures fold into the machine-level view (see
-        # _merge_profile_gateway_platforms); a ``?profile=`` request is left unmerged.
-        topology = await run_in_threadpool(_collect_profile_gateway_topology_cached)
-        if not requested_profile:
-            gateway["gateway_platforms"] = _merge_profile_gateway_platforms(
-                gateway["gateway_platforms"], topology.get("profile_platforms") or {})
-
-        if signed_out:
-            # The gated Webapp needs the same live platform and storage checks,
-            # but no session listing, installation identity or pressure reports.
-            public = {
-                "version": local["version"], "release_date": __release_date__,
-                "gateway_running": gateway_running, "gateway_state": gateway_state,
-                **_auth_gate_status()}
-            await _add_component_health(public, gateway)
-            redact_status_for_unverified(public)
-            return {key: value for key, value in public.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
-
-        active_sessions = await _status_active_sessions()
-
-        # Busy/drainable (NAS lifecycle-safety gate) derive from the persisted in-flight turn
-        # count + liveness via gateway.status. Liveness keys off gateway_running, NEVER
-        # gateway_updated_at — a stale heartbeat is reported separately, not treated as death.
-        active_agents = parse_active_agents((gateway["runtime"] or {}).get("active_agents", 0))
-        # Off-loop: on a cold Windows install the first import of hermes_cli.gateway blocks
-        # 15-30s (.pyc compilation + Defender), exceeding the desktop handshake's 15s timeout.
-        restart_drain_timeout = await run_in_threadpool(_resolve_restart_drain_timeout)
+        active_home = profile_dir if profile_dir else get_hermes_home()
         auth = _auth_gate_status()
+        # Resolve live gateway status (and signature-cached active sessions when not signed-out)
+        # fresh so PID/watchdog/heartbeat-stale transitions are never hidden behind SWR TTL.
+        if signed_out:
+            gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
+            active_sessions: Optional[int] = None
+        else:
+            gateway, active_sessions = await asyncio.gather(
+                _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL),
+                _status_active_sessions(),
+            )
+        data_gen = await run_in_threadpool(
+            _status_data_generation, active_home, auth, gateway, active_sessions, request,
+        )
+        cache_key = SwrRepresentationKey(
+            route="/api/status",
+            operation="get_status",
+            scope=scope,
+            workspace=workspace_scope_id(requested_profile, str(active_home)),
+            args=canonical_args(profile=requested_profile),
+            variant=auth_variant,
+            data_generation=data_gen,
+        )
 
-        status = {
-            "version": local["version"], "release_date": __release_date__,
-            # `hermes import --keep-host` and /api/ops/transfer/*: a client checks it before a transfer.
-            "import_keep_host": 1,
-            "config_version": local["config_version"], "latest_config_version": local["latest_config_version"],
-            "can_update_hermes": local["can_update_hermes"],
-            "gateway_running": gateway_running, "gateway_state": gateway_state,
-            "gateway_platforms": gateway["gateway_platforms"],
-            "gateway_exit_reason": gateway["gateway_exit_reason"],
-            "gateway_updated_at": gateway["gateway_updated_at"],
-            # Seconds since housekeeping last stamped the heartbeat, only when the PID is alive but the
-            # stamp is past the freshness TTL (loop/housekeeping wedged, #113372); else null.
-            "gateway_heartbeat_stale_s": gateway["gateway_heartbeat_stale_s"],
-            # Non-null only for a profile served by the shared multiplexer: every profile that process carries.
-            "gateway_shared_with": gateway["gateway_shared_with"],
-            "active_agents": active_agents,
-            "gateway_busy": derive_gateway_busy(
-                gateway_running=gateway_running, gateway_state=gateway_state,
-                active_agents=active_agents),
-            "gateway_drainable": derive_gateway_drainable(
-                gateway_running=gateway_running, gateway_state=gateway_state),
-            "restart_drain_timeout": restart_drain_timeout, "active_sessions": active_sessions,
-            **auth, "nous_session_valid": local["nous_session_valid"]}
+        async def _build_status() -> dict[str, Any]:
+            gw = dict(gateway)
+            if signed_out:
+                batch = await run_in_threadpool(_status_signed_out_batch_sync)
+                topology = batch["topology"]
+                if not requested_profile:
+                    gw["gateway_platforms"] = _merge_profile_gateway_platforms(
+                        gw["gateway_platforms"], topology.get("profile_platforms") or {})
+                public = {
+                    "version": batch["version"], "release_date": __release_date__,
+                    "gateway_running": gw["gateway_running"],
+                    "gateway_state": gw["gateway_state"],
+                    **auth}
+                await _add_component_health(public, gw)
+                redact_status_for_unverified(public)
+                return {key: value for key, value in public.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
 
-        # Stable per-install identity (first call may touch disk). Omitted (not null) when
-        # unpersistable so older-client behavior and the no-identity fallback stay identical.
-        install_id = await run_in_threadpool(get_install_id)
-        if install_id:
-            status["install_id"] = install_id
+            check_hosted_move = bool(
+                verified and auth["auth_required"] and request is not None
+                and surface(request.app.state) == "dashboard"
+            )
+            batch = await run_in_threadpool(
+                _status_batch_reads_sync,
+                verified=verified,
+                requested_profile=requested_profile,
+                check_hosted_move=check_hosted_move,
+            )
+            local = batch["local"]
+            topology = batch["topology"]
+            gateway_running, gateway_state = gw["gateway_running"], gw["gateway_state"]
+            if not requested_profile:
+                gw["gateway_platforms"] = _merge_profile_gateway_platforms(
+                    gw["gateway_platforms"], topology.get("profile_platforms") or {})
 
-        # Config blocks whose entries PUT /api/config can remove (`unset`); absent on an older backend,
-        # where a client must not offer the removal (the merge would keep the entry). None on a
-        # package-managed install, whose config.yaml PUT /api/config refuses to write.
-        status["config_unset"] = [] if is_managed() else [".".join(block) for block in UNSETTABLE_CONFIG_BLOCKS]
+            active_agents = parse_active_agents((gw["runtime"] or {}).get("active_agents", 0))
+            status: dict[str, Any] = {
+                "version": local["version"], "release_date": __release_date__,
+                "import_keep_host": 1,
+                "config_version": local["config_version"], "latest_config_version": local["latest_config_version"],
+                "can_update_hermes": local["can_update_hermes"],
+                "gateway_running": gateway_running, "gateway_state": gateway_state,
+                "gateway_platforms": gw["gateway_platforms"],
+                "gateway_exit_reason": gw["gateway_exit_reason"],
+                "gateway_updated_at": gw["gateway_updated_at"],
+                "gateway_heartbeat_stale_s": gw["gateway_heartbeat_stale_s"],
+                "gateway_shared_with": gw["gateway_shared_with"],
+                "active_agents": active_agents,
+                "gateway_busy": derive_gateway_busy(
+                    gateway_running=gateway_running, gateway_state=gateway_state,
+                    active_agents=active_agents),
+                "gateway_drainable": derive_gateway_drainable(
+                    gateway_running=gateway_running, gateway_state=gateway_state),
+                "restart_drain_timeout": batch["restart_drain_timeout"],
+                "active_sessions": active_sessions or 0,
+                **auth, "nous_session_valid": local["nous_session_valid"]}
 
-        # Whether browser.use_real_profile can work here (a supported default Chromium is installed
-        # and has a profile), and if not why; false on a headless host such as a cloud agent.
-        # Host detail, so verified only.
-        if verified:
-            # False on a backend with no config.yaml (Remote Config): backup/import, which copy that
-            # file, refuse there, so a client disables them up front instead of failing mid-run.
-            # The backend shape is deployment detail, and every client that reads it is signed in.
-            status["config_file_tooling"] = supports_file_tooling()
-            blocker = await run_in_threadpool(real_profile_blocker)
-            status["real_browser_profile"] = blocker is None
-            if blocker:
-                status["real_browser_profile_blocker"] = blocker
-            # Server-backed File Browser rename (POST /api/fs/rename): clients check this before
-            # enabling inline rename so older gateways and unsupported sandboxes keep the F2 guard.
-            terminal_cfg = await run_in_threadpool(lambda: dict(load_config().get("terminal") or {}))
-            backend_kind = str(terminal_cfg.get("backend") or "local").strip().lower()
-            if backend_kind == "local":
-                status["fs_rename"] = True
-            elif backend_kind == "ssh":
-                from hermes_cli.ssh_workspace_fs import probe_ssh_rename_support_nonblocking
-                from hermes_cli.web_routers.files import resolve_ssh_terminal_config
+            if batch["install_id"]:
+                status["install_id"] = batch["install_id"]
 
-                ssh_profile_key, ssh_terminal = await run_in_threadpool(
-                    resolve_ssh_terminal_config, requested_profile or None
-                )
-                ssh_rename = probe_ssh_rename_support_nonblocking(ssh_profile_key, ssh_terminal)
-                status["fs_rename"] = bool(ssh_rename)
-                if ssh_rename is None:
-                    status["fs_rename_pending"] = True
-            else:
-                status["fs_rename"] = False
+            status["config_unset"] = [] if is_managed() else [".".join(block) for block in UNSETTABLE_CONFIG_BLOCKS]
 
-        # Advisory only. Expose no paths or process identities on this public probe.
-        from hermes_cli.shared_profile_warning import shared_profile_warning
-        status["shared_profile_warning"] = bool(await run_in_threadpool(shared_profile_warning))
+            if verified:
+                status.update(batch["verified_extras"])
 
-        # dashboard.sessions=gateway: whether chats reach the gateway, or the named reason they don't.
-        if request is not None and (relay := getattr(request.app.state, "session_relay", None)) is not None:
-            status["session_relay"] = relay.snapshot()
+            status["shared_profile_warning"] = batch["shared_warning"]
 
-        await _add_component_health(status, gateway)
-        await _advisory_pressure(status, profile_dir if profile_dir else get_hermes_home())
+            if request is not None and (relay := getattr(request.app.state, "session_relay", None)) is not None:
+                status["session_relay"] = relay.snapshot()
 
-        # Profile NAMES and ``gateway_mode`` are low-sensitivity product surface (Hermes Cloud
-        # renders the profile list over a gated bind) so they survive the auth gate; the
-        # per-gateway ``gateways[]`` carries host ports and stays gated below.
-        # An operator's `-p <name> serve --isolated` lists only <name>: a listing choice, not a
-        # boundary (hermes_cli/isolated_scope.py).
-        status["profiles"] = scope_to_launch_profile(topology["profiles"])
-        status["parked_profiles"] = scope_to_launch_profile(topology.get("parked_profiles", []))
-        status["isolated_profile"] = isolated_launch_profile()
-        status["gateway_mode"] = topology["gateway_mode"]
-        status["multiplex_standalone_reason"] = topology.get("multiplex_standalone_reason")
+            await asyncio.gather(
+                _add_component_health(status, gw),
+                _advisory_pressure(status, active_home),
+            )
 
-        # Host paths, gateway PID, internal health URL and per-gateway ports are deployment
-        # recon a liveness probe never needs, and on a gated bind *any* unauthenticated caller
-        # reaches this endpoint — surface them only on a loopback / ``--insecure`` bind.
-        if not auth["auth_required"]:
-            status.update({
-                "hermes_home": str(get_hermes_home()), "config_path": str(get_config_path()),
-                "env_path": str(get_env_path()), "gateway_pid": gateway["gateway_pid"],
-                "gateway_health_url": _GATEWAY_HEALTH_URL, "gateways": topology["gateways"]})
+            status["profiles"] = scope_to_launch_profile(topology["profiles"])
+            status["parked_profiles"] = scope_to_launch_profile(topology.get("parked_profiles", []))
+            status["isolated_profile"] = isolated_launch_profile()
+            status["gateway_mode"] = topology["gateway_mode"]
+            status["multiplex_standalone_reason"] = topology.get("multiplex_standalone_reason")
 
-        # The standalone dashboard of a Hermes Cloud agent is being replaced by its Webapp: a
-        # signed-in caller there gets the Webapp's state and, once it serves, the address to move to
-        # (the SPA's "dashboard is moving" modal). Never on a loopback bind, and never from the
-        # Webapp itself. Asked only for such a caller: it queries the gateway, which the anonymous
-        # health probes must not pay for.
-        from hermes_cli.web_server_surface import surface
-        if (verified and auth["auth_required"] and request is not None
-                and surface(request.app.state) == "dashboard"):
-            if move := await run_in_threadpool(_hosted_webapp_move):
-                status["webapp_state"] = move["state"]
-                if move["url"]:
-                    status["webapp_url"] = move["url"]
+            if not auth["auth_required"]:
+                status.update({
+                    "hermes_home": str(get_hermes_home()), "config_path": str(get_config_path()),
+                    "env_path": str(get_env_path()), "gateway_pid": gw["gateway_pid"],
+                    "gateway_health_url": _GATEWAY_HEALTH_URL, "gateways": topology["gateways"]})
 
-        if not verified:
-            redact_status_for_unverified(status)
-        return status
+            if batch["hosted_move"]:
+                status["webapp_state"] = batch["hosted_move"]["state"]
+                if batch["hosted_move"]["url"]:
+                    status["webapp_url"] = batch["hosted_move"]["url"]
+
+            if not verified:
+                redact_status_for_unverified(status)
+            return status
+
+        payload = await WEB_SWR_CACHE.get_or_fetch(
+            cache_key,
+            _build_status,
+            fresh_ttl_s=2.0,
+            stale_ttl_s=10.0,
+            is_complete=lambda v: isinstance(v, dict) and "overall" in v,
+        )
+        return dict(payload)
     finally:
         if status_scope is not None:
             status_scope.__exit__(*sys.exc_info())

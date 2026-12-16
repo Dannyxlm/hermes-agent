@@ -313,9 +313,10 @@ class WSTransport:
         ahead of it in the SAME batch so nothing slips between."""
         if self._closed:
             return False
+        line = serialize_frame(obj, self._peer, _log)
         with self._token_lock:
             batch, self._pending_tokens = self._pending_tokens, []
-            batch.append(serialize_frame(obj, self._peer, _log))
+            batch.append(line)
         await self._safe_send_many(batch)
         return not self._closed
 
@@ -487,6 +488,8 @@ async def _dispatch_request(authority_connection: Any, req: Any, req_method: Any
                         else (asyncio.to_thread, {}))
     with serving_local_desktop(getattr(transport, "desktop_local", False)):
         if authority_connection is None:
+            if req_method == "client.activity":
+                return server.dispatch(req, transport)
             if req_method == "image.attach_bytes" and ws_read_lane.staged_photo_session(req):
                 # Opted-in compaction can put even an inline handler on its session FIFO.
                 # The worker writes its own success or error. Observe completion without
@@ -508,6 +511,9 @@ async def _dispatch_request(authority_connection: Any, req: Any, req_method: Any
             # session writer keeps the authority's -32601 (ws_legacy_fallback), as does a
             # method neither side knows, which the client's capability fallbacks key on.
             rpc_handler_reset()
+            # Presence belongs only to this transport. No profile state or I/O.
+            if req_method == "client.activity" and "profile" not in (req.get("params") or {}):
+                return server.dispatch(req, transport)
             resp = await blocking(dispatch_legacy, server, req, transport, actor, **legacy)
         return resp
 
@@ -770,6 +776,9 @@ class _WSDispatchLanes:
                 if read:
                     self.reads.withdraw()  # its profile's hold lane bounds it now, in order with that lane
                 continue
+            if read and ws_read_lane.needs_restore(req, self.authority_connection):
+                self.reads.withdraw()
+                read = False
             if self.photo is not None:
                 owner, task = self.photo
                 if task.done() or not ws_read_lane.independent_of_photo(req, owner):

@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from hermes_cli.sqlite_safe_read import UntrackableConnectionError, connect_tracked
-from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
+from persistence.housekeeping.maintenance import (
+    SESSION_PROJECTION_FIELDS,
+    SESSIONS_LIST_REVISION_KEY,
+    SESSIONS_LIST_REVISION_TRIGGERS,
+    SESSIONS_STRUCTURE_REVISION_KEY,
+    SESSIONS_STRUCTURE_REVISION_TRIGGERS,
+)
 from sqlite_support import read_only_db_uri
 
 MAX_TRACKED_ROWS = 10_000
@@ -200,6 +206,83 @@ class ChangeNoticeLog:
             self._projects_seq.clear()
 
 
+def read_store_revisions_from_conn(
+    conn: sqlite3.Connection,
+) -> tuple[int | None, int | None, int | None]:
+    """Read ``(list_revision, structure_revision, store_schema_cookie)`` from an open RO connection.
+
+    Returns ``None`` for any revision whose 3 triggers are not all installed, and ``(None, None, None)``
+    when ``state_meta`` does not exist. Caller should hold an active read transaction if snapshot
+    consistency with another read is required; otherwise this function opens a short ``BEGIN`` snapshot.
+    """
+    own_snapshot = not conn.in_transaction
+    if own_snapshot:
+        conn.execute("BEGIN")
+    try:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'"
+        ).fetchone() is None:
+            return None, None, None
+        cookie_row = conn.execute("PRAGMA main.schema_version").fetchone()
+        cookie = int(cookie_row[0]) if cookie_row is not None else None
+        list_row = conn.execute(
+            "SELECT COALESCE((SELECT value FROM state_meta WHERE key=?), '0') "
+            "WHERE (SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='sessions' "
+            "AND name IN (?, ?, ?)) = ?",
+            (SESSIONS_LIST_REVISION_KEY, *SESSIONS_LIST_REVISION_TRIGGERS, len(SESSIONS_LIST_REVISION_TRIGGERS)),
+        ).fetchone()
+        struct_row = conn.execute(
+            "SELECT COALESCE((SELECT value FROM state_meta WHERE key=?), '0') "
+            "WHERE (SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='sessions' "
+            "AND name IN (?, ?, ?)) = ?",
+            (
+                SESSIONS_STRUCTURE_REVISION_KEY,
+                *SESSIONS_STRUCTURE_REVISION_TRIGGERS,
+                len(SESSIONS_STRUCTURE_REVISION_TRIGGERS),
+            ),
+        ).fetchone()
+        list_rev = int(list_row[0]) if list_row is not None else None
+        struct_rev = int(struct_row[0]) if struct_row is not None else None
+        return list_rev, struct_rev, cookie
+    except (sqlite3.Error, TypeError, ValueError):
+        return None, None, None
+    finally:
+        if own_snapshot and conn.in_transaction:
+            conn.rollback()
+
+
+def read_store_revisions(
+    db_path: Path | None,
+    *,
+    busy_timeout_s: float = 0.05,
+) -> tuple[int | None, int | None, int | None]:
+    """Read ``(list_revision, structure_revision, store_schema_cookie)`` read-only from ``db_path``."""
+    if db_path is None or not db_path.is_file():
+        return None, None, None
+    try:
+        uri = read_only_db_uri(db_path)
+        with closing(connect_tracked(uri, uri=True, timeout=busy_timeout_s, tracking_path=db_path)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute(f"PRAGMA busy_timeout = {max(1, int(busy_timeout_s * 1000))}")
+            return read_store_revisions_from_conn(conn)
+    except (sqlite3.Error, OSError, UntrackableConnectionError):
+        return None, None, None
+
+
+def _attach_revisions(
+    entry: dict[str, Any],
+    revisions: tuple[int | None, int | None, int | None],
+) -> dict[str, Any]:
+    list_rev, struct_rev, cookie = revisions
+    if list_rev is not None:
+        entry["list_revision"] = list_rev
+    if struct_rev is not None:
+        entry["structure_revision"] = struct_rev
+    if cookie is not None:
+        entry["store_schema_cookie"] = cookie
+    return entry
+
+
 def diff_profile_sessions(
     profile: str,
     before: ProfileSessionSig | None,
@@ -210,14 +293,15 @@ def diff_profile_sessions(
     after_fps = read_session_fingerprints(after.db_path) if after is not None else None
     if after is not None:
         after.fingerprints = after_fps
+    revisions = read_store_revisions(after.db_path) if after is not None else (None, None, None)
 
     if _requires_full_refresh(before, after) or after_fps is None:
-        return {
+        return _attach_revisions({
             "profile": profile,
             "seq": log.next_sessions_seq(profile),
             "full_refresh": True,
             "tree_changed": True,
-        }
+        }, revisions)
 
     assert before is not None and before.fingerprints is not None
     before_fps = before.fingerprints
@@ -232,12 +316,12 @@ def diff_profile_sessions(
         len(changed_ids) + len(deleted_ids) > MAX_DELTA_SESSION_IDS
         or _has_lineage_transition(changed_ids, before_fps, after_fps)
     ):
-        return {
+        return _attach_revisions({
             "profile": profile,
             "seq": log.next_sessions_seq(profile),
             "full_refresh": True,
             "tree_changed": True,
-        }
+        }, revisions)
 
     tree_changed = bool(deleted_ids) or any(
         sid not in before_fps or before_fps[sid].placement != after_fps[sid].placement
@@ -253,4 +337,4 @@ def diff_profile_sessions(
         entry["session_ids"] = changed_ids
     if deleted_ids:
         entry["deleted_ids"] = deleted_ids
-    return entry
+    return _attach_revisions(entry, revisions)

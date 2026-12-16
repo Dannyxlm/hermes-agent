@@ -649,6 +649,55 @@ export function searchSessions(query: string, profile?: null | string): Promise<
   })
 }
 
+interface SessionBatch {
+  sessions: SessionInfo[]
+  missing: string[]
+  repair: boolean
+  errors: Record<string, string>
+}
+
+export function unsupportedListing(error: unknown): boolean {
+  const status = (error as { status?: number })?.status
+  return status === 404 || status === 405 || status === 501 || isMissingRestEndpoint(error) ||
+    /\b(405|501|not supported|unsupported endpoint|method not allowed)\b/i.test(String(error))
+}
+
+export async function getSessionsBatch(ids: string[], owner: ProfileScope): Promise<SessionBatch | null> {
+  const scope = sessionScoped(owner)
+  const query = new URLSearchParams({ ids: ids.join(',') })
+  if (scope.profile) {
+    query.set('profile', scope.profile)
+  }
+  try {
+    const result = await hermesApi<SessionBatch>({ ...scope, path: '/api/sessions/batch?' + query.toString() })
+    // Older routers can match "batch" as a session ID.
+    return Array.isArray(result?.sessions) ? result : null
+  } catch (error) {
+    if (!unsupportedListing(error)) {
+      throw error
+    }
+    return null
+  }
+}
+
+export function getSessionChanges(cursor: string, owner: ProfileScope) {
+  const scope = sessionScoped(owner)
+  // The journal cannot answer a delta for a listing that admits untracked sources.
+  const query = new URLSearchParams({
+    archived: 'include', changed_since: cursor, exclude_sources: 'kanban,tool,oneshot,subagent', order: 'recent'
+  })
+  if (scope.profile) {
+    query.set('profile', scope.profile)
+  }
+  return hermesApi<{
+    change_cursor?: string
+    delta?: boolean
+    repair?: boolean
+    sessions: SessionInfo[]
+    tombstones: string[]
+  }>({ ...scope, path: '/api/sessions?' + query.toString() })
+}
+
 // Resolves a single session row by id on one backend (the active profile, or
 // the given `profile`). The backend resolves exact ids and unique prefixes and
 // 404s when the id isn't on that profile — so a cheap by-id lookup replaces the

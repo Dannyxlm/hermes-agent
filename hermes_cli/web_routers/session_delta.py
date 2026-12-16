@@ -14,6 +14,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
 from persistence.conversation.messages import HistoryDeltaRequest, HistoryDeltaSnapshot
 from persistence.core.errors import STORE_FAILURES
 from persistence.core.identity import SessionId
@@ -213,7 +214,12 @@ def read_rest_messages_delta(
             )
             try:
                 snapshot = store.messages.read_history_delta(request)
-            except (sqlite3.Error, *STORE_FAILURES):
+            except (sqlite3.Error, *STORE_FAILURES) as exc:
+                if is_read_plane_only() and is_read_plane_wal_readonly_error(exc):
+                    # Do not downgrade a closed WAL to a cursorless baseline.
+                    from fastapi import HTTPException
+
+                    raise HTTPException(status_code=503, detail="History requires primary gateway") from exc
                 raise RestHistoryProofUnavailable from None
             return (sid, snapshot) if snapshot.found else None
 

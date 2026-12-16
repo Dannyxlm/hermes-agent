@@ -51,7 +51,9 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
-from persistence.sqlite._state.write import WriterMutexTimeout, read_site, track_writer_owner, write_site, writer_mutex_until
+from persistence.sqlite._state.write import (
+    WriterMutexTimeout, maintain_after_commit, read_site, track_writer_owner, write_site, writer_mutex_until,
+)
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -977,12 +979,14 @@ class StoreHolder:
             # later writes (#105567). Inside the lock the probe only ever sees the
             # stable post-close state (identity cleared → adopt / reopen path).
             fn_started = False
+            mutated = False
             try:
                 with writer_mutex_until(self._lock, mutex_deadline, db=self, site=write_site(fn)):
                     # A pooled reader can publish corruption while this writer waits.
                     self._raise_if_db_corrupt(storage=True)
                     self._raise_if_db_replaced()
                     conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
+                    changes_before = conn.total_changes
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         fn_started = True
@@ -994,12 +998,9 @@ class StoreHolder:
                         except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
                             pass
                         raise
-                # Success — periodic best-effort checkpoint + FTS merge.
-                self._write_count += 1
-                if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
-                    self._try_wal_checkpoint()
-                if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
-                    self._try_incremental_merge_fts()
+                    mutated = conn.total_changes != changes_before
+                # Success — periodic best-effort checkpoint + FTS merge (only when rows actually changed).
+                maintain_after_commit(self, mutated=mutated)
                 return result
             except WriterMutexTimeout:
                 # No transaction began; preserve local contention attribution and never replay it.

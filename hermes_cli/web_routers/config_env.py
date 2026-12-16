@@ -79,16 +79,70 @@ def _env_write_errors(log_msg: str):
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+def _config_file_generation(profile: Optional[str]) -> tuple[Any, ...]:
+    from hermes_cli.config_backend import config_version
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+    from hermes_cli.config import get_config_path
+
+    def _read_gen() -> tuple[Any, ...]:
+        p = get_config_path()
+        try:
+            stamp: Any = (str(p), config_version(p))
+        except OSError:
+            stamp = None
+        return (
+            WEB_SWR_CACHE.route_epoch("/api/config"),
+            stamp,
+            id(load_config),
+            id(read_raw_config),
+        )
+
+    return _read_gen()
+
+
 @config_router.get("/api/config")
-async def get_config(profile: Optional[str] = None, include_defaults: bool = True):
-    # Pure config reads use _config_profile_scope on a dedicated read pool so neither
-    # _SKILLS_PROFILE_LOCK (held by legacy writers) nor the default executor stalls GET /api/config.
-    # Opt in to saved values so clients can distinguish user choices from defaults.
-    config = await config_read_scoped_to_thread(
-        profile, lambda: _normalize_config_for_web(load_config() if include_defaults else read_raw_config())
+async def get_config(
+    profile: Optional[str] = None,
+    include_defaults: bool = True,
+    request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
+):
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        WEB_SWR_CACHE,
+        canonical_args,
+        verify_request_scope,
+        workspace_scope_id,
     )
-    # Strip internal keys that the frontend shouldn't see or send back
-    return {k: v for k, v in config.items() if not k.startswith("_")}
+
+    # Auth MUST be verified BEFORE cache lookup.
+    scope = verify_request_scope(request)
+    data_gen = await config_read_scoped_to_thread(profile, lambda: _config_file_generation(profile))
+    cache_key = SwrRepresentationKey(
+        route="/api/config",
+        operation="get_config",
+        scope=scope,
+        workspace=workspace_scope_id(profile),
+        args=canonical_args(profile=(profile or "").strip(), include_defaults=bool(include_defaults)),
+        data_generation=data_gen,
+    )
+
+    async def _build() -> dict[str, Any]:
+        # Pure config reads use _config_profile_scope on a dedicated read pool so neither
+        # _SKILLS_PROFILE_LOCK (held by legacy writers) nor the default executor stalls GET /api/config.
+        # Opt in to saved values so clients can distinguish user choices from defaults.
+        config = await config_read_scoped_to_thread(
+            profile, lambda: _normalize_config_for_web(load_config() if include_defaults else read_raw_config())
+        )
+        # Strip internal keys that the frontend shouldn't see or send back
+        return {k: v for k, v in config.items() if not k.startswith("_")}
+
+    return await WEB_SWR_CACHE.get_or_fetch(
+        cache_key,
+        _build,
+        fresh_ttl_s=5.0,
+        stale_ttl_s=30.0,
+        is_complete=lambda v: isinstance(v, dict),
+    )
 
 
 @config_router.get("/api/config/issues")
@@ -217,7 +271,15 @@ async def update_config(
         return {"ok": True}
 
     with http_failure("PUT /api/config failed", 500, detail="Internal server error"):
-        return await asyncio.to_thread(_run)
+        result = await asyncio.to_thread(_run)
+        _invalidate_config_caches()
+        return result
+
+
+def _invalidate_config_caches() -> None:
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+    for route in ("/api/config", "/api/model/options", "/api/messaging/platforms", "/api/status"):
+        WEB_SWR_CACHE.bump_epoch(route)
 
 
 def _provider_card(d, description: str, url, *, is_password: bool, advanced: bool) -> dict:
@@ -399,7 +461,9 @@ async def set_env_var(body: EnvVarUpdate, profile: Optional[str] = None):
     if is_redacted_credential_preview(body.value):
         raise HTTPException(status_code=400, detail=REDACTED_CREDENTIAL_WRITE_DETAIL)
     with _env_write_errors("PUT /api/env failed"):
-        return await scoped_to_thread(body.profile or profile, lambda: _save_env_credential(body.key, body.value, body.provider_setup))
+        result = await scoped_to_thread(body.profile or profile, lambda: _save_env_credential(body.key, body.value, body.provider_setup))
+        _invalidate_config_caches()
+        return result
 
 
 def _save_env_credential(key: str, value: str, provider_setup: bool = False) -> Any:
@@ -1299,6 +1363,7 @@ async def remove_env_var(body: EnvVarDelete, profile: Optional[str] = None):
         )
         if not result.get("found"):
             raise HTTPException(status_code=404, detail=f"{body.key} not found in .env")
+        _invalidate_config_caches()
         return result
 
 

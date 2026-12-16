@@ -38,6 +38,7 @@ import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $openStoredSessionIds } from '@/store/session-states'
 import { sessionCostUsd } from '@/store/sidebar-archive'
 import { $todoProgressBySession } from '@/store/todos'
+import { useTranscriptHoverPrefetch } from '@/store/transcript-hover-prefetch'
 
 import { SessionStatusDot } from '../session-status-dot'
 
@@ -127,6 +128,31 @@ function formatAge(seconds: number, r: Translations['sidebar']['row']): string {
   return unit === 'second' ? r.ageNow : `${value}${r[AGE_KEY[unit]]}`
 }
 
+function useSessionRowHover(session: SessionInfo, isSelected: boolean) {
+  const { cancelPrewarm, notePointerMove, startPrewarm } = useProfilePrewarm(session.profile)
+  const ownerRoute = sessionOwnerRouteFromRow(session)
+  const hoverScope = ownerRoute
+    ? { connectionId: ownerRoute.connectionId, profile: ownerRoute.profile }
+    : session.profile || 'default'
+  const hoverPrefetch = useTranscriptHoverPrefetch({ disabled: isSelected, scope: hoverScope, sessionId: session.id })
+
+  return {
+    boostOnPointerDown: hoverPrefetch.onPointerDown,
+    onPointerEnter: () => {
+      startPrewarm()
+      hoverPrefetch.onPointerEnter()
+    },
+    onPointerLeave: () => {
+      cancelPrewarm()
+      hoverPrefetch.onPointerLeave()
+    },
+    onPointerMove: () => {
+      notePointerMove()
+      hoverPrefetch.onPointerMove()
+    }
+  }
+}
+
 function SidebarSessionRowImpl({
   session,
   branchStem,
@@ -151,7 +177,7 @@ function SidebarSessionRowImpl({
 }: SidebarSessionRowProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
-  const { cancelPrewarm, notePointerMove, startPrewarm } = useProfilePrewarm(session.profile)
+  const rowHover = useSessionRowHover(session, isSelected)
   const title = sessionTitle(session)
   const density = useStore($sessionListDensity)
 
@@ -420,14 +446,15 @@ function SidebarSessionRowImpl({
           // no macOS snap-back, Esc aborts instantly). Sub-threshold releases
           // stay ordinary clicks, so resume / pin / open-in-window are
           // untouched.
+          rowHover.boostOnPointerDown(event)
           startSessionDrag({ id: session.id, profile: session.profile || 'default', title }, event)
           dragHandleProps?.onPointerDown?.(event)
         }}
         // Cross-profile hover pre-warms that backend; the dwell starts on a real
         // pointermove, not on enter — see useProfilePrewarm (#100548).
-        onPointerEnter={startPrewarm}
-        onPointerLeave={cancelPrewarm}
-        onPointerMove={notePointerMove}
+        onPointerEnter={rowHover.onPointerEnter}
+        onPointerLeave={rowHover.onPointerLeave}
+        onPointerMove={rowHover.onPointerMove}
         ref={ref}
         style={style}
         {...rest}

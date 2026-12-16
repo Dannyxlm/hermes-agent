@@ -45,7 +45,7 @@ import type { BrowserWindowConstructorOptions, Session } from 'electron'
 
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
 import { ExpectedApiNotFound } from './api-expected-404'
-import { destroyKeepaliveAgents, htmlResponseError, httpStatusError, jsonAgentFor, withRetry } from './api-transport'
+import { destroyKeepaliveAgents } from './api-transport'
 import { installAppEntryNavigationGuard } from './app-entry-navigation'
 import { appIconCandidates, resolveAppIcon, shouldOverrideDockIcon } from './app-icon'
 import { createAppRelauncher, relaunchApp } from './app-relaunch'
@@ -69,7 +69,12 @@ import { assertDescriptorStillOwned, forgetFailedDescriptor, forgetStaleConnecti
 import { BackendDialClaims } from './backend-dial-claim'
 import { buildDesktopBackendEnv, POSIX_SANE_PATH_ENTRIES, profileBackendParentEnv } from './backend-env'
 import { isNousCloudAgentUrl, isReauthRequiredError, waitForHermesReady } from './backend-health'
-import { createBackendJsonFetcher } from './backend-json-fetch'
+import {
+  createBackendJsonFetcher,
+  createNodeJsonTransport,
+  RAW_JSON_IPC_THRESHOLD_BYTES,
+  shouldPassthroughRawJson
+} from './backend-json-fetch'
 import {
   backendCommandMatches,
   createBackendOwnership,
@@ -137,6 +142,7 @@ import { applyConnectionChange, cancelSshStateForward, teardownSshState } from '
 import {
   connectionInstallIds,
   evictConnectionCaches,
+  onConnectionEvicted,
   rosterSourceErrors,
   sshInventoryAttemptedAt,
   sshRosterCache
@@ -325,7 +331,7 @@ import { applyHudElectronOverlay, promoteHudOverlay } from './hud-overlay'
 import { snapHudBounds } from './hud-snap'
 import { createHudSnapShortcut } from './hud-snap-shortcut'
 import { buildHudWindowUrl } from './hud-url'
-import { linuxOzoneBackend, resolveHudWindowing } from './hud-windowing'
+import { hudWindowingView, linuxOzoneBackend, resolveHudWindowing } from './hud-windowing'
 import { INSTALL_STAMP, installShape } from './install-stamp'
 import type { InstallStamp } from './install-stamp'
 import { createKeepAwakeController } from './keep-awake-controller'
@@ -358,7 +364,7 @@ import { isLaunchableLocalPath } from './local-filesystem-path'
 import { localProfileIsLive } from './local-profile-liveness'
 import { resolveIpcFileReadPath, resolveMediaStreamFile, resolvePreviewTargetPath } from './local-read-path'
 import { resolveDesktopClientVersion } from './local-runtime-version'
-import { localSkinProfileKey, registerLocalSkinIpc } from './local-skin'
+import { localSkinProfileKey, readLocalSkinPayload, registerLocalSkinIpc } from './local-skin'
 import { ACTIVE_LOG_POLL_MS, planLogRotation, reclaimActiveLogIfOversized } from './log-rotation'
 import type { MacApplicationsGuardResult } from './mac-applications-guard'
 import { resolveMacAppBundle } from './mac-bundle-location'
@@ -1960,8 +1966,41 @@ let bootstrapRepairRequested = false
 let bootstrapRepairAttempt = 0
 const MAX_BOOTSTRAP_REPAIR_SOFT_ATTEMPTS = 3
 type DesktopConnectionConfigCache = { mode: string; remote: any; profiles: ReturnType<typeof sanitizeConnectionProfiles>; ssh?: any }
+const CONNECTION_CONFIG_STAT_TTL_MS = 5_000
 let connectionConfigCache: DesktopConnectionConfigCache | null = null
 let connectionConfigCacheMtime: number | null = null
+let connectionConfigCheckedAt = 0
+let connectionConfigCacheDirty = true
+let connectionConfigWatcher: fs.FSWatcher | null = null
+
+function ensureConnectionConfigWatcher() {
+  if (connectionConfigWatcher) {
+    return
+  }
+
+  const configDir = path.dirname(DESKTOP_CONNECTION_CONFIG_PATH)
+  const configBase = path.basename(DESKTOP_CONNECTION_CONFIG_PATH)
+
+  try {
+    connectionConfigWatcher = fs.watch(configDir, { persistent: false }, (_eventType, filename) => {
+      if (!filename || String(filename) === configBase) {
+        connectionConfigCacheDirty = true
+      }
+    })
+    connectionConfigWatcher.on('error', () => {
+      try {
+        connectionConfigWatcher?.close()
+      } catch {
+        // Ignore watcher cleanup errors.
+      }
+
+      connectionConfigWatcher = null
+      connectionConfigCacheDirty = true
+    })
+  } catch {
+    // Directory may not exist yet; TTL fallback handles invalidation until it does.
+  }
+}
 
 const gatewayConnectionsStore = createDesktopGatewayConnectionsStore({
   root: uiPreferencesRoot(HERMES_HOME),
@@ -5399,234 +5438,23 @@ function multipartBody(upload) {
   return { body, contentType: `multipart/form-data; boundary=${boundary}` }
 }
 
-function fetchJson(url, token, options: any = {}) {
-  // Retry policy lives in api-transport.ts: idempotent verbs retry on any
-  // transient transport error; POST/PUT/DELETE only when the request provably
-  // never reached the server (see shouldRetryRequest) — never double-submit.
-  return withRetry(
-    async (requestState: any) => {
-      // Mint inside each retry: a grant authorizes exactly one HTTP request.
-      const nativeHeaders = options.gatewayDescriptor
-        ? await nativeGatewayHttpHeaders(options.gatewayDescriptor, url, HERMES_HOME, options.method || 'GET', options.upload ? undefined : options.body)
-        : null
+const {
+  etagCache: nodeJsonEtagCache,
+  fetchJson,
+  fetchPublicJson
+} = createNodeJsonTransport({
+  defaultTimeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
+  headersForRemoteRequest,
+  hermesHome: HERMES_HOME,
+  multipartBody,
+  nativeGatewayHttpHeaders: (descriptor, url, launchHome, method, body) =>
+    nativeGatewayHttpHeaders(descriptor as any, url, launchHome, method, body),
+  resolveTimeoutMs
+})
 
-      return new Promise((resolve, reject) => {
-        const { body, contentType } = options.upload
-          ? multipartBody(options.upload)
-          : {
-              body: options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body)),
-              contentType: 'application/json'
-            }
-
-        const parsed = new URL(url)
-        const client = parsed.protocol === 'https:' ? https : http
-        const agent = jsonAgentFor(parsed.protocol, options.freshSocket)
-        const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
-
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`))
-
-          return
-        }
-
-        const req = client.request(
-          parsed,
-          {
-            agent,
-            method: options.method || 'GET',
-            headers: {
-              ...headersForRemoteRequest(url),
-              ...(options.headers || {}),
-              'Content-Type': contentType,
-              ...(nativeHeaders || { 'X-Hermes-Session-Token': token }),
-              // RFC 8252 native flow authenticates the gated gateway with a bearer
-              // token instead of the loopback session-token header. When
-              // ``options.bearer`` is set we send Authorization: Bearer <token>;
-              // the gateway's OAuth gate verifies it via the provider stack with
-              // no cookie involved.
-              ...(options.bearer ? { Authorization: `Bearer ${options.bearer}` } : {}),
-              ...(body ? { 'Content-Length': String(body.length) } : {})
-            }
-          },
-          res => {
-            const chunks: Buffer[] = []
-            res.on('error', reject)
-            res.on('data', chunk => chunks.push(chunk))
-            res.on('end', () => {
-              const text = Buffer.concat(chunks).toString('utf8')
-
-              if ((res.statusCode || 500) >= 400) {
-                const error = httpStatusError(res.statusCode, text, res.statusMessage)
-
-                // Rate-limit answers (portal §5 429) say when to come back.
-                if (res.headers['retry-after']) {
-                  error.retryAfter = String(res.headers['retry-after'])
-                }
-
-                reject(error)
-
-                return
-              }
-
-              // http.request never follows redirects, so any 3xx -- with an HTML
-              // login page, an empty body, whatever -- is the request bouncing
-              // off a proxy or a scheme/slash mismatch, never JSON.
-              if ((res.statusCode ?? 0) >= 300) {
-                reject(htmlResponseError(url, res.statusCode ?? 0, res.headers.location))
-
-                return
-              }
-
-              if (!text) {
-                resolve(null)
-
-                return
-              }
-
-              // A 2xx response whose body is HTML means the request fell through
-              // to the SPA index.html (e.g. an unregistered /api path). JSON.parse
-              // would throw an opaque `Unexpected token '<'` here, so surface a
-              // clear diagnostic with the offending URL instead.
-              const looksHtml = /^\s*<(?:!doctype|html)/i.test(text)
-              const contentType = String(res.headers['content-type'] || '')
-
-              if (looksHtml || contentType.includes('text/html')) {
-                reject(htmlResponseError(url, res.statusCode))
-
-                return
-              }
-
-              try {
-                resolve(JSON.parse(text))
-              } catch {
-                reject(new Error(`Invalid JSON from ${url} (status ${res.statusCode}): ${text.slice(0, 200)}`))
-              }
-            })
-          }
-        )
-
-        req.on('error', reject)
-        req.setTimeout(timeoutMs, () => {
-          req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
-        })
-
-        // From here the request goes on the wire: a later transport error can no
-        // longer prove the server didn't process it, so non-idempotent verbs must
-        // not be retried past this point.
-        requestState.bodySent = true
-
-        if (body) {
-          req.write(body)
-        }
-
-        req.end()
-      })
-    },
-    { method: options.method || 'GET' }
-  )
-}
-
-function fetchPublicJson(url, options: any = {}) {
-  // Credential-free JSON GET/POST for public gateway endpoints
-  // (``/api/status``, ``/api/auth/providers``). Unlike ``fetchJson`` it sends
-  // NO ``X-Hermes-Session-Token`` header — used by the auth-mode probe before
-  // any credentials exist, and any time we must not leak a token to an
-  // endpoint that doesn't need one.
-  return withRetry(
-    (requestState: any) =>
-      new Promise((resolve, reject) => {
-        const body = options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body))
-        let parsed
-
-        try {
-          parsed = new URL(url)
-        } catch (error) {
-          reject(new Error(`Invalid URL: ${errorMessage(error)}`))
-
-          return
-        }
-
-        const client = parsed.protocol === 'https:' ? https : http
-        const agent = jsonAgentFor(parsed.protocol)
-        const timeoutMs = resolveTimeoutMs(options.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
-
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          reject(new Error(`Unsupported Hermes backend URL protocol: ${parsed.protocol}`))
-
-          return
-        }
-
-        const req = client.request(
-          parsed,
-          {
-            agent,
-            method: options.method || 'GET',
-            headers: {
-              ...headersForRemoteRequest(url),
-              ...(options.headers || {}),
-              'Content-Type': 'application/json',
-              ...(body ? { 'Content-Length': String(body.length) } : {})
-            }
-          },
-          res => {
-            const chunks: Buffer[] = []
-            res.on('data', chunk => chunks.push(chunk))
-            res.on('end', () => {
-              const text = Buffer.concat(chunks).toString('utf8')
-
-              if ((res.statusCode || 500) >= 400) {
-                reject(httpStatusError(res.statusCode, text, res.statusMessage))
-
-                return
-              }
-
-              if ((res.statusCode ?? 0) >= 300) {
-                reject(htmlResponseError(url, res.statusCode ?? 0, res.headers.location))
-
-                return
-              }
-
-              if (!text) {
-                resolve(null)
-
-                return
-              }
-
-              const looksHtml = /^\s*<(?:!doctype|html)/i.test(text)
-              const contentType = String(res.headers['content-type'] || '')
-
-              if (looksHtml || contentType.includes('text/html')) {
-                reject(htmlResponseError(url, res.statusCode))
-
-                return
-              }
-
-              try {
-                resolve(JSON.parse(text))
-              } catch {
-                reject(new Error(`Invalid JSON from ${url} (status ${res.statusCode}): ${text.slice(0, 200)}`))
-              }
-            })
-          }
-        )
-
-        req.on('error', reject)
-        req.setTimeout(timeoutMs, () => {
-          req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
-        })
-
-        // Past this point the request is on the wire — see fetchJson.
-        requestState.bodySent = true
-
-        if (body) {
-          req.write(body)
-        }
-
-        req.end()
-      }),
-    { method: options.method || 'GET' }
-  )
-}
+onConnectionEvicted(connectionId => {
+  nodeJsonEtagCache.deleteByConnection(connectionId)
+})
 
 function mimeTypeForPath(filePath) {
   const ext = path.extname(filePath || '').toLowerCase()
@@ -7209,6 +7037,7 @@ const clearRemovedOauthJars = createRemovedConnectionCookieCleaner({
 // treat this as best effort; the one-shot legacy purge only records itself
 // done on true.
 async function clearOauthSession(baseUrl): Promise<boolean> {
+  nodeJsonEtagCache.clear()
   const sess = getOauthSessionForUrl(baseUrl)
   // The in-memory mirror is sent as an explicit Cookie header: it goes with the jar.
   remoteSessionCookies.clear(resolveOauthPartitionForUrl(baseUrl), baseUrl)
@@ -7484,10 +7313,12 @@ function _loadNativeTokens(baseUrl: string): NativeTokenSet | null {
 
 function _storeNativeTokens(baseUrl: string, tokens: NativeTokenSet) {
   _nativeTokenCache.store(baseUrl, tokens)
+  nodeJsonEtagCache.clear()
 }
 
 function _clearNativeTokens(baseUrl: string) {
   _nativeTokenCache.clear(baseUrl)
+  nodeJsonEtagCache.clear()
 }
 
 // True when we hold native bearer tokens for this gateway (the native-flow
@@ -8303,9 +8134,21 @@ function installRemoteHeaderRules() {
 }
 
 function readDesktopConnectionConfig() {
+  ensureConnectionConfigWatcher()
+
+  const now = Date.now()
+
+  if (
+    connectionConfigCache &&
+    !connectionConfigCacheDirty &&
+    now - connectionConfigCheckedAt < CONNECTION_CONFIG_STAT_TTL_MS
+  ) {
+    return connectionConfigCache
+  }
+
   // Check if file changed on disk since last read (e.g. modified by another
   // process or an external tool).  Our own writes update the cache inline
-  // via writeDesktopConnectionConfig, but external changes would be missed.
+  // via writeDesktopConnectionConfig; fs.watch + 5s TTL avoids per-request statSync.
   let mtime: number | null = null
 
   try {
@@ -8313,6 +8156,9 @@ function readDesktopConnectionConfig() {
   } catch {
     mtime = null
   }
+
+  connectionConfigCheckedAt = now
+  connectionConfigCacheDirty = false
 
   if (connectionConfigCache && connectionConfigCacheMtime === mtime) {
     return connectionConfigCache
@@ -8385,6 +8231,10 @@ function writeDesktopConnectionConfig(config) {
   writeSecretFileAtomic(DESKTOP_CONNECTION_CONFIG_PATH, JSON.stringify(config, null, 2))
   connectionConfigCache = config
   connectionConfigCacheMtime = fs.statSync(DESKTOP_CONNECTION_CONFIG_PATH).mtimeMs
+  connectionConfigCheckedAt = Date.now()
+  connectionConfigCacheDirty = false
+  ensureConnectionConfigWatcher()
+  nodeJsonEtagCache.clear()
 }
 
 // ── v2 connection registry (multi-source) ──────────────────────────────────
@@ -14758,6 +14608,7 @@ ipcMain.handle('hermes:connection-config:oauth-login', async (_event, rawUrl, ra
       }
 
       nativeAccessTokenCoordinator.storeTokens(baseUrl, tokens)
+      nodeJsonEtagCache.clear()
       // Confirmed sign-in — release the reauth latch so the next
       // startHermes() re-dials instead of replaying the stale rejection.
       remoteReauthFailure = null
@@ -14799,6 +14650,7 @@ ipcMain.handle('hermes:connection-config:oauth-login', async (_event, rawUrl, ra
   if (connected) {
     // A confirmed cookie login supersedes any older native identity.
     nativeAccessTokenCoordinator.clearTokens(baseUrl)
+    nodeJsonEtagCache.clear()
     remoteReauthFailure = null
   }
 
@@ -14812,6 +14664,7 @@ ipcMain.handle('hermes:connection-config:oauth-logout', async (_event, rawUrl) =
   // Clear before awaiting cookie I/O: a pending login/refresh cannot restore
   // logout, and a later login must not be erased when cookie clearing settles.
   nativeAccessTokenCoordinator.clearTokens(baseUrl)
+  nodeJsonEtagCache.clear()
   await clearOauthSession(baseUrl)
 
   // Report against the SAME liveness notion the Settings indicator uses
@@ -15417,8 +15270,21 @@ async function dispatchRegistryApiRequest(
     ensure: () => request?.passive
       ? ensureRegistryBackend(registryConnectionId, routeProfile, '', { authHost, passive: true })
       : backendDialClaims.run(`${backendScopeKey(registryConnectionId, routeProfile)}${authHost ? '#auth-host' : ''}`, () => ensureRegistryBackend(registryConnectionId, routeProfile, '', { authHost })),
-    fetch: (current, currentPath) => fetchJsonForBackend(current, currentPath, { method: request?.method, body: request?.body,
-      upload: request?.upload, timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS) }),
+    fetch: (current, currentPath) =>
+      fetchJsonForBackend(current, currentPath, {
+        body: request?.body,
+        connectionId: registryConnectionId,
+        method: request?.method,
+        rawJsonOverBytes: shouldPassthroughRawJson(request?.method, currentPath, {
+          hasSavedConnections: readDesktopConnectionsRegistry().connections.length > 0,
+          rawRequestPath: request?.path,
+          registryConnectionId
+        })
+          ? RAW_JSON_IPC_THRESHOLD_BYTES
+          : undefined,
+        timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS),
+        upload: request?.upload
+      }),
     forget: failed => forgetRegistryLocalGatewayDescriptor(registryConnectionId, routeProfile, failed),
     pathFor: current => pathForRegistryBackendRequest(request.path, requestProfile, current, request?.method || 'GET')
   })
@@ -15537,7 +15403,16 @@ async function forwardHermesApiRequest(request, registryConnectionId) {
     const sent = await sendProfileApiRequest({
       body: request?.body,
       ensure: (targetProfile, ensureOpts) => ensureBackend(targetProfile, ensureOpts),
-      fetch: (current, reqPath, fetchOpts) => fetchJsonForBackend(current, reqPath, fetchOpts),
+      fetch: (current, reqPath, fetchOpts) =>
+        fetchJsonForBackend(current, reqPath, {
+          ...fetchOpts,
+          rawJsonOverBytes: shouldPassthroughRawJson(fetchOpts?.method ?? request?.method, reqPath, {
+            hasSavedConnections: readDesktopConnectionsRegistry().connections.length > 0,
+            rawRequestPath: request?.path
+          })
+            ? RAW_JSON_IPC_THRESHOLD_BYTES
+            : undefined
+        }),
       forget: (targetProfile, routeReq) => forgetLocalGatewayDescriptor(targetProfile, routeReq),
       method: request?.method,
       passive: request?.passive,
@@ -15637,8 +15512,9 @@ ipcMain.handle('hermes:api', withCloudSignInSentinel(async (_event, request) => 
 
     // Persist the failure (full stack) before the rejection crosses to the
     // renderer, where the invoke wrapper strips it to a one-line message.
+    // Non-fatal API errors flush asynchronously to avoid blocking the main loop.
     rememberLog(formatApiRequestFailure(request, error))
-    flushDesktopLogBufferSync()
+    void flushDesktopLogBufferAsync()
 
     throw error
   }
@@ -16078,11 +15954,37 @@ app.on('will-quit', () => {
   sshIsolatedKeepalives.stopAll()
   destroyKeepaliveAgents()
   nativeNotifications.dispose()
+  try {
+    connectionConfigWatcher?.close()
+  } catch {
+    // Ignore watcher cleanup errors on shutdown.
+  }
+  connectionConfigWatcher = null
   quitFinalization.arm()
 })
 
 app.on('quit', () => {
   quitFinalization.cancel()
+})
+
+// Single synchronous boot snapshot replacing 5 separate preload sendSync calls
+// (translucency, hud windowing, feature flags, local skin, UI preferences).
+ipcMain.on('hermes:preload:boot-snapshot', (event: IpcMainEvent): void => {
+  event.returnValue = {
+    translucencySupport: { glass: GLASS_SUPPORTED, translucency: TRANSLUCENCY_SUPPORTED },
+    hudWindowing: hudWindowingView(resolveHudWindowing(process.platform, process.env, process.argv)),
+    launchFlags: resolveLaunchFacts({
+      argv: process.argv,
+      canary: resolveUpdaterChannelFromStamp() === 'canary',
+      packaged: app.isPackaged
+    }),
+    localSkin: readLocalSkinPayload(
+      HERMES_HOME,
+      windowConnectionRoutes.get(event.sender.id)?.profile,
+      primaryProfileKey()
+    ),
+    uiPreferencesSnapshot: tryReadUiPreferences(uiPreferencesPath(uiPreferencesRoot(HERMES_HOME)))
+  }
 })
 
 // Answered synchronously so preload can publish the verdict before the
@@ -16493,7 +16395,10 @@ gatewayConnectionsStore.watch({
       broadcastConnectionsChanged(change)
     }
   },
-  onTokens: () => _nativeTokenCache.forgetMemory()
+  onTokens: () => {
+    _nativeTokenCache.forgetMemory()
+    nodeJsonEtagCache.clear()
+  }
 })
 
 // Renderer error toasts (notifyError): the toast shows the summarized copy,
@@ -16508,7 +16413,7 @@ ipcMain.on('hermes:logs:renderer-line', (_event, line) => {
   }
 
   rememberLog(text)
-  flushDesktopLogBufferSync()
+  void flushDesktopLogBufferAsync()
 })
 
 // Local filesystem + plugin-root IPC (readDir/reveal/rename/trash/…) — see fs-ipc.ts.

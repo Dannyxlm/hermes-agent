@@ -20,6 +20,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
+from hermes_cli.read_plane_mode import is_read_plane_only
 from hermes_cli.web_deps import late
 from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.web_server_cron import (
@@ -523,6 +524,10 @@ def cron_run_scheduler_owned(session: dict[str, Any], profile: Optional[str] = N
     if session.get("ended_at") is not None:
         return False
     with _owner_home_scope(profile):
+        if is_read_plane_only():
+            from hermes_cli.web_server_read_plane import check_execution_ledger
+
+            check_execution_ledger(_get_hermes_home())
         return _run_owned_by(session, _live_inflight_execution(job_id))
 
 
@@ -789,29 +794,71 @@ def _delete_cron_job_sync(job_id: str, profile: Optional[str] = None):
 _CRON_FIRE_RETRY_AFTER_SECONDS = 60
 
 
-def _conditional_cron_jobs_sync(profile: str, if_none_match: str):
-    # Heartbeat age and process-owner liveness can change without a file write.
-    # Definitions are reusable, but the validator must describe this observation.
-    from hermes_cli.web_cron_wire import cron_jobs_body
-    body = cron_jobs_body(profile, _list_cron_jobs_sync)
-    revision = 'W/"' + hashlib.blake2b(body, digest_size=16).hexdigest() + '"'
-    if any(tag.strip() == "*" or tag.strip().removeprefix("W/") == revision[2:]
-           for tag in if_none_match.split(",")):
-        return None, revision
-    return body, revision
+def _accepts_gzip(accept_encoding: str) -> bool:
+    """RFC 9110 §12.5.3 check for gzip acceptance (respecting q=0 refusal)."""
+    for raw_part in (accept_encoding or "").split(","):
+        part = raw_part.strip().lower()
+        if not part:
+            continue
+        pieces = [p.strip() for p in part.split(";")]
+        if pieces[0] != "gzip":
+            continue
+        q = 1.0
+        for param in pieces[1:]:
+            if param.startswith("q="):
+                try:
+                    q = float(param[2:])
+                except ValueError:
+                    q = 0.0
+        return q > 0.0
+    return False
+
+
+def _conditional_cron_jobs_sync(
+    profile: str,
+    if_none_match: str,
+    *,
+    principal_id: str = "",
+    encoding: str = "",
+):
+    # Stable jobs representation is separated from live freshness observation
+    # (heartbeat age + owner liveness) so a changed observation never yields a stale 304.
+    from hermes_cli.web_cron_wire import cron_jobs_conditional
+    return cron_jobs_conditional(
+        profile,
+        _list_cron_jobs_sync,
+        if_none_match=if_none_match,
+        principal_id=principal_id,
+        encoding=encoding,
+    )
 
 
 @router.get("/api/cron/jobs")
 async def list_cron_jobs(profile: str = "all", request: Request = None):
     if request is None:  # in-process callers retain the list contract
         return await _run_cron_dashboard_io(_list_cron_jobs_sync, profile)
+    import gzip as _gzip
+    from hermes_cli.web_swr_cache import verify_request_scope
+
+    # Auth MUST be verified BEFORE cache lookup.
+    scope = verify_request_scope(request)
+    want_gzip = _accepts_gzip(request.headers.get("accept-encoding", ""))
+    encoding = "gzip" if want_gzip else ""
     body, revision = await _run_cron_dashboard_io(
-        _conditional_cron_jobs_sync, profile, request.headers.get("if-none-match", ""))
-    headers = {"Cache-Control": "private, no-cache"}
+        _conditional_cron_jobs_sync,
+        profile,
+        request.headers.get("if-none-match", ""),
+        principal_id=scope.principal_id,
+        encoding=encoding,
+    )
+    headers = {"Cache-Control": "private, no-cache", "Vary": "Accept-Encoding"}
     if revision:
         headers["ETag"] = revision
     if body is None:
         return Response(status_code=304, headers=headers)
+    if want_gzip:
+        body = _gzip.compress(body, compresslevel=4)
+        headers["Content-Encoding"] = "gzip"
     return Response(content=body, media_type="application/json", headers=headers)
 
 
@@ -825,9 +872,19 @@ async def list_cron_job_runs(job_id: str, profile: Optional[str] = None, limit: 
     return await _run_cron_dashboard_io(_list_cron_job_runs_sync, job_id, profile, limit)
 
 
+def _invalidate_cron_wire_cache() -> None:
+    from hermes_cli.web_cron_wire import clear_cron_wire_snapshots
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+
+    clear_cron_wire_snapshots()
+    WEB_SWR_CACHE.bump_epoch("/api/cron/jobs")
+
+
 @router.post("/api/cron/jobs")
 async def create_cron_job(body: CronJobCreate, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_create_cron_job_sync, body, profile)
+    result = await _run_cron_dashboard_io(_create_cron_job_sync, body, profile)
+    _invalidate_cron_wire_cache()
+    return result
 
 
 @router.get("/api/cron/delivery-targets")
@@ -858,34 +915,46 @@ async def get_cron_delivery_targets(profile: Optional[str] = None):
 
 @router.put("/api/cron/jobs/{job_id}")
 async def update_cron_job(job_id: str, body: CronJobUpdate, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_update_cron_job_sync, job_id, body, profile)
+    result = await _run_cron_dashboard_io(_update_cron_job_sync, job_id, body, profile)
+    _invalidate_cron_wire_cache()
+    return result
 
 
 @router.post("/api/cron/jobs/{job_id}/pause")
 async def pause_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_pause_cron_job_sync, job_id, profile)
+    result = await _run_cron_dashboard_io(_pause_cron_job_sync, job_id, profile)
+    _invalidate_cron_wire_cache()
+    return result
 
 
 @router.post("/api/cron/jobs/{job_id}/resume")
 async def resume_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_resume_cron_job_sync, job_id, profile)
+    result = await _run_cron_dashboard_io(_resume_cron_job_sync, job_id, profile)
+    _invalidate_cron_wire_cache()
+    return result
 
 
 @router.post("/api/cron/jobs/{job_id}/trigger")
 async def trigger_cron_job(job_id: str, profile: Optional[str] = None,
                            request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
-    return await _run_cron_dashboard_io(_trigger_cron_job_sync, job_id, profile,
-                                        request.app if request is not None else None)
+    result = await _run_cron_dashboard_io(_trigger_cron_job_sync, job_id, profile,
+                                          request.app if request is not None else None)
+    _invalidate_cron_wire_cache()
+    return result
 
 
 @router.post("/api/cron/jobs/{job_id}/cancel")
 async def cancel_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_cancel_cron_job_sync, job_id, profile)
+    result = await _run_cron_dashboard_io(_cancel_cron_job_sync, job_id, profile)
+    _invalidate_cron_wire_cache()
+    return result
 
 
 @router.delete("/api/cron/jobs/{job_id}")
 async def delete_cron_job(job_id: str, profile: Optional[str] = None):
-    return await _run_cron_dashboard_io(_delete_cron_job_sync, job_id, profile)
+    result = await _run_cron_dashboard_io(_delete_cron_job_sync, job_id, profile)
+    _invalidate_cron_wire_cache()
+    return result
 
 
 @router.post("/api/cron/fire")

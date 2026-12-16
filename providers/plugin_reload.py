@@ -103,16 +103,53 @@ def _release_root(root: Path, owner_fd: int | None, creator_pid: int) -> None:
     shutil.rmtree(root, ignore_errors=True)
 
 
+def _snapshot_parent_dir() -> Path:
+    """Resolve a writable parent directory for provider plugin snapshots.
+
+    In read-plane mode (:9121) or on a read-only ``HERMES_HOME`` (``ProtectHome=read-only`` /
+    ``EROFS``), fall back to ``$TMPDIR/hermes-provider-plugins`` before taking the setup lock
+    so startup emits zero ``EROFS`` warnings.
+    """
+    import errno
+    from hermes_cli.read_plane_mode import is_read_plane_only
+
+    def _tmp_parent() -> Path:
+        tmp_parent = Path(tempfile.gettempdir()) / "hermes-provider-plugins"
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+        return tmp_parent
+
+    if is_read_plane_only():
+        return _tmp_parent()
+    try:
+        return mkdir_under_hermes_home(get_default_hermes_root().joinpath(*PROVIDER_PLUGIN_SNAPSHOT_PARTS))
+    except OSError as exc:
+        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            logger.debug("Provider plugin snapshot dir under HERMES_HOME is read-only (%s); using tempdir", exc)
+            return _tmp_parent()
+        raise
+
+
 def _new_root() -> Path:
     """This process's root: ``owned-`` with its owner lock held until the process exits, or ``unswept-`` without one
     when the setup lock is unavailable."""
+    import errno
     from pm.filesystem import lock_path
 
-    parent = mkdir_under_hermes_home(get_default_hermes_root().joinpath(*PROVIDER_PLUGIN_SNAPSHOT_PARTS))
+    parent = _snapshot_parent_dir()
     try:
         setup_fd = lock_path(parent / _SETUP_LOCK, timeout=_SETUP_WAIT_SECONDS)
-    except PermissionError:  # another user's lock file: a home shared across UIDs
-        setup_fd = None
+    except OSError as exc:
+        if exc.errno == errno.EROFS:
+            parent = Path(tempfile.gettempdir()) / "hermes-provider-plugins"
+            parent.mkdir(parents=True, exist_ok=True)
+            try:
+                setup_fd = lock_path(parent / _SETUP_LOCK, timeout=_SETUP_WAIT_SECONDS)
+            except PermissionError:
+                setup_fd = None
+        elif isinstance(exc, PermissionError):  # another user's lock file: a home shared across UIDs
+            setup_fd = None
+        else:
+            raise
     if setup_fd is None:
         # Without the setup lock a sweep could see this root before its owner lock is taken, so make it under a
         # name no sweep matches. It is still removed on a normal exit; after a crash it stays.

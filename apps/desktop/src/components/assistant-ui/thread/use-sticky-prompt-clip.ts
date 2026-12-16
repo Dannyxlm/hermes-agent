@@ -260,7 +260,8 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
 
   const reconcile = () => {
     const groups = new Set(content.querySelectorAll<HTMLElement>(GROUP))
-    const viewportRect = viewport.getBoundingClientRect()
+    let hasNewGroups = false
+    let removedGroups = false
 
     for (const group of observed) {
       if (!groups.has(group)) {
@@ -268,17 +269,25 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
         sizes.unobserve(group)
         observed.delete(group)
         visible.delete(group)
+        removedGroups = true
       }
     }
 
+    let viewportRect: DOMRect | null = null
+
     for (const group of groups) {
-      if (!observed.has(group)) {
-        intersections.observe(group)
-        observed.add(group)
+      // Already-observed groups are tracked asynchronously by IntersectionObserver
+      // and ResizeObserver — skip synchronous getBoundingClientRect() per commit.
+      if (observed.has(group)) {
+        continue
       }
 
-      // A row commit can rehome a turn before IO delivers. Measure only outer
-      // boxes here; never force layout inside content-visibility's skipped rows.
+      intersections.observe(group)
+      observed.add(group)
+      hasNewGroups = true
+
+      // Seed initial visibility for newly mounted groups before IO delivers.
+      viewportRect ??= viewport.getBoundingClientRect()
       const rect = group.getBoundingClientRect()
 
       if (rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
@@ -290,8 +299,12 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
       }
     }
 
-    cancelAnimationFrame(frame)
-    measure()
+    if (hasNewGroups || (removedGroups && clipped.size > 0)) {
+      cancelAnimationFrame(frame)
+      measure()
+    } else {
+      schedule()
+    }
   }
 
   sizes.observe(viewport)

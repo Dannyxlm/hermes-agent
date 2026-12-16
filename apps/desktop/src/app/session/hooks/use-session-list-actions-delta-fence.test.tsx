@@ -70,6 +70,14 @@ const getCronJobs = vi.fn()
 const getSession = vi.fn()
 const gatewayScope = vi.hoisted(() => ({ epoch: 0 }))
 
+// Hold each batch behind the same deferred rows so the refresh can win the race.
+vi.mock('@/api/sessions', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  getSessionsBatch: async (ids: string[], owner: unknown) => ({
+    sessions: await Promise.all(ids.map(id => getSession(id, owner)))
+  })
+}))
+
 vi.mock('@/hermes', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getCronJobs: (...args: unknown[]) => getCronJobs(...args),

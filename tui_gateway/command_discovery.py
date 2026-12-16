@@ -5,7 +5,9 @@ builders. Keep the legacy catalog and completion semantics identical here.
 """
 import contextlib
 from dataclasses import dataclass
+import hashlib
 from importlib import import_module
+import json
 import logging
 from pathlib import Path
 import threading
@@ -246,6 +248,7 @@ class _CatalogCacheEntry:
     built_at: float
     degraded: bool = False
     build_seq: int = 0
+    revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -437,6 +440,11 @@ def _build_command_catalog(load_cfg, module_loader) -> tuple[dict, bool]:
     return payload, loader_failed
 
 
+def _catalog_revision(payload: dict) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _make_catalog_entry(
     payload: dict, before: _CatalogScopeState, after: _CatalogScopeState, build_seq: int, *, degraded: bool = False,
 ) -> _CatalogCacheEntry:
@@ -450,6 +458,7 @@ def _make_catalog_entry(
         payload=payload, plugin_tag=tag, config_stamp=before.config_stamp,
         skill_sig=after.skill_sig, reload_gen=before.reload_gen,
         skills_epoch=before.skills_epoch, built_at=time.monotonic(), degraded=degraded, build_seq=build_seq,
+        revision=_catalog_revision(payload),
     )
 
 
@@ -511,7 +520,39 @@ def _schedule_catalog_refresh(scope_key: tuple, stale_payload: dict, load_cfg, m
         raise
 
 
-def command_catalog(load_cfg=None, module_loader=import_module, scope=None, on_refresh=None) -> dict:
+def warm_command_catalog_async(load_cfg=None, module_loader=import_module, scope=None, on_refresh=None) -> bool:
+    """Trigger a single-flight cold-cache background build for the current scope.
+
+    Returns True when a background build was scheduled, False when already warm/in-flight or uncacheable.
+    """
+    if load_cfg is None:
+        from hermes_cli.config import load_config_readonly
+        load_cfg = load_config_readonly
+    with scope if scope is not None else contextlib.nullcontext():
+        state = _catalog_scope_state(load_cfg, module_loader)
+        if state.scope_key is None:
+            return False
+        if _lookup_catalog_entry(state.scope_key) is not None:
+            return False
+        with _CATALOG_LOCK:
+            if state.scope_key in _CATALOG_INFLIGHT:
+                return False
+        _schedule_catalog_refresh(state.scope_key, {}, load_cfg, module_loader, on_refresh)
+        return True
+
+
+def _catalog_response(payload: dict, revision: str, known_revision: str | None) -> dict:
+    if known_revision is not None and known_revision == revision:
+        return {"revision": revision, "unchanged": True}
+    out = _copy_catalog(payload)
+    if known_revision is not None:
+        out["revision"] = revision
+    return out
+
+
+def command_catalog(
+    load_cfg=None, module_loader=import_module, scope=None, on_refresh=None, *, known_revision: str | None = None,
+) -> dict:
     """Registry-backed slash metadata, categorized, no aliases. Discovery failures land in ``warning``
     (skills' message wins, then quick commands', then plugins'); only with no failure does it carry
     the built-in-name collision notice for skills that have no ``/<name>`` (empty when none). A plugin
@@ -546,16 +587,17 @@ def command_catalog(load_cfg=None, module_loader=import_module, scope=None, on_r
                 or (on_refresh is None and _disk_skill_sig_moved(entry))
             )
             if not stale:
-                return _copy_catalog(entry.payload)
+                return _catalog_response(entry.payload, entry.revision, known_revision)
             if on_refresh is not None and state.scope_key is not None:
                 _schedule_catalog_refresh(state.scope_key, entry.payload, load_cfg, module_loader, on_refresh)
-                return _copy_catalog(entry.payload)
+                return _catalog_response(entry.payload, entry.revision, known_revision)
         build_seq = _next_build_seq()
         payload, loader_failed = _build_command_catalog(load_cfg, module_loader)
+        entry = _make_catalog_entry(
+            payload, state, _catalog_scope_state(load_cfg, module_loader), build_seq, degraded=loader_failed)
         if state.scope_key is not None:
-            _store_catalog_entry(state.scope_key, _make_catalog_entry(
-                payload, state, _catalog_scope_state(load_cfg, module_loader), build_seq, degraded=loader_failed))
-        return _copy_catalog(payload)
+            _store_catalog_entry(state.scope_key, entry)
+        return _catalog_response(payload, entry.revision, known_revision)
 
 
 def slash_completions(text: str = "", scope=None) -> dict:

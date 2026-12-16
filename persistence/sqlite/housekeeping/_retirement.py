@@ -4,9 +4,12 @@ conversation store's (``conversation._store.retirement``)."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import time
-from typing import Any
+from typing import Any, Sequence
+
+from persistence.housekeeping.maintenance import StateMetaPruneCursor
 
 from ..conversation._store.retirement import RETIRED_PREFIX
 from ..conversation._store.terminal import ADMISSION_PREFIX, RESULT_PREFIX, WORKER_PREFIX, identity_key
@@ -14,7 +17,24 @@ from ..gateway._routes import _EXPIRED, RETRY_HORIZON_S, ROUTE_FENCE_PREFIX, _re
 
 POLICY_PREFIX = "gateway.local_policy.v1:"
 
-__all__ = ["prune_expired_state_meta", "prune_retired_tombstones"]
+__all__ = [
+    "StateMetaBatchCandidates",
+    "apply_state_meta_prune_batch",
+    "count_remaining_state_meta",
+    "prune_expired_state_meta",
+    "prune_retired_tombstones",
+    "scan_state_meta_prune_batch",
+]
+
+
+def _prefix_upper_bound(prefix: str) -> str:
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
+_RESULT_UPPER = _prefix_upper_bound(RESULT_PREFIX)
+_POLICY_UPPER = _prefix_upper_bound(POLICY_PREFIX)
+_SCAN_PAGE_SIZE = 50
+_SQL_IN_CHUNK = 900
 
 # Automated / ephemeral sources whose local_policy receipt can be reclaimed once the session is
 # archived, ended, and older than the TTL horizon (interactive chats keep their policy so unarchive
@@ -47,6 +67,360 @@ def _policy_member_ids(owner: str, entry_sid: Any, lineage_raw: Any) -> set[str]
                 if isinstance(sid, str) and sid:
                     members.add(sid)
     return members
+
+
+def _placeholders(count: int) -> str:
+    return ",".join("?" for _ in range(count))
+
+
+def _key_chunks(keys: Sequence[str], size: int = _SQL_IN_CHUNK):
+    seq = list(keys)
+    for start in range(0, len(seq), size):
+        yield seq[start:start + size]
+
+
+def _is_policy_row_prunable(conn, key: str, entry_sid: Any, lineage_raw: Any, cutoff: float) -> bool:
+    """Return True if a ``gateway.local_policy.v1:*`` row is orphaned or expired-automated."""
+    if not isinstance(entry_sid, str) or not entry_sid:
+        return False
+    owner = key[len(POLICY_PREFIX):]
+    members = _policy_member_ids(owner, entry_sid, lineage_raw)
+    if _has_active_work(conn, members):
+        return False
+    marks = _placeholders(len(members))
+    sess_rows = conn.execute(
+        f"SELECT id, source, COALESCE(archived, 0) AS archived, ended_at, last_activity_at, started_at "
+        f"FROM sessions WHERE id IN ({marks})",
+        tuple(members),
+    ).fetchall()
+    if not sess_rows:
+        return True
+    return all(
+        r[1] in _EXPIRABLE_POLICY_SOURCES
+        and r[2] != 0
+        and r[3] is not None
+        and float(r[3] or r[4] or r[5] or 0.0) < cutoff
+        for r in sess_rows
+    )
+
+
+def _is_result_row_expired(conn, key: str, is_json: int, settled_at: Any, cutoff: float) -> str:
+    """Classify one ``gateway.admission.result.v1.*`` row as ``'delete'``, ``'stamp'``, or ``'keep'``."""
+    aid = key[len(RESULT_PREFIX):]
+    adm_row = conn.execute(
+        "SELECT target_session_id, status FROM session_admissions WHERE admission_id = ?",
+        (aid,),
+    ).fetchone()
+    if adm_row is None:
+        tomb = conn.execute(
+            "SELECT 1 FROM state_meta WHERE key = ? LIMIT 1",
+            (ADMISSION_PREFIX + aid,),
+        ).fetchone()
+        if tomb is None:
+            return "delete"
+    if is_json and isinstance(settled_at, (int, float)) and float(settled_at) < cutoff:
+        return "delete"
+    if adm_row is not None and adm_row[1] == "terminal":
+        sid = adm_row[0]
+        sess = conn.execute(
+            "SELECT COALESCE(archived, 0), ended_at, last_activity_at, started_at FROM sessions WHERE id = ?",
+            (sid,),
+        ).fetchone()
+        if (
+            sess is not None
+            and sess[0] != 0
+            and sess[1] is not None
+            and float(sess[1] or sess[2] or sess[3] or 0.0) < cutoff
+            and not _has_active_work(conn, {sid})
+        ):
+            return "delete"
+    if is_json and settled_at is None:
+        return "stamp"
+    return "keep"
+
+
+@dataclass(slots=True)
+class StateMetaBatchCandidates:
+    """Read-only candidate selection for one resumable ``state_meta`` TTL prune batch."""
+
+    result_delete_keys: list[str]
+    result_stamp_keys: list[str]
+    policy_delete_keys: list[str]
+    processed: int
+    bytes_examined: int
+    completed: bool
+    next_cursor: StateMetaPruneCursor | None
+
+
+def _budget_exhausted(
+    examined: int,
+    bytes_examined: int,
+    mutations: int,
+    started_mono: float,
+    *,
+    batch_size: int,
+    max_bytes: int,
+    max_wall_ms: float,
+) -> bool:
+    if examined <= 0:
+        return False
+    if examined >= batch_size or mutations >= batch_size:
+        return True
+    if max_bytes > 0 and bytes_examined >= max_bytes:
+        return True
+    if max_wall_ms > 0 and (time.monotonic() - started_mono) * 1000.0 >= max_wall_ms:
+        return True
+    return False
+
+
+def scan_state_meta_prune_batch(
+    rconn,
+    *,
+    now: float,
+    cursor: StateMetaPruneCursor | None = None,
+    older_than: float = RETRY_HORIZON_S,
+    batch_size: int = 200,
+    max_wall_ms: float = 150.0,
+    max_bytes: int = 8 * 1024 * 1024,
+) -> StateMetaBatchCandidates:
+    """Select expired/unstamped ``state_meta`` keys on a read-only connection using a resumable
+    phase-specific keyset cursor, bounding examined rows, bytes, mutations, and wall time."""
+    cutoff = float(now) - max(0.0, float(older_than))
+    limit = max(1, int(batch_size))
+    phase = cursor.phase if cursor is not None else "results"
+    after_key = cursor.after_key if cursor is not None else ""
+    started = time.monotonic()
+
+    result_delete_keys: list[str] = []
+    result_stamp_keys: list[str] = []
+    policy_delete_keys: list[str] = []
+    examined = 0
+    bytes_examined = 0
+
+    def _hit_budget() -> bool:
+        mutations = len(result_delete_keys) + len(result_stamp_keys) + len(policy_delete_keys)
+        return _budget_exhausted(
+            examined, bytes_examined, mutations, started,
+            batch_size=limit, max_bytes=max_bytes, max_wall_ms=max_wall_ms,
+        )
+
+    if phase == "results":
+        while True:
+            page_limit = min(_SCAN_PAGE_SIZE, max(1, limit - examined))
+            rows = rconn.execute(
+                "SELECT key, LENGTH(CAST(value AS BLOB)), json_valid(value), "
+                "CASE WHEN json_valid(value) THEN json_extract(value, '$._settled_at') END "
+                "FROM state_meta WHERE key >= ? AND key < ? AND key > ? "
+                "ORDER BY key ASC LIMIT ?",
+                (RESULT_PREFIX, _RESULT_UPPER, after_key, page_limit),
+            ).fetchall()
+            if not rows:
+                phase = "policies"
+                after_key = ""
+                break
+            for key, val_bytes, is_json, settled_at in rows:
+                after_key = key
+                examined += 1
+                bytes_examined += int(val_bytes or 0)
+                action = _is_result_row_expired(rconn, key, int(is_json or 0), settled_at, cutoff)
+                if action == "delete":
+                    result_delete_keys.append(key)
+                elif action == "stamp":
+                    result_stamp_keys.append(key)
+                if _hit_budget():
+                    return StateMetaBatchCandidates(
+                        result_delete_keys=result_delete_keys,
+                        result_stamp_keys=result_stamp_keys,
+                        policy_delete_keys=policy_delete_keys,
+                        processed=examined,
+                        bytes_examined=bytes_examined,
+                        completed=False,
+                        next_cursor=StateMetaPruneCursor(phase="results", after_key=after_key),
+                    )
+            if len(rows) < page_limit:
+                phase = "policies"
+                after_key = ""
+                break
+
+    if phase == "policies":
+        while True:
+            if _hit_budget():
+                return StateMetaBatchCandidates(
+                    result_delete_keys=result_delete_keys,
+                    result_stamp_keys=result_stamp_keys,
+                    policy_delete_keys=policy_delete_keys,
+                    processed=examined,
+                    bytes_examined=bytes_examined,
+                    completed=False,
+                    next_cursor=StateMetaPruneCursor(phase="policies", after_key=after_key),
+                )
+            page_limit = min(_SCAN_PAGE_SIZE, max(1, limit - examined))
+            rows = rconn.execute(
+                "SELECT key, LENGTH(CAST(value AS BLOB)), "
+                "CASE WHEN json_valid(value) THEN json_extract(value, '$.entry.session_id') END, "
+                "CASE WHEN json_valid(value) THEN json_extract(value, '$.lineage') END "
+                "FROM state_meta WHERE key >= ? AND key < ? AND key > ? "
+                "ORDER BY key ASC LIMIT ?",
+                (POLICY_PREFIX, _POLICY_UPPER, after_key, page_limit),
+            ).fetchall()
+            if not rows:
+                break
+            for key, val_bytes, entry_sid, lineage_raw in rows:
+                after_key = key
+                examined += 1
+                bytes_examined += int(val_bytes or 0)
+                if _is_policy_row_prunable(rconn, key, entry_sid, lineage_raw, cutoff):
+                    policy_delete_keys.append(key)
+                if _hit_budget():
+                    return StateMetaBatchCandidates(
+                        result_delete_keys=result_delete_keys,
+                        result_stamp_keys=result_stamp_keys,
+                        policy_delete_keys=policy_delete_keys,
+                        processed=examined,
+                        bytes_examined=bytes_examined,
+                        completed=False,
+                        next_cursor=StateMetaPruneCursor(phase="policies", after_key=after_key),
+                    )
+            if len(rows) < page_limit:
+                break
+
+    return StateMetaBatchCandidates(
+        result_delete_keys=result_delete_keys,
+        result_stamp_keys=result_stamp_keys,
+        policy_delete_keys=policy_delete_keys,
+        processed=examined,
+        bytes_examined=bytes_examined,
+        completed=True,
+        next_cursor=None,
+    )
+
+
+def count_remaining_state_meta(rconn, cursor: StateMetaPruneCursor | None) -> int:
+    """Count remaining keys in the primary-key range after *cursor* (index-only range count)."""
+    if cursor is None:
+        return 0
+    if cursor.phase == "results":
+        rem_results = rconn.execute(
+            "SELECT COUNT(*) FROM state_meta WHERE key >= ? AND key < ? AND key > ?",
+            (RESULT_PREFIX, _RESULT_UPPER, cursor.after_key),
+        ).fetchone()[0]
+        rem_policies = rconn.execute(
+            "SELECT COUNT(*) FROM state_meta WHERE key >= ? AND key < ?",
+            (POLICY_PREFIX, _POLICY_UPPER),
+        ).fetchone()[0]
+        return int(rem_results or 0) + int(rem_policies or 0)
+    if cursor.phase == "policies":
+        rem_policies = rconn.execute(
+            "SELECT COUNT(*) FROM state_meta WHERE key >= ? AND key < ? AND key > ?",
+            (POLICY_PREFIX, _POLICY_UPPER, cursor.after_key),
+        ).fetchone()[0]
+        return int(rem_policies or 0)
+    return 0
+
+
+def apply_state_meta_prune_batch(
+    conn,
+    candidates: StateMetaBatchCandidates,
+    *,
+    now: float,
+    older_than: float = RETRY_HORIZON_S,
+) -> tuple[int, int, int]:
+    """Re-verify candidate keys inside a short RW transaction and delete/stamp by key only.
+
+    Stamps ``last_state_meta_ttl_prune`` ONLY when ``candidates.completed`` is True.
+    Returns ``(admission_results_deleted, admission_results_stamped, local_policies_deleted)``.
+    """
+    cutoff = float(now) - max(0.0, float(older_than))
+    result_prefix_len = len(RESULT_PREFIX) + 1
+    results_deleted = 0
+    results_stamped = 0
+    policies_deleted = 0
+
+    for chunk in _key_chunks(candidates.result_delete_keys):
+        ph = _placeholders(len(chunk))
+        del_orphans = conn.execute(
+            f"""
+            DELETE FROM state_meta
+            WHERE key IN ({ph})
+              AND key >= ? AND key < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM session_admissions a
+                  WHERE a.admission_id = substr(state_meta.key, {result_prefix_len})
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM state_meta t
+                  WHERE t.key = ? || substr(state_meta.key, {result_prefix_len})
+              )
+            """,
+            (*chunk, RESULT_PREFIX, _RESULT_UPPER, ADMISSION_PREFIX),
+        ).rowcount
+        del_expired = conn.execute(
+            f"""
+            DELETE FROM state_meta
+            WHERE key IN ({ph})
+              AND key >= ? AND key < ?
+              AND (
+                  (json_valid(value) AND json_extract(value, '$._settled_at') < ?)
+                  OR EXISTS (
+                      SELECT 1 FROM session_admissions a
+                      JOIN sessions s ON s.id = a.target_session_id
+                      WHERE a.admission_id = substr(state_meta.key, {result_prefix_len})
+                        AND a.status = 'terminal'
+                        AND COALESCE(s.archived, 0) <> 0
+                        AND s.ended_at IS NOT NULL
+                        AND COALESCE(s.ended_at, s.last_activity_at, s.started_at) < ?
+                        AND NOT EXISTS (
+                            SELECT 1 FROM session_admissions p
+                            WHERE p.target_session_id = s.id AND p.status != 'terminal'
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM worker_executions w
+                            WHERE w.session_id = s.id AND w.status != 'terminal'
+                        )
+                  )
+              )
+            """,
+            (*chunk, RESULT_PREFIX, _RESULT_UPPER, cutoff, cutoff),
+        ).rowcount
+        results_deleted += int(del_orphans or 0) + int(del_expired or 0)
+
+    for chunk in _key_chunks(candidates.result_stamp_keys):
+        ph = _placeholders(len(chunk))
+        stamped = conn.execute(
+            f"UPDATE state_meta SET value = json_set(value, '$._settled_at', ?) "
+            f"WHERE key IN ({ph}) AND key >= ? AND key < ? "
+            f"AND json_valid(value) AND json_extract(value, '$._settled_at') IS NULL",
+            (float(now), *chunk, RESULT_PREFIX, _RESULT_UPPER),
+        ).rowcount
+        results_stamped += int(stamped or 0)
+
+    for chunk in _key_chunks(candidates.policy_delete_keys):
+        ph = _placeholders(len(chunk))
+        rows = conn.execute(
+            f"SELECT key, "
+            f"CASE WHEN json_valid(value) THEN json_extract(value, '$.entry.session_id') END, "
+            f"CASE WHEN json_valid(value) THEN json_extract(value, '$.lineage') END "
+            f"FROM state_meta WHERE key IN ({ph}) AND key >= ? AND key < ?",
+            (*chunk, POLICY_PREFIX, _POLICY_UPPER),
+        ).fetchall()
+        confirmed = [
+            key for key, entry_sid, lineage_raw in rows
+            if _is_policy_row_prunable(conn, key, entry_sid, lineage_raw, cutoff)
+        ]
+        if confirmed:
+            cph = _placeholders(len(confirmed))
+            policies_deleted += int(
+                conn.execute(f"DELETE FROM state_meta WHERE key IN ({cph})", confirmed).rowcount or 0
+            )
+
+    if candidates.completed:
+        conn.execute(
+            "INSERT INTO state_meta(key, value) VALUES('last_state_meta_ttl_prune', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(now),),
+        )
+
+    return results_deleted, results_stamped, policies_deleted
 
 
 def prune_expired_state_meta(

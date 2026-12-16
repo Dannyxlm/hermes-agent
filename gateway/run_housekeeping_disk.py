@@ -12,10 +12,12 @@ Runs from the housekeeping thread; the send is scheduled onto the gateway loop.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import contextlib
 import logging
 from pathlib import Path
 from threading import Thread
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -72,41 +74,194 @@ def housekeeping_media_caches() -> None:
 
 
 _STATE_META_TTL_PRUNE_INTERVAL_S = 6 * 3600
+_STATE_META_TTL_PRUNE_OVERDUE_S = 2 * _STATE_META_TTL_PRUNE_INTERVAL_S
+_STATE_META_TTL_PRUNE_WARN_INTERVAL_S = 3600
 _LAST_STATE_META_TTL_PRUNE: dict[str, float] = {}
+_STATE_META_TTL_PRUNE_CURSORS: dict[str, Any] = {}
+_LAST_STATE_META_TTL_OVERDUE_WARN: dict[str, float] = {}
 
 
-def housekeeping_state_meta_ttl_prune() -> None:
-    """Rate-limited TTL pruning of orphaned/expired ``gateway.admission.result.v1.*`` and
-    ``gateway.local_policy.v1:*`` rows across currently open writable stores."""
+def _state_meta_store_key(store: Any) -> str:
+    scope = getattr(store, "scope", None)
+    key = getattr(scope, "hermes_home_key", "") or getattr(scope, "profile_dir", "")
+    return str(key) if key else str(id(store))
+
+
+def _read_durable_last_state_meta_prune(store: Any) -> float:
+    try:
+        raw_last = store.state_meta.get("last_state_meta_ttl_prune")
+        return float(raw_last) if raw_last else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _should_emit_overdue_warn(key: str, now: float) -> bool:
+    last_warn = _LAST_STATE_META_TTL_OVERDUE_WARN.get(key, 0.0)
+    if last_warn and now - last_warn < _STATE_META_TTL_PRUNE_WARN_INTERVAL_S:
+        return False
+    _LAST_STATE_META_TTL_OVERDUE_WARN[key] = now
+    return True
+
+
+def check_state_meta_ttl_prune_overdue(
+    *,
+    result: Any = None,
+    error: BaseException | None = None,
+    now: float | None = None,
+    log: logging.Logger | None = None,
+) -> list[str]:
+    """Emit rate-limited WARNING telemetry when ``state_meta`` TTL pruning is durably overdue
+    or silently skipped (processed 0 of N eligible writable stores, even when returning normally)."""
     import time
     from persistence_assembly import live_stores
 
-    now = time.time()
+    target_log = log or logger
+    ts = time.time() if now is None else float(now)
+    durable_eligible = 0
+    overdue_stores: list[tuple[str, float]] = []
+
     with live_stores() as stores:
         for store in stores:
-            holder = getattr(store, "holder", lambda: None)()
-            if holder is None or getattr(holder, "read_only", True):
+            if getattr(store, "read_only", True):
                 continue
-            db_key = str(getattr(holder, "db_path", ""))
-            last_mem = _LAST_STATE_META_TTL_PRUNE.get(db_key, 0.0)
-            if now - last_mem < _STATE_META_TTL_PRUNE_INTERVAL_S:
-                continue
-            try:
-                raw_last = store.state_meta.get("last_state_meta_ttl_prune")
-                last_db = float(raw_last) if raw_last else 0.0
-            except (TypeError, ValueError):
-                last_db = 0.0
-            if last_db and now - last_db < _STATE_META_TTL_PRUNE_INTERVAL_S:
-                _LAST_STATE_META_TTL_PRUNE[db_key] = last_db
-                continue
+            db_key = _state_meta_store_key(store)
+            last_db = _read_durable_last_state_meta_prune(store)
+            if last_db <= 0.0 or (ts - last_db) >= _STATE_META_TTL_PRUNE_INTERVAL_S:
+                durable_eligible += 1
+            if last_db > 0.0 and (ts - last_db) >= _STATE_META_TTL_PRUNE_OVERDUE_S:
+                overdue_stores.append((db_key, ts - last_db))
+            elif last_db > 0.0:
+                _LAST_STATE_META_TTL_OVERDUE_WARN.pop(db_key, None)
 
-            stats = store.maintenance.prune_expired_state_meta(now=now)
-            _LAST_STATE_META_TTL_PRUNE[db_key] = now
-            if stats["admission_results_deleted"] or stats["local_policies_deleted"]:
+    if isinstance(result, Mapping) and "eligible_stores" in result and "processed_stores" in result:
+        eligible = max(durable_eligible, int(result["eligible_stores"]))
+        processed = int(result["processed_stores"])
+    else:
+        eligible = durable_eligible
+        processed = 0
+
+    warnings_emitted: list[str] = []
+    if eligible > 0 and processed == 0:
+        if _should_emit_overdue_warn("__zero_processed__", ts):
+            suffix = f" (error: {error})" if error is not None else " (chore returned normally)"
+            target_log.warning(
+                "state_meta TTL prune overdue/stalled: processed 0 of %d eligible store(s)%s",
+                eligible, suffix,
+            )
+            warnings_emitted.append("zero_processed")
+    elif processed > 0:
+        _LAST_STATE_META_TTL_OVERDUE_WARN.pop("__zero_processed__", None)
+
+    for db_key, age_s in overdue_stores:
+        if _should_emit_overdue_warn(db_key, ts):
+            target_log.warning(
+                "state_meta TTL prune overdue for %s: last durable completion %.1fh ago "
+                "(processed %d/%d eligible store(s))",
+                db_key, age_s / 3600.0, processed, eligible,
+            )
+            warnings_emitted.append(f"overdue:{db_key}")
+
+    return warnings_emitted
+
+
+def run_housekeeping_chore_with_telemetry(
+    log: logging.Logger, label: str, fn: Any, args: tuple, kwargs: dict,
+) -> None:
+    """Run one housekeeping chore; log exceptions at debug and emit durable overdue telemetry."""
+    result = None
+    err: Exception | None = None
+    try:
+        result = fn(*args, **kwargs)
+    except Exception as exc:  # health: allow BLE001 -- chore boundary must never stop the housekeeping loop
+        err = exc
+        log.debug("%s error: %s", label, exc)
+    if label == "state_meta TTL prune":
+        try:
+            check_state_meta_ttl_prune_overdue(result=result, error=err, log=log)
+        except Exception as exc:  # health: allow BLE001 -- telemetry failure must never stop housekeeping
+            log.debug("%s overdue telemetry error: %s", label, exc)
+
+
+def housekeeping_state_meta_ttl_prune(
+    *,
+    now: float | None = None,
+    batch_size: int = 200,
+    max_wall_ms: float = 150.0,
+    max_bytes: int = 8 * 1024 * 1024,
+) -> dict[str, int]:
+    """Rate-limited, resumable keyset-batched TTL pruning of orphaned/expired
+    ``gateway.admission.result.v1.*`` and ``gateway.local_policy.v1:*`` rows across currently
+    open writable stores using the public ``Persistence`` interface."""
+    import time
+    from persistence_assembly import live_stores
+
+    ts = time.time() if now is None else float(now)
+    writable_stores = 0
+    eligible_stores = 0
+    processed_stores = 0
+    completed_stores = 0
+    total_results_deleted = 0
+    total_results_stamped = 0
+    total_policies_deleted = 0
+    total_remaining = 0
+
+    with live_stores() as stores:
+        for store in stores:
+            if getattr(store, "read_only", True):
+                continue
+            writable_stores += 1
+            db_key = _state_meta_store_key(store)
+            cursor = _STATE_META_TTL_PRUNE_CURSORS.get(db_key)
+            if cursor is None:
+                last_mem = _LAST_STATE_META_TTL_PRUNE.get(db_key, 0.0)
+                if last_mem and ts - last_mem < _STATE_META_TTL_PRUNE_INTERVAL_S:
+                    continue
+                last_db = _read_durable_last_state_meta_prune(store)
+                if last_db and ts - last_db < _STATE_META_TTL_PRUNE_INTERVAL_S:
+                    _LAST_STATE_META_TTL_PRUNE[db_key] = last_db
+                    continue
+
+            eligible_stores += 1
+            progress = store.maintenance.prune_expired_state_meta_batch(
+                now=ts,
+                cursor=cursor,
+                batch_size=batch_size,
+                max_wall_ms=max_wall_ms,
+                max_bytes=max_bytes,
+            )
+            processed_stores += 1
+            total_results_deleted += progress.admission_results_deleted
+            total_results_stamped += progress.admission_results_stamped
+            total_policies_deleted += progress.local_policies_deleted
+            total_remaining += progress.remaining
+
+            if progress.completed:
+                _STATE_META_TTL_PRUNE_CURSORS.pop(db_key, None)
+                _LAST_STATE_META_TTL_PRUNE[db_key] = ts
+                _LAST_STATE_META_TTL_OVERDUE_WARN.pop(db_key, None)
+                completed_stores += 1
+            else:
+                _STATE_META_TTL_PRUNE_CURSORS[db_key] = progress.next_cursor
+
+            if progress.admission_results_deleted or progress.local_policies_deleted:
                 logger.info(
-                    "state_meta TTL prune (%s): deleted %d admission result(s), %d local policy row(s)",
-                    db_key, stats["admission_results_deleted"], stats["local_policies_deleted"],
+                    "state_meta TTL prune (%s): deleted %d admission result(s), %d local policy row(s)%s",
+                    db_key,
+                    progress.admission_results_deleted,
+                    progress.local_policies_deleted,
+                    "" if progress.completed else f" ({progress.remaining} remaining)",
                 )
+
+    return {
+        "writable_stores": writable_stores,
+        "eligible_stores": eligible_stores,
+        "processed_stores": processed_stores,
+        "completed_stores": completed_stores,
+        "admission_results_deleted": total_results_deleted,
+        "admission_results_stamped": total_results_stamped,
+        "local_policies_deleted": total_policies_deleted,
+        "remaining": total_remaining,
+    }
 
 
 def housekeeping_paste_sweep() -> None:

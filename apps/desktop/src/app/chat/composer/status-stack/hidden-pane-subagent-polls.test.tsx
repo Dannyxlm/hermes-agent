@@ -1,13 +1,15 @@
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, render, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { I18nProvider } from '@/i18n'
 import * as gateway from '@/store/gateway'
+import { $changeEventsAvailable } from '@/store/live-sync'
 import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
 import { $subagentsBySession } from '@/store/subagents'
 
 import { SubagentTranscript } from './subagent-transcript'
+import { useSessionWorktrees } from './use-session-worktrees'
 import { useSubagentSnapshot } from './use-subagent-snapshot'
 
 const SID = 'sess-hidden-subagent-poll'
@@ -57,7 +59,8 @@ describe('hidden-pane subagent polls', () => {
 
   beforeEach(() => {
     vi.useFakeTimers()
-    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
+    vi.spyOn(window.document, 'visibilityState', 'get').mockReturnValue('visible')
     request.mockClear()
     vi.spyOn(gateway, 'requestGatewayForAgent').mockImplementation(request as never)
     setSessionOwnerHint(SID, { connectionId: 'remote-owner', profile: 'research' })
@@ -69,6 +72,33 @@ describe('hidden-pane subagent polls', () => {
     vi.restoreAllMocks()
     $subagentsBySession.set({})
     _resetSessionOwnerHintsForTests()
+  })
+
+  it('checks for external worktrees once a minute while viewed and catches up on focus', async () => {
+    const focused = vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
+    renderHook(() => useSessionWorktrees(SID))
+    const reads = () => request.mock.calls.filter(([, , method]) => method === 'session.worktrees').length
+    await vi.advanceTimersByTimeAsync(59_999)
+    expect(reads()).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(reads()).toBe(2)
+    focused.mockReturnValue(false)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(reads()).toBe(2)
+    focused.mockReturnValue(true)
+    window.dispatchEvent(new Event('focus'))
+    expect(reads()).toBe(3)
+  })
+
+  it('does not poll an idle visible pane with change events', async () => {
+    $changeEventsAvailable.set(true)
+    try {
+      render(snapshotTree(true))
+      await vi.advanceTimersByTimeAsync(300_000)
+      expect(listCalls()).toBe(1)
+    } finally {
+      $changeEventsAvailable.set(false)
+    }
   })
 
   it('hidden snapshot tile issues no subagent.list; reveal seeds once and polls every 5s; hiding again stops it', async () => {
@@ -104,7 +134,7 @@ describe('hidden-pane subagent polls', () => {
   })
 
   it('visible snapshot tile skips in-tick polls while the document is hidden', async () => {
-    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    vi.spyOn(window.document, 'visibilityState', 'get').mockReturnValue('hidden')
     render(snapshotTree(true))
     await vi.advanceTimersByTimeAsync(0)
     await vi.advanceTimersByTimeAsync(15_000)

@@ -1,19 +1,25 @@
 """Bounded, read-only Inbox pages under an explicit widget profile grant."""
 
 import base64
+from collections import OrderedDict
+from dataclasses import dataclass
 import hashlib
 import json
 import math
-import time
 from pathlib import Path
-from collections import OrderedDict
-from dataclasses import dataclass
+import sys
 from threading import Lock
+import time
 
 from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 from persistence_assembly import mobile_reads, open_persistence_reader
 
-from .inbox_summaries import page_attention, summary_scope
+from .inbox_summaries import (
+    page_attention,
+    read_widget_attention_sidecar,
+    sidecar_page_attention,
+    summary_scope,
+)
 
 
 @dataclass
@@ -27,21 +33,46 @@ class _Projection:
     stamp: tuple | None = None
 
 
+_MAX_PROJECTIONS = 32
+_MAX_CUTS_PER_HOME = 4
+_MAX_CUTS_TOTAL = 32
+_MAX_EXPIRED_CUTS = 64
+_CUT_TTL_SECONDS = 60
+
 # Process-local, bounded by served stores; never retains a connection or grant.
 _PROJECTIONS = OrderedDict()
 _CUTS = OrderedDict()
+_EXPIRED_CUTS = OrderedDict()
+_HOME_LOCKS: dict[Path, Lock] = {}
 _PROJECTION_LOCK = Lock()
+
+
+def _home_lock(home: Path) -> Lock:
+    with _PROJECTION_LOCK:
+        lock = _HOME_LOCKS.get(home)
+        if lock is None:
+            lock = Lock()
+            _HOME_LOCKS[home] = lock
+        return lock
 
 
 class WidgetInboxChanged(RuntimeError):
     """The client must keep its last good projection and retry from page one."""
 
 
-def profile_home(profile):
+def profile_home(profile, *, hermes_home=None):
     from hermes_cli.profiles import validate_profile_name
-    from . import server
     validate_profile_name(profile)
-    home = Path(server._profile_home(profile) or server._hermes_home).resolve()
+    if hermes_home is not None:
+        base = Path(hermes_home).resolve()
+        home = base if profile == "default" else (base / "profiles" / profile).resolve()
+    elif "tui_gateway.server" in sys.modules:
+        server = sys.modules["tui_gateway.server"]
+        home = Path(server._profile_home(profile) or server._hermes_home).resolve()
+    else:
+        from hermes_constants import get_hermes_home
+        base = Path(get_hermes_home()).resolve()
+        home = base if profile == "default" else (base / "profiles" / profile).resolve()
     if not (home / "state.db").is_file():
         raise FileNotFoundError("profile state unavailable")
     return home
@@ -105,42 +136,71 @@ def _store_stamp(home):
     return tuple(stamps)
 
 
+def _store_cut(home, revision, items):
+    now = time.monotonic()
+    key = (home, revision)
+    with _PROJECTION_LOCK:
+        _EXPIRED_CUTS.pop(key, None)
+        _CUTS[key] = (now, items)
+        _CUTS.move_to_end(key)
+        same_home = [k for k in _CUTS if k[0] == home]
+        while len(same_home) > _MAX_CUTS_PER_HOME:
+            oldest = same_home.pop(0)
+            _CUTS.pop(oldest, None)
+        while len(_CUTS) > _MAX_CUTS_TOTAL:
+            _CUTS.popitem(last=False)
+
+
 def _retained(home, revision):
     with _PROJECTION_LOCK:
         now = time.monotonic()
         for key, (at, _) in list(_CUTS.items()):
-            if not 0 <= now - at < 60:
+            if not 0 <= now - at < _CUT_TTL_SECONDS:
                 del _CUTS[key]
+                _EXPIRED_CUTS[key] = now
+                _EXPIRED_CUTS.move_to_end(key)
+                while len(_EXPIRED_CUTS) > _MAX_EXPIRED_CUTS:
+                    _EXPIRED_CUTS.popitem(last=False)
         entry = _CUTS.get((home, revision))
-        if entry is None:
+        if entry is not None:
+            _CUTS.move_to_end((home, revision))
+            return entry[1], revision
+        if (home, revision) in _EXPIRED_CUTS:
             raise WidgetInboxChanged("Inbox cut expired; retry from page one")
-        return entry[1], revision
+        return None
 
 
-def _projection(db, home):
-    with _PROJECTION_LOCK:
+def _projection(db, home, *, sidecar=None):
+    with _home_lock(home):
         stamp = _store_stamp(home)
-        cut = _PROJECTIONS.get(home)
-        signature = cut.signature if cut is not None and stamp is not None and cut.stamp == stamp else mobile_reads(db).widget_signature()
+        with _PROJECTION_LOCK:
+            cut = _PROJECTIONS.get(home)
+        signature = (
+            cut.signature
+            if cut is not None and stamp is not None and cut.stamp == stamp
+            else mobile_reads(db).widget_signature()
+        )
         if cut is None or cut.signature != signature:
             rows = db.sessions.listing_rows(
                 SessionQuery(order=SessionOrder.LAST_ACTIVE), SessionWindow(limit=None), compact_rows=True,
             )
             cut = _Projection(signature, rows, _replies(rows, signature))
-        attention = page_attention(cut.rows, home)
+        attention = (
+            sidecar_page_attention(cut.rows, home, sidecar)
+            if sidecar is not None
+            else page_attention(cut.rows, home)
+        )
         if cut.items is None or cut.attention != attention:
             cut.items = _items(cut.rows, cut.replies, attention)
             cut.revision = _revision(cut.items)
             cut.attention = attention
         cut.stamp = stamp if _store_stamp(home) == stamp else None
-        _CUTS[(home, cut.revision)] = (time.monotonic(), cut.items)
-        _CUTS.move_to_end((home, cut.revision))
-        while len(_CUTS) > 4:
-            _CUTS.popitem(last=False)
-        _PROJECTIONS[home] = cut
-        _PROJECTIONS.move_to_end(home)
-        while len(_PROJECTIONS) > 4:
-            _PROJECTIONS.popitem(last=False)
+        _store_cut(home, cut.revision, cut.items)
+        with _PROJECTION_LOCK:
+            _PROJECTIONS[home] = cut
+            _PROJECTIONS.move_to_end(home)
+            while len(_PROJECTIONS) > _MAX_PROJECTIONS:
+                _PROJECTIONS.popitem(last=False)
         return cut.items, cut.revision
 
 
@@ -157,24 +217,56 @@ def _items(rows, replies, attention):
     return items
 
 
-def inbox_snapshot(store, token, cursor=None):
-    from . import server
+def inbox_snapshot(store, token, cursor=None, *, read_plane=False, hermes_home=None):
     grant = store.widget_inbox_grant(token)
-    home = profile_home(grant['profile'])
+    home = profile_home(grant['profile'], hermes_home=hermes_home)
     if str(home) != grant['home']:
         raise PermissionError("profile grant changed")
     path = home / "state.db"
-    coverage = summary_scope(grant['profile'], replies_complete=True)
-    epoch = coverage.get('pending_epoch')
+    sidecar = None
+    if read_plane:
+        sidecar = read_widget_attention_sidecar(hermes_home)
+        epoch = sidecar["boot_id"]
+        coverage = {
+            "profile": grant["profile"],
+            "pending_scope": "process",
+            "pending_complete": True,
+            "pending_epoch": epoch,
+            "replies_complete": True,
+        }
+    else:
+        coverage = summary_scope(grant['profile'], replies_complete=True)
+        epoch = coverage.get('pending_epoch')
+
+    def _compute():
+        if read_plane:
+            with open_persistence_reader(path) as db, mobile_reads(db).widget_snapshot():
+                return _projection(db, home, sidecar=sidecar)
+        from . import server
+        with server._session_profile_runtime_scope({"profile_home": str(home)}, hydrate_secrets=False):
+            with open_persistence_reader(path) as db, mobile_reads(db).widget_snapshot():
+                return _projection(db, home)
+
     if cursor is not None:
         value = _cursor_value(cursor)
         _cursor_offset(cursor, grant['grant_id'], value['revision'], epoch)
-        items, revision = _retained(home, value['revision'])
+        retained = _retained(home, value['revision'])
+        if retained is not None:
+            items, revision = retained
+        else:
+            # Cross-process failover (:9121 <-> :9120) or cold process: recompute the
+            # immutable projection and accept if its content revision matches the cursor.
+            items, revision = _compute()
+            if revision != value['revision']:
+                raise WidgetInboxChanged("Inbox changed between pages")
     else:
-        with server._session_profile_runtime_scope({"profile_home": str(home)}, hydrate_secrets=False):
-            with open_persistence_reader(path) as db, mobile_reads(db).widget_snapshot():
-                items, revision = _projection(db, home)
-    if summary_scope(grant['profile']).get('pending_epoch') != epoch:
+        items, revision = _compute()
+
+    if read_plane:
+        sidecar_after = read_widget_attention_sidecar(hermes_home)
+        if sidecar_after["boot_id"] != epoch:
+            raise WidgetInboxChanged("Inbox changed while reading")
+    elif summary_scope(grant['profile']).get('pending_epoch') != epoch:
         raise WidgetInboxChanged("Inbox changed while reading")
     # Revocation/profile switches during projection assembly must win.
     if store.widget_inbox_grant(token) != grant:

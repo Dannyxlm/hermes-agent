@@ -25,6 +25,7 @@ import base64
 import binascii
 import json
 import re
+import secrets
 from typing import Literal, Optional, Tuple
 from urllib.parse import unquote
 
@@ -40,6 +41,8 @@ PKCE_COOKIE = "hermes_session_pkce"
 SSO_ATTEMPT_COOKIE = "hermes_sso_attempt"
 #: The Webapp's sign-in binding (``hermes_cli.webapp_sign_in``); set beside the session cookies.
 WEBAPP_SIGNIN_COOKIE = "hermes_webapp_signin"
+#: Random per-login JS-readable cache-scope cookie bound to the auth session lifecycle.
+CACHE_SCOPE_COOKIE = "hermes_cache_scope"
 
 # Name variants a reader may have to try; most strict first.
 _NAME_VARIANTS = ("__Host-", "__Secure-", "")
@@ -203,6 +206,43 @@ def set_webapp_signin_cookie(response: Response, *, value: str, use_https: bool,
 
 def read_webapp_signin_cookie(request: Request, gateway: str = "") -> Optional[str]:
     return _read_with_fallback(request, gateway_cookie_name(WEBAPP_SIGNIN_COOKIE, gateway))
+
+
+def set_cache_scope_cookie(
+    response: Response, *, max_age: int, use_https: bool, prefix: str = "", value: Optional[str] = None
+) -> str:
+    """Set the random per-login JS-readable cache-scope cookie.
+
+    Pass *value* on token refresh to preserve the active login generation while renewing Max-Age;
+    omit *value* on fresh login to mint a new cryptographically random token.
+    """
+    token = value if value else secrets.token_urlsafe(24)
+    attrs: dict = {"httponly": False, "samesite": "lax", "path": _cookie_path(prefix)}
+    if use_https:
+        attrs["secure"] = True
+    response.set_cookie(
+        _resolved_name(CACHE_SCOPE_COOKIE, use_https=use_https, prefix=prefix),
+        token,
+        max_age=max_age,
+        **attrs,
+    )
+    return token
+
+
+def read_cache_scope_cookie(request: Request) -> Optional[str]:
+    """Return the active JS-readable cache-scope cookie value, or None."""
+    return _read_with_fallback(request, CACHE_SCOPE_COOKIE)
+
+
+def clear_cache_scope_cookie(response: Response, *, prefix: str = "") -> None:
+    """Expire every plausible name variant of the JS-readable cache-scope cookie."""
+    for variant, path in (("__Host-", "/"), ("__Secure-", _cookie_path(prefix))):
+        response.set_cookie(
+            f"{variant}{CACHE_SCOPE_COOKIE}", "", max_age=0, path=path,
+            httponly=False, samesite="lax", secure=True)
+    response.set_cookie(
+        CACHE_SCOPE_COOKIE, "", max_age=0, path=_cookie_path(prefix),
+        httponly=False, samesite="lax")
 
 
 def read_pkce_cookie(request: Request, gateway: str = "") -> Optional[str]:

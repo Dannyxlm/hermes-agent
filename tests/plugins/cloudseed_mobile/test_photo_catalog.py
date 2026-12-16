@@ -201,3 +201,88 @@ def test_delta_accepts_finished_baseline_with_pending_payloads_and_empty_baselin
     assert not store.finish('owner', 'default', DEVICE, SECRET, epoch)['complete']
     store.delta('owner', 'default', DEVICE, SECRET, epoch, [item(1)], [])
     assert store.status('default', DEVICE)['total'] == 2
+
+
+def test_pool_reuses_wal_connections_and_rolls_back(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from plugins.cloudseed_mobile.dashboard import plugin_api as api
+
+    monkeypatch.setattr(api, 'state_dir', lambda: tmp_path)
+    workers = api._PhotoWorkers()
+    try:
+        store = workers.store()
+        with monkeypatch.context() as scoped:
+            scoped.setattr(api, 'state_dir', lambda: tmp_path / 'second')
+            assert workers.store() is not store
+        store.free_bytes = lambda: 10 * 1024**3
+        epoch = baseline(store)
+        with store.connection() as db:
+            assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+            assert db.execute('PRAGMA secure_delete').fetchone()[0] == 2
+        with pytest.raises(RuntimeError), store.connection() as writer:
+            assert writer is db
+            writer.execute('DELETE FROM manifest')
+            raise RuntimeError('abort')
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            def read_or_write(i):
+                assert workers.store() is store
+                if i % 2:
+                    store.put('owner', 'default', DEVICE, SECRET, epoch, item(1))
+                return store.status('default', DEVICE)
+            results = list(pool.map(read_or_write, range(32)))
+        assert all(row['epoch'] == epoch and row['count'] == 2 for row in results)
+        store.begin('owner', 'default', DEVICE, SECRET, 0)
+        with pytest.raises(photos.PhotoError):
+            store.manifest('owner', 'default', DEVICE, SECRET, epoch, [item(1)])
+        with store.connection(readonly=True) as reader:
+            assert reader.execute('PRAGMA secure_delete').fetchone()[0] == 2
+    finally:
+        workers.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        reader.execute('SELECT 1')
+
+
+@pytest.mark.asyncio
+async def test_photo_http_backpressure_tracks_physical_completion(monkeypatch):
+    import asyncio
+    import threading
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from plugins.cloudseed_mobile.dashboard import plugin_api as api
+
+    workers = api._PhotoWorkers()
+    monkeypatch.setattr(api, '_photos', workers)
+    app = FastAPI()
+    app.include_router(api.router)
+    async def owner():
+        return 'owner'
+
+    app.dependency_overrides[api.owner] = owner
+    started, release = threading.Event(), threading.Event()
+    threads = set()
+
+    def block(*args):
+        threads.add(threading.get_ident())
+        if len(threads) == 2:
+            started.set()
+        assert release.wait(10)
+        return {'ok': True}
+
+    monkeypatch.setattr(api, 'photo_call', block)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+        def post():
+            return client.post('/photo-catalog/status', json={})
+        tasks = [asyncio.create_task(post()) for _ in range(4)]
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            tasks[-1].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await tasks.pop()
+            response = await post()
+            assert response.status_code == 503 and response.headers['Retry-After'] == '1'
+            assert len(threads) == 2
+        finally:
+            release.set()
+            responses = await asyncio.gather(*tasks)
+            await asyncio.to_thread(workers.close)
+        assert all(r.status_code == 200 for r in responses)

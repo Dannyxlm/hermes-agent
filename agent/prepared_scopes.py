@@ -25,6 +25,9 @@ made before it (:func:`scope_generation`).
 from __future__ import annotations
 
 import asyncio
+import copy
+from functools import lru_cache
+import time
 import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,7 +35,7 @@ from pathlib import Path
 from typing import Iterator, Literal, Optional
 
 from hermes_cli.profile_env import env_file_generation
-from hermes_cli.config_backend import config_write_generation
+from hermes_cli.config_backend import config_version, config_write_generation
 from hermes_constants import hermes_home_key
 
 ScopeKind = Literal["profile", "launch"]
@@ -48,6 +51,42 @@ def scope_generation() -> Generation:
     """What a prepared scope was built from: the ``.env`` and config write generations. Read it
     BEFORE preparing, so a write racing the preparation retires the record."""
     return env_file_generation(), config_write_generation()
+
+
+def _fresh(prepared):
+    if prepared is None:
+        return None
+    secrets, terminal = prepared
+    # Refresh replaces keys in place. Keep terminal refusal subclasses intact too.
+    return (dict(secrets) if secrets is not None else None, copy.copy(terminal))
+
+
+@lru_cache(maxsize=64)
+def _owner_snapshot(home, generation, fingerprint, window, prepare):
+    return prepare(home)
+
+
+def cached_owner_scope(home: Path, prepare):
+    """Worker-only, non-hydrating owner reads. Bound external-source staleness even
+    when no Hermes writer bumped a generation. Never share an installed mapping."""
+    generation = scope_generation()
+    stamps = []
+    for path in (home, home / ".env"):
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            stamps.append(None)
+        except OSError:
+            return prepare(home)
+        else:
+            stamps.append((stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+    try:
+        stamps.append(config_version(home / "config.yaml"))
+    except FileNotFoundError:
+        stamps.append(None)
+    except OSError:
+        return prepare(home)
+    return _fresh(_owner_snapshot(home, generation, tuple(stamps), int(time.monotonic()), prepare))
 
 
 def _current_task() -> Optional[asyncio.Task]:
@@ -72,7 +111,7 @@ def prepared_for(home: Path | str, kind: ScopeKind = "profile") -> Optional[tupl
     key, generation = (kind, hermes_home_key(home)), scope_generation()
     for entry_key, entry_generation, owner, prepared in reversed(entries):
         if entry_key == key and owner is not None and owner() is task:
-            return prepared if entry_generation == generation else None
+            return _fresh(prepared) if entry_generation == generation else None
     return None
 
 
@@ -87,7 +126,7 @@ def remember_prepared(home: Path | str, prepared: Optional[tuple], generation: G
     task = _current_task()
     owner = weakref.ref(task) if task is not None else None
     kept = tuple(e for e in _PREPARED.get() if task is not None and e[2] is not None and e[2]() is task)
-    entry = ((kind, hermes_home_key(home)), generation, owner, prepared)
+    entry = ((kind, hermes_home_key(home)), generation, owner, _fresh(prepared))
     token = _PREPARED.set((*kept, entry))
     try:
         yield

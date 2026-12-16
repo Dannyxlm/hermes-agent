@@ -288,7 +288,7 @@ let scheduledAllTargets = false
 let scheduledBypassTtl = false
 let scheduledFresh = false
 
-const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+const isHidden = () => typeof document !== 'undefined' && (document.visibilityState === 'hidden' || !document.hasFocus())
 const needsAutomaticRefresh = (target: string) =>
   !isHidden() && (registeredCwds.has(target) || target === normalizeCwd($currentCwd.get()))
 

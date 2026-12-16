@@ -20,7 +20,7 @@ from pathlib import Path
 from collections.abc import Collection
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from gateway.config import SHARED_LISTENER_MIRROR_PLATFORMS as _LISTENER_MIRRORS
 from gateway.status import resolve_gateway_liveness, retained_gateway_state
@@ -240,6 +240,7 @@ def _messaging_platform_payload(
     *,
     gateway_config: Any = _CONFIG_UNSET,
     profile_config: Any = _CONFIG_UNSET,
+    gateway_running: Optional[bool] = None,
 ) -> dict[str, Any]:
     platform_id = entry["id"]
     rt = runtime if isinstance(runtime, dict) else {}
@@ -247,17 +248,18 @@ def _messaging_platform_payload(
     runtime_platform = runtime_platforms.get(platform_id, {}) if isinstance(runtime_platforms, dict) else {}
     if not isinstance(runtime_platform, dict):
         runtime_platform = {}
-    # Same shared liveness ladder /api/status uses, so the sidebar strip and the
-    # Channels page can never disagree on one page load. profile_home is passed when
-    # scoped to a named profile: gateway/status readers resolve process-level paths
-    # and do NOT follow the HERMES_HOME contextvar override, so without it messaging
-    # silently reports another profile's gateway.
-    gateway_running = resolve_gateway_liveness(
-        profile_dir=profile_home, runtime=runtime,
-        health_probe=_probe_gateway_health if _GATEWAY_HEALTH_URL else None,
-        pid_probe=get_running_pid_cached, runtime_reader=read_runtime_status,
-        runtime_pid_probe=get_runtime_status_running_pid,
-    ).running
+    if gateway_running is None:
+        # Same shared liveness ladder /api/status uses, so the sidebar strip and the
+        # Channels page can never disagree on one page load. profile_home is passed when
+        # scoped to a named profile: gateway/status readers resolve process-level paths
+        # and do NOT follow the HERMES_HOME contextvar override, so without it messaging
+        # silently reports another profile's gateway.
+        gateway_running = resolve_gateway_liveness(
+            profile_dir=profile_home, runtime=runtime,
+            health_probe=_probe_gateway_health if _GATEWAY_HEALTH_URL else None,
+            pid_probe=get_running_pid_cached, runtime_reader=read_runtime_status,
+            runtime_pid_probe=get_runtime_status_running_pid,
+        ).running
     if not gateway_running:
         # gateway_state.json outlives its writer and keeps per-platform entries across
         # restarts, so a stopped gateway that once ran WITHOUT credentials still says
@@ -1036,28 +1038,163 @@ async def cancel_telegram_onboarding(pairing_id: str):
 # ── platform list / update / test ──────────────────────────────
 
 
-@router.get("/api/messaging/platforms")
-async def get_messaging_platforms(profile: Optional[str] = None):
-    # Profile-scoped so the global profile switcher shows the TARGET profile's channel state.
-    def _run():
-        # Profile-scoped so the dashboard's global profile switcher shows the TARGET profile's channel
-        # credentials/state, not the root install's. load_env() honors the HERMES_HOME contextvar override;
-        # the gateway status readers do NOT (they resolve process-level paths), so the profile directory is
-        # passed explicitly for those (#71211).
-        with _profile_scope(profile) as scoped_dir:
-            # Taken before the list is built: a move while it builds shows up as a changed signature on
-            # the page's next poll instead of being lost.
-            signature = platform_list_signature(get_hermes_home())
-            return {
-                "signature": signature,
-                "env_path": str(get_env_path()),
-                "gateway_start_command": " ".join(["hermes", *_gateway_subcommand(profile, "start")]),
-                "platforms": _platform_payloads(scoped_dir, _messaging_platform_catalog()),
-                # Catalog platforms this profile can add: picking one installs it (POST below).
-                "available": [row.to_dict() for row in available_catalog_platforms()],
-            }
+def _capture_messaging_scope_inputs(profile: Optional[str]) -> dict[str, Any]:
+    """Capture ALL profile-scoped local inputs under ``_profile_scope`` (``_SKILLS_PROFILE_LOCK``)
+    so network/catalog/liveness fetches run strictly OUTSIDE the process-wide lock."""
+    with _profile_scope(profile) as scoped_dir:
+        home = get_hermes_home()
+        signature = platform_list_signature(home)
+        env_path = str(get_env_path())
+        gateway_start_command = " ".join(["hermes", *_gateway_subcommand(profile, "start")])
+        entries = list(_messaging_platform_catalog())
+        env_on_disk = load_env()
+        runtime = (
+            read_runtime_status(path=scoped_dir / "gateway_state.json")
+            if scoped_dir is not None
+            else read_runtime_status()
+        )
+        own_home = scoped_dir if scoped_dir is not None else get_process_hermes_home()
+        runtime = served_profile_runtime(own_home, runtime) or runtime
+        scoped = scoped_dir is not None
+        source_values = get_secret_source_values(scoped_dir) if scoped else {}
+        source_keys = frozenset(key for key, value in source_values.items() if str(value).strip())
+        gateway_config: Any = _CONFIG_UNSET
+        profile_config: Any = _CONFIG_UNSET
+        if scoped:
+            try:
+                profile_config = load_config()
+            except Exception:  # health: allow BLE001 -- per-platform error handling keeps page intact
+                _log.debug("Profile-scoped config load failed for messaging platforms", exc_info=True)
+                profile_config = None
+        else:
+            try:
+                from gateway.config import load_gateway_config
+                gateway_config = load_gateway_config()
+            except Exception:  # health: allow BLE001 -- fallback env check handles unreadable config
+                _log.debug("Unscoped gateway config load failed for messaging platforms", exc_info=True)
+                gateway_config = None
+        relay_disabled = _relay_disabled_platform_ids(scoped, gateway_config=gateway_config)
+        relay_view = _relay_channel_view(own_home)
+        return {
+            "home": home,
+            "scoped_dir": scoped_dir,
+            "scoped": scoped,
+            "signature": signature,
+            "env_path": env_path,
+            "gateway_start_command": gateway_start_command,
+            "entries": entries,
+            "env_on_disk": env_on_disk,
+            "runtime": runtime,
+            "source_keys": source_keys,
+            "gateway_config": gateway_config,
+            "profile_config": profile_config,
+            "relay_disabled": relay_disabled,
+            "relay_view": relay_view,
+        }
 
-    return await on_profile_pool(_run)
+
+def _build_messaging_platforms_unlocked(profile: Optional[str], snap: dict[str, Any]) -> dict[str, Any]:
+    """Run liveness probe + catalog fetches + payload assembly strictly OUTSIDE ``_SKILLS_PROFILE_LOCK``."""
+    gateway_running = resolve_gateway_liveness(
+        profile_dir=snap["scoped_dir"],
+        runtime=snap["runtime"],
+        health_probe=_probe_gateway_health if _GATEWAY_HEALTH_URL else None,
+        pid_probe=get_running_pid_cached,
+        runtime_reader=read_runtime_status,
+        runtime_pid_probe=get_runtime_status_running_pid,
+    ).running
+    # Contextvar-only _config_profile_scope (never holds _SKILLS_PROFILE_LOCK) so get_hermes_home()
+    # resolves to the target profile during payload assembly and catalog lookup.
+    with _config_profile_scope(profile):
+        platforms = [
+            _messaging_platform_payload(
+                entry,
+                snap["env_on_disk"],
+                snap["runtime"],
+                scoped=snap["scoped"],
+                profile_home=snap["scoped_dir"],
+                source_keys=snap["source_keys"],
+                relay_disabled=snap["relay_disabled"],
+                relay_view=snap["relay_view"],
+                gateway_config=snap["gateway_config"],
+                profile_config=snap["profile_config"],
+                gateway_running=gateway_running,
+            )
+            for entry in snap["entries"]
+        ]
+        available = [row.to_dict() for row in available_catalog_platforms()]
+    return {
+        "signature": snap["signature"],
+        "env_path": snap["env_path"],
+        "gateway_start_command": snap["gateway_start_command"],
+        "platforms": platforms,
+        "available": available,
+    }
+
+
+def _fast_path_stamp(path: Path) -> Optional[tuple[int, int, int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _invalidate_messaging_platforms_cache() -> None:
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+    WEB_SWR_CACHE.bump_epoch("/api/messaging/platforms")
+
+
+@router.get("/api/messaging/platforms")
+async def get_messaging_platforms(profile: Optional[str] = None, request: Request = None):
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        WEB_SWR_CACHE,
+        canonical_args,
+        verify_request_scope,
+        workspace_scope_id,
+    )
+
+    # Auth MUST be verified BEFORE cache lookup.
+    scope = verify_request_scope(request)
+
+    def _fast_gen() -> tuple[str, tuple[Any, ...]]:
+        with _config_profile_scope(profile):
+            home = get_hermes_home()
+            sig = platform_list_signature(home)
+            gen = (
+                WEB_SWR_CACHE.route_epoch("/api/messaging/platforms"),
+                sig,
+                _fast_path_stamp(home / ".env"),
+                _fast_path_stamp(home / "config.yaml"),
+                _fast_path_stamp(home / "gateway_state.json"),
+                _fast_path_stamp(home / "whatsapp" / "session" / "creds.json"),
+            )
+            return str(home), gen
+
+    home_str, data_gen = await asyncio.to_thread(_fast_gen)
+    cache_key = SwrRepresentationKey(
+        route="/api/messaging/platforms",
+        operation="get_messaging_platforms",
+        scope=scope,
+        workspace=workspace_scope_id(profile, home_str),
+        args=canonical_args(profile=(profile or "").strip()),
+        data_generation=data_gen,
+    )
+
+    async def _build() -> dict[str, Any]:
+        # Phase 1: capture all scope inputs under _profile_scope (_SKILLS_PROFILE_LOCK).
+        snap = await on_profile_pool(_capture_messaging_scope_inputs, profile)
+        # Phase 2: run liveness / httpx / catalog fetches strictly OUTSIDE the lock.
+        return await asyncio.to_thread(_build_messaging_platforms_unlocked, profile, snap)
+
+    return await WEB_SWR_CACHE.get_or_fetch(
+        cache_key,
+        _build,
+        fresh_ttl_s=3.0,
+        stale_ttl_s=15.0,
+        is_complete=lambda v: isinstance(v, dict) and "platforms" in v,
+    )
 
 
 @router.get("/api/messaging/platforms/signature")
@@ -1084,7 +1221,9 @@ async def install_messaging_catalog_platform(name: str, body: MessagingCatalogIn
         with _config_profile_scope(body.profile or profile):
             return install_catalog_platform(name)
 
-    return await asyncio.to_thread(_run)
+    result = await asyncio.to_thread(_run)
+    _invalidate_messaging_platforms_cache()
+    return result
 
 
 def _multiplex_port_binding_conflict(platform_id: str, requested_profile: Optional[str]) -> Optional[str]:
@@ -1193,6 +1332,7 @@ async def update_messaging_platform(platform_id: str, body: MessagingPlatformUpd
         # The running gateway serving this profile starts/restarts/stops the platform's adapter now
         # and says whether it could; only a "no" (or no answer) leaves a restart to the user.
         live = await asyncio.to_thread(_apply_platform_live, target_profile, platform_id)
+        _invalidate_messaging_platforms_cache()
         return {"ok": True, "platform": platform_id, "hot_served": live["applied"], "live": live}
 
 

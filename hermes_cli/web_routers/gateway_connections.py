@@ -38,9 +38,48 @@ def _answer(registry: dict, **extra: Any) -> dict:
     return {"ok": True, **extra, "registry": store.public_registry(registry)}
 
 
+def _connections_store_generation() -> tuple[Any, ...]:
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+
+    try:
+        st = store.store_path().stat()
+        stamp: Any = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        stamp = None
+    except OSError:
+        stamp = object()
+    return (WEB_SWR_CACHE.route_epoch("/api/gateway-connections"), stamp, id(store.read_registry))
+
+
+def _invalidate_connections_cache() -> None:
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+    WEB_SWR_CACHE.bump_epoch("/api/gateway-connections")
+
+
 @router.get("/api/gateway-connections")
-def list_connections() -> dict:
-    return store.public_registry(_call(store.read_registry))
+def list_connections(request: Request = None) -> dict:  # type: ignore[assignment]  # None when called in-process
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        WEB_SWR_CACHE,
+        verify_request_scope,
+        workspace_scope_id,
+    )
+
+    scope = verify_request_scope(request)
+    cache_key = SwrRepresentationKey(
+        route="/api/gateway-connections",
+        operation="list_connections",
+        scope=scope,
+        workspace=workspace_scope_id(),
+        data_generation=_connections_store_generation(),
+    )
+    return WEB_SWR_CACHE.get_sync_or_build(
+        cache_key,
+        lambda: store.public_registry(_call(store.read_registry)),
+        fresh_ttl_s=5.0,
+        stale_ttl_s=30.0,
+        is_complete=lambda v: isinstance(v, dict),
+    )
 
 
 def _dial(connection_id: object) -> object:
@@ -57,6 +96,7 @@ def save_connection(payload: dict = Body(...)) -> dict:
     # An edit that moves the dial ends the Webapp's relayed sockets to the old target.
     if before is not None and before != _dial(connection["id"]):
         close_gateway_sockets(connection["id"])
+    _invalidate_connections_cache()
     return _answer(registry, connection=connection)
 
 
@@ -73,22 +113,29 @@ def remove_connection(connection_id: str) -> dict:
     link = sync.machine_link(existing) if existing else None
     if link is not None:
         passes.forget_machine(*link)
+    _invalidate_connections_cache()
     return _answer(registry)
 
 
 @router.post("/api/gateway-connections/launch-mode")
 def set_launch_mode(body: dict = Body(...)) -> dict:
-    return _answer(_call(lambda: store.set_launch_mode(str(body.get("mode") or ""))))
+    result = _answer(_call(lambda: store.set_launch_mode(str(body.get("mode") or ""))))
+    _invalidate_connections_cache()
+    return result
 
 
 @router.post("/api/gateway-connections/last-used")
 def set_last_used(body: dict = Body(...)) -> dict:
-    return _answer(_call(lambda: store.set_last_used(str(body.get("id") or ""))))
+    result = _answer(_call(lambda: store.set_last_used(str(body.get("id") or ""))))
+    _invalidate_connections_cache()
+    return result
 
 
 @router.post("/api/gateway-connections/{connection_id}/primary")
 def set_primary(connection_id: str) -> dict:
-    return _answer(_call(lambda: store.set_primary(connection_id)))
+    result = _answer(_call(lambda: store.set_primary(connection_id)))
+    _invalidate_connections_cache()
+    return result
 
 
 @router.post("/api/gateway-connections/{connection_id}/test")

@@ -5410,12 +5410,14 @@ export interface CommandsCatalogParams {
   session_id?: string | null
   profile?: string | null
   since_revision?: string | null
+  known_revision?: string | null
   include_entries?: boolean
 }
 export interface CommandsCatalogResult {
   catalog_version?: number | null
   profile?: string | null
   revision?: string | null
+  unchanged?: boolean | null
   observed_at?: string | null
   entries?: LiveCatalogEntry[]
   pairs?: string[][]
@@ -7017,10 +7019,13 @@ export interface CronCancelResult {
 export interface InboxListParams {
   profile?: string | null
   limit?: number
+  known_revision?: string | null
 }
 export interface InboxListResult {
-  items: InboxItem[]
+  items?: InboxItem[]
   unread_count: number
+  revision?: string | null
+  unchanged?: boolean | null
 }
 /** A scheduled job's finished (or still running) run session filed into the profile's Inbox. */
 export interface InboxItem {
@@ -8654,6 +8659,9 @@ export interface SessionsChangedPayload {
   changed?: string[] | null
   tombstoned?: string[] | null
   truncated?: boolean | null
+  list_revision?: number | null
+  structure_revision?: number | null
+  store_schema_cookie?: number | null
   [key: string]: unknown
 }
 /** Per-profile delta inside a ``sessions.changed`` broadcast. */
@@ -8664,6 +8672,9 @@ export interface ProfileSessionsChangePayload {
   deleted_ids?: string[] | null
   full_refresh?: boolean
   tree_changed?: boolean
+  list_revision?: number | null
+  structure_revision?: number | null
+  store_schema_cookie?: number | null
 }
 /** ``change_watcher._projects_changed_payload``: names affected profile(s) and monotonic per-profile ``seq`` when ``projects.db`` moves. Empty ``{}`` remains valid for older gateways. */
 export interface ProjectsChangedPayload {

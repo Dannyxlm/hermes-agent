@@ -26,11 +26,17 @@ from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import (
     SESSION_PROJECTION_FIELDS,
     STALE_OPEN_EMPTY_MIN_AGE, STALE_OPEN_EMPTY_SOURCES,
-    PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, TreeServeFacts,
+    PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult,
+    StateMetaPruneCursor, StateMetaPruneProgress, TreeServeFacts,
 )
 
 from .._backend import SQLiteStore, register_repository, translated
-from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
+from .._schema_ddl import (
+    SESSIONS_LIST_REVISION_KEY,
+    SESSIONS_LIST_REVISION_TRIGGERS,
+    SESSIONS_STRUCTURE_REVISION_KEY,
+    SESSIONS_STRUCTURE_REVISION_TRIGGERS,
+)
 from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.retirement import _local_conversations, retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _set_lineage_column_in_transaction
@@ -38,7 +44,13 @@ from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
 from ._portability import SessionPortability
-from ._retirement import prune_expired_state_meta, prune_retired_tombstones
+from ._retirement import (
+    apply_state_meta_prune_batch,
+    count_remaining_state_meta,
+    prune_expired_state_meta,
+    prune_retired_tombstones,
+    scan_state_meta_prune_batch,
+)
 from ._settled_results import compact_settled_results, settled_results_due
 
 __all__ = ["SQLiteSessionMaintenance"]
@@ -349,18 +361,66 @@ class SQLiteSessionMaintenance(SessionPortability):
 
     # ── prune and sweeps ──────────────────────────────────────────────────
 
-    def prune_expired_state_meta(self, *, now: float) -> dict[str, int]:
-        def _prune(conn):
-            stats = prune_expired_state_meta(conn)
-            conn.execute(
-                "INSERT INTO state_meta(key, value) VALUES('last_state_meta_ttl_prune', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (str(now),),
-            )
-            return stats
-
+    def prune_expired_state_meta_batch(
+        self,
+        *,
+        now: float,
+        cursor: Optional[StateMetaPruneCursor] = None,
+        batch_size: int = 200,
+        max_wall_ms: float = 150.0,
+        max_bytes: int = 8 * 1024 * 1024,
+    ) -> StateMetaPruneProgress:
         with translated():
-            return self._store.holder()._execute_write(_prune)
+            holder = self._store.holder()
+            with holder._read_ctx() as rconn:
+                candidates = scan_state_meta_prune_batch(
+                    rconn,
+                    now=now,
+                    cursor=cursor,
+                    batch_size=batch_size,
+                    max_wall_ms=max_wall_ms,
+                    max_bytes=max_bytes,
+                )
+                remaining = 0 if candidates.completed else count_remaining_state_meta(rconn, candidates.next_cursor)
+
+            has_writes = bool(
+                candidates.result_delete_keys
+                or candidates.result_stamp_keys
+                or candidates.policy_delete_keys
+                or candidates.completed
+            )
+            if has_writes:
+                deleted_results, stamped_results, deleted_policies = holder._execute_write(
+                    lambda conn: apply_state_meta_prune_batch(conn, candidates, now=now)
+                )
+            else:
+                deleted_results = stamped_results = deleted_policies = 0
+
+        return StateMetaPruneProgress(
+            completed=candidates.completed,
+            processed=candidates.processed,
+            remaining=remaining,
+            admission_results_deleted=deleted_results,
+            admission_results_stamped=stamped_results,
+            local_policies_deleted=deleted_policies,
+            bytes_examined=candidates.bytes_examined,
+            next_cursor=candidates.next_cursor,
+        )
+
+    def prune_expired_state_meta(self, *, now: float) -> dict[str, int]:
+        total_results = 0
+        total_policies = 0
+        cursor: Optional[StateMetaPruneCursor] = None
+        while True:
+            progress = self.prune_expired_state_meta_batch(now=now, cursor=cursor)
+            total_results += progress.admission_results_deleted
+            total_policies += progress.local_policies_deleted
+            if progress.completed:
+                return {
+                    "admission_results_deleted": total_results,
+                    "local_policies_deleted": total_policies,
+                }
+            cursor = progress.next_cursor
 
     def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *,
                        criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False,
@@ -738,6 +798,34 @@ class SQLiteSessionMaintenance(SessionPortability):
                     return None
                 # SQLite backup() changes the destination cookie, even when the copied revision ties.
                 # Read it in the same snapshot so a concurrent commit cannot mix generations.
+                cookie = conn.execute("PRAGMA main.schema_version").fetchone()[0]
+                return int(row[0]), int(cookie)
+            finally:
+                if own_snapshot and conn.in_transaction:
+                    conn.rollback()
+
+    def session_structure_revision(self, *, busy_timeout_s: float = 0.05) -> Optional[tuple[int, int]]:
+        with translated(), self._store.holder()._read_ctx_with_timeout(busy_timeout_s) as conn:
+            own_snapshot = not conn.in_transaction
+            if own_snapshot:
+                conn.execute("BEGIN")
+            try:
+                if conn.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'"
+                ).fetchone() is None:
+                    return None
+                row = conn.execute(
+                    "SELECT COALESCE((SELECT value FROM state_meta WHERE key=?), '0') "
+                    "WHERE (SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='sessions' "
+                    "AND name IN (?, ?, ?)) = ?",
+                    (
+                        SESSIONS_STRUCTURE_REVISION_KEY,
+                        *SESSIONS_STRUCTURE_REVISION_TRIGGERS,
+                        len(SESSIONS_STRUCTURE_REVISION_TRIGGERS),
+                    ),
+                ).fetchone()
+                if row is None:
+                    return None
                 cookie = conn.execute("PRAGMA main.schema_version").fetchone()[0]
                 return int(row[0]), int(cookie)
             finally:

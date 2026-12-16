@@ -1,9 +1,13 @@
 """Native dashboard API. Global auth verifies sessions; this plugin requires its owner.
 
-All domain IO runs in synchronous routes (FastAPI's context-copying threadpool).
+Photo sync has a bounded worker pool. Other domain IO uses FastAPI's threadpool.
 Only the bounded JSON dependency reads asynchronously. No WebUI imports/runtime.
 """
+import asyncio
 import base64
+import contextvars
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import errno
 import hashlib
@@ -120,6 +124,7 @@ async def lifespan(_app):
     try:
         yield
     finally:
+        await asyncio.to_thread(_photos.close)
         warmer.stop()
         unified_inbox.close_cached_stores()
 
@@ -127,8 +132,68 @@ async def lifespan(_app):
 router = APIRouter(dependencies=[Depends(owner)], lifespan=lifespan)
 
 
+class _PhotoWorkers:
+    def __init__(self):
+        self._guard = threading.Lock()
+        self._admission = threading.Lock()
+        self._closing = False
+        self._stores = {}
+        self._pool = None
+        self._slots = threading.BoundedSemaphore(4)  # two running and one queued wave
+
+    def store(self):
+        path = (state_dir() / 'photo-catalog/catalog.sqlite3').resolve()
+        with self._guard:
+            store = self._stores.get(path)
+            if store is None or not store.current():
+                if store is not None:
+                    store.close()
+                store = self._stores[path] = PhotoCatalog(path, pooled=True)
+            return store
+
+    async def run(self, fn):
+        if not self._slots.acquire(blocking=False):
+            raise HTTPException(503, 'Photo catalog busy', headers={'Retry-After': '1'})
+        try:
+            with self._admission:
+                if self._closing:
+                    raise HTTPException(503, 'Photo catalog stopping', headers={'Retry-After': '1'})
+                if self._pool is None:
+                    self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='photo-catalog')
+                future = self._pool.submit(contextvars.copy_context().run, guarded, fn)
+        except BaseException:
+            self._slots.release()
+            raise
+        # Only physical completion returns capacity, even if the client disconnects.
+        future.add_done_callback(lambda _: self._slots.release())
+        pending = asyncio.wrap_future(future)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            pending.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            raise
+
+    def close(self):
+        with self._admission:
+            self._closing = True
+            pool, self._pool = self._pool, None
+        try:
+            if pool is not None:
+                pool.shutdown(wait=True)
+            with self._guard:
+                for store in self._stores.values():
+                    store.close()
+                self._stores.clear()
+        finally:
+            with self._admission:
+                self._closing = False
+
+
+_photos = _PhotoWorkers()
+
+
 def photo_store():
-    return PhotoCatalog(state_dir() / 'photo-catalog/catalog.sqlite3')
+    return _photos.store()
 
 
 def reminder_store():
@@ -222,8 +287,8 @@ def reminder_call(op, principal, body):
 
 # Explicit route enumeration: no arbitrary path/operation dispatch.
 def photo_endpoint(op):
-    def endpoint(body: dict = Depends(payload), principal: str = Depends(owner)):
-        return guarded(lambda: photo_call(op, principal, body))
+    async def endpoint(body: dict = Depends(payload), principal: str = Depends(owner)):
+        return await _photos.run(lambda: photo_call(op, principal, body))
     return endpoint
 
 

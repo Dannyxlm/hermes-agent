@@ -108,6 +108,7 @@ class _Scope:
         "epoch",
         "identity",
         "key",
+        "list_revision",
         "log",
         "profile",
         "replaced",
@@ -115,6 +116,8 @@ class _Scope:
         "sent_at",
         "sent_seq",
         "seq",
+        "store_schema_cookie",
+        "structure_revision",
         "tag",
     )
 
@@ -126,6 +129,9 @@ class _Scope:
         self.sent_seq = 0
         self.sent_at = float("-inf")
         self.replaced = False
+        self.list_revision: int | None = None
+        self.structure_revision: int | None = None
+        self.store_schema_cookie: int | None = None
         self.reset()
 
     def reset(self) -> None:
@@ -135,6 +141,9 @@ class _Scope:
         # (seq, changed ids, removed ids, monotonic time, loud): loud = wakes cursor subscribers
         self.log: deque = deque()
         self.sent_seq = 0
+        self.list_revision = None
+        self.structure_revision = None
+        self.store_schema_cookie = None
 
     def cursor(self) -> str:
         return f"{_CURSOR_PREFIX}.{self.epoch}.{self.tag}.{self.seq}"
@@ -225,8 +234,19 @@ def _merge_observation(previous, rows, removed_ids):
     return merged
 
 
+def _update_scope_revisions(
+    scope: _Scope, list_revision: int | None, structure_revision: int | None, store_schema_cookie: int | None,
+) -> None:
+    if list_revision is not None or structure_revision is not None or store_schema_cookie is not None:
+        scope.list_revision = list_revision
+        scope.structure_revision = structure_revision
+        scope.store_schema_cookie = store_schema_cookie
+
+
 def observe(db_path, fields: tuple, observed: dict, *, delegate_ids: Callable[[list], set] | None = None,
-            now: float | None = None, removed_ids: set | None = None) -> Change | None:
+            now: float | None = None, removed_ids: set | None = None,
+            list_revision: int | None = None, structure_revision: int | None = None,
+            store_schema_cookie: int | None = None) -> Change | None:
     """Diff a full snapshot, or an indexed delta with explicit ``removed_ids``.
 
     ``observed`` maps session id → (row digest, row values in ``fields`` order). The first
@@ -283,6 +303,7 @@ def observe(db_path, fields: tuple, observed: dict, *, delegate_ids: Callable[[l
             # A concurrent observation landed first; diff against it so nothing is lost.
             previous = scope.rows
         scope.rows = _merge_observation(previous, rows, removed_ids)
+        _update_scope_revisions(scope, list_revision, structure_revision, store_schema_cookie)
         if previous is None:
             if scope.replaced:
                 # Tell subscribers at once: their cursors belong to the old epoch and must repair.
@@ -532,10 +553,20 @@ def pump(send: Callable[[list, dict], None], live: Iterable | None = None, now: 
                 removed |= entry_removed
             roots = sorted({scope.root_of(sid) for sid in changed - removed})
             tombstoned = sorted(removed)
-            payload = {"profile": scope.profile, "cursor": scope.cursor(),
-                       "changed": roots[:_EVENT_ID_LIMIT], "tombstoned": tombstoned[:_EVENT_ID_LIMIT]}
+            payload: dict[str, Any] = {
+                "profile": scope.profile,
+                "cursor": scope.cursor(),
+                "changed": roots[:_EVENT_ID_LIMIT],
+                "tombstoned": tombstoned[:_EVENT_ID_LIMIT],
+            }
             if len(roots) > _EVENT_ID_LIMIT or len(tombstoned) > _EVENT_ID_LIMIT:
                 payload["truncated"] = True
+            if scope.list_revision is not None:
+                payload["list_revision"] = scope.list_revision
+            if scope.structure_revision is not None:
+                payload["structure_revision"] = scope.structure_revision
+            if scope.store_schema_cookie is not None:
+                payload["store_schema_cookie"] = scope.store_schema_cookie
             scope.sent_seq, scope.sent_at = scope.seq, now
             frames.append(payload)
     for payload in frames:

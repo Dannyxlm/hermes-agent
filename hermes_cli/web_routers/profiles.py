@@ -41,8 +41,13 @@ from hermes_cli.profile_export.server import Download, save_archive
 from hermes_cli.web_server_gateway import _strip_session_list_rows, invalidate_roster_host_cache
 from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
 from hermes_cli.web_routers.profile_sessions_cache import (
-    db_file_identity, invalidate_profile_cache, invalidate_projects_tree_cache, listing_db_version,
-    listing_state_revision, profile_revision, ListingSnapshot, profile_sessions_response_cache)
+    CACHE_STALE_HEADER, MIN_REVISION_HEADER, _hard_revision_key, clear_project_subtree_cache,
+    db_file_identity, invalidate_profile_cache, invalidate_profiles_list_cache,
+    invalidate_projects_tree_cache, listing_db_version, listing_state_revision,
+    merge_paged_project_nodes, profile_revision, profiles_list_cache_key,
+    profiles_list_cache_lookup, profiles_list_cache_store, project_subtree_cache_get,
+    project_subtree_cache_put, read_store_revision_state, schedule_profiles_list_revalidate,
+    slice_profile_tree_for_portal, ListingSnapshot, profile_sessions_response_cache)
 from hermes_constants import get_hermes_home_override
 from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
@@ -569,7 +574,7 @@ def _corrupt_profile_stores(targets) -> dict[str, str]:
 # Sidebar scan cache TTL: short enough that the UI never shows meaningfully stale data, long
 # enough to coalesce the desktop's reconnect/focus/change poll bursts into one scan.
 _SIDEBAR_CACHE_TTL_SECONDS = 5.0
-_PROJECTS_TREE_STALE_SECONDS = 30.0
+_PROJECTS_TREE_STALE_SECONDS = 600.0
 _SIDEBAR_CACHE_MAX_ENTRIES = 32
 _SIDEBAR_PROFILE_CACHE_MAX_ENTRIES = 256
 _SIDEBAR_PROFILE_CACHE = OrderedDict()
@@ -662,11 +667,17 @@ def _sidebar_profile_cache_put(key, value, *, extend=False):
             size -= len(removed)
 
 
+def _invalidate_profiles_list_cache() -> None:
+    invalidate_profiles_list_cache()
+
+
 def _sidebar_profile_cache_clear():
     with _SIDEBAR_PROFILE_CACHE_LOCK:
         _SIDEBAR_PROFILE_CACHE.clear()
+    clear_project_subtree_cache()
     with _PREVIEW_LRU_LOCK:
         _PREVIEW_LRU.clear()
+    invalidate_profiles_list_cache()
     invalidate_profile_cache()
 
 def _profile_state_db(home) -> Optional[Path]:
@@ -796,7 +807,7 @@ def _rank_key(name, home, session_limit):
             ("projects", session_limit))
 
 
-def _project_owner_snapshot(name, home):
+def _project_owner_snapshot(name, home, *, force_revisions: bool = False):
     from hermes_cli.projects_db import projects_db_path
     from tui_gateway import server as gateway_server
 
@@ -804,7 +815,7 @@ def _project_owner_snapshot(name, home):
     owner = profile_scope(home=home)
     storage_state = storage_health(owner).storage_state()
     if storage_state != StorageState.OK:
-        return object(), None, object()
+        return object(), None, object(), (name, None, None, None)
     state_db = store_location(owner)
     with _hermes_home_scope(home):
         policy = gateway_server._repo_discovery_policy()
@@ -817,13 +828,16 @@ def _project_owner_snapshot(name, home):
             gateway_server._repo_discovery_policy_key(policy),
             storage_state.value,
         )
-        version = (*base_version, listing_state_revision(state_db)) if is_read_plane_only() else base_version
+        rev_ok, rev_state = read_store_revision_state(state_db, force=force_revisions)
+        hard_rev = _hard_revision_key(rev_ok, rev_state)
+        version = (*base_version, hard_rev) if (is_read_plane_only() or force_revisions) else base_version
         soft = (name, listing_db_version(state_db))
-        return version, tuple(policy["exclude_paths"]), soft
+        rev_entry = (name, rev_state.list_revision, rev_state.structure_revision, rev_state.schema_cookie)
+        return version, tuple(policy["exclude_paths"]), soft, rev_entry
 
 
 def _project_owner_version(name, home):
-    version, exclusions, _soft = _project_owner_snapshot(name, home)
+    version, exclusions, _soft, _rev = _project_owner_snapshot(name, home)
     return version, exclusions
 
 
@@ -967,8 +981,18 @@ def _conditional_listing(request: Optional[Request], listing: Any) -> Response:
     from hermes_cli.web_routers.sessions import _conditional_body_response, _conditional_list_response
 
     if isinstance(listing, Response):
-        return _conditional_body_response(request, bytes(listing.body))
+        stale = listing.headers.get(CACHE_STALE_HEADER)
+        resp = _conditional_body_response(request, bytes(listing.body))
+        if stale:
+            resp.headers[CACHE_STALE_HEADER] = stale
+        return resp
     return _conditional_list_response(request, listing)
+
+
+def _min_revision_from_request(request: Optional[Request]) -> Optional[str]:
+    if request is None:
+        return None
+    return request.headers.get(MIN_REVISION_HEADER)
 
 
 @sessions_router.get("/api/profiles/sessions")
@@ -994,7 +1018,8 @@ def get_profiles_sessions(
         limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
         profile=profile, source=source, sources=sources, exclude_sources=exclude_sources, full=full,
         search=search, active_before=active_before, max_messages=max_messages,
-        exclude_pinned=exclude_pinned, titles_only=titles_only))
+        exclude_pinned=exclude_pinned, titles_only=titles_only,
+        min_revision_header=_min_revision_from_request(request)))
 
 
 @profile_sessions_response_cache("sessions")
@@ -1003,7 +1028,8 @@ def _profile_sessions_payload(
     archived: str = "exclude", order: str = "recent", profile: str = "all",
     source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
     search: str | None = None, active_before: float | None = None, max_messages: int | None = None,
-    exclude_pinned: bool = False, *, titles_only: bool = False, snapshot: ListingSnapshot | None = None):
+    exclude_pinned: bool = False, *, titles_only: bool = False, snapshot: ListingSnapshot | None = None,
+    min_revision_header: str | None = None):
     """Opens each profile's ``state.db`` directly (no dashboard backend per profile) and tags rows
     with their owning ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``
     — same projection as ``/api/sessions``. ``search`` / ``active_before`` / ``max_messages`` /
@@ -1093,7 +1119,7 @@ def _profile_sessions_payload(
 def _sidebar_sessions_payload(
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
     cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None,
-    *, snapshot: ListingSnapshot | None = None):
+    *, snapshot: ListingSnapshot | None = None, min_revision_header: str | None = None):
     """Batched sidebar session slices (recents / cron / messaging) — one profile-DB open per
     refresh instead of three ``/api/profiles/sessions`` calls. Same row projection and 300s
     active heuristic as the per-slice endpoint; all slices use ``min_messages=1`` /
@@ -1238,7 +1264,8 @@ def get_profiles_sessions_sidebar(
     body = _sidebar_sessions_payload(
         recents_profile=recents_profile, recents_limit=recents_limit,
         recents_exclude=recents_exclude, cron_limit=cron_limit,
-        messaging_limit=messaging_limit, messaging_exclude=messaging_exclude)
+        messaging_limit=messaging_limit, messaging_exclude=messaging_exclude,
+        min_revision_header=_min_revision_from_request(request))
     if request is None:
         return json.loads(body.body) if isinstance(body, Response) else body
     return _conditional_listing(request, body)
@@ -1265,23 +1292,28 @@ def _merge_by_id(into: dict[str, dict[str, Any]], entries: list[dict[str, Any]],
 
 def _merge_profile_tree(
     merged: dict[str, dict[str, Any]], projects: list[dict[str, Any]], profile: str,
-    preview_limit: int) -> None:
+    preview_limit: int, *, paged_mode: bool = False) -> None:
     """Fold one profile's projects into the shared tree, keyed by folder: the same checkout
     in two profiles is one group, as is ``__no_project__`` (else one "Home" per profile), and
     a declared project (``p_<hash>``) folds with another profile's auto entry for the same
     folder. Sessions carry the owning profile; a group header never claims a single owner."""
+    from tui_gateway.project_tree import _path_key, session_order_key
+
     for project in projects:
         lane_sessions = (s for r in project.get("repos") or []
                          for lane in r.get("groups") or []
                          for s in lane.get("sessions") or [])
-        for session in [*lane_sessions, *(project.get("previewSessions") or [])]:
+        for session in [
+            *lane_sessions,
+            *(project.get("previewSessions") or []),
+            *(project.get("shelfSessions") or []),
+        ]:
             session["profile"] = profile
             session["is_default_profile"] = profile == "default"
 
         # Same folder-identity notion the per-profile tree builder uses (``_path_key``):
         # shape-derived — Windows paths case-fold on any host, separators unify, NFC —
         # so the cross-profile merge agrees by construction with the trees it merges.
-        from tui_gateway.project_tree import _path_key
         key = _path_key(project.get("path") or project["id"])
         # A per-profile read is merged again by its caller, which cannot compute this key.
         project["mergeKey"] = key
@@ -1308,26 +1340,70 @@ def _merge_profile_tree(
         for total_key in ("sessionCount", "totalTokens", "totalCostUsd"):
             existing[total_key] = (existing.get(total_key) or 0) + (project.get(total_key) or 0)
         existing["lastActive"] = max(existing.get("lastActive") or 0, project.get("lastActive") or 0)
-        previews = (existing.get("previewSessions") or []) + (project.get("previewSessions") or [])
-        previews.sort(key=_recency, reverse=True)
-        existing["previewSessions"] = previews[:preview_limit]
+        if paged_mode:
+            merge_paged_project_nodes(existing, project, preview_limit)
+        else:
+            previews = (existing.get("previewSessions") or []) + (project.get("previewSessions") or [])
+            previews.sort(key=_recency, reverse=True)
+            existing["previewSessions"] = previews[:preview_limit]
+
+
+def _subtree_cache_key(
+    name: str,
+    home: Path,
+    limits: tuple[Any, ...],
+    *,
+    home_override: Optional[str] = None,
+) -> tuple[Any, ...] | None:
+    if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
+        return None
+    from hermes_cli.projects_db import projects_db_path
+    from tui_gateway import server as gateway_server
+
+    owner = profile_scope(home=home)
+    storage_state = storage_health(owner).storage_state()
+    if storage_state != StorageState.OK:
+        return None
+    state_db = store_location(owner)
+    db_id = db_file_identity(state_db)
+    tracked_ver = listing_db_version(state_db)
+    with _hermes_home_scope(home):
+        projects_ver = listing_db_version(projects_db_path())
+        policy_key = gateway_server._repo_discovery_policy_key(gateway_server._repo_discovery_policy())
+    if (
+        (db_id is not None and not isinstance(db_id, tuple))
+        or (tracked_ver is not None and not isinstance(tracked_ver, tuple))
+        or (projects_ver is not None and not isinstance(projects_ver, tuple))
+    ):
+        return None
+    return (name, home_override, storage_state.value, db_id, tracked_ver, projects_ver, policy_key, limits)
 
 
 @sessions_router.get("/api/profiles/projects/tree")
 def get_profiles_projects_tree(
     preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None,
+    per_project_limit: Optional[int] = Query(None, ge=1, le=200),
+    pinned_ids: Optional[str] = None,
     *, request: Request = None,
 ):
     """As in the sidebar, reuse the encoded tree on HTTP and return owned dicts in-process."""
-    body = _projects_tree_payload(preview_limit, session_limit, profile)
+    norm_pinned = tuple(sorted(set(_csv_list(pinned_ids)))) if pinned_ids else ()
+    body = _projects_tree_payload(
+        preview_limit, session_limit, profile,
+        per_project_limit=per_project_limit, pinned_ids=norm_pinned,
+        min_revision_header=_min_revision_from_request(request),
+    )
     if request is None:
         return json.loads(body.body) if isinstance(body, Response) else body
     return _conditional_listing(request, body)
 
 
 @profile_sessions_response_cache("projects")
-def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Optional[str],
-                           *, snapshot: ListingSnapshot | None = None):
+def _projects_tree_payload(
+    preview_limit: int, session_limit: int, profile: Optional[str],
+    *, per_project_limit: Optional[int] = None, pinned_ids: tuple[str, ...] = (),
+    snapshot: ListingSnapshot | None = None, min_revision_header: str | None = None,
+):
     """Project tree for every profile at once, for the all-profiles sidebar.
 
     ``projects.tree`` over JSON-RPC answers for the backend's own profile only; this runs the
@@ -1341,6 +1417,10 @@ def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Opti
     the Desktop merges one such read per profile by each project's ``mergeKey``.
     """
     from tui_gateway import server as gateway_server
+    from tui_gateway.project_tree_paging import clamp_page_size
+
+    paged_mode = per_project_limit is not None
+    effective_limit = clamp_page_size(per_project_limit) if paged_mode else preview_limit
     merged: dict[str, dict[str, Any]] = {}
     scoped_session_ids: list[str] = []
     errors: list[dict[str, str]] = []
@@ -1350,7 +1430,29 @@ def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Opti
 
     def _scan_one_project_tree(target):
         name, home = target
+        home = Path(home)
         local_errors: list[dict[str, str]] = []
+        subtree_limits = ("paged", session_limit) if paged_mode else ("preview", preview_limit, session_limit)
+        outer_home_override = get_hermes_home_override()
+        subtree_key = _subtree_cache_key(name, home, subtree_limits, home_override=outer_home_override)
+        cached_subtree = (
+            project_subtree_cache_get(subtree_key, enabled=_SIDEBAR_CACHE_TTL_SECONDS > 0)
+            if subtree_key is not None else None
+        )
+        if cached_subtree is not None:
+            if paged_mode:
+                sliced = slice_profile_tree_for_portal(
+                    cached_subtree.get("tree"),
+                    truncated=bool(cached_subtree.get("truncated", False)),
+                    per_project_limit=effective_limit,
+                    pinned_ids=pinned_ids,
+                    hydrate_fn=lambda rows: _hydrate_rows_from_preview_lru(
+                        rows, home, store=None, local_errors=local_errors, name=name
+                    ),
+                )
+                return name, sliced, local_errors
+            return name, cached_subtree, local_errors
+
         key = _rank_key(name, home, session_limit)
         cached = _sidebar_profile_cache_get(key) if key else None
 
@@ -1367,10 +1469,25 @@ def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Opti
                     rows = _fetch_project_tree_rows(store)
                     if key is not None and key[1] == _sidebar_version(Path(key[0]), home):
                         _sidebar_profile_cache_put(key, rows)
+                truncated = bool(session_limit and len(rows) >= session_limit)
                 tree, _active_id = gateway_server._build_project_tree(
-                    None, preview_limit=preview_limit, hydrate=False, session_limit=session_limit,
+                    None, preview_limit=preview_limit, hydrate=paged_mode, session_limit=session_limit,
                     include_discovered=False, persistence=store, ranked_sessions=rows,
                     excluded_paths=exclusions.get(name), include_preview=False)
+                if paged_mode:
+                    if subtree_key is not None and subtree_key == _subtree_cache_key(
+                        name, home, subtree_limits, home_override=outer_home_override
+                    ):
+                        project_subtree_cache_put(subtree_key, {"tree": tree, "truncated": truncated})
+                    return slice_profile_tree_for_portal(
+                        tree,
+                        truncated=truncated,
+                        per_project_limit=effective_limit,
+                        pinned_ids=pinned_ids,
+                        hydrate_fn=lambda rows: _hydrate_rows_from_preview_lru(
+                            rows, home, store=store, local_errors=local_errors, name=name
+                        ),
+                    )
                 visible_rows = [
                     row
                     for project in tree.get("projects") or []
@@ -1381,6 +1498,10 @@ def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Opti
                     visible_rows, home, store=store, local_errors=local_errors, name=name
                 ):
                     return None
+                if subtree_key is not None and subtree_key == _subtree_cache_key(
+                    name, home, subtree_limits, home_override=outer_home_override
+                ):
+                    project_subtree_cache_put(subtree_key, tree)
                 return tree
 
         if cached is None:
@@ -1406,7 +1527,7 @@ def _projects_tree_payload(preview_limit: int, session_limit: int, profile: Opti
     for name, tree, local_errors in _fanout_profile_calls(targets, _scan_one_project_tree):
         errors.extend(local_errors)
         if tree is not None:
-            _merge_profile_tree(merged, tree["projects"], name, preview_limit)
+            _merge_profile_tree(merged, tree["projects"], name, effective_limit, paged_mode=paged_mode)
             scoped_session_ids.extend(tree["scoped_session_ids"])
 
     # active_id is None: ownership is per profile, so no project is "the active one" here.
@@ -1458,17 +1579,21 @@ def post_profiles_sessions_pull_requests(body: SessionPrScanBody, profile: Optio
     return {"pull_requests": found, "scanned": wanted}
 
 
-@functools.partial(coalesced_read, thread_runner=lambda func: run_in_threadpool(func))
-def _read_profiles():
+def _read_profiles_sync() -> dict[str, Any]:
     from hermes_cli import profiles as profiles_mod
     try:
         # Polled by the Desktop on every focus/roster tick: never walk skill trees in-request.
         profiles = [_profile_to_dict(p) for p in profiles_mod.list_profiles(lazy_skill_count=True)]
-    except Exception:
+    except Exception:  # health: allow BLE001 -- logs full traceback via _log.exception and falls back to dir scan
         _log.exception("GET /api/profiles failed; falling back to profile directory scan")
         profiles = _fallback_profile_dicts(profiles_mod)
     return {"profiles": scope_to_launch_profile(profiles, lambda row: row.get("name")),
             "unfinished_deletes": scope_to_launch_profile(_unfinished_delete_rows(), lambda row: row["name"])}
+
+
+@functools.partial(coalesced_read, thread_runner=lambda func: run_in_threadpool(func))
+def _read_profiles():
+    return _read_profiles_sync()
 
 
 def _unfinished_delete_rows() -> list[dict[str, str]]:
@@ -1486,8 +1611,27 @@ def _unfinished_delete_rows() -> list[dict[str, str]]:
 
 
 @router.get("/api/profiles")
-async def list_profiles_endpoint():
-    return await _read_profiles()
+async def list_profiles_endpoint(request: Request = None):
+    from hermes_cli.web_routers.sessions import _conditional_body_response
+
+    cache_key = profiles_list_cache_key(str(get_process_hermes_home()))
+    hit_body, is_stale = profiles_list_cache_lookup(cache_key)
+    if hit_body is not None:
+        if is_stale:
+            schedule_profiles_list_revalidate(cache_key, _read_profiles_sync)
+        if request is None:
+            return json.loads(hit_body)
+        resp = _conditional_body_response(request, hit_body)
+        if is_stale:
+            resp.headers[CACHE_STALE_HEADER] = "1"
+        return resp
+
+    data = await _read_profiles()
+    body = json.dumps(data, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    profiles_list_cache_store(cache_key, body)
+    if request is None:
+        return data
+    return _conditional_body_response(request, body)
 
 
 @router.post("/api/profiles")
@@ -1532,6 +1676,7 @@ async def create_profile_endpoint(body: ProfileCreate):
         for ident in ((i or "").strip() for i in body.hub_skills) if ident]
 
     invalidate_roster_host_cache()
+    _invalidate_profiles_list_cache()
     invalidate_profile_cache()
     return {"ok": True, "name": body.name, "path": str(path), "model_set": result.model_set,
             "model_error": result.model_error, "mcp_written": result.mcp_written,
@@ -1569,6 +1714,7 @@ async def set_active_profile_endpoint(body: ProfileActiveUpdate):
         # Stats the target, creates the state directory, writes via temp file + replace.
         await run_in_threadpool(profiles_mod.set_active_profile, body.name)
     invalidate_roster_host_cache()
+    _invalidate_profiles_list_cache()
     invalidate_profile_cache()
     return {"ok": True, "active": profiles_mod.normalize_profile_name(body.name)}
 
@@ -1631,6 +1777,7 @@ async def rename_profile_endpoint(name: str, body: ProfileRename):
     except ValueError:
         is_default = False
     invalidate_roster_host_cache()
+    _invalidate_profiles_list_cache()
     invalidate_profile_cache()
     if is_default:
         return {"ok": True, "name": "default", "display_name": body.new_name.strip(), "path": str(path)}
@@ -1656,6 +1803,7 @@ async def delete_profile_endpoint(name: str):
         return {"ok": True, "path": str(exc.path), "identity_settled": False,
                 "settlement_pending": True, "retry_command": exc.retry_command}
     invalidate_roster_host_cache()
+    _invalidate_profiles_list_cache()
     invalidate_profile_cache()
     return {"ok": True, "path": str(path)}
 
@@ -1708,6 +1856,7 @@ async def update_profile_description_endpoint(name: str, body: ProfileDescriptio
                          not_found=(), bad_request=()):
         await run_in_threadpool(
             profiles_mod.write_profile_meta, profile_dir, description=text, description_auto=False)
+    _invalidate_profiles_list_cache()
     return {"ok": True, "description": text, "description_auto": False}
 
 
@@ -1724,6 +1873,7 @@ async def update_profile_model_endpoint(name: str, body: ProfileModelUpdate):
     with _profile_errors("PUT /api/profiles/%s/model failed", name,
                          not_found=(), bad_request=(ModelAssignmentRejected,)):
         await run_in_threadpool(_write_profile_model, profile_dir, provider, model)
+    _invalidate_profiles_list_cache()
     return {"ok": True, "provider": provider, "model": model}
 
 
@@ -1754,6 +1904,8 @@ async def describe_profile_auto_endpoint(name: str, body: ProfileDescribeAuto):
         # A synchronous LLM round-trip with a 60 s ceiling; on the loop it stalls everything.
         outcome = await run_in_threadpool(_run)
     # description_auto mirrors ok: a failed sweep leaves any existing description untouched.
+    if outcome.ok:
+        _invalidate_profiles_list_cache()
     return {"ok": bool(outcome.ok), "reason": outcome.reason, "description": outcome.description,
             "description_auto": bool(outcome.ok)}
 
@@ -1810,6 +1962,7 @@ async def import_profile_endpoint(body: ProfileImport):
             "Reading desktop.json from imported profile %s failed", imported,
             fn=lambda: _read_desktop_overlay(profile_dir))
     invalidate_roster_host_cache()
+    _invalidate_profiles_list_cache()
     invalidate_profile_cache()
     return {"ok": True, "name": imported, "path": str(profile_dir), "desktop": desktop_overlay}
 

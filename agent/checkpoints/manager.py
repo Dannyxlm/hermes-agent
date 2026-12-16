@@ -48,17 +48,44 @@ reclaim object storage.  A size-cap pass drops the oldest checkpoints per
 project until total store size is under ``max_total_size_mb``.
 """
 
-import fnmatch
 import hashlib
 import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path, PurePosixPath
+from agent.checkpoints.pruning import (
+    DEFAULT_BACKGROUND_SEED_THRESHOLD_BYTES,
+    DEFAULT_BACKGROUND_SEED_THRESHOLD_FILES,
+    GitResult,
+    Pruner,
+    PruneError,
+    SEED_CHUNK_SIZE,
+    clear_seed_marker,
+    configured_int,
+    count_dir_files,
+    dir_size_bytes as _dir_size_bytes,
+    format_checkpoint_list,
+    hash_file as _hash_file,
+    ledger_path as _ledger_path,
+    load_checkpoint_config,
+    load_ledger as _load_ledger,
+    measure_non_excluded_bytes,
+    migrate_legacy_store as _migrate_legacy_store,
+    pre_v2_shadow_repos as _pre_v2_shadow_repos,
+    read_seed_marker,
+    save_ledger as _save_ledger,
+    seed_in_progress,
+    seed_next_chunk,
+    store_lock,
+    validate_seed_complete,
+    write_literal_pathspec_file,
+)
+from agent.memory_provider import spawn_context_thread
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import selected_git_env, windows_hide_flags
 from hermes_cli.gitlock import clear_stale_index_lock
@@ -319,56 +346,6 @@ def _unstage_excluded(store: Path, working_dir, index_file: Path) -> bool:
     return True
 
 
-def _ledger_path(store: Path, dir_hash: str) -> Path:
-    return store / _LEDGERS_DIRNAME / f"{dir_hash}.json"
-
-
-def _hash_file(path: Path) -> Optional[str]:
-    """Streaming sha256 of a file's bytes. None if unreadable/missing."""
-    try:
-        h = hashlib.sha256()
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        return None
-
-
-def _load_ledger(store: Path, dir_hash: str) -> dict[str, dict]:
-    """Load the agent-write ledger: {relpath: {"sha256": ..., "ts": ...}}.
-
-    The ledger records the content hash of every file the last successful
-    ``write_file`` / ``patch`` produced, so restores can tell "Hermes wrote
-    this" apart from "the user hand-edited this afterwards".
-    """
-    try:
-        raw = _ledger_path(store, dir_hash).read_text(encoding="utf-8-sig")
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def _save_ledger(store: Path, dir_hash: str, ledger: dict[str, dict]) -> None:
-    """Persist the agent-write ledger, capped to the newest entries."""
-    try:
-        if len(ledger) > _LEDGER_MAX_ENTRIES:
-            newest = sorted(
-                ledger.items(),
-                key=lambda kv: kv[1].get("ts", 0) if isinstance(kv[1], dict) else 0,
-                reverse=True,
-            )[:_LEDGER_MAX_ENTRIES]
-            ledger = dict(newest)
-        path = _ledger_path(store, dir_hash)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(ledger), encoding="utf-8")
-        tmp.replace(path)
-    except OSError:
-        logger.debug("Failed to save agent-write ledger for %s", dir_hash, exc_info=True)
-
-
 def _ref_name(dir_hash: str) -> str:
     return f"{_REFS_PREFIX}/{dir_hash}"
 
@@ -440,7 +417,7 @@ def _git_env(
     return env
 
 
-def _run_git(
+def _run_git_result(
     args: list[str],
     store: Path,
     working_dir: str,
@@ -449,29 +426,28 @@ def _run_git(
     index_file: Optional[Path] = None,
     extra_env: Optional[dict[str, str]] = None,
     input_text: Optional[str] = None,
-) -> tuple[bool, str, str]:
-    """Run a git command against the shared store.  Returns (ok, stdout, stderr).
+) -> GitResult:
+    """Run a git command against the shared store, preserving exit-code fidelity.
 
-    ``allowed_returncodes`` suppresses error logging for known/expected non-zero
-    exits while preserving the normal ``ok = (returncode == 0)`` contract.
-    Example: ``git diff --cached --quiet`` returns 1 when changes exist.
+    Distinguishes exit code ``0`` (success), ``1`` (non-fatal diff/status),
+    and fatal errors (``128``+, timeout, missing binary, or unexpected errors).
     """
     normalized_working_dir = _normalize_path(working_dir)
     if not normalized_working_dir.exists():
         msg = f"working directory not found: {normalized_working_dir}"
         logger.error("Git command skipped: %s (%s)", " ".join(["git"] + list(args)), msg)
-        return False, "", msg
+        return GitResult(None, "", msg)
     if not normalized_working_dir.is_dir():
         msg = f"working directory is not a directory: {normalized_working_dir}"
         logger.error("Git command skipped: %s (%s)", " ".join(["git"] + list(args)), msg)
-        return False, "", msg
+        return GitResult(None, "", msg)
 
     env = _git_env(store, str(normalized_working_dir), index_file=index_file)
     if extra_env:
         env.update(extra_env)
     git = resolve_usable_git(env)
     if git is None:
-        return False, "", "git is not installed or not on PATH"
+        return GitResult(None, "", "git is not installed or not on PATH")
     cmd = [git, *args]
     allowed_returncodes = allowed_returncodes or set()
 
@@ -493,49 +469,102 @@ def _run_git(
             creationflags=windows_hide_flags(),
             check=False,
         )
-        ok = result.returncode == 0
         stdout = os.fsdecode(result.stdout) if "-z" in args else result.stdout.strip()
         stderr = result.stderr.decode("utf-8", errors="replace").strip() if "-z" in args else result.stderr.strip()
-        if not ok and result.returncode not in allowed_returncodes:
+        if result.returncode != 0 and result.returncode not in allowed_returncodes:
             logger.error(
                 "Git command failed: %s (rc=%d) stderr=%s",
                 " ".join(cmd), result.returncode, stderr,
             )
-        return ok, stdout, stderr
+        return GitResult(result.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         msg = f"git timed out after {timeout:g}s: {' '.join(cmd)}"
         logger.error(msg, exc_info=True)
-        return False, "", msg
+        return GitResult(None, "", msg, timed_out=True)
     except FileNotFoundError as exc:
         missing_target = getattr(exc, "filename", None)
         if missing_target == "git":
             logger.error("Git executable not found: %s", " ".join(cmd), exc_info=True)
-            return False, "", "git not found"
+            return GitResult(None, "", "git not found")
         msg = f"working directory not found: {normalized_working_dir}"
         logger.error("Git command failed before execution: %s (%s)", " ".join(cmd), msg, exc_info=True)
-        return False, "", msg
+        return GitResult(None, "", msg)
     except Exception as exc:
         logger.error("Unexpected git error running %s: %s", " ".join(cmd), exc, exc_info=True)
-        return False, "", str(exc)
+        return GitResult(None, "", str(exc))
+
+
+def _run_git(
+    args: list[str],
+    store: Path,
+    working_dir: str,
+    timeout: float = _GIT_TIMEOUT,
+    allowed_returncodes: Optional[set[int]] = None,
+    index_file: Optional[Path] = None,
+    extra_env: Optional[dict[str, str]] = None,
+    input_text: Optional[str] = None,
+) -> tuple[bool, str, str]:
+    """Run a git command against the shared store.  Returns (ok, stdout, stderr)."""
+    res = _run_git_result(
+        args, store, working_dir,
+        timeout=timeout,
+        allowed_returncodes=allowed_returncodes,
+        index_file=index_file,
+        extra_env=extra_env,
+        input_text=input_text,
+    )
+    return res.ok, res.stdout, res.stderr
 
 
 def _reseed_checkpoint_index(
     store: Path, working_dir: str, index_file: Path, commit: str,
 ) -> tuple[bool, str]:
-    """Restore the exact tree, reusing stat data if Git can read the old index."""
+    """Restore the exact tree into the alternate index, preserving stat data.
+
+    Skips ``read-tree`` when ``diff-index --cached --quiet`` exits 0. On exit 1,
+    runs ``read-tree --reset -i`` (index-only; ``-u`` is never passed so the
+    working tree is untouched). Falls back to plain ``read-tree`` on fatal index
+    errors without removing locks.
+    """
     deadline = time.monotonic() + _GIT_TIMEOUT
-    ok, _, err = _run_git(
-        ["read-tree", "--reset", commit], store, working_dir,
-        index_file=index_file, allowed_returncodes={1, 128},
+    diff_res = _run_git_result(
+        ["diff-index", "--cached", "--quiet", commit],
+        store, working_dir,
+        index_file=index_file,
+        allowed_returncodes={1, 128},
     )
+    if diff_res.ok:
+        return True, ""
+
     remaining = deadline - time.monotonic()
-    if not ok and remaining > 0:
+    if remaining <= 0:
+        return False, diff_res.stderr or "checkpoint index check timed out"
+
+    err = diff_res.stderr
+    if diff_res.is_diff:
+        reset_res = _run_git_result(
+            ["read-tree", "--reset", "-i", commit],
+            store, working_dir,
+            timeout=remaining,
+            index_file=index_file,
+            allowed_returncodes={1, 128},
+        )
+        if reset_res.ok:
+            return True, ""
+        err = reset_res.stderr
+
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
         # Plain read-tree can rebuild a damaged index. Let Git acquire its
         # usual lock and share the original timeout; never remove a lock here.
-        ok, _, err = _run_git(
-            ["read-tree", commit], store, working_dir, index_file=index_file, timeout=remaining,
+        rebuild_res = _run_git_result(
+            ["read-tree", commit],
+            store, working_dir,
+            timeout=remaining,
+            index_file=index_file,
         )
-    return ok, err
+        return rebuild_res.ok, rebuild_res.stderr
+    return False, err
 
 
 def _git_out(args: list[str], store: Path, working_dir: str, rc: Optional[set[int]] = None) -> str:
@@ -559,51 +588,6 @@ def _unlink_quiet(path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Store initialisation + legacy migration
 # ---------------------------------------------------------------------------
-
-def _migrate_legacy_store(base: Path) -> Optional[Path]:
-    """Move pre-v2 per-project shadow repos into a ``legacy-<ts>/`` dir.
-
-    The pre-v2 layout had one shadow git repo per working directory directly
-    under the checkpoint base.  The v2 layout wants a single ``store/`` dir.
-    Rather than delete the old data (users might want to recover), rename
-    everything except our own v2 entries into ``legacy-<timestamp>/``.  The
-    legacy dir is subject to the same retention sweep and can be manually
-    cleared with ``hermes checkpoints clear-legacy``.
-
-    Returns the legacy-archive path, or None if nothing to migrate.
-    """
-    if not base.exists():
-        return None
-    legacy_root: Optional[Path] = None
-    # Reserved top-level entries managed by v2.
-    reserved = {_STORE_DIRNAME, _PRUNE_MARKER_NAME}
-    for child in list(base.iterdir()):
-        name = child.name
-        if name in reserved or name.startswith(_LEGACY_PREFIX):
-            continue
-        # Candidate: pre-v2 shadow repo (has HEAD) OR stray dir.  Either way
-        # we archive it so v2 starts clean.
-        if legacy_root is None:
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            legacy_root = base / f"{_LEGACY_PREFIX}{stamp}"
-            try:
-                legacy_root.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                logger.warning("Could not create legacy archive dir: %s", exc)
-                return None
-        dest = legacy_root / name
-        try:
-            shutil.move(str(child), str(dest))
-        except OSError as exc:
-            logger.warning("Could not archive legacy checkpoint %s: %s", child, exc)
-    if legacy_root is not None:
-        logger.info(
-            "Migrated pre-v2 checkpoint repos to %s. "
-            "Clear with `hermes checkpoints clear-legacy` when safe.",
-            legacy_root,
-        )
-    return legacy_root
-
 
 def _init_store(store: Path, working_dir: str) -> Optional[str]:
     """Initialise the shared shadow store if needed.  Returns error or None.
@@ -802,107 +786,15 @@ def _list_projects(store: Path) -> list[dict]:
     return out
 
 
-def _pre_v2_shadow_repos(base: Path) -> list[dict]:
-    """Return pre-v2 per-project shadow repos still directly under ``base``.
-
-    Pre-v2 layout kept one shadow git repo per working directory directly
-    under the checkpoint base (identified by a ``HEAD`` file).  This is the
-    single source of truth for that scan so a preview built from it (e.g.
-    ``store_status``) always matches what ``prune_checkpoints`` deletes.
-    """
-    out: list[dict] = []
-    if not base.exists():
-        return out
-    for child in base.iterdir():
-        if not child.is_dir():
-            continue
-        if child.name == _STORE_DIRNAME or child.name.startswith(_LEGACY_PREFIX):
-            continue
-        if not (child / "HEAD").exists():
-            continue
-        workdir: Optional[str] = None
-        marker_unreadable = False
-        wd_marker = child / "HERMES_WORKDIR"
-        if wd_marker.exists():
-            try:
-                workdir = wd_marker.read_text(encoding="utf-8-sig").strip()
-            except (OSError, UnicodeDecodeError):
-                # The marker is there, we just could not read it. That is
-                # not evidence the project is gone — never delete on it.
-                workdir = None
-                marker_unreadable = True
-        out.append({
-            "path": child,
-            "workdir": workdir,
-            "exists": bool(workdir) and Path(workdir).exists(),
-            "marker_unreadable": marker_unreadable,
-        })
-    return out
-
-
 def _dir_file_count(path: str) -> int:
     """Count checkpoint candidates, pruning the default excludes."""
-    count = 0
-    try:
-        root = _normalize_path(path)
-        if not root.is_dir():
-            return 0
-
-        directory_patterns = tuple(
-            pattern[:-1] for pattern in DEFAULT_EXCLUDES if pattern.endswith("/")
-        )
-        file_patterns = tuple(
-            pattern for pattern in DEFAULT_EXCLUDES if not pattern.endswith("/")
-        )
-
-        for current_dir, directory_names, file_names in os.walk(
-            root, followlinks=False
-        ):
-            retained_directories = []
-            for name in directory_names:
-                candidate = Path(current_dir) / name
-                if candidate.is_symlink():
-                    if not any(fnmatch.fnmatchcase(name, p) for p in file_patterns):
-                        count += 1
-                elif not any(
-                    # git applies slash-less patterns (``*.log``) to directories too
-                    fnmatch.fnmatchcase(name, p) for p in directory_patterns + file_patterns
-                ):
-                    retained_directories.append(name)
-                if count > _MAX_FILES:
-                    return count
-            directory_names[:] = retained_directories
-
-            for name in file_names:
-                if any(fnmatch.fnmatchcase(name, p) for p in file_patterns):
-                    continue
-                count += 1
-                if count > _MAX_FILES:
-                    return count
-    except OSError:
-        pass
-    return count
+    return count_dir_files(path, DEFAULT_EXCLUDES, _MAX_FILES)
 
 
 def _too_broad(abs_dir: str) -> bool:
     """``/``, the user's home and every ancestor of it: never a project, always huge."""
     home = Path.home().resolve()
     return Path(abs_dir) in {Path("/"), home, *home.parents}
-
-
-def _dir_size_bytes(path: Path) -> int:
-    """Best-effort recursive size in bytes.  Returns 0 on error."""
-    total = 0
-    try:
-        for p in path.rglob("*"):
-            try:
-                if p.is_file():
-                    total += p.stat().st_size
-            except OSError:
-                continue
-    except OSError:
-        pass
-    return total
 
 
 # ---------------------------------------------------------------------------
@@ -937,13 +829,78 @@ class CheckpointManager:
         max_snapshots: int = 20,
         max_total_size_mb: int = 500,
         max_file_size_mb: int = 10,
+        max_unseeded_bytes: Optional[int] = None,
+        background_seed_threshold_bytes: Optional[int] = None,
+        background_seed_threshold_files: Optional[int] = None,
+        off_turn_seed: Optional[bool] = None,
     ):
+        cfg = load_checkpoint_config() if (
+            max_unseeded_bytes is None
+            or background_seed_threshold_bytes is None
+            or background_seed_threshold_files is None
+        ) else {}
         self.enabled = enabled
         self.max_snapshots = max(1, int(max_snapshots))
         self.max_total_size_mb = max(0, int(max_total_size_mb))
         self.max_file_size_mb = max(0, int(max_file_size_mb))
+        self.max_unseeded_bytes = (
+            max(0, int(max_unseeded_bytes))
+            if max_unseeded_bytes is not None
+            else configured_int(cfg, "max_unseeded_bytes", 0)
+        )
+        self.background_seed_threshold_bytes = (
+            max(0, int(background_seed_threshold_bytes))
+            if background_seed_threshold_bytes is not None
+            else configured_int(
+                cfg, "background_seed_threshold_bytes", DEFAULT_BACKGROUND_SEED_THRESHOLD_BYTES,
+            )
+        )
+        self.background_seed_threshold_files = (
+            max(0, int(background_seed_threshold_files))
+            if background_seed_threshold_files is not None
+            else configured_int(
+                cfg, "background_seed_threshold_files", DEFAULT_BACKGROUND_SEED_THRESHOLD_FILES,
+            )
+        )
+        self.off_turn_seed = off_turn_seed
         self._checkpointed_dirs: set[str] = set()
         self._warned_unborn: set[tuple[str, tuple[str, ...]]] = set()
+        self._last_status: dict[str, dict] = {}
+        self._seed_threads: dict[str, threading.Thread] = {}
+        self._seed_threads_lock = threading.Lock()
+
+    def _record_status(self, working_dir: str, status: str, **details) -> dict:
+        abs_dir = str(_normalize_path(working_dir))
+        entry = {"status": status, "workdir": abs_dir, **details}
+        self._last_status[abs_dir] = entry
+        return entry
+
+    def last_status(self, working_dir: str) -> Optional[dict]:
+        """Return the last recorded checkpoint status for ``working_dir``, if any."""
+        return self._last_status.get(str(_normalize_path(working_dir)))
+
+    def checkpoint_status(self, working_dir: str) -> dict:
+        """Return visible status for ``working_dir`` including skip and seed-in-progress state."""
+        abs_dir = str(_normalize_path(working_dir))
+        store = _store_path()
+        dir_hash = _project_hash(abs_dir)
+        marker = read_seed_marker(store, dir_hash)
+        last = self._last_status.get(abs_dir)
+        out = dict(last) if last else {"status": "idle", "workdir": abs_dir}
+        out["seed_in_progress"] = marker is not None
+        if marker is not None:
+            out["seed_state"] = marker
+        return out
+
+    def wait_for_seed(self, working_dir: str, timeout: float = 30.0) -> bool:
+        """Wait for any active off-turn seed thread for ``working_dir`` to finish."""
+        dir_hash = _project_hash(working_dir)
+        with self._seed_threads_lock:
+            thread = self._seed_threads.get(dir_hash)
+        if thread is None:
+            return True
+        thread.join(timeout=timeout)
+        return not thread.is_alive()
 
     # ------------------------------------------------------------------
     # Turn lifecycle
@@ -984,8 +941,6 @@ class CheckpointManager:
         if not self.enabled:
             return
         try:
-            from agent.checkpoints.pruning import store_lock
-
             path = _normalize_path(file_path)
             digest = _hash_file(path)
             if digest is None:
@@ -1031,8 +986,10 @@ class CheckpointManager:
             store, abs_dir, index_file=index_file,
         )
         # Reset to the project ref, keeping stat data for matching entries.
-        _run_git(["read-tree", "--reset", _ref_name(dir_hash)], store, abs_dir,
-                 index_file=index_file, allowed_returncodes={128})
+        if not seed_in_progress(store, dir_hash):
+            ref_commit = _ref_tip(store, abs_dir, _ref_name(dir_hash))
+            if ref_commit:
+                _reseed_checkpoint_index(store, abs_dir, index_file, ref_commit)
         if not ok:
             return {"success": False, "error": f"Could not compute changed files: {err}"}
 
@@ -1091,12 +1048,17 @@ class CheckpointManager:
         self._checkpointed_dirs.add(abs_dir)
 
         try:
-            from agent.checkpoints.pruning import store_lock
-
+            if self._should_seed_off_turn(abs_dir):
+                return self._maybe_start_off_turn_seed(abs_dir, reason)
             with store_lock(_resolve_checkpoint_base()):
                 return self._take(abs_dir, reason)
-        except Exception as e:
-            logger.debug("Checkpoint failed (non-fatal): %s", e)
+        except PruneError as exc:
+            logger.debug("Checkpoint skipped (store busy): %s", exc)
+            self._record_status(abs_dir, "busy", skipped=True, error=str(exc))
+            return False
+        except Exception as exc:
+            logger.debug("Checkpoint failed (non-fatal): %s", exc, exc_info=True)
+            self._record_status(abs_dir, "error", error=str(exc))
             return False
 
     def list_checkpoints(self, working_dir: str) -> list[dict]:
@@ -1178,8 +1140,6 @@ class CheckpointManager:
 
     def diff(self, working_dir: str, commit_hash: str) -> dict:
         """Show diff between a checkpoint and the current working tree."""
-        from agent.checkpoints.pruning import PruneError, store_lock
-
         try:
             with store_lock(_resolve_checkpoint_base()):
                 return self._diff(working_dir, commit_hash)
@@ -1225,10 +1185,10 @@ class CheckpointManager:
         )
 
         # Reset the staged tree without discarding matching entries' stat data.
-        ref = _ref_name(dir_hash)
-        _run_git(["read-tree", "--reset", ref], store, abs_dir,
-                 index_file=index_file,
-                 allowed_returncodes={128})
+        if not seed_in_progress(store, dir_hash):
+            ref_commit = _ref_tip(store, abs_dir, _ref_name(dir_hash))
+            if ref_commit:
+                _reseed_checkpoint_index(store, abs_dir, index_file, ref_commit)
 
         if not ok_stat and not ok_diff:
             return {"success": False, "error": "Could not generate diff"}
@@ -1288,7 +1248,6 @@ class CheckpointManager:
         them from every checkpoint, and — only when a delete failed —
         ``failed_deletes`` listing paths that could not be removed.
         """
-        from agent.checkpoints.pruning import PruneError, store_lock
         from tools.context import host_feature_refusal
         if refusal := host_feature_refusal("checkpoints", "Checkpoint restore"):
             return {"success": False, "error": refusal}
@@ -1585,163 +1544,296 @@ class CheckpointManager:
     # Internal
     # ------------------------------------------------------------------
 
+    def _is_seeded(self, store: Path, working_dir: str, dir_hash: str) -> bool:
+        index_file = _index_path(store, dir_hash)
+        if not index_file.exists() or seed_in_progress(store, dir_hash):
+            return False
+        return bool(_ref_tip(store, working_dir, _ref_name(dir_hash)))
+
+    def _check_unseeded_cap(self, store: Path, working_dir: str, dir_hash: str) -> bool:
+        """Return True if allowed to proceed; False if skipped by ``max_unseeded_bytes``."""
+        if self.max_unseeded_bytes <= 0 or self._is_seeded(store, working_dir, dir_hash):
+            return True
+        measured = measure_non_excluded_bytes(
+            _normalize_path(working_dir),
+            DEFAULT_EXCLUDES,
+            limit_bytes=self.max_unseeded_bytes,
+            max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
+            exclude_rel_paths=tuple(_store_pathspecs(store.parent, working_dir)),
+        )
+        if measured <= self.max_unseeded_bytes:
+            return True
+        msg = (
+            f"Checkpoint skipped for {working_dir}: unseeded directory exceeds "
+            f"checkpoints.max_unseeded_bytes ({measured} > {self.max_unseeded_bytes} bytes)"
+        )
+        logger.warning(msg)
+        self._record_status(
+            working_dir, "skipped_unseeded_cap",
+            skipped=True, reason="max_unseeded_bytes",
+            measured_bytes=measured, max_unseeded_bytes=self.max_unseeded_bytes,
+            message=msg,
+        )
+        return False
+
+    def _should_seed_off_turn(self, abs_dir: str) -> bool:
+        store = _store_path()
+        dir_hash = _project_hash(abs_dir)
+        if (store / "HEAD").exists() and self._is_seeded(store, abs_dir, dir_hash):
+            return False
+        if self.off_turn_seed is not None:
+            return bool(self.off_turn_seed)
+        if (store / "HEAD").exists() and seed_in_progress(store, dir_hash):
+            return True
+        if self.background_seed_threshold_bytes > 0:
+            measured = measure_non_excluded_bytes(
+                _normalize_path(abs_dir),
+                DEFAULT_EXCLUDES,
+                limit_bytes=self.background_seed_threshold_bytes,
+                max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
+                exclude_rel_paths=tuple(_store_pathspecs(store.parent, abs_dir)),
+            )
+            if measured > self.background_seed_threshold_bytes:
+                return True
+        if self.background_seed_threshold_files > 0:
+            if count_dir_files(abs_dir, DEFAULT_EXCLUDES, self.background_seed_threshold_files) > self.background_seed_threshold_files:
+                return True
+        return False
+
+    def _maybe_start_off_turn_seed(self, abs_dir: str, reason: str) -> bool:
+        store = _store_path()
+        dir_hash = _project_hash(abs_dir)
+        if _dir_file_count(abs_dir) > _MAX_FILES:
+            msg = f"Checkpoint skipped: >{_MAX_FILES} files in {abs_dir}"
+            logger.warning(msg)
+            self._record_status(abs_dir, "skipped_max_files", skipped=True, reason="max_files", message=msg)
+            return False
+        if not self._check_unseeded_cap(store, abs_dir, dir_hash):
+            return False
+        with self._seed_threads_lock:
+            existing = self._seed_threads.get(dir_hash)
+            if existing is not None and existing.is_alive():
+                self._record_status(abs_dir, "seeding", message="Initial checkpoint seed in progress")
+                return False
+            thread = spawn_context_thread(
+                self._run_background_seed,
+                name=f"checkpoint-seed-{dir_hash[:8]}",
+                args=(abs_dir, reason),
+            )
+            self._seed_threads[dir_hash] = thread
+        self._record_status(abs_dir, "seeding", message="Initial checkpoint seed started in background")
+        thread.start()
+        return False
+
+    def _run_background_seed(self, abs_dir: str, reason: str) -> None:
+        dir_hash = _project_hash(abs_dir)
+        try:
+            while True:
+                with store_lock(_resolve_checkpoint_base()):
+                    store = _store_path()
+                    err = _init_store(store, abs_dir)
+                    if err:
+                        self._record_status(abs_dir, "error", error=err)
+                        return
+                    _touch_project(store, abs_dir)
+                    index_file = _index_path(store, dir_hash)
+                    index_file.parent.mkdir(parents=True, exist_ok=True)
+                    clear_stale_index_lock(index_file)
+                    if not _unstage_store(store, abs_dir, index_file) or not _unstage_excluded(store, abs_dir, index_file):
+                        self._record_status(abs_dir, "error", error="could not unstage excluded paths")
+                        return
+                    excluded = unborn.unborn_paths(store, abs_dir, index_file)
+                    step, step_err = seed_next_chunk(
+                        _run_git_result, store, abs_dir, index_file, dir_hash,
+                        reason=reason,
+                        exclude_store_args=_exclude_store_args(store.parent, abs_dir),
+                        excluded_unborn=excluded,
+                        max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
+                        timeout=_GIT_TIMEOUT * 2,
+                        chunk_size=SEED_CHUNK_SIZE,
+                    )
+                    if step == "error":
+                        logger.debug("Background checkpoint seed chunk failed: %s", step_err)
+                        self._record_status(abs_dir, "error", error=step_err)
+                        return
+                    if step == "complete":
+                        break
+            with store_lock(_resolve_checkpoint_base()):
+                self._take(abs_dir, reason)
+        except PruneError as exc:
+            logger.debug("Background checkpoint seed paused (store busy): %s", exc)
+            self._record_status(abs_dir, "busy", skipped=True, error=str(exc))
+        except Exception:  # health: allow BLE001 -- background seed thread must never crash
+            logger.debug("Background checkpoint seed failed for %s", abs_dir, exc_info=True)
+            self._record_status(abs_dir, "error", error="background seed failed")
+        finally:
+            with self._seed_threads_lock:
+                if self._seed_threads.get(dir_hash) is threading.current_thread():
+                    self._seed_threads.pop(dir_hash, None)
+
+    def _prepare_take_index(
+        self, store: Path, working_dir: str, index_file: Path, dir_hash: str, ref_commit: Optional[str],
+    ) -> tuple[bool, bool, str]:
+        """Prepare ``index_file`` before staging. Returns ``(ok, seeding, err)``."""
+        seeding = seed_in_progress(store, dir_hash)
+        if not index_file.exists():
+            index_file.parent.mkdir(parents=True, exist_ok=True)
+            return True, seeding, ""
+        if seeding:
+            # Preserve accumulated chunked seed progress: skip BOTH unlink and --reset -i.
+            return True, True, ""
+        if ref_commit:
+            ok, err = _reseed_checkpoint_index(store, working_dir, index_file, ref_commit)
+            return ok, False, err
+        _unlink_quiet(index_file)
+        return True, False, ""
+
+    def _seed_and_stage_all(
+        self, store: Path, working_dir: str, index_file: Path, dir_hash: str,
+        reason: str, excluded: list[str], *, use_chunked_seed: bool,
+    ) -> tuple[bool, str]:
+        """Stage files (chunked with seed marker when unseeded/resuming) and validate tree."""
+        if use_chunked_seed:
+            while True:
+                step, step_err = seed_next_chunk(
+                    _run_git_result, store, working_dir, index_file, dir_hash,
+                    reason=reason,
+                    exclude_store_args=_exclude_store_args(store.parent, working_dir),
+                    excluded_unborn=excluded,
+                    max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
+                    timeout=_GIT_TIMEOUT * 2,
+                    chunk_size=SEED_CHUNK_SIZE,
+                )
+                if step == "error":
+                    return False, step_err
+                if step == "complete":
+                    break
+        ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file, excluded)
+        if not ok:
+            return False, err
+        if self.max_file_size_mb > 0 and not self._drop_oversize_from_index(store, working_dir, index_file):
+            return False, "oversize index cleanup failed"
+        if use_chunked_seed:
+            valid, _remaining, v_err = validate_seed_complete(
+                _run_git_result, store, working_dir, index_file,
+                exclude_store_args=_exclude_store_args(store.parent, working_dir),
+                excluded_unborn=excluded,
+                max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
+            )
+            if not valid:
+                return False, v_err
+        return True, ""
+
     def _take(self, working_dir: str, reason: str, *, prune: bool = True) -> bool:
         """Take a snapshot.  Returns True on success."""
         store = _store_path()
-
         err = _init_store(store, working_dir)
         if err:
             logger.debug("Checkpoint store init failed: %s", err)
+            self._record_status(working_dir, "error", error=err)
             return False
 
         _touch_project(store, working_dir)
-
-        # Quick size guard — don't try to snapshot enormous directories
         if _dir_file_count(working_dir) > _MAX_FILES:
-            logger.debug("Checkpoint skipped: >%d files in %s", _MAX_FILES, working_dir)
+            msg = f"Checkpoint skipped: >{_MAX_FILES} files in {working_dir}"
+            logger.warning(msg)
+            self._record_status(working_dir, "skipped_max_files", skipped=True, reason="max_files", message=msg)
             return False
 
         dir_hash = _project_hash(working_dir)
         index_file = _index_path(store, dir_hash)
         ref = _ref_name(dir_hash)
-
-        # The store lock serializes snapshots, but a killed Git can leave its
-        # alternate-index lock behind. Age alone is not enough to reclaim it.
         clear_stale_index_lock(index_file)
 
-        # Seed the per-project index from the last checkpoint, if any, so the
-        # diff/commit machinery sees only changes since then.  On first call,
-        # clear the index so ``git add -A`` produces a clean tree.
-        if index_file.exists():
-            # Reset to the ref without flushing matching stat entries. A plain read-tree
-            # discards that cache, causing add -A to reread even unchanged file contents.
-            # No -u: this resets only the alternate index, never the worktree.
-            ok_ref, ref_commit, _ = _run_git(
-                ["rev-parse", "--verify", ref + "^{commit}"],
-                store, working_dir,
-                allowed_returncodes={128},
-            )
-            if ok_ref and ref_commit:
-                seeded, err = _reseed_checkpoint_index(store, working_dir, index_file, ref_commit)
-                if not seeded:
-                    logger.debug("Checkpoint could not seed the index from the previous snapshot: %s", err)
-                    return False
-            else:
-                try:
-                    index_file.unlink()
-                except OSError:
-                    pass
-        else:
-            # First snapshot for this project.
-            index_file.parent.mkdir(parents=True, exist_ok=True)
-
-        # Drop entries the old tree carries but this build excludes BEFORE staging: ``add -A``
-        # re-reads every tracked path, and a locked browser-profile file would fail it each time.
-        if not _unstage_store(store, working_dir, index_file):
-            logger.debug("Checkpoint could not drop the store from the index")
+        if not self._check_unseeded_cap(store, working_dir, dir_hash):
             return False
-        if not _unstage_excluded(store, working_dir, index_file):
-            logger.debug("Checkpoint could not drop newly excluded paths from the index")
+
+        ref_commit = _ref_tip(store, working_dir, ref)
+        prep_ok, seeding, prep_err = self._prepare_take_index(store, working_dir, index_file, dir_hash, ref_commit)
+        if not prep_ok:
+            logger.debug("Checkpoint could not seed the index from the previous snapshot: %s", prep_err)
+            self._record_status(working_dir, "error", error=prep_err)
+            return False
+
+        if not _unstage_store(store, working_dir, index_file) or not _unstage_excluded(store, working_dir, index_file):
+            self._record_status(working_dir, "error", error="could not drop excluded paths from index")
             return False
         excluded = unborn.unborn_paths(store, working_dir, index_file)
         unborn.warn_once(self, working_dir, excluded)
-        ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file, excluded)
+
+        use_chunked = (not ref_commit) or seeding
+        ok, err = self._seed_and_stage_all(
+            store, working_dir, index_file, dir_hash, reason, excluded, use_chunked_seed=use_chunked,
+        )
         if not ok:
             logger.debug("Checkpoint git-add failed: %s", err)
+            self._record_status(working_dir, "error", error=err)
             return False
 
-        if self.max_file_size_mb > 0:
-            if not self._drop_oversize_from_index(store, working_dir, index_file):
-                logger.debug("Checkpoint oversize index cleanup failed")
-                return False
-
-        # Compare against the current ref tip (not HEAD — HEAD points to a
-        # branch that doesn't exist on a bare store, so ``diff --cached``
-        # against HEAD would always show "new file" for every staged path).
-        ok_ref, ref_commit, _ = _run_git(
-            ["rev-parse", "--verify", ref + "^{commit}"],
-            store, working_dir,
-            allowed_returncodes={128},
-        )
-        has_ref = ok_ref and bool(ref_commit)
-
+        ref_commit = _ref_tip(store, working_dir, ref)
+        has_ref = bool(ref_commit)
         if has_ref:
-            ok_diff, _, _ = _run_git(
+            diff_res = _run_git_result(
                 ["diff-index", "--cached", "--quiet", ref_commit],
                 store, working_dir,
                 allowed_returncodes={1},
                 index_file=index_file,
             )
-            if ok_diff:
+            if diff_res.ok:
+                if seeding:
+                    clear_seed_marker(store, dir_hash)
                 logger.debug("Checkpoint skipped: no changes in %s", working_dir)
+                self._record_status(working_dir, "skipped_no_changes", skipped=True)
+                return False
+            if diff_res.is_fatal:
+                logger.error("Checkpoint diff-index failed for %s (rc=%s): %s", working_dir, diff_res.returncode, diff_res.stderr)
+                self._record_status(working_dir, "error", error=diff_res.stderr or "diff-index failed")
                 return False
         else:
-            # No ref yet — skip only if the index is empty.
-            ok_ls, ls_out, _ = _run_git(
-                ["ls-files", "--cached"],
-                store, working_dir,
-                index_file=index_file,
-            )
+            ok_ls, ls_out, _ = _run_git(["ls-files", "--cached"], store, working_dir, index_file=index_file)
             if ok_ls and not ls_out.strip():
+                clear_seed_marker(store, dir_hash)
                 logger.debug("Checkpoint skipped: empty tree in %s", working_dir)
+                self._record_status(working_dir, "skipped_empty", skipped=True)
                 return False
 
-        # Write tree from per-project index.
-        ok_tree, tree_sha, err = _run_git(
-            ["write-tree"], store, working_dir,
-            index_file=index_file,
-        )
+        ok_tree, tree_sha, err = _run_git(["write-tree"], store, working_dir, index_file=index_file)
         if not ok_tree or not tree_sha:
             logger.debug("Checkpoint write-tree failed: %s", err)
+            self._record_status(working_dir, "error", error=err)
             return False
 
-        # A nested repository is stored as a gitlink, not its files: say so in
-        # the checkpoint itself rather than only when a rollback is refused.
         ok_ls, tree_out, _ = _run_git(["ls-tree", "-r", "-z", tree_sha], store, working_dir)
         nested_repos = _gitlink_paths(tree_out) if ok_ls else []
         if nested_repos:
             logger.info("Checkpoint of %s does not capture nested git repositories: %s",
                         working_dir, ", ".join(nested_repos))
-            # Listings read the subject (%s), which ends at the first blank
-            # line, so keep a multiline reason (a terminal command) on one
-            # line or the note falls outside every listing.
-            reason = " ".join(
-                line.strip() for line in reason.splitlines() if line.strip()
-            ) + _uncaptured_note(nested_repos)
+            reason = " ".join(line.strip() for line in reason.splitlines() if line.strip()) + _uncaptured_note(nested_repos)
 
-        # Build commit (parent = current ref tip, if any). The body's exact take time lets a whole-tree
-        # /rollback tell a turn after the snapshot from one before it in the same git second.
         reason = unborn.disclose(reason, excluded)
-        message = f"{reason}\n\n{TAKEN_AT_TRAILER}: {time.time():.6f}"
-        message += "\n" + unborn.EXCLUDED_TRAILER + json.dumps(excluded)
-        commit_args = ["commit-tree", tree_sha, "-m", message, "--no-gpg-sign"]
-        if has_ref:
-            commit_args = ["commit-tree", tree_sha, "-p", ref_commit, "-m", message, "--no-gpg-sign"]
-        ok_commit, new_sha, err = _run_git(
-            commit_args, store, working_dir,
-            index_file=index_file,
+        message = f"{reason}\n\n{TAKEN_AT_TRAILER}: {time.time():.6f}\n{unborn.EXCLUDED_TRAILER}{json.dumps(excluded)}"
+        commit_args = (
+            ["commit-tree", tree_sha, "-p", ref_commit, "-m", message, "--no-gpg-sign"]
+            if has_ref else ["commit-tree", tree_sha, "-m", message, "--no-gpg-sign"]
         )
+        ok_commit, new_sha, err = _run_git(commit_args, store, working_dir, index_file=index_file)
         if not ok_commit or not new_sha:
             logger.debug("Checkpoint commit-tree failed: %s", err)
+            self._record_status(working_dir, "error", error=err)
             return False
 
-        # Update the per-project ref.
-        update_args = ["update-ref", ref, new_sha]
-        if has_ref:
-            update_args = ["update-ref", ref, new_sha, ref_commit]
-        ok_update, _, err = _run_git(
-            update_args, store, working_dir,
-        )
+        update_args = ["update-ref", ref, new_sha, ref_commit] if has_ref else ["update-ref", ref, new_sha]
+        ok_update, _, err = _run_git(update_args, store, working_dir)
         if not ok_update:
             logger.debug("Checkpoint update-ref failed: %s", err)
+            self._record_status(working_dir, "error", error=err)
             return False
 
+        clear_seed_marker(store, dir_hash)
         logger.debug("Checkpoint taken in %s: %s (%s)", working_dir, reason, new_sha[:8])
-
-        # Count and size budgets share one failure boundary.
+        self._record_status(working_dir, "ok", commit=new_sha)
         if prune:
             self._prune(store, working_dir, ref)
-
         return True
 
     def _exceeds_size_cap(self, path: Path) -> bool:
@@ -1816,17 +1908,7 @@ class CheckpointManager:
     @staticmethod
     def _write_oversize_pathspec(paths: list[str]) -> Path:
         """Write NUL-delimited literal excludes suitable for ``git add``."""
-        fd, raw_path = tempfile.mkstemp(prefix="hermes-checkpoint-", suffix=".pathspec")
-        path = Path(raw_path)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                for rel in paths:
-                    handle.write(os.fsencode(f":(exclude,top,literal){rel}"))
-                    handle.write(b"\0")
-        except Exception:
-            _unlink_quiet(path)
-            raise
-        return path
+        return write_literal_pathspec_file(paths, exclude=True)
 
     def _drop_oversize_from_index(
         self, store: Path, working_dir: str, index_file: Path,
@@ -1877,8 +1959,6 @@ class CheckpointManager:
 
     def _prune(self, store: Path, working_dir: str, ref: str) -> None:
         """Enforce the snapshot count; defer size trimming and GC to maintenance."""
-        from agent.checkpoints.pruning import Pruner, PruneError
-
         pruner = Pruner(_run_git, store, working_dir, _dir_size_bytes, _REFS_PREFIX)
         try:
             pruner.trim(ref, self.max_snapshots)
@@ -1887,41 +1967,3 @@ class CheckpointManager:
                                "size trimming deferred to checkpoint maintenance", self.max_total_size_mb)
         except (PruneError, OSError) as exc:
             logger.warning("Checkpoint pruning stopped: %s", exc)
-
-
-def format_checkpoint_list(checkpoints: list[dict], directory: str) -> str:
-    """Format checkpoint list for display to user."""
-    if not checkpoints:
-        return f"No checkpoints found for {directory}"
-
-    lines = [f"📸 Checkpoints for {directory}:\n"]
-    for i, cp in enumerate(checkpoints, 1):
-        ts = cp["timestamp"]
-        if "T" in ts:
-            ts = ts.split("T")[1].split("+")[0].split("-")[0][:5]
-            date = cp["timestamp"].split("T")[0]
-            ts = f"{date} {ts}"
-
-        files = cp.get("files_changed", 0)
-        ins = cp.get("insertions", 0)
-        dele = cp.get("deletions", 0)
-        if files:
-            stat = f"  ({files} file{'s' if files != 1 else ''}, +{ins}/-{dele})"
-        else:
-            stat = ""
-
-        # Label per-project entries when showing the cross-project view
-        # (workdir key only present on list_all_checkpoints results).
-        workdir = cp.get("workdir", "")
-        if workdir and directory == "all directories":
-            workdir_short = Path(workdir).name or workdir
-            lines.append(
-                f"  {i}. {cp['short_hash']}  {ts}  [{workdir_short}]  {cp['reason']}{stat}"
-            )
-        else:
-            lines.append(f"  {i}. {cp['short_hash']}  {ts}  {cp['reason']}{stat}")
-
-    lines.append("\n  /rollback <N>             restore to checkpoint N")
-    lines.append("  /rollback diff <N>        preview changes since checkpoint N")
-    lines.append("  /rollback <N> <file>      restore a single file from checkpoint N")
-    return "\n".join(lines)

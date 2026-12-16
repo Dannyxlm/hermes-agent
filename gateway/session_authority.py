@@ -16,6 +16,7 @@ import threading
 from types import SimpleNamespace
 import uuid
 
+from gateway.session_authorities import check_resume, resume_stamp
 from gateway.session_contract import (
     CANONICAL_GATEWAY_PROTOCOL, SUBSCRIPTION_REQUIRED, AdmissionReceipt, PendingAdmission, SessionActor, SessionHandle,
     SessionRef, Submission, SubscriptionSnapshot,
@@ -137,6 +138,14 @@ class LiveSession:
     # Request ids of the queued input a person's Stop held (``session_queue_hold``): the drain claims
     # no head among them until that person resumes the queue or sends new input.
     held_requests: set = field(default_factory=set)
+
+    def may_be_cron_inbox(self, runner):
+        from gateway.config import Platform
+        from gateway.session_policy import policy_for_source
+        if self.source is None or self.source.platform != Platform.LOCAL:
+            return False
+        policy = policy_for_source(runner, self.source)
+        return policy is None or policy.source == 'cron'
 
     def __post_init__(self):
         self.controls = PendingControls(self.event_stream)
@@ -407,6 +416,20 @@ class SessionAuthority:
                 raise AuthorityRefusal('not_found') from None
             raise
 
+    async def _prepare_attach(self, ref, history):
+        """Validate a local receipt off-loop. Only the owner loop publishes routes."""
+        from gateway.config import Platform
+        from gateway.session_local_recovery import prepare_local_session, publish_local_session
+        live = self.sessions[ref.session_id]
+        if getattr(live.source, 'platform', None) != Platform.LOCAL:
+            return await asyncio.to_thread(self.physical_target, ref) if history else None
+        stamp = resume_stamp(self, ref)
+        prepared = await asyncio.to_thread(self.unless_deleted, ref, partial(
+            prepare_local_session, self, ref.session_id, catch_up=False))
+        check_resume(self, ref, stamp)
+        publish_local_session(self, ref.session_id, prepared)
+        return prepared[3].session_id
+
     async def attach(self, actor, ref, *, history=True, replay_from=None):
         """Join *ref*'s event stream and snapshot it. ``history=False``: the snapshot carries no transcript
         (``history == ()``), only the physical ``transcript_target``, so the display-row lineage read is
@@ -414,12 +437,19 @@ class SessionAuthority:
         *replay_from*: ``(epoch, sequence)`` this connection's reconnect replay answered (SessionEvents.catch_up)."""
         self.authorize(actor, ref, 'session:read')
         from gateway.session_events import Overtaken
-        from gateway.session_local_recovery import prepare_history, transcript_target
         from gateway.session_onboarding import keep_from_discard
-        # The lineage read stays off the loop; resolving the target restores a local route (on the loop).
-        prepared = await prepare_history(self, ref) if history else None
-        if not history:
-            self.unless_deleted(ref, lambda: transcript_target(self, ref))
+        from gateway.session_local_recovery import prepare_history
+        stamp = resume_stamp(self, ref)
+        target = await self._prepare_attach(ref, history)
+        check_resume(self, ref, stamp)
+        prepared = None
+        if history:
+            # A physical transcript has no route to restore. Give prepare_history
+            # the already resolved target so it cannot re-enter SQLite here.
+            transcript = SimpleNamespace(persistence=self.persistence, physical_target=lambda _: target,
+                                         sessions={ref.session_id: SimpleNamespace(source=None)})
+            prepared = await prepare_history(transcript, ref)
+            check_resume(self, ref, stamp)
         # Storage is read in a worker with no lock; the loop then joins under the stream lock, which no
         # holder keeps across storage I/O (``persistence.core.io_guard``), if no durable frame landed
         # during the read (``SessionEvents.read_then_lock``: what the snapshot shows and the frames the
@@ -429,24 +459,46 @@ class SessionAuthority:
             self.authorize(actor, ref, 'session:read')
             live = self.sessions[ref.session_id]
             fence = live.event_stream.durable_watermark()
+            stamp = resume_stamp(self, ref)
             facts = await asyncio.to_thread(self._read_attach, ref, live, history, prepared)
+            check_resume(self, ref, stamp)
             # The last await before the join: the take-back of a chat a fresh launch was about to delete
             # never yields, so the viewer joins in the same loop step. A wait for a delete in flight
             # leaves the read stale: read again.
-            if await keep_from_discard(self, ref.session_id) or self.sessions.get(ref.session_id) is not live:
+            discarded = await keep_from_discard(self, ref.session_id)
+            check_resume(self, ref, stamp)
+            if discarded:
                 continue
             self.authorize(actor, ref, 'session:read')  # re-check serving/permissions after awaits (in-memory)
             with live.event_stream.lock:
                 if live.event_stream.durable_watermark() == fence:
+                    attached = actor in live.subscribers.values()
                     snapshot = self._join_viewer(actor, ref, live, replay_from, *facts)
                     break
         else:
             raise AuthorityRefusal('storage_unavailable') from Overtaken()
         from gateway.session_viewer_close import cancel_persisted_close
-        await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
         from gateway.session_deferred_pick import reask_on_attach
-        await reask_on_attach(self, ref, live)
+        try:
+            await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)
+            check_resume(self, ref, stamp)
+            await reask_on_attach(self, ref, live)
+            check_resume(self, ref, stamp)
+        except BaseException:
+            if not attached:
+                self.undo_join(actor, live, snapshot.subscription_id)
+            raise
         return snapshot
+
+    def undo_join(self, actor, live, subscription_id):
+        """Roll back an unpublished join on the original stream, even after remount or retirement."""
+        with live.event_stream.lock:
+            if live.subscribers.get(subscription_id) != actor:
+                return
+            del live.subscribers[subscription_id]
+            transport = self.events.get(actor.transport_id)
+            if transport is not None:
+                live.event_stream.fanout.detach(transport)
 
     def _read_attach(self, ref, live, history, prepared):
         """Worker: ``(handle, pending, history, transcript_target)`` of *ref* for ``attach``: storage
@@ -974,11 +1026,9 @@ class SessionAuthority:
             rpc_submit_mark("authority_lock", waiting)
             # Deletion can retire this session while the caller waits on its writer.
             self.authorize(actor, request.ref, 'session:submit')
-            from gateway.session_ingress_media import capture_lease
-            with capture_lease():  # captured bytes are held from capture until commit or refusal
-                return await self._submit(actor, request, queue_only=queue_while_restarting is True,
-                                          _kanban_card=_kanban_card, replaces=replaces, supersedes=supersedes,
-                                          api_target=api_target, hosted=hosted, resumes_hold=resumes_hold)
+            return await self._submit(actor, request, queue_only=queue_while_restarting is True,
+                                      _kanban_card=_kanban_card, replaces=replaces, supersedes=supersedes,
+                                      api_target=api_target, hosted=hosted, resumes_hold=resumes_hold)
 
     async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
                       api_target=None, hosted=None, resumes_hold=False):
@@ -989,21 +1039,20 @@ class SessionAuthority:
                 'client'}
                 or not isinstance(request.payload['text'], str)):
             raise AuthorityRefusal('invalid_params')
-        from gateway.session_ingress_media import admit_attachments
+        from gateway.session_ingress_media import admit_attachments, capture_lease
         from gateway.session_finite import admit_finite
         from gateway.session_surface import admit_surface
         from gateway.thread_wake import admit_display
         from gateway.session_cli_turn import admit_cli_turn
         finite = admit_finite(request.payload)
         store = authority_persistence(self)
-        def admitted():
+        def existing():
             # The exact durable identity (authenticated principal + target + request id); the
             # attachment fields it yields still pass the full payload-digest comparison below.
             return admission_row(store.admissions.find(principal_id=actor.subject, session_id=request.ref.session_id,
                                                        request_id=request.request_id))
         payload = {'text': request.payload['text'], **finite, **admit_surface(request.payload),
-                   **admit_display(self, actor, request), **admit_cli_turn(request.payload),
-                   **admit_attachments(request.payload.get('attachments'), admitted=admitted)}
+                   **admit_display(self, actor, request), **admit_cli_turn(request.payload)}
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         source = self.sessions[request.ref.session_id].source
@@ -1017,6 +1066,13 @@ class SessionAuthority:
                 'profile_id': self.profile_id, 'session_id': request.ref.session_id,
                 'principal_id': actor.subject}
         def admit():
+            # The shielded ordered worker owns capture through commit, even if
+            # the socket leaves before the first byte is copied.
+            with capture_lease():
+                payload.update(admit_attachments(request.payload.get('attachments'), admitted=existing))
+                return commit()
+
+        def commit():
             try:
                 row, created = store.admissions.admit(
                     epoch=self.epoch, principal_id=actor.subject, session_id=request.ref.session_id,

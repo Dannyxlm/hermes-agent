@@ -27,6 +27,12 @@
 import { atom } from 'nanostores'
 
 import type { HermesConnection } from '@/global'
+import {
+  currentAuthCacheEpoch,
+  ensureAuthCacheAccess,
+  reconcileAuthCacheLifecycleOnBoot,
+  registerAuthBoundCacheWiper
+} from '@/lib/auth-cache-lifecycle'
 import { sshTargetKey } from '@/lib/connection-scoped'
 import { readKey, writeKey } from '@/lib/storage'
 import { $sessionListProfileScope, ALL_PROFILES, normalizeProfileKey } from '@/store/profile'
@@ -429,6 +435,10 @@ function removeFromIndex(key: string): void {
 /** Read a scope's cached rows. Null means absent, unreadable, or corrupt; an
  *  empty array means a stored page had no usable rows. Both paint nothing. */
 export function readSidebarSnapshot(scopeKey: string): null | SessionInfo[] {
+  if (!ensureAuthCacheAccess()) {
+    return null
+  }
+
   const rows = decodeSidebarSnapshot(readKey(scopeKey))
 
   return rows
@@ -438,6 +448,10 @@ export function readSidebarSnapshot(scopeKey: string): null | SessionInfo[] {
  *  "this scope has no sessions" and REMOVES the cached page, so a deleted or
  *  archived-to-nothing sidebar cannot resurrect from localStorage. */
 export function saveSidebarSnapshot(scopeKey: string, rows: readonly SessionInfo[]): void {
+  if (!ensureAuthCacheAccess()) {
+    return
+  }
+
   const bounded = boundedRows(rows)
 
   if (bounded.length === 0) {
@@ -638,10 +652,16 @@ function scheduleSnapshotPersist(): void {
     return
   }
 
+  const scheduledEpoch = currentAuthCacheEpoch()
+
   clearTimeout(persistTimer)
 
   persistTimer = window.setTimeout(() => {
     persistTimer = undefined
+
+    if (!ensureAuthCacheAccess(scheduledEpoch)) {
+      return
+    }
 
     const rows = $sessions.get()
 
@@ -667,6 +687,7 @@ export function installSidebarSnapshotBoot(): void {
   }
 
   bootInstalled = true
+  reconcileAuthCacheLifecycleOnBoot()
 
   // Only a resolved descriptor names a machine. Local cold boot publishes one
   // within the same frame as the first paint; hydrating before that would paint
@@ -716,3 +737,9 @@ export function _resetSidebarSnapshotForTests(): void {
   connectionObserved = false
   $sidebarSnapshotRefreshing.set(false)
 }
+
+registerAuthBoundCacheWiper({
+  id: 'sidebar-snapshot',
+  wipeMemory: resetSidebarSnapshotLiveState,
+  wipeStorage: clearAllSidebarSnapshots
+})

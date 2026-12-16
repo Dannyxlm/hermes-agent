@@ -25,6 +25,10 @@ __all__ = [
     "IMPORT_MAX_TOTAL_MESSAGES",
     "ORPHAN_REAP_END_REASON",
     "PRUNE_FILTER_NAMES",
+    "SESSIONS_LIST_REVISION_KEY",
+    "SESSIONS_LIST_REVISION_TRIGGERS",
+    "SESSIONS_STRUCTURE_REVISION_KEY",
+    "SESSIONS_STRUCTURE_REVISION_TRIGGERS",
     "SESSION_PROJECTION_FIELDS",
     "ExportedMessage",
     "ForeignImportResult",
@@ -39,6 +43,8 @@ __all__ = [
     "SessionExportRow",
     "SessionLineageExport",
     "SessionMaintenance",
+    "StateMetaPruneCursor",
+    "StateMetaPruneProgress",
     "TreeServeFacts",
 ]
 
@@ -86,6 +92,20 @@ SESSION_PROJECTION_FIELDS: tuple[str, ...] = (
     "id", "source", "session_key", "display_name", "model", "parent_session_id", "started_at", "ended_at", "end_reason", "message_count",
     "tool_call_count", "cwd", "git_branch", "git_repo_root", "title", "title_source", "profile_name", "archived", "pinned", "hidden",
     "last_read_at", "handoff_state", "project_id",
+)
+
+#: ``state_meta`` keys and trigger names tracking session list and structural placement revisions.
+SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"
+SESSIONS_LIST_REVISION_TRIGGERS: tuple[str, ...] = (
+    "sessions_list_revision_insert",
+    "sessions_list_revision_delete",
+    "sessions_list_revision_update",
+)
+SESSIONS_STRUCTURE_REVISION_KEY = "sessions_structure_revision"
+SESSIONS_STRUCTURE_REVISION_TRIGGERS: tuple[str, ...] = (
+    "sessions_structure_revision_insert",
+    "sessions_structure_revision_delete",
+    "sessions_structure_revision_update",
 )
 
 #: One exported transcript row: the stored row ``MessageRepository.read_transcript`` serves; ``as_wire_row()`` is its exported wire dict.
@@ -310,6 +330,28 @@ class ImportResult:
 
 
 @dataclass(frozen=True, slots=True)
+class StateMetaPruneCursor:
+    """Resumable phase-specific keyset cursor for ``prune_expired_state_meta_batch``."""
+
+    phase: str = "results"
+    after_key: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class StateMetaPruneProgress:
+    """Structured progress of one bounded ``prune_expired_state_meta_batch`` pass."""
+
+    completed: bool
+    processed: int
+    remaining: int
+    admission_results_deleted: int = 0
+    admission_results_stamped: int = 0
+    local_policies_deleted: int = 0
+    bytes_examined: int = 0
+    next_cursor: Optional[StateMetaPruneCursor] = None
+
+
+@dataclass(frozen=True, slots=True)
 class TreeServeFacts:
     """What the store says about a retained worktree (hermes_cli/worktree_ops.py:810-835): ``served`` when a session inside it is open or holds an active loop, heartbeat or goal; otherwise the local chat ids of its sessions, for the caller's cron check."""
 
@@ -323,6 +365,21 @@ class SessionMaintenance(Protocol):
 
     def prune_expired_state_meta(self, *, now: float) -> dict[str, int]:
         """Prune orphaned/expired metadata and stamp the same transaction with the last successful run."""
+        ...
+
+    def prune_expired_state_meta_batch(
+        self,
+        *,
+        now: float,
+        cursor: Optional[StateMetaPruneCursor] = None,
+        batch_size: int = 200,
+        max_wall_ms: float = 150.0,
+        max_bytes: int = 8 * 1024 * 1024,
+    ) -> StateMetaPruneProgress:
+        """Run one bounded, resumable keyset-batched pass of ``state_meta`` TTL pruning.
+
+        Stamps ``last_state_meta_ttl_prune`` only when ``completed`` is True (all phases caught up).
+        """
         ...
 
     def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *, criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False, media_root: str) -> PruneResult:

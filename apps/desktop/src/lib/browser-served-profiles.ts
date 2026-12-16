@@ -3,9 +3,6 @@ import { browserLaunchProfileOrDefault } from '@/lib/platform'
 import { shellCopy } from '@/lib/shell-copy'
 import { isSignedOutStatus } from '@/lib/signed-out-status'
 
-// The multiplexer applies a park, unpark or standalone change on its 30 s profile rescan, and none
-// of those changes the installed list, so a known served set is re-read on that cadence.
-const SERVED_SET_TTL_MS = 30_000
 // An inventory read waits at most this long for the set, then answers with the set it already has.
 // A pick's refresh of the set is capped at the same 5 s, well under the store's 20 s budget for a
 // dial's URL, so a profile that stays unserved is still refused and parked rather than timed out.
@@ -50,7 +47,9 @@ export function createServedProfiles(
   let served: null | Set<string> = null
   // The installed list the last read went with. A reconnect clears it so the next read re-reads.
   let readFor: null | string = null
-  let readAt = 0
+  // A park/unpark can change serving without changing installation. Check
+  // on the next inventory demand after the multiplexer rescan, never on a timer.
+  let validUntil = 0
   let pending: null | Promise<void> = null
 
   const read = async () => {
@@ -85,6 +84,7 @@ export function createServedProfiles(
         ? new Set([...shared.map(name => profileKey(String(name))), profileKey(own)])
         : null
     } catch {
+      readFor = null
       // A failed read keeps the last answer: a status blip must not change which profiles are reachable.
     }
   }
@@ -93,7 +93,7 @@ export function createServedProfiles(
     invalidate: () => {
       readFor = null
     },
-    /** Re-read the set when the installed list changed since the last read, or the read is stale. */
+    /** Re-read the set when the installed list changed or the gateway invalidated its routes. */
     refresh: async (installed: string[]): Promise<void> => {
       const key = installed.map(profileKey).sort().join('\n')
 
@@ -103,13 +103,13 @@ export function createServedProfiles(
         await pending
       }
 
-      if (key === readFor && Date.now() - readAt < SERVED_SET_TTL_MS) {
+      if (key === readFor && Date.now() < validUntil) {
         return
       }
 
       readFor = key
       pending = read().finally(() => {
-        readAt = Date.now()
+        validUntil = Date.now() + 30_000
         pending = null
       })
 

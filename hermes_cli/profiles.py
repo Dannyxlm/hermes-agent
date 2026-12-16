@@ -578,6 +578,7 @@ def create_wrapper_script(name: str, target: Optional[str] = None) -> Optional[P
             hermes_exe = shutil.which("hermes") or "hermes"
             wrapper_path.write_text(f'#!/bin/sh\nexec {shlex.quote(hermes_exe)} -p {profile} "$@"\n', encoding="utf-8")
             wrapper_path.chmod(wrapper_path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+        invalidate_alias_map_cache()
         return wrapper_path
     except OSError as e:
         print(f"⚠ Could not create wrapper at {wrapper_path}: {e}")
@@ -598,61 +599,60 @@ def remove_wrapper_script(name: str) -> bool:
         return False
     with contextlib.suppress(Exception):
         wrapper_path.unlink()
+        invalidate_alias_map_cache()
         return True
     return False
 
 
 def find_alias_for_profile(profile_name: str) -> Optional[str]:
-    """Alias name of the wrapper activating *profile_name*, or None. For listing ALL profiles
-    prefer :func:`build_alias_map`: per-profile calls re-read every wrapper N times (O(N*M)),
-    which on a ``~/.local/bin`` full of large binaries meant multi-second ``list_profiles``."""
+    """Alias name of the wrapper activating *profile_name*, or None (prefer :func:`build_alias_map`)."""
     return build_alias_map().get(normalize_profile_name(profile_name))
 
 
-# Cap on how much of a wrapper file is read when reverse-looking-up its profile. Real
-# wrappers are a few hundred bytes with the ``hermes -p X`` needle near the top; the wrapper
-# dir commonly also holds large binaries (ffmpeg, node, …) whose whole-file reads, N times,
-# dominated ``list_profiles`` (~4.5s).
-_WRAPPER_READ_LIMIT = 8192
+_WRAPPER_READ_LIMIT, _ALIAS_MAP_TTL_S = 8192, 15.0
+_ALIAS_MAP_LOCK = threading.Lock()
+_ALIAS_MAP_CACHE: tuple[str, int, float, dict[str, str]] | None = None
+
+
+def invalidate_alias_map_cache() -> None:
+    global _ALIAS_MAP_CACHE
+    with _ALIAS_MAP_LOCK:
+        _ALIAS_MAP_CACHE = None
 
 
 def build_alias_map() -> dict[str, str]:
-    """Single-pass reverse map ``{canonical_profile -> alias_name}``.
-
-    Scans the wrapper dir ONCE, reading only a head slice of each candidate and skipping
-    binaries. A custom alias (file name != profile) wins over the profile-named wrapper;
-    deterministic via sorted iteration."""
+    """Single-pass reverse map ``{canonical_profile -> alias_name}`` with TTL + mtime_ns guard."""
+    global _ALIAS_MAP_CACHE
     wrapper_dir = _get_wrapper_dir()
-    result: dict[str, str] = {}
     if not wrapper_dir.is_dir():
-        return result
-    is_windows = sys.platform == "win32"
-    prefix = "hermes -p "
+        return {}
+    try:
+        dir_key, dir_mtime_ns = str(wrapper_dir.resolve()), wrapper_dir.stat().st_mtime_ns
+    except OSError:
+        dir_key, dir_mtime_ns = str(wrapper_dir), -1
+    with _ALIAS_MAP_LOCK:
+        c = _ALIAS_MAP_CACHE
+        if c is not None and dir_mtime_ns >= 0 and c[0] == dir_key and c[1] == dir_mtime_ns and time.monotonic() < c[2]:
+            return dict(c[3])
+    result: dict[str, str] = {}
+    is_windows, prefix = sys.platform == "win32", "hermes -p "
     for entry in sorted(wrapper_dir.iterdir()):
-        if not entry.is_file():
-            continue
-        # Our wrappers are named after the alias; Windows ones carry .bat (none before #34796).
-        if entry.suffix and not (is_windows and entry.suffix == ".bat"):
+        if not entry.is_file() or (entry.suffix and not (is_windows and entry.suffix == ".bat")):
             continue
         try:
             with open(entry, "r", encoding="utf-8-sig", errors="strict") as f:
                 content = f.read(_WRAPPER_READ_LIMIT)
         except (OSError, UnicodeDecodeError):
-            continue  # UnicodeDecodeError = a binary on PATH, not a wrapper
+            continue
         idx = content.find(prefix)
-        if idx == -1:
+        rest = content[idx + len(prefix):].strip() if idx != -1 else ""
+        if not rest:
             continue
-        rest = content[idx + len(prefix):]
-        # Profile id is the first whitespace-delimited token after the flag.
-        canon = rest.split(None, 1)[0].strip() if rest.strip() else ""
-        if not canon:
-            continue
-        canon = normalize_profile_name(canon)
-        alias = entry.stem if is_windows else entry.name
-        if alias == canon:
-            result.setdefault(canon, alias)  # never overwrite a custom alias already found
-        else:
-            result[canon] = alias
+        canon, alias = normalize_profile_name(rest.split(None, 1)[0]), (entry.stem if is_windows else entry.name)
+        result.setdefault(canon, alias) if alias == canon else result.__setitem__(canon, alias)
+    if dir_mtime_ns >= 0 and _ALIAS_MAP_TTL_S > 0:
+        with _ALIAS_MAP_LOCK:
+            _ALIAS_MAP_CACHE = (dir_key, dir_mtime_ns, time.monotonic() + _ALIAS_MAP_TTL_S, dict(result))
     return result
 
 

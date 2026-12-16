@@ -32,6 +32,7 @@ import {
 import { markReasoningEffortPending } from '@/lib/chat-runtime'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
+import { persistTranscriptTailWithIdb } from '@/lib/swr-idb'
 import { latestSessionTodoSnapshot } from '@/lib/todos'
 import { setSessionYolo } from '@/lib/yolo-session'
 import { $clarifyRequests, clearClarifyRequest } from '@/store/clarify'
@@ -113,7 +114,8 @@ import { broadcastSessionsChanged } from '@/store/session-sync'
 import { forgetSessionUnread } from '@/store/session-unread'
 import { $archivedSessions } from '@/store/sidebar-archive'
 import { restoreSessionTodosFromSnapshot } from '@/store/todos'
-import { dropTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
+import { paintHoverOrIdbTranscriptPreview } from '@/store/transcript-hover-prefetch'
+import { dropTranscriptTail } from '@/store/transcript-tail-cache'
 import { isWatchWindow } from '@/store/windows'
 import type { SessionCreateResponse, SessionMessagesResponse, SessionResumeResult, UsageStats } from '@/types/hermes'
 
@@ -914,6 +916,11 @@ export function useSessionActions({
         activeSessionIdRef, busyRef, capturedOwner, isCurrentResume, options, resumedSameSelectedSession,
         runtimeIdByStoredSessionIdRef, sessionStateByRuntimeIdRef, storedSessionId
       })
+      const earlyPreview = paintHoverOrIdbTranscriptPreview({
+        getMessages: () => $messages.get(), isCurrent: isCurrentResume, resumedSameSelectedSession,
+        scope: transcriptRestScope(ownerRoute, cachedSessionRow(storedSessionId, ownerRoute), ambientConnectionId),
+        setMessages, storedSessionId
+      })
 
       const storedForProfile = await resolveStoredSession(storedSessionId, ownerRoute)
       const sessionProfile = storedForProfile?.profile
@@ -1477,7 +1484,7 @@ export function useSessionActions({
               // Cache backend transcript truth only. The pending/running bit and
               // any synthetic clarify row are a live resume projection and must
               // not survive after the server-side request expires.
-              saveTranscriptTail(
+              persistTranscriptTailWithIdb(
                 storedSessionId,
                 stripPendingClarifyProjectionForCache(
                   activatedMessages,
@@ -1521,30 +1528,10 @@ export function useSessionActions({
       setActiveSessionId(null)
       activeSessionIdRef.current = null
 
-      // A warm-cache hit at entry skipped the cold-path transcript clear, but the
-      // warm path can still bail down to here — an empty-transcript drop, or the
-      // cache getting purged during the profile-swap await — so the PREVIOUS
-      // session's transcript would leak into this cold resume ("switching
-      // sessions shows the same messages"). Clear it so the loader/prefetch
-      // paints fresh; guarded so the normal cold path (already cleared) no-ops.
-      if (!resumedSameSelectedSession && $messages.get().length > 0 && $messages.get() !== provisional.messages) {
-        setMessages([])
-      }
-
-      // Retry after a warm runtime was discarded, without clearing a cold
-      // tail that already painted before metadata/dial. This remains display-
-      // only: REST replaces it rather than grafting onto stale cached history.
-      provisional.paint(sessionRestScope)
-      let cachedTailPaint = provisional.messages
-
-      // The reconciler's notion of "what was already on screen": a durable
-      // cached paint is provisional, not history — report empty so the
-      // authoritative transcript replaces it wholesale.
-      const viewMessagesForReconcile = (): ChatMessage[] => {
-        const current = $messages.get()
-
-        return cachedTailPaint !== null && current === cachedTailPaint ? [] : current
-      }
+      const { clearCachedTailPaint, getCachedTailPaint, viewMessagesForReconcile } = earlyPreview.prepareColdTail(
+        provisional,
+        sessionRestScope
+      )
 
       // A history load is not a live turn. Do not mark the incoming session
       // busy — running ≠ loading, and a leftover true locked the composer.
@@ -1659,7 +1646,7 @@ export function useSessionActions({
           prefetchedResult && (canSave || isCurrentResume()) ? provisional.rowsFor(prefetchedResult) : undefined
 
         if (canSave && pageRows) {
-          saveTranscriptTail(storedSessionId, pageRows, sessionRestScope)
+          persistTranscriptTailWithIdb(storedSessionId, pageRows, sessionRestScope)
         }
 
         // Paint the persisted transcript as soon as REST returns instead of
@@ -1690,8 +1677,8 @@ export function useSessionActions({
 
           // The early REST rows have now passed the normal foreground path. A failed
           // resume can leave them readable, just like an ordinary post-dial read.
-          if (pageRows === cachedTailPaint) {
-            cachedTailPaint = null
+          if (pageRows === getCachedTailPaint()) {
+            clearCachedTailPaint()
           }
 
           // The overlap reads await; skip painting if this resume went stale.
@@ -1854,7 +1841,7 @@ export function useSessionActions({
           // latched attempt painted no history from any source, so the
           // display-only cache must not survive to mask the retry (or the next
           // wake) as a transcript that loaded.
-          if (cachedTailPaint !== null && $messages.get() === cachedTailPaint) {
+          if (getCachedTailPaint() !== null && $messages.get() === getCachedTailPaint()) {
             setMessages([])
             dropTranscriptTail(storedSessionId, sessionRestScope)
           }
@@ -1968,7 +1955,7 @@ export function useSessionActions({
 
         // Refresh the durable tail cache with backend transcript truth only;
         // the live pending clarify projection expires with the server request.
-        saveTranscriptTail(
+        persistTranscriptTailWithIdb(
           storedSessionId,
           stripPendingClarifyProjectionForCache(
             messagesForView,

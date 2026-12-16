@@ -5,7 +5,13 @@ import re
 import sqlite3
 from typing import Sequence
 
-from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
+from persistence.housekeeping.maintenance import (
+    SESSION_PROJECTION_FIELDS,
+    SESSIONS_LIST_REVISION_KEY,
+    SESSIONS_LIST_REVISION_TRIGGERS,
+    SESSIONS_STRUCTURE_REVISION_KEY,
+    SESSIONS_STRUCTURE_REVISION_TRIGGERS,
+)
 from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID
 
 # Pre-split logger identity so log filtering/capture is unchanged.
@@ -614,16 +620,13 @@ def create_state_meta_value_indexes(cursor: sqlite3.Cursor) -> None:
     for sql in (LOCAL_LINEAGE_INDEX_SQL, LOCAL_POLICY_TARGET_INDEX_SQL, LOCAL_RECEIPT_TARGET_INDEX_SQL):
         cursor.execute(sql)
 
-SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"
-SESSIONS_LIST_REVISION_TRIGGERS = (
-    "sessions_list_revision_insert", "sessions_list_revision_delete", "sessions_list_revision_update",
-)
 _LIST_REVISION_BUMP = (
     f"    INSERT INTO state_meta(key, value) VALUES ('{SESSIONS_LIST_REVISION_KEY}', 1)\n"
     "    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;\n"
 )
-_LIST_REVISION_FIELDS = ", ".join(SESSION_PROJECTION_FIELDS)
-_LIST_REVISION_CHANGES = "\n  OR ".join(f"old.{field} IS NOT new.{field}" for field in SESSION_PROJECTION_FIELDS)
+_LIST_REVISION_COLUMNS = (*SESSION_PROJECTION_FIELDS, "last_activity_at")
+_LIST_REVISION_FIELDS = ", ".join(_LIST_REVISION_COLUMNS)
+_LIST_REVISION_CHANGES = "\n  OR ".join(f"old.{field} IS NOT new.{field}" for field in _LIST_REVISION_COLUMNS)
 SESSIONS_LIST_REVISION_SQL = f"""
 DROP TRIGGER IF EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[0]};
 CREATE TRIGGER IF NOT EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[0]}
@@ -641,6 +644,38 @@ AFTER UPDATE OF {_LIST_REVISION_FIELDS} ON sessions
 WHEN {_LIST_REVISION_CHANGES}
 BEGIN
 {_LIST_REVISION_BUMP}END;
+"""
+
+_STRUCTURE_REVISION_BUMP = (
+    f"    INSERT INTO state_meta(key, value) VALUES ('{SESSIONS_STRUCTURE_REVISION_KEY}', 1)\n"
+    "    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;\n"
+)
+_STRUCTURE_PLACEMENT_COLUMNS = (
+    "archived", "cwd", "end_reason", "git_branch", "git_repo_root",
+    "hidden", "parent_session_id", "pinned", "profile_name", "project_id", "source",
+)
+_STRUCTURE_UPDATE_FIELDS = ", ".join((*_STRUCTURE_PLACEMENT_COLUMNS, "message_count"))
+_STRUCTURE_UPDATE_CHANGES = "\n  OR ".join(
+    [*(f"old.{field} IS NOT new.{field}" for field in _STRUCTURE_PLACEMENT_COLUMNS),
+     "(COALESCE(old.message_count, 0) > 0) IS NOT (COALESCE(new.message_count, 0) > 0)"]
+)
+SESSIONS_STRUCTURE_REVISION_SQL = f"""
+DROP TRIGGER IF EXISTS {SESSIONS_STRUCTURE_REVISION_TRIGGERS[0]};
+CREATE TRIGGER IF NOT EXISTS {SESSIONS_STRUCTURE_REVISION_TRIGGERS[0]}
+AFTER INSERT ON sessions
+BEGIN
+{_STRUCTURE_REVISION_BUMP}END;
+DROP TRIGGER IF EXISTS {SESSIONS_STRUCTURE_REVISION_TRIGGERS[1]};
+CREATE TRIGGER IF NOT EXISTS {SESSIONS_STRUCTURE_REVISION_TRIGGERS[1]}
+AFTER DELETE ON sessions
+BEGIN
+{_STRUCTURE_REVISION_BUMP}END;
+DROP TRIGGER IF EXISTS {SESSIONS_STRUCTURE_REVISION_TRIGGERS[2]};
+CREATE TRIGGER IF NOT EXISTS {SESSIONS_STRUCTURE_REVISION_TRIGGERS[2]}
+AFTER UPDATE OF {_STRUCTURE_UPDATE_FIELDS} ON sessions
+WHEN {_STRUCTURE_UPDATE_CHANGES}
+BEGIN
+{_STRUCTURE_REVISION_BUMP}END;
 """
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
@@ -792,6 +827,20 @@ CREATE INDEX IF NOT EXISTS idx_sessions_tool_names
 -- a small candidate set before compression-chain and preview hydration.
 CREATE INDEX IF NOT EXISTS idx_sessions_effective_activity
     ON sessions(COALESCE(last_activity_at, started_at) DESC, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_listing_pinned
+    ON sessions(pinned, started_at DESC) WHERE pinned = 1;
+CREATE INDEX IF NOT EXISTS idx_work_launches_thread_child
+    ON work_launches(child_profile, child_session_id)
+    WHERE launch_id GLOB 'thread:*' AND child_session_id IS NOT NULL
+      AND length(trim(launcher_session_id)) > 0;
+-- The one-message floor also admits empty compression roots with a populated tip.
+-- A message_count predicate would make this index unusable for that listing.
+CREATE INDEX IF NOT EXISTS idx_sessions_visible_msg1_source
+    ON sessions(source, started_at DESC)
+    WHERE archived = 0 AND hidden = 0;
+CREATE INDEX IF NOT EXISTS idx_sessions_delegate_from
+    ON sessions(started_at DESC)
+    WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NOT NULL;
 -- CLI/TUI listings match gateway rows stored as source='local' by created_source,
 -- before LIMIT. created_source is reconciled onto legacy DBs, so this index lives
 -- here rather than in SCHEMA_SQL. A source-only index would walk every local row
