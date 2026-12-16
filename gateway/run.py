@@ -1955,7 +1955,7 @@ os.environ["HERMES_QUIET"] = "1"  # gateway runs quiet: no debug output, cwd use
 from gateway.cwd_placeholder import CWD_PLACEHOLDERS, resolve_placeholder_terminal_cwd
 
 from gateway.config import (
-    ChannelOverride, Platform, GatewayConfig, PlatformConfig, _getenv, load_gateway_config)
+    ChannelOverride, Platform, GatewayConfig, PlatformConfig, _coerce_dict, _getenv, load_gateway_config)
 from gateway.session import (
     AsyncSessionStore, SessionStore, SessionSource, SessionContext, build_session_key,
     profile_from_session_key_namespace)
@@ -4784,6 +4784,19 @@ def _guard_corrupt_user_config() -> None:
         raise SystemExit(2) from exc
 
 
+def _gateway_event_loop_runner() -> Callable:
+    setting = _coerce_dict(_load_gateway_config().get("gateway")).get("event_loop", "asyncio")
+    if setting == "uvloop":
+        try:
+            from uvloop import run
+            return run
+        except ImportError:
+            logger.warning("gateway.event_loop is uvloop but uvloop.run is unavailable. Falling back to asyncio.")
+    elif setting != "asyncio":
+        logger.warning("Invalid gateway.event_loop. Expected asyncio or uvloop. Falling back to asyncio.")
+    return asyncio.run
+
+
 def main():
     """CLI entry point for the gateway."""
     # Before any config-dependent startup (watchdog, DB opens, provider resolution).
@@ -4815,9 +4828,7 @@ def main():
     for _step in (apply_malloc_arena_max, _register_identity, _arm_watchdog, _utf8_stdio):
         _best_effort(_step)
 
-    # pm startup contract (PATH provisioning for the store's tools), then the post-update bootstrap: the
-    # same one-pass record-gated maintenance registry the CLI dispatch path runs (hermes_cli/main.py) —
-    # this entrypoint bypasses that dispatch, so run it here too. Never raises.
+    # This entrypoint bypasses CLI dispatch, so provision PATH and run post-update maintenance here.
     try:
         from hermes_cli.venv_sync import check_runtime
         from pm.paths import install_root
@@ -4850,18 +4861,11 @@ def main():
         log_multiplex_decision(resolve_multiplex_mode(config))
 
     try:
-        # start_gateway() performs the full graceful teardown (adapters disconnected, sessions saved +
-        # flushed, SQLite closed, cron/MCP stopped, PID file + runtime lock released) before it returns OR
-        # raises SystemExit with an explicit code. Force-exit afterwards so a wedged non-daemon worker
-        # thread (e.g. a ThreadPoolExecutor tool/LLM call blocked with no timeout) cannot block interpreter
-        # finalization (Py_FinalizeEx joins all non-daemon threads, incl. concurrent.futures' _python_exit)
-        # and strand the gateway half-shut down with the supervisor unable to restart it (#53107).
-        # SystemExit is caught explicitly: start_gateway raises it on the clean-fatal-config (#51228),
-        # planned-restart, and service-restart paths, all of which complete teardown first. Routing those
-        # codes through the same os._exit backstop means EVERY exit path is wedge-proof, not just the
-        # boolean-return ones. exit_after_teardown bounds asyncio.run's own cleanup too (#165416).
+        # Bound both runners' cleanup after teardown (#165416), including SystemExit on restart or
+        # fatal config (#51228). Preserve the exit code through the hard-exit backstop (#53107).
         from gateway.run_exit_backstop import exit_after_teardown
-        success = asyncio.run(exit_after_teardown(start_gateway, config))
+        run = _gateway_event_loop_runner()
+        success = run(exit_after_teardown(start_gateway, config))
         exit_code = 0 if success else 1
     except SystemExit as e:
         # e.code may be None (→ 0), an int, or a str (→ 1, like CPython).
@@ -4870,13 +4874,9 @@ def main():
 
 
 def _exit_after_graceful_shutdown(exit_code: int) -> None:
-    """Flush stdio, release the PID file + lock, stamp the clean exit, flush opt-in metrics, hard-exit.
-    ``os._exit`` (not ``sys.exit``): SystemExit runs ``Py_FinalizeEx``, which joins every non-daemon
-    thread — exactly the hang a wedged worker causes. It bypasses ``atexit``, so the metrics flush,
-    PID/lock release, CPU profile and bounded log drain (``QueueListener`` thread) are done here explicitly.
-    The atexit ``remove_pid_file`` / ``release_gateway_runtime_lock`` (``start_gateway``) never run either:
-    ``_stop_impl`` releases both on full shutdown, but the EARLY exits (clean-fatal-config #51228,
-    startup-aborted) raise ``SystemExit`` without it, so this idempotent backstop does (#53107).
+    """Avoid interpreter finalization joining wedged non-daemon workers (#53107).
+    os._exit skips atexit, so flush and release locks explicitly, even on early exits
+    that bypass _stop_impl (#51228).
     """
     for stream in (sys.stdout, sys.stderr):
         with suppress(Exception):

@@ -2024,10 +2024,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # negative disables the timeout entirely (wait indefinitely). Bridged to
         # HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT, which wins if set explicitly.
         "platform_connect_timeout": 30,
-        # Event-loop liveness watchdog: a daemon thread probes the asyncio loop; after consecutive
-        # missed probes it dumps all-thread stacks and hard-exits with the service-restart code so
-        # systemd/launchd revives the process instead of leaving a wedged-but-alive zombie.
-        # Set to false to disable. See #69089.
+        "event_loop": "asyncio",  # Standalone gateway: "uvloop" opts in when uvloop.run is available.
+        # A watchdog thread probes the loop. Consecutive misses dump all thread stacks and force
+        # a service restart via systemd/launchd. Set to false to disable (#69089).
         "loop_watchdog": True,
         # Watchdog tuning (defaults mirror gateway/shutdown_watchdog.py): probe_interval = seconds
         # between probes; probe_timeout = seconds before an unprocessed probe counts as a miss;

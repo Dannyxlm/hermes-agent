@@ -1417,6 +1417,10 @@ agent:
 # Gateway Lifecycle
 # =============================================================================
 gateway:
+  # For python -m gateway.run, choose "asyncio" (default) or "uvloop" and restart.
+  # An invalid value or unavailable uvloop.run logs a warning and falls back to asyncio.
+  # event_loop: "asyncio"
+
   # Loopback port of the private listener the CLI, TUI and Desktop use when the
   # Webapp is off. 0 = ephemeral. Pin it for an SSH PermitOpen rule or an OS
   # sandbox that allows only known loopback ports.
