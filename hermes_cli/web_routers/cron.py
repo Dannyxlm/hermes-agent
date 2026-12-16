@@ -20,6 +20,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
+from hermes_cli.read_plane_mode import is_read_plane_only
 from hermes_cli.web_deps import late
 from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.web_server_cron import (
@@ -523,6 +524,10 @@ def cron_run_scheduler_owned(session: dict[str, Any], profile: Optional[str] = N
     if session.get("ended_at") is not None:
         return False
     with _owner_home_scope(profile):
+        if is_read_plane_only():
+            from hermes_cli.web_server_read_plane import check_execution_ledger
+
+            check_execution_ledger(_get_hermes_home())
         return _run_owned_by(session, _live_inflight_execution(job_id))
 
 

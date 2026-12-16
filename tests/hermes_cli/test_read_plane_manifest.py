@@ -19,7 +19,6 @@ from hermes_cli.read_plane_manifest import (
 )
 from hermes_cli.web_server_read_plane import (
     READ_PLANE_ALLOWED_METHODS,
-    READ_PLANE_MESSAGES_UNSUPPORTED_QUERY_PARAMS,
     READ_PLANE_UNSERVED_STATUS,
     create_read_plane_app,
 )
@@ -91,9 +90,21 @@ def test_manifest_includes_gateway_read_write_middleware_and_read_plane_routes()
     assert "/api/pool/claim" in mw_by_path
     assert "/api/peer/" in mw_by_path
 
-    # Mounted :9121 routes: exact allowlist, strictly read-only, with delta query params annotated
+    # Mounted :9121 routes: exact allowlist, strictly read-only, with durable message cursors
     expected_rp_paths = {
         "/api/health",
+        "/api/profiles",
+        "/api/config",
+        "/api/gateway-connections",
+        "/api/ui-preferences",
+        "/api/sessions/batch",
+        "/api/sessions/{session_id}",
+        "/api/sessions/{session_id}/timeline",
+        "/api/fs/stat",
+        "/api/desktop-plugins/list",
+        "/api/desktop-plugins/read",
+        "/api/cron/jobs",
+        SNAPSHOT_PATH,
         "/api/sessions/{session_id}/messages",
         "/api/profiles/projects/tree",
         "/api/profiles/sessions/sidebar",
@@ -112,7 +123,7 @@ def test_manifest_includes_gateway_read_write_middleware_and_read_plane_routes()
         assert set(entry["methods"]) <= READ_PLANE_ALLOWED_METHODS
 
     msg_entry = rp_by_path["/api/sessions/{session_id}/messages"]
-    assert msg_entry["unsupported_query_params"] == sorted(READ_PLANE_MESSAGES_UNSUPPORTED_QUERY_PARAMS)
+    assert msg_entry["unsupported_query_params"] == []
 
     # WebSocket routes & static mounts exported for full nginx precedence parity
     ws_paths = {entry["path"] for entry in manifest["gateway_websocket_routes"]}
@@ -139,7 +150,7 @@ def test_manifest_json_export_is_deterministic_and_cli_works(tmp_path, capsys):
     assert json.loads(captured.out) == json.loads(first)
 
 
-def test_read_plane_returns_503_for_unserved_routes_and_delta_queries_while_preserving_real_404(
+def test_read_plane_returns_503_for_unserved_routes_while_preserving_real_404(
     tmp_path, monkeypatch
 ):
     root = _seed_minimal_env(tmp_path, monkeypatch)
@@ -150,23 +161,25 @@ def test_read_plane_returns_503_for_unserved_routes_and_delta_queries_while_pres
     headers = {"Host": "127.0.0.1", "X-Hermes-Session-Token": "u1a-rp-token"}
 
     with TestClient(app) as client:
-        # 1. Unsupported delta/cursor queries return 503 (never 400) for nginx failover
+        # 1. Malformed delta queries reach the shared REST validator
         for query in ("after_row_id=1", "have_cursor=cur-1", "return_cursor=true"):
             resp = client.get(f"/api/sessions/sess-u1a-1/messages?{query}", headers=headers)
-            assert resp.status_code == READ_PLANE_UNSERVED_STATUS == 503, query
+            assert resp.status_code == 400, query
 
         # 2. Non-allowlisted routes (e.g. deploy skew / rollback) return 503 (never 404 or 400)
         for unserved in (
             "/api/status",
-            "/api/sessions/batch",
-            "/api/cron/jobs",
-            SNAPSHOT_PATH,
+            "/api/sessions?changed_since=cursor",
+            "/api/sessions/search",
+            "/api/sessions/stats",
+            "/api/sessions/list-membership",
+            "/api/desktop-plugins/root",
             "/openapi.json",
             "/docs",
             "/redoc",
         ):
             resp = client.get(unserved, headers=headers)
-            assert resp.status_code == 503, f"expected 503 for unserved {unserved}, got {resp.status_code}"
+            assert resp.status_code == READ_PLANE_UNSERVED_STATUS == 503, f"expected 503 for unserved {unserved}, got {resp.status_code}"
             assert "primary gateway" in resp.json()["detail"].lower()
 
         # 3. Genuine handler-level 404 on a mounted route is preserved (not converted to 503)
