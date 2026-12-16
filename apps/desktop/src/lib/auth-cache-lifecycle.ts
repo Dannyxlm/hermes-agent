@@ -24,7 +24,8 @@ const KNOWN_AUTH_BOUND_STORAGE_PREFIXES = [
   'hermes.transcript-tail.v2:',
   'hermes.transcript-tail.v2-index',
   'hermes.transcript-tail.v1',
-  'hermes.desktop.sidebar.snapshot.v1.'
+  'hermes.desktop.sidebar.snapshot.v1.',
+  'hermes.swr.l1-shell.v1'
 ] as const
 
 export type AuthCacheWipeReason =
@@ -35,11 +36,14 @@ export type AuthCacheWipeReason =
   | 'cookie-rotated'
   | 'cross-tab-wipe'
   | 'gateway-switch'
+  | 'idb-blocked-retire'
   | 'logout'
   | 'reauth'
 
 export interface AuthCacheLifecycleState {
   accountIdentity: null | string
+  /** Monotonic IndexedDB generation retired on every wipe/onblocked timeout. */
+  idbGeneration: number
   loginGeneration: null | string
   logoutEpoch: number
 }
@@ -80,9 +84,11 @@ const wipeListeners = new Set<(event: AuthCacheWipeEvent) => void>()
 
 let broadcastChannel: BroadcastChannel | null = null
 let tabObservedLogoutEpoch = 0
+let tabObservedIdbGeneration = 1
 let tabInvalidated = false
 let wipedLoginGeneration: null | string = null
 let initializedEpochFromStorage = false
+let activeMacCacheScope: MacCacheScope | null = null
 
 function safeLocalStorage(): Storage | null {
   if (typeof window === 'undefined') {
@@ -102,6 +108,7 @@ function readStoredStateWithPresence(store: Storage | null): {
 } {
   const empty: AuthCacheLifecycleState = {
     accountIdentity: null,
+    idbGeneration: 1,
     loginGeneration: null,
     logoutEpoch: 0
   }
@@ -134,6 +141,11 @@ function readStoredStateWithPresence(store: Storage | null): {
         ? Math.floor(parsed.logoutEpoch)
         : 0
 
+    const idbGeneration =
+      typeof parsed.idbGeneration === 'number' && Number.isFinite(parsed.idbGeneration) && parsed.idbGeneration >= 1
+        ? Math.floor(parsed.idbGeneration)
+        : 1
+
     return {
       hasKey: true,
       state: {
@@ -141,6 +153,7 @@ function readStoredStateWithPresence(store: Storage | null): {
           typeof parsed.accountIdentity === 'string' && parsed.accountIdentity.trim()
             ? parsed.accountIdentity.trim()
             : null,
+        idbGeneration,
         loginGeneration:
           typeof parsed.loginGeneration === 'string' && parsed.loginGeneration.trim()
             ? parsed.loginGeneration.trim()
@@ -173,6 +186,12 @@ function ensureObservedEpochInitialized(store: Storage | null): void {
   initializedEpochFromStorage = true
   const { state } = readStoredStateWithPresence(store)
   tabObservedLogoutEpoch = state.logoutEpoch
+  tabObservedIdbGeneration = state.idbGeneration
+}
+
+/** True when running in a gated browser host requiring `__Host-hermes_cache_scope`. */
+export function isGatedBrowserHostMode(): boolean {
+  return isGatedBrowserMode()
 }
 
 function isGatedBrowserMode(): boolean {
@@ -262,6 +281,71 @@ export function macCacheScopeKey(connectionId?: null | string, credentialIdentit
   const scope = normalizeMacCacheScope(connectionId, credentialIdentity)
 
   return JSON.stringify([scope.connectionId, scope.credentialIdentity])
+}
+
+/** Set the active Mac Desktop `(connectionId, credentialIdentity)` scope for IDB SWR.
+ *  Pass `null` to clear. Changing scope between two non-null credentials wipes
+ *  auth-bound caches and retires the active IDB generation. */
+export function setMacCacheScope(scope: MacCacheScope | null): void {
+  if (!scope) {
+    activeMacCacheScope = null
+
+    return
+  }
+
+  const connectionId = String(scope.connectionId ?? '').trim()
+  const credentialIdentity = String(scope.credentialIdentity ?? '').trim()
+
+  if (!connectionId || !credentialIdentity) {
+    activeMacCacheScope = null
+
+    return
+  }
+
+  const next: MacCacheScope = { connectionId, credentialIdentity }
+
+  if (
+    activeMacCacheScope &&
+    (activeMacCacheScope.connectionId !== next.connectionId ||
+      activeMacCacheScope.credentialIdentity !== next.credentialIdentity)
+  ) {
+    activeMacCacheScope = next
+    wipeAuthBoundCaches({ rearmTab: true, reason: 'account-changed' })
+
+    return
+  }
+
+  activeMacCacheScope = next
+}
+
+/** Read the currently bound Mac Desktop `(connectionId, credentialIdentity)` scope, if any. */
+export function readMacCacheScope(): MacCacheScope | null {
+  return activeMacCacheScope ? { ...activeMacCacheScope } : null
+}
+
+/** Current monotonic IDB generation; bumped on every wipe and `onblocked` retirement. */
+export function currentIdbGeneration(): number {
+  const store = safeLocalStorage()
+  ensureObservedEpochInitialized(store)
+  const { state } = readStoredStateWithPresence(store)
+
+  return Math.max(tabObservedIdbGeneration, state.idbGeneration)
+}
+
+/** Fail-closed retirement of the current IDB generation (used when `deleteDatabase`
+ *  hits `onblocked` so no tab can ever reopen or read the blocked DB). */
+export function retireIdbGeneration(): number {
+  const store = safeLocalStorage()
+  ensureObservedEpochInitialized(store)
+  const { state: stored } = readStoredStateWithPresence(store)
+  const nextGen = Math.max(stored.idbGeneration, tabObservedIdbGeneration) + 1
+  tabObservedIdbGeneration = nextGen
+  writeStoredState(store, {
+    ...stored,
+    idbGeneration: nextGen
+  })
+
+  return nextGen
 }
 
 function sweepKnownAuthBoundLocalStorage(store: Storage | null): void {
@@ -445,10 +529,13 @@ function ensureGatedBrowserCacheAccess(store: Storage | null, stored: AuthCacheL
       hasAnyKnownAuthBoundLocalStorage(store)
     ) {
       const nextEpoch = Math.max(stored.logoutEpoch, tabObservedLogoutEpoch) + 1
+      const nextIdbGen = Math.max(stored.idbGeneration, tabObservedIdbGeneration) + 1
+      tabObservedIdbGeneration = nextIdbGen
       runRegisteredWipers({ memory: true, storage: true })
       sweepKnownAuthBoundLocalStorage(store)
       writeStoredState(store, {
         accountIdentity: null,
+        idbGeneration: nextIdbGen,
         loginGeneration: null,
         logoutEpoch: nextEpoch
       })
@@ -473,14 +560,17 @@ function ensureGatedBrowserCacheAccess(store: Storage | null, stored: AuthCacheL
     // Closed-tab next-principal boot or first login after upgrade:
     // wipe every cache before admitting the new login generation.
     const nextEpoch = Math.max(stored.logoutEpoch, tabObservedLogoutEpoch) + 1
+    const nextIdbGen = Math.max(stored.idbGeneration, tabObservedIdbGeneration) + 1
     runRegisteredWipers({ memory: true, storage: true })
     sweepKnownAuthBoundLocalStorage(store)
     writeStoredState(store, {
       accountIdentity: null,
+      idbGeneration: nextIdbGen,
       loginGeneration: cookie,
       logoutEpoch: nextEpoch
     })
     tabObservedLogoutEpoch = nextEpoch
+    tabObservedIdbGeneration = nextIdbGen
     tabInvalidated = false
     wipedLoginGeneration = null
     broadcastWipe(nextEpoch, 'cookie-rotated')
@@ -576,14 +666,17 @@ export function setAuthCacheAccountIdentity(accountIdentity: null | string): voi
 
   if (stored.accountIdentity && normalized && stored.accountIdentity !== normalized) {
     const nextEpoch = Math.max(stored.logoutEpoch, tabObservedLogoutEpoch) + 1
+    const nextIdbGen = Math.max(stored.idbGeneration, tabObservedIdbGeneration) + 1
     runRegisteredWipers({ memory: true, storage: true })
     sweepKnownAuthBoundLocalStorage(store)
     writeStoredState(store, {
       accountIdentity: normalized,
+      idbGeneration: nextIdbGen,
       loginGeneration: isGatedBrowserMode() ? readCacheScopeCookie() : stored.loginGeneration,
       logoutEpoch: nextEpoch
     })
     tabObservedLogoutEpoch = nextEpoch
+    tabObservedIdbGeneration = nextIdbGen
     tabInvalidated = false
     broadcastWipe(nextEpoch, 'account-changed')
     notifyWipeListeners({ logoutEpoch: nextEpoch, reason: 'account-changed' })
@@ -609,22 +702,27 @@ export function wipeAuthBoundCaches(options?: WipeAuthBoundCachesOptions): numbe
   ensureObservedEpochInitialized(store)
   const { state: stored } = readStoredStateWithPresence(store)
   const nextEpoch = Math.max(stored.logoutEpoch, tabObservedLogoutEpoch) + 1
+  const nextIdbGen = Math.max(stored.idbGeneration, tabObservedIdbGeneration) + 1
   const currentCookie = isGatedBrowserMode() ? readCacheScopeCookie() : null
 
   if (rearmTab) {
     writeStoredState(store, {
       accountIdentity: stored.accountIdentity,
+      idbGeneration: nextIdbGen,
       loginGeneration: currentCookie ?? stored.loginGeneration,
       logoutEpoch: nextEpoch
     })
     tabObservedLogoutEpoch = nextEpoch
+    tabObservedIdbGeneration = nextIdbGen
     tabInvalidated = false
   } else {
     writeStoredState(store, {
       accountIdentity: null,
+      idbGeneration: nextIdbGen,
       loginGeneration: null,
       logoutEpoch: nextEpoch
     })
+    tabObservedIdbGeneration = nextIdbGen
     wipedLoginGeneration = currentCookie ?? stored.loginGeneration
     tabInvalidated = true
   }
@@ -640,9 +738,11 @@ export function wipeAuthBoundCaches(options?: WipeAuthBoundCachesOptions): numbe
 /** Test-only: reset module state without touching registered wipers. */
 export function _resetAuthCacheLifecycleForTests(): void {
   tabObservedLogoutEpoch = 0
+  tabObservedIdbGeneration = 1
   tabInvalidated = false
   wipedLoginGeneration = null
   initializedEpochFromStorage = false
+  activeMacCacheScope = null
 
   if (broadcastChannel) {
     try {

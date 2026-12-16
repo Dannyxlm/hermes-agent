@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $apiRequestScope, setApiRequestConnection } from '@/api/client'
+import { $hotBootShellPainted, markHotBootShellPainted } from '@/lib/swr-idb'
 import { $sessionsLimit, resetSessionsLimit, SIDEBAR_SESSIONS_PAGE_SIZE } from '@/store/layout'
 import { $projectScope, ALL_PROJECTS } from '@/store/project-scope'
 import {
@@ -28,6 +29,12 @@ import {
 import { $stalledSessionIds } from '@/store/session-states'
 import { $starmapGraph, watchStarmapGraph } from '@/store/starmap'
 import { $retainedTodosBySession, restoreSessionTodosFromSnapshot } from '@/store/todos'
+import {
+  _getHoverPrefetchStatsForTests,
+  _setHoverPrefetchFetcherForTests,
+  clearTranscriptHoverPrefetch,
+  prefetchTranscript
+} from '@/store/transcript-hover-prefetch'
 import {
   $transcriptTailBySessionId,
   clearTranscriptTailPaging,
@@ -201,6 +208,28 @@ describe('wipeSessionListsForGatewaySwitch', () => {
     wipeSessionListsForGatewaySwitch()
 
     expect($starmapGraph.get()).toBeNull()
+  })
+
+  it('clears the hover-prefetch LRU and resets hot-boot shell painted state on gateway switch', async () => {
+    _setHoverPrefetchFetcherForTests(async id => ({
+      messages: [{ content: 'old-gateway-msg', id: 1, role: 'assistant', timestamp: 1 }],
+      session_id: id
+    }))
+
+    try {
+      await prefetchTranscript('s-hover', { connectionId: 'local', profile: 'default' }, 'hover')
+      markHotBootShellPainted(true)
+      expect(_getHoverPrefetchStatsForTests().cacheSize).toBe(1)
+      expect($hotBootShellPainted.get()).toBe(true)
+
+      wipeSessionListsForGatewaySwitch()
+
+      expect(_getHoverPrefetchStatsForTests().cacheSize).toBe(0)
+      expect($hotBootShellPainted.get()).toBe(false)
+    } finally {
+      clearTranscriptHoverPrefetch()
+      _setHoverPrefetchFetcherForTests()
+    }
   })
 })
 
