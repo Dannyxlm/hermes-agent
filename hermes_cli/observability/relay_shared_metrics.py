@@ -232,6 +232,46 @@ def _absorb_peak(into: model_.ModelSessionState, segment: model_.ModelSessionSta
         into.peak_route, into.peak_tokens, into.peak_window = segment.peak_route, segment.peak_tokens, segment.peak_window
 
 
+class _MetricsDemux:
+    """One Relay subscription per bus. Route before projecting any counters."""
+
+    def __init__(self) -> None:
+        self.targets: dict[str, SharedMetricsSubscriber] = {}
+
+    def __call__(self, event: Any) -> None:
+        metadata = getattr(event, "metadata", None)
+        if isinstance(metadata, dict):
+            key = metadata.get(relay_runtime.RUNTIME_INSTANCE_KEY)
+            target = self.targets.get(key) if isinstance(key, str) else None
+            if target is not None:
+                target(event)
+
+
+_DEMUX_LOCK = threading.Lock()
+_DEMUXES: dict[int, _MetricsDemux] = {}
+
+
+def _subscribe(bus, runtime_id: str, subscriber: SharedMetricsSubscriber) -> None:
+    with _DEMUX_LOCK:
+        demux = _DEMUXES.get(id(bus))
+        if demux is None:
+            demux = _MetricsDemux()
+            bus.register(SUBSCRIBER_NAME, demux)
+            _DEMUXES[id(bus)] = demux
+        demux.targets[runtime_id] = subscriber
+
+
+def _unsubscribe(bus, runtime_id: str, subscriber: SharedMetricsSubscriber) -> None:
+    with _DEMUX_LOCK:
+        demux = _DEMUXES.get(id(bus))
+        if demux is None or demux.targets.get(runtime_id) is not subscriber:
+            return
+        del demux.targets[runtime_id]
+        if not demux.targets:
+            del _DEMUXES[id(bus)]
+            bus.deregister(SUBSCRIBER_NAME)
+
+
 class _Runtime:
     """Own shared-metrics state layered on the Hermes core Relay host."""
 
@@ -269,7 +309,7 @@ class _Runtime:
         self.subscriber = SharedMetricsSubscriber(
             SharedMetricsStore(), get_version_info().base_version, runtime_id=self.host.runtime_id
         )
-        self.relay.subscribers.register(self._subscriber_name, self.subscriber)
+        _subscribe(self.relay.subscribers, self.host.runtime_id, self.subscriber)
         self.host.retain_managed_execution(self._subscriber_name)
         self._registered = True
         atexit.register(self.shutdown)
@@ -672,7 +712,7 @@ class _Runtime:
             reset_hermes_home_override(token)
 
     def _deregister(self) -> None:
-        self._safe(self.relay.subscribers.deregister, self._subscriber_name)
+        self._safe(_unsubscribe, self.relay.subscribers, self.host.runtime_id, self.subscriber)
         self.host.release_managed_execution(self._subscriber_name)
         self._registered = False
         # Shutdown deregisters without going through deactivate(); wake waiters and stop late waits.

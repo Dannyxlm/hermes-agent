@@ -8,6 +8,7 @@ import platform
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from agent.relay_runtime import RUNTIME_INSTANCE_KEY
@@ -108,6 +109,8 @@ class SharedMetricsSubscriber:
         # Events arrive on the Relay thread, which carries no profile binding.
         self._hermes_home = get_hermes_home()
         self._counter_buffer: dict[tuple[str, str, str, str, str, str, str], int] = {}
+        self._engagement: list[tuple[int, str | None, tuple[str, str] | None]] = []
+        self._flush_lock = threading.RLock()
         self._buffer_lock = threading.Lock()
         self._flush_timer: threading.Timer | None = None
         store.register_flush_hook(self.flush)
@@ -117,7 +120,7 @@ class SharedMetricsSubscriber:
     _BOUNDARY_METRICS = frozenset({TASK_FINISHED_METRIC, SESSION_METRIC})
 
     def _arm_flush_timer_locked(self) -> None:
-        if self._flush_timer is None and self._active and self._counter_buffer:
+        if self._flush_timer is None and self._active and (self._counter_buffer or self._engagement):
             timer = threading.Timer(self._COUNTER_FLUSH_INTERVAL_S, self._background_flush)
             timer.daemon = True
             self._flush_timer = timer
@@ -132,13 +135,23 @@ class SharedMetricsSubscriber:
             logger.debug("Background shared-metrics subscriber flush failed", exc_info=True)
 
     def flush(self, *, raise_on_error: bool = False) -> None:
-        """Flush buffered counter increments into one batched WAL store transaction."""
+        """Serialize timer, boundary, ticket and store flushes in observation order."""
+        with self._flush_lock:
+            self._flush_buffers(raise_on_error)
+
+    def _flush_buffers(self, raise_on_error: bool) -> None:
         with self._buffer_lock:
             timer = self._flush_timer
             self._flush_timer = None
             batch, self._counter_buffer = self._counter_buffer, {}
+            interactions, self._engagement = self._engagement, []
         if timer is not None:
             timer.cancel()
+        if interactions:
+            try:
+                self._flush_engagement(interactions)
+            except Exception:  # health: allow BLE001 -- an optional rollup cannot strand the counter batch
+                logger.warning("Unable to update the Hermes engagement rollup", exc_info=True)
         if not batch:
             return
         rows = [(*key, total) for key, total in batch.items()]
@@ -189,10 +202,49 @@ class SharedMetricsSubscriber:
         with self._lock:
             if not self._active:
                 return
-            try:
-                engagement.record(self.store, self._client_resource, surface=surface, route=route)
-            except Exception:
-                logger.warning("Unable to update the Hermes engagement rollup", exc_info=True)
+            with self._buffer_lock:
+                self._engagement.append((engagement._now_ms(), surface, route))
+                full = len(self._engagement) >= self._COUNTER_BUFFER_MAX_ENTRIES
+                if not full:
+                    self._arm_flush_timer_locked()
+            if full:
+                self.flush()
+
+    def _flush_engagement(self, interactions) -> None:
+        """Fold all observations in one store transaction, retaining event times
+        for the active-minute cap and checking root consent separately."""
+        from .shared_metrics_busy import day_peak
+
+        home = Path(self.store.database_path).parent.parent.parent
+        root = engagement._root_home(home)
+        owner = root == home
+        profile = engagement._profile_hash(home)
+        resource = self._client_resource
+
+        def update(state):
+            rows = []
+            peaks = {}
+
+            def peak(day):
+                if day not in peaks:
+                    peaks[day] = day_peak(home, day)
+                return peaks[day]
+
+            for stamp, surface, route in interactions:
+                state, closed = engagement.apply(
+                    state, now_ms=stamp, resource=resource, surface=surface, route=route,
+                    profile=profile if owner and surface else None, owner=owner, busy_peak=peak)
+                rows.extend(closed)
+            return state, rows
+
+        self.store.update_rollup_state(engagement.STATE_KEY, update)
+        if not owner:
+            days = {engagement._utc_day(t): t for t, surface, _ in interactions if surface}
+            if days and engagement._collects(root):
+                for stamp in days.values():
+                    engagement._root_store(root).update_rollup_state(
+                        engagement.STATE_KEY, lambda state, t=stamp: engagement.apply(
+                            state, now_ms=t, resource=resource, profile=profile, owner=True))
 
     def _persist(self, metric_name: str, dimensions: dict, amount: int) -> None:
         store, resource = self.store, self._client_resource

@@ -14,6 +14,7 @@ import os
 import secrets
 import sqlite3
 import sys
+import struct
 import threading
 import time
 from collections import OrderedDict, deque
@@ -485,7 +486,6 @@ def sqlite_data_version_token(
     fails open to ``None`` (caller treats store as uncacheable) when the file is missing, held
     off for offline recovery, or busy/unreadable.
     """
-    global _dv_generation
     try:
         resolved = Path(db_path).resolve()
     except OSError:
@@ -502,7 +502,8 @@ def sqlite_data_version_token(
         if entry is None:
             return None
         try:
-            row = entry[0].execute("PRAGMA data_version").fetchone()
+            with contextlib.closing(entry[0].execute("PRAGMA data_version")) as cursor:
+                row = cursor.fetchone()
             if not row or row[0] is None:
                 raise sqlite3.OperationalError("empty PRAGMA data_version result")
             return (entry[1], entry[2], int(row[0]))
@@ -572,6 +573,117 @@ def _acquire_dv_probe_locked(
             if key in _dv_probes:
                 _dv_probes.move_to_end(key)
     return entry
+
+
+IN_Q_OVERFLOW = 0x4000
+_IN_INVALID = 0x400 | 0x800 | 0x2000 | 0x8000  # delete/move self, unmount, ignored
+_IN_WRITES = 0x02 | 0x04 | 0x08 | 0x40 | 0x80 | 0x100 | 0x200
+_IN_EVENT = struct.Struct("=iIII")
+
+
+class DataVersionHub:
+    """Single-consumer change hints for a set of SQLite stores.
+
+    Drain on the existing watcher tick. Each reader consumes its own dirty set,
+    so a room pass cannot swallow a session change. Direct token reads always
+    use the generation-aware, tracked probe pool, even between watcher ticks.
+    """
+
+    def __init__(self) -> None:
+        self._fd = -1
+        self._parents: dict[int, Path] = {}
+        self._paths: dict[str, set[Path]] = {}
+        self._dirty: dict[str, set[Path]] = {}
+        self._next_poll = 0.0
+
+    token = staticmethod(sqlite_data_version_token)
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+        self._parents.clear()
+        self._next_poll = 0.0
+
+    def _watch(self) -> None:
+        from hermes_platform.host.facts import os_family
+        if os_family() != "linux":
+            return
+        import ctypes
+        parents = {path.parent for paths in self._paths.values() for path in paths}
+        if self._fd >= 0 and parents == set(self._parents.values()):
+            return
+        self.close()
+        if not parents:
+            return
+        try:
+            libc = ctypes.CDLL(None)
+            self._fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if self._fd < 0:
+                return
+            for parent in parents:
+                wd = libc.inotify_add_watch(self._fd, os.fsencode(parent), _IN_WRITES | 0xC00)
+                if wd >= 0:
+                    self._parents[wd] = parent
+        except (AttributeError, OSError):
+            self.close()
+
+    def _rescan(self) -> None:
+        for group, paths in self._paths.items():
+            self._dirty[group].update(paths)
+
+    def _events(self, data: bytes) -> None:
+        offset = 0
+        changed = set()
+        while offset < len(data):
+            wd, mask, _, size = _IN_EVENT.unpack_from(data, offset)
+            offset += _IN_EVENT.size
+            if mask & (IN_Q_OVERFLOW | _IN_INVALID):
+                # A lost event can itself be IN_IGNORED. Rebuild on the next tick.
+                self.close()
+                self._rescan()
+                return
+            parent = self._parents.get(wd)
+            if parent is not None:
+                name = os.fsdecode(data[offset:offset + size].rstrip(b"\0"))
+                changed.add(parent / name)
+            offset += size
+        for path in tuple(changed):
+            for suffix in ("-wal", "-journal", "-shm"):
+                if path.name.endswith(suffix) and len(path.name) > len(suffix):
+                    changed.add(path.with_name(path.name[:-len(suffix)]))
+        for group, paths in self._paths.items():
+            self._dirty[group].update(changed & paths)
+
+    def _drain(self) -> None:
+        # Bound the work even under continuous writes. A backlog is equivalent
+        # to overflow for invalidation purposes.
+        try:
+            for _ in range(8):
+                if self._fd < 0:
+                    return
+                self._events(os.read(self._fd, 65536))
+            self._rescan()
+        except BlockingIOError:
+            return
+        except (OSError, struct.error):
+            self.close()
+            self._rescan()
+
+    def poll(self, group: str, paths: set[Path]) -> set[Path]:
+        """Return stores needing observation, including all on fallback or every 15s."""
+        now = time.monotonic()
+        if paths != self._paths.get(group) or now >= self._next_poll:
+            self._paths[group] = paths.copy()
+            self._dirty[group] = set()
+            self._watch()
+            self._rescan()
+            self._next_poll = now + 15.0
+        self._drain()
+        dirty, self._dirty[group] = self._dirty[group], set()
+        watched = set(self._parents.values())
+        dirty.update(path for path in paths if path.parent not in watched)
+        return dirty
 
 
 def sqlite_state_meta_int(
