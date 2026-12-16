@@ -1,15 +1,18 @@
 import { isDefinitiveSessionMutationRejection, randomUuid } from '@hermes/shared'
 import { map } from 'nanostores'
 
+import { hermesApi } from '@/api/client'
 import {
   getSession,
   getSessionMutationSnapshot,
   isInvalidProjectError,
   isUnsupportedProjectMembershipError,
-  setSessionProjectMembershipRemote
+  setSessionProjectMembershipRemote,
+  unsupportedListing
 } from '@/api/sessions'
 import type { SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-groups'
 import type { ProjectMembershipEdit, SessionInfo } from '@/hermes'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { isMessagingSource, normalizeSessionSource } from '@/lib/session-source'
 import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
 import {
@@ -936,6 +939,45 @@ export function loadMorePortalProjectSessions(owner: AgentSidebarOwner, projectI
   return job
 }
 
+/** REST and WS use the same first-page shape. A preview-only gateway
+ * may silently ignore paging arguments, so check the page marker too. */
+async function readPortalTree(owner: AgentSidebarOwner, params: {
+  per_project_limit?: number
+  pinned_ids?: string[]
+  profile: string
+  preview_limit?: number
+}) {
+  if (params.per_project_limit && isBrowserHostedDesktop()) {
+    const query = new URLSearchParams({
+      per_project_limit: String(params.per_project_limit),
+      profile: owner.profile
+    })
+    if (params.pinned_ids?.length) {
+      query.set('pinned_ids', params.pinned_ids.join(','))
+    }
+    try {
+      const result = await hermesApi<{ projects: SidebarProjectTree[]; errors?: unknown[] }>({
+        ...scopeForPortalOwner(owner),
+        path: '/api/profiles/projects/tree?' + query.toString(),
+        timeoutMs: TREE_SYNC_TIMEOUT_MS
+      })
+      if (result.errors?.length) {
+        throw new Error('Incomplete profile project tree')
+      }
+      if (result.projects.every(node => node.hasMore === null || typeof node.hasMore === 'boolean')) {
+        return result
+      }
+    } catch (error) {
+      if (!unsupportedListing(error)) {
+        throw error
+      }
+    }
+  }
+  return requestGatewayForAgent<{ projects?: SidebarProjectTree[] }>(
+    owner.connectionId, owner.profile, 'projects.tree', params, TREE_SYNC_TIMEOUT_MS
+  )
+}
+
 /** Pull backend `projects.db` projects AND authoritative `projects.tree` counts/membership for an agent.
  *  Deduplicates concurrent requests per agent and degrades quietly when offline or on older backends. */
 export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void> {
@@ -1011,13 +1053,7 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
         }
         publishList(projects)
       }),
-      requestGatewayForAgent<{ projects?: SidebarProjectTree[] }>(
-        owner.connectionId,
-        owner.profile,
-        'projects.tree',
-        treeParams,
-        TREE_SYNC_TIMEOUT_MS
-      )
+      readPortalTree(owner, treeParams)
     ])
 
     if (!currentRead()) {

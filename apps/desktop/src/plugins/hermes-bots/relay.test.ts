@@ -167,6 +167,88 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+it('reuses quiet topology, handles 0→1→2→1 and replacement, releases pins and clears each sole roster once', async () => {
+  const { atom } = await import('nanostores')
+  const gateway = atom('open')
+  const profile = atom('default')
+  const original = window.hermesDesktop
+  hostMock.state = { connectionId: atom('local'), gateway, profile }
+  let changed!: (change: { connectionId: string }) => void
+  const unsubscribe = vi.fn()
+  window.hermesDesktop = { connections: { onChanged: (listener: typeof changed) => {
+    changed = listener as typeof changed
+    return unsubscribe
+  } } } as unknown as typeof window.hermesDesktop
+  const routes: ProfileRoute[] = []
+  const pins = trackRetention()
+  const inventory = vi.fn(async () => [...routes])
+  hostMock.profileRoutes = inventory
+  hostMock.connections = vi.fn(async () => [])
+  const calls = respondWith(() => ({ profiles: [{ name: 'default' }] }))
+  const clears = () => calls.filter(call => call.method === 'bot_relay.roster.sync' &&
+    (call.params.agents as unknown[]).length === 0).map(call => call.connectionId)
+  const { startBotRelay, stopBotRelay } = await loadRelay()
+  try {
+    startBotRelay()
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(inventory).toHaveBeenCalledTimes(1)
+    routes.push(route('a'))
+    changed({ connectionId: 'a' })
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(inventory).toHaveBeenCalledTimes(2)
+    expect(clears()).toEqual(['a'])
+    routes.push(route('b'))
+    changed({ connectionId: 'b' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(pins).toHaveLength(2)
+    routes.pop()
+    changed({ connectionId: 'b' })
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(pins.every(pin => pin.released)).toBe(true)
+    expect(clears()).toEqual(['a', 'a'])
+    routes[0] = route('c')
+    changed({ connectionId: 'c' })
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(clears()).toEqual(['a', 'a', 'c'])
+    gateway.set('connecting')
+    gateway.set('open')
+    await vi.advanceTimersByTimeAsync(0)
+    profile.set('research')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(inventory).toHaveBeenCalledTimes(7)
+    expect(clears()).toEqual(['a', 'a', 'c', 'c', 'c'])
+  } finally {
+    stopBotRelay()
+    delete hostMock.state
+    window.hermesDesktop = original
+  }
+  expect(unsubscribe).toHaveBeenCalledOnce()
+})
+
+it('clears a newly served profile on the same sole gateway and retries only failed clears', async () => {
+  const routes = [route('a')]
+  hostMock.profileRoutes = vi.fn(async () => [...routes])
+  let fail = true
+  const calls = respondWith(call => {
+    if (call.method === 'bot_relay.roster.sync' && call.route.profile === 'ops' && fail) {
+      fail = false
+      throw new Error('not connected')
+    }
+    return {}
+  })
+  const { startBotRelay, stopBotRelay } = await loadRelay()
+  try {
+    startBotRelay()
+    await vi.advanceTimersByTimeAsync(0)
+    routes.push(route('a', { profile: 'ops' }))
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(calls.filter(call => call.method === 'bot_relay.roster.sync').map(call => call.route.profile))
+      .toEqual(['default', 'ops', 'ops'])
+  } finally {
+    stopBotRelay()
+  }
+})
+
 describe('push-notified drain (#93091)', () => {
   it('collapses a burst of pending signals into ONE drain', async () => {
     const calls = respondWith(() => ({ envelopes: [] }))

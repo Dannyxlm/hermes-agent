@@ -2,13 +2,14 @@ import type { SessionWorktreesResult } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { useEffect } from 'react'
 
+import { documentIsActivelyViewed } from '@/app/contrib/hooks/window-actively-viewed'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { refreshPullRequests } from '@/store/pull-requests'
 import { $gatewayState } from '@/store/session'
 import { requestForOwnedSession } from '@/store/session-states'
 import { sessionBranchLookups, sessionGitOwner, setSessionWorktrees } from '@/store/session-worktrees'
 
-const POLL_MS = 30_000
+const POLL_MS = 60_000
 
 // Shared by every caller of one session (the branches chip, the subagent rows): one request at a time,
 // and a poll within half an interval of the last answer is skipped, so two mounted callers cost one.
@@ -20,7 +21,7 @@ const rejectUnowned = async <T>(): Promise<T> => {
 }
 
 /** Keep `$sessionWorktreesBySession[sessionId]` and the PRs of its branches fresh while this pane
- *  shows it: on mount, every 10 s while the window is visible, and on focus. The PR store keeps its
+ *  shows it: on mount, once a minute while focused, and on focus. The PR store keeps its
  *  own per-branch TTL, so a lane's PR that opens or merges shows within it. A backend without
  *  `session.worktrees` fails three times and stops asking; the row then stays the folder's single
  *  branch. */
@@ -75,26 +76,25 @@ export function useSessionWorktrees(sessionId: null | string | undefined) {
 
     void refresh(true)
 
-    const timer = window.setInterval(() => {
-      if (
-        document.visibilityState === 'visible' &&
-        (typeof document.hasFocus !== 'function' || document.hasFocus())
-      ) {
+    const onVisible = () => {
+      if (documentIsActivelyViewed()) {
         void refresh()
       }
-    }, POLL_MS)
-
+    }
+    const timer = window.setInterval(onVisible, POLL_MS)
     const retry = () => {
       failures = 0
       void refresh(true)
     }
 
     window.addEventListener('focus', retry)
+    document.addEventListener('visibilitychange', onVisible)
 
     return () => {
       cancelled = true
       window.clearInterval(timer)
       window.removeEventListener('focus', retry)
+      document.removeEventListener('visibilitychange', onVisible)
     }
   }, [sessionId, gatewayState, paneVisible])
 }

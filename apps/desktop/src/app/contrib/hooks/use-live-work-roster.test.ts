@@ -344,7 +344,7 @@ describe('useLiveWorkRoster', () => {
     expect($sessionSubagentSummaryById.get().shared).toBeUndefined()
     expect($delegatingSessionIds.get()).not.toContain('shared')
   })
-  it('skips interval polling while unfocused even when visible, and stretches quiet open polls to 60s when change events are active', async () => {
+  it('skips interval polling while unfocused even when visible, and stays quiet for five minutes when change events are active', async () => {
     $changeEventsAvailable.set(true)
     const focusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false)
     renderHook(() => useLiveWorkRoster())
@@ -358,7 +358,10 @@ describe('useLiveWorkRoster', () => {
     await tick(20_000)
     expect(callsFor('ambient')).toBe(1)
 
-    await tick(10_000)
+    await tick(300_000)
+    expect(callsFor('ambient')).toBe(1)
+    window.dispatchEvent(new Event('focus'))
+    await tick(0)
     expect(callsFor('ambient')).toBe(2)
   })
 })

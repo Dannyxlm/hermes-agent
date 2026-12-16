@@ -43,6 +43,12 @@ async function refreshForGeneration(profile: string, request: CronJobsRequest): 
   }
 }
 
+/** Only automatic refreshes have a cooldown. The action and mutation
+ * paths below always begin a new authoritative request. */
+export function automaticCronRefreshDelay(lastRunAt: number): number {
+  return Math.max(0, 15_000 - (Date.now() - lastRunAt))
+}
+
 export function refreshCronJobs(profile: string): Promise<CronTriggerRefreshResult> {
   return refreshForGeneration(profile, beginCronJobsRequest(cronRequestScope(profile)))
 }

@@ -14,7 +14,7 @@ import { beginCronJobsRequest } from '@/store/cron'
 
 import { deferred } from '../../test/deferred'
 
-import { mutateAndRefreshCronJobs, refreshCronJobs, triggerAndRefreshCronJobs } from './cron-actions'
+import { automaticCronRefreshDelay, mutateAndRefreshCronJobs, refreshCronJobs, triggerAndRefreshCronJobs } from './cron-actions'
 
 describe('triggerAndRefreshCronJobs', () => {
   beforeEach(() => {
@@ -34,6 +34,16 @@ describe('triggerAndRefreshCronJobs', () => {
     expect(triggerCronJob).toHaveBeenCalledWith('deleted-one-shot')
     expect(getCronJobs).toHaveBeenCalledWith('work')
     expect(result).toEqual({ jobs: authoritative, refreshError: null, stale: false })
+  })
+
+  it('keeps explicit reads and mutation refreshes immediate inside the automatic cooldown', async () => {
+    getCronJobs.mockResolvedValue([])
+    const start = Date.now()
+    await refreshCronJobs('work')
+    expect(automaticCronRefreshDelay(start)).toBeGreaterThan(0)
+    await refreshCronJobs('work')
+    await mutateAndRefreshCronJobs('work', async () => 'created')
+    expect(getCronJobs).toHaveBeenCalledTimes(3)
   })
 
   it('reports refresh failure separately after a successful trigger', async () => {

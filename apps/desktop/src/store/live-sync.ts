@@ -5,6 +5,9 @@ import type {
 } from '@hermes/shared'
 import { atom } from 'nanostores'
 
+import type { HermesApiRequest } from '@/global'
+import { BACKGROUND_HEADER, BrowserApiError, type BrowserBootstrap, browserFetch } from '@/lib/browser-transport'
+
 import {
   changeNoticeConnectionMatches,
   changeNoticeOwnerKey,
@@ -74,6 +77,7 @@ export interface ChangeNoticeOrigin {
 
 /** Normalized per-profile session delta after sequence-gap / restart evaluation. */
 export interface ProfileSessionsChangeNotice {
+  cursor?: string
   deletedIds?: string[]
   fullRefresh: boolean
   profile: string
@@ -105,6 +109,7 @@ export interface ProjectsChangeNotice {
 }
 
 export interface MergedOwnerSessionsDelta {
+  cursor?: string
   connectionId: null | string
   deletedIds: Set<string>
   fullRefresh: boolean
@@ -129,6 +134,77 @@ interface SeqWatermark {
   epoch?: string
   needsFullRefresh?: boolean
   seq: number
+}
+
+interface RevisionFloor {
+  list_revision: number
+  store_schema_cookie?: number
+}
+
+const floors = new Map<null | string, Map<string, RevisionFloor>>()
+let listingGeneration = 0
+
+export function currentListingGeneration(): number {
+  return listingGeneration
+}
+
+function rememberFloor(connectionId: null | string, raw: SessionsChangedPayload | ProfileSessionsChangePayload) {
+  const revision = raw.list_revision
+  const cookie = raw.store_schema_cookie
+  if (!raw.profile || revision == null || !Number.isSafeInteger(revision) || revision < 0) {
+    return
+  }
+  const profile = raw.profile.trim()
+  const owners = floors.get(connectionId) ?? new Map<string, RevisionFloor>()
+  const previous = owners.get(profile)
+  const schema = cookie != null && Number.isSafeInteger(cookie) && cookie >= 0 ? cookie : undefined
+  if (previous && previous.store_schema_cookie === schema && previous.list_revision >= revision) {
+    return
+  }
+  owners.set(profile, { list_revision: revision, store_schema_cookie: schema })
+  floors.set(connectionId, owners)
+  listingGeneration++
+}
+
+export function listingRevisionHeader(connectionId: null | string, path: string): string | undefined {
+  const owners = floors.get(normalizeChangeConnectionId(connectionId))
+  if (!owners?.size) {
+    return
+  }
+  const [route, search] = path.split('?')
+  const query = new URLSearchParams(search)
+  const profile = query.get(route.endsWith('/sidebar') ? 'recents_profile' : 'profile')
+  const entries = [...owners].filter(([name]) =>
+    !profile || profile === 'all' || normalizeChangeProfile(name) === normalizeChangeProfile(profile)
+  )
+  // Fetch header values must be byte strings even for non-ASCII profile names.
+  return entries.length ? JSON.stringify(Object.fromEntries(entries)).replace(/[^\x20-\x7e]/g,
+    char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')) : undefined
+}
+
+/** Local read-plane requests need the HTTP response headers before the
+ * browser bridge merges the gateway payloads and discards those headers. */
+export async function readLocalListing<T>(bootstrap: BrowserBootstrap, request: HermesApiRequest): Promise<T> {
+  const headers = new Headers()
+  const floor = listingRevisionHeader(null, request.path)
+  if (floor) {
+    headers.set('X-Hermes-Min-Revision', floor)
+  }
+  if (request.passive) {
+    headers.set(BACKGROUND_HEADER, '1')
+  }
+
+  const read = () => browserFetch(bootstrap, {
+    ...request, headers, body: undefined, timeoutMs: request.timeoutMs ?? 30_000
+  })
+  const first = await read()
+  const { response, text } = first.response.ok && first.response.headers.get('X-Hermes-Cache-Stale') === '1'
+    ? await read()
+    : first
+  if (!response.ok) {
+    throw new BrowserApiError(response.status, text, response.statusText)
+  }
+  return JSON.parse(text) as T
 }
 
 const sessionsSeqByOwner = new Map<string, SeqWatermark>()
@@ -249,6 +325,7 @@ function normalizeRawProfileChanges(
       continue
     }
 
+    rememberFloor(connectionId, raw)
     const sessionIds = cleanStringList(raw.session_ids)
     const deletedIds = cleanStringList(raw.deleted_ids)
     const fullRefresh = Boolean(
@@ -294,6 +371,8 @@ export function noteChangeNoticeConnectionReady(
     return
   }
 
+  floors.delete(normalizeChangeConnectionId(connectionId))
+  listingGeneration++
   const prefix = JSON.stringify([normalizeChangeConnectionId(connectionId), '']).slice(0, -3)
 
   for (const table of [sessionsSeqByOwner, projectsSeqByOwner]) {
@@ -349,6 +428,11 @@ export function notifySessionsChanged(
     changes = evaluated.admitted
     profiles = [...new Set(changes.map(entry => entry.profile))]
     fullRefresh = changes.some(entry => entry.fullRefresh)
+  } else if (payload?.profile && payload.cursor) {
+    rememberFloor(connectionId, payload)
+    const profile = normalizeChangeProfile(payload.profile)
+    profiles = [profile]
+    changes = [{ cursor: payload.cursor, fullRefresh, profile, treeChanged: fullRefresh }]
   } else if (profiles && profiles.length > 0) {
     // Scoped profile-only notice (no row deltas) -> full refresh for those profiles only.
     fullRefresh = true
@@ -568,7 +652,7 @@ export function mergeSessionsChangeBatch(batch: MergedSessionsChangeBatch, notic
 
   for (const change of notice.changes) {
     const key = changeNoticeOwnerKey(notice.connectionId, change.profile)
-    const existing = batch.byOwner.get(key) ?? {
+    const existing: MergedOwnerSessionsDelta = batch.byOwner.get(key) ?? {
       connectionId: notice.connectionId,
       deletedIds: new Set<string>(),
       fullRefresh: false,
@@ -577,6 +661,9 @@ export function mergeSessionsChangeBatch(batch: MergedSessionsChangeBatch, notic
       treeChanged: false
     }
 
+    if (change.cursor) {
+      existing.cursor = change.cursor
+    }
     if (change.fullRefresh) {
       existing.fullRefresh = true
       existing.treeChanged = true
@@ -610,6 +697,8 @@ export function resetLiveSync(): void {
   $gatewayBootGeneration.set($gatewayBootGeneration.get() + 1)
   $sessionsChangeNotice.set(null)
   $projectsChangeNotice.set(null)
+  floors.clear()
+  listingGeneration++
   seenBroadcastIds.clear()
   sessionsSeqByOwner.clear()
   projectsSeqByOwner.clear()

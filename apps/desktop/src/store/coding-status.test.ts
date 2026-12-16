@@ -56,6 +56,7 @@ function stubProbe(impl: (cwd: string) => Promise<HermesRepoStatus | null>) {
 
 describe('refreshRepoStatus', () => {
   beforeEach(() => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
     vi.useFakeTimers()
     _resetCodingStatusForTests()
     $currentCwd.set('')
@@ -415,6 +416,7 @@ describe('detached new-worktree shortcut', () => {
   const ready = $gatewayReadyAt.get()
 
   beforeEach(() => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
     $gatewayState.set('open')
     $projectScope.set(row.id)
     projects.$projectTree.set([])
@@ -502,6 +504,7 @@ describe('detached new-worktree shortcut', () => {
 
 describe('coding-status throttling and busy deferral', () => {
   beforeEach(() => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
     vi.useFakeTimers()
     _resetCodingStatusForTests()
     $busy.set(false)

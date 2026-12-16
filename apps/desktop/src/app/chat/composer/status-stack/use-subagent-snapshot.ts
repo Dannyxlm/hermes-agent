@@ -1,10 +1,12 @@
 import { useStore } from '@nanostores/react'
 import { useEffect } from 'react'
 
+import { documentIsActivelyViewed } from '@/app/contrib/hooks/window-actively-viewed'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
+import { $changeEventsAvailable } from '@/store/live-sync'
 import { $gatewayState } from '@/store/session'
 import { knownOwnerForSession, requestForOwnedSession } from '@/store/session-states'
-import { $subagentsBySession, reconcileSubagentSnapshot, type SubagentPayload } from '@/store/subagents'
+import { $subagentsBySession, activeSubagentCount, reconcileSubagentSnapshot, type SubagentPayload } from '@/store/subagents'
 
 export const rejectUnownedSubagentRequest = async <T>(): Promise<T> => {
   throw new Error('Subagent owner unavailable')
@@ -68,7 +70,8 @@ export function useSubagentSnapshot(sessionId: string | null, poll = true) {
     }
 
     const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      const active = activeSubagentCount($subagentsBySession.get()[sessionId] ?? [])
+      if (documentIsActivelyViewed() && (active || failures || !$changeEventsAvailable.get())) {
         void refresh()
       }
     }, 5000)

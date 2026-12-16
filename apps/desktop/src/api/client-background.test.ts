@@ -41,6 +41,18 @@ const userActing = (isActive: boolean) =>
 const sent = (api: ReturnType<typeof transport>) =>
   api.mock.calls.map(([request]) => (request as { passive?: boolean }).passive ?? false)
 
+it('joins passive reads to foreground only, preserving a later Cloud wake', async () => {
+  const api = transport()
+  userActing(true)
+  const foreground = { connectionId: 'owl', path: '/api/status' }
+  const passive = { ...foreground, passive: true }
+  await Promise.all([hermesApi({ ...foreground, priority: 'foreground' }), hermesApi(passive)])
+  expect(sent(api)).toEqual([false])
+  api.mockClear()
+  await Promise.all([hermesApi(passive), hermesApi(foreground)])
+  expect(sent(api)).toEqual([true, false])
+})
+
 it('sends a Cloud machine’s automatic requests as background contact, and only those', async () => {
   const api = transport()
 

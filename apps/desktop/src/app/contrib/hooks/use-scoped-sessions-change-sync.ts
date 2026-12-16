@@ -4,6 +4,7 @@ import { sidebarFetchProfile } from '@/app/session/hooks/bot-mode-fetch-scope'
 import { normalizeChangeConnectionId } from '@/store/change-notice-keys'
 import { $sidebarShowArchived } from '@/store/layout'
 import {
+  $gatewayBootGeneration,
   $sessionsChangeTick,
   createSessionsChangeBatch,
   type MergedSessionsChangeBatch,
@@ -18,6 +19,7 @@ import { refreshProjectTree } from '@/store/projects'
 import {
   applySessionsChangeDelta,
   batchTouchesSession,
+  discoverSessionChanges,
   matchingBatchEntries,
   visibleListConnectionIds
 } from '@/store/session-delta-patch'
@@ -100,58 +102,34 @@ function noticeRelevantToWindow(
   return false
 }
 
-function refreshStalePortalProjects(
-  stalePortalProjects: ReadonlyArray<{ connectionId: null | string; profile: string; projectId: string }>
-): void {
-  for (const target of stalePortalProjects) {
-    void fetchPortalProjectSessions(
-      { connectionId: target.connectionId, profile: target.profile },
-      target.projectId,
-      { force: true }
-    )
-  }
-}
-
-function runDeltaFollowUps(
-  result: Awaited<ReturnType<typeof applySessionsChangeDelta>>,
-  treeAlreadyRefreshed: boolean,
-  runFullListRefresh?: () => void
-): void {
-  if (runFullListRefresh) {
-    if (result.fallbackToFullRefresh) {
-      runFullListRefresh()
-    } else if (result.touchedArchived && $sidebarShowArchived.get()) {
-      void loadArchivedSessions()
-    }
-  }
-
-  if (result.needsProjectTreeRefresh && !treeAlreadyRefreshed) {
-    void refreshProjectTree()
-  }
-
-  refreshStalePortalProjects(result.stalePortalProjects)
-}
-
-function executeScopedSessionsChangeBatch(
+async function executeScopedSessionsChangeBatch(
   batch: MergedSessionsChangeBatch,
-  ctx: ScopedSessionsChangeSyncParams
-): void {
+  ctx: ScopedSessionsChangeSyncParams,
+  cursors: Map<string, string>,
+  current: () => boolean
+): Promise<void> {
+  const work: unknown[] = []
   const runFullListRefresh = () => {
-    void ctx.refreshSessions()
-    void ctx.refreshMessagingSessions()
-
+    work.push(ctx.refreshSessions(), ctx.refreshMessagingSessions())
     if ($sidebarShowArchived.get()) {
-      void loadArchivedSessions()
+      work.push(loadArchivedSessions())
     }
   }
 
   if (batch.unscoped) {
     runFullListRefresh()
-    void refreshProjectTree()
+    work.push(refreshProjectTree())
     ctx.requestActiveTranscriptRefresh(true)
     ctx.reconcileTiles()
-
+    await Promise.allSettled(work)
     return
+  }
+
+  if ([...batch.byOwner.values()].some(entry => entry.cursor)) {
+    await discoverSessionChanges(batch, cursors, ctx.activeConnectionId)
+    if (!current()) {
+      return
+    }
   }
 
   const listScope = sidebarFetchProfile($sessionListProfileScope.get())
@@ -167,26 +145,35 @@ function executeScopedSessionsChangeBatch(
 
   if (listMatch.fullRefresh) {
     runFullListRefresh()
-
-    // Preserve steady-state deltas for sibling owners (e.g. secondary Portal connections)
-    // that arrived in the same coalesced batch as a scoped full refresh on another owner.
-    const siblingDeltas = listMatch.entries.filter(
-      entry => !entry.fullRefresh && !batch.unscopedConnections.has(normalizeChangeConnectionId(entry.connectionId))
-    )
-
-    if (siblingDeltas.length > 0) {
-      void applySessionsChangeDelta(siblingDeltas, ctx.activeConnectionId).then(result => {
-        runDeltaFollowUps(result, treeAlreadyRefreshed)
-      })
-    }
-  } else if (listMatch.entries.length > 0) {
-    void applySessionsChangeDelta(listMatch.entries, ctx.activeConnectionId).then(result => {
-      runDeltaFollowUps(result, treeAlreadyRefreshed, runFullListRefresh)
-    })
+  }
+  // A full refresh for one owner may leave sibling gateways uncovered.
+  const deltas = listMatch.entries.filter(
+    entry => !entry.fullRefresh && !batch.unscopedConnections.has(normalizeChangeConnectionId(entry.connectionId))
+  )
+  if (deltas.length) {
+    work.push(applySessionsChangeDelta(deltas, ctx.activeConnectionId).then(async result => {
+      if (!current()) {
+        return
+      }
+      const followUps: unknown[] = []
+      if (!listMatch.fullRefresh && result.fallbackToFullRefresh) {
+        followUps.push(ctx.refreshSessions(), ctx.refreshMessagingSessions())
+      }
+      if (!listMatch.fullRefresh && (result.fallbackToFullRefresh || result.touchedArchived) && $sidebarShowArchived.get()) {
+        followUps.push(loadArchivedSessions())
+      }
+      if (result.needsProjectTreeRefresh && !treeAlreadyRefreshed) {
+        followUps.push(refreshProjectTree())
+      }
+      for (const { connectionId, profile, projectId } of result.stalePortalProjects) {
+        followUps.push(fetchPortalProjectSessions({ connectionId, profile }, projectId, { force: true }))
+      }
+      await Promise.allSettled(followUps)
+    }))
   }
 
   if (treeAlreadyRefreshed) {
-    void refreshProjectTree()
+    work.push(refreshProjectTree())
   }
 
   if (ctx.activeStoredSessionId && ctx.activeSessionId) {
@@ -213,6 +200,7 @@ function executeScopedSessionsChangeBatch(
   if (matchedTiles.length > 0) {
     ctx.reconcileTiles(matchedTiles)
   }
+  await Promise.allSettled(work)
 }
 
 /** Own the scoped `sessions.changed` subscription, trailing-edge batching,
@@ -239,11 +227,30 @@ export function useScopedSessionsChangeSync(params: ScopedSessionsChangeSyncPara
     // user looks at it again; flushWhenViewed catches up on focus.
     let dirtyWhileUnviewed = false
 
+    let running = false
+    let queued = false
+    let disposed = false
+    const cursors = new Map<string, string>()
     const run = () => {
+      if (running || !documentIsActivelyViewed()) {
+        queued = true
+        dirtyWhileUnviewed = !documentIsActivelyViewed()
+        return
+      }
+      queued = false
+      running = true
+      const generation = $gatewayBootGeneration.get()
+      const current = () => !disposed && generation === $gatewayBootGeneration.get()
       const batch = pendingBatch
       pendingBatch = createSessionsChangeBatch()
       lastRunAt = Date.now()
-      executeScopedSessionsChangeBatch(batch, ctxRef.current)
+      const done = () => {
+        running = false
+        if (queued && !disposed) {
+          scheduleTickRefresh()
+        }
+      }
+      void executeScopedSessionsChangeBatch(batch, ctxRef.current, cursors, current).then(done, done)
     }
 
     // Hold the coalesced pass while a typing burst is warm (#95033) so the
@@ -276,6 +283,10 @@ export function useScopedSessionsChangeSync(params: ScopedSessionsChangeSyncPara
     }
 
     const scheduleTickRefresh = () => {
+      if (running) {
+        queued = true
+        return
+      }
       if (!documentIsActivelyViewed()) {
         dirtyWhileUnviewed = true
 
@@ -327,6 +338,7 @@ export function useScopedSessionsChangeSync(params: ScopedSessionsChangeSyncPara
     window.addEventListener('focus', flushWhenViewed)
 
     return () => {
+      disposed = true
       unsubscribe()
       document.removeEventListener('visibilitychange', flushWhenViewed)
       window.removeEventListener('focus', flushWhenViewed)

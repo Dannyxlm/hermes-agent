@@ -36,6 +36,11 @@ const mockState = vi.hoisted(() => ({
   sharedPrimaryRoute: vi.fn()
 }))
 
+vi.mock('@/api/sessions', async importOriginal => ({
+  ...await importOriginal<Record<string, unknown>>(),
+  getSessionsBatch: vi.fn(async () => null)
+}))
+
 vi.mock('@/hermes', async importOriginal => {
   const actual = await importOriginal<Record<string, unknown>>()
 
@@ -110,7 +115,7 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
   beforeEach(() => {
     // Sessions-changed refreshes defer while the window is not actively viewed;
     // jsdom's document.hasFocus() is not reliably true, so pin it here.
-    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
     vi.useFakeTimers()
     vi.clearAllMocks()
     mockState.getSession.mockReset()
@@ -781,7 +786,7 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
     unmount()
   })
 
-  it('invalidates an in-flight delta GET when a later sequence gap starts a full refresh', async () => {
+  it('serializes a sequence-gap repair behind a pending delta and drops the deleted row', async () => {
     setSessions([
       makeSession({ id: 's-def-1', last_active: 1000, title: 'Chat 1' }),
       makeSession({ id: 's-def-2', last_active: 1000, title: 'Deleted later' })
@@ -860,15 +865,16 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
       )
       await Promise.resolve()
     })
-    expect(refreshSessions).toHaveBeenCalledTimes(1)
-    expect($sessions.get().some(r => r.id === 's-def-2')).toBe(false)
+    expect(refreshSessions).not.toHaveBeenCalled()
 
-    // 3. The older delta GET resolves last — it must NOT resurrect s-def-2.
+    // The queued refresh starts only once the earlier read settles.
     await act(async () => {
       resolveStaleGet(makeSession({ id: 's-def-2', last_active: 1500, title: 'Zombie row' }))
       await Promise.resolve()
       await Promise.resolve()
     })
+
+    expect(refreshSessions).toHaveBeenCalledTimes(1)
 
     expect($sessions.get().some(r => r.id === 's-def-2')).toBe(false)
 
@@ -1028,9 +1034,9 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
       )
       await Promise.resolve()
     })
-    expect(refreshSessions).toHaveBeenCalledTimes(1)
+    expect(refreshSessions).not.toHaveBeenCalled()
 
-    // 3. Secondary 'homelab' delta GET resolves afterward — must still update both $sessions and $portalProjectSessions.
+    // The queued refresh starts only once the earlier read settles.
     await act(async () => {
       resolveSecondary(
         makeSession({
@@ -1045,6 +1051,8 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
+
+    expect(refreshSessions).toHaveBeenCalledTimes(1)
 
     expect($sessions.get().find(r => r.id === 's-home-proj')?.title).toBe('Homelab after rename')
     expect($portalProjectSessions.get()?.[cacheKey]?.sessions?.[0]?.title).toBe('Homelab after rename')
@@ -1213,9 +1221,9 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
       notifySessionsChanged({})
       await Promise.resolve()
     })
-    expect(refreshSessions).toHaveBeenCalledTimes(1)
+    expect(refreshSessions).not.toHaveBeenCalled()
 
-    // 3. Homelab's delta GET resolves: because homelab was uncovered, its rename must still land.
+    // The queued refresh starts only once the earlier read settles.
     await act(async () => {
       resolveSecDelta(
         makeSession({
@@ -1229,6 +1237,8 @@ describe('HADESK-357 scoped change-notice routing in Desktop', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
+
+    expect(refreshSessions).toHaveBeenCalledTimes(1)
 
     expect($sessions.get().find(r => r.id === 's-sec-1')?.title).toBe('Homelab renamed while uncovered')
 

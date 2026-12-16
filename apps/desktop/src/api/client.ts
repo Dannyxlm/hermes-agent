@@ -14,9 +14,16 @@ import {
 import { atom, map, type MapStore } from 'nanostores'
 
 import type { HermesApiRequest, HermesConnection } from '@/global'
+import { fetchGatewayAggregatePage } from '@/lib/browser-session-merge'
+import { browserBootstrap } from '@/lib/browser-transport'
 import { desktopClientIdentity } from '@/lib/client-identity'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
+import { currentListingGeneration, readLocalListing } from '@/store/live-sync'
 import { deviceDeclaration, registerDeviceDeclarer } from '@/store/user-device'
+
+import type { MobileCapabilitiesResult } from '../../../shared/src/gateway-contract.generated'
+import { isAllProfilesSessionListRequest, tagRegistrySessionResponse } from '../../electron/profile-session-routing'
 
 import {
   CanonicalDesktopProtocol,
@@ -886,6 +893,15 @@ export class HermesGateway extends JsonRpcGatewayClient {
     }
   }
 
+  // The cursor contract advertises support via mobile.capabilities. Only a
+  // separate client.capabilities call subscribes a socket, even after client.hello.
+  private async subscribeSessionChanges(generation: number): Promise<void> {
+    const capabilities = await super.request<MobileCapabilitiesResult>('mobile.capabilities', {})
+    if (generation === this.connectionGeneration && capabilities?.features?.includes('session_change_cursor')) {
+      await super.request('client.capabilities', { session_change_cursor: true })
+    }
+  }
+
   constructor({
     dialTarget = () => null,
     ...options
@@ -918,11 +934,21 @@ export class HermesGateway extends JsonRpcGatewayClient {
     })
     // The wire follows the peer's explicit advertisement, read before any subscriber runs; a
     // native dial is canonical by provenance.
-    super.on('gateway.ready', event =>
+    super.on('gateway.ready', event => {
       this.readiness.adoptReady(this.connectionGeneration, () => {
         this.canonical = event.payload?.session_authority === true
       })
-    )
+      if (event.payload?.change_events) {
+        // Older gateways keep sending ordinary notices if either call is unavailable.
+        void this.subscribeSessionChanges(this.connectionGeneration).catch(() => undefined)
+      }
+    })
+    super.on('sessions.changed', ({ payload }) => {
+      // The secondary-gateway router recognizes scoped frames by profiles or changes.
+      if (payload?.cursor && payload.profile && !payload.profiles?.length) {
+        payload.profiles = [payload.profile]
+      }
+    })
     super.onState(state => {
       const close = state === 'closed' ? this.lastSocketClose : null
       const detail =
@@ -1079,6 +1105,35 @@ function backgroundUnlessUser(request: HermesApiRequest): HermesApiRequest {
   return { ...request, passive: true }
 }
 
+// The registry bridge owns fan-out, pop-out pinning and per-gateway fallbacks,
+// including a local-only Webapp while its saved connections are loading.
+function readListing<T>(request: HermesApiRequest): Promise<T> | undefined {
+  if (!isBrowserHostedDesktop() || (request.connectionId && request.connectionId !== 'local') ||
+      (window.hermesDesktop.connections && isAllProfilesSessionListRequest(request.method, request.path))) {
+    return
+  }
+  const bootstrap = browserBootstrap()
+  if (!bootstrap) {
+    return
+  }
+  const [pathname, search] = request.path.split('?')
+  const result = pathname === '/api/profiles/sessions/sidebar'
+    ? fetchGatewayAggregatePage(bootstrap, request, pathname, new URLSearchParams(search), {
+        passive: false, singleGateway: true
+      })
+    : readLocalListing(bootstrap, request)
+
+  return result.then(payload => tagRegistrySessionResponse(request.path, payload, 'local') as T)
+}
+
+const profileListPaths = new Set([
+  '/api/profiles',
+  '/api/profiles/active',
+  '/api/profiles/projects/tree',
+  '/api/profiles/sessions',
+  '/api/profiles/sessions/sidebar'
+])
+
 function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
   const resolved = backgroundUnlessUser(request)
   const transport = window.hermesDesktop.api
@@ -1096,21 +1151,21 @@ function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
   }
 
   const [pathname] = resolved.path.split('?', 1)
-  const profileList =
-    pathname === '/api/profiles' ||
-    pathname === '/api/profiles/active' ||
-    pathname === '/api/profiles/projects/tree' ||
-    pathname === '/api/profiles/sessions' ||
-    pathname === '/api/profiles/sessions/sidebar'
-  const generation = profileList ? profileListGeneration : ''
-  const key = `${resolved.connectionId ?? ''}\0${resolved.profile ?? ''}\0${resolved.passive ? '1' : '0'}\0${resolved.priority ?? ''}\0${generation}\0${resolved.path}`
-  const existing = inFlight.get(key)
+  const profileList = profileListPaths.has(pathname)
+  const listing = pathname === '/api/profiles/projects/tree' || pathname === '/api/profiles/sessions/sidebar'
+  const generation = profileList ? [profileListGeneration, listing ? currentListingGeneration() : null] : null
+  const route = JSON.stringify([resolved.connectionId ?? '', resolved.profile ?? '', generation, resolved.path])
+  const key = (resolved.passive ? 'passive:' : resolved.priority ?? '') + route
+  // A foreground read can satisfy passive work. Only foreground may wake Cloud.
+  const existing = resolved.passive
+    ? inFlight.get('foreground' + route) ?? inFlight.get(route) ?? inFlight.get(key)
+    : inFlight.get(key)
 
   if (existing) {
     return existing as Promise<T>
   }
 
-  const pending = Promise.resolve(transport<T>(resolved)).finally(() => {
+  const pending = Promise.resolve((listing && readListing<T>(resolved)) || transport<T>(resolved)).finally(() => {
     if (inFlight.get(key) === pending) {
       inFlight.delete(key)
     }
