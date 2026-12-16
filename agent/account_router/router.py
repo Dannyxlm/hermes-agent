@@ -19,9 +19,11 @@ def load_policy():
     except (Exception, ConfigBackendUnavailable):
         logger.debug("Account router policy unavailable", exc_info=True)
         policy = DEFAULT_POLICY
+    if not isinstance(policy, dict):
+        policy = DEFAULT_POLICY
     try:
         root = _root_manual_only()
-    except Exception:
+    except (Exception, ConfigBackendUnavailable):
         logger.debug("Root account reservations unavailable", exc_info=True)
         root = {}
     if root:

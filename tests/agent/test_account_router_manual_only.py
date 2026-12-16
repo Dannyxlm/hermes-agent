@@ -177,3 +177,18 @@ def test_a_profile_borrowing_the_root_pool_honours_the_root_reservation(tmp_path
     assert "syb" not in _available(raw)
     pin("anthropic", "syb", now=time.time())  # Use now on the root still wins in the profile
     assert _available(raw)[0] == "syb"
+
+
+@pytest.mark.parametrize("router_cfg", ["junk", "[1, 2]", "null"])
+def test_a_malformed_profile_router_config_keeps_the_root_reservation(tmp_path, monkeypatch, router_cfg):
+    import hermes_constants
+    raw = _home(tmp_path, monkeypatch)
+    profile = tmp_path / "profiles" / "vox"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(
+        "credential_pool_strategies:\n  anthropic: smart\naccount_router: " + router_cfg + "\n")
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    from agent.account_router.router import load_policy
+    assert load_policy()["manual_only"] == {"anthropic": ["SYB-ANT"]}
+    assert "syb" not in _available(raw)
