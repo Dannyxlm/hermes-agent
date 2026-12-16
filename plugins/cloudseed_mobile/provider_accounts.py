@@ -171,10 +171,23 @@ def _active_pin(provider, strategy, entries):
         return None
 
 
+def _manual_only(provider, strategy, entries):
+    """Rows ``account_router.manual_only`` keeps out of automatic selection (``smart`` pools only).
+    Advisory, like ``pin``: an unreadable policy is "none", never an error. "Use now" still works."""
+    if strategy != "smart" or not entries:
+        return frozenset()
+    try:
+        from agent.account_router.router import load_policy, manual_only_ids
+        return manual_only_ids(provider, load_policy(), {e.id: e.label for e in entries})
+    except Exception:  # health: allow BLE001 -- advisory field on the inventory route, never a 5xx
+        return frozenset()
+
+
 def _section(provider, profile_id, home, auth):
     from plugins.cloudseed_mobile.account_render import _entry_is_pool_exhausted, _entry_pool_retry_after, _safe_entry_label
     entries, _rows, _store, owner, strategy, reason, revision = _pool_state(provider, profile_id, home, auth)
     shared = owner.resolve() != (home / "auth.json").resolve() or auth._global_auth_file_path() is None
+    manual = _manual_only(provider, strategy, entries)
     accounts = []
     for i, entry in enumerate(entries):
         status = "dead" if entry.last_status == "dead" else "cooldown" if _entry_is_pool_exhausted(entry) else "ready"
@@ -189,6 +202,7 @@ def _section(provider, profile_id, home, auth):
                          "is_primary": i == 0, "status": status,
                          "retry_after": _entry_pool_retry_after(entry),
                          "can_set_primary": can_move, "read_only_reason": unavailable,
+                         "manual_only": entry.id in manual,
                          "usage": _cached_usage(owner.parent.resolve(), provider, entry)})
     return {"id": provider, "display_name": PROVIDERS[provider], "strategy": strategy,
             "revision": revision, "scope": "shared_root" if shared else "profile",

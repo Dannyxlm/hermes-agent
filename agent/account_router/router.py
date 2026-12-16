@@ -21,6 +21,29 @@ def load_policy():
         return DEFAULT_POLICY
 
 
+def manual_only_ids(provider, policy, labels):
+    """Pool rows the owner reserved for an explicit "Use now" pin (``account_router.manual_only``).
+
+    ``labels`` maps row id -> label. A name matches a row's label or its exact id, case-insensitively.
+    Labels are the durable handle: a re-login adds a new row id under the same label.
+    """
+    raw = policy.get("manual_only") if isinstance(policy, dict) else None
+    names = raw.get(provider) if isinstance(raw, dict) else None
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, (list, tuple)):
+        return frozenset()
+    wanted = {name.strip().casefold() for name in names if isinstance(name, str) and name.strip()}
+    return frozenset(id for id, label in labels.items()
+                     if str(id).casefold() in wanted
+                     or (isinstance(label, str) and label.strip().casefold() in wanted))
+
+
+def _active_pin(state, provider, now):
+    pin = state.get("pins", {}).get(provider, {})
+    return pin.get("entry_id") if pin.get("until", 0) > now else None
+
+
 def decide(provider, model, ids, meters, previous, now, policy):
     rows = rank(provider, model, ids, meters, now, policy)
     order = [row[0] for row in rows]
@@ -42,32 +65,38 @@ def decide(provider, model, ids, meters, previous, now, policy):
     return {"order": order, "decided_at": now if changed else previous.get("decided_at", now)}
 
 
-def ordered_ids(provider, model, ids, meters, state, now, policy):
+def ordered_ids(provider, model, ids, meters, state, now, policy, manual=frozenset()):
+    """Selection order. ``manual`` rows are left out entirely unless one holds the active pin."""
     previous = state.get("decisions", {}).get(provider, {}).get(scope_key(model) or "all", {})
     # Only writers advance the durable dwell clock. Selection may bypass an unavailable
     # or capped top, but never starts an unrecorded healthy-account switch.
-    order = decide(provider, model, ids, meters, previous, now,
+    order = decide(provider, model, [id for id in ids if id not in manual], meters, previous, now,
                    {**policy, "min_dwell_minutes": float("inf")})["order"]
-    pin = state.get("pins", {}).get(provider, {})
-    pinned = pin.get("entry_id")
-    if pin.get("until", 0) > now and pinned in order:
-        order.remove(pinned)
+    pinned = _active_pin(state, provider, now)
+    if pinned is not None and pinned in ids:
+        if pinned in order:
+            order.remove(pinned)
         order.insert(0, pinned)
     return order
 
 
 def reorder(provider, model, entries):
-    """No network, locks or writes. On any read/parse failure retain static priority."""
+    """No network, locks or writes. May return fewer entries than given: manual-only rows are
+    dropped unless pinned. On a read/parse failure retain static priority, still without
+    manual-only rows (no readable pin means no pin)."""
     from .snapshot import read_snapshot, snapshot_path, decode_meters
+    policy = load_policy()
+    manual = manual_only_ids(provider, policy, {e.id: getattr(e, "label", None) for e in entries})
     try:
         state = read_snapshot(snapshot_path(provider))
         meters = decode_meters(state, provider)
-        ids = ordered_ids(provider, model, [e.id for e in entries], meters, state, time.time(), load_policy())
+        ids = ordered_ids(provider, model, [e.id for e in entries], meters, state, time.time(), policy,
+                          manual=manual)
         by_id = {e.id: e for e in entries}
         return [by_id[id] for id in ids]
     except Exception:
         logger.debug("Account router snapshot unavailable", exc_info=True)
-        return entries
+        return [e for e in entries if e.id not in manual]
 
 
 def update_decisions(state, provider, ids, meters, now, policy, labels=None):
@@ -78,11 +107,14 @@ def update_decisions(state, provider, ids, meters, now, policy, labels=None):
                 and (len(label) <= 20 or " " in label)):
             saved_labels[id] = label
     decisions = state.setdefault("decisions", {}).setdefault(provider, {})
+    # The router's own choice never includes a manual-only row; only a pin puts one first.
+    manual = manual_only_ids(provider, policy, {id: saved_labels.get(id) for id in ids})
+    automatic = [id for id in ids if id not in manual]
     scopes = {"all", "fable", "opus", "sonnet"} if provider == "anthropic" else {"all"}
     for scope in sorted(scopes):
         previous = decisions.get(scope, {})
         model = "claude-" + scope + "-router" if scope != "all" else None
-        decision = decide(provider, model, ids, meters, previous, now, policy)
+        decision = decide(provider, model, automatic, meters, previous, now, policy)
         old = next(iter(previous.get("order", [])), None)
         new = next(iter(decision["order"]), None)
         decisions[scope] = decision

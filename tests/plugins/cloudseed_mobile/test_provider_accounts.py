@@ -313,3 +313,24 @@ def test_a_borrowed_pool_shows_the_pin_the_router_honours(monkeypatch, tmp_path)
     section = _codex(accounts.get_accounts())
     assert section['scope'] == 'shared_root' and not section['can_set_primary']
     assert section['pin'] == {'account_id': 'codex-b', 'until': '2100-01-01T00:00:00Z'}
+
+
+def test_manual_only_account_is_flagged_and_keeps_use_now(monkeypatch, tmp_path):
+    """account_router.manual_only rows show manual_only and stay pinnable; nothing else changes."""
+    from hermes_cli.config_backend import write_config_key
+    home = _pool_home(monkeypatch, tmp_path)
+    write_config_key(home / 'config.yaml', 'account_router.manual_only', {'openai-codex': ['B']})
+    section = _codex(accounts.get_accounts())
+    flags = {a['id']: (a['manual_only'], a['can_set_primary']) for a in section['accounts']}
+    assert flags == {'codex-a': (False, True), 'codex-b': (True, True)}
+    after = _codex(accounts.set_primary({'provider': 'openai-codex', 'account_id': 'codex-b',
+                                         'profile_id': accounts.get_accounts()['profile_id'],
+                                         'revision': section['revision']}))
+    assert after['pin']['account_id'] == 'codex-b' and after['primary_id'] == 'codex-b'
+
+
+def test_manual_only_is_a_router_setting_so_fill_first_pools_never_flag_it(monkeypatch, tmp_path):
+    from hermes_cli.config_backend import write_config_key
+    home = _pool_home(monkeypatch, tmp_path, strategy='fill_first')
+    write_config_key(home / 'config.yaml', 'account_router.manual_only', {'openai-codex': ['B']})
+    assert not any(a['manual_only'] for a in _codex(accounts.get_accounts())['accounts'])

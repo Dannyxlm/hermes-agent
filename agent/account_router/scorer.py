@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 from .types import AccountMeter
 
-DEFAULT_POLICY = {
+DEFAULT_POLICY: dict[str, Any] = {
     "pin_hours": 6, "min_dwell_minutes": 120, "switch_margin": 0.25,
     "cap_pct": 98, "max_meter_age_minutes": 30, "session_units_floor": 2.5,
     "fable_capped_non_fable_boost": 2.0,
+    # Rows the router never picks on its own, by label or row id: {"anthropic": ["SYB-ANT"]}.
+    # Only an active "Use now" pin puts one first (router.manual_only_ids).
+    "manual_only": {},
     "plan_units": {"anthropic": {"default_claude_ai": 1, "default_claude_max_5x": 5,
                                   "default_claude_max_20x": 20},
                    # Relative allowance heuristics, not verified weekly token quotas.
