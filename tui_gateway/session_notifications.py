@@ -1,10 +1,11 @@
-"""Per-session notification poller: kanban/loop/delegation events routed to the owning session,
+"""Shared notification poller: kanban/loop/delegation events routed to the owning session,
 desktop UI wiring, HUD surface note. Bodies are rebound onto server.py's globals at install time
 (method_ctx.bind_module), so they reference server.py globals bare."""
 
 from __future__ import annotations
 
 import contextlib
+import threading
 
 from .method_ctx import bind_module
 
@@ -176,11 +177,22 @@ def _notif_claim_turn(session: dict) -> bool:
     After the user's Stop no automatic turn starts: the cancel latch holds notifications
     (requeued by the callers) until the next user prompt clears it."""
     with _session_turn_admission(session) as admitted:
-        if not admitted or session.get("running") or session.get("_turn_cancel_requested"):
+        if (not admitted or session.get("running") or session.get("_turn_cancel_requested")
+                or session.get("_finalized")):
             return False
         session["running"] = True
         session["_notif_turn_claim"] = object()  # this claim's identity; every release of it pops the token
-        return True
+    if session.get("_host_restore"):
+        try:
+            with session["_host_agent_lock"]:
+                if restore := session.get("_host_restore"):
+                    restore()
+                session["last_active"] = time.time()
+        except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- failed cold starts must refund the notification
+            _notif_release_turn(session)
+            _notif_log_failure("notification agent restore failed", exc)
+            return False
+    return True
 
 
 def _notif_log_failure(what: str, exc: BaseException) -> None:
@@ -227,7 +239,10 @@ def _notif_refusal_backoff(session: dict) -> None:
     """Wait before requeueing a refused notice: this session's next delay doubles, to a cap."""
     delay = session.get("_notif_refusal_delay") or _NOTIF_REFUSAL_BACKOFF_S
     session["_notif_refusal_delay"] = min(delay * 2, _NOTIF_REFUSAL_BACKOFF_MAX_S)
-    time.sleep(delay)
+    if threading.current_thread() is _notif_worker:
+        session["_notif_retry_at"] = time.monotonic() + delay
+    else:
+        time.sleep(delay)
 
 
 def _notif_submit(rid: str, sid: str, session: dict, text: str, what: str, **kwargs) -> bool:
@@ -647,7 +662,7 @@ def _background_notifications_off(session: dict) -> bool:
     gate the messaging gateway applies to its process-event injection; only ``off`` matters
     here (the other modes shape gateway chat receipts, not agent wakes)."""
     with _session_profile_runtime_scope(session):
-        raw = (_load_cfg().get("display") or {}).get("background_process_notifications")
+        raw = (_watch_config().get("display") or {}).get("background_process_notifications")
     return raw is False or str(raw or "").strip().lower() == "off"
 
 
@@ -754,9 +769,10 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
         completions.append((evt, text))
         return True
     if not _notif_claim_turn(session):
-        queue.put(evt)
         if deferred is not None:
+            deferred.append(evt)
             return False
+        queue.put(evt)
         time.sleep(0.25)  # back off: the re-queued event keeps the queue non-empty, else this loop spins at 100% CPU
         return True
     _notif_dispatch_event(sid, session, evt, text)
@@ -841,7 +857,7 @@ def _notif_dispatch_completions(sid, session, notifications, registry, deferred)
                     legacy_notification_submitted(event, False)
                     _notif_defer_event(event, claim,
                         deferred.append if deferred is not None else registry.completion_queue.put)
-                if deferred is None:  # requeued onto the live queue (a shutdown drain hands them back)
+                if deferred is None or threading.current_thread() is _notif_worker:
                     _notif_refusal_backoff(session)
                 return
             for event, _text, _claim in claimed:
@@ -891,15 +907,7 @@ def _notification_poller_loop(stop_event: threading.Event, sid: str, session: di
 
 
 def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, session: dict) -> None:
-    """Daemon thread (started by _init_session()) that drains the process-global completion_queue for this session
-    (ownership routing: _notif_handle_event), claims the events parked while their owner was not live
-    (``notification_park``), and polls ``kanban_notify_subs`` every ``_KANBAN_POLL_SECONDS`` — the
-    delivery path for platform="tui" rows.
-
-    Also polls ``kanban_notify_subs`` every ``_KANBAN_POLL_SECONDS`` for this session's TUI kanban
-    subscriptions and delivers terminal task events the same way (status.update + agent turn) — the delivery
-    path tools/kanban_tools.py documents for platform="tui" rows (issue #59890).
-    """
+    """Compatibility loop for single-owner embedders with their own bindings and stop signal."""
     from agent.subagents import background as async_delegation
     from terminal_backends.process_registry import process_registry
     from agent.completion_notices.awaiting import release as release_in_flight, take_ready
@@ -956,6 +964,150 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
         for evt in deferred:
             queue.put(evt)
         release_in_flight(ready)
+
+
+def _notif_profile_jobs():
+    """Rule out idle profiles once per tick. An inconclusive read keeps the full pass."""
+    from hermes_cli import goals, heartbeat, loops, kanban_db, kanban_db_notify
+    jobs = []
+    try:
+        db = goals._get_session_db()
+        if db is None or loops.store_has_active_loop(db):
+            jobs.append(_maybe_fire_tui_loop_tick)
+        if db is None or heartbeat.store_has_active_heartbeat(db):
+            jobs.append(_maybe_fire_tui_heartbeat_tick)
+        boards = kanban_db.list_boards(include_archived=False)
+        if any(kanban_db_notify.count_notify_subs(board=_kb_board_key(kanban_db, board)[0], platform="tui")
+               for board in boards):
+            jobs.append(_notif_poll_kanban)
+    except Exception:  # health: allow BLE001 -- optional profile-wide shortcut only
+        return (_maybe_fire_tui_loop_tick, _maybe_fire_tui_heartbeat_tick, _notif_poll_kanban)
+    return jobs
+
+
+def _notif_tick(owners, registry):
+    from agent.subagents import background
+    profiles = {}
+    for stop, (sid, session) in owners.items():
+        profiles.setdefault(session.get("profile_home"), []).append((stop, sid, session))
+    for group in profiles.values():
+        try:
+            with _session_profile_runtime_scope(group[0][2], hydrate_secrets=False):
+                registry.restore_completions()
+                background.maybe_sweep_orphaned_completions(registry.completion_queue)
+                jobs = _notif_profile_jobs()
+                for stop, sid, session in group:
+                    if stop.is_set() or session.get("_finalized"):
+                        continue
+                    for fire in jobs:
+                        _notif_fire(fire, sid, session)
+                    if session.get("_kanban_pending") and _notif_poll_kanban not in jobs:
+                        _notif_fire(_notif_poll_kanban, sid, session)
+        except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- isolate one profile's scheduled jobs
+            _notif_log_failure("notification profile tick failed", exc)
+
+
+def _notif_fire(fire, sid, session):
+    try:
+        with _session_profile_runtime_scope(session):
+            fire(sid, session)
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- independent scheduled jobs
+        _notif_log_failure("notification tick failed", exc)
+
+
+def _notif_route_snapshot(owners, ready, registry, *, closing=False):
+    """Offer a snapshot once per eligible owner, keeping queue holds across handoffs."""
+    from agent.completion_notices.rendering import format_process_notification
+    from terminal_backends.hosted_scope import event_visible
+    from tui_gateway import notification_park
+
+    pending = list(ready)
+    held = []
+    deferred = []
+    try:
+        for stop, (sid, session) in owners.items():
+            if not closing and (stop.is_set() or session.get("_finalized")):
+                continue
+            if not pending and (closing or not notification_park.parked()):
+                break
+            try:
+                with _session_profile_runtime_scope(session):
+                    def owns(evt):
+                        return (event_visible(evt) and _session_owns_notification_event(sid, session, evt)
+                                and not _notification_event_belongs_elsewhere(sid, session, evt))
+
+                    mine, rest = [], []
+                    for evt in pending:
+                        if event_visible(evt) and (
+                                not _notification_event_requires_owner(evt) or owns(evt)):
+                            mine.append(evt)
+                        else:
+                            rest.append(evt)
+                    parked = [] if closing else notification_park.claim(owns)
+                    held.extend(parked)
+                    pending = rest
+                    if not parked and not mine:
+                        continue
+                    if stop.is_set() or time.monotonic() < session.get("_notif_retry_at", 0):
+                        deferred.extend(parked + mine)
+                        continue
+                    _notif_handle_ready(sid, session, parked + mine, session.setdefault("_notification_emitted", set()),
+                                        registry, format_process_notification,
+                                        deferred, owned=True)
+            except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- isolate one owner's dispatch failure
+                _notif_log_failure("notification dispatch failed", exc)
+        # A new owner may have registered while the snapshot was held. Park
+        # addressed notices for its next pass, never give them to a bystander.
+        for evt in pending:
+            if _notification_event_requires_owner(evt):
+                _notif_unowned_event("", evt, deferred if closing else None)
+            else:
+                deferred.append(evt)
+    finally:
+        try:
+            for evt in deferred:
+                registry.completion_queue.put(evt)
+        finally:
+            notification_park.unhold(held)
+    return bool(deferred)
+
+
+def _poll_notifications(registrations):
+    from agent.completion_notices.awaiting import release, take_ready
+    from terminal_backends.process_registry import process_registry
+    from tui_gateway import notification_park
+
+    queue = process_registry.completion_queue
+    deadline = 0.0
+    known = set()
+    while True:
+        with _notif_lock:
+            owners = {stop: pair for stop, pair in registrations.items()
+                      if not stop.is_set() and not pair[1].get("_finalized")}
+            if not owners:
+                break
+            registrations.clear()
+            registrations.update(owners)
+        now = time.monotonic()
+        if now >= deadline or owners.keys() - known:
+            _notif_tick(owners, process_registry)
+            deadline = now + min(_LOOP_POLL_SECONDS, _KANBAN_POLL_SECONDS)
+        known = set(owners)
+        ready = take_ready(queue, 0.5)
+        try:
+            if ready or notification_park.parked():
+                # New tabs can register during the blocking queue wait.
+                with _notif_lock:
+                    owners = registrations.copy()
+                if _notif_route_snapshot(owners, ready, process_registry):
+                    next(iter(owners)).wait(_NOTIF_REFUSAL_BACKOFF_S)
+        finally:
+            release(ready)
+    ready = take_ready(queue, 0)
+    try:
+        _notif_route_snapshot(registrations.copy(), ready, process_registry, closing=True)
+    finally:
+        release(ready)
 
 
 def _notice_preview_text(message: dict) -> str:
@@ -1023,18 +1175,44 @@ def _wire_desktop_sinks() -> None:
             _desktop_ui_wired = True
 
 
-# (stop_event, thread) for every poller started in this process, pruned of dead threads on each spawn. Test teardowns
-# reap leaked pollers through it: an unjoined poller steals events off the process-global queue in a LATER test.
+# Per-registration cancellation, one queue consumer. A rebuild of the last
+# session retires its generation before the next one starts draining.
 _notification_pollers: list = []
+_notif_lock = threading.Lock()
+_notif_owners: dict = {}
+_notif_worker = None
+
+
+def _run_notification_worker(owners, previous):
+    if previous is not None:
+        previous.join()
+    try:
+        _poll_notifications(owners)
+    finally:
+        with _notif_lock:
+            owners.clear()
 
 
 def _start_notification_poller(sid: str, session: dict) -> threading.Event:
-    """Start the background notification poller for a TUI session (thread name is greppable)."""
+    global _notif_worker, _notif_owners
+    from contextvars import Context
+    from agent.memory_provider import spawn_context_thread
     _wire_desktop_sinks()
     stop = threading.Event()
-    t = threading.Thread(target=_notification_poller_loop, args=(stop, sid, session), daemon=True, name=f"tui-notif-poller-{sid}")
-    _notification_pollers[:] = [(s, th) for (s, th) in _notification_pollers if th.is_alive()] + [(stop, t)]
-    t.start()
+    with _notif_lock:
+        previous = _notif_worker
+        start = (previous is None or not previous.is_alive()
+                 or not any(not s.is_set() and not rec.get("_finalized") for s, (_, rec) in _notif_owners.items()))
+        if start:
+            _notif_owners = {}
+            # No first registrant's profile or transport may become ambient.
+            _notif_worker = Context().run(spawn_context_thread,
+                _run_notification_worker, args=(_notif_owners, previous), name=f"tui-notif-poller-{sid}")
+        _notif_owners[stop] = (sid, session)
+        _notification_pollers[:] = [(s, th) for s, th in _notification_pollers
+                                    if not s.is_set() and th.is_alive()] + [(stop, _notif_worker)]
+        if start:
+            _notif_worker.start()
     return stop
 
 

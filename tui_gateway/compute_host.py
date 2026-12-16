@@ -60,6 +60,60 @@ _CONTROL_FAILURES = {
     "session.save": "session save failed", "session.compress": "session compression failed"}
 
 
+def _live_mcp_session() -> bool:
+    """Check actual clients, excluding lazy registrations and other profiles."""
+    from tools.mcp.models import _key_scope, current_registry_scope, get_runtime_store
+    scope = current_registry_scope()
+    store = get_runtime_store()
+    with store.lock:
+        return any(client.session is not None and (
+            store.scope_keys.get(key, _key_scope(key)) == scope or scope in store.tool_scopes.get(key, ()))
+            for key, client in store.servers.items())
+
+
+def _host_open_work(server, sid: str, session: dict) -> bool:
+    from approval.gate import get_pending_gateway_approval
+    from tui_gateway import notification_park
+    from hermes_cli import goals, heartbeat, loops
+    from agent.completion_notices.awaiting import awaits_notification
+    from terminal_backends.process_registry import process_registry
+
+    key = session["session_key"]
+    agent = session["agent"]
+    warmer = getattr(agent, "_prompt_cache_warmer", None)
+    def scheduled():
+        db = goals._get_session_db()
+        if db is None:
+            return True
+        for prefix, model in (("loop:", loops.LoopState), ("heartbeat:", heartbeat.HeartbeatState)):
+            raw = db.state_meta.get(prefix + key)
+            if raw is not None and model.from_json(raw).status == "active":
+                return True
+        return False
+
+    # A stopped turn still owns its queued process completions. The ordinary
+    # disconnected-tab reaper intentionally relaxes that rule after Stop.
+    return bool(
+        server._session_pending_kind(sid) or get_pending_gateway_approval(key)
+        or getattr(agent, "_active_children", None)
+        or server._session_has_active_delegations(sid, session)
+        or server._visible_subagent_records(sid, session.get("transport"), session)
+        or (warmer is not None and warmer.status["state"] != "inactive")
+        or scheduled()
+        or _live_mcp_session()
+        or awaits_notification(process_registry, server._session_process_owners(session))
+        or any(server._session_owns_notification_event(sid, session, event) for event in notification_park.parked()))
+
+
+def _idle_candidate(session, cutoff):
+    return (session.get("agent") is not None and session.get("last_active", float("inf")) <= cutoff
+            and not any(session.get(key) for key in (
+                "running", "_finalized", "_closing", "inflight_turn", "_notif_turn_claim", "_kanban_pending",
+                "_between_turns_compaction", "pending_model_switch", "queued_prompts"))
+            and not (session.get("_run_thread") and session["_run_thread"].is_alive())
+            and not (session.get("_compute_host_control_tail") and not session["_compute_host_control_tail"].done()))
+
+
 class ComputeHost:
     # frame ``type`` -> handler method name (resolved per call so monkeypatches take effect).
     _FRAME_HANDLERS: dict[str, str] = {
@@ -82,6 +136,7 @@ class ComputeHost:
         self._parent_pid = os.getppid()
         self._boot_id = uuid.uuid4().hex
         self._progress_counter = 0
+        self._eviction_pass = None
         self._progress_lock = threading.Lock()
         # Future -> the ``sid`` whose turn it runs; ``shutdown`` leaves live sids unfinalized.
         self._turn_futures: dict[concurrent.futures.Future, str] = {}
@@ -204,6 +259,8 @@ class ComputeHost:
         request_id = frame.get("request_id")
         try:
             from tui_gateway import server
+            if error_kind == "control.error" and (session := server._sessions.get(sid)):
+                self._touch_session(session)
             body(server, sid, request_id)
         except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- the frame's one reply (the outage is a SystemExit)
             if on_error is not None:
@@ -360,6 +417,7 @@ class ComputeHost:
         sid = str(frame.get("sid") or "")
         session = server._sessions.get(sid)
         if session is not None:
+            self._touch_session(session)
             session["transport"] = self._transport
             if frame.get("cols") is not None:
                 session["cols"] = int(frame.get("cols") or 80)
@@ -387,60 +445,7 @@ class ComputeHost:
         key = str(frame.get("session_key") or sid)
         history = frame.get("history") if isinstance(frame.get("history"), list) else []
         profile_home = str(frame.get("profile_home") or "")
-        session_db = persistence = home_token = secret_token = None
-        owns_db = False
-        try:
-            if profile_home:
-                from hermes_constants import set_hermes_home_override
-                from agent.secret_scope import build_profile_secret_scope, set_secret_scope
-                from hermes_cli.env_loader import hydrate_profile_secret_sources
-                from persistence_assembly import open_persistence, profile_scope
-                home_token = set_hermes_home_override(profile_home)
-                # External sources first (1Password / Bitwarden / secrets.command): this isolated
-                # turn process never ran the launch dotenv path for the routed profile, so without
-                # hydration the scope is built on an empty external snapshot and a vault-only
-                # provider key fails closed. Same order as gateway/run.py::_load_profile_secret_scope
-                # and tui_gateway/model_switch.py::_profile_runtime_scope_tokens (#119521).
-                hydrate_profile_secret_sources(Path(profile_home))
-                secret_token = set_secret_scope(
-                    build_profile_secret_scope(Path(profile_home)), profile_home=profile_home)
-                # DEDICATED handle — ours only until _make_agent succeeds, then the agent owns
-                # it. A RAISING _make_agent is the one path where nothing takes it (``owns_db``).
-                session_db = open_persistence(profile_scope(home=Path(profile_home)), eager=True)
-                owns_db = True
-                persistence = server._persistence_beside(session_db)
-            # This process never runs the dashboard's or stdio entry's MCP startup, and nothing else
-            # here starts discovery: without it every MCP tool and ``ctx.call_mcp`` consumer (memory
-            # recall) answers "unavailable" until someone reloads. Same call, same place (after the
-            # profile scope is bound), as the in-process build in session_registry.
-            try:
-                from tui_gateway.entry import ensure_mcp_discovery_started
-                ensure_mcp_discovery_started()
-            except Exception:
-                logging.getLogger(__name__).warning("MCP discovery startup failed", exc_info=True)
-            agent = server._make_agent(
-                sid, key, session_id=key, model_override=frame.get("model_override"),
-                reasoning_config_override=frame.get("reasoning_config_override"),
-                service_tier_override=frame.get("service_tier_override"),
-                platform_override=frame.get("source"),
-                cwd_override=str(frame.get("cwd") or "") or None,
-                context_cwd_is_launch_artifact=bool(
-                    frame.get("context_cwd_is_launch_artifact", False)),
-                session_db=session_db, persistence=persistence, auth_user_id=frame.get("auth_user_id"),
-                client_draws_cards=frame.get(CLIENT_DRAWS_CARDS) is True)
-            if server._transfer_db_to_agent(agent, session_db):
-                owns_db = False
-        finally:
-            if owns_db and session_db is not None:
-                with contextlib.suppress(Exception):
-                    session_db.close()
-                server._release_persistence(persistence)
-            if home_token is not None:
-                with contextlib.suppress(Exception):
-                    from hermes_constants import reset_hermes_home_override
-                    from agent.secret_scope import reset_secret_scope
-                    reset_hermes_home_override(home_token)
-                    reset_secret_scope(secret_token)
+        agent, session_db = self._construct_agent(server, frame, sid, key, profile_home)
         try:
             from tui_gateway.transport import bind_transport, reset_transport
             token = bind_transport(self._transport)
@@ -448,10 +453,11 @@ class ComputeHost:
                 server._init_session(
                     sid, key, agent, list(history), cols=int(frame.get("cols") or 80),
                     cwd=str(frame.get("cwd") or "") or None, session_db=session_db,
-                    source=frame.get("source"), explicit_cwd=bool(frame.get("explicit_cwd")))
+                    source=frame.get("source"), profile_home=profile_home or None, explicit_cwd=bool(frame.get("explicit_cwd")))
             finally:
                 reset_transport(token)
         except Exception:
+            logging.getLogger(__name__).warning("Session wiring failed", exc_info=True)
             # _init_session's side machinery (slash worker, approval notify) unavailable: keep a
             # minimal host-owned session rather than failing after the expensive agent build.
             server._sessions[sid] = {
@@ -472,6 +478,8 @@ class ComputeHost:
         session["transport"] = self._transport
         # The host pipe names no login; the record carries the one the gateway stamped at creation.
         session["auth_user_id"] = frame.get("auth_user_id")
+        for option in ("reasoning_config_override", "service_tier_override", "context_cwd_is_launch_artifact"):
+            session[option] = frame.get(option)
         session["profile_home"] = profile_home or session.get("profile_home")
         if frame.get("model_override") is not None:
             session["model_override"] = frame.get("model_override")
@@ -480,6 +488,107 @@ class ComputeHost:
         if frame.get("pending_model_switch"):
             session["pending_model_switch"] = dict(frame["pending_model_switch"])
         return session
+
+    def _construct_agent(self, server, frame, sid, key, profile_home):
+        from agent.runtime_scope import bind_profile_scope
+        session_db = persistence = None
+        owns_db = False
+        with bind_profile_scope(profile_home) if profile_home else contextlib.nullcontext():
+            try:
+                if profile_home:
+                    from persistence_assembly import open_persistence, profile_scope
+                    # DEDICATED handle — ours only until _make_agent succeeds, then the agent owns
+                    # it. A RAISING _make_agent is the one path where nothing takes it (``owns_db``).
+                    session_db = open_persistence(profile_scope(home=Path(profile_home)), eager=True)
+                    owns_db = True
+                    persistence = server._persistence_beside(session_db)
+                # This process never runs the dashboard's or stdio entry's MCP startup, and nothing else
+                # here starts discovery: without it every MCP tool and ``ctx.call_mcp`` consumer (memory
+                # recall) answers "unavailable" until someone reloads. Same call, same place (after the
+                # profile scope is bound), as the in-process build in session_registry.
+                try:
+                    from tui_gateway.entry import ensure_mcp_discovery_started
+                    ensure_mcp_discovery_started()
+                except Exception:
+                    logging.getLogger(__name__).warning("MCP discovery startup failed", exc_info=True)
+                agent = server._make_agent(
+                    sid, key, session_id=key, model_override=frame.get("model_override"),
+                    reasoning_config_override=frame.get("reasoning_config_override"),
+                    service_tier_override=frame.get("service_tier_override"),
+                    platform_override=frame.get("source"),
+                    cwd_override=str(frame.get("cwd") or "") or None,
+                    context_cwd_is_launch_artifact=bool(
+                        frame.get("context_cwd_is_launch_artifact", False)),
+                    session_db=session_db, persistence=persistence, auth_user_id=frame.get("auth_user_id"),
+                    client_draws_cards=frame.get(CLIENT_DRAWS_CARDS) is True)
+                if server._transfer_db_to_agent(agent, session_db):
+                    owns_db = False
+            finally:
+                if owns_db and session_db is not None:
+                    with contextlib.suppress(Exception):
+                        session_db.close()
+                    server._release_persistence(persistence)
+        return agent, session_db
+
+    @staticmethod
+    def _touch_session(session):
+        with session.setdefault("_host_agent_lock", threading.RLock()):
+            session["last_active"] = time.time()
+            if restore := session.get("_host_restore"):
+                restore()
+
+    def _restore_agent(self, server, sid, session):
+        """Keep the child's authoritative history and borrowed lease across cold turns."""
+        key = session["session_key"]
+        agent, _ = self._construct_agent(server, session, sid, key, session.get("profile_home"))
+        with server._session_profile_runtime_scope(session, hydrate_secrets=False):
+            session["agent"] = agent
+            try:
+                server._wire_session_agent(sid, key, agent)
+            except BaseException:
+                session["agent"] = None
+                agent._end_session_on_close = False
+                agent.close()
+                raise
+            session.pop("_host_restore", None)
+
+    def _evict_idle_agent(self, server, sid, session, cutoff):
+        with session.setdefault("_host_agent_lock", threading.RLock()):
+            if not _idle_candidate(session, cutoff):
+                return False
+            with server._session_profile_runtime_scope(session, hydrate_secrets=False):
+                if _host_open_work(server, sid, session):
+                    return False
+                with session["history_lock"]:
+                    if server._sessions.get(sid) is not session or not _idle_candidate(session, cutoff):
+                        return False
+                    agent = session["agent"]
+                    agent._end_session_on_close = False
+                    session["agent"] = None
+                    session["_host_restore"] = lambda: self._restore_agent(server, sid, session)
+                # close() releases clients, children and the dedicated DB. Do
+                # not finalize the UI session or close the parent's lease.
+                agent.close()
+                return True
+
+    def evict_idle_agents(self, now: float | None = None) -> int:
+        from tui_gateway import server
+        if server._SESSION_TTL_S <= 0 or self._closed.is_set():
+            return 0
+        cutoff = (time.time() if now is None else now) - server._SESSION_TTL_S
+        with self._turn_futures_lock:
+            live = set(self._turn_futures.values())
+        with server._sessions_lock:
+            candidates = [(sid, s) for sid, s in server._sessions.items()
+                          if sid not in live and s.get("_compute_host_boot_id") == self._boot_id
+                          and _idle_candidate(s, cutoff)]
+        count = 0
+        for sid, session in candidates:
+            try:
+                count += self._evict_idle_agent(server, sid, session, cutoff)
+            except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- unknown work status pins the agent
+                logging.getLogger(__name__).warning("Compute host idle eviction failed", exc_info=True)
+        return count
 
     def _handle_reload_mcp(self, frame: dict[str, Any]) -> None:
         def body(server: Any, sid: str, request_id: Any) -> None:
@@ -570,6 +679,9 @@ class ComputeHost:
             self.emit({
                 "type": "hb", "active_turns": active_turns, "progress_counter": counter,
                 "rss_mb": _rss_mb(os.getpid())})
+            # Keep slow provider cleanup off the heartbeat and stdin threads.
+            if not active_turns and (self._eviction_pass is None or self._eviction_pass.done()):
+                self._eviction_pass = self._executor.submit(self.evict_idle_agents)
 
     def _parent_guard_loop(self) -> None:
         while not self._closed.wait(1.0):

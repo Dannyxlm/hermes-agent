@@ -9,9 +9,11 @@ change or a version bump.
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 import threading
+import time
 from typing import Callable, Iterable, Optional
 
 LOG = logging.getLogger(__name__)
@@ -36,6 +38,7 @@ class DeliverablesWarmer:
         self._stop = threading.Event()
         # ``wait(seconds) -> stop requested``; injectable so the schedule is testable.
         self._wait = wait or self._stop.wait
+        self._homes = set()
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -43,7 +46,8 @@ class DeliverablesWarmer:
             return
         if self._thread is not None:
             return
-        self._thread = threading.Thread(target=self._run, name="cloudseed-deliverables-warmer", daemon=True)
+        self._thread = threading.Thread(target=contextvars.copy_context().run, args=(self._run,),
+                                        name="cloudseed-deliverables-warmer", daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -59,7 +63,9 @@ class DeliverablesWarmer:
         (a Files-open refresh holds its lock) or failed, otherwise ``IDLE``.
         """
         state = IDLE
-        for index in self._indexes():
+        indexes = list(self._indexes())
+        self._homes = {index.home for index in indexes if hasattr(index, "home")}
+        for index in indexes:
             if self._stop.is_set():
                 break
             if not index.snapshot().get("warm_pending"):
@@ -74,6 +80,31 @@ class DeliverablesWarmer:
             elif after.get("warm_pending") and state == IDLE:
                 state = WORKING
         return state
+
+    def _wait_for_grants(self) -> bool:
+        """Watch grant sources only. A slow timeout covers missed events and new profiles."""
+        if not self._homes or self._wait != self._stop.wait:
+            return self._wait(self._idle_interval)
+        try:
+            from watchfiles import watch
+            deadline = time.monotonic() + self._idle_interval
+            sources = {str(home / name) for home in self._homes
+                       for name in ("projects.db", "projects.db-wal", "config.yaml", "artifacts", "attachments")}
+            parents = set(self._homes)
+            for home in self._homes:
+                for path in (home / "cache", home / "cache/generated", home / "cache/generated/images"):
+                    sources.add(str(path))
+                    if not path.is_dir() or path.is_symlink():
+                        break
+                    parents.add(path)
+            # Filter at the watcher boundary, never recursively watch transcripts or the index itself.
+            for _ in watch(*parents, recursive=False, stop_event=self._stop,
+                           watch_filter=lambda change, path: path in sources or time.monotonic() >= deadline,
+                           rust_timeout=max(1, int(self._idle_interval * 1000)), yield_on_timeout=True):
+                break
+            return self._stop.is_set()
+        except (ImportError, OSError, RuntimeError):
+            return self._wait(self._idle_interval)
 
     def _run(self) -> None:
         if self._wait(self._initial_delay):
@@ -90,6 +121,6 @@ class DeliverablesWarmer:
                 backoff = min(backoff * 2, self._max_backoff)
             else:
                 backoff = self._interval
-                delay = self._interval if state == WORKING else self._idle_interval
-            if self._wait(delay):
+                delay = self._interval
+            if (self._wait_for_grants() if state == IDLE else self._wait(delay)):
                 return

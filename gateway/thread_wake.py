@@ -42,7 +42,7 @@ from tools import thread_state as ts
 
 logger = logging.getLogger(__name__)
 
-SWEEP_S = 10.0
+SWEEP_S = 60.0
 HINT_MIN_INTERVAL_S = 0.25
 BUSY_RECHECK_S, BUSY_RECHECK_FOR_S = 1.0, 900.0
 MAX_HINT_TARGETS = 1024
@@ -559,6 +559,7 @@ class Sweeper:
         self._homes = homes  # () -> [Path]: the served profiles' homes
         self._retry: dict[tuple, tuple[float, float]] = {}  # (home, lead) -> (not before, backoff)
         self._pruned = 0.0
+        self._last_full_scan: float | None = None
         # (home, lead) -> (next due, expiry, first hint); all times are monotonic.
         self._rechecks: dict[tuple, tuple[float, float, float | None]] = {}
         self._keep_readers = False
@@ -668,6 +669,7 @@ class Sweeper:
                 if cached is not None and cached[0] == cache_key and now_mono - cached[1] < self._DISCOVER_CACHE_TTL_S:
                     per_profile = cached[2]
                 else:
+                    self._discover_cache.pop(home, None)
                     per_profile = {profile: set() for profile in profiles_key}
                     try:
                         for profile, lead in conn.execute(sql, params):
@@ -727,6 +729,27 @@ class Sweeper:
                                           'pass_start': pass_start})
         return delivered
 
+    def _dirty_leads(self, profiles, readers, now):
+        """Limit repeated broad hints to changed stores. Never skip durable
+        receipts, retries, or the unconditional minute reconciliation."""
+        before = self._discover_cache.copy()
+        active = self._discover_cached(profiles.values(), readers.homes, time.time(), readers, now_mono=now)
+        if (not isinstance(readers, _PersistentWakeReaders) or self._last_full_scan is None
+                or now - self._last_full_scan >= SWEEP_S
+                or set(self._discover_cache) != set(readers.homes.values())):
+            self._last_full_scan = now
+            return active
+        # A change at either end matters: the lead's lease/admission or a
+        # child's result. Cache entries are replaced, never mutated.
+        changed = {h for h, entry in self._discover_cache.items() if before.get(h) is not entry}
+        for home, profile in profiles.items():
+            if home in changed:
+                continue
+            dirty = {lead for path in changed for lead in self._discover_cache[path][2][profile]}
+            dirty.update(lead for path, lead in self._retry.keys() | self._rechecks.keys() if path == home)
+            active[profile].intersection_update(dirty)
+        return active
+
     def sweep(self, now: float | None = None, *, seen=None) -> int:
         now = time.monotonic() if now is None else now
         seen = {} if seen is None else seen
@@ -739,7 +762,7 @@ class Sweeper:
             profiles = {path: profile for profile, path in readers.homes.items() if path in served}
             if not profiles:
                 return delivered
-            active = self._discover_cached(profiles.values(), readers.homes, time.time(), readers, now_mono=now)
+            active = self._dirty_leads(profiles, readers, now)
             for home in served:
                 profile = profiles.get(home)
                 if profile is None or readers.homes.get(profile) != home:
@@ -846,23 +869,25 @@ class Sweeper:
                                    default=next_periodic)
                 _changed.wait(max(0.0, min(next_periodic, next_recheck) - time.monotonic()))
                 # Waiting on stop keeps shutdown prompt even during the rate limit.
-                if stop_event.wait(max(0.0, not_before - time.monotonic())):
+                if stop_event.wait(max(0.0, min(not_before, next_recheck, next_periodic) - time.monotonic())):
                     return
                 with _hint_lock:
                     _changed.clear()
-                    full = _full_hint or time.monotonic() >= next_periodic
+                    periodic = time.monotonic() >= next_periodic
+                    full = _full_hint or periodic
                     _full_hint = False
                 seen = {}
                 try:
                     if full:
+                        if periodic:
+                            self._last_full_scan = None
                         self.sweep(seen=seen)
-                        next_periodic = time.monotonic() + interval
                     else:
                         self.targeted(seen=seen)
                 except Exception:  # health: allow BLE001 -- the owner's only thread-update loop must outlive a bad read
                     logger.warning("thread update sweep failed", exc_info=True)
-                    if full:
-                        next_periodic = time.monotonic() + interval
+                if periodic:
+                    next_periodic = time.monotonic() + interval
                 try:
                     self.recheck(seen=seen)
                 except Exception:  # health: allow BLE001 -- recheck failures must not stop periodic discovery
