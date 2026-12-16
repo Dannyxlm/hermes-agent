@@ -1,13 +1,32 @@
 """Read-only Inbox projections; no runtime hydration or delivery enrollment."""
-from pathlib import Path
+import hashlib
+import json
+import logging
 import math
+import os
+from pathlib import Path
 import re
 import sys
+import threading
 from threading import Lock
+import time
 
 from persistence import PersistenceError
 from persistence_assembly import mobile_reads, open_persistence_reader
 from . import server_requests
+
+SIDECAR_RELPATH = Path("runtime") / "widget-attention.json"
+SIDECAR_MAX_AGE_SECONDS = 15.0
+SIDECAR_HEARTBEAT_SECONDS = 5.0
+
+_ATTENTION_PRIORITY = {"approval": 0, "clarify": 1, "input": 2}
+_SIDECAR_PUBLISH_LOCK = Lock()
+_PUBLISHER_LOCK = Lock()
+_PUBLISHER: "_WidgetAttentionPublisher | None" = None
+
+
+class WidgetAttentionSidecarUnavailable(RuntimeError):
+    """Raised on the read plane when the runtime attention sidecar is missing or stale."""
 
 
 def summary_scope(profile, *, replies_complete=None):
@@ -207,16 +226,27 @@ def reply_preview(text, limit=REPLY_PREVIEW_CHARS):
     return (cut or body[:limit]) + "…"
 
 
+def _merge_attention_parts(parts):
+    if len(parts) == 1:
+        return parts[0]
+    return {
+        "kind": min((part["kind"] for part in parts), key=_ATTENTION_PRIORITY.__getitem__),
+        "count": sum(part["count"] for part in parts),
+        "revision": hashlib.sha256("".join(sorted(part["revision"] for part in parts)).encode()).hexdigest(),
+    }
+
+
 def page_attention(rows, home):
     """Only an already-loaded native supervisor can lend process-local evidence."""
     server = sys.modules.get("tui_gateway.server")
     if server is None:
         return {}
     ids = {row["id"] for row in rows}
+    resolved_home = Path(home).resolve()
     bindings = {sid: server._session_lookup_key(session, fallback=sid)
                 for sid, session in list(server._sessions.items())
                 if not session.get("_finalized")
-                and Path(session.get("profile_home") or server._hermes_home).resolve() == Path(home).resolve()
+                and Path(session.get("profile_home") or server._hermes_home).resolve() == resolved_home
                 and server._session_lookup_key(session, fallback=sid) in ids}
     summaries = server_requests.attention_summaries(list(bindings))
     # Normally one runtime per stored id. If there are several, merge the actual
@@ -224,10 +254,211 @@ def page_attention(rows, home):
     grouped = {}
     for sid, summary in summaries.items():
         grouped.setdefault(bindings[sid], []).append(summary)
-    import hashlib
-    priority = {"approval": 0, "clarify": 1, "input": 2}
-    return {key: parts[0] if len(parts) == 1 else {
-        "kind": min((part["kind"] for part in parts), key=priority.__getitem__),
-        "count": sum(part["count"] for part in parts),
-        "revision": hashlib.sha256("".join(sorted(part["revision"] for part in parts)).encode()).hexdigest(),
-    } for key, parts in grouped.items()}
+    return {key: _merge_attention_parts(parts) for key, parts in grouped.items()}
+
+
+def widget_attention_sidecar_path(hermes_home=None) -> Path:
+    """Return ``<hermes_home>/runtime/widget-attention.json`` (strictly outside tmp/ and cache/)."""
+    if hermes_home is not None:
+        base = Path(hermes_home)
+    else:
+        server = sys.modules.get("tui_gateway.server")
+        if server is not None and getattr(server, "_hermes_home", None):
+            base = Path(server._hermes_home)
+        else:
+            from hermes_constants import get_hermes_home
+            base = Path(get_hermes_home())
+    return base.resolve() / SIDECAR_RELPATH
+
+
+def collect_attention_by_home() -> dict:
+    """Collect metadata-only pending attention grouped by resolved profile home."""
+    server = sys.modules.get("tui_gateway.server")
+    if server is None:
+        return {}
+    live_to_target = {}
+    for sid, session in list(server._sessions.items()):
+        if session.get("_finalized"):
+            continue
+        home_key = str(Path(session.get("profile_home") or server._hermes_home).resolve())
+        stored_id = server._session_lookup_key(session, fallback=sid)
+        live_to_target[sid] = (home_key, stored_id)
+    if not live_to_target:
+        return {}
+    summaries = server_requests.attention_summaries(list(live_to_target))
+    grouped: dict[str, dict[str, list]] = {}
+    for sid, summary in summaries.items():
+        home_key, stored_id = live_to_target[sid]
+        grouped.setdefault(home_key, {}).setdefault(stored_id, []).append(summary)
+    return {
+        home_key: {stored_id: _merge_attention_parts(parts) for stored_id, parts in by_sid.items()}
+        for home_key, by_sid in grouped.items()
+        if by_sid
+    }
+
+
+def build_widget_attention_sidecar_payload(*, now: float | None = None) -> dict:
+    """Build the JSON payload for ``runtime/widget-attention.json``."""
+    return {
+        "schema_version": 1,
+        "boot_id": server_requests.boot_id(),
+        "attention_generation": server_requests.attention_generation(),
+        "published_at": time.time() if now is None else float(now),
+        "pid": os.getpid(),
+        "by_home": collect_attention_by_home(),
+    }
+
+
+def publish_widget_attention_sidecar(hermes_home=None, *, now: float | None = None) -> Path:
+    """Atomically publish ``runtime/widget-attention.json`` from the primary gateway (:9120)."""
+    target = widget_attention_sidecar_path(hermes_home)
+    with _SIDECAR_PUBLISH_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        payload = build_widget_attention_sidecar_payload(now=now)
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        tmp_path = target.parent / f".widget-attention.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, encoded)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp_path, target)
+        except BaseException:
+            if fd >= 0:
+                os.close(fd)
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+    return target
+
+
+def read_widget_attention_sidecar(
+    hermes_home=None,
+    *,
+    max_age_seconds: float = SIDECAR_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> dict:
+    """Read and validate ``runtime/widget-attention.json`` strictly read-only.
+
+    Raises :class:`WidgetAttentionSidecarUnavailable` when missing, malformed, or stale (>15s).
+    """
+    target = widget_attention_sidecar_path(hermes_home)
+    try:
+        raw = target.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, TypeError) as error:
+        raise WidgetAttentionSidecarUnavailable(f"widget attention sidecar unavailable: {error}") from error
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        raise WidgetAttentionSidecarUnavailable("widget attention sidecar schema invalid")
+    boot = data.get("boot_id")
+    gen = data.get("attention_generation")
+    published_at = data.get("published_at")
+    by_home = data.get("by_home")
+    if (
+        not isinstance(boot, str) or not boot
+        or type(gen) is not int or gen < 0
+        or isinstance(published_at, bool) or not isinstance(published_at, (int, float))
+        or not math.isfinite(published_at)
+        or not isinstance(by_home, dict)
+    ):
+        raise WidgetAttentionSidecarUnavailable("widget attention sidecar fields invalid")
+    current = time.time() if now is None else float(now)
+    age = current - float(published_at)
+    if age > max_age_seconds or age < -60.0:
+        raise WidgetAttentionSidecarUnavailable(f"widget attention sidecar stale ({age:.1f}s)")
+    return data
+
+
+def sidecar_page_attention(rows, home, sidecar: dict) -> dict:
+    """Project per-session attention for *home* from a validated sidecar payload."""
+    home_map = sidecar.get("by_home", {}).get(str(Path(home).resolve()))
+    if not isinstance(home_map, dict) or not home_map:
+        return {}
+    ids = {row["id"] for row in rows}
+    return {sid: dict(summary) for sid, summary in home_map.items() if sid in ids and isinstance(summary, dict)}
+
+
+class _WidgetAttentionPublisher:
+    """Loop-independent daemon thread that publishes ``runtime/widget-attention.json``."""
+
+    def __init__(self, hermes_home=None, *, interval: float = SIDECAR_HEARTBEAT_SECONDS) -> None:
+        from agent.memory_provider import spawn_context_thread
+
+        self._hermes_home = hermes_home
+        self._interval = max(0.05, float(interval))
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread = spawn_context_thread(
+            self._run, name="widget-attention-sidecar", daemon=True
+        )
+
+    def start(self) -> None:
+        server_requests.add_attention_listener(self._on_attention_change)
+        self._publish_safe()
+        self._thread.start()
+
+    def stop(self) -> None:
+        server_requests.remove_attention_listener(self._on_attention_change)
+        self._stop.set()
+        self._wake.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def _on_attention_change(self, _sid: str) -> None:
+        self._publish_safe()
+        self._wake.set()
+
+    def _publish_safe(self) -> None:
+        try:
+            publish_widget_attention_sidecar(self._hermes_home)
+        except OSError as error:
+            logging.getLogger(__name__).debug("widget attention sidecar publish skipped: %s", error)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(self._interval)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
+            self._publish_safe()
+
+
+def start_widget_attention_publisher(hermes_home=None, *, interval: float = SIDECAR_HEARTBEAT_SECONDS) -> None:
+    """Start (or restart) the loop-independent sidecar publisher thread on :9120."""
+    from hermes_cli.read_plane_mode import is_read_plane_only
+
+    if is_read_plane_only():
+        return
+    global _PUBLISHER
+    with _PUBLISHER_LOCK:
+        if _PUBLISHER is not None:
+            _PUBLISHER.stop()
+        publisher = _WidgetAttentionPublisher(hermes_home=hermes_home, interval=interval)
+        publisher.start()
+        _PUBLISHER = publisher
+
+
+def ensure_widget_attention_publisher(hermes_home=None) -> None:
+    """Idempotently ensure the sidecar publisher is running on :9120."""
+    from hermes_cli.read_plane_mode import is_read_plane_only
+
+    if is_read_plane_only():
+        return
+    global _PUBLISHER
+    with _PUBLISHER_LOCK:
+        if _PUBLISHER is not None and _PUBLISHER._thread.is_alive():
+            return
+        publisher = _WidgetAttentionPublisher(hermes_home=hermes_home)
+        publisher.start()
+        _PUBLISHER = publisher
+
+
+def stop_widget_attention_publisher() -> None:
+    """Stop the background sidecar publisher thread cleanly."""
+    global _PUBLISHER
+    with _PUBLISHER_LOCK:
+        if _PUBLISHER is not None:
+            _PUBLISHER.stop()
+            _PUBLISHER = None

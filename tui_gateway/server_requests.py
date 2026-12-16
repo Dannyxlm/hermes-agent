@@ -244,9 +244,18 @@ def add_attention_listener(listener: Callable[[str], None]) -> None:
             _attention_listeners.append(listener)
 
 
+def remove_attention_listener(listener: Callable[[str], None]) -> None:
+    with _lock:
+        if listener in _attention_listeners:
+            _attention_listeners.remove(listener)
+
+
 def _attention_changed(req: ServerRequest) -> None:
     if req.method not in _INBOX_KINDS:
         return
+    with _lock:
+        global _attention_generation
+        _attention_generation += 1
     for listener in list(_attention_listeners):  # noqa: PERF101 - listeners may mutate registration
         try:
             listener(req.sid)
@@ -744,11 +753,32 @@ _INBOX_KINDS = {
     "vault.unlock_prompt": "input", "vault.save_login": "input", "vault.code": "input",
     "display.install.sudo": "input",
 }
-_INBOX_EPOCH = uuid.uuid4().hex
+_BOOT_ID = uuid.uuid4().hex
+_INBOX_EPOCH = _BOOT_ID
+_attention_generation = 0
+
+
+def boot_id() -> str:
+    """Process-lifetime boot identifier paired with :func:`attention_generation`."""
+    return _BOOT_ID
 
 
 def inbox_epoch() -> str:
     return _INBOX_EPOCH
+
+
+def attention_generation() -> int:
+    """Monotonic counter incremented on every pending Inbox attention state change."""
+    with _lock:
+        return _attention_generation
+
+
+def bump_attention_generation() -> int:
+    """Increment and return the monotonic pending attention generation."""
+    with _lock:
+        global _attention_generation
+        _attention_generation += 1
+        return _attention_generation
 
 
 def attention_summaries(sids: list[str]) -> dict[str, dict]:

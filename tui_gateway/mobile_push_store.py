@@ -156,6 +156,8 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         os.close(descriptor)
         os.chmod(self.path, 0o600)
         self._lock = threading.RLock()
+        self._ro_lock = threading.RLock()
+        self._ro_db = None
         self.owner = process_owner()
         self._retained_at = None
         self._activity_cleanup_active = None
@@ -192,6 +194,35 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             except BaseException:
                 self._db.rollback()
                 raise
+
+    def _ensure_ro_db(self):
+        if self._ro_db is None:
+            from hermes_cli.sqlite_safe_read import connect_tracked
+            from sqlite_support import read_only_db_uri
+
+            conn = connect_tracked(
+                read_only_db_uri(self.path),
+                uri=True,
+                timeout=5,
+                check_same_thread=False,
+                tracking_path=self.path,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            self._ro_db = conn
+        return self._ro_db
+
+    @contextmanager
+    def ro_transaction(self):
+        """Deferred read-only snapshot on a dedicated RO connection (never contends with BEGIN IMMEDIATE)."""
+        with self._ro_lock:
+            conn = self._ensure_ro_db()
+            conn.execute("BEGIN DEFERRED")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
 
     def register(self, principal, scope, *, installation_id, connection_id, token, environment,
                  kind="alert", categories=("attention", "completion"), activity_id="", run_id="", preview_enabled=False, read_token=None):
@@ -890,5 +921,9 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             db.execute("DELETE FROM run_state WHERE run_id NOT IN (SELECT run_id FROM runs)")
 
     def close(self):
+        with self._ro_lock:
+            if self._ro_db is not None:
+                self._ro_db.close()
+                self._ro_db = None
         with self._lock:
             self._db.close()
