@@ -884,10 +884,17 @@ _HOOK_LOCK = threading.Lock()
 def _hook_stamp():
     from agent.prepared_scopes import scope_generation
     from agent.shell_hooks import allowlist_path
+    from hermes_cli.config_backend import config_version
     from hermes_constants import get_hermes_home
     home = get_hermes_home()
     parts = []
-    for path in (home / 'config.yaml', allowlist_path(), home / '.env'):
+    try:
+        parts.append(config_version(home / 'config.yaml'))
+    except FileNotFoundError:
+        parts.append(None)
+    except OSError:
+        return home, None
+    for path in (allowlist_path(), home / '.env'):
         try:
             stat = path.stat()
         except FileNotFoundError:

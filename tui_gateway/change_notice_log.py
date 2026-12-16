@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from hermes_cli.sqlite_safe_read import UntrackableConnectionError, connect_tracked
-from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
-from persistence.sqlite._schema_ddl import (
+from persistence.housekeeping.maintenance import (
+    SESSION_PROJECTION_FIELDS,
     SESSIONS_LIST_REVISION_KEY,
     SESSIONS_LIST_REVISION_TRIGGERS,
     SESSIONS_STRUCTURE_REVISION_KEY,

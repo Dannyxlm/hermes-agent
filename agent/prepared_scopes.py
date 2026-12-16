@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Iterator, Literal, Optional
 
 from hermes_cli.profile_env import env_file_generation
-from hermes_cli.config_backend import config_write_generation
+from hermes_cli.config_backend import config_version, config_write_generation
 from hermes_constants import hermes_home_key
 
 ScopeKind = Literal["profile", "launch"]
@@ -71,7 +71,7 @@ def cached_owner_scope(home: Path, prepare):
     when no Hermes writer bumped a generation. Never share an installed mapping."""
     generation = scope_generation()
     stamps = []
-    for path in (home, home / ".env", home / "config.yaml"):
+    for path in (home, home / ".env"):
         try:
             stat = path.stat()
         except FileNotFoundError:
@@ -80,6 +80,12 @@ def cached_owner_scope(home: Path, prepare):
             return prepare(home)
         else:
             stamps.append((stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+    try:
+        stamps.append(config_version(home / "config.yaml"))
+    except FileNotFoundError:
+        stamps.append(None)
+    except OSError:
+        return prepare(home)
     return _fresh(_owner_snapshot(home, generation, tuple(stamps), int(time.monotonic()), prepare))
 
 

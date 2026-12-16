@@ -25,6 +25,10 @@ __all__ = [
     "IMPORT_MAX_TOTAL_MESSAGES",
     "ORPHAN_REAP_END_REASON",
     "PRUNE_FILTER_NAMES",
+    "SESSIONS_LIST_REVISION_KEY",
+    "SESSIONS_LIST_REVISION_TRIGGERS",
+    "SESSIONS_STRUCTURE_REVISION_KEY",
+    "SESSIONS_STRUCTURE_REVISION_TRIGGERS",
     "SESSION_PROJECTION_FIELDS",
     "ExportedMessage",
     "ForeignImportResult",
@@ -88,6 +92,20 @@ SESSION_PROJECTION_FIELDS: tuple[str, ...] = (
     "id", "source", "session_key", "display_name", "model", "parent_session_id", "started_at", "ended_at", "end_reason", "message_count",
     "tool_call_count", "cwd", "git_branch", "git_repo_root", "title", "title_source", "profile_name", "archived", "pinned", "hidden",
     "last_read_at", "handoff_state", "project_id",
+)
+
+#: ``state_meta`` keys and trigger names tracking session list and structural placement revisions.
+SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"
+SESSIONS_LIST_REVISION_TRIGGERS: tuple[str, ...] = (
+    "sessions_list_revision_insert",
+    "sessions_list_revision_delete",
+    "sessions_list_revision_update",
+)
+SESSIONS_STRUCTURE_REVISION_KEY = "sessions_structure_revision"
+SESSIONS_STRUCTURE_REVISION_TRIGGERS: tuple[str, ...] = (
+    "sessions_structure_revision_insert",
+    "sessions_structure_revision_delete",
+    "sessions_structure_revision_update",
 )
 
 #: One exported transcript row: the stored row ``MessageRepository.read_transcript`` serves; ``as_wire_row()`` is its exported wire dict.

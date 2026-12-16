@@ -80,14 +80,14 @@ def _env_write_errors(log_msg: str):
 
 
 def _config_file_generation(profile: Optional[str]) -> tuple[Any, ...]:
+    from hermes_cli.config_backend import config_version
     from hermes_cli.web_swr_cache import WEB_SWR_CACHE
     from hermes_cli.config import get_config_path
 
     def _read_gen() -> tuple[Any, ...]:
         p = get_config_path()
         try:
-            st = p.stat()
-            stamp: Any = (str(p), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            stamp: Any = (str(p), config_version(p))
         except OSError:
             stamp = None
         return (

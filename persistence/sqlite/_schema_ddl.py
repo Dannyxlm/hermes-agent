@@ -5,7 +5,13 @@ import re
 import sqlite3
 from typing import Sequence
 
-from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
+from persistence.housekeeping.maintenance import (
+    SESSION_PROJECTION_FIELDS,
+    SESSIONS_LIST_REVISION_KEY,
+    SESSIONS_LIST_REVISION_TRIGGERS,
+    SESSIONS_STRUCTURE_REVISION_KEY,
+    SESSIONS_STRUCTURE_REVISION_TRIGGERS,
+)
 from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID
 
 # Pre-split logger identity so log filtering/capture is unchanged.
@@ -614,10 +620,6 @@ def create_state_meta_value_indexes(cursor: sqlite3.Cursor) -> None:
     for sql in (LOCAL_LINEAGE_INDEX_SQL, LOCAL_POLICY_TARGET_INDEX_SQL, LOCAL_RECEIPT_TARGET_INDEX_SQL):
         cursor.execute(sql)
 
-SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"
-SESSIONS_LIST_REVISION_TRIGGERS = (
-    "sessions_list_revision_insert", "sessions_list_revision_delete", "sessions_list_revision_update",
-)
 _LIST_REVISION_BUMP = (
     f"    INSERT INTO state_meta(key, value) VALUES ('{SESSIONS_LIST_REVISION_KEY}', 1)\n"
     "    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;\n"
@@ -644,12 +646,6 @@ BEGIN
 {_LIST_REVISION_BUMP}END;
 """
 
-SESSIONS_STRUCTURE_REVISION_KEY = "sessions_structure_revision"
-SESSIONS_STRUCTURE_REVISION_TRIGGERS = (
-    "sessions_structure_revision_insert",
-    "sessions_structure_revision_delete",
-    "sessions_structure_revision_update",
-)
 _STRUCTURE_REVISION_BUMP = (
     f"    INSERT INTO state_meta(key, value) VALUES ('{SESSIONS_STRUCTURE_REVISION_KEY}', 1)\n"
     "    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;\n"
