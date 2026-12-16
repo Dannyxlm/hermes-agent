@@ -325,6 +325,17 @@ def test_chore_returns_normally_processed_0_of_n_eligible_stores_emits_warning(t
         warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
         assert any("processed 0 of 2 eligible store(s)" in msg for msg in warnings), warnings
 
+        # 2b. Silent-skip regression returning eligible_stores=0, processed_stores=0 while 2 stores are durably due
+        caplog.clear()
+        disk_hk._LAST_STATE_META_TTL_OVERDUE_WARN.clear()
+        with caplog.at_level(logging.WARNING, logger="gateway.run"):
+            gateway_run._housekeeping_chore(
+                "state_meta TTL prune",
+                lambda: {"eligible_stores": 0, "processed_stores": 0},
+            )
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("processed 0 of 2 eligible store(s)" in msg for msg in warnings), warnings
+
         # 3. Real chore runs and completes on both stores -> NO WARNING emitted!
         caplog.clear()
         disk_hk._LAST_STATE_META_TTL_OVERDUE_WARN.clear()

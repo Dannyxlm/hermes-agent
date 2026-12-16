@@ -134,7 +134,7 @@ def check_state_meta_ttl_prune_overdue(
                 _LAST_STATE_META_TTL_OVERDUE_WARN.pop(db_key, None)
 
     if isinstance(result, Mapping) and "eligible_stores" in result and "processed_stores" in result:
-        eligible = int(result["eligible_stores"])
+        eligible = max(durable_eligible, int(result["eligible_stores"]))
         processed = int(result["processed_stores"])
     else:
         eligible = durable_eligible
