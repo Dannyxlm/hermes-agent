@@ -8,12 +8,13 @@ import asyncio
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional
 
 import hermes_yaml as yaml
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from hermes_cli.config import get_config_path, read_raw_config
 from hermes_cli.web_deps import late
@@ -89,9 +90,82 @@ _usage_caches: dict[tuple, Any] = {}
 _usage_caches_lock = threading.Lock()
 
 
-def _usage_cache_for(profile: Optional[str]):
-    from agent.insights_usage_cache import SessionUsageCache
+_USAGE_FOREGROUND_BUDGET_S = 2.5
 
+
+def _make_offlock_usage_cache(store_path: str, db_identity: tuple[int, int]):
+    """SessionUsageCache subclass that snapshots under ``self._lock`` and writes the JSON
+    sidecar strictly OUTSIDE ``self._lock`` so concurrent readers never stall behind disk I/O."""
+    from agent.insights_usage_cache import SessionUsageCache, _CHUNK, _WINDOW_ALL, _WINDOW_WITH_SOURCE
+
+    class _OffLockSaveSessionUsageCache(SessionUsageCache):
+        def collect(self, conn, cutoff: float, source: Optional[str] = None) -> tuple[list[dict], list[dict]]:
+            pending_payload: Optional[dict[str, Any]] = None
+            with self._lock:
+                if not self._loaded:
+                    self._loaded = True
+                    self._load()
+                sql, params = (_WINDOW_WITH_SOURCE, (cutoff, source)) if source else (_WINDOW_ALL, (cutoff,))
+                window = {row[0]: (row[1], row[2]) for row in conn.execute(sql, params).fetchall()}
+                stale = [
+                    sid for sid, fp in window.items()
+                    if (entry := self._entries.get(sid)) is None or entry.fingerprint != fp
+                ]
+                if len(self._entries) + len(stale) > self.max_entries:
+                    self._entries.clear()
+                    stale = list(window)
+                for start in range(0, len(stale), _CHUNK):
+                    self._tally_chunk(conn, {sid: window[sid] for sid in stale[start:start + _CHUNK]})
+                self.last_refreshed = len(stale)
+                if stale:
+                    self._dirty = True
+                if self._dirty and time.monotonic() - self._saved_at >= self.SAVE_INTERVAL_S:
+                    self._saved_at = time.monotonic()
+                    if self._store_path:
+                        pending_payload = {
+                            "version": self.STORE_VERSION,
+                            "db": self._db_identity,
+                            "entries": {
+                                sid: [
+                                    t.fingerprint[0],
+                                    t.fingerprint[1],
+                                    list(t.tool_names.items()),
+                                    list(t.call_names.items()),
+                                    [[name, list(entry)] for name, entry in t.skills.items()],
+                                ]
+                                for sid, t in self._entries.items()
+                            },
+                        }
+                    self._dirty = False
+                result = self._aggregate(window)
+            if pending_payload is not None and self._store_path:
+                self._write_payload_offlock(pending_payload)
+            return result
+
+        def _write_payload_offlock(self, payload: dict[str, Any]) -> None:
+            tmp = None
+            try:
+                directory = os.path.dirname(self._store_path)
+                os.makedirs(directory, mode=0o700, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(prefix=".usage-tallies-", dir=directory)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, separators=(",", ":"))
+                os.replace(tmp, self._store_path)
+                tmp = None
+            except Exception as exc:  # health: allow BLE001 -- sidecar persistence is best-effort
+                import logging as _logging
+                _logging.getLogger(__name__).debug("usage tally sidecar not saved (%s): %s", self._store_path, type(exc).__name__)
+            finally:
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+
+    return _OffLockSaveSessionUsageCache(store_path=store_path, db_identity=db_identity)
+
+
+def _usage_cache_for(profile: Optional[str]):
     path = _session_db_path_for_profile(profile)
     try:
         st = os.stat(path)
@@ -102,7 +176,7 @@ def _usage_cache_for(profile: Optional[str]):
         cache = _usage_caches.get(key)
         if cache is None:
             store = os.path.join(os.path.dirname(key[0]), "cache", "usage-tallies.json")
-            cache = _usage_caches[key] = SessionUsageCache(store_path=store, db_identity=(st.st_dev, st.st_ino))
+            cache = _usage_caches[key] = _make_offlock_usage_cache(store, (st.st_dev, st.st_ino))
         return cache
 
 
@@ -203,17 +277,67 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
         persistence.close()
 
 
+def _usage_db_generation(db_path) -> tuple[Any, ...]:
+    from pathlib import Path
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+
+    p = Path(db_path)
+    try:
+        st = p.stat()
+        ident: Any = (st.st_dev, st.st_ino)
+    except FileNotFoundError:
+        ident = None
+    except OSError:
+        ident = object()
+    ver = sqlite_data_version_token(p) if ident is not None else None
+    return (WEB_SWR_CACHE.route_epoch("/api/analytics/usage"), ident, ver)
+
+
 @router.get("/api/analytics/usage")
 async def get_usage_analytics(
     days: int = Query(30, ge=1, le=365),
     profile: Optional[str] = None,
+    request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
 ):
     """``days`` is clamped to 1-365 (idea from #74778): huge or non-positive
     values would force expensive full-history SQL and InsightsEngine work, or
     produce empty/inverted time windows. The UI only offers 7/30/90-day
     presets."""
-    with corrupt_store_as_status(_session_db_path_for_profile(profile)):
-        return await asyncio.to_thread(_get_usage_analytics, days, profile)
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        WEB_SWR_CACHE,
+        canonical_args,
+        verify_request_scope,
+        workspace_scope_id,
+    )
+
+    # Auth MUST be verified BEFORE cache lookup.
+    scope = verify_request_scope(request)
+    db_path = _session_db_path_for_profile(profile)
+
+    with corrupt_store_as_status(db_path):
+        data_gen = await asyncio.to_thread(_usage_db_generation, db_path)
+        cache_key = SwrRepresentationKey(
+            route="/api/analytics/usage",
+            operation="get_usage_analytics",
+            scope=scope,
+            workspace=workspace_scope_id(profile, str(db_path)),
+            args=canonical_args(days=int(days), profile=(profile or "").strip()),
+            data_generation=data_gen,
+        )
+
+        async def _build() -> dict[str, Any]:
+            return await asyncio.to_thread(_get_usage_analytics, days, profile)
+
+        return await WEB_SWR_CACHE.get_or_fetch(
+            cache_key,
+            _build,
+            fresh_ttl_s=10.0,
+            stale_ttl_s=60.0,
+            foreground_budget_s=_USAGE_FOREGROUND_BUDGET_S,
+            is_complete=lambda v: isinstance(v, dict) and "totals" in v and "daily" in v,
+        )
 
 
 _USAGE_KEYS = (

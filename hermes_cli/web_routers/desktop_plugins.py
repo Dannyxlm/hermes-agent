@@ -20,7 +20,7 @@ import os
 import stat
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from hermes_cli.desktop_plugin_halves import (
     INSTALL_ORIGIN,
@@ -112,9 +112,36 @@ def _root_reconciled() -> str:
     return str(root)
 
 
+def _dir_stamp(raw: str) -> object:
+    try:
+        target, _parts = _inside_root(raw)
+        st = target.stat()
+        return (str(target), st.st_dev, st.st_ino, st.st_mtime_ns)
+    except (HTTPException, OSError):
+        return object()
+
+
+def _file_stamp(raw: str) -> object:
+    try:
+        target, parts = _inside_root(raw)
+        if len(parts) != 2 or parts[1] not in _READABLE_FILES:
+            return object()
+        entry = target.parent.resolve(strict=True) / parts[1]
+        st = os.lstat(entry)
+        if not stat.S_ISREG(st.st_mode):
+            return object()
+        return (str(entry), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except (HTTPException, OSError):
+        return object()
+
+
 @router.get("/api/desktop-plugins/root")
 async def desktop_plugins_root_route() -> dict:
-    return {"root": await asyncio.to_thread(_root_reconciled)}
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+
+    root = await asyncio.to_thread(_root_reconciled)
+    WEB_SWR_CACHE.bump_epoch("/api/desktop-plugins")
+    return {"root": root}
 
 
 @router.post("/api/desktop-plugins/reconcile")
@@ -122,14 +149,66 @@ async def reconcile_desktop_plugins() -> dict:
     """Electron's ``reconcileDesktopPluginsReport``: re-run the copy after an install, update or removal, and
     name each package whose desktop half it refused and no later profile published, so the install tab does not
     report it as installed."""
-    return await asyncio.to_thread(reconcile_desktop_halves_report, get_default_hermes_root(), desktop_plugins_root())
+    from hermes_cli.web_swr_cache import WEB_SWR_CACHE
+
+    result = await asyncio.to_thread(reconcile_desktop_halves_report, get_default_hermes_root(), desktop_plugins_root())
+    WEB_SWR_CACHE.bump_epoch("/api/desktop-plugins")
+    return result
 
 
 @router.get("/api/desktop-plugins/list")
-async def list_desktop_plugins(path: str) -> dict:
-    return await asyncio.to_thread(_list, path)
+async def list_desktop_plugins(path: str, request: Request = None) -> dict:  # type: ignore[assignment]
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        WEB_SWR_CACHE,
+        canonical_args,
+        verify_request_scope,
+        workspace_scope_id,
+    )
+
+    scope = verify_request_scope(request)
+    stamp = await asyncio.to_thread(_dir_stamp, path)
+    cache_key = SwrRepresentationKey(
+        route="/api/desktop-plugins",
+        operation="list",
+        scope=scope,
+        workspace=workspace_scope_id(),
+        args=canonical_args(path=path),
+        data_generation=(WEB_SWR_CACHE.route_epoch("/api/desktop-plugins"), stamp),
+    )
+    return await WEB_SWR_CACHE.get_or_fetch(
+        cache_key,
+        lambda: asyncio.to_thread(_list, path),
+        fresh_ttl_s=3.0,
+        stale_ttl_s=15.0,
+        is_complete=lambda v: isinstance(v, dict) and "entries" in v,
+    )
 
 
 @router.get("/api/desktop-plugins/read")
-async def read_desktop_plugin_file(path: str) -> dict:
-    return await asyncio.to_thread(_read, path)
+async def read_desktop_plugin_file(path: str, request: Request = None) -> dict:  # type: ignore[assignment]
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        WEB_SWR_CACHE,
+        canonical_args,
+        verify_request_scope,
+        workspace_scope_id,
+    )
+
+    scope = verify_request_scope(request)
+    stamp = await asyncio.to_thread(_file_stamp, path)
+    cache_key = SwrRepresentationKey(
+        route="/api/desktop-plugins",
+        operation="read",
+        scope=scope,
+        workspace=workspace_scope_id(),
+        args=canonical_args(path=path),
+        data_generation=(WEB_SWR_CACHE.route_epoch("/api/desktop-plugins"), stamp),
+    )
+    return await WEB_SWR_CACHE.get_or_fetch(
+        cache_key,
+        lambda: asyncio.to_thread(_read, path),
+        fresh_ttl_s=5.0,
+        stale_ttl_s=30.0,
+        is_complete=lambda v: isinstance(v, dict) and "text" in v,
+    )
