@@ -2,8 +2,8 @@ import { type RefObject, useRef, useState } from 'react'
 
 import type { DesktopConnectionConfigInput, DesktopOauthLoginOptions } from '@/global'
 import { useI18n } from '@/i18n'
+import { wipeAuthBoundCaches } from '@/lib/auth-cache-lifecycle'
 import type { NotificationInput } from '@/store/notifications'
-import { clearAllSidebarSnapshots } from '@/store/sidebar-snapshot'
 
 import type { RemoteSetupHost } from './use-remote-setup'
 
@@ -153,8 +153,8 @@ export function useRemoteOAuth(options: RemoteOAuthOptions): RemoteOAuth {
 
     try {
       await window.hermesDesktop.oauthLogoutConnectionConfig(url)
-      // The signed-out account's chats must not paint on the next launch.
-      clearAllSidebarSnapshots()
+      // The signed-out account's chats and tails must not paint on the next launch.
+      wipeAuthBoundCaches({ reason: 'logout' })
 
       if (current()) {
         setOAuthConnected(false)

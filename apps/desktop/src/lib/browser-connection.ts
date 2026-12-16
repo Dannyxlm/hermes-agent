@@ -8,6 +8,7 @@ import type {
   HermesApiRequest,
   HermesConnection
 } from '@/global'
+import { wipeAuthBoundCaches } from '@/lib/auth-cache-lifecycle'
 import { confirmCloudMachineAwake, reachCloudMachine } from '@/lib/browser-cloud-open'
 import { WEBAPP_LAUNCH_REQUIRED, webappSignInRequired } from '@/lib/browser-launch-session'
 import { signInSavedConnection, signOutSavedConnection } from '@/lib/browser-saved-connection-oauth'
@@ -497,6 +498,7 @@ export function createBrowserConnectionBridge({
 
       const target = new URL(`${bootstrap.basePath}/login`, window.location.origin)
       target.searchParams.set('next', `${window.location.pathname}${window.location.search}${window.location.hash}`)
+      wipeAuthBoundCaches({ reason: 'reauth' })
       navigateToBrowserLogin(new BrowserReauthRequiredError('Sign in required', target.href))
 
       return { baseUrl: remoteUrl, connected: false, ok: false }
@@ -525,6 +527,7 @@ export function createBrowserConnectionBridge({
         throw new Error(`Sign out failed (${response.status})`)
       }
 
+      wipeAuthBoundCaches({ reason: 'logout' })
       const login = new URL(`${bootstrap.basePath}/login`, window.location.origin)
       navigateToBrowserLogin(new BrowserReauthRequiredError('Signed out', login.href))
 
