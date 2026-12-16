@@ -39,13 +39,86 @@
 import type { Element, ElementContent, Parent, Root } from 'hast'
 import { fromHtmlIsomorphic } from 'hast-util-from-html-isomorphic'
 import { toText } from 'hast-util-to-text'
-import katex from 'katex'
+import type KatexNamespace from 'katex'
 import remarkMath from 'remark-math'
 import type { Pluggable } from 'unified'
 import { SKIP, visitParents } from 'unist-util-visit-parents'
 import type { VFile } from 'vfile'
 
 import { LruCache } from '@/lib/lru-cache'
+
+type KatexModule = typeof KatexNamespace
+
+let katexModule: KatexModule | null = null
+let katexLoadPromise: Promise<KatexModule> | null = null
+const katexListeners = new Set<() => void>()
+
+const POTENTIAL_MATH_RE = /\$|\\\(|\\\[|```math\b|~~~math\b/
+
+export function hasPotentialMath(text: string): boolean {
+  return POTENTIAL_MATH_RE.test(text)
+}
+
+export function isKatexLoaded(): boolean {
+  return katexModule !== null
+}
+
+export function subscribeKatexLoaded(listener: () => void): () => void {
+  katexListeners.add(listener)
+
+  return () => {
+    katexListeners.delete(listener)
+  }
+}
+
+function hydratePendingMathNodes(katex: KatexModule): void {
+  if (typeof document === 'undefined') {
+    return
+  }
+
+  const pending = document.querySelectorAll<HTMLElement>('[data-katex-pending="1"]')
+
+  for (const node of pending) {
+    const value = node.textContent ?? ''
+    const displayMode = node.dataset.katexDisplay === '1'
+    const errorColor = node.dataset.katexErrorColor || 'var(--color-muted-foreground)'
+
+    try {
+      node.innerHTML = katex.renderToString(value, {
+        displayMode,
+        errorColor,
+        strict: 'ignore',
+        throwOnError: false
+      })
+    } catch {
+      // Leave raw source text visible on unexpected KaTeX failure.
+    }
+
+    node.removeAttribute('data-katex-pending')
+    node.classList.remove('hermes-katex-pending')
+  }
+}
+
+export function ensureKatexLoaded(): Promise<KatexModule> {
+  if (katexModule) {
+    return Promise.resolve(katexModule)
+  }
+
+  if (!katexLoadPromise) {
+    katexLoadPromise = Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([mod]) => {
+      katexModule = mod.default
+      hydratePendingMathNodes(katexModule)
+
+      for (const listener of katexListeners) {
+        listener()
+      }
+
+      return katexModule
+    })
+  }
+
+  return katexLoadPromise
+}
 
 interface KatexMemoOptions {
   /**
@@ -87,6 +160,7 @@ function cacheKey(displayMode: boolean, value: string): string {
  * fallback paints the equation in `errorColor` instead of erroring out.
  */
 function renderMath(
+  katex: KatexModule,
   value: string,
   displayMode: boolean,
   errorColor: string,
@@ -186,7 +260,31 @@ function createMemoizedRehypeKatex(options: KatexMemoOptions = {}): Pluggable {
         let cached = cache.get(key)
 
         if (!cached) {
-          cached = renderMath(value, displayMode, errorColor, file, scope)
+          if (!katexModule) {
+            void ensureKatexLoaded()
+
+            const placeholder: ElementContent = {
+              type: 'element',
+              tagName: 'span',
+              properties: {
+                className: ['hermes-katex-pending'],
+                'data-katex-display': displayMode ? '1' : '0',
+                'data-katex-error-color': errorColor,
+                'data-katex-pending': '1'
+              },
+              children: [{ type: 'text', value }]
+            }
+
+            const index = parent.children.indexOf(scope as ElementContent)
+
+            if (index !== -1) {
+              parent.children.splice(index, 1, placeholder)
+            }
+
+            return SKIP
+          }
+
+          cached = renderMath(katexModule, value, displayMode, errorColor, file, scope)
           cache.set(key, cached)
         }
 

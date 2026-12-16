@@ -260,7 +260,6 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
 
   const reconcile = () => {
     const groups = new Set(content.querySelectorAll<HTMLElement>(GROUP))
-    const viewportRect = viewport.getBoundingClientRect()
 
     for (const group of observed) {
       if (!groups.has(group)) {
@@ -276,22 +275,13 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
         intersections.observe(group)
         observed.add(group)
       }
-
-      // A row commit can rehome a turn before IO delivers. Measure only outer
-      // boxes here; never force layout inside content-visibility's skipped rows.
-      const rect = group.getBoundingClientRect()
-
-      if (rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
-        visible.add(group)
-        sizes.observe(group)
-      } else {
-        visible.delete(group)
-        sizes.unobserve(group)
-      }
     }
 
-    cancelAnimationFrame(frame)
-    measure()
+    // Let IntersectionObserver asynchronously populate `visible` for newly
+    // mounted groups and coalesce layout reads into the next animation frame
+    // instead of forcing synchronous getBoundingClientRect() per group inside
+    // useLayoutEffect on every streaming commit.
+    schedule()
   }
 
   sizes.observe(viewport)

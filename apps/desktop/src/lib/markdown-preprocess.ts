@@ -1372,7 +1372,117 @@ function normalizeFenceBlocks(text: string): string {
   return out.join('\n')
 }
 
-export function preprocessMarkdown(text: string): string {
+const SOURCES_HEADER_MULTILINE_RE = /^[ \t]*(?:#{1,6}[ \t]*)?(?:\*\*)?sources:?(?:\*\*)?[ \t]*\r?$/im
+const REASONING_ANY_RE = new RegExp(`</?(?:${REASONING_TAGS})>|^[ \\t]*<(?:${REASONING_TAG_PREFIXES})?$`, 'im')
+const SETTLED_HTML_TAG_RE = /<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s|>|\/|$)/
+const DIRECTIVE_MARKER_RE = /(?:^|\n)[ \t]*:::/
+
+const PREPROCESS_EXACT_CACHE_MAX = 64
+const preprocessExactCache = new Map<string, string>()
+
+const PREPROCESS_APPEND_CACHE_MAX = 4
+const PREPROCESS_APPEND_MIN_LENGTH = 512
+
+interface PreprocessAppendEntry {
+  output: string
+  settledInputLength: number
+  settledOutput: string
+  text: string
+}
+
+const preprocessAppendCache: PreprocessAppendEntry[] = []
+
+interface BoundaryScanState {
+  inBracketDisplay: boolean
+  inDollarDisplay: boolean
+  inFenceChar: string
+  inFenceLen: number
+}
+
+function stepBoundaryScanLine(line: string, state: BoundaryScanState): void {
+  if (state.inFenceChar) {
+    const closeMatch = line.match(FENCE_CLOSE_LINE_RE)
+
+    if (closeMatch && closeMatch[1][0] === state.inFenceChar && closeMatch[1].length >= state.inFenceLen) {
+      state.inFenceChar = ''
+      state.inFenceLen = 0
+    }
+
+    return
+  }
+
+  const openMatch = line.match(FENCE_OPEN_LINE_RE)
+
+  if (openMatch && !(openMatch[2][0] === '`' && (openMatch[3] || '').includes('`'))) {
+    state.inFenceChar = openMatch[2][0]
+    state.inFenceLen = openMatch[2].length
+
+    return
+  }
+
+  if (LATEX_DISPLAY_OPEN_LINE_RE.test(line)) {
+    state.inBracketDisplay = true
+  } else if (LATEX_DISPLAY_CLOSE_LINE_RE.test(line)) {
+    state.inBracketDisplay = false
+  } else if (!state.inBracketDisplay) {
+    const dollarMatches = line.replace(INLINE_CODE_SPLIT_RE, '').match(/(?<!\\)\$\$/g)
+
+    if (dollarMatches && dollarMatches.length % 2 === 1) {
+      state.inDollarDisplay = !state.inDollarDisplay
+    }
+  }
+}
+
+/**
+ * Find the latest `\n\n` boundary strictly before the streaming tail where
+ * block-level preprocessing state is closed (no open code fence, no open `$$`
+ * or `\[` display math, no open directive, no HTML tags that could alter
+ * `clampHtmlNestingDepth` across the seam).
+ *
+ * Returns `0` when no safe split point exists.
+ */
+function findSettledPreprocessBoundary(text: string): number {
+  if (text.length < PREPROCESS_APPEND_MIN_LENGTH) {
+    return 0
+  }
+
+  // Global passes: Sources citations retroactively retain `[n]` markers in
+  // earlier prose, reasoning blocks merge across seams, and HTML/directives
+  // can span multiple paragraphs. Bail cleanly to the full pass when present.
+  if (
+    SOURCES_HEADER_MULTILINE_RE.test(text) ||
+    REASONING_ANY_RE.test(text) ||
+    SETTLED_HTML_TAG_RE.test(text) ||
+    DIRECTIVE_MARKER_RE.test(text)
+  ) {
+    return 0
+  }
+
+  const lines = text.split('\n')
+  const state: BoundaryScanState = { inBracketDisplay: false, inDollarDisplay: false, inFenceChar: '', inFenceLen: 0 }
+  let offset = 0
+  let lastSafeBoundary = 0
+
+  // Never split inside the last line so a trailing `\n\n` stays in the suffix
+  // until the next block actually starts.
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    const line = lines[i]
+    const nextOffset = offset + line.length + 1
+    stepBoundaryScanLine(line, state)
+
+    const isClosed = !state.inFenceChar && !state.inDollarDisplay && !state.inBracketDisplay
+
+    if (line.length === 0 && i > 0 && isClosed && lines[i + 1].length > 0) {
+      lastSafeBoundary = nextOffset
+    }
+
+    offset = nextOffset
+  }
+
+  return lastSafeBoundary
+}
+
+export function preprocessMarkdownFull(text: string): string {
   const cleaned = stripReasoningBlocks(text).replace(PREVIEW_MARKER_RE, '')
   const scrubbed = scrubBacktickNoise(cleaned)
   const normalizedFences = normalizeFenceBlocks(scrubbed)
@@ -1401,6 +1511,103 @@ export function preprocessMarkdown(text: string): string {
       )
     })
     .join('')
+}
+
+function rememberPreprocessAppend(
+  text: string,
+  output: string,
+  settledInputLength: number,
+  settledOutput: string
+): void {
+  if (text.length < PREPROCESS_APPEND_MIN_LENGTH) {
+    return
+  }
+
+  const index = preprocessAppendCache.findIndex(
+    entry => text.length >= entry.text.length && text.startsWith(entry.text)
+  )
+
+  if (index !== -1) {
+    preprocessAppendCache.splice(index, 1)
+  }
+
+  preprocessAppendCache.push({ output, settledInputLength, settledOutput, text })
+
+  if (preprocessAppendCache.length > PREPROCESS_APPEND_CACHE_MAX) {
+    preprocessAppendCache.shift()
+  }
+}
+
+export function preprocessMarkdown(text: string): string {
+  const exact = preprocessExactCache.get(text)
+
+  if (exact !== undefined) {
+    preprocessExactCache.delete(text)
+    preprocessExactCache.set(text, exact)
+
+    return exact
+  }
+
+  let output: string | null = null
+  let settledInputLength = 0
+  let settledOutput = ''
+
+  // Try incremental settled-prefix reuse when streaming appends to a known lineage.
+  if (text.length >= PREPROCESS_APPEND_MIN_LENGTH) {
+    for (let i = preprocessAppendCache.length - 1; i >= 0; i -= 1) {
+      const entry = preprocessAppendCache[i]
+
+      if (entry.settledInputLength > 0 && text.length > entry.text.length && text.startsWith(entry.text)) {
+        const suffix = text.slice(entry.settledInputLength)
+
+        // Late `Sources` header, reasoning tags, HTML tags, or directives in the
+        // appended suffix invalidate the prefix assumption — fall back to full pass.
+        if (
+          !SOURCES_HEADER_MULTILINE_RE.test(suffix) &&
+          !REASONING_ANY_RE.test(suffix) &&
+          !SETTLED_HTML_TAG_RE.test(suffix) &&
+          !DIRECTIVE_MARKER_RE.test(suffix)
+        ) {
+          output = entry.settledOutput + preprocessMarkdownFull(suffix)
+
+          // Advance the settled boundary incrementally when new settled blocks landed.
+          const localBoundary = findSettledPreprocessBoundary(suffix)
+
+          if (localBoundary > 0) {
+            settledInputLength = entry.settledInputLength + localBoundary
+            settledOutput = entry.settledOutput + preprocessMarkdownFull(suffix.slice(0, localBoundary))
+          } else {
+            settledInputLength = entry.settledInputLength
+            settledOutput = entry.settledOutput
+          }
+        }
+
+        break
+      }
+    }
+  }
+
+  if (output === null) {
+    output = preprocessMarkdownFull(text)
+
+    if (text.length >= PREPROCESS_APPEND_MIN_LENGTH) {
+      const boundary = findSettledPreprocessBoundary(text)
+
+      if (boundary > 0) {
+        settledInputLength = boundary
+        settledOutput = preprocessMarkdownFull(text.slice(0, boundary))
+      }
+    }
+  }
+
+  rememberPreprocessAppend(text, output, settledInputLength, settledOutput)
+  preprocessExactCache.set(text, output)
+
+  if (preprocessExactCache.size > PREPROCESS_EXACT_CACHE_MAX) {
+    preprocessExactCache.delete(preprocessExactCache.keys().next().value as string)
+  }
+
+  return output
 }
 
 /**

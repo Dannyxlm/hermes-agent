@@ -1,15 +1,54 @@
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
-import { bracketMatching, indentOnInput, LanguageDescription } from '@codemirror/language'
-import { languages } from '@codemirror/language-data'
-import { Compartment, EditorState } from '@codemirror/state'
-import { Decoration, drawSelection, EditorView, keymap, lineNumbers } from '@codemirror/view'
-import { type RefObject, useEffect, useRef } from 'react'
+import type * as CodeMirrorCommands from '@codemirror/commands'
+import type * as CodeMirrorLanguage from '@codemirror/language'
+import type * as CodeMirrorLanguageData from '@codemirror/language-data'
+import type * as CodeMirrorState from '@codemirror/state'
+import type { Compartment } from '@codemirror/state'
+import type * as CodeMirrorView from '@codemirror/view'
+import type { EditorView } from '@codemirror/view'
+import { type RefObject, useEffect, useRef, useState } from 'react'
 
 import { tryFormatJson } from '@/lib/json-format'
 import { cn } from '@/lib/utils'
 import { useTheme } from '@/themes/context'
 
-import { githubEditorTheme } from './code-editor-theme'
+import type * as CodeEditorTheme from './code-editor-theme'
+
+type CodeMirrorRuntime = {
+  commands: typeof CodeMirrorCommands
+  language: typeof CodeMirrorLanguage
+  languageData: typeof CodeMirrorLanguageData
+  state: typeof CodeMirrorState
+  view: typeof CodeMirrorView
+  theme: typeof CodeEditorTheme
+  layoutTheme: ReturnType<typeof EditorView.theme>
+  framedTheme: ReturnType<typeof EditorView.theme>
+}
+
+let codeMirrorPromise: Promise<CodeMirrorRuntime> | null = null
+
+function loadCodeMirror(): Promise<CodeMirrorRuntime> {
+  if (!codeMirrorPromise) {
+    codeMirrorPromise = Promise.all([
+      import('@codemirror/commands'),
+      import('@codemirror/language'),
+      import('@codemirror/language-data'),
+      import('@codemirror/state'),
+      import('@codemirror/view'),
+      import('./code-editor-theme')
+    ]).then(([commands, language, languageData, state, view, theme]) => ({
+      commands,
+      language,
+      languageData,
+      state,
+      view,
+      theme,
+      layoutTheme: createLayoutTheme(view.EditorView),
+      framedTheme: view.EditorView.theme({ '.cm-line': { padding: '0' } })
+    }))
+  }
+
+  return codeMirrorPromise
+}
 
 type FormatOutcome = { ok: true } | { ok: false; error: string }
 
@@ -68,13 +107,13 @@ interface CodeEditorProps {
 // Focus treatment for the active range: a subtle wash on its lines, and
 // everything OUTSIDE dimmed — the document recedes so the block you're in
 // reads as "you are here".
-function blockHighlight(range: { from: number; to: number }) {
-  return EditorView.decorations.compute([], state => {
+function blockHighlight(viewMod: typeof CodeMirrorView, range: { from: number; to: number }) {
+  return viewMod.EditorView.decorations.compute([], state => {
     const clamp = (pos: number) => Math.max(0, Math.min(pos, state.doc.length))
-    const active = Decoration.line({ class: 'cm-hermes-active-block' })
+    const active = viewMod.Decoration.line({ class: 'cm-hermes-active-block' })
     // Inline style, not a theme class: theme rules are scoped per-extension
     // and line opacity must never lose that fight.
-    const dimmed = Decoration.line({ attributes: { style: 'opacity:0.5;transition:opacity 120ms ease-out' } })
+    const dimmed = viewMod.Decoration.line({ attributes: { style: 'opacity:0.5;transition:opacity 120ms ease-out' } })
     const first = state.doc.lineAt(clamp(range.from)).number
     const last = state.doc.lineAt(clamp(range.to)).number
     const marks = []
@@ -83,7 +122,7 @@ function blockHighlight(range: { from: number; to: number }) {
       marks.push((n >= first && n <= last ? active : dimmed).range(state.doc.line(n).from))
     }
 
-    return Decoration.set(marks)
+    return viewMod.Decoration.set(marks)
   })
 }
 
@@ -109,65 +148,59 @@ const ROW_HEIGHT = '1.25rem'
 const CODE_SIZE = '0.7rem'
 const GUTTER_COLOR = 'color-mix(in oklab, var(--muted-foreground) 55%, transparent)'
 
-const LAYOUT_THEME = EditorView.theme({
-  '&': {
-    WebkitFontSmoothing: 'antialiased',
-    backgroundColor: 'transparent',
-    height: '100%'
-  },
-  // CM's base theme ships `.cm-content { padding: 4px 0 }` (~5px top/bottom).
-  // Zero it explicitly so pane + framed interiors match SourceView flush-top.
-  '.cm-content': {
-    fontFamily: MONO_FONT,
-    fontSize: CODE_SIZE,
-    fontWeight: '400',
-    lineHeight: ROW_HEIGHT,
-    padding: '0',
-    paddingBottom: '0',
-    paddingTop: '0'
-  },
-  '.cm-gutters': {
-    backgroundColor: 'transparent',
-    border: 'none',
-    color: GUTTER_COLOR,
-    fontFamily: MONO_FONT,
-    fontSize: CODE_SIZE
-  },
-  // Two-class selector to beat CM's base `.cm-lineNumbers .cm-gutterElement`.
-  '.cm-lineNumbers .cm-gutterElement': {
-    boxSizing: 'border-box',
-    fontVariantNumeric: 'tabular-nums',
-    fontWeight: '400',
-    lineHeight: ROW_HEIGHT,
-    minWidth: '2.25rem',
-    padding: '0 0.5rem 0 0',
-    textAlign: 'right'
-  },
-  '.cm-line': {
-    fontFamily: MONO_FONT,
-    fontSize: CODE_SIZE,
-    fontWeight: '400',
-    lineHeight: ROW_HEIGHT,
-    padding: '0 0.625rem'
-  },
-  '.cm-scroller': {
-    fontFamily: MONO_FONT,
-    fontSize: CODE_SIZE,
-    lineHeight: ROW_HEIGHT,
-    overflow: 'auto'
-  },
-  '.cm-hermes-active-block': {
-    backgroundColor: 'color-mix(in srgb, var(--dt-foreground) 5%, transparent)'
-  }
-})
-
-// Framed = prose editing (SOUL.md, skills, memories): no line-number gutter (it
-// shoved text right and made the left inset dwarf the top), and zero the line's
-// own horizontal padding so the host's uniform `p-2` is the ONLY inset — even
-// breathing room on all four sides. Long lines wrap rather than scroll.
-const FRAMED_THEME = EditorView.theme({
-  '.cm-line': { padding: '0' }
-})
+function createLayoutTheme(EditorViewCtor: typeof EditorView) {
+  return EditorViewCtor.theme({
+    '&': {
+      WebkitFontSmoothing: 'antialiased',
+      backgroundColor: 'transparent',
+      height: '100%'
+    },
+    // CM's base theme ships `.cm-content { padding: 4px 0 }` (~5px top/bottom).
+    // Zero it explicitly so pane + framed interiors match SourceView flush-top.
+    '.cm-content': {
+      fontFamily: MONO_FONT,
+      fontSize: CODE_SIZE,
+      fontWeight: '400',
+      lineHeight: ROW_HEIGHT,
+      padding: '0',
+      paddingBottom: '0',
+      paddingTop: '0'
+    },
+    '.cm-gutters': {
+      backgroundColor: 'transparent',
+      border: 'none',
+      color: GUTTER_COLOR,
+      fontFamily: MONO_FONT,
+      fontSize: CODE_SIZE
+    },
+    // Two-class selector to beat CM's base `.cm-lineNumbers .cm-gutterElement`.
+    '.cm-lineNumbers .cm-gutterElement': {
+      boxSizing: 'border-box',
+      fontVariantNumeric: 'tabular-nums',
+      fontWeight: '400',
+      lineHeight: ROW_HEIGHT,
+      minWidth: '2.25rem',
+      padding: '0 0.5rem 0 0',
+      textAlign: 'right'
+    },
+    '.cm-line': {
+      fontFamily: MONO_FONT,
+      fontSize: CODE_SIZE,
+      fontWeight: '400',
+      lineHeight: ROW_HEIGHT,
+      padding: '0 0.625rem'
+    },
+    '.cm-scroller': {
+      fontFamily: MONO_FONT,
+      fontSize: CODE_SIZE,
+      lineHeight: ROW_HEIGHT,
+      overflow: 'auto'
+    },
+    '.cm-hermes-active-block': {
+      backgroundColor: 'color-mix(in srgb, var(--dt-foreground) 5%, transparent)'
+    }
+  })
+}
 
 // A deliberately small CodeMirror 6 surface for *spot edits* — not an IDE: line
 // numbers, history, selection, bracket matching, syntax highlighting. No fold
@@ -193,10 +226,12 @@ export function CodeEditor({
   const { resolvedMode } = useTheme()
   const hostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
-  const languageConf = useRef(new Compartment())
-  const themeConf = useRef(new Compartment())
-  const highlightConf = useRef(new Compartment())
-  const editableConf = useRef(new Compartment())
+  const cmRef = useRef<CodeMirrorRuntime | null>(null)
+  const languageConf = useRef<Compartment | null>(null)
+  const themeConf = useRef<Compartment | null>(null)
+  const highlightConf = useRef<Compartment | null>(null)
+  const editableConf = useRef<Compartment | null>(null)
+  const [editorReady, setEditorReady] = useState(false)
   const onCancelRef = useRef(onCancel)
   const onChangeRef = useRef(onChange)
   const onCursorChangeRef = useRef(onCursorChange)
@@ -218,104 +253,127 @@ export function CodeEditor({
       return
     }
 
-    const isDark = resolvedMode === 'dark'
+    let cancelled = false
+    let mountedView: EditorView | null = null
 
-    const save = () => {
-      onSaveRef.current?.()
-
-      return true
-    }
-
-    const runFormatJson = () => {
-      if (!formatJsonRef.current || !viewRef.current) {
-        return false
+    void loadCodeMirror().then(cm => {
+      if (cancelled) {
+        return
       }
 
-      applyFormatJson(viewRef.current, error => onFormatJsonErrorRef.current?.(error))
+      cmRef.current = cm
+      const langComp = new cm.state.Compartment()
+      const themeComp = new cm.state.Compartment()
+      const highlightComp = new cm.state.Compartment()
+      const editableComp = new cm.state.Compartment()
+      languageConf.current = langComp
+      themeConf.current = themeComp
+      highlightConf.current = highlightComp
+      editableConf.current = editableComp
 
-      return true
-    }
+      const isDark = resolvedMode === 'dark'
 
-    const state = EditorState.create({
-      doc: initialValue,
-      extensions: [
-        // Gutter only outside framed mode — framed prose reads better flush.
-        ...(framed ? [] : [lineNumbers()]),
-        history(),
-        drawSelection(),
-        indentOnInput(),
-        bracketMatching(),
-        keymap.of([
-          ...defaultKeymap,
-          ...historyKeymap,
-          indentWithTab,
-          { key: 'Mod-s', preventDefault: true, run: save },
-          { key: 'Mod-Enter', preventDefault: true, run: save },
-          ...(formatJson ? [{ key: 'Mod-Shift-f', preventDefault: true, run: runFormatJson }] : []),
-          {
-            key: 'Escape',
-            run: () => {
-              if (!onCancelRef.current) {
-                return false
+      const save = () => {
+        onSaveRef.current?.()
+
+        return true
+      }
+
+      const runFormatJson = () => {
+        if (!formatJsonRef.current || !viewRef.current) {
+          return false
+        }
+
+        applyFormatJson(viewRef.current, error => onFormatJsonErrorRef.current?.(error))
+
+        return true
+      }
+
+      const state = cm.state.EditorState.create({
+        doc: initialValue,
+        extensions: [
+          // Gutter only outside framed mode — framed prose reads better flush.
+          ...(framed ? [] : [cm.view.lineNumbers()]),
+          cm.commands.history(),
+          cm.view.drawSelection(),
+          cm.language.indentOnInput(),
+          cm.language.bracketMatching(),
+          cm.view.keymap.of([
+            ...cm.commands.defaultKeymap,
+            ...cm.commands.historyKeymap,
+            cm.commands.indentWithTab,
+            { key: 'Mod-s', preventDefault: true, run: save },
+            { key: 'Mod-Enter', preventDefault: true, run: save },
+            ...(formatJson ? [{ key: 'Mod-Shift-f', preventDefault: true, run: runFormatJson }] : []),
+            {
+              key: 'Escape',
+              run: () => {
+                if (!onCancelRef.current) {
+                  return false
+                }
+
+                onCancelRef.current()
+
+                return true
               }
-
-              onCancelRef.current()
-
-              return true
             }
+          ]),
+          langComp.of([]),
+          themeComp.of(cm.theme.githubEditorTheme(isDark)),
+          highlightComp.of([]),
+          editableComp.of(cm.state.EditorState.readOnly.of(disabled)),
+          cm.view.EditorView.updateListener.of(update => {
+            if (update.docChanged) {
+              onChangeRef.current(update.state.doc.toString())
+            }
+
+            if (update.selectionSet || update.docChanged) {
+              onCursorChangeRef.current?.(update.state.selection.main.head)
+            }
+          }),
+          cm.layoutTheme,
+          // Standalone edits (SOUL.md, skills, memories) are prose, not code —
+          // wrap long lines instead of scrolling horizontally, and drop the gutter
+          // inset. Pane previews stay flush/scrolling to mirror their SourceView.
+          ...(framed ? [cm.view.EditorView.lineWrapping, cm.framedTheme] : [])
+        ]
+      })
+
+      const view = new cm.view.EditorView({ parent: host, state })
+      mountedView = view
+      viewRef.current = view
+
+      if (apiRef) {
+        apiRef.current = {
+          focus: () => viewRef.current?.focus(),
+          formatJson: () => {
+            const current = viewRef.current
+
+            if (!current || !formatJsonRef.current) {
+              return { ok: false, error: 'JSON formatting is not enabled for this editor' }
+            }
+
+            return applyFormatJson(current)
+          },
+          setCursor: pos => {
+            const clamped = Math.max(0, Math.min(pos, view.state.doc.length))
+            view.dispatch({ scrollIntoView: true, selection: { anchor: clamped } })
+            view.focus()
           }
-        ]),
-        languageConf.current.of([]),
-        themeConf.current.of(githubEditorTheme(isDark)),
-        highlightConf.current.of([]),
-        editableConf.current.of(EditorState.readOnly.of(disabled)),
-        EditorView.updateListener.of(update => {
-          if (update.docChanged) {
-            onChangeRef.current(update.state.doc.toString())
-          }
-
-          if (update.selectionSet || update.docChanged) {
-            onCursorChangeRef.current?.(update.state.selection.main.head)
-          }
-        }),
-        LAYOUT_THEME,
-        // Standalone edits (SOUL.md, skills, memories) are prose, not code —
-        // wrap long lines instead of scrolling horizontally, and drop the gutter
-        // inset. Pane previews stay flush/scrolling to mirror their SourceView.
-        ...(framed ? [EditorView.lineWrapping, FRAMED_THEME] : [])
-      ]
-    })
-
-    const view = new EditorView({ parent: host, state })
-    viewRef.current = view
-
-    if (apiRef) {
-      apiRef.current = {
-        focus: () => viewRef.current?.focus(),
-        formatJson: () => {
-          const view = viewRef.current
-
-          if (!view || !formatJsonRef.current) {
-            return { ok: false, error: 'JSON formatting is not enabled for this editor' }
-          }
-
-          return applyFormatJson(view)
-        },
-        setCursor: pos => {
-          const clamped = Math.max(0, Math.min(pos, view.state.doc.length))
-          view.dispatch({ scrollIntoView: true, selection: { anchor: clamped } })
-          view.focus()
         }
       }
-    }
 
-    // Focus on mount so entering edit mode (button or double-click) lands the
-    // caret in the buffer ready to type, no extra click required.
-    view.focus()
+      // Focus on mount so entering edit mode (button or double-click) lands the
+      // caret in the buffer ready to type, no extra click required.
+      view.focus()
+      setEditorReady(true)
+    })
 
     return () => {
-      view.destroy()
+      cancelled = true
+      mountedView?.destroy()
       viewRef.current = null
+      setEditorReady(false)
 
       if (apiRef) {
         apiRef.current = null
@@ -328,48 +386,76 @@ export function CodeEditor({
 
   // Load + apply syntax highlighting for the file's language (lazy per language).
   useEffect(() => {
+    const cm = cmRef.current
+    const langComp = languageConf.current
+
+    if (!editorReady || !cm || !langComp) {
+      return
+    }
+
     let cancelled = false
-    const description = LanguageDescription.matchFilename(languages, baseName(filePath))
+    const description = cm.language.LanguageDescription.matchFilename(cm.languageData.languages, baseName(filePath))
 
     if (!description) {
-      viewRef.current?.dispatch({ effects: languageConf.current.reconfigure([]) })
+      viewRef.current?.dispatch({ effects: langComp.reconfigure([]) })
 
       return
     }
 
     void description.load().then(support => {
       if (!cancelled && viewRef.current) {
-        viewRef.current.dispatch({ effects: languageConf.current.reconfigure(support) })
+        viewRef.current.dispatch({ effects: langComp.reconfigure(support) })
       }
     })
 
     return () => {
       cancelled = true
     }
-  }, [filePath])
+  }, [editorReady, filePath])
 
   useEffect(() => {
+    const cm = cmRef.current
+    const themeComp = themeConf.current
+
+    if (!editorReady || !cm || !themeComp) {
+      return
+    }
+
     viewRef.current?.dispatch({
-      effects: themeConf.current.reconfigure(githubEditorTheme(resolvedMode === 'dark'))
+      effects: themeComp.reconfigure(cm.theme.githubEditorTheme(resolvedMode === 'dark'))
     })
-  }, [resolvedMode])
+  }, [editorReady, resolvedMode])
 
   const highlightFrom = highlight?.from
   const highlightTo = highlight?.to
 
   useEffect(() => {
+    const cm = cmRef.current
+    const highlightComp = highlightConf.current
+
+    if (!editorReady || !cm || !highlightComp) {
+      return
+    }
+
     viewRef.current?.dispatch({
-      effects: highlightConf.current.reconfigure(
+      effects: highlightComp.reconfigure(
         highlightFrom !== undefined && highlightTo !== undefined
-          ? blockHighlight({ from: highlightFrom, to: highlightTo })
+          ? blockHighlight(cm.view, { from: highlightFrom, to: highlightTo })
           : []
       )
     })
-  }, [highlightFrom, highlightTo])
+  }, [editorReady, highlightFrom, highlightTo])
 
   useEffect(() => {
-    viewRef.current?.dispatch({ effects: editableConf.current.reconfigure(EditorState.readOnly.of(disabled)) })
-  }, [disabled])
+    const cm = cmRef.current
+    const editableComp = editableConf.current
+
+    if (!editorReady || !cm || !editableComp) {
+      return
+    }
+
+    viewRef.current?.dispatch({ effects: editableComp.reconfigure(cm.state.EditorState.readOnly.of(disabled)) })
+  }, [editorReady, disabled])
 
   if (!framed) {
     return <div className={cn('h-full min-h-0 overflow-hidden', className)} ref={hostRef} />

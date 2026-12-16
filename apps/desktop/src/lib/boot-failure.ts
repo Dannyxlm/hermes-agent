@@ -1,7 +1,13 @@
 import { PORTAL_SHELL_RELEASE_ENABLED } from '@hermes/shared/portal-shell-flag'
 
-// Inlined: the notice shows when renderer assets may not load, so the wing cannot be a second request.
-import wingUrl from '../assets/catalog-wing-retro.svg?inline'
+// Lightweight inline silhouette (~300 B) rather than inlining the 255 KB raster
+// wing SVG into the entry chunk: the notice shows when renderer assets may not
+// load, so the wing cannot be a second request, while keeping index.js lean.
+const WING_MASK_URL =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 78 157"><path fill="#fff" d="M72 4C46 16 24 44 12 80 5 102 3 128 8 153c14-14 31-24 49-29-14-3-26-10-33-21 15 3 31 0 43-8-14-2-26-10-32-22 15 2 30-3 41-13-13-1-24-8-29-19 12 0 23-6 31-16-8-2-14-9-16-18 4-1 7-2 10-3z"/></svg>'
+  )
 
 import { isTransparentWindow } from './transparent-windows'
 const SHELL_CHOICE_KEY = 'hermes.desktop.agentShell.v1'
@@ -84,7 +90,7 @@ function brandWing(): HTMLElement {
       aspectRatio: '78.1 / 156.92',
       background,
       left: `${left}%`,
-      mask: `url("${wingUrl}") center / contain no-repeat`,
+      mask: `url("${WING_MASK_URL}") center / contain no-repeat`,
       maskMode: 'luminance',
       position: 'absolute',
       rotate: '45deg',
@@ -150,8 +156,8 @@ export function showBootFailure(
 
   const buttonChrome = (filled: boolean) => ({
     font: '500 0.875rem/1.25rem system-ui, sans-serif',
-    color: filled ? palette?.accentForeground ?? 'inherit' : 'inherit',
-    background: filled ? palette?.accent ?? 'transparent' : 'transparent',
+    color: filled ? (palette?.accentForeground ?? 'inherit') : 'inherit',
+    background: filled ? (palette?.accent ?? 'transparent') : 'transparent',
     border: filled && palette ? 'none' : '1px solid currentColor',
     borderRadius: '2.5px',
     padding: '8px 20px',

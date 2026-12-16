@@ -18,13 +18,17 @@
  *  - `ui.*` — the design language, so plugin UI looks native by default.
  */
 import { computed, type ReadableAtom } from 'nanostores'
+import { type ComponentProps, createElement, lazy, Suspense } from 'react'
 
 import { capabilityScoped, getApiRequestConnection } from '@/api/client'
 import { mutateSessionFenced } from '@/api/sessions'
+import type { CapabilitiesView as CapabilitiesViewType } from '@/app/capabilities'
+import type { ConnectorsTab as ConnectorsTabType } from '@/app/capabilities/connectors/connectors-tab'
 import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { openSession, type OpenSessionIntent } from '@/app/open-session'
 import { $activeOverviewKey, $overviewPaneVisible, toggleOverviewPane } from '@/app/redesign/developer-tool-panel'
 import { syncWorkspaceRoute } from '@/app/routes'
+import type { ToolsetConfigPanel as ToolsetConfigPanelType } from '@/app/settings/toolset-config-panel'
 import type { ClientSessionState } from '@/app/types'
 import {
   $newSessionTabAction,
@@ -1496,22 +1500,17 @@ export type { DesktopSettingKey, DesktopSettingValues } from './settings'
 // -- ui: the design language --------------------------------------------------
 
 export type { ViewportRect } from './viewport'
-/** THE whole Capabilities surface (Skills / Tools / MCP tabs, installed
- *  lists, full-skill detail pane, embedded hub picker with one-click
- *  installs). For plugin dialogs pass `embedded` (tab state stays local —
- *  never touches the page router) and `fixedProfile` to pin every tab to one
- *  bot's backend; the internal profile selector hides itself. Add
- *  `fixedConnection` (registry connection id) to pin a bot living on another
- *  registered gateway — probe `CapabilitiesView.supportsFixedConnection` first;
- *  builds without it would route the pin to the ACTIVE gateway. Bot Mode's
- *  Advanced section is the reference consumer. */
-export { CapabilitiesView } from '@/app/capabilities'
-/** THE Connectors tab core Capabilities renders — managed apps, the user's
- *  own MCP servers, plugin servers and the catalog, with per-server enable,
- *  sign-in and live probes. Renders anywhere under the app router (a plugin
- *  dialog); pass a live `gateway` (see `host.getGateway()`) and the `profile`
- *  to scope it to one bot. */
-export { ConnectorsTab } from '@/app/capabilities/connectors/connectors-tab'
+const LazyCapabilitiesView = lazy(() => import('@/app/capabilities').then(m => ({ default: m.CapabilitiesView })))
+const LazyConnectorsTab = lazy(() => import('@/app/capabilities/connectors/connectors-tab').then(m => ({ default: m.ConnectorsTab })))
+
+export function CapabilitiesView(props: ComponentProps<typeof CapabilitiesViewType>) {
+  return createElement(Suspense, { fallback: null }, createElement(LazyCapabilitiesView, props))
+}
+CapabilitiesView.supportsFixedConnection = true as const
+
+export function ConnectorsTab(props: ComponentProps<typeof ConnectorsTabType>) {
+  return createElement(Suspense, { fallback: null }, createElement(LazyConnectorsTab, props))
+}
 // Every contribution surface, plugin-reachable: register keybinds, palette
 // commands, routes, themes, panes, composer extensions, and bar items with
 // the same area ids + payload types core uses.
@@ -1604,11 +1603,10 @@ export { APPEARANCE_AREAS } from '@/app/settings/appearance-contrib'
  *  never an Off/On pill pair. Use them for preference rows in plugin panes and
  *  dialogs so they line up with core Settings. */
 export { ListRow, ToggleRow } from '@/app/settings/primitives'
-/** THE full per-toolset config panel core Settings renders — provider picker,
- *  env vars / API keys, model catalog picker, and post-setup runners. Route-
- *  decoupled (the "manage keys" deep link is a no-op outside the router); pass
- *  `toolset`, optional `onConfiguredChange`, and an optional `profile`. */
-export { ToolsetConfigPanel } from '@/app/settings/toolset-config-panel'
+const LazyToolsetConfigPanel = lazy(() => import('@/app/settings/toolset-config-panel').then(m => ({ default: m.ToolsetConfigPanel })))
+export function ToolsetConfigPanel(props: ComponentProps<typeof ToolsetConfigPanelType>) {
+  return createElement(Suspense, { fallback: null }, createElement(LazyToolsetConfigPanel, props))
+}
 /** THE model catalog menu — the same searchable, provider-grouped, family-
  *  collapsing picker the chat composer uses, including the per-row
  *  thinking/effort/fast submenu. Drive it with a `ModelMenuController`: the

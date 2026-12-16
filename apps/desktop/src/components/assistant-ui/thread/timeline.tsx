@@ -33,6 +33,84 @@ const SCROLL_REVEAL_MS = 900
 export const ownViewport = (root: HTMLElement | null): HTMLElement | null =>
   (root?.closest('[data-session-anchor]') ?? document).querySelector<HTMLElement>(VIEWPORT)
 
+interface TimelineIdMessageLike {
+  readonly id: string
+  readonly role: string
+}
+
+/**
+ * Memoized O(1) user-ID signature cache for the thread timeline. Avoids
+ * O(N) `.filter().map().join()` on unchanged arrays (composer typing) and
+ * tail-only assistant streaming updates while remaining exact across
+ * same-length edits and history replacement.
+ */
+export function createUserIdsSignatureCache() {
+  let prevMessages: readonly TimelineIdMessageLike[] | null = null
+  let prevValue = ''
+
+  return (messages: readonly TimelineIdMessageLike[]): string => {
+    if (messages === prevMessages) {
+      return prevValue
+    }
+
+    const len = messages.length
+    const prev = prevMessages
+
+    if (prev && len === prev.length && len > 0) {
+      let prefixSame = true
+
+      for (let i = 0; i < len - 1; i += 1) {
+        if (messages[i] !== prev[i]) {
+          prefixSame = false
+
+          break
+        }
+      }
+
+      if (prefixSame && messages[len - 1].role === prev[len - 1].role && messages[len - 1].id === prev[len - 1].id) {
+        prevMessages = messages
+
+        return prevValue
+      }
+    }
+
+    if (prev && len === prev.length + 1 && prev.length > 0) {
+      let prefixSame = true
+
+      for (let i = 0; i < prev.length; i += 1) {
+        if (messages[i] !== prev[i]) {
+          prefixSame = false
+
+          break
+        }
+      }
+
+      if (prefixSame) {
+        const last = messages[len - 1]
+        const next = last.role === 'user' ? (prevValue ? `${prevValue}\n${last.id}` : last.id) : prevValue
+        prevMessages = messages
+        prevValue = next
+
+        return next
+      }
+    }
+
+    const ids: string[] = []
+
+    for (let i = 0; i < len; i += 1) {
+      if (messages[i].role === 'user') {
+        ids.push(messages[i].id)
+      }
+    }
+
+    const next = ids.join('\n')
+    prevMessages = messages
+    prevValue = next
+
+    return next
+  }
+}
+
 /** Hidden rails do not subscribe to streaming messages or measure layout. */
 export const ThreadTimeline: FC = () => {
   const paneVisible = usePaneVisible()
@@ -51,21 +129,14 @@ const ActiveThreadTimeline: FC = () => {
   const auiRef = useRef(aui)
   auiRef.current = aui
 
+  const [storeIdsSelector] = useState(() => createUserIdsSignatureCache())
+  const [runtimeIdsSelector] = useState(() => createUserIdsSignatureCache())
+
   // The store contains older prompts even when the runtime/DOM only paints a tail.
   // Read text only when user IDs change, never for assistant streaming deltas.
-  const storeIds = useStoreSelector(view.$messages, messages =>
-    messages
-      .filter(m => m.role === 'user')
-      .map(m => m.id)
-      .join('\n')
-  )
+  const storeIds = useStoreSelector(view.$messages, storeIdsSelector)
 
-  const runtimeIds = useAuiState(s =>
-    s.thread.messages
-      .filter(m => m.role === 'user')
-      .map(m => m.id)
-      .join('\n')
-  )
+  const runtimeIds = useAuiState(s => runtimeIdsSelector(s.thread.messages))
 
   const previous = useRef<TimelineEntry[]>([])
 
@@ -383,12 +454,7 @@ const ActiveThreadTimeline: FC = () => {
         height: `min(${railEntries.length * 0.4375}rem, 50%)`
       }}
     >
-      <TimelineRail
-        activeIndex={activeIndex}
-        entries={railEntries}
-        loadingId={loadingId}
-        onJump={jumpTo}
-      />
+      <TimelineRail activeIndex={activeIndex} entries={railEntries} loadingId={loadingId} onJump={jumpTo} />
     </div>
   )
 }

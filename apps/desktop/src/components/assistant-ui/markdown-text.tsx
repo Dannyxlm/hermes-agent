@@ -16,7 +16,9 @@ import {
   type ReactNode,
   useContext,
   useDeferredValue,
-  useMemo
+  useEffect,
+  useMemo,
+  useSyncExternalStore
 } from 'react'
 import { defaultRemarkPlugins } from 'streamdown'
 
@@ -37,7 +39,13 @@ import { detectArtifact } from '@/lib/artifact-detect'
 import { renderMediaTags } from '@/lib/chat-messages/parts'
 import { ExternalLink, normalizeExternalUrl, PrettyLink } from '@/lib/external-link'
 import { parseGithubPrUrl } from '@/lib/github-pr-links'
-import { createMemoizedMathPlugin } from '@/lib/katex-memo'
+import {
+  createMemoizedMathPlugin,
+  ensureKatexLoaded,
+  hasPotentialMath,
+  isKatexLoaded,
+  subscribeKatexLoaded
+} from '@/lib/katex-memo'
 import { parseLinearIssueUrl } from '@/lib/linear-issue-links'
 import { parseMarkdownIntoBlocksCached } from '@/lib/markdown-blocks'
 import { preprocessMarkdown } from '@/lib/markdown-preprocess'
@@ -84,7 +92,8 @@ import { paragraphPlainText, TranscriptDirectiveLeaf, useResolvedParagraph } fro
 // MarkdownCodeBlock owns fenced code through assistant-ui's SyntaxHighlighter
 // override. Its viewport gate loads Shiki only for a visible, settled fence.
 // A second code plugin would load all grammars on the first paragraph.
-const MARKDOWN_PLUGINS = { math: createMemoizedMathPlugin({ singleDollarTextMath: true }) }
+const MARKDOWN_PLUGINS_PENDING = { math: createMemoizedMathPlugin({ singleDollarTextMath: true }) }
+const MARKDOWN_PLUGINS_LOADED = { math: createMemoizedMathPlugin({ singleDollarTextMath: true }) }
 
 const REMARK_PLUGINS = [
   ...Object.values(defaultRemarkPlugins),
@@ -148,8 +157,14 @@ function flattenChildrenToText(node: unknown): string {
 
 function isPrivateIPv4([a, b]: number[]): boolean {
   // 0/8, 10/8, 127/8, 169.254/16, 172.16/12, 192.168/16.
-  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168)
+  )
 }
 
 /** Loopback, unspecified, link-local and RFC 1918 hosts, read from the PARSED hostname, so decimal,
@@ -179,12 +194,21 @@ function PreviewOnlyMarkdownLink({ children, className, href }: ComponentProps<'
     target = null
   }
 
-  if (!target || !['http:', 'https:'].includes(target.protocol) || target.username || target.password ||
-    isPrivateNetworkHost(target.hostname)) {
+  if (
+    !target ||
+    !['http:', 'https:'].includes(target.protocol) ||
+    target.username ||
+    target.password ||
+    isPrivateNetworkHost(target.hostname)
+  ) {
     return <span>{children}</span>
   }
 
-  return <ExternalLink className={cn('wrap-anywhere', className)} href={target.href}>{children}</ExternalLink>
+  return (
+    <ExternalLink className={cn('wrap-anywhere', className)} href={target.href}>
+      {children}
+    </ExternalLink>
+  )
 }
 
 interface TrackedLinkInput {
@@ -784,9 +808,20 @@ function MarkdownTextSurface({
     [boxDir, decorateText, disableArtifacts, previewOnly, scratchpad]
   )
 
+  const katexLoaded = useSyncExternalStore(subscribeKatexLoaded, isKatexLoaded, isKatexLoaded)
+  const mayContainMath = !katexLoaded && text.length <= MAX_MARKDOWN_CHARS && hasPotentialMath(text)
+
+  useEffect(() => {
+    if (mayContainMath) {
+      void ensureKatexLoaded()
+    }
+  }, [mayContainMath])
+
   if (text.length > MAX_MARKDOWN_CHARS) {
     return <HugeTextFallback containerClassName={containerClassName} text={text} />
   }
+
+  const markdownPlugins = katexLoaded ? MARKDOWN_PLUGINS_LOADED : MARKDOWN_PLUGINS_PENDING
 
   return (
     // Last line of defence for the whole markdown surface — assistant answers,
@@ -828,7 +863,7 @@ function MarkdownTextSurface({
             parseMarkdownIntoBlocksFn={
               isStreaming ? parseMarkdownIntoBlocksCached : parseSettledMarkdownIntoBlocksCached
             }
-            plugins={MARKDOWN_PLUGINS}
+            plugins={markdownPlugins}
             preprocess={preprocessWithTailRepair}
             remarkPlugins={REMARK_PLUGINS}
           />

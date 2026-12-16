@@ -41,10 +41,76 @@ const exactCache = new Map<string, { blocks: string[]; settled: boolean }>()
 
 // Streaming messages grow monotonically, and only a handful stream at once
 // (main reply + reasoning part, maybe a tile). A tiny ring is enough; each
-// entry holds the last parse for one growing text lineage.
+// entry holds the last parse for one growing text lineage alongside its
+// precomputed settled prefix (dropping the last 2 content blocks for Setext
+// underline safety) so each streaming append avoids O(blocks) rescans and
+// O(prefix) slice copies.
 const APPEND_CACHE_MAX = 4
-const APPEND_CACHE_MIN_LENGTH = 2048
-const appendCache: { blocks: string[]; text: string }[] = []
+const APPEND_CACHE_MIN_LENGTH = 512
+
+interface AppendCacheEntry {
+  blocks: string[]
+  settledBlocks: string[]
+  settledLength: number
+  text: string
+  valid: boolean
+}
+
+const appendCache: AppendCacheEntry[] = []
+
+function computeSettledPrefix(
+  text: string,
+  blocks: string[]
+): Pick<AppendCacheEntry, 'settledBlocks' | 'settledLength' | 'valid'> {
+  let totalLength = 0
+
+  for (const block of blocks) {
+    totalLength += block.length
+  }
+
+  if (totalLength !== text.length) {
+    return { settledBlocks: [], settledLength: 0, valid: false }
+  }
+
+  // Settled boundary: drop the last TWO content blocks (skipping any
+  // whitespace-only blocks around them). Dropping only the single last content
+  // block is unsound: appended text can retroactively merge the previous
+  // parse's last two blocks into one. The trigger is a trailing Setext
+  // underline — `marked` only treats `-`/`=` as an underline for the paragraph
+  // ABOVE it, so a settled `"#e\n5\n-"` lexes as ["#e\n", "5\n-"], but growing
+  // the tail to `"#e\n5\n-p2=kj:c"` collapses both into one paragraph. The
+  // block before the last is the deepest an append can reach (the underline
+  // consumes exactly one preceding block), so re-lexing the last two is safe;
+  // earlier blocks are fenced off by settled blank lines.
+  let keep = blocks.length
+
+  for (let dropped = 0; dropped < 2 && keep > 0; dropped += 1) {
+    while (keep > 0 && !blocks[keep - 1].trim()) {
+      keep -= 1
+    }
+
+    if (keep > 0) {
+      keep -= 1
+    }
+  }
+
+  if (keep === 0) {
+    return { settledBlocks: [], settledLength: 0, valid: true }
+  }
+
+  const settledBlocks = blocks.slice(0, keep)
+  let settledLength = 0
+
+  for (const block of settledBlocks) {
+    settledLength += block.length
+  }
+
+  if (settledLength > text.length) {
+    return { settledBlocks: [], settledLength: 0, valid: false }
+  }
+
+  return { settledBlocks, settledLength, valid: true }
+}
 
 function rememberAppend(text: string, blocks: string[]): void {
   if (text.length < APPEND_CACHE_MIN_LENGTH) {
@@ -52,7 +118,7 @@ function rememberAppend(text: string, blocks: string[]): void {
   }
 
   // Replace the lineage this text grew from (its cached prefix), else push.
-  const index = appendCache.findIndex(entry => text.startsWith(entry.text))
+  const index = appendCache.findIndex(entry => text.length >= entry.text.length && text.startsWith(entry.text))
 
   if (index !== -1) {
     // Another message can still render this prefix. Retain entries seen by a
@@ -67,61 +133,48 @@ function rememberAppend(text: string, blocks: string[]): void {
     appendCache.splice(index, 1)
   }
 
-  appendCache.push({ blocks, text })
+  const { settledBlocks, settledLength, valid } = computeSettledPrefix(text, blocks)
+  appendCache.push({ blocks, settledBlocks, settledLength, text, valid })
 
   if (appendCache.length > APPEND_CACHE_MAX) {
     appendCache.shift()
   }
 }
 
+// Streamdown's `parseMarkdownIntoBlocks` collapses the entire document into a
+// single block whenever a footnote reference or definition (`[^id]`) is present
+// so footnotes resolve across blocks. Fall back to a full lex if one appears.
+const FOOTNOTE_RE = /\[\^[^\]\s]+\]/
+
 function lexIncrementally(text: string): null | string[] {
-  const entry = appendCache.find(cached => text.length > cached.text.length && text.startsWith(cached.text))
+  let entry: AppendCacheEntry | undefined
+
+  for (let i = appendCache.length - 1; i >= 0; i -= 1) {
+    const candidate = appendCache[i]
+
+    if (
+      candidate.valid &&
+      candidate.settledLength > 0 &&
+      text.length > candidate.text.length &&
+      text.startsWith(candidate.text)
+    ) {
+      entry = candidate
+
+      break
+    }
+  }
 
   if (!entry) {
     return null
   }
 
-  // Settled boundary: drop the last TWO content blocks (skipping any
-  // whitespace-only blocks around them). Dropping only the single last content
-  // block is unsound: appended text can retroactively merge the previous
-  // parse's last two blocks into one. The trigger is a trailing Setext
-  // underline — `marked` only treats `-`/`=` as an underline for the paragraph
-  // ABOVE it, so a settled `"#e\n5\n-"` lexes as ["#e\n", "5\n-"], but growing
-  // the tail to `"#e\n5\n-p2=kj:c"` collapses both into one paragraph. The
-  // block before the last is the deepest an append can reach (the underline
-  // consumes exactly one preceding block), so re-lexing the last two is safe;
-  // earlier blocks are fenced off by settled blank lines. join('') === text
-  // still holds either way, so the reconstruction check below can't catch this.
-  let keep = entry.blocks.length
+  const suffix = text.slice(entry.settledLength)
 
-  for (let dropped = 0; dropped < 2 && keep > 0; dropped += 1) {
-    while (keep > 0 && !entry.blocks[keep - 1].trim()) {
-      keep -= 1
-    }
-
-    if (keep > 0) {
-      keep -= 1
-    }
-  }
-
-  if (keep === 0) {
+  if (FOOTNOTE_RE.test(suffix)) {
     return null
   }
 
-  const settled = entry.blocks.slice(0, keep)
-  let settledLength = 0
-
-  for (const block of settled) {
-    settledLength += block.length
-  }
-
-  // Defensive reconstruction check — the splitter's join(blocks) === text
-  // property is what makes offsets exact. If it ever doesn't hold, full lex.
-  if (settledLength > entry.text.length || !text.startsWith(entry.text.slice(0, settledLength), 0)) {
-    return null
-  }
-
-  return [...settled, ...parseMarkdownIntoBlocks(text.slice(settledLength))]
+  return [...entry.settledBlocks, ...parseMarkdownIntoBlocks(suffix)]
 }
 
 export function parseMarkdownIntoBlocksCached(markdown: string, streaming = true): string[] {
