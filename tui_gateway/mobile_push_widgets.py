@@ -1,7 +1,13 @@
 """Read-only widget capabilities over the existing per-device push projection."""
 
+from contextlib import contextmanager
 import hashlib
+import os
+from pathlib import Path
 import re
+import sqlite3
+import threading
+import time
 
 
 def reader_digest(token):
@@ -24,15 +30,20 @@ class WidgetPushStore:
             SET token_hash=excluded.token_hash, expires_at=excluded.expires_at""",
             (digest, *identity, expires))
 
-    def widget_reader(self, token):
+    def _widget_reader_on(self, db, token):
         try:
             digest = reader_digest(token)
         except ValueError:
             return None
+        row = db.execute(
+            "SELECT * FROM widget_readers WHERE token_hash=? AND expires_at>?",
+            (digest, self.clock()),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def widget_reader(self, token):
         with self._lock:
-            row = self._db.execute("SELECT * FROM widget_readers WHERE token_hash=? AND expires_at>?",
-                                   (digest, self.clock())).fetchone()
-            return dict(row) if row else None
+            return self._widget_reader_on(self._db, token)
 
     def register_widget_inbox(self, principal, *, installation_id, connection_id, profile, home, token):
         from pathlib import Path
@@ -55,20 +66,24 @@ class WidgetPushStore:
                 "snapshot_path": "/api/mobile/widgets/snapshot", "protocol_version": 2}
 
     def widget_inbox_grant(self, token):
-        with self._lock:
-            reader = self.widget_reader(token)
+        # One deferred RO transaction binds reader revocation and grant lookup atomically.
+        with self.ro_transaction() as db:
+            reader = self._widget_reader_on(db, token)
             if reader is None:
                 raise PermissionError("widget credential expired")
-            row = self._db.execute("SELECT * FROM widget_inbox_grants WHERE principal=? AND installation_id=? AND connection_id=?",
-                tuple(reader[k] for k in ('principal', 'installation_id', 'connection_id'))).fetchone()
+            row = db.execute(
+                "SELECT * FROM widget_inbox_grants WHERE principal=? AND installation_id=? AND connection_id=?",
+                tuple(reader[k] for k in ("principal", "installation_id", "connection_id")),
+            ).fetchone()
             if row is None:
                 raise PermissionError("Inbox grant required")
             return {**reader, **dict(row)}
 
     def widget_snapshot(self, token):
-        # One transaction binds credential validation and data selection to logout.
-        with self.transaction() as db:
-            reader = self.widget_reader(token)
+        # One deferred RO transaction on a dedicated RO connection binds credential
+        # validation and data selection to logout without acquiring BEGIN IMMEDIATE.
+        with self.ro_transaction() as db:
+            reader = self._widget_reader_on(db, token)
             if reader is None:
                 raise PermissionError("widget credential expired")
             rows = db.execute("""SELECT r.* FROM runs r JOIN subscriptions s ON r.scope=s.scope
@@ -117,3 +132,63 @@ class WidgetPushStore:
             VALUES (?,?,?,?,?,0,?,?,?,'completion')""", (str(uuid.uuid4()), sub['id'], event_id, run['run_id'],
             json.dumps({"aps": {"content-changed": True}}), collapse,
             min(sub['expires_at'], now + 3600), prior if prior is not None else now + 2))
+
+
+class ReadOnlyWidgetStore(WidgetPushStore):
+    """Strictly read-only widget capability reader for the :9121 read plane.
+
+    Never creates directories or files, never chmods, never runs DDL, and never
+    opens a read-write SQLite connection.
+    """
+
+    def __init__(self, path, clock=time.time):
+        self.path = Path(path)
+        self.clock = clock
+        self._ro_lock = threading.RLock()
+        self._ro_db = None
+        self._ro_identity = None
+
+    def _ensure_ro_db(self):
+        stat = os.stat(self.path)
+        identity = (stat.st_dev, stat.st_ino)
+        if self._ro_db is not None and self._ro_identity != identity:
+            self._ro_db.close()
+            self._ro_db = None
+        if self._ro_db is None:
+            from hermes_cli.sqlite_safe_read import connect_tracked
+            from sqlite_support import read_only_db_uri
+
+            conn = connect_tracked(
+                read_only_db_uri(self.path),
+                uri=True,
+                timeout=5,
+                check_same_thread=False,
+                tracking_path=self.path,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            self._ro_db = conn
+            self._ro_identity = identity
+        return self._ro_db
+
+    @contextmanager
+    def ro_transaction(self):
+        with self._ro_lock:
+            conn = self._ensure_ro_db()
+            conn.execute("BEGIN DEFERRED")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+
+    def widget_reader(self, token):
+        with self.ro_transaction() as db:
+            return self._widget_reader_on(db, token)
+
+    def close(self):
+        with self._ro_lock:
+            if self._ro_db is not None:
+                self._ro_db.close()
+                self._ro_db = None
+                self._ro_identity = None
