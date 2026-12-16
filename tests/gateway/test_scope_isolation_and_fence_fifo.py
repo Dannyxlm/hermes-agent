@@ -44,12 +44,11 @@ async def test_owner_scope_never_shares_an_installed_dict(tmp_path):
         with remember_prepared(b, (installed, {}), scope_generation()):
             assert prepared_for(a) is None and prepared_for(b, 'launch') is None
             with owner_scope(second):
-                assert refresh_installed_secret_scope(b) is True
                 current_secret_scope().clear()
             assert prepared_for(b)[0][key] == 'updated'
             with owner_scope(first):
                 assert key not in current_secret_scope()
-            invalidate_env_file_cache()
+            assert refresh_installed_secret_scope(b)
             assert prepared_for(b) is None
     async with async_owner_scope(first):
         assert key not in current_secret_scope()
@@ -168,14 +167,19 @@ async def test_fence_refuses_pre_stop_waiters_and_rotation_preserves_followers(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('transition', ['retire', 'rotate', 'remove', 'generation'])
+@pytest.mark.parametrize('transition', ['retire', 'rotate', 'remove', 'generation', 'settle', 'claim'])
 async def test_resume_rechecks_after_worker_read(tmp_path, monkeypatch, transition):
     authority = await _authority(tmp_path, monkeypatch, None)
     connection = AuthorityConnection(authority, object(), {'user_id': 'owner'})
     entered, release = threading.Event(), threading.Event()
     resolve = connection._resume_target
+    stream = authority.sessions['s'].event_stream
+    if transition == 'settle':
+        stream.execution = {'execution_generation': 1}
+    reads = []
 
     def held(ref):
+        reads.append(stream.execution.get('execution_generation'))
         result = resolve(ref)
         entered.set()
         assert release.wait(10)
@@ -186,14 +190,23 @@ async def test_resume_rechecks_after_worker_read(tmp_path, monkeypatch, transiti
         req = {'method': 'session.resume', 'params': {'session_id': 's'}}
         task = asyncio.create_task(connection.dispatch(req))
         assert await asyncio.to_thread(entered.wait, 5)
-        if transition == 'retire':
-            authority.retired = True
-        elif transition == 'rotate':
-            authority.rotated_owners['s'] = 'new'
-        elif transition == 'generation':
-            authority.sessions['s'].event_stream.execution = {'execution_generation': 77}
-        else:
-            del authority.sessions['s']
+        if transition in {'settle', 'claim'}:
+            if transition == 'claim':
+                authority.executing['s'] = 1
+                stream.execution = {'execution_generation': 1, 'authority_epoch': authority.epoch}
+            else:
+                stream.execution = {}
+            release.set()
+            assert 'result' in await task
+            assert reads == ([1, None] if transition == 'settle' else [None, 1])
+            return
+        changes = {
+            'retire': lambda: setattr(authority, 'retired', True),
+            'rotate': lambda: authority.rotated_owners.update(s='new'),
+            'generation': lambda: stream.execution.update(execution_generation=77),
+            'remove': lambda: authority.sessions.pop('s'),
+        }
+        changes[transition]()
         release.set()
         reason = {'retire': 'runtime_retired', 'remove': 'not_found'}.get(transition, 'stale_generation')
         assert (await task)['error']['message'] == reason
@@ -330,3 +343,217 @@ async def test_local_rotation_retargets_queued_automation_in_the_same_fifo(tmp_p
         await owner.close()
         store.close_all_db_handles()
         close_stores_under(home)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('plugin', [False, True])
+async def test_revoke_retires_prepared_and_worker_copies(tmp_path, monkeypatch, plugin):
+    from types import SimpleNamespace
+    from agent import prepared_scopes
+    from agent.secret_scope import current_secret_scope, refresh_installed_secret_scope
+    from gateway.session_authorities import async_owner_scope, owner_scope
+    from hermes_cli import env_loader, plugins
+
+    home = tmp_path / 'served'
+    home.mkdir()
+    owner = scoped_owner(home)
+    external = {'ISOLATION_FIXTURE': 'old'}
+    monkeypatch.setattr(prepared_scopes, 'time', SimpleNamespace(monotonic=lambda: 1))
+    monkeypatch.setattr(env_loader, 'get_secret_source_values', lambda path: external.copy())
+    async with async_owner_scope(owner):
+        installed = current_secret_scope()
+        assert installed['ISOLATION_FIXTURE'] == 'old'
+        with prepared_scopes.remember_prepared(home, (installed, {}), prepared_scopes.scope_generation()):
+            if plugin:
+                manager = plugins.PluginManager()
+                manager._plugin_secret_sources_reconciled = True
+                monkeypatch.setattr('agent.secret_sources.registry.list_plugin_sources', list)
+                monkeypatch.setattr(env_loader, 'load_hermes_dotenv', lambda **kwargs: external.clear())
+                await asyncio.to_thread(manager._refresh_secret_sources_after_discovery)
+            else:
+                external.clear()
+                assert refresh_installed_secret_scope(home)
+            assert 'ISOLATION_FIXTURE' not in installed
+            with owner_scope(owner):
+                assert 'ISOLATION_FIXTURE' not in current_secret_scope()
+            async with async_owner_scope(owner):
+                assert 'ISOLATION_FIXTURE' not in current_secret_scope()
+
+
+@pytest.mark.parametrize('failure', ['config', 'allowlist'])
+def test_hook_revoke_retries_after_transient_failure(tmp_path, monkeypatch, failure):
+    import json
+    from types import SimpleNamespace
+    from agent import shell_hooks
+    from gateway import run
+    from gateway.session_policy import refresh_profile_hooks
+    from hermes_cli.plugins import get_plugin_manager
+    from tests.gateway.test_shell_hook_resync import _cfg, _wired
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.delenv('HERMES_ACCEPT_HOOKS', raising=False)
+    monkeypatch.setattr(get_plugin_manager(), '_hooks', {})
+    policy = SimpleNamespace(ignore_user_config=False)
+    config = tmp_path / 'config.yaml'
+    config.write_text(json.dumps(_cfg('fixture')))
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: json.loads(config.read_text()))
+    shell_hooks.reset_for_tests()
+    try:
+        shell_hooks._record_approval('pre_tool_call', 'fixture')
+        refresh_profile_hooks(policy)
+        assert _wired()
+        shell_hooks.revoke('fixture')
+        with monkeypatch.context() as patch:
+            if failure == 'config':
+                patch.setattr(run, '_load_gateway_config', dict)
+            else:
+                # Only the sync's read fails. A separate probe can succeed.
+                read = shell_hooks._read_allowlist
+                failures = [True]
+
+                def transient():
+                    if failures:
+                        failures.pop()
+                        return {'approvals': []}, False
+                    return read()
+
+                patch.setattr(shell_hooks, '_read_allowlist', transient)
+            refresh_profile_hooks(policy)
+            assert _wired()  # an unreadable input must not disarm a guard
+        refresh_profile_hooks(policy)  # same file stamps, now readable
+        assert not _wired()
+    finally:
+        shell_hooks.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['attach', 'info', 'transcript'])
+@pytest.mark.parametrize('poll', [False, True])
+async def test_stale_resume_undoes_only_new_joins(tmp_path, monkeypatch, phase, poll):
+    from gateway import session_controls
+    authority = await _authority(tmp_path, monkeypatch, None)
+    connection = AuthorityConnection(authority, object(), {'user_id': 'owner'})
+    live = authority.sessions['s']
+    target, name = {'attach': (authority, 'attach'), 'info': (connection, '_resume_local_info'),
+                    'transcript': (session_controls, '_resume_transcript')}[phase]
+    original = getattr(target, name)
+
+    async def rotate(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        assert live.event_stream.fanout.contains(connection.transport)
+        authority.fence_route(live.route)
+        return result
+
+    try:
+        request = {'method': 'session.resume', 'params': {'session_id': 's', 'omit_info': True}}
+        if poll:
+            assert 'result' in await connection.dispatch(request)
+        before = connection.subscriptions.copy(), live.subscribers.copy()
+        monkeypatch.setattr(target, name, rotate)
+        assert (await connection.dispatch(request))['error']['message'] == 'stale_generation'
+        assert (connection.subscriptions, live.subscribers) == before
+        assert live.event_stream.fanout.contains(connection.transport) == poll
+    finally:
+        await connection.close()
+        close_stores_under(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_admission_past_gate_before_listing(tmp_path, monkeypatch):
+    authority, _, _, admit, route = await _held_owner(tmp_path, monkeypatch)
+    runner = authority.runner
+    passed, release = threading.Event(), threading.Event()
+    waiting = asyncio.Event()
+    gate = authority.gate_refusal
+
+    def hold_after_gate(*args, **kwargs):
+        refusal = gate(*args, **kwargs)
+        passed.set()
+        assert release.wait(10)
+        return refusal
+
+    class ObservedLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    monkeypatch.setattr(authority, 'gate_refusal', hold_after_gate)
+    authority._ordered_writes = ObservedLock()
+    write = admit(X, 'crossing', ingress=True)
+    tasks = [write]
+    try:
+        assert await asyncio.to_thread(passed.wait, 5)
+        stop = asyncio.create_task(runner._hm_stop_owner_turn(route(X)))
+        blocked = asyncio.create_task(waiting.wait())
+        tasks.extend([stop, blocked])
+        done, _ = await asyncio.wait([stop, blocked], timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        assert blocked in done and stop not in done
+        release.set()
+        await stop
+        await write
+        sid, = authority.sessions
+        row, = authority.persistence.admissions.list(session_id=sid, pending_only=False)
+        assert (row.request_id, row.status) == ('crossing', 'terminal')
+    finally:
+        release.set()
+        for task in tasks[2:]:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('authority_cwd_in_tmp')
+@pytest.mark.parametrize('selector', ['id', 'child', 'title', 'latest', 'legacy'])
+async def test_resume_resolution_and_history_read_off_loop(tmp_path, monkeypatch, selector):
+    from persistence.sqlite._holder import StoreHolder
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    from tests.gateway.test_local_resume_compression_child import _compressed
+    from tests.gateway.test_resume_latest_local_cli import _owner
+
+    if selector == 'legacy':
+        from tests.gateway.test_legacy_stale_cwd_adoption import _authority as legacy, _connection
+        store, authority = await legacy(tmp_path, monkeypatch)
+        owner = _connection(authority)
+        sid = 'bot-chat'
+        seed_messages(authority.persistence, sid, {'role': 'user', 'content': 'hello'})
+        params = {'session_id': sid}
+    elif selector == 'child':
+        compressed = await _compressed(tmp_path, monkeypatch)
+        authority, sid = compressed.warm, compressed.owner
+        store = authority.runner.session_store
+        owner = AuthorityConnection(authority, object(), {
+            'provider': 'local', 'user_id': 'owner', 'profile_id': 'fixture', 'instance_id': authority.instance_id,
+            'capabilities': ['session:create', 'session:read', 'session:control']})
+        params = {'session_id': 'child-1'}
+    else:
+        store, authority, owner = _owner(tmp_path / 'home', monkeypatch)
+        created = await owner.dispatch({'method': 'session.create', 'params': dict(
+            request_id='worker', source='cli', cwd=str(tmp_path), toolsets=[], model='m')})
+        sid = created['result']['session_id']
+        seed_session(authority.persistence, sid, 'cli')
+        live = authority.sessions[sid]
+        store._record_gateway_session_peer(sid, live.route, live.source)
+        authority.persistence.sessions.set_title(sid, 'example')
+        seed_messages(authority.persistence, sid, {'role': 'user', 'content': 'hello'})
+        params = {'id': {'session_id': sid}, 'title': {'title': 'example'}, 'latest': {'latest': 'cli'}}[selector]
+    loop_thread = threading.get_ident()
+    reads = []
+    original = StoreHolder._read_ctx
+
+    def record(*args, **kwargs):
+        reads.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(StoreHolder, '_read_ctx', record)
+            reply = await owner.dispatch({'method': 'session.resume', 'params': dict(params, omit_info=True)})
+        assert 'result' in reply, reply
+        assert reply['result']['session_id'] == sid and reply['result']['messages']
+        assert reads and loop_thread not in reads
+    finally:
+        await owner.close()
+        store.close_all_db_handles()
+        close_stores_under(tmp_path)

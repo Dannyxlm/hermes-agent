@@ -823,47 +823,150 @@ class AuthorityConnection:
             return ref, tip, None
         return messaging_owner_ref(self.authority, ref), None, None
 
-    async def _resume_id(self, ref):
+    def _local_owner(self, tip):
+        """Read the binding before restoring anything. A copied chat id is not lineage."""
+        store = authority_persistence(self.authority)
+        row = store.sessions.get(tip)
+        if row is None:
+            raise AuthorityRefusal('not_found')
+        if row.source == Platform.LOCAL.value or row.chat_id == tip or str(row.chat_id or '').startswith('local-'):
+            marks = store.bindings.binding_marks(row.chat_id or tip, lineage_of=tip if row.chat_id else None)
+            if marks.policy or marks.legacy:
+                if row.chat_id and marks.lineage_owner != row.chat_id:
+                    raise AuthorityRefusal('storage_unavailable')
+                return SessionRef(self.authority.profile_id, row.chat_id)
+        return None
+
+    async def _resume_read(self, ref, read, *args, **kwargs):
+        """Guard both the mount and its execution while resolving a candidate.
+        Later, the attach loop handles ordinary execution progress by retrying."""
+        authority = self.authority
+        stamp = resume_stamp(authority, ref)
+        live = authority.sessions.get(ref.session_id)
+        # One claim can start and settle while a client is opening its session.
+        for _ in range(3):
+            generation = live.event_stream.execution.get('execution_generation') if live else None
+            result = await asyncio.to_thread(read, *args, **kwargs)
+            check_resume(authority, ref, stamp)
+            current = live.event_stream.execution.get('execution_generation') if live else None
+            if current == generation:
+                return result
+            # Discard a read overtaken by settlement or the owner's first
+            # claim. A replaced or unrecognized generation is never reusable.
+            if current is not None and (generation is not None or authority.executing.get(ref.session_id) != current):
+                break
+        raise AuthorityRefusal('stale_generation')
+
+    async def _resume_tip(self, tip):
+        from gateway.session_local_recovery import prepare_local_session, publish_local_session
+        authority = self.authority
+        ref = SessionRef(authority.profile_id, tip)
+        owner = await self._resume_read(ref, self._local_owner, tip)
+        if owner is None:
+            return await self._resume_legacy(ref)
+        if owner.session_id in authority.sessions or 'session:read' not in self.actor.capabilities:
+            authority.authorize(self.actor, owner, 'session:read')
+        prepared = await self._resume_read(owner, prepare_local_session, authority, owner.session_id, catch_up=False)
+        return publish_local_session(authority, owner.session_id, prepared)
+
+    async def _resume_legacy(self, ref):
+        """An import can commit a binding. Retirement must join it even after disconnect."""
+        from gateway.session_history_mount import is_history_mount
         from gateway.session_local_migration import resolve_local_target
+        from gateway.session_runtime_workers import tracked_write
+        authority = self.authority
+        stamp = resume_stamp(authority, ref)
+        live = authority.sessions.get(ref.session_id)
+        adopting = live is None or is_history_mount(live)
+        result = await tracked_write(authority, partial(resolve_local_target, authority, self.actor, ref.session_id))
+        # A first import installs a new mount or upgrades a read-only history
+        # mount in place. The authority and any old stream must survive.
+        current = resume_stamp(authority, ref)
+        if not adopting or result != ref:
+            check_resume(authority, ref, stamp)
+        elif current[0] != stamp[0] or (live is not None and authority.sessions.get(ref.session_id) is not live):
+            raise AuthorityRefusal('stale_generation')
+        return result
+
+    async def _resume_id(self, ref):
         from gateway.session_policy_refresh import refresh_settled
         authority = self.authority
         if re.fullmatch(r'local-[0-9a-f]{16}', ref.session_id):
             # The TUI exit hint abbreviates canonical local IDs.
-            stamp = resume_stamp(authority, ref)
-            resolved = await asyncio.to_thread(authority_persistence(authority).sessions.resolve_id, ref.session_id)
-            check_resume(authority, ref, stamp)
+            resolved = await self._resume_read(ref, authority_persistence(authority).sessions.resolve_id, ref.session_id)
             if resolved is not None:
                 ref = SessionRef(ref.profile_id, resolved)
         stamp = resume_stamp(authority, ref)
         await refresh_settled(authority, ref.session_id)
         check_resume(authority, ref, stamp)
-        live = authority.sessions.get(ref.session_id)
-        generation = live.event_stream.execution.get('execution_generation') if live else None
-        target, local_tip, prepared = await asyncio.to_thread(self._resume_target, ref)
-        check_resume(authority, ref, stamp)
-        if live and live.event_stream.execution.get('execution_generation') != generation:
-            raise AuthorityRefusal('stale_generation')
+        target, local_tip, prepared = await self._resume_read(ref, self._resume_target, ref)
         if prepared is not None:
             from gateway.session_local_recovery import publish_local_session
-            if live or ref.profile_id != authority.profile_id or 'session:read' not in self.actor.capabilities:
+            if (ref.session_id in authority.sessions or ref.profile_id != authority.profile_id
+                    or 'session:read' not in self.actor.capabilities):
                 authority.authorize(self.actor, ref, 'session:read')
             return publish_local_session(authority, ref.session_id, prepared)
         if local_tip is None:
             return target
-        return resolve_local_target(authority, self.actor, local_tip)
+        result = await self._resume_tip(local_tip)
+        if result != ref:
+            check_resume(authority, ref, stamp)
+        return result
+
+    def _title_target(self, name):
+        from gateway.session_route_recovery import handed_off_ref
+        if not isinstance(name, str) or not name.strip():
+            raise AuthorityRefusal('invalid_params')
+        store = authority_persistence(self.authority)
+        row = store.sessions.get(name)
+        sid = row.session_id if row else store.sessions.resolve_by_title(name)
+        tip = store.lineage.tip(sid) if sid else None
+        if not tip:
+            raise AuthorityRefusal('not_found')
+        return tip, handed_off_ref(self.authority, tip)
+
+    async def _resume_named(self, ref, params):
+        """Select candidates in storage order, keeping authorization and mount publication on the loop."""
+        from agent.session_source import CLI_FAMILY_SOURCES
+        from persistence.conversation.sessions import SessionWindow
+        authority = self.authority
+        if 'latest' not in params:
+            tip, moved = await self._resume_read(ref, self._title_target, params['title'])
+            try:
+                target = moved or await self._resume_tip(tip)
+                authority.authorize(self.actor, target, 'session:read')
+                return target
+            except AuthorityRefusal as exc:
+                if exc.reason == 'permission_denied':
+                    raise AuthorityRefusal('not_found') from None
+                raise
+        family, workspace = params['latest'], params.get('workspace')
+        families = {'cli': sorted(CLI_FAMILY_SOURCES), 'tui': ['tui']}
+        if family not in families or (workspace is not None and (not isinstance(workspace, str) or not workspace)):
+            raise AuthorityRefusal('invalid_params')
+        store = authority_persistence(authority)
+        for scope in ([workspace] if workspace else []) + [None]:
+            rows = await self._resume_read(
+                ref, store.sessions.search_sessions, sources=[*families[family], 'local'], local_created_sources=[family],
+                window=SessionWindow(limit=50), workspace_key=scope, skip_launch_stubs=True)
+            for row in rows:
+                candidate = SessionRef(authority.profile_id, row.session.session_id)
+                tip = await self._resume_read(candidate, store.lineage.tip, candidate.session_id)
+                try:
+                    target = await self._resume_tip(tip)
+                    authority.authorize(self.actor, target, 'session:read')
+                    return target
+                except AuthorityRefusal as exc:
+                    if exc.reason not in {'permission_denied', 'not_found', 'profile_mismatch'}:
+                        raise
+        raise AuthorityRefusal('not_found')
 
     async def resume(self, ref, params):
         requested = ref.session_id
         replay_from = self.replay_cursors.get(requested)
         reconnect = requested in self.reconnects
-        if 'latest' in params:
-            # Bare `-c` / `--resume latest`: the most recent session of that surface family the
-            # actor may read (workspace first), resolved by the owner like a title.
-            from gateway.session_local_title import resolve_latest_session
-            ref = resolve_latest_session(self.authority, self.actor, params['latest'], params.get('workspace'))
-        elif 'title' in params:
-            from gateway.session_local_title import resolve_titled_session
-            ref = resolve_titled_session(self.authority, self.actor, params['title'])
+        if 'latest' in params or 'title' in params:
+            ref = await self._resume_named(ref, params)
         else:
             ref = await self._resume_id(ref)
         if params.get('editor') is not None:
@@ -914,38 +1017,43 @@ class AuthorityConnection:
         if ref.session_id not in self.subscriptions and not (reconnect and ref.session_id == requested):
             from gateway.session_open import open_local
             opening = open_local(self.authority, ref)
+        live = self.authority.sessions[ref.session_id]
+        snapshot = None
         try:
             snapshot = await self.authority.attach(self.actor, ref, history=not omit, replay_from=replay_from)
             check_resume(self.authority, ref, stamp)
-            if self.replay_cursors.get(requested) == replay_from:
-                self.replay_cursors.pop(requested, None)
-            if reconnect:
-                self.reconnects.discard(requested)
-            self.subscriptions[ref.session_id] = snapshot.subscription_id
-            self.handed_back.discard(ref.session_id)
-            if not omit_info:
-                self._spawn_notice(ref)
-            # Only local routes have a frozen local launch policy to project; with it, main's banner and
-            # status-bar inventory (tools, skills, MCP, version, branch) for that policy.
-            live = self.authority.sessions[snapshot.handle.ref.session_id]
             info = await self._resume_local_info(
                 snapshot.handle.ref, live, opening, live_reconnect=live_reconnect, omit_info=omit_info)
             check_resume(self.authority, ref, stamp)
+            history = list(snapshot.history)
+            transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)
+            check_resume(self.authority, ref, stamp)
+        except BaseException:
+            # A poll can reuse a subscription already handed to this client.
+            if snapshot is not None and self.subscriptions.get(ref.session_id) != snapshot.subscription_id:
+                self.authority.undo_join(self.actor, live, snapshot.subscription_id)
+            raise
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()
+        if self.replay_cursors.get(requested) == replay_from:
+            self.replay_cursors.pop(requested, None)
+        if reconnect:
+            self.reconnects.discard(requested)
+        self.subscriptions[ref.session_id] = snapshot.subscription_id
+        self.handed_back.discard(ref.session_id)
+        if not omit_info:
+            self._spawn_notice(ref)
         from gateway.session_connections import pending_connection
         from gateway.session_queue_hold import queue_held
         from gateway.session_server_requests import open_requests
         verdict = self._write_verdict(ref)
         info.update(verdict)
-        history, display = list(snapshot.history), {}
+        display = {}
         if params.get('display_projection'):
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             display['display_messages'] = display_projection(
                 [row for row in history if not model_only(row)], self.authority.profile_id)
-        transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)
-        check_resume(self.authority, ref, stamp)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
                 **verdict, **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',

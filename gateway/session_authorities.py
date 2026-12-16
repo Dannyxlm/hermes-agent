@@ -339,10 +339,11 @@ async def async_owner_scope(authority):
         yield  # owner_scope binds nothing for a symbolic id
         return
     from agent.prepared_scopes import cached_owner_scope, scope_generation
-    generation = scope_generation()
-    prepared = await asyncio.to_thread(cached_owner_scope, home, _prepare_owner_scope)
-    if generation != scope_generation():
+    while True:
+        generation = scope_generation()
         prepared = await asyncio.to_thread(cached_owner_scope, home, _prepare_owner_scope)
+        if generation == scope_generation():
+            break
     if prepared is None:
         yield
         return

@@ -913,6 +913,29 @@ def accept_launch_hooks(policy):
             _HOOK_STAMPS.pop(get_hermes_home(), None)
 
 
+def _hooks_in_sync(config):
+    """sync_from_config returns None even when it skipped removals. Verify the
+    actual registrations before caching, including a transient failure of the
+    sync's own allowlist read that a second successful read alone would miss."""
+    from agent import shell_hooks as hooks
+    if not config:
+        return False
+    specs, complete = hooks._hook_specs(config)
+    if specs is None or not complete:
+        return False
+    home = hooks._home_key()
+    with hooks._sync_lock:
+        allowed, readable = hooks._read_allowlist()
+        if not readable:
+            return False
+        pairs = hooks._approved_pairs(allowed['approvals'])
+        pairs.update((event, cmd) for key, event, cmd in hooks._launch_consent if key == home)
+        accept = hooks._resolve_effective_accept(config, False)
+        expected = {hooks._key(home, spec) for spec in specs if accept or (spec.event, spec.command) in pairs}
+        with hooks._registered_lock:
+            return expected == {key for key in hooks._registered if key[0] == home}
+
+
 def refresh_profile_hooks(policy):
     """Bring this owner's shell hooks in step with the profile on every local session open
     (create and resume): hooks added to ``config.yaml`` or approved since the gateway started
@@ -931,8 +954,17 @@ def refresh_profile_hooks(policy):
             home, stamp = _hook_stamp()
             if stamp is not None and _HOOK_STAMPS.get(home) == stamp:
                 return
-            sync_from_config(_load_gateway_config)
-            _HOOK_STAMPS[home] = stamp
+            _HOOK_STAMPS.pop(home, None)
+            config = None
+
+            def load():
+                nonlocal config
+                config = _load_gateway_config()
+                return config
+
+            sync_from_config(load)
+            if stamp is not None and _hooks_in_sync(config) and _hook_stamp() == (home, stamp):
+                _HOOK_STAMPS[home] = stamp
     except Exception:  # health: allow BLE001 -- best effort; a hook re-sync never blocks opening a session
         logger.warning("shell-hook re-sync failed; keeping the registered hooks", exc_info=True)
 

@@ -416,18 +416,19 @@ class SessionAuthority:
                 raise AuthorityRefusal('not_found') from None
             raise
 
-    async def _prepare_attach(self, ref):
+    async def _prepare_attach(self, ref, history):
         """Validate a local receipt off-loop. Only the owner loop publishes routes."""
         from gateway.config import Platform
         from gateway.session_local_recovery import prepare_local_session, publish_local_session
         live = self.sessions[ref.session_id]
         if getattr(live.source, 'platform', None) != Platform.LOCAL:
-            return
+            return await asyncio.to_thread(self.physical_target, ref) if history else None
         stamp = resume_stamp(self, ref)
         prepared = await asyncio.to_thread(self.unless_deleted, ref, partial(
             prepare_local_session, self, ref.session_id, catch_up=False))
         check_resume(self, ref, stamp)
         publish_local_session(self, ref.session_id, prepared)
+        return prepared[3].session_id
 
     async def attach(self, actor, ref, *, history=True, replay_from=None):
         """Join *ref*'s event stream and snapshot it. ``history=False``: the snapshot carries no transcript
@@ -439,10 +440,16 @@ class SessionAuthority:
         from gateway.session_onboarding import keep_from_discard
         from gateway.session_local_recovery import prepare_history
         stamp = resume_stamp(self, ref)
-        prepared = await prepare_history(self, ref) if history else None
-        if not history:
-            await self._prepare_attach(ref)
+        target = await self._prepare_attach(ref, history)
         check_resume(self, ref, stamp)
+        prepared = None
+        if history:
+            # A physical transcript has no route to restore. Give prepare_history
+            # the already resolved target so it cannot re-enter SQLite here.
+            transcript = SimpleNamespace(persistence=self.persistence, physical_target=lambda _: target,
+                                         sessions={ref.session_id: SimpleNamespace(source=None)})
+            prepared = await prepare_history(transcript, ref)
+            check_resume(self, ref, stamp)
         # Storage is read in a worker with no lock; the loop then joins under the stream lock, which no
         # holder keeps across storage I/O (``persistence.core.io_guard``), if no durable frame landed
         # during the read (``SessionEvents.read_then_lock``: what the snapshot shows and the frames the
@@ -454,6 +461,7 @@ class SessionAuthority:
             fence = live.event_stream.durable_watermark()
             stamp = resume_stamp(self, ref)
             facts = await asyncio.to_thread(self._read_attach, ref, live, history, prepared)
+            check_resume(self, ref, stamp)
             # The last await before the join: the take-back of a chat a fresh launch was about to delete
             # never yields, so the viewer joins in the same loop step. A wait for a delete in flight
             # leaves the read stale: read again.
@@ -478,13 +486,19 @@ class SessionAuthority:
             check_resume(self, ref, stamp)
         except BaseException:
             if not attached:
-                with live.event_stream.lock:
-                    live.subscribers.pop(snapshot.subscription_id, None)
-                    transport = self.events.get(actor.transport_id)
-                    if transport is not None:
-                        live.event_stream.fanout.detach(transport)
+                self.undo_join(actor, live, snapshot.subscription_id)
             raise
         return snapshot
+
+    def undo_join(self, actor, live, subscription_id):
+        """Roll back an unpublished join on the original stream, even after remount or retirement."""
+        with live.event_stream.lock:
+            if live.subscribers.get(subscription_id) != actor:
+                return
+            del live.subscribers[subscription_id]
+            transport = self.events.get(actor.transport_id)
+            if transport is not None:
+                live.event_stream.fanout.detach(transport)
 
     def _read_attach(self, ref, live, history, prepared):
         """Worker: ``(handle, pending, history, transcript_target)`` of *ref* for ``attach``: storage
