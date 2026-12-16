@@ -8659,6 +8659,9 @@ export interface SessionsChangedPayload {
   changed?: string[] | null
   tombstoned?: string[] | null
   truncated?: boolean | null
+  list_revision?: number | null
+  structure_revision?: number | null
+  store_schema_cookie?: number | null
   [key: string]: unknown
 }
 /** Per-profile delta inside a ``sessions.changed`` broadcast. */
@@ -8669,6 +8672,9 @@ export interface ProfileSessionsChangePayload {
   deleted_ids?: string[] | null
   full_refresh?: boolean
   tree_changed?: boolean
+  list_revision?: number | null
+  structure_revision?: number | null
+  store_schema_cookie?: number | null
 }
 /** ``change_watcher._projects_changed_payload``: names affected profile(s) and monotonic per-profile ``seq`` when ``projects.db`` moves. Empty ``{}`` remains valid for older gateways. */
 export interface ProjectsChangedPayload {

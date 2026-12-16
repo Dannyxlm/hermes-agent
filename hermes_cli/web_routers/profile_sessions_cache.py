@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from contextlib import closing
 import contextvars
 from dataclasses import dataclass, field
 import functools
 import inspect
+import json
+import sqlite3
 import threading
 import time
 import weakref
@@ -18,16 +21,20 @@ from starlette.responses import Response
 
 from hermes_cli.read_plane_mode import is_read_plane_only
 from hermes_cli.session_listing import subagent_listing_scope
-from hermes_cli.sqlite_safe_read import sqlite_data_version_token, sqlite_state_meta_int
+from hermes_cli.sqlite_safe_read import UntrackableConnectionError, connect_tracked, sqlite_data_version_token, sqlite_state_meta_int
 from hermes_cli.web_routers._common import session_json_response
 from hermes_constants import get_hermes_home_override
 from persistence_assembly import profile_scope, storage_health, store_location
+from sqlite_support import read_only_db_uri
 
 _MAX_ENTRIES = 32
 _MAX_BODY_BYTES = 16 * 1024 * 1024
 _FRESH_TTL_SECONDS = 5.0
 _STALE_TTL_SECONDS = 30.0
+_READ_PLANE_STALE_TTL_SECONDS = 600.0
 _REVALIDATE_MIN_INTERVAL_S = 5.0
+MIN_REVISION_HEADER = "X-Hermes-Min-Revision"
+CACHE_STALE_HEADER = "X-Hermes-Cache-Stale"
 _P = ParamSpec("_P")
 _Arguments = tuple[tuple[str, Any], ...]
 _Listing = Literal["sessions", "sidebar", "projects"]
@@ -133,6 +140,233 @@ def listing_state_revision(path: Path | None) -> object:
 
 
 @dataclass(frozen=True)
+class _StoreRevisionState:
+    """Atomic read-only snapshot of a profile store's durable revisions and schema cookie."""
+
+    list_revision: int | None
+    structure_revision: int | None
+    schema_cookie: int | None
+
+
+@dataclass(frozen=True)
+class _MinRevisionFloor:
+    """Parsed ``X-Hermes-Min-Revision`` floor request."""
+
+    global_floor: tuple[int, int | None] | None = None
+    per_profile: tuple[tuple[str, int, int | None], ...] = ()
+
+    def for_profile(self, name: str) -> tuple[int, int | None] | None:
+        for prof, rev, cookie in self.per_profile:
+            if prof == name:
+                return rev, cookie
+        return self.global_floor
+
+
+def _parse_rev_cookie_token(token: str) -> tuple[int, int | None] | None:
+    text = token.strip()
+    if not text:
+        return None
+    if "@" in text:
+        parts = text.split("@", 1)
+        if not parts[0].isdigit() or not parts[1].isdigit():
+            return None
+        return int(parts[0]), int(parts[1])
+    if not text.isdigit():
+        return None
+    return int(text), None
+
+
+def _parse_int_nonneg(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value >= 0:
+        return value
+    return None
+
+
+def _parse_json_entry(value: Any) -> tuple[int, int | None] | None:
+    if isinstance(value, dict):
+        rev = _parse_int_nonneg(value.get("list_revision"))
+        if rev is None:
+            return None
+        cookie_raw = value.get("store_schema_cookie")
+        cookie = None if cookie_raw is None else _parse_int_nonneg(cookie_raw)
+        return None if (cookie_raw is not None and cookie is None) else (rev, cookie)
+    rev = _parse_int_nonneg(value)
+    return None if rev is None else (rev, None)
+
+
+def _parse_min_revision_json(text: str) -> _MinRevisionFloor | None:
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not data:
+        return None
+    if "list_revision" in data and all(
+        k in ("list_revision", "structure_revision", "store_schema_cookie", "profile") for k in data
+    ):
+        parsed = _parse_json_entry(data)
+        if parsed is None:
+            return None
+        prof = data.get("profile")
+        if isinstance(prof, str) and prof.strip():
+            return _MinRevisionFloor(per_profile=((prof.strip(), parsed[0], parsed[1]),))
+        return _MinRevisionFloor(global_floor=parsed)
+    entries: list[tuple[str, int, int | None]] = []
+    for k, v in sorted(data.items()):
+        if not isinstance(k, str) or not k.strip():
+            return None
+        parsed = _parse_json_entry(v)
+        if parsed is None:
+            return None
+        entries.append((k.strip(), parsed[0], parsed[1]))
+    return _MinRevisionFloor(per_profile=tuple(entries))
+
+
+def parse_min_revision_header(raw: str | None) -> _MinRevisionFloor | None:
+    """Parse ``X-Hermes-Min-Revision`` into a floor spec, or ``None`` when absent/unparseable."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        return _parse_min_revision_json(text)
+    if "=" not in text and "," not in text:
+        parsed = _parse_rev_cookie_token(text)
+        return None if parsed is None else _MinRevisionFloor(global_floor=parsed)
+    entries: list[tuple[str, int, int | None]] = []
+    for part in text.split(","):
+        item = part.strip()
+        if not item or "=" not in item:
+            return None
+        prof, rhs = item.split("=", 1)
+        prof = prof.strip()
+        parsed = _parse_rev_cookie_token(rhs) if prof else None
+        if parsed is None:
+            return None
+        entries.append((prof, parsed[0], parsed[1]))
+    return _MinRevisionFloor(per_profile=tuple(entries)) if entries else None
+
+
+def read_store_revision_state(
+    path: Path | None, *, force: bool = False, busy_timeout_s: float = 0.05,
+) -> tuple[bool, _StoreRevisionState]:
+    """Read ``(list_revision, structure_revision, schema_cookie)`` atomically read-only.
+
+    Returns ``(True, _StoreRevisionState(None, None, None))`` outside read-plane mode when
+    ``force`` is False, or when the DB file does not exist. Returns ``(False, ...)`` on transient
+    read errors so callers use a fresh sentinel and never serve stale data.
+    """
+    empty = _StoreRevisionState(None, None, None)
+    if not force and not is_read_plane_only():
+        return True, empty
+    if path is None:
+        return False, empty
+    if not path.is_file():
+        return True, empty
+    try:
+        from tui_gateway.change_notice_log import read_store_revisions_from_conn
+        uri = read_only_db_uri(path)
+        with closing(connect_tracked(uri, uri=True, timeout=busy_timeout_s, tracking_path=path)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute(f"PRAGMA busy_timeout = {max(1, int(busy_timeout_s * 1000))}")
+            list_rev, struct_rev, cookie = read_store_revisions_from_conn(conn)
+            return True, _StoreRevisionState(list_rev, struct_rev, cookie)
+    except (sqlite3.Error, OSError, UntrackableConnectionError):
+        return False, empty
+
+
+def _hard_revision_key(ok: bool, state: _StoreRevisionState) -> object:
+    """Hard Identity Key component for a profile store.
+
+    Uses ``sessions_structure_revision`` when all 3 structure triggers are installed (keeping the
+    Hard Key stable across routine tool-call / mark-read / activity writes), falling back cleanly
+    to ``sessions_list_revision`` on unopened/unmigrated DBs.
+    """
+    if not ok:
+        return object()
+    if state.structure_revision is not None:
+        return ("struct", state.structure_revision, state.schema_cookie)
+    if state.list_revision is not None:
+        return ("list", state.list_revision, state.schema_cookie)
+    return None
+
+
+_RevisionVector = tuple[tuple[str, int | None, int | None, int | None], ...]
+
+
+def _entry_satisfies_floor(
+    entry_vector: _RevisionVector,
+    current_vector: _RevisionVector,
+    floor: _MinRevisionFloor | None,
+) -> bool:
+    """Return True iff ``entry_vector`` is fresh enough for ``floor`` against ``current_vector``.
+
+    - Absent or unparseable ``floor`` defaults to ``current_db_revision`` (safe for iOS/legacy).
+    - ``floor`` is clamped to ``current_db_revision`` so bogus high values never thrash.
+    - Cookie mismatch (restored/rebuilt DB) bypasses any stale client floor and requires current.
+    """
+    if not current_vector:
+        return True
+    entry_map = {name: (lrev, srev, cookie) for name, lrev, srev, cookie in entry_vector}
+    for name, curr_list, _curr_struct, curr_cookie in current_vector:
+        if curr_list is None:
+            continue
+        cached = entry_map.get(name)
+        if cached is None:
+            return False
+        entry_list, _entry_struct, entry_cookie = cached
+        if entry_list is None:
+            return False
+        if curr_cookie is not None and entry_cookie != curr_cookie:
+            return False
+        if floor is None:
+            effective_floor = curr_list
+        else:
+            req = floor.for_profile(name)
+            if req is None:
+                effective_floor = curr_list
+            else:
+                req_rev, req_cookie = req
+                if req_cookie is not None and curr_cookie is not None and req_cookie != curr_cookie:
+                    effective_floor = curr_list
+                else:
+                    effective_floor = min(req_rev, curr_list)
+        if entry_list < effective_floor:
+            return False
+    return True
+
+
+def _revision_vector_is_strictly_older(
+    candidate: _RevisionVector, newer: _RevisionVector,
+) -> bool:
+    """Return True when ``candidate`` and ``newer`` share cookies/profiles and ``candidate`` is older."""
+    if not candidate or not newer or len(candidate) != len(newer):
+        return False
+    strictly_older = False
+    for (c_name, c_list, _c_struct, c_cookie), (n_name, n_list, _n_struct, n_cookie) in zip(candidate, newer):
+        if c_name != n_name or c_cookie != n_cookie:
+            return False
+        if c_list is None or n_list is None:
+            return False
+        if c_list > n_list:
+            return False
+        if c_list < n_list:
+            strictly_older = True
+    return strictly_older
+
+
+def _revision_vector_drifted(
+    entry_vector: _RevisionVector, current_vector: _RevisionVector,
+) -> bool:
+    if not current_vector:
+        return False
+    return entry_vector != current_vector
+
+
+@dataclass(frozen=True)
 class _ProfileVersion:
     name: str
     home: str
@@ -146,7 +380,7 @@ class _ProfileVersion:
 
 @dataclass(frozen=True)
 class ListingSnapshot:
-    """Hard identity key + non-compared soft freshness validator for a wire response."""
+    """Hard identity key + non-compared soft freshness validator & pre-build revision vector."""
 
     arguments: _Arguments
     profiles: tuple[_ProfileVersion, ...]
@@ -155,6 +389,7 @@ class ListingSnapshot:
     projects: tuple[Any, ...] = ()
     exclusions: tuple[tuple[str, tuple[str, ...] | None], ...] = ()
     soft_validator: tuple[Any, ...] = field(default=(), compare=False, repr=False)
+    revision_vector: _RevisionVector = field(default=(), compare=False, repr=False)
 
 
 def _snapshot_is_strictly_older(candidate: ListingSnapshot, newer: ListingSnapshot) -> bool:
@@ -171,11 +406,19 @@ def _snapshot_is_strictly_older(candidate: ListingSnapshot, newer: ListingSnapsh
             for a, b in zip(candidate.profiles, newer.profiles)
         ):
             return False
-        def _rev_key(p: _ProfileVersion) -> tuple[tuple[int, int], int] | None:
+        def _rev_key(p: _ProfileVersion) -> tuple[tuple[int, int], str, int | None, int] | None:
             if p.list_revision is None:
-                return (p.revision, -1)
+                return (p.revision, "none", None, -1)
             if isinstance(p.list_revision, int) and not isinstance(p.list_revision, bool):
-                return (p.revision, p.list_revision)
+                return (p.revision, "int", None, p.list_revision)
+            if (
+                isinstance(p.list_revision, tuple)
+                and len(p.list_revision) == 3
+                and isinstance(p.list_revision[0], str)
+                and isinstance(p.list_revision[1], int)
+                and not isinstance(p.list_revision[1], bool)
+            ):
+                return (p.revision, p.list_revision[0], p.list_revision[2], p.list_revision[1])
             return None
 
         revs_old_raw = [_rev_key(p) for p in candidate.profiles]
@@ -184,8 +427,10 @@ def _snapshot_is_strictly_older(candidate: ListingSnapshot, newer: ListingSnapsh
         revs_new = [r for r in revs_new_raw if r is not None]
         if len(revs_old) != len(revs_old_raw) or len(revs_new) != len(revs_new_raw):
             return False
-        return all(o <= n for o, n in zip(revs_old, revs_new)) and any(
-            o < n for o, n in zip(revs_old, revs_new)
+        if any(o[1] != n[1] or o[2] != n[2] for o, n in zip(revs_old, revs_new)):
+            return False
+        return all((o[0], o[3]) <= (n[0], n[3]) for o, n in zip(revs_old, revs_new)) and any(
+            (o[0], o[3]) < (n[0], n[3]) for o, n in zip(revs_old, revs_new)
         )
     if candidate.projects and newer.projects:
         if len(candidate.projects) >= 2 and len(newer.projects) >= 2:
@@ -232,10 +477,13 @@ class _WireResponse:
     finished: float
     soft_validator: tuple[Any, ...] = ()
     build_seq: int = 0
+    revision_vector: _RevisionVector = ()
 
-    def response(self) -> Response:
+    def response(self, *, stale: bool = False) -> Response:
         response = Response(self.body, status_code=self.status)
         response.raw_headers = list(self.headers)
+        if stale:
+            response.headers[CACHE_STALE_HEADER] = "1"
         return response
 
 
@@ -274,8 +522,13 @@ class _ResponseBytesCache:
         self.latest_wall = now
         return now
 
-    def get(self, dependencies: ListingSnapshot, *, waiting_since: float | None = None
-            ) -> tuple[Response | None, bool]:
+    def get(
+        self,
+        dependencies: ListingSnapshot,
+        *,
+        waiting_since: float | None = None,
+        floor: _MinRevisionFloor | None = None,
+    ) -> tuple[Response | None, bool]:
         with self.lock:
             now = self._clock()
             entry = self.entries.get(dependencies)
@@ -284,14 +537,19 @@ class _ResponseBytesCache:
             if now < entry.built_at or now >= entry.stale_until:
                 self.body_bytes -= len(self.entries.pop(dependencies).body)
                 return None, False
+            if not _entry_satisfies_floor(entry.revision_vector, dependencies.revision_vector, floor):
+                return None, False
             self.entries.move_to_end(dependencies)
             # A queued caller may resume after the fresh window. It can still
-            # share the response it waited for until the hard deadline.
+            # share the response it waited for until the hard deadline (as long
+            # as it satisfies the caller's revision floor above).
             joined = waiting_since is not None and waiting_since < entry.finished
             soft_drifted = dependencies.soft_validator != entry.soft_validator
+            rev_drifted = _revision_vector_drifted(entry.revision_vector, dependencies.revision_vector)
             ttl_stale = now >= entry.fresh_until
-            is_stale = (ttl_stale or soft_drifted) and not joined
-        return entry.response(), is_stale
+            is_stale = (ttl_stale or soft_drifted or rev_drifted) and not joined
+            mark_stale_header = is_stale or rev_drifted
+        return entry.response(stale=mark_stale_header), is_stale
 
     def evict(self, dependencies: ListingSnapshot) -> None:
         with self.lock:
@@ -324,6 +582,8 @@ class _ResponseBytesCache:
                     return
             previous = self.entries.get(dependencies)
             if previous is not None:
+                if _revision_vector_is_strictly_older(entry.revision_vector, previous.revision_vector):
+                    return
                 if previous.build_seq > entry.build_seq or previous.built_at > entry.built_at:
                     return
                 if (
@@ -372,19 +632,24 @@ class _ResponseBytesCache:
             self.revalidating.discard(key)
 
 
-def _dependencies(arguments: Mapping[str, Any], listing: _Listing) -> ListingSnapshot:
+def _dependencies(
+    arguments: Mapping[str, Any], listing: _Listing, *, force_revisions: bool = False,
+) -> ListingSnapshot:
     from hermes_cli.web_routers import profiles
 
     if listing == "projects":
         targets = profiles._scoped_profile_targets("GET /api/profiles/projects/tree", arguments["profile"])
         revision = projects_tree_revision(tuple(home for _, home in targets))
-        states = [profiles._project_owner_snapshot(name, home) for name, home in targets]
-        owners = tuple(version for version, _, _ in states)
-        exclusions = tuple((name, paths) for (name, _), (_, paths, _) in zip(targets, states))
-        soft_versions = tuple(soft for _, _, soft in states)
+        states = [profiles._project_owner_snapshot(name, home, force_revisions=force_revisions)
+                  for name, home in targets]
+        owners = tuple(state[0] for state in states)
+        exclusions = tuple((name, state[1]) for (name, _), state in zip(targets, states))
+        soft_versions = tuple(state[2] for state in states)
+        rev_vector = tuple(state[3] for state in states if len(state) > 3)
         return ListingSnapshot(
             tuple(arguments.items()), (), get_hermes_home_override(), tuple(targets),
             (revision, owners), exclusions, soft_validator=soft_versions,
+            revision_vector=rev_vector,
         )
 
     source: str | None = None
@@ -402,6 +667,7 @@ def _dependencies(arguments: Mapping[str, Any], listing: _Listing) -> ListingSna
         excluded = profiles._csv_list(arguments.get("exclude_sources")) or None
     versions = []
     soft_versions = []
+    rev_vector_list: list[tuple[str, int | None, int | None, int | None]] = []
     for name, home in targets:
         home = Path(home)
         owner = profile_scope(home=home)
@@ -410,15 +676,19 @@ def _dependencies(arguments: Mapping[str, Any], listing: _Listing) -> ListingSna
         db_ver = listing_db_version(state_db)
         scope = (subagent_listing_scope(home, source=source, sources=sources, exclude_sources=excluded)
                  if db_ver is not None else None)
+        rev_ok, rev_state = read_store_revision_state(state_db, force=force_revisions)
+        hard_rev = _hard_revision_key(rev_ok, rev_state)
         versions.append(_ProfileVersion(
             name, str(home), _norm_home(home), db_id, profile_revision(home),
             storage_health(owner).storage_state().value,
             (scope[0], tuple(scope[1]) if scope[1] is not None else None) if scope is not None else None,
-            list_revision=listing_state_revision(state_db)))
+            list_revision=hard_rev))
         soft_versions.append((name, db_ver))
+        rev_vector_list.append((name, rev_state.list_revision, rev_state.structure_revision, rev_state.schema_cookie))
     return ListingSnapshot(
         tuple(arguments.items()), tuple(versions), get_hermes_home_override(), tuple(targets),
         soft_validator=tuple(soft_versions),
+        revision_vector=tuple(rev_vector_list),
     )
 
 
@@ -445,14 +715,24 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
             *,
             revalidate: bool = False,
             expected_hard_key: ListingSnapshot | None = None,
+            floor: _MinRevisionFloor | None = None,
+            force_revisions: bool = False,
         ) -> Any:
             arrived = time.monotonic()
 
+            def _resolve_deps():
+                if force_revisions:
+                    return _dependencies(arguments, listing, force_revisions=True)
+                return _dependencies(arguments, listing)
+
             def lookup():
-                dependencies = _dependencies(arguments, listing)
-                cached, is_stale = cache.get(dependencies, waiting_since=arrived)
+                dependencies = _resolve_deps()
+                cached, is_stale = cache.get(dependencies, waiting_since=arrived, floor=floor)
                 if not revalidate and cached is not None and is_stale:
-                    _schedule_revalidate(arg_key, dependencies, arguments, args, kwargs)
+                    _schedule_revalidate(
+                        arg_key, dependencies, arguments, args, kwargs,
+                        force_revisions=force_revisions,
+                    )
                 return dependencies, cached, is_stale
 
             # Resolve owners once before a build and once when publishing.
@@ -478,10 +758,12 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                 build_seq = cache.next_build_seq()
                 started = time.time()
                 pre_soft = dependencies.soft_validator
+                pre_rev_vector = dependencies.revision_vector
                 # A separate read of the roster or policy can fail briefly, then
                 # recover before publication and leave partial rows under a healthy key.
                 call_kwargs = kwargs.copy()
                 call_kwargs["snapshot"] = dependencies
+                call_kwargs.pop("min_revision_header", None)
                 try:
                     result = func(*args, **call_kwargs)
                 except Exception:
@@ -499,11 +781,12 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                         cache.evict(expected_hard_key)
                     cache.evict(dependencies)
                     return response
-                post_deps = _dependencies(arguments, listing)
+                post_deps = _resolve_deps()
                 if dependencies == post_deps:
                     active_deadline = _active_deadline(result, listing)
                     fresh_ttl = max(0.0, _FRESH_TTL_SECONDS)
-                    stale_ttl = max(fresh_ttl, _STALE_TTL_SECONDS) if fresh_ttl > 0 else 0.0
+                    base_stale_ttl = _READ_PLANE_STALE_TTL_SECONDS if is_read_plane_only() else _STALE_TTL_SECONDS
+                    stale_ttl = max(fresh_ttl, base_stale_ttl) if fresh_ttl > 0 else 0.0
                     # Give a validated result a quiet interval even when the scan
                     # took longer than that interval. Git and filesystem changes
                     # can escape the revision key, so never move the hard deadline.
@@ -521,6 +804,7 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                             time.monotonic(),
                             soft_validator=pre_soft,
                             build_seq=build_seq,
+                            revision_vector=pre_rev_vector,
                         ),
                         current_soft=post_deps.soft_validator,
                         clear_revalidate_throttle=not revalidate,
@@ -534,8 +818,15 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
             finally:
                 gate.release()
 
-        def _schedule_revalidate(arg_key: _Arguments, dependencies: ListingSnapshot,
-                                 arguments: Mapping[str, Any], args: tuple, kwargs: dict) -> None:
+        def _schedule_revalidate(
+            arg_key: _Arguments,
+            dependencies: ListingSnapshot,
+            arguments: Mapping[str, Any],
+            args: tuple,
+            kwargs: dict,
+            *,
+            force_revisions: bool = False,
+        ) -> None:
             reval_key = (arg_key, dependencies)
             if not cache.try_begin_revalidate(reval_key):
                 return
@@ -550,6 +841,8 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                         kwargs,
                         revalidate=True,
                         expected_hard_key=dependencies,
+                        floor=None,
+                        force_revisions=force_revisions,
                     )
                 except Exception:
                     cache.evict(dependencies)
@@ -563,7 +856,10 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
         def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> Any:
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
-            arguments = bound.arguments
+            arguments = dict(bound.arguments)
+            # Strictly strip X-Hermes-Min-Revision header BEFORE cache/singleflight key derivation!
+            min_revision_raw = arguments.pop("min_revision_header", None)
+            arguments.pop("snapshot", None)
             if _FRESH_TTL_SECONDS <= 0:
                 return func(*args, **kwargs)
             if listing in ("sidebar", "projects"):
@@ -575,9 +871,224 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                 or arguments.get("order", "recent") not in ("created", "recent")
             ):
                 return func(*args, **kwargs)
+            floor = parse_min_revision_header(min_revision_raw)
+            force_revisions = min_revision_raw is not None
             arg_key = tuple(arguments.items())
-            return _build_and_store(arg_key, arguments, args, kwargs)
+            return _build_and_store(
+                arg_key,
+                arguments,
+                args,
+                kwargs,
+                floor=floor,
+                force_revisions=force_revisions,
+            )
 
         return wrapped
 
     return decorate
+
+
+# ── Per-profile project subtree cache, Portal REST paging & /api/profiles SWR ──────────────────
+
+_PROJECT_SUBTREE_CACHE_MAX_ENTRIES = 64
+_PROJECT_SUBTREE_MAX_BYTES = 32 * 1024 * 1024
+_PROJECT_SUBTREE_STALE_SECONDS = 600.0
+_PROJECT_SUBTREE_CACHE: OrderedDict[tuple, tuple[float, bytes]] = OrderedDict()
+_PROJECT_SUBTREE_CACHE_LOCK = threading.Lock()
+
+_PROFILES_LIST_FRESH_TTL_S = 5.0
+_PROFILES_LIST_STALE_TTL_S = 60.0
+_PROFILES_LIST_LOCK = threading.Lock()
+_PROFILES_LIST_EPOCH = 0
+_PROFILES_LIST_CACHE: dict[tuple, tuple[float, float, bytes]] = {}
+_PROFILES_LIST_REVALIDATING: set[tuple] = set()
+
+
+def project_subtree_cache_get(key: tuple, *, enabled: bool = True) -> dict[str, Any] | None:
+    if not enabled:
+        return None
+    with _PROJECT_SUBTREE_CACHE_LOCK:
+        entry = _PROJECT_SUBTREE_CACHE.get(key)
+        if entry is None:
+            return None
+        expires_at, payload = entry
+        if time.monotonic() >= expires_at:
+            _PROJECT_SUBTREE_CACHE.pop(key, None)
+            return None
+        _PROJECT_SUBTREE_CACHE.move_to_end(key)
+    return json.loads(payload)
+
+
+def project_subtree_cache_put(key: tuple, tree: dict[str, Any]) -> None:
+    try:
+        payload = json.dumps(tree, separators=(",", ":"), allow_nan=False).encode()
+    except (TypeError, ValueError, OverflowError):
+        return
+    if len(payload) > _PROJECT_SUBTREE_MAX_BYTES:
+        return
+    expires_at = time.monotonic() + _PROJECT_SUBTREE_STALE_SECONDS
+    with _PROJECT_SUBTREE_CACHE_LOCK:
+        cache = _PROJECT_SUBTREE_CACHE
+        cache[key] = (expires_at, payload)
+        cache.move_to_end(key)
+        size = sum(len(body) for _, body in cache.values())
+        while len(cache) > _PROJECT_SUBTREE_CACHE_MAX_ENTRIES or size > _PROJECT_SUBTREE_MAX_BYTES:
+            _, (_, removed) = cache.popitem(last=False)
+            size -= len(removed)
+
+
+def clear_project_subtree_cache() -> None:
+    with _PROJECT_SUBTREE_CACHE_LOCK:
+        _PROJECT_SUBTREE_CACHE.clear()
+
+
+def invalidate_profiles_list_cache() -> None:
+    global _PROFILES_LIST_EPOCH
+    with _PROFILES_LIST_LOCK:
+        _PROFILES_LIST_EPOCH += 1
+        _PROFILES_LIST_CACHE.clear()
+        _PROFILES_LIST_REVALIDATING.clear()
+
+
+def profiles_list_cache_key(process_home: str) -> tuple:
+    with _PROFILES_LIST_LOCK:
+        epoch = _PROFILES_LIST_EPOCH
+    return (get_hermes_home_override(), process_home, epoch)
+
+
+def profiles_list_cache_lookup(cache_key: tuple) -> tuple[bytes | None, bool]:
+    now = time.monotonic()
+    with _PROFILES_LIST_LOCK:
+        entry = _PROFILES_LIST_CACHE.get(cache_key)
+        if entry is None:
+            return None, False
+        fresh_until, stale_until, body = entry
+        if now < stale_until:
+            return body, now >= fresh_until
+        _PROFILES_LIST_CACHE.pop(cache_key, None)
+        return None, False
+
+
+def profiles_list_cache_store(cache_key: tuple, body: bytes) -> None:
+    finished = time.monotonic()
+    with _PROFILES_LIST_LOCK:
+        if _PROFILES_LIST_EPOCH == cache_key[2]:
+            _PROFILES_LIST_CACHE[cache_key] = (
+                finished + _PROFILES_LIST_FRESH_TTL_S,
+                finished + _PROFILES_LIST_STALE_TTL_S,
+                body,
+            )
+
+
+def schedule_profiles_list_revalidate(cache_key: tuple, read_sync: Callable[[], dict[str, Any]]) -> None:
+    from agent.memory_provider import spawn_context_thread
+
+    with _PROFILES_LIST_LOCK:
+        if cache_key in _PROFILES_LIST_REVALIDATING:
+            return
+        _PROFILES_LIST_REVALIDATING.add(cache_key)
+
+    def _bg() -> None:
+        try:
+            payload = read_sync()
+            body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
+            profiles_list_cache_store(cache_key, body)
+        except Exception:  # health: allow BLE001 -- background SWR refresh must never crash worker thread
+            import logging
+            logging.getLogger(__name__).debug("GET /api/profiles background SWR refresh failed", exc_info=True)
+        finally:
+            with _PROFILES_LIST_LOCK:
+                _PROFILES_LIST_REVALIDATING.discard(cache_key)
+
+    spawn_context_thread(_bg, name="profiles-list-swr", daemon=True)
+
+
+def collect_ordered_project_sessions(project: dict[str, Any]) -> list[dict[str, Any]]:
+    from tui_gateway.project_tree import session_order_key
+
+    seen: set[str] = set()
+    ordered: list[dict[str, Any]] = []
+    for repo in project.get("repos") or []:
+        for group in repo.get("groups") or []:
+            for session in group.get("sessions") or []:
+                sid = session.get("id")
+                if not isinstance(sid, str) or not sid or sid in seen:
+                    continue
+                seen.add(sid)
+                ordered.append(session)
+    ordered.sort(key=session_order_key, reverse=True)
+    return ordered
+
+
+def slice_profile_tree_for_portal(
+    raw_tree: dict[str, Any],
+    *,
+    truncated: bool,
+    per_project_limit: int,
+    pinned_ids: tuple[str, ...],
+    hydrate_fn: Callable[[list[dict[str, Any]]], bool],
+) -> dict[str, Any] | None:
+    from tui_gateway.project_tree_paging import (
+        _project_snapshot_id,
+        clamp_page_size,
+        slice_project_page,
+    )
+
+    limit = clamp_page_size(per_project_limit)
+    pinned_set = set(pinned_ids)
+    paged_projects: list[dict[str, Any]] = []
+    scoped_ids: list[str] = []
+    seen_scoped: set[str] = set()
+    visible_rows: list[dict[str, Any]] = []
+
+    for project in raw_tree.get("projects") or []:
+        ordered = collect_ordered_project_sessions(project)
+        snap_id = _project_snapshot_id(project["id"], project, ordered)
+        sliced = slice_project_page(
+            project, ordered, limit=limit, cursor=None, snapshot_id=snap_id,
+            pinned_ids=pinned_set, running_ids=set(), hydrate_lanes=False,
+        )
+        if truncated and not sliced["hasMore"]:
+            sliced["hasMore"] = None
+            sliced["nextCursor"] = None
+        paged_projects.append(sliced)
+        for sid in sliced["sessionIds"]:
+            if sid not in seen_scoped:
+                seen_scoped.add(sid)
+                scoped_ids.append(sid)
+        visible_rows.extend(r for r in sliced.get("previewSessions") or [] if isinstance(r, dict) and r.get("id"))
+        visible_rows.extend(r for r in sliced.get("shelfSessions") or [] if isinstance(r, dict) and r.get("id"))
+
+    if visible_rows and not hydrate_fn(visible_rows):
+        return None
+    return {"projects": paged_projects, "scoped_session_ids": scoped_ids}
+
+
+def merge_paged_project_nodes(
+    existing: dict[str, Any], project: dict[str, Any], preview_limit: int,
+) -> None:
+    from tui_gateway.project_tree import session_order_key
+
+    previews = (existing.get("previewSessions") or []) + (project.get("previewSessions") or [])
+    previews.sort(key=session_order_key, reverse=True)
+    overflowed = len(previews) > preview_limit
+    existing["previewSessions"] = previews[:preview_limit]
+    page_keys = {(s.get("profile"), s.get("id")) for s in existing["previewSessions"]}
+    merged_shelf: list[dict[str, Any]] = []
+    seen_shelf: set[tuple[Any, Any]] = set()
+    for row in (*(existing.get("shelfSessions") or []), *(project.get("shelfSessions") or [])):
+        rk = (row.get("profile"), row.get("id"))
+        if rk in page_keys or rk in seen_shelf:
+            continue
+        seen_shelf.add(rk)
+        merged_shelf.append(row)
+    existing["shelfSessions"] = merged_shelf
+    old_more, new_more = existing.get("hasMore"), project.get("hasMore")
+    if overflowed or old_more is True or new_more is True:
+        existing["hasMore"] = True
+    elif old_more is None or new_more is None:
+        existing["hasMore"] = None
+    else:
+        existing["hasMore"] = False
+    if not existing.get("nextCursor") and project.get("nextCursor"):
+        existing["nextCursor"] = project.get("nextCursor")

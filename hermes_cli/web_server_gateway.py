@@ -781,7 +781,7 @@ def populate_roster_liveness(profiles) -> None:
 
     for row in profiles:
         live = status.resolve_gateway_liveness(
-            profile_dir=row.path, use_cache=False,
+            profile_dir=row.path, use_cache=True,
             pid_probe=lambda path: status.get_running_pid(path, cleanup_stale=False),
             multiplexer_probe=multiplexer)
         row.gateway_running = live.running

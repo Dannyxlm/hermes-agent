@@ -11,11 +11,13 @@ import sqlite3
 import stat
 from typing import Optional
 
+import hermes_bootstrap  # settle one-time checkout bootstrap before per-test home_io_guard
 import pytest
 from fastapi import HTTPException
 from starlette.testclient import TestClient
 
 from hermes_cli import projects_db
+from hermes_cli.main import _build_cli_parser as _MAIN_BUILD_CLI_PARSER
 from hermes_cli.dashboard_auth import clear_providers, register_provider
 from hermes_cli.dashboard_auth.base import DashboardAuthProvider, Session
 from hermes_cli.dashboard_auth.cookies import gateway_cookie_name
@@ -464,10 +466,9 @@ def test_route_metrics_role_tag_only_when_configured(caplog):
 
 
 def test_cli_read_plane_parser():
-    from hermes_cli.main import _build_cli_parser
     from hermes_cli.subcommands.read_plane import cmd_read_plane
 
-    parser, _subparsers = _build_cli_parser()
+    parser, _subparsers = _MAIN_BUILD_CLI_PARSER()
     args_default = parser.parse_args(["read-plane"])
     assert args_default.command == "read-plane"
     assert args_default.host == "127.0.0.1"
