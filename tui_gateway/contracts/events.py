@@ -945,6 +945,9 @@ class ProfileSessionsChangePayload(Payload):
     deleted_ids: list[str] | None = None
     full_refresh: bool = False
     tree_changed: bool = False
+    list_revision: int | None = None
+    structure_revision: int | None = None
+    store_schema_cookie: int | None = None
 
 
 class SessionsChangedPayload(OpenPayload):
@@ -967,6 +970,9 @@ class SessionsChangedPayload(OpenPayload):
     changed: list[str] | None = None
     tombstoned: list[str] | None = None
     truncated: bool | None = None
+    list_revision: int | None = None
+    structure_revision: int | None = None
+    store_schema_cookie: int | None = None
 
 
 class ProjectsChangedPayload(OpenPayload):

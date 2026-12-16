@@ -4727,7 +4727,7 @@ def _route_client(req: _ResolveRequest, client_obj: Any, final_model_str: Option
 def _route_or_warn(req: _ResolveRequest, client: Any, default: Optional[str], unavailable_msg: str, *args: Any) -> _ResolveResult:
     """Route ``client`` on ``req.model or default``; warn and return (None, None) when the provider produced no client."""
     if client is None:
-        logger.warning(unavailable_msg, *args)
+        (logger.debug if _aux_probe_active() else logger.warning)(unavailable_msg, *args)
         return None, None
     return _route_client(req, client, _normalize_resolved_model(req.model or default, req.provider))
 
@@ -4786,16 +4786,16 @@ def _resolve_openai_codex_branch(req: _ResolveRequest) -> _ResolveResult:
     """OpenAI Codex (OAuth → Responses API)."""
     model = req.model
     if not model:
-        logger.warning("resolve_provider_client: openai-codex requested without a "
-                       "model; pass model explicitly (e.g. model.model in config.yaml "
-                       "or auxiliary.<task>.model for per-task aux routing).")
+        (logger.debug if _aux_probe_active() else logger.warning)(
+            "resolve_provider_client: openai-codex requested without a model; pass model explicitly (e.g. model.model in config.yaml or auxiliary.<task>.model for per-task aux routing)."
+        )
         return None, None
     no_token_msg = "resolve_provider_client: openai-codex requested but no Codex OAuth token found (run: hermes model)"
     if req.raw_codex:
         # Raw OpenAI client for callers needing responses.stream() (main agent loop).
         codex_token, base_url = _resolve_codex_credential_and_base(model=model)
         if not codex_token:
-            logger.warning(no_token_msg)
+            (logger.debug if _aux_probe_active() else logger.warning)(no_token_msg)
             return None, None
         raw_client = _create_openai_client(api_key=codex_token, base_url=base_url,
                                            default_headers=_codex_cloudflare_headers(codex_token, base_url=base_url))
