@@ -40,9 +40,10 @@ from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
 from hermes_cli.dashboard_auth.base import (
     InvalidCodeError, InvalidCredentialsError, ProviderError, Session)
 from hermes_cli.dashboard_auth.cookies import (
-    clear_pkce_cookie, clear_session_cookies, clear_sso_attempt_cookie, detect_https,
-    parse_pkce_payload, read_pkce_cookie, read_session_cookies, set_pkce_cookie,
-    set_session_cookies)
+    CACHE_SCOPE_COOKIE, _RT_MAX_AGE,
+    clear_cache_scope_cookie, clear_pkce_cookie, clear_session_cookies, clear_sso_attempt_cookie,
+    detect_https, parse_pkce_payload, read_pkce_cookie, read_session_cookies,
+    set_cache_scope_cookie, set_pkce_cookie, set_session_cookies)
 from hermes_cli.dashboard_auth.login_page import (
     render_login_html, render_native_provider_choice_html, render_native_sign_in_done_html,
     render_private_launch_html)
@@ -177,11 +178,19 @@ def _clear_pkce(resp, request: Request) -> None:
 def _set_session(resp, request: Request, session: Session) -> None:
     if private_launch(request.app.state):
         raise _http(403, _PRIVATE_LAUNCH_LOGIN_DETAIL)
+    use_https = detect_https(request)
+    prefix = _prefix(request)
     set_session_cookies(
         resp, access_token=session.access_token, refresh_token=session.refresh_token,
-        access_token_expires_in=access_token_max_age(session), use_https=detect_https(request),
-        prefix=_prefix(request), provider=session.provider, gateway=webapp_sign_in.cookie_gateway(request))
+        access_token_expires_in=access_token_max_age(session), use_https=use_https,
+        prefix=prefix, provider=session.provider, gateway=webapp_sign_in.cookie_gateway(request))
     webapp_sign_in.bind(resp, request)
+    set_cache_scope_cookie(
+        resp,
+        max_age=_RT_MAX_AGE if session.refresh_token else access_token_max_age(session),
+        use_https=use_https,
+        prefix=prefix,
+    )
 
 
 def _bearer_payload(session: Session) -> dict[str, Any]:
@@ -648,6 +657,7 @@ async def auth_logout(request: Request):
     prefix = _prefix(request)
     resp = RedirectResponse(url=f"{prefix}/login", status_code=302)
     clear_session_cookies(resp, prefix=prefix, gateway=webapp_sign_in.cookie_gateway(request))
+    clear_cache_scope_cookie(resp, prefix=prefix)
     _clear_pkce(resp, request)
     return resp
 

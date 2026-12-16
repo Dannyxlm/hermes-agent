@@ -3,6 +3,7 @@ import { BROWSER_NATIVE_DIAL, buildHermesWebSocketUrl, cloudSignInIpcFacts, norm
 import { cloudMachinesCopy } from '@/app/settings/cloud-machines-copy'
 import type { HermesApiRequest } from '@/global'
 import { getRuntimeI18nLocale } from '@/i18n/runtime'
+import { isAuthCacheTabInvalidated, wipeAuthBoundCaches } from '@/lib/auth-cache-lifecycle'
 import { readWebappSession, webappSignInRequired } from '@/lib/browser-launch-session'
 import { announceCloudSignIn } from '@/lib/cloud-signin-refusal'
 import { type BrowserHostGlobals, hasBrowserHostBootstrap } from '@/lib/platform'
@@ -336,6 +337,10 @@ function reauthError(bootstrap: BrowserBootstrap, response: Response, text: stri
 }
 
 export function navigateToBrowserLogin(error: BrowserReauthRequiredError): void {
+  if (!isAuthCacheTabInvalidated()) {
+    wipeAuthBoundCaches({ reason: '401-reauth' })
+  }
+
   const event = new CustomEvent(REAUTH_EVENT, {
     cancelable: true,
     detail: { loginUrl: error.loginUrl }
@@ -358,12 +363,14 @@ interface BrowserFetchRequest {
 
 function enforceResponseAuth(bootstrap: BrowserBootstrap, response: Response, text: string): void {
   if (!bootstrap.authRequired && response.status === 401) {
+    wipeAuthBoundCaches({ reason: '401-private-session' })
     throw webappSignInRequired()
   }
 
   const authError = reauthError(bootstrap, response, text)
 
   if (authError) {
+    wipeAuthBoundCaches({ reason: '401-reauth' })
     navigateToBrowserLogin(authError)
     throw authError
   }

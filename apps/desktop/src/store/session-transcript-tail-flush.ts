@@ -1,4 +1,5 @@
 import type { ClientSessionState } from '@/app/types'
+import { ensureAuthCacheAccess } from '@/lib/auth-cache-lifecycle'
 
 import { normalizeProfileKey } from './profile'
 import { profileScopeForSessionOwner, type SessionOwnerScope } from './session-request-router'
@@ -18,6 +19,10 @@ export function flushSettledTranscriptTail(
   owner: SessionOwnerScope,
   needsInput: boolean
 ): void {
+  if (!ensureAuthCacheAccess()) {
+    return
+  }
+
   if (
     !retained.storedSessionId ||
     !Array.isArray(retained.messages) ||

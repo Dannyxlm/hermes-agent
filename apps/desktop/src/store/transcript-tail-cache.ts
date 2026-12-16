@@ -1,3 +1,4 @@
+import { ensureAuthCacheAccess, registerAuthBoundCacheWiper } from '@/lib/auth-cache-lifecycle'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { withUniqueToolCallIdsWithinMessage } from '@/lib/chat-messages'
 
@@ -173,6 +174,10 @@ export function saveTranscriptTail(
   messages: ChatMessage[],
   scope?: TranscriptTailScope
 ): void {
+  if (!ensureAuthCacheAccess()) {
+    return
+  }
+
   const id = (storedSessionId ?? '').trim()
   const store = storage()
 
@@ -226,6 +231,10 @@ export function saveTranscriptTail(
 /** Cached tail for a stored session, or null. Corrupt entries self-evict.
  *  Only entries saved under the SAME owning scope are returned (#94828). */
 export function loadTranscriptTail(storedSessionId: string, scope?: TranscriptTailScope): ChatMessage[] | null {
+  if (!ensureAuthCacheAccess()) {
+    return null
+  }
+
   const id = (storedSessionId ?? '').trim()
   const store = storage()
 
@@ -398,7 +407,7 @@ export function migrateTranscriptTailsForProfile(oldProfile: string, newProfile:
   writeIndex(store, ids)
 }
 
-/** Wipe the whole cache (connection/mode re-home, quota recovery). */
+/** Wipe the whole cache (connection/mode re-home, sign-out, quota recovery). */
 export function clearTranscriptTails(): void {
   const store = storage()
 
@@ -406,9 +415,23 @@ export function clearTranscriptTails(): void {
     return
   }
 
-  for (const id of readIndex(store)) {
+  const keys = new Set(readIndex(store).map(id => PREFIX + id))
+
+  try {
+    for (let index = 0; index < store.length; index += 1) {
+      const key = store.key(index)
+
+      if (key && key.startsWith(PREFIX)) {
+        keys.add(key)
+      }
+    }
+  } catch {
+    // best effort
+  }
+
+  for (const key of keys) {
     try {
-      store.removeItem(PREFIX + id)
+      store.removeItem(key)
     } catch {
       // best effort
     }
@@ -420,3 +443,8 @@ export function clearTranscriptTails(): void {
     // best effort
   }
 }
+
+registerAuthBoundCacheWiper({
+  id: 'transcript-tail-cache',
+  wipeStorage: clearTranscriptTails
+})

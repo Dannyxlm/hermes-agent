@@ -4,11 +4,11 @@ import { type ReactNode, useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import type { DesktopConnectionsRegistry } from '@/global'
 import { useI18n } from '@/i18n'
+import { wipeAuthBoundCaches } from '@/lib/auth-cache-lifecycle'
 import { Check, Loader2 } from '@/lib/icons'
 import { $activeConnectionId, $connectionsRegistry, selectConnection } from '@/store/connections'
 import { notifyError } from '@/store/notifications'
 import { usePortalShell } from '@/store/shell-variant'
-import { clearAllSidebarSnapshots } from '@/store/sidebar-snapshot'
 
 import { CloudModePanel } from './cloud-mode-panel'
 import { ConnectionsRegistrySection } from './connections-registry'
@@ -87,8 +87,8 @@ export function WebappGatewaySettings({ embedded }: { embedded: boolean }) {
 
     try {
       await window.hermesDesktop.oauthLogoutConnectionConfig(url)
-      // The signed-out account's chats must not paint on the next launch.
-      clearAllSidebarSnapshots()
+      // The signed-out account's chats and tails must not paint on the next launch.
+      wipeAuthBoundCaches({ reason: 'logout' })
     } catch (err) {
       notifyError(err, g.signOutFailed)
       setSigningOut(false)
