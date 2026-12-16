@@ -684,8 +684,9 @@ for path in json.load(sys.stdin):
         assert body["sessions"][0]["scheduler_owned"] is True
     if path == "/api/cron/jobs":
         assert body[0]["live_execution"]["id"] == "run"
-    digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
-    results[path] = [response.status_code, digest]
+    # Keep the seeded transcript so the parent can resume from the reader's cursor.
+    result = body if "/messages?" in path else hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    results[path] = [response.status_code, result]
 os.write(1, json.dumps(results).encode())
 """
     env = dict(os.environ, HOME=str(root.parent / "machine"), HERMES_HOME=str(root),
@@ -747,12 +748,14 @@ def test_isolated_read_plane_matches_gateway_under_readonly_home(tmp_path, monke
             conn.execute("PRAGMA journal_mode=DELETE")
 
     widget = "/api/mobile/widgets/snapshot"
+    messages = "/api/sessions/sess-rp-1/messages?display_only=true"
+    baseline = messages + "&return_cursor=true"
     paths = [
         widget, "/api/profiles", "/api/gateway-connections", "/api/ui-preferences", "/api/config",
         "/api/config?include_defaults=false", "/api/config?profile=ops", "/api/sessions/sess-rp-1/timeline",
         f"/api/sessions/{cron_session}", f"/api/sessions/batch?ids={cron_session},sess-rp-1",
         "/api/sessions/batch?ids=sess-rp-1,missing", "/api/sessions/sess-rp-1",
-        "/api/sessions/sess-rp-1/messages?return_cursor=true&display_only=true",
+        baseline,
         f"/api/fs/stat?path={local}", f"/api/fs/stat?path={local}&session_id=sess-rp-1",
         f"/api/desktop-plugins/list?path={plugins}",
         f"/api/desktop-plugins/read?path={plugin}", "/api/cron/jobs",
@@ -777,6 +780,23 @@ def test_isolated_read_plane_matches_gateway_under_readonly_home(tmp_path, monke
         actual = _locked_reads(root, paths)
         for path in paths:
             assert actual[path] == expected[path], path
+
+        first = actual[baseline][1]
+        with SessionDB(db_path=root / "state.db") as db:
+            new_id = db.append_message("sess-rp-1", role="user", content="new follow-up")
+        with closing(sqlite3.connect(root / "state.db")) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
+        delta = f"{messages}&after_row_id={first['tip_row_id']}&have_cursor={first['history_cursor']}"
+        expected_delta = _isolated_reads(root, [delta], reader=False)
+        actual_delta = _locked_reads(root, [delta])
+        assert actual_delta == expected_delta
+        status, body = actual_delta[delta]
+        assert status == 200
+        assert body["delta_status"] == "append"
+        assert [row["content"] for row in body["messages"]] == ["new follow-up"]
+        assert body["tip_row_id"] == new_id
+        assert body["history_cursor"] != first["history_cursor"]
+
         publish_widget_attention_sidecar(root, now=1)
         assert _locked_reads(root, [widget])[widget][0] == 503
 
@@ -784,8 +804,15 @@ def test_isolated_read_plane_matches_gateway_under_readonly_home(tmp_path, monke
 def test_read_plane_delegates_ssh_and_uncertain_cron_ownership(tmp_path, monkeypatch):
     from contextlib import closing
     from cron import executions
+    from tests.persistence_sqlite.core._fork_store import SessionDB
 
     root = _seed_profile_env(tmp_path, monkeypatch)
+    active = "cron_job-rp-1_20261201_000000"
+    ended = "cron_job-rp-1_20261130_000000"
+    with SessionDB(db_path=root / "state.db") as store:
+        store.create_session(active, source="cron")
+        store.create_session(ended, source="cron")
+        store.end_session(ended, "completed")
     (root / "config.yaml").write_text("terminal:\n  backend: ssh\n")
     monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
     monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "test-fallback")
@@ -799,15 +826,21 @@ def test_read_plane_delegates_ssh_and_uncertain_cron_ownership(tmp_path, monkeyp
         for operation in ("list", "read"):
             assert client.get(f"/api/desktop-plugins/{operation}?path=demo").status_code == 503
         assert not (root / "desktop-plugins").exists()
-        paths = ("/api/cron/jobs", "/api/sessions/sess-rp-1", "/api/sessions/batch?ids=sess-rp-1")
+
+        def check_ledger_scope():
+            for path in ("/api/cron/jobs", f"/api/sessions/{active}",
+                         f"/api/sessions/batch?ids=sess-rp-1,{active}"):
+                assert client.get(path).status_code == 503, path
+            for path in ("/api/sessions/sess-rp-1", "/api/sessions/batch?ids=sess-rp-1",
+                         f"/api/sessions/{ended}"):
+                assert client.get(path).status_code == 200, path
+
         with closing(sqlite3.connect(db)) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             executions._initialize_schema(conn)
             conn.execute("INSERT INTO executions(id,job_id,source,process_id,pid,status,claimed_at) "
                          "VALUES ('attempt','job-rp-1','test','writer',1,'running','2026-12-01')")
             conn.commit()
-            for path in paths:
-                assert client.get(path).status_code == 503
-        for path in paths:
-            assert client.get(path).status_code == 503
+            check_ledger_scope()
+        check_ledger_scope()
         assert not Path(f"{db}-shm").exists()

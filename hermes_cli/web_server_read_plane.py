@@ -188,7 +188,7 @@ def _delegate() -> None:
     raise HTTPException(status_code=READ_PLANE_UNSERVED_STATUS, detail="Read requires primary gateway")
 
 
-def _check_execution_ledger(home: Path) -> None:
+def check_execution_ledger(home: Path) -> None:
     """Cron enrichment swallows SQLite failures and can mistake an unreadable ledger for idle."""
     from cron import executions
     from hermes_cli.sqlite_safe_read import connect_tracked
@@ -218,17 +218,11 @@ def _check_execution_ledger(home: Path) -> None:
         _delegate()
 
 
-def _check_session_ledger(profile: str | None = None) -> None:
-    from hermes_cli.web_server_sessions import _session_db_path_for_profile
-
-    _check_execution_ledger(_session_db_path_for_profile(profile).parent)
-
-
 def _check_cron_ledgers(profile: str = "all") -> None:
     from hermes_cli.web_cron_wire import _targets
 
     for _, home in _targets(profile):
-        _check_execution_ledger(home)
+        check_execution_ledger(home)
 
 
 def _check_plugin_root() -> None:
@@ -282,8 +276,8 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
 
     # Batch must precede the parameterized detail route. REST cursor witnesses
     # come from the same durable SQLite snapshot as the returned rows.
-    mount("/api/sessions/batch", sessions.get_sessions_batch, _check_session_ledger)
-    mount("/api/sessions/{session_id}", sessions.get_session_detail, _check_session_ledger)
+    mount("/api/sessions/batch", sessions.get_sessions_batch)
+    mount("/api/sessions/{session_id}", sessions.get_session_detail)
     mount("/api/sessions/{session_id}/messages", sessions.get_session_messages)
     mount("/api/sessions/{session_id}/timeline", sessions.get_session_timeline)
     mount("/api/profiles", profiles_routes.list_profiles_endpoint)
