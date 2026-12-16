@@ -15,10 +15,38 @@ def load_policy():
     from hermes_cli.config import load_config_readonly
     from hermes_cli.config_backend import ConfigBackendUnavailable
     try:
-        return load_config_readonly().get("account_router", DEFAULT_POLICY)
+        policy = load_config_readonly().get("account_router", DEFAULT_POLICY)
     except (Exception, ConfigBackendUnavailable):
         logger.debug("Account router policy unavailable", exc_info=True)
-        return DEFAULT_POLICY
+        policy = DEFAULT_POLICY
+    try:
+        root = _root_manual_only()
+    except Exception:
+        logger.debug("Root account reservations unavailable", exc_info=True)
+        root = {}
+    if root:
+        own = policy.get("manual_only") if isinstance(policy.get("manual_only"), dict) else {}
+        policy = {**policy, "manual_only": {provider: _names(own.get(provider)) + _names(root.get(provider))
+                                            for provider in {*own, *root}}}
+    return policy
+
+
+def _names(value):
+    return [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _root_manual_only():
+    """In profile mode, the root owner's ``account_router.manual_only`` also binds this profile:
+    a profile without rows of its own borrows the root's accounts (and its pins)."""
+    from hermes_cli.auth import _global_auth_file_path
+    from hermes_cli.config_backend import read_config_doc_readonly
+    root_auth = _global_auth_file_path()
+    if root_auth is None:
+        return {}
+    doc = read_config_doc_readonly(root_auth.parent / "config.yaml")
+    router = doc.get("account_router") if isinstance(doc, dict) else None
+    manual = router.get("manual_only") if isinstance(router, dict) else None
+    return manual if isinstance(manual, dict) else {}
 
 
 def manual_only_ids(provider, policy, labels):
@@ -108,7 +136,7 @@ def update_decisions(state, provider, ids, meters, now, policy, labels=None):
             saved_labels[id] = label
     decisions = state.setdefault("decisions", {}).setdefault(provider, {})
     # The router's own choice never includes a manual-only row; only a pin puts one first.
-    manual = manual_only_ids(provider, policy, {id: saved_labels.get(id) for id in ids})
+    manual = manual_only_ids(provider, policy, {id: (labels or {}).get(id) or saved_labels.get(id) for id in ids})
     automatic = [id for id in ids if id not in manual]
     scopes = {"all", "fable", "opus", "sonnet"} if provider == "anthropic" else {"all"}
     for scope in sorted(scopes):

@@ -159,3 +159,21 @@ def test_update_decisions_moves_off_a_previously_chosen_manual_row_immediately()
                      {"manual_only": {"anthropic": ["SYB-ANT"]}})
     assert state["decisions"]["anthropic"]["all"]["order"][0] != "syb"
     assert "syb" not in state["decisions"]["anthropic"]["all"]["order"]
+
+
+def test_a_profile_borrowing_the_root_pool_honours_the_root_reservation(tmp_path, monkeypatch):
+    """Team profiles have no rows or router config of their own; the root owner's setting binds them."""
+    import hermes_constants
+    raw = _home(tmp_path, monkeypatch)
+    _seed_snapshot(tmp_path, time.time())
+    profile = tmp_path / "profiles" / "atlas"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text("credential_pool_strategies:\n  anthropic: smart\n")
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    from agent.account_router.router import load_policy
+    assert load_policy()["manual_only"] == {"anthropic": ["SYB-ANT"]}
+    assert snapshot_path("anthropic") == tmp_path / "state" / "account_router.json"
+    assert "syb" not in _available(raw)
+    pin("anthropic", "syb", now=time.time())  # Use now on the root still wins in the profile
+    assert _available(raw)[0] == "syb"
