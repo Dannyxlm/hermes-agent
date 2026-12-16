@@ -843,7 +843,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_visible_msg1_source
     ON sessions(source, started_at DESC)
     WHERE archived = 0 AND hidden = 0;
 CREATE INDEX IF NOT EXISTS idx_sessions_delegate_from
-    ON sessions(started_at DESC, id)
+    ON sessions(started_at DESC)
     WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$._delegate_from') IS NOT NULL;
 -- CLI/TUI listings match gateway rows stored as source='local' by created_source,
 -- before LIMIT. created_source is reconciled onto legacy DBs, so this index lives

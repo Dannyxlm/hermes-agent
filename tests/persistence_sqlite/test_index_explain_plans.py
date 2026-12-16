@@ -1,5 +1,7 @@
-"""Explain the SQL executed by live readers and compare their outputs without each index."""
+"""Check listing query plans, result parity and session write costs."""
+from contextlib import closing
 import re
+import sqlite3
 
 import pytest
 
@@ -32,9 +34,11 @@ def _assert_plan_and_parity(db, index, read, expected):
             row[3] for sql in statements if sql.lstrip().upper().startswith(("SELECT", "WITH"))
             for row in conn.execute("EXPLAIN QUERY PLAN " + sql)
         ]
-    assert any(re.search(rf"USING (?:COVERING )?INDEX {index}\b", line) for line in plans), plans
+    matches = [line for line in plans if re.search(rf"USING (?:COVERING )?INDEX {index}\b", line)]
+    assert matches, plans
     db.connection.execute(f"DROP INDEX {index}")
     assert read() == indexed == expected
+    return matches
 
 
 def _listed_ids(db, **options):
@@ -77,9 +81,10 @@ def threads(db):
 
 def test_thread_parents_choose_first_launch_in_lineage(threads):
     lineages = {"tip": ["child", "tip"], "unrelated": ["case", "blank", "other", "plain"]}
-    _assert_plan_and_parity(
+    plans = _assert_plan_and_parity(
         threads, THREAD, lambda: launches.thread_parents(threads, "default", lineages), {"tip": "first"},
     )
+    assert any("(child_profile=? AND child_session_id=?)" in line for line in plans), plans
 
 
 def test_thread_exclusion_precedes_paging(threads):
@@ -126,6 +131,19 @@ def test_delegate_marker_order_and_invalid_json(db):
     )
 
 
+def test_delegate_timestamp_ties_keep_base_order(db):
+    db.connection.executemany(
+        """INSERT INTO sessions(id,source,started_at,model_config)
+           VALUES (?,'cli',1,'{"_delegate_from":"parent"}')""",
+        [("z",), ("a",)],
+    )
+    db.connection.commit()
+    _assert_plan_and_parity(
+        db, DELEGATE, lambda: model_config.session_ids_with_model_config_key(db, "_delegate_from"),
+        ["z", "a"],
+    )
+
+
 def _indexes(conn):
     return dict(conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name IN ('sessions','work_launches')"
@@ -138,6 +156,40 @@ def test_no_wide_listing_or_unusable_usage_index(db):
     # usage_totals uses COALESCE(archived, 0) = 0. A plain archived predicate cannot serve it.
     plain_archived = re.compile(r"\barchived\s*=\s*0\b", re.IGNORECASE)
     assert {name for name, sql in indexes.items() if sql and plain_archived.search(sql)} == {VISIBLE}
+
+
+def _session_write_frames(db, path, *, wide):
+    # Clone the empty store so both runs start with exactly the same page layout.
+    with closing(sqlite3.connect(path)) as conn:
+        db.connection.backup(conn)
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        if wide:
+            conn.execute("""CREATE INDEX idx_sessions_listing_scope
+                ON sessions(archived, source, hidden, message_count, parent_session_id, model_config,
+                            session_key, created_source, cwd, id, started_at, last_activity_at)""")
+
+        # Each WAL frame is one page write. Exclude setup and measure each batch separately.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        with conn:
+            conn.executemany(
+                """INSERT INTO sessions(id,source,started_at,session_key,model_config)
+                   VALUES (?,'cli',?,?,'{"model":"example"}')""",
+                ((f"session-{i}", i, f"key-{i}") for i in range(1000)),
+            )
+        inserts = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()[1]
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        with conn:
+            conn.execute("UPDATE sessions SET message_count=1, last_activity_at=started_at+1")
+        updates = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()[1]
+        return inserts, updates
+
+
+def test_default_indexes_write_fewer_pages_than_with_wide_listing_index(db, tmp_path):
+    inserts, updates = _session_write_frames(db, tmp_path / "default.db", wide=False)
+    wide_inserts, wide_updates = _session_write_frames(db, tmp_path / "wide.db", wide=True)
+    assert 0 < inserts < wide_inserts
+    assert 0 < updates < wide_updates
 
 
 def test_missing_indexes_reconcile_and_repeated_installs_preserve_definitions(tmp_path):

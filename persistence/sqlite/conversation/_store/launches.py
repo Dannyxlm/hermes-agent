@@ -29,7 +29,8 @@ def thread_parents(db, profile, lineages):
     rows = db._read_all("""
         SELECT requested.key, w.launcher_session_id
         FROM json_each(?) requested JOIN json_each(requested.value) member
-        JOIN work_launches w ON w.child_session_id=member.value
+        -- Keep member outermost relative to w so both child keys are available for the lookup.
+        CROSS JOIN work_launches w ON w.child_session_id=member.value
         WHERE w.launch_id GLOB 'thread:*' AND w.child_profile=?
             AND length(trim(w.launcher_session_id))>0
         ORDER BY w.created_at, w.launch_id
