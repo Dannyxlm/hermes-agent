@@ -30,7 +30,7 @@ def thread_parents(db, profile, lineages):
         SELECT requested.key, w.launcher_session_id
         FROM json_each(?) requested JOIN json_each(requested.value) member
         JOIN work_launches w ON w.child_session_id=member.value
-        WHERE substr(w.launch_id,1,7)='thread:' AND w.child_profile=?
+        WHERE w.launch_id GLOB 'thread:*' AND w.child_profile=?
             AND length(trim(w.launcher_session_id))>0
         ORDER BY w.created_at, w.launch_id
     """, (json.dumps(lineages), profile))
@@ -81,7 +81,7 @@ def exclude_threads_where(profile):
     """
     return """s.id NOT IN (
         SELECT child_session_id FROM work_launches
-        WHERE substr(launch_id,1,7)='thread:' AND child_profile=?
+        WHERE launch_id GLOB 'thread:*' AND child_profile=?
           AND child_session_id IS NOT NULL AND length(trim(launcher_session_id))>0
     )""", [profile]
 
