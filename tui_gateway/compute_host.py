@@ -80,6 +80,7 @@ def _host_open_work(server, sid: str, session: dict) -> bool:
 
     key = session["session_key"]
     agent = session["agent"]
+    owners = server._session_process_owners(session)
     warmer = getattr(agent, "_prompt_cache_warmer", None)
     def scheduled():
         db = goals._get_session_db()
@@ -101,15 +102,18 @@ def _host_open_work(server, sid: str, session: dict) -> bool:
         or (warmer is not None and warmer.status["state"] != "inactive")
         or scheduled()
         or _live_mcp_session()
-        or awaits_notification(process_registry, server._session_process_owners(session))
+        or awaits_notification(process_registry, owners)
+        # The notice check refreshed detached processes. close() also kills
+        # jobs that never requested notifications, including earlier owners'.
+        or any(process_registry.running_owned_by(owner) for owner in owners)
         or any(server._session_owns_notification_event(sid, session, event) for event in notification_park.parked()))
 
 
 def _idle_candidate(session, cutoff):
     return (session.get("agent") is not None and session.get("last_active", float("inf")) <= cutoff
             and not any(session.get(key) for key in (
-                "running", "_finalized", "_closing", "inflight_turn", "_notif_turn_claim", "_kanban_pending",
-                "_between_turns_compaction", "pending_model_switch", "queued_prompts"))
+                "running", "_finalized", "_closing", "inflight_turn", "_notif_turn_claim", "_notif_parked_holds",
+                "_kanban_pending", "_between_turns_compaction", "pending_model_switch", "queued_prompts"))
             and not (session.get("_run_thread") and session["_run_thread"].is_alive())
             and not (session.get("_compute_host_control_tail") and not session["_compute_host_control_tail"].done()))
 
@@ -557,10 +561,9 @@ class ComputeHost:
             if not _idle_candidate(session, cutoff):
                 return False
             with server._session_profile_runtime_scope(session, hydrate_secrets=False):
-                if _host_open_work(server, sid, session):
-                    return False
                 with session["history_lock"]:
-                    if server._sessions.get(sid) is not session or not _idle_candidate(session, cutoff):
+                    if (_host_open_work(server, sid, session) or server._sessions.get(sid) is not session
+                            or not _idle_candidate(session, cutoff)):
                         return False
                     agent = session["agent"]
                     agent._end_session_on_close = False

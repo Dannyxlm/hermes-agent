@@ -163,11 +163,13 @@ def _notif_release_turn(session: dict) -> None:
         session.pop("_notif_turn_claim", None)
 
 
-def _notif_release_claim(session: dict, claim) -> None:
+def _notif_release_claim(session: dict, claim, *, restore_inflight=...) -> None:
     """Release ``running`` only while it is still ``claim``'s: admission that refused (or a turn that ended) already
     released it, and a user prompt may own ``running`` since — clearing it would run two turns on one agent."""
     with session["history_lock"]:
         if claim is not None and session.get("_notif_turn_claim") is claim:
+            if restore_inflight is not ...:
+                session["inflight_turn"] = restore_inflight
             session["running"] = False
             session.pop("_notif_turn_claim", None)
 
@@ -249,6 +251,7 @@ def _notif_submit(rid: str, sid: str, session: dict, text: str, what: str, **kwa
     """Only the execution gate can acknowledge a claimed notification turn. Every caller claimed ``running`` just
     before, so the token read here is its own; nothing else can claim while ``running`` stays True."""
     claim = session.get("_notif_turn_claim")
+    inflight = session.get("inflight_turn")
     try:
         accepted = _run_prompt_submit(rid, sid, session, text, **kwargs)
         if accepted:
@@ -258,6 +261,12 @@ def _notif_submit(rid: str, sid: str, session: dict, text: str, what: str, **kwa
             # that requeues the notice backs off first (_notif_refusal_backoff); the rest return at once.
             _notif_release_claim(session, claim)
         return accepted
+    except ConfigBackendUnavailable as exc:
+        # The policy snapshot runs after admission but before worker launch.
+        # Roll back our provisional turn and use the normal refusal refund.
+        _notif_release_claim(session, claim, restore_inflight=inflight)
+        _notif_log_failure(what, exc)
+        return False
     except Exception as exc:
         _notif_log_failure(what, exc)
         _notif_release_claim(session, claim)
@@ -809,7 +818,7 @@ def _notif_prepare_completion_batch(session, notifications, registry, deferred):
         text = batch.render(registry)
         metadata = _process_completion_display_metadata(batch, registry) if text is not None else None
         return batch, text, metadata, claimed
-    except Exception:
+    except (Exception, ConfigBackendUnavailable):
         logger.warning('Completion batch preparation failed', exc_info=True)
         _notif_release_turn(session)
         hand_back = deferred.append if deferred is not None else registry.completion_queue.put
@@ -885,6 +894,15 @@ def _notif_handle_ready(sid, session, events, emitted, registry, fmt, deferred, 
         try:
             routed = _notif_handle_event(sid, session, event, emitted, registry, fmt, deferred, completions,
                                          owned=owned)
+        except ConfigBackendUnavailable as exc:
+            # Policy could not be read. Keep the unsubmitted batch, this event
+            # and its tail together, without replaying earlier deliveries.
+            for buffered, _text in completions:
+                hand_back(buffered)
+            for remaining in events[index:]:
+                hand_back(remaining)
+            _notif_log_failure("notification policy unavailable", exc)
+            return
         except Exception:
             # The snapshot is the only in-memory copy of everything after this event: hand it back, and the
             # failed delegation's offer to the ledger, before the caller logs the failure.
@@ -901,6 +919,29 @@ def _notif_handle_ready(sid, session, events, emitted, registry, fmt, deferred, 
     _notif_dispatch_completions(sid, session, completions, registry, deferred)
 
 
+def _notif_claim_parked(session, owns, holds):
+    """Cover the gap from park removal to admission or requeue, just like take_ready."""
+    from tui_gateway import notification_park
+
+    def claimable(event):
+        if not owns(event):
+            return False
+        # claim() tests ownership before removing the event. Only pin its
+        # owner, and never hold history_lock across resolution or dispatch.
+        if session.get("_compute_host_boot_id"):
+            with session["history_lock"]:
+                pins = session.setdefault("_notif_parked_holds", set())
+                pin = object()
+                pins.add(pin)
+            holds.callback(pins.discard, pin)
+        return True
+
+    parked = notification_park.claim(claimable)
+    if parked:
+        holds.callback(notification_park.unhold, parked)
+    return parked
+
+
 def _notification_poller_loop(stop_event: threading.Event, sid: str, session: dict) -> None:
     with _session_profile_runtime_scope(session):
         _notification_poller_scoped_loop(stop_event, sid, session)
@@ -911,7 +952,6 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
     from agent.subagents import background as async_delegation
     from terminal_backends.process_registry import process_registry
     from agent.completion_notices.awaiting import release as release_in_flight, take_ready
-    from tui_gateway import notification_park
     from agent.completion_notices.rendering import format_process_notification
     process_registry.restore_completions()  # first consumer in a TUI process (#123265)
     queue = process_registry.completion_queue
@@ -939,9 +979,10 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
         # owner session stays protected from the reapers (it is in neither the queue nor ``running`` meanwhile).
         # Addressed events parked while their owner was not live (notification_park): once this session proves it
         # owns one, it is this session's to deliver, ahead of the shared queue.
-        parked = notification_park.claim(lambda evt: _session_owns_notification_event(sid, session, evt))
+        holds = contextlib.ExitStack()
         ready = []
         try:
+            parked = _notif_claim_parked(session, lambda evt: _session_owns_notification_event(sid, session, evt), holds)
             ready = take_ready(queue, 0 if parked else 0.5)
             if not parked and not ready:
                 continue
@@ -952,7 +993,7 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
             _notif_log_failure("notification dispatch failed", exc)
         finally:
             release_in_flight(ready)
-            notification_park.unhold(parked)
+            holds.close()
     # Drain remaining events after the stop signal so nothing is lost on shutdown: unowned ones park for their
     # owner's return; foreign ones (and delegations the park refused) go back to the shared queue afterwards, even
     # when routing one of them raised (#140718).
@@ -1022,7 +1063,7 @@ def _notif_route_snapshot(owners, ready, registry, *, closing=False):
     from tui_gateway import notification_park
 
     pending = list(ready)
-    held = []
+    holds = contextlib.ExitStack()
     deferred = []
     try:
         for stop, (sid, session) in owners.items():
@@ -1043,8 +1084,7 @@ def _notif_route_snapshot(owners, ready, registry, *, closing=False):
                             mine.append(evt)
                         else:
                             rest.append(evt)
-                    parked = [] if closing else notification_park.claim(owns)
-                    held.extend(parked)
+                    parked = [] if closing else _notif_claim_parked(session, owns, holds)
                     pending = rest
                     if not parked and not mine:
                         continue
@@ -1068,7 +1108,7 @@ def _notif_route_snapshot(owners, ready, registry, *, closing=False):
             for evt in deferred:
                 registry.completion_queue.put(evt)
         finally:
-            notification_park.unhold(held)
+            holds.close()
     return bool(deferred)
 
 

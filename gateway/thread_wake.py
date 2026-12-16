@@ -820,7 +820,7 @@ class Sweeper:
     def _remember(self, key, ok, trace, child=False):
         if ok or 'submit_start' in trace or not (trace.get('busy') or trace.get('pending')):
             self._rechecks.pop(key, None)
-        elif child or key in self._rechecks:
+        elif child or key in self._rechecks or (trace.get('trigger') == 'sweep' and trace.get('busy')):
             now = time.monotonic()
             previous = self._rechecks.get(key)
             if previous is None and len(self._rechecks) >= MAX_HINT_TARGETS:

@@ -88,11 +88,11 @@ def test_safety_rescan_at_fifteen_seconds(tmp_path, monkeypatch):
     assert hub.poll("sessions", paths) == paths
 
 
-def test_busy_lead_deadline_precedes_periodic_sweep(tmp_path, monkeypatch):
+def test_sweep_discovered_busy_lead_rechecks_before_periodic_sweep(tmp_path, monkeypatch):
     clock = [100.0]
     stop = threading.Event()
     sweeper = thread_wake.Sweeper(lambda: [tmp_path])
-    monkeypatch.setattr(thread_wake, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(thread_wake, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]))
     monkeypatch.setattr(thread_wake, "_targets", {})
     monkeypatch.setattr(thread_wake, "_full_hint", False)
     monkeypatch.setattr(thread_wake.ts, "profile_of", lambda home: "default")
@@ -100,19 +100,22 @@ def test_busy_lead_deadline_precedes_periodic_sweep(tmp_path, monkeypatch):
     changed = threading.Event()
     monkeypatch.setattr(thread_wake, "_changed", changed)
     monkeypatch.setattr(changed, "wait", lambda delay: clock.__setitem__(0, clock[0] + delay))
-    sweeper._remember((tmp_path, "lead"), False, {"busy": True}, child=True)
+    monkeypatch.setattr(sweeper, "_discover_cached", lambda *a, **kw: {"default": {"lead"}})
     fired = []
 
-    def deliver(home, profile, lead, **kwargs):
-        fired.append((lead, clock[0]))
+    def deliver(home, profile, lead, *, trace, **kwargs):
+        fired.append((lead, clock[0], trace["trigger"]))
+        if clock[0] < 101:
+            trace["busy"] = True
+            return False
         stop.set()
         return True
 
     monkeypatch.setattr(thread_wake, "deliver", deliver)
-    monkeypatch.setattr(sweeper, "sweep", lambda **kw: pytest.fail("deadline waited for sweep"))
+    assert sweeper.sweep() == 0
     sweeper.run(stop)
-    assert fired == [("lead", 101.0)]
-    assert thread_wake.SWEEP_S == 60
+    assert fired == [("lead", 100, "sweep"), ("lead", 101, "recheck")]
+    assert not sweeper._rechecks
 
 
 @pytest.fixture
@@ -159,6 +162,117 @@ def test_each_owner_work_source_independently_pins_agent(idle, work, monkeypatch
     assert host.evict_idle_agents(now=90) == 1
     assert session["agent"] is None and closed == [True]
     assert agent._end_session_on_close is False
+
+
+def test_approval_arriving_at_final_eviction_check_pins_agent(idle, monkeypatch):
+    host, session, closed = idle
+    pending = set()
+    monkeypatch.setattr("approval.gate.get_pending_gateway_approval", pending.__contains__)
+    lock = session["history_lock"]
+
+    @contextlib.contextmanager
+    def after_arrival():
+        pending.add(session["session_key"])
+        with lock:
+            yield
+
+    with monkeypatch.context() as patch:
+        patch.setitem(session, "history_lock", after_arrival())
+        assert host.evict_idle_agents(now=90) == 0
+    assert pending and not closed
+    pending.clear()
+    assert host.evict_idle_agents(now=90) == 1
+
+
+def test_unwatched_process_from_before_compression_pins_agent(idle, monkeypatch):
+    from terminal_backends.process_registry import ProcessSession, process_registry
+
+    host, session, closed = idle
+    session["agent"]._process_owner_task_ids = {"old"}
+    proc = ProcessSession(id="silent", command="job", owner_task_id="old", session_key="old",
+                          started_at=1, notify_on_complete=False)
+    monkeypatch.setitem(process_registry._running, proc.id, proc)
+    assert host.evict_idle_agents(now=90) == 0
+    assert not closed
+    proc.exited = True
+    assert host.evict_idle_agents(now=90) == 1
+
+
+def test_parked_notice_protects_agent_until_turn_claim(idle, monkeypatch):
+    from terminal_backends.process_registry import process_registry
+    from tui_gateway import notification_park
+
+    host, session, closed = idle
+    monkeypatch.setattr(notification_park, "_parked", [])
+    monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
+    monkeypatch.setattr(host, "_construct_agent", lambda *a: pytest.fail("evicted during delivery"))
+    event = dict(type="completion", session_id="job", session_key="conversation", owner_task_id="conversation")
+    assert notification_park.park(event)
+    attempts = []
+    claim = server._notif_claim_turn
+
+    def before_claim(owner):
+        attempts.append((notification_park.parked(), host.evict_idle_agents(now=90)))
+        return claim(owner)
+
+    monkeypatch.setattr(server, "_notif_claim_turn", before_claim)
+    monkeypatch.setattr(server, "_background_notifications_off", lambda owner: False)
+    monkeypatch.setattr(server, "_emit", lambda *a: None)
+    monkeypatch.setattr(server, "_run_prompt_submit", lambda *a, **kw: True)
+    monkeypatch.setattr("agent.completion_notices.rendering.format_process_notification", lambda e: "done")
+    owners = {threading.Event(): ("tab", session)}
+    assert not server._notif_route_snapshot(owners, [], process_registry)
+    assert attempts == [([], 0)] and not closed
+    assert session["running"]
+    server._notif_release_turn(session)
+    assert host.evict_idle_agents(now=90) == 1
+
+
+def test_config_failure_refunds_only_undispatched_notices(idle, monkeypatch):
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from terminal_backends.process_registry import process_registry
+    from tui_gateway import notification_park
+
+    _, session, _ = idle
+    monkeypatch.setattr(notification_park, "_parked", [])
+    monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
+    monkeypatch.setattr(server, "_emit", lambda *a: None)
+    monkeypatch.setattr("agent.completion_notices.rendering.format_process_notification", lambda e: "done")
+    events = [dict(type="completion", session_id=str(i), session_key="conversation") for i in range(4)]
+    checks = iter([True, False])
+
+    def policy(owner):
+        try:
+            return next(checks)
+        except StopIteration:
+            raise ConfigBackendUnavailable("offline") from None
+
+    monkeypatch.setattr(server, "_background_notifications_off", policy)
+    owners = {threading.Event(): ("tab", session)}
+    assert server._notif_route_snapshot(owners, events, process_registry)
+    assert list(process_registry.completion_queue.queue) == events[1:]
+    assert not session["running"]
+
+
+def test_config_failure_before_worker_start_releases_turn_and_refunds_batch(idle, monkeypatch):
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from terminal_backends.process_registry import process_registry
+
+    _, session, _ = idle
+    monkeypatch.setattr(server, "_ensure_session_db_row", lambda owner: True)
+    monkeypatch.setattr(server, "_ensure_active_session_slot", lambda *args: None)
+    events = [dict(type="completion", session_id=str(i), session_key="conversation") for i in range(2)]
+    deferred = []
+
+    def unavailable():
+        assert session["running"] and session["inflight_turn"]
+        raise ConfigBackendUnavailable("offline")
+
+    monkeypatch.setattr("agent.notification_presentation.notification_config_snapshot", unavailable)
+    server._notif_dispatch_completions("tab", session, [(e, "done") for e in events], process_registry, deferred)
+    assert deferred == events
+    assert not session["running"] and not session.get("inflight_turn")
+    assert "_notif_turn_claim" not in session
 
 
 def test_idle_eviction_keeps_history_and_restores_once(idle, monkeypatch):
