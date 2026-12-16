@@ -7,28 +7,54 @@ import type { GatewayServiceBridge, GatewayServiceStatus } from './gateway-servi
 import type { HudModifierApi, HudModifierStatus } from './hud-modifier-types'
 import { customWindowControlsEnabled } from './window-controls'
 
-// Which translucency the OS can back. Asked synchronously because the renderer
-// needs it before its first paint, and answered by main because deciding it
-// needs `os.release()` — a sandboxed preload may only require electron, events,
-// timers and url, so importing node:os here throws before contextBridge runs
-// and takes the ENTIRE bridge down with it (window.hermesDesktop undefined =>
-// "Desktop IPC bridge is unavailable"). No reply means no glass, which degrades
-// to an ordinary opaque window rather than a page thinned over nothing.
-const translucencySupport = ipcRenderer.sendSync('hermes:translucency:support')
-const hudWindowing = ipcRenderer.sendSync('hermes:hud:windowing')
+// Single synchronous boot snapshot replacing 5 separate sendSync round-trips
+// (translucency, hud windowing, feature flags, local skin, UI preferences).
+// Asked synchronously because the renderer needs these before its first paint,
+// and answered by main because deciding them needs Node/OS APIs — a sandboxed
+// preload may only require electron, events, timers and url. Falls back to the
+// legacy individual channels only when a partial test mock omits the snapshot.
+const RAW_JSON_IPC_MARKER = '__hermesRawJson__'
+
+function unwrapApiIpcResult<T>(envelope: Parameters<typeof unwrapCloudSignInIpc<T>>[0]): T {
+  const value = unwrapCloudSignInIpc(envelope)
+
+  if (value && typeof value === 'object') {
+    const raw = value as Record<string, unknown>
+
+    if (raw[RAW_JSON_IPC_MARKER] === true && typeof raw.text === 'string') {
+      return JSON.parse(raw.text) as T
+    }
+  }
+
+  return value
+}
+
+const bootSnapshot = ipcRenderer.sendSync('hermes:preload:boot-snapshot')
+const hasBootSnapshot = Boolean(
+  bootSnapshot &&
+    typeof bootSnapshot === 'object' &&
+    ('launchFlags' in bootSnapshot || 'translucencySupport' in bootSnapshot)
+)
+
+const translucencySupport = hasBootSnapshot
+  ? bootSnapshot.translucencySupport
+  : ipcRenderer.sendSync('hermes:translucency:support')
+const hudWindowing = hasBootSnapshot ? bootSnapshot.hudWindowing : ipcRenderer.sendSync('hermes:hud:windowing')
 const hudNativeDrag = hudWindowing?.nativeDrag === true
 
 const launchFlags: { localModels?: boolean; assumeFreshInstall?: boolean; launchId?: string } | undefined =
-  ipcRenderer.sendSync('hermes:feature-flags')
+  hasBootSnapshot ? bootSnapshot.launchFlags : ipcRenderer.sendSync('hermes:feature-flags')
 
 // Local, sanitized skin payload for the first renderer theme paint. This does
 // not wait on `gateway.ready`, so an unreachable remote primary cannot force
 // the built-in palette over the skin configured on this machine.
-const localSkin = ipcRenderer.sendSync('hermes:skin:local')
+const localSkin = hasBootSnapshot ? bootSnapshot.localSkin : ipcRenderer.sendSync('hermes:skin:local')
 
 // This machine's UI preferences store (#145213), read before the first paint so
 // a preference set in another window or in this machine's Webapp paints at once.
-const uiPreferencesSnapshot = ipcRenderer.sendSync('hermes:ui-preferences:snapshot')
+const uiPreferencesSnapshot = hasBootSnapshot
+  ? bootSnapshot.uiPreferencesSnapshot
+  : ipcRenderer.sendSync('hermes:ui-preferences:snapshot')
 
 contextBridge.exposeInMainWorld('hermesDesktop', {
   glassSupported: translucencySupport?.glass === true,
@@ -407,9 +433,10 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     saveArchive: request => ipcRenderer.invoke('hermes:profile:saveArchive', request)
   },
   // Main answers with its envelope (apps/shared/src/cloud-signin-ipc.ts): the
-  // remote body, a refused Cloud sign-in, or an expected 404 (which Electron
-  // would otherwise log with a stack), each its own variant, never by shape.
-  api: request => ipcRenderer.invoke('hermes:api', request).then(unwrapCloudSignInIpc),
+  // remote body (parsed or raw >32 KB UTF-8 JSON for single renderer parse),
+  // a refused Cloud sign-in, or an expected 404 (which Electron would otherwise
+  // log with a stack), each its own variant, never by shape.
+  api: request => ipcRenderer.invoke('hermes:api', request).then(unwrapApiIpcResult),
   notify: payload => ipcRenderer.invoke('hermes:notify', payload),
   notifySupported: () => ipcRenderer.invoke('hermes:notify:supported'),
   claimStartupLatency: () => ipcRenderer.invoke('hermes:startup-latency:claim'),
