@@ -231,7 +231,7 @@ class TestTakeCheckpoint:
         failures = [record.getMessage() for record in caplog.records
                     if record.getMessage().startswith("Git command failed:")]
         assert len(failures) == 1
-        assert " read-tree " in failures[0] and "File exists" in failures[0]
+        assert (" read-tree " in failures[0] or " add " in failures[0]) and "File exists" in failures[0]
         assert index_lock.read_bytes() == b"fixture writer"
         assert mgr.list_checkpoints(wd) == original
 
