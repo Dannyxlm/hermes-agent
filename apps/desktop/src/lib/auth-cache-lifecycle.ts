@@ -435,6 +435,81 @@ export function isAuthCacheTabInvalidated(): boolean {
   return tabInvalidated
 }
 
+function ensureGatedBrowserCacheAccess(store: Storage | null, stored: AuthCacheLifecycleState): boolean {
+  const cookie = readCacheScopeCookie()
+
+  if (!cookie) {
+    if (
+      stored.loginGeneration !== null ||
+      stored.accountIdentity !== null ||
+      hasAnyKnownAuthBoundLocalStorage(store)
+    ) {
+      const nextEpoch = Math.max(stored.logoutEpoch, tabObservedLogoutEpoch) + 1
+      runRegisteredWipers({ memory: true, storage: true })
+      sweepKnownAuthBoundLocalStorage(store)
+      writeStoredState(store, {
+        accountIdentity: null,
+        loginGeneration: null,
+        logoutEpoch: nextEpoch
+      })
+      broadcastWipe(nextEpoch, 'cookie-missing')
+      notifyWipeListeners({ logoutEpoch: nextEpoch, reason: 'cookie-missing' })
+    }
+
+    tabInvalidated = true
+
+    return false
+  }
+
+  if (wipedLoginGeneration !== null && cookie === wipedLoginGeneration) {
+    return false
+  }
+
+  if (tabInvalidated && cookie === stored.loginGeneration) {
+    return false
+  }
+
+  if (stored.loginGeneration !== cookie) {
+    // Closed-tab next-principal boot or first login after upgrade:
+    // wipe every cache before admitting the new login generation.
+    const nextEpoch = Math.max(stored.logoutEpoch, tabObservedLogoutEpoch) + 1
+    runRegisteredWipers({ memory: true, storage: true })
+    sweepKnownAuthBoundLocalStorage(store)
+    writeStoredState(store, {
+      accountIdentity: null,
+      loginGeneration: cookie,
+      logoutEpoch: nextEpoch
+    })
+    tabObservedLogoutEpoch = nextEpoch
+    tabInvalidated = false
+    wipedLoginGeneration = null
+    broadcastWipe(nextEpoch, 'cookie-rotated')
+    notifyWipeListeners({ logoutEpoch: nextEpoch, reason: 'cookie-rotated' })
+  }
+
+  return true
+}
+
+function ensurePrivateLaunchCacheAccess(store: Storage | null): boolean {
+  if (tabInvalidated) {
+    return false
+  }
+
+  const win = window as Window & BrowserHostGlobals
+  const basePath = normalizeBasePath(win.__HERMES_BASE_PATH__)
+
+  if (!readWebappSession(basePath)) {
+    if (hasAnyKnownAuthBoundLocalStorage(store)) {
+      runRegisteredWipers({ memory: true, storage: true })
+      sweepKnownAuthBoundLocalStorage(store)
+    }
+
+    return false
+  }
+
+  return true
+}
+
 /**
  * Gate checked on EVERY auth-bound cache load AND save.
  *
@@ -474,74 +549,11 @@ export function ensureAuthCacheAccess(expectedEpoch?: number): boolean {
   }
 
   if (isGatedBrowserMode()) {
-    const cookie = readCacheScopeCookie()
-
-    if (!cookie) {
-      if (stored.loginGeneration !== null || stored.accountIdentity !== null || hasAnyKnownAuthBoundLocalStorage(store)) {
-        const nextEpoch = Math.max(stored.logoutEpoch, tabObservedLogoutEpoch) + 1
-        runRegisteredWipers({ memory: true, storage: true })
-        sweepKnownAuthBoundLocalStorage(store)
-        writeStoredState(store, {
-          accountIdentity: null,
-          loginGeneration: null,
-          logoutEpoch: nextEpoch
-        })
-        broadcastWipe(nextEpoch, 'cookie-missing')
-        notifyWipeListeners({ logoutEpoch: nextEpoch, reason: 'cookie-missing' })
-      }
-
-      tabInvalidated = true
-
-      return false
-    }
-
-    if (wipedLoginGeneration !== null && cookie === wipedLoginGeneration) {
-      return false
-    }
-
-    if (tabInvalidated && cookie === stored.loginGeneration) {
-      return false
-    }
-
-    if (stored.loginGeneration !== cookie) {
-      // Closed-tab next-principal boot or first login after upgrade:
-      // wipe every cache before admitting the new login generation.
-      const nextEpoch = Math.max(stored.logoutEpoch, tabObservedLogoutEpoch) + 1
-      runRegisteredWipers({ memory: true, storage: true })
-      sweepKnownAuthBoundLocalStorage(store)
-      writeStoredState(store, {
-        accountIdentity: null,
-        loginGeneration: cookie,
-        logoutEpoch: nextEpoch
-      })
-      tabObservedLogoutEpoch = nextEpoch
-      tabInvalidated = false
-      wipedLoginGeneration = null
-      broadcastWipe(nextEpoch, 'cookie-rotated')
-      notifyWipeListeners({ logoutEpoch: nextEpoch, reason: 'cookie-rotated' })
-    }
-
-    return true
+    return ensureGatedBrowserCacheAccess(store, stored)
   }
 
   if (isPrivateLaunchBrowserMode()) {
-    if (tabInvalidated) {
-      return false
-    }
-
-    const win = window as Window & BrowserHostGlobals
-    const basePath = normalizeBasePath(win.__HERMES_BASE_PATH__)
-
-    if (!readWebappSession(basePath)) {
-      if (hasAnyKnownAuthBoundLocalStorage(store)) {
-        runRegisteredWipers({ memory: true, storage: true })
-        sweepKnownAuthBoundLocalStorage(store)
-      }
-
-      return false
-    }
-
-    return true
+    return ensurePrivateLaunchCacheAccess(store)
   }
 
   return !tabInvalidated

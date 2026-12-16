@@ -10,14 +10,20 @@ from fastapi.testclient import TestClient
 
 from hermes_cli.dashboard_auth import (
     LoginStart,
+    RefreshExpiredError,
     Session,
     clear_providers,
     register_provider,
 )
-from hermes_cli.dashboard_auth import routes as auth_routes
-from hermes_cli.dashboard_auth.cookies import _RT_MAX_AGE
-from hermes_cli.dashboard_auth.routes import (
+from hermes_cli.dashboard_auth.cookies import (
     CACHE_SCOPE_COOKIE,
+    SESSION_AT_COOKIE,
+    SESSION_PROVIDER_COOKIE,
+    SESSION_RT_COOKIE,
+    _RT_MAX_AGE,
+)
+from hermes_cli.dashboard_auth.middleware import gated_auth_middleware
+from hermes_cli.dashboard_auth.routes import (
     _reset_password_rate_limit,
     router as auth_router,
 )
@@ -224,3 +230,109 @@ def test_oauth_callback_sets_host_cache_scope_cookie_and_logout_clears_all_varia
         assert variant in logout_cookies
         assert str(logout_cookies[variant]["max_age"]) == "0"
         assert logout_cookies[variant]["httponly"] is False
+
+
+class _RefreshableProvider(_StubOAuthProvider):
+    name = "stub-refresh"
+    display_name = "Stub Refresh"
+    refresh_reuse_detection = False
+
+    def __init__(self, *, valid_rt: str = "rt-valid") -> None:
+        super().__init__(refresh_token="rt-rotated")
+        self._valid_rt = valid_rt
+
+    def verify_session(self, *, access_token: str):
+        return None  # force refresh path
+
+    def refresh_session(self, *, refresh_token: str) -> Session:
+        if refresh_token != self._valid_rt:
+            raise RefreshExpiredError("expired")
+        return Session(
+            user_id="user-alice",
+            email="alice@example.com",
+            display_name="Alice",
+            org_id="org-1",
+            provider=self.name,
+            access_token="at-rotated",
+            refresh_token="rt-rotated",
+            expires_at=int(time.time()) + 3600,
+        )
+
+
+def _make_gated_app() -> FastAPI:
+    app = _make_app()
+    app.middleware("http")(gated_auth_middleware)
+
+    @app.get("/api/ping")
+    async def _ping():
+        return {"ok": True}
+
+    return app
+
+
+def test_middleware_refresh_preserves_existing_cache_scope_cookie_and_renews_max_age():
+    register_provider(_RefreshableProvider(valid_rt="rt-valid"))
+    client = TestClient(_make_gated_app(), base_url="https://hermes.example")
+    host_name = f"__Host-{CACHE_SCOPE_COOKIE}"
+
+    resp = client.get(
+        "/api/ping",
+        cookies={
+            f"__Host-{SESSION_AT_COOKIE}": "at-expired",
+            f"__Host-{SESSION_RT_COOKIE}": "rt-valid",
+            f"__Host-{SESSION_PROVIDER_COOKIE}": "stub-refresh",
+            host_name: "preserved-login-gen-123",
+        },
+    )
+    assert resp.status_code == 200
+    cookies = _parse_set_cookies(resp)
+    assert host_name in cookies
+    m = cookies[host_name]
+    assert m["value"] == "preserved-login-gen-123"
+    assert int(str(m["max_age"])) == _RT_MAX_AGE
+    assert m["httponly"] is False
+    assert m["secure"] is True
+    assert m["path"] == "/"
+
+
+def test_middleware_refresh_mints_cache_scope_cookie_when_absent():
+    register_provider(_RefreshableProvider(valid_rt="rt-valid-2"))
+    client = TestClient(_make_gated_app(), base_url="https://hermes.example")
+    host_name = f"__Host-{CACHE_SCOPE_COOKIE}"
+
+    resp = client.get(
+        "/api/ping",
+        cookies={
+            f"__Host-{SESSION_AT_COOKIE}": "at-expired",
+            f"__Host-{SESSION_RT_COOKIE}": "rt-valid-2",
+            f"__Host-{SESSION_PROVIDER_COOKIE}": "stub-refresh",
+        },
+    )
+    assert resp.status_code == 200
+    cookies = _parse_set_cookies(resp)
+    assert host_name in cookies
+    assert cookies[host_name]["value"]
+    assert cookies[host_name]["httponly"] is False
+    assert int(str(cookies[host_name]["max_age"])) == _RT_MAX_AGE
+
+
+def test_middleware_session_expiry_clears_all_cache_scope_cookie_variants():
+    register_provider(_RefreshableProvider(valid_rt="rt-other"))
+    client = TestClient(_make_gated_app(), base_url="https://hermes.example")
+    host_name = f"__Host-{CACHE_SCOPE_COOKIE}"
+
+    resp = client.get(
+        "/api/ping",
+        cookies={
+            f"__Host-{SESSION_AT_COOKIE}": "at-expired",
+            f"__Host-{SESSION_RT_COOKIE}": "rt-revoked",
+            f"__Host-{SESSION_PROVIDER_COOKIE}": "stub-refresh",
+            host_name: "stale-login-gen",
+        },
+    )
+    assert resp.status_code == 401
+    cookies = _parse_set_cookies(resp)
+    for variant in (host_name, f"__Secure-{CACHE_SCOPE_COOKIE}", CACHE_SCOPE_COOKIE):
+        assert variant in cookies
+        assert str(cookies[variant]["max_age"]) == "0"
+        assert cookies[variant]["httponly"] is False

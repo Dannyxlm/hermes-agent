@@ -20,7 +20,6 @@ allowlists the public ones.
 from __future__ import annotations
 
 import logging
-import secrets
 import threading
 import time
 from collections import OrderedDict, deque
@@ -41,10 +40,10 @@ from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
 from hermes_cli.dashboard_auth.base import (
     InvalidCodeError, InvalidCredentialsError, ProviderError, Session)
 from hermes_cli.dashboard_auth.cookies import (
-    _RT_MAX_AGE, _cookie_path, _resolved_name,
-    clear_pkce_cookie, clear_session_cookies, clear_sso_attempt_cookie, detect_https,
-    parse_pkce_payload, read_pkce_cookie, read_session_cookies, set_pkce_cookie,
-    set_session_cookies)
+    CACHE_SCOPE_COOKIE, _RT_MAX_AGE,
+    clear_cache_scope_cookie, clear_pkce_cookie, clear_session_cookies, clear_sso_attempt_cookie,
+    detect_https, parse_pkce_payload, read_pkce_cookie, read_session_cookies,
+    set_cache_scope_cookie, set_pkce_cookie, set_session_cookies)
 from hermes_cli.dashboard_auth.login_page import (
     render_login_html, render_native_provider_choice_html, render_native_sign_in_done_html,
     render_private_launch_html)
@@ -58,7 +57,6 @@ _log = logging.getLogger(__name__)
 router = APIRouter()
 
 _NO_STORE = {"Cache-Control": "no-store, no-cache, must-revalidate"}
-CACHE_SCOPE_COOKIE = "hermes_cache_scope"
 _NATIVE_EXPIRED_DETAIL = "Native login expired or unknown; restart sign-in."
 _PRIVATE_LAUNCH_LOGIN_DETAIL = (
     "This local loopback Webapp opens through a private launch link, not browser login cookies. "
@@ -177,45 +175,22 @@ def _clear_pkce(resp, request: Request) -> None:
                       gateway=webapp_sign_in.cookie_gateway(request))
 
 
-def _set_cache_scope_cookie(resp, request: Request, session: Session) -> None:
-    """Issue a random per-login, JS-readable cache-scope cookie bound to the auth session's
-    lifetime and transport security shape (``__Host-hermes_cache_scope`` over HTTPS at ``Path=/``,
-    ``__Secure-hermes_cache_scope`` behind an HTTPS proxy prefix, or bare ``hermes_cache_scope``
-    over plain HTTP). Never a deterministic hash."""
-    use_https = detect_https(request)
-    prefix = _prefix(request)
-    name = _resolved_name(CACHE_SCOPE_COOKIE, use_https=use_https, prefix=prefix)
-    max_age = _RT_MAX_AGE if session.refresh_token else access_token_max_age(session)
-    attrs: dict[str, Any] = {
-        "httponly": False,
-        "samesite": "lax",
-        "path": _cookie_path(prefix),
-    }
-    if use_https:
-        attrs["secure"] = True
-    resp.set_cookie(name, secrets.token_urlsafe(24), max_age=max_age, **attrs)
-
-
-def _clear_cache_scope_cookie(resp, *, prefix: str = "") -> None:
-    """Expire every plausible name variant of the JS-readable cache-scope cookie."""
-    for variant, path in (("__Host-", "/"), ("__Secure-", _cookie_path(prefix))):
-        resp.set_cookie(
-            f"{variant}{CACHE_SCOPE_COOKIE}", "", max_age=0, path=path,
-            httponly=False, samesite="lax", secure=True)
-    resp.set_cookie(
-        CACHE_SCOPE_COOKIE, "", max_age=0, path=_cookie_path(prefix),
-        httponly=False, samesite="lax")
-
-
 def _set_session(resp, request: Request, session: Session) -> None:
     if private_launch(request.app.state):
         raise _http(403, _PRIVATE_LAUNCH_LOGIN_DETAIL)
+    use_https = detect_https(request)
+    prefix = _prefix(request)
     set_session_cookies(
         resp, access_token=session.access_token, refresh_token=session.refresh_token,
-        access_token_expires_in=access_token_max_age(session), use_https=detect_https(request),
-        prefix=_prefix(request), provider=session.provider, gateway=webapp_sign_in.cookie_gateway(request))
+        access_token_expires_in=access_token_max_age(session), use_https=use_https,
+        prefix=prefix, provider=session.provider, gateway=webapp_sign_in.cookie_gateway(request))
     webapp_sign_in.bind(resp, request)
-    _set_cache_scope_cookie(resp, request, session)
+    set_cache_scope_cookie(
+        resp,
+        max_age=_RT_MAX_AGE if session.refresh_token else access_token_max_age(session),
+        use_https=use_https,
+        prefix=prefix,
+    )
 
 
 def _bearer_payload(session: Session) -> dict[str, Any]:
@@ -682,7 +657,7 @@ async def auth_logout(request: Request):
     prefix = _prefix(request)
     resp = RedirectResponse(url=f"{prefix}/login", status_code=302)
     clear_session_cookies(resp, prefix=prefix, gateway=webapp_sign_in.cookie_gateway(request))
-    _clear_cache_scope_cookie(resp, prefix=prefix)
+    clear_cache_scope_cookie(resp, prefix=prefix)
     _clear_pkce(resp, request)
     return resp
 
