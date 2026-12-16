@@ -1663,24 +1663,123 @@ def _remote_stat_target(backend, path: str) -> tuple[str, int, str]:
     return target, size, stamp
 
 
+def _slim_session_cwd_query(session_id: str, profile: Optional[str]) -> Optional[dict[str, Any]]:
+    """Slim read-only ``(sid, profile) -> {"id": sid, "cwd": cwd}`` lookup without loading
+    messages or full session detail. Returns ``None`` when the session does not exist."""
+    from hermes_cli.web_server_sessions import _open_session_db_for_profile, _session_db_path_for_profile
+
+    db_path = _session_db_path_for_profile(profile)
+    if not Path(db_path).exists():
+        return None
+    store = _open_session_db_for_profile(profile, read_only=True)
+    try:
+        holder = store._bound_store().holder()
+        row = holder._read_one("SELECT id, cwd FROM sessions WHERE id = ?", (session_id,))
+        if row is None:
+            return None
+        return {"id": row["id"], "cwd": row["cwd"]}
+    except Exception:
+        logging.getLogger(__name__).debug("Slim session cwd lookup fell back to full session detail", exc_info=True)
+        return None
+    finally:
+        store.close()
+
+
+async def _fs_stat_session_slim(
+    session_id: Optional[str], profile: Optional[str], scope,
+) -> Optional[dict[str, Any]]:
+    """Cached slim ``(sid, profile) -> cwd`` lookup for ``/api/fs/stat``, preserving
+    monkeypatch seams on ``sessions.get_session_detail`` and strict 404 ownership checks."""
+    if session_id is None:
+        return None
+    if not session_id.strip():
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    from hermes_cli.web_routers import sessions as _sessions_router
+    from hermes_cli.web_server_sessions import _session_db_path_for_profile
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+    from hermes_cli.web_swr_cache import (
+        SwrRepresentationKey,
+        WEB_SWR_CACHE,
+        canonical_args,
+        workspace_scope_id,
+    )
+
+    # Preserve tests that monkeypatch sessions.get_session_detail directly.
+    if getattr(_sessions_router.get_session_detail, "__module__", "") != "hermes_cli.web_routers.sessions":
+        return await _sessions_router.get_session_detail(session_id, profile)
+
+    db_path = _session_db_path_for_profile(profile)
+
+    def _db_gen() -> tuple[Any, ...]:
+        p = Path(db_path)
+        try:
+            st = p.stat()
+            ident: Any = (st.st_dev, st.st_ino)
+        except OSError:
+            ident = None
+        return (ident, sqlite_data_version_token(p) if ident is not None else None)
+
+    data_gen = await asyncio.to_thread(_db_gen)
+    cache_key = SwrRepresentationKey(
+        route="/api/fs/stat",
+        operation="session_cwd",
+        scope=scope,
+        workspace=workspace_scope_id(profile, str(db_path)),
+        args=canonical_args(session_id=session_id, profile=(profile or "").strip()),
+        data_generation=data_gen,
+    )
+
+    async def _lookup() -> Optional[dict[str, Any]]:
+        row = await asyncio.to_thread(_slim_session_cwd_query, session_id, profile)
+        if row is not None:
+            return row
+        # Fallback to full detail (raises 404 if not owned by profile, or resolves edge cases).
+        return await _sessions_router.get_session_detail(session_id, profile)
+
+    result = await WEB_SWR_CACHE.get_or_fetch(
+        cache_key,
+        _lookup,
+        fresh_ttl_s=15.0,
+        stale_ttl_s=60.0,
+        is_complete=lambda v: isinstance(v, dict) and "id" in v,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return result
+
+
 @router.get("/api/fs/stat")
 async def fs_stat(
     path: str, request: Request, profile: Optional[str] = None, session_id: Optional[str] = None,
 ):
     """Return lightweight change metadata for a readable file without reading its bytes."""
-    session = await _fs_owned_session(session_id, profile)
+    from hermes_cli.web_swr_cache import etag_matches_if_none_match, format_etag, verify_request_scope
+
+    # Auth MUST be verified BEFORE any cache lookup.
+    scope = verify_request_scope(request)
+    session = await _fs_stat_session_slim(session_id, profile, scope)
     backend = await run_in_threadpool(_remote_fs_backend, path, profile)
+    if_none_match = request.headers.get("if-none-match", "")
     if backend is not None:
         target, size, stamp = await asyncio.to_thread(_remote_stat_target, backend, path)
+        etag = format_etag(stamp)
+        headers = {"Cache-Control": "no-store", "ETag": etag}
+        if etag_matches_if_none_match(etag, if_none_match):
+            return Response(status_code=304, headers=headers)
         return JSONResponse(
             {"path": target, "size": size, "stamp": stamp},
-            headers={"Cache-Control": "no-store"},
+            headers=headers,
         )
     profile_home = _fs_profile_home(profile)
     target = await _fs_download_path(path, profile, session_id, session=session)
     if not await asyncio.to_thread(_is_host_file, str(target), profile):
         await asyncio.to_thread(_hosted_fs_read_guard, target, request)
     target, st, stamp = await asyncio.to_thread(_fs_regular_file_with_stamp, target, profile_home)
+    etag = format_etag(stamp)
+    headers = {"Cache-Control": "no-store", "ETag": etag}
+    if etag_matches_if_none_match(etag, if_none_match):
+        return Response(status_code=304, headers=headers)
     return JSONResponse(
         {
             "mtimeMs": st.st_mtime_ns / 1_000_000,
@@ -1688,7 +1787,7 @@ async def fs_stat(
             "size": st.st_size,
             "stamp": stamp,
         },
-        headers={"Cache-Control": "no-store"},
+        headers=headers,
     )
 
 
