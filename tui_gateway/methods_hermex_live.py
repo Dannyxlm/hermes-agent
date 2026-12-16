@@ -33,9 +33,17 @@ def _hermex_rpc(name, operation):
             home = Path(_profile_home(profile) or _hermes_home).resolve()
             if _response_profile_name(profile) != profile or not (home / "state.db").is_file():
                 raise ValueError("profile unavailable")
-            with _session_profile_runtime_scope({"profile_home": str(home)}):
-                with open_persistence_reader(home / "state.db") as db:
-                    result = operation(db, home, params, _hermex_principal())
+            principal = _hermex_principal()
+            listing = name == "skills.changes.list"
+            with _session_profile_runtime_scope({"profile_home": str(home)}, hydrate_secrets=not listing):
+                def read():
+                    with open_persistence_reader(home / "state.db") as db:
+                        return operation(db, home, params, principal)
+
+                if listing and not params.get("cursor"):
+                    result = _skill_page(home, params, principal, read)
+                else:
+                    result = read()
             return _ok(rid, result)
         except LiveConflict as exc:
             return _err(rid, 4091, str(exc))
@@ -46,6 +54,19 @@ def _hermex_rpc(name, operation):
         except (OSError, sqlite3.Error, PersistenceError):
             return _err(rid, 4401, "Hermex state unavailable; read back before retrying a decision")
     return method(name)(handler)
+
+
+def _skill_page(home, params, principal, read):
+    import json
+    from hermex_skill_changes import _journal_path
+    from tools.skill_ledger import ledger_path
+    from tui_gateway.profile_roster_cache import cached_projection, store_signature, _file_parts
+    revision = store_signature(home)
+    if revision is None:
+        return read()
+    key = ("skills.changes.list", home, principal, revision, json.dumps(params, sort_keys=True),
+           _file_parts(ledger_path()), _file_parts(_journal_path()))
+    return cached_projection(key, read)
 
 
 def _hermex_search(db, home, params, principal):

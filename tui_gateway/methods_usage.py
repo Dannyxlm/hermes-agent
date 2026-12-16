@@ -21,8 +21,6 @@ def _(rid, params):
     import sqlite3
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-    from sqlite_support import read_only_db_uri
-    from hermes_state_rollup import read_usage_rollup
     try:
         zone = ZoneInfo(params.get("timezone", "UTC"))
     except (ZoneInfoNotFoundError, ValueError):
@@ -31,8 +29,26 @@ def _(rid, params):
     days = {"today": 1, "7d": 7, "30d": 30}.get(params.get("window", "7d"))
     start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=(days or 1) - 1)
     path = _active_config_path().parent / "state.db"
+    from tui_gateway.profile_roster_cache import cached_projection, store_signature
+    from tui_gateway.transport import current_transport
+    # Transport polls share a window. Direct accounting calls always recompute.
+    signature = store_signature(path.parent) if current_transport() is not None else None
+    key = ("usage.rollup", path, signature, tuple(sorted(params.items())), start)
     try:
-        conn = sqlite3.connect(read_only_db_uri(path), uri=True, timeout=2.0)
+        def build():
+            return _read_rollup(path, params, now, start)
+        return _ok(rid, cached_projection(key, build) if signature else build())
+    except sqlite3.Error:
+        return _err(rid, 5036, "Timestamped usage storage unavailable; no transcript-scan fallback")
+
+
+def _read_rollup(path, params, now, start):
+    import sqlite3
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    from hermes_state_rollup import read_usage_rollup
+    from sqlite_support import read_only_db_uri
+    try:
+        conn = connect_tracked(read_only_db_uri(path), tracking_path=path, uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
         with conn:
             conn.execute("PRAGMA query_only=ON")
@@ -47,9 +63,7 @@ def _(rid, params):
                 result = read_alltime_usage(conn, **common)
             else:
                 result = read_usage_rollup(conn, start=start.timestamp(), **common)
-        return _ok(rid, result)
-    except sqlite3.Error:
-        return _err(rid, 5036, "Timestamped usage storage unavailable; no transcript-scan fallback")
+        return result
     finally:
         if "conn" in locals():
             conn.close()

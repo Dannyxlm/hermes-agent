@@ -228,6 +228,61 @@ async def approvals(connection, ref, params, *, ack=False):
                            'allow_permanent': 'always' in prompt['choices']} for _, prompt in pending]}
 
 
+async def worktrees(connection, ref, params):
+    """A mounted conversation needs no restore or token-accounting flush."""
+    from gateway.session_authorities import check_resume, resume_stamp
+    from gateway.session_worktrees import session_worktrees
+    authority = connection.authority
+    if (set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str)
+            or not ref.session_id or ref.session_id not in authority.sessions):
+        return await session_worktrees(connection, ref, params)
+    authorize(connection, ref, params, 'session:read')
+    stamp = resume_stamp(authority, ref)
+    live = authority.sessions[ref.session_id]
+    result = await asyncio.to_thread(_mounted_worktrees, authority, ref, live)
+    check_resume(authority, ref, stamp)
+    return result
+
+
+def _mounted_worktrees(authority, ref, live):
+    from agent.session_worktrees import head_branch, main_checkout, stored_entries
+    from gateway.session_local_recovery import stored_transcript_target
+    from gateway.session_persistence import authority_persistence
+    from persistence.workers.vocabulary import WORKTREES_MODEL_CONFIG_KEY
+    store = authority_persistence(authority)
+    tip = store.lineage.tip(stored_transcript_target(authority, ref, live))
+    row = store.sessions.compact_summaries([tip], include_preview=False).get(tip)
+    if row is None:
+        raise AuthorityRefusal('not_found')
+    rows = []
+    for entry in stored_entries(row.session.model_config.get(WORKTREES_MODEL_CONFIG_KEY)):
+        path = entry['path']
+        if Path(path).is_dir():
+            sub, goal = entry.get('subagent_id'), entry.get('goal')
+            rows.append({'path': path, 'branch': head_branch(path), 'repo': main_checkout(path),
+                         'subagent_id': sub if isinstance(sub, str) and sub else None,
+                         'goal': goal if isinstance(goal, str) and goal else None})
+    return {'worktrees': rows}
+
+
+def _registry_empty(kind):
+    # A missing resident parent says nothing about retained descendants or processes.
+    if kind == 'subagents':
+        registry = sys.modules.get('agent.subagents.registry')
+        if registry is None:
+            return True
+        with registry._active_subagents_lock:
+            return not registry._active_subagents
+    if kind == 'processes':
+        module = sys.modules.get('terminal_backends.process_registry')
+        if module is None:
+            return True
+        registry = module.process_registry
+        with registry._lock:
+            return not registry._running and not registry._finished
+    return False
+
+
 async def read(connection, ref, params, *, kind):
     fields = {'session_id', 'profile'} | ({'subagent_id'} if kind == 'tail' else set())
     if (set(params) - fields or not isinstance(ref.session_id, str) or not ref.session_id
@@ -253,6 +308,13 @@ async def read(connection, ref, params, *, kind):
             # The receipt and lineage reads touch state.db, so they run BEFORE the event lock (no storage
             # I/O under it: persistence.core.io_guard): ``approval.pending`` takes that lock on the loop.
             target = physical_target(authority, ref)
+            if _registry_empty(kind):
+                from gateway.session_managed_worker import managed_policy
+                with live.event_stream.lock:
+                    _require_current_route(authority, ref, target=target)
+                    if managed_policy(authority, ref) is not None:
+                        raise AuthorityRefusal('unsupported_projection')
+                    return {'processes': []} if kind == 'processes' else {'subagents': [], 'delegations': []}
             lineage = _process_lineage(authority, ref, live) if kind == 'processes' else frozenset()
             stored = _compression_lineage(getattr(authority, 'persistence', None), target) if kind == 'subagents' else None
             return locked_projection(authority, live, ref, partial(_project, authority, ref, params, kind, lineage, stored, target))

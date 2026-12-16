@@ -51,9 +51,19 @@ async def active_list(connection, ref, params):
         return {'sessions': []}
     # Neither the repository lock nor a status lock belongs on the event loop.
     def read_details():
-        parents = authority.persistence.lineage.thread_parents(
-            [entry.session_id for entry in entries], include_continuations=True)
-        return parents, _statuses(entries)
+        from tui_gateway.profile_roster_cache import cached_projection, store_signature
+        store = authority.persistence
+        ids = tuple(entry.session_id for entry in entries)
+        home = store.scope.profile_dir
+        signature = store_signature(home)
+
+        def parents():
+            return store.lineage.thread_parents(list(ids), include_continuations=True)
+
+        # Never cache statuses, membership or the authorization below.
+        key = ('session.active_list', home, authority.epoch, ids, signature)
+        lineage = cached_projection(key, parents) if signature else parents()
+        return lineage, _statuses(entries)
 
     def read_bindings(mounts):
         return authority.persistence.bindings.history_bindings(mounts)
@@ -85,3 +95,49 @@ async def active_list(connection, ref, params):
                      'source': row.get('source'), 'thread_parent_id': parents.get(sid),
                      'status': status})
     return {'sessions': rows}
+
+
+def _overview_profiles(connections, since):
+    """Reuse only the principal-filtered graph. Grants and live controls are per call."""
+    from gateway.session_family import _read_profiles
+    from tui_gateway.profile_roster_cache import cached_projection, store_signature
+
+    def read():
+        return _read_profiles(connections, since=since)
+
+    versions = []
+    for name, peer in connections.items():
+        home = peer.authority.persistence.scope.profile_dir
+        version = store_signature(home)
+        if version is None:
+            return read()
+        versions.append((name, home, peer.authority.epoch, peer.actor.subject,
+                         frozenset(peer.actor.capabilities), version))
+    return cached_projection(('authority.family.overview', tuple(versions), since), read)
+
+
+async def family_overview(connection, ref, params):
+    import time
+    from pydantic import ValidationError
+    from gateway.session_authorities import require_serving
+    from gateway.session_family import _connections, _resident_sessions, _live_signals
+    from hermes_family import Family
+    from tui_gateway.contracts.family import FamilyOverviewParams
+    try:
+        options = FamilyOverviewParams.model_validate(params, strict=True)
+    except ValidationError as exc:
+        raise AuthorityRefusal('invalid_params') from exc
+    connections, unavailable = await asyncio.to_thread(_connections, connection)
+    since = options.since if options.since is not None else (int(time.time() - 43200) // 60) * 60
+    profiles, failed = await asyncio.to_thread(_overview_profiles, connections, since)
+    residents = _resident_sessions(connections)
+
+    def project():
+        signals = _live_signals(connections, profiles, residents)
+        family = Family(profiles, live=signals, unavailable_profiles=unavailable + failed)
+        return family.overview(since=options.since, coming_up_within=options.coming_up_within)
+
+    result = await asyncio.to_thread(project)
+    for peer in connections.values():
+        require_serving(peer.authority)
+    return result
