@@ -8,6 +8,7 @@ import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $pinnedSessionIds } from '@/store/layout'
 import { $connection, $sessions } from '@/store/session'
 import { $removedSessionIds, tombstoneSessions } from '@/store/session-removal'
+import { installRestBridge } from '@/test/rest-bridge'
 import type { SessionInfo } from '@/types/hermes'
 
 const gatewayMock = vi.hoisted(() => ({
@@ -142,6 +143,37 @@ describe('store/portal-projects S4 paged sync, shelf, filter, and lifecycle', ()
   afterEach(() => {
     $connectionsRegistry.set(null)
     $connection.set(null)
+  })
+
+  it('uses scoped REST first pages with pin hints and shelf, falling back for preview-only servers', async () => {
+    const original = window.hermesDesktop
+    document.documentElement.dataset.hermesDesktopHost = 'browser'
+    $pinnedSessionIds.set(['old', 'older'])
+    gatewayMock.requestGatewayForAgent.mockResolvedValue({ projects: [{ id: project.id, name: 'Big' }] })
+    const api = installRestBridge(() => ({ projects: [{
+      id: project.id, hasMore: true, nextCursor: 'next', previewSessions: [makeSession('head', 10)],
+      sessionCount: 50, sessionIds: ['head'], shelfSessions: [makeSession('old', 1)], repos: []
+    }] }))
+    try {
+      await syncPortalAgentProjects(owner)
+      const request = api.mock.calls[0][0]
+      expect(request).toMatchObject({ connectionId: 'local', profile: 'default' })
+      const url = new URL(request.path, location.origin)
+      expect(url.pathname).toBe('/api/profiles/projects/tree')
+      expect(Object.fromEntries(url.searchParams)).toMatchObject({
+        profile: 'default', pinned_ids: 'old,older', per_project_limit: '25'
+      })
+      const page = $portalProjectSessions.get()[portalProjectCacheKey(owner, project.id)]
+      expect(page?.nextCursor).toBe('next')
+      expect(page?.shelfSessions?.map(row => row.id)).toEqual(['old'])
+      expect(gatewayMock.requestGatewayForAgent.mock.calls.map(call => call[2])).toEqual(['projects.list'])
+      api.mockResolvedValueOnce({ projects: [{ id: project.id }] })
+      await syncPortalAgentProjects(owner)
+      expect(gatewayMock.requestGatewayForAgent.mock.calls.at(-1)?.[2]).toBe('projects.tree')
+    } finally {
+      delete document.documentElement.dataset.hermesDesktopHost
+      window.hermesDesktop = original
+    }
   })
 
   function heldTree() {

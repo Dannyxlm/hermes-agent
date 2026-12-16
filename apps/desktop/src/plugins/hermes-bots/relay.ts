@@ -124,8 +124,8 @@ function takeRelayOutboxWork(): { any: boolean; ids: Set<string> } {
   return { any, ids }
 }
 
-function routeSignaledOutboxWork(connectionId: string, work: { any: boolean; ids: Set<string> }): boolean {
-  return work.any || work.ids.has(connectionId)
+function routeHasOutboxWork(sender: RelayConnection, work: { any: boolean; ids: Set<string> }): boolean {
+  return work.any || work.ids.has(sender.id) || Boolean(pendingRelays.get(JSON.stringify(sender.route))?.size)
 }
 
 /** One reachable gateway plus a representative route onto it. The route carries
@@ -257,7 +257,7 @@ function releaseRelayRetention() {
 /** Every relay-eligible profile route, once each. The canonical gateway keeps a
  *  roster and an outbox per profile home, so drain/roster/pins are per ROUTE;
  *  the peer set (is there anything to relay between?) is per connection id. */
-async function relayConnections(): Promise<RelayConnection[]> {
+async function readRelayConnections(): Promise<RelayConnection[]> {
   if (typeof host.profileRoutes !== 'function' || typeof host.requestProfile !== 'function') {
     return []
   }
@@ -282,8 +282,60 @@ async function relayConnections(): Promise<RelayConnection[]> {
       route
     }))
   } catch {
+    topology = undefined
     return []
   }
+}
+
+// Only shells with registry notifications can safely reuse route discovery.
+// Do not cache delivery claims or the live profile roster.
+let topologyGeneration = 0
+let topology: Promise<RelayConnection[]> | undefined
+let labelsForTopology: Promise<Map<string, string>> | undefined
+let stopTopology: (() => void) | undefined
+
+function relayConnections() {
+  if (!stopTopology) {
+    return readRelayConnections()
+  }
+  return topology ??= readRelayConnections()
+}
+
+function invalidateTopology() {
+  topologyGeneration++
+  topology = undefined
+  labelsForTopology = undefined
+  relay.rosterGeneration++
+  relay.rosterBusy = false
+}
+
+function observeTopology() {
+  const registry = typeof window !== 'undefined' && window.hermesDesktop?.connections
+  if (!registry || !registry.onChanged || !host.state?.gateway?.listen || !host.state.profile?.listen ||
+      !host.state.connectionId?.listen) {
+    return
+  }
+  const refresh = () => {
+    invalidateTopology()
+    void syncRelayRosters()
+    void drainRelayOutboxes()
+  }
+  const stops = [
+    registry.onChanged(change => {
+      if (change.connectionId === relay.rosterClearedFor) {
+        relay.rosterClearedFor = null
+      }
+      refresh()
+    }),
+    host.state.gateway.listen(state => {
+      if (state === 'open') {
+        refresh()
+      }
+    }),
+    host.state.profile.listen(refresh),
+    host.state.connectionId.listen(refresh)
+  ]
+  stopTopology = () => stops.forEach(stop => stop())
 }
 
 /** Distinct connections among the relay routes: profiles of one connection are not peers. */
@@ -413,12 +465,14 @@ async function syncRelayRosters() {
       }
     }
 
-    const labels = await connectionLabels()
-
+    const labels = await (stopTopology ? labelsForTopology ??= connectionLabels() : connectionLabels())
     if (!isCurrent()) {
       return
     }
 
+    if (stopTopology) {
+      syncRelayRetention(peerCount(connections) >= 2 ? connections : [])
+    }
     if (peerCount(connections) < 2) {
       // Nothing to relay — but the gateways that remain still hold the last
       // pushed roster, so a departed machine's agents would stay in every
@@ -456,7 +510,6 @@ async function syncRelayRosters() {
     }
 
     relay.rosterClearedFor = null
-
     const agentsByConnection = new Map<string, RelayAgentRow[]>()
     // One profiles.list per connection: its routes share a socket and answer one profile set.
     const firstRoutes = connections.filter((connection, index) => connections.findIndex(other => other.id === connection.id) === index)
@@ -543,10 +596,14 @@ async function drainRelayOutboxes() {
   }
 
   relay.drainBusy = true
+  const generation = topologyGeneration
 
   try {
     const connections = await relayConnections()
 
+    if (generation !== topologyGeneration) {
+      return
+    }
     // Retention follows the relay-eligible set: with fewer than two
     // connections there is nothing to relay, so nothing stays pinned.
     syncRelayRetention(peerCount(connections) >= 2 ? connections : [])
@@ -574,7 +631,7 @@ async function drainRelayOutboxes() {
     const queued: RelayQueuedEnvelope[] = []
 
     for (const sender of connections) {
-      if (pushDoor && !routeSignaledOutboxWork(sender.id, work)) {
+      if (!routeHasOutboxWork(sender, work)) {
         continue
       }
 
@@ -844,6 +901,7 @@ export function startBotRelay() {
   }
 
   if (relay.rosterTimer === null) {
+    observeTopology()
     relay.rosterTimer = setInterval(() => void syncRelayRosters(), RELAY_ROSTER_INTERVAL_MS)
     void syncRelayRosters()
   }
@@ -868,8 +926,9 @@ export function startBotRelay() {
 
 export function stopBotRelay() {
   relay.disposed = true
-  relay.rosterGeneration += 1
-  relay.rosterBusy = false
+  stopTopology?.()
+  stopTopology = undefined
+  invalidateTopology()
   // A rerun remembered mid-drain must not leak into the next start —
   // it would fire one stale drain after restart.
   relay.drainRerun = false

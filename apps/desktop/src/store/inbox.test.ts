@@ -11,13 +11,14 @@ vi.mock('@/app/routes', () => ({ INBOX_ROUTE: '/inbox' }))
 vi.mock('@/store/connections', () => ({ $activeConnectionId: atom<null | string>('local') }))
 vi.mock('@/store/gateway', () => ({ requestGatewayForAgent }))
 vi.mock('@/store/profile', () => ({ $activeGatewayProfile: atom('default') }))
-vi.mock('@/store/session', () => ({ $gatewayState: atom('open') }))
+vi.mock('@/store/session', () => ({ $gatewayState: atom('open'), $sessions: atom([]) }))
 vi.mock('@/store/native-notifications', () => ({ dispatchNativeNotification }))
 vi.mock('@/store/notifications', () => ({ notify }))
 
 import { $activeConnectionId as activeConnectionId } from '@/store/connections'
+import { notifySessionsChanged, resetLiveSync } from '@/store/live-sync'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $gatewayState } from '@/store/session'
+import { $gatewayState, $sessions } from '@/store/session'
 
 import {
   $inboxAvailable,
@@ -64,6 +65,41 @@ beforeEach(() => {
 })
 
 describe('inbox store', () => {
+  it('skips unrelated edits but catches a continued run, compression and a trailing deletion', async () => {
+    vi.useFakeTimers()
+    resetLiveSync()
+    $sessions.set([{ id: 'ordinary', source: 'desktop' }, { id: 'continued', source: 'desktop' }] as never)
+    serveList([item('continued')])
+    const stop = watchInbox()
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      const change = (seq: number, id: string) =>
+        notifySessionsChanged({ changes: [{ profile: 'default', seq, session_ids: [id] }] })
+      change(1, 'ordinary')
+      await vi.advanceTimersByTimeAsync(1600)
+      expect(requestGatewayForAgent).toHaveBeenCalledTimes(1)
+      serveList([item('continued', { unread: false })])
+      change(2, 'continued')
+      await vi.advanceTimersByTimeAsync(1500)
+      expect($inboxUnreadCount.get()).toBe(0)
+      serveList([item('new-tip')])
+      change(3, 'new-tip')
+      change(4, 'new-tip')
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(notify).toHaveBeenCalledOnce()
+      serveList([])
+      notifySessionsChanged({ changes: [{ deleted_ids: ['new-tip'], profile: 'default', seq: 5 }] })
+      await vi.advanceTimersByTimeAsync(1500)
+      expect($inboxItems.get()).toEqual([])
+      expect(requestGatewayForAgent).toHaveBeenCalledTimes(4)
+      expect(notify).toHaveBeenCalledOnce()
+    } finally {
+      stop()
+      $sessions.set([])
+      vi.useRealTimers()
+    }
+  })
+
   it('notifies only for unread runs that finish after the first list (the baseline)', async () => {
     // Launch: two unread results already waiting, one run still going.
     serveList([item('a'), item('b'), item('c', { running: true })])

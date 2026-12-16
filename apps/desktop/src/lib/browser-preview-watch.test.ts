@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { DesktopConnectionsRegistry, DesktopRegistryConnection, HermesPreviewFileChanged } from '@/global'
 import { $connection } from '@/store/session'
+import { $workspaceChangeTick } from '@/store/workspace-events'
 import { clearWebappSession, seedWebappSession } from '@/test/webapp-session'
 
 import { installBrowserDesktopBridge } from './browser-desktop-bridge'
@@ -61,6 +62,7 @@ const REGISTRY: DesktopConnectionsRegistry = {
 
 beforeEach(() => {
   vi.useFakeTimers()
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true)
   setVisibilityState('visible')
 })
 
@@ -125,8 +127,18 @@ describe('browser-hosted preview file watching', () => {
     expect(events).toEqual([])
 
     // Changing the server stamp emits a preview-change payload matching Electron's contract.
+    vi.mocked(document.hasFocus).mockReturnValue(false)
+    window.dispatchEvent(new Event('blur'))
+    const beforeBlur = statUrls.length
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(statUrls).toHaveLength(beforeBlur)
+    vi.mocked(document.hasFocus).mockReturnValue(true)
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(statUrls.length - beforeBlur).toBe(4)
     stamp = 'stamp-v2'
-    await vi.advanceTimersByTimeAsync(2_000)
+    $workspaceChangeTick.set($workspaceChangeTick.get() + 1)
+    await vi.advanceTimersByTimeAsync(150)
     expect(events).toEqual([{ id: watch.id, path: '/srv/report.html', url: 'file:///srv/report.html' }])
 
     // Unwatching stops all further stat requests.

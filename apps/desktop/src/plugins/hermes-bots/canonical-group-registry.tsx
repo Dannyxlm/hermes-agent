@@ -238,7 +238,7 @@ async function listGatewayGroupRooms(route: CanonicalGroupRoute): Promise<Gatewa
 const ROOMS_KEY = [ID, 'gateway-group-rooms']
 
 /** Gateway Group Chats for the Bots roster, kept current without a refresh
- *  button: re-read on a poll, on every socket/source change and after a
+ *  button: re-read on groups.changed, on every socket/source change and after a
  *  create or disband here. A failed read keeps the last good list (the roster
  *  shows rooms, never a transport error); a window whose connection has no
  *  registry id cannot bind a room to an authority, so it lists none. */
@@ -253,11 +253,22 @@ export function useGatewayGroupRooms(): GatewayGroupRoom[] {
     queryKey: [...ROOMS_KEY, connectionId, profile],
     enabled: Boolean(connectionId && profile) && gateway === 'open',
     queryFn: () => listGatewayGroupRooms({ connectionId: connectionId!, profile }),
-    refetchInterval: 10_000,
+    refetchInterval: typeof host.onEvent === 'function' ? false : 10_000,
     retry: false,
     // Always stale, so the socket reopening (boot, reconnect, wake) re-reads at once.
     staleTime: 0
   })
+
+  useEffect(() => {
+    if (!connectionId || !profile || gateway !== 'open' || typeof host.onEvent !== 'function') {
+      return
+    }
+    return host.onEvent('groups.changed', event => {
+      if ((!event.connectionId || event.connectionId === connectionId) && (!event.profile || event.profile === profile)) {
+        void refetch()
+      }
+    })
+  }, [connectionId, gateway, profile, refetch])
 
   // A create or disband here re-reads now; a failed re-read keeps the last good list.
   useEffect(() => {

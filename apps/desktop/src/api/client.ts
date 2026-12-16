@@ -14,9 +14,14 @@ import {
 import { atom, map, type MapStore } from 'nanostores'
 
 import type { HermesApiRequest, HermesConnection } from '@/global'
+import { BACKGROUND_HEADER, BrowserApiError, browserBootstrap, browserFetch } from '@/lib/browser-transport'
 import { desktopClientIdentity } from '@/lib/client-identity'
+import { isBrowserHostedDesktop } from '@/lib/platform'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
+import { currentListingGeneration, listingRevisionHeader } from '@/store/live-sync'
 import { deviceDeclaration, registerDeviceDeclarer } from '@/store/user-device'
+
+import { isAllProfilesSessionListRequest, tagRegistrySessionResponse } from '../../electron/profile-session-routing'
 
 import {
   CanonicalDesktopProtocol,
@@ -1079,6 +1084,59 @@ function backgroundUnlessUser(request: HermesApiRequest): HermesApiRequest {
   return { ...request, passive: true }
 }
 
+// The JSON bridge does not expose response headers. Read the local HTTP
+// listing through the same authenticated browser transport. Keep native,
+// Cloud routing and multi-gateway aggregation on their owning bridges.
+function readListing<T>(request: HermesApiRequest): Promise<T> | undefined {
+  if (!isBrowserHostedDesktop() || (request.connectionId && request.connectionId !== 'local')) {
+    return
+  }
+  const bootstrap = browserBootstrap()
+  if (!bootstrap) {
+    return
+  }
+  if (window.hermesDesktop.connections && isAllProfilesSessionListRequest(request.method, request.path)) {
+    const registry = $connectionsRegistry.get()
+    if (!registry || registry.connections.some(connection => connection.id !== 'local')) {
+      return
+    }
+  }
+  const headers = new Headers()
+  const floor = listingRevisionHeader(request.connectionId ?? null, request.path)
+  if (floor) {
+    headers.set('X-Hermes-Min-Revision', floor)
+  }
+  if (request.passive) {
+    headers.set(BACKGROUND_HEADER, '1')
+  }
+
+  const read = () => browserFetch(bootstrap, {
+    ...request, headers, body: undefined, timeoutMs: request.timeoutMs ?? 30_000
+  })
+  return read().then(async first => {
+    const { response, text } = first.response.ok && first.response.headers.get('X-Hermes-Cache-Stale') === '1'
+      ? await read()
+      : first
+    if (response.status === 404 && window.hermesDesktop.connections &&
+        isAllProfilesSessionListRequest(request.method, request.path)) {
+      // The gateway merger also implements the legacy per-slice fallback.
+      return window.hermesDesktop.api<T>(request)
+    }
+    if (!response.ok) {
+      throw new BrowserApiError(response.status, text, response.statusText)
+    }
+    return tagRegistrySessionResponse(request.path, JSON.parse(text), 'local') as T
+  })
+}
+
+const profileListPaths = new Set([
+  '/api/profiles',
+  '/api/profiles/active',
+  '/api/profiles/projects/tree',
+  '/api/profiles/sessions',
+  '/api/profiles/sessions/sidebar'
+])
+
 function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
   const resolved = backgroundUnlessUser(request)
   const transport = window.hermesDesktop.api
@@ -1096,21 +1154,21 @@ function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
   }
 
   const [pathname] = resolved.path.split('?', 1)
-  const profileList =
-    pathname === '/api/profiles' ||
-    pathname === '/api/profiles/active' ||
-    pathname === '/api/profiles/projects/tree' ||
-    pathname === '/api/profiles/sessions' ||
-    pathname === '/api/profiles/sessions/sidebar'
-  const generation = profileList ? profileListGeneration : ''
-  const key = `${resolved.connectionId ?? ''}\0${resolved.profile ?? ''}\0${resolved.passive ? '1' : '0'}\0${resolved.priority ?? ''}\0${generation}\0${resolved.path}`
-  const existing = inFlight.get(key)
+  const profileList = profileListPaths.has(pathname)
+  const listing = pathname === '/api/profiles/projects/tree' || pathname === '/api/profiles/sessions/sidebar'
+  const generation = profileList ? [profileListGeneration, listing ? currentListingGeneration() : null] : null
+  const route = JSON.stringify([resolved.connectionId ?? '', resolved.profile ?? '', generation, resolved.path])
+  const key = (resolved.passive ? 'passive:' : resolved.priority ?? '') + route
+  // A foreground read can satisfy passive work. Only foreground may wake Cloud.
+  const existing = resolved.passive
+    ? inFlight.get('foreground' + route) ?? inFlight.get(route) ?? inFlight.get(key)
+    : inFlight.get(key)
 
   if (existing) {
     return existing as Promise<T>
   }
 
-  const pending = Promise.resolve(transport<T>(resolved)).finally(() => {
+  const pending = Promise.resolve((listing && readListing<T>(resolved)) || transport<T>(resolved)).finally(() => {
     if (inFlight.get(key) === pending) {
       inFlight.delete(key)
     }

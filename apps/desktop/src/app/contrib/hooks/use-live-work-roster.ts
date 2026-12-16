@@ -32,8 +32,6 @@ import type { SessionInfo } from '@/types/hermes'
 import { windowIsActivelyViewed } from './window-actively-viewed'
 
 const POLL_MS = 10_000
-// Quiet open sources when push change_events are active re-sync once a minute.
-const IDLE_BACKSTOP_POLL_MS = 60_000
 // A closed socket whose last read showed work is re-dialed this often, not every tick.
 const COLD_BUSY_MS = 60_000
 // Window focus re-reads every source at most this often (alt-tab bursts).
@@ -254,12 +252,9 @@ export function useLiveWorkRoster() {
         const last = sentAt.get(key)
         const due = !inFlight.has(key) && !unsupported.has(key) && now >= (backoff.get(key)?.until ?? 0)
         const activeWork = rosterSourceHasWork(roster, key) || source.covers.some(id => lit.has(id))
-        const idleBackstopDue =
-          !changeEventsAvailable || activeWork || last === undefined || now - last >= IDLE_BACKSTOP_POLL_MS
-
         const warm =
           hydrate ||
-          (source.open && idleBackstopDue) ||
+          (source.open && (!changeEventsAvailable || activeWork || backoff.has(key))) ||
           last === undefined ||
           (activeWork && now - last >= COLD_BUSY_MS)
 

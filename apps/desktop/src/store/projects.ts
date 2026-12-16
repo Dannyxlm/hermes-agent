@@ -608,6 +608,7 @@ async function refreshProjectTreeAcrossProfiles(): Promise<void> {
   try {
     const fetchStartedAt = nextDeltaFenceTick()
     const res = await hermesApi<ProjectTreePayload>({
+      ...(owner.connectionId ? { connectionId: owner.connectionId } : {}),
       path: `/api/profiles/projects/tree?preview_limit=${projectTreePreviewLimit()}`,
       timeoutMs: PROJECT_TREE_REQUEST_TIMEOUT_MS
     })

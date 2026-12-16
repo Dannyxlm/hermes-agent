@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useRef, useState } from 'react'
 
+import { documentIsActivelyViewed } from '@/app/contrib/hooks/window-actively-viewed'
 import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
 import { changeNoticeOwnerKey, normalizeChangeConnectionId } from '@/store/change-notice-keys'
 import {
@@ -140,7 +141,7 @@ function createPortalRefreshQueue() {
   const running = new Map<string, Set<string>>()
 
   const drain = () => {
-    if (!open) {
+    if (!open || !documentIsActivelyViewed()) {
       return
     }
 
@@ -172,10 +173,14 @@ function createPortalRefreshQueue() {
   return {
     connect() {
       open = true
+      window.addEventListener('focus', drain)
+      document.addEventListener('visibilitychange', drain)
       const stop = $sidebarLoading.listen(drain)
 
       return () => {
         open = false
+        window.removeEventListener('focus', drain)
+        document.removeEventListener('visibilitychange', drain)
         stop()
         running.clear()
         scheduled.clear()

@@ -19,6 +19,7 @@ import { atom } from 'nanostores'
 import { INBOX_ROUTE } from '@/app/routes'
 import { translateNow } from '@/i18n'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
+import { changeNoticeConnectionMatches, normalizeChangeProfile } from '@/store/change-notice-keys'
 import { $activeConnectionId } from '@/store/connections'
 import { requestGatewayForAgent } from '@/store/gateway'
 import { recordIaAction } from '@/store/ia-metrics'
@@ -31,7 +32,7 @@ import {
 import { dispatchNativeNotification } from '@/store/native-notifications'
 import { notify } from '@/store/notifications'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $gatewayState } from '@/store/session'
+import { $gatewayState, $sessions } from '@/store/session'
 
 export interface InboxItem {
   session_id: string
@@ -319,6 +320,27 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
       return
     }
 
+    // Only skip a positively identified unrelated edit. New filings and
+    // compression tips can have opaque IDs, and continued runs look like chats.
+    const profile = normalizeChangeProfile(scope.profile)
+    const relevant = notice.changes?.some(change => {
+      if (change.profile !== profile) {
+        return false
+      }
+      if (change.fullRefresh || change.treeChanged || change.deletedIds?.length || !change.sessionIds?.length) {
+        return true
+      }
+      return change.sessionIds.some(id =>
+        state.pendingWrites.has(id) || state.settled?.has(id) ||
+        $inboxItems.get().some(item => item.session_id === id) ||
+        !$sessions.get().some(row => row.id === id && row.source && row.source !== 'cron' &&
+          normalizeChangeProfile(row.profile) === profile &&
+          changeNoticeConnectionMatches(row.connection_id, scope.connectionId))
+      )
+    })
+    if (relevant === false && $inboxLoaded.get()) {
+      return
+    }
     if (tickTimer === null) {
       tickTimer = setTimeout(() => {
         tickTimer = null
@@ -328,6 +350,10 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
   }
 
   const onScopeOrState = () => {
+    if (tickTimer !== null) {
+      clearTimeout(tickTimer)
+      tickTimer = null
+    }
     // Drop the old scope's cache now, socket open or not: an in-flight reply
     // for it then fails the scope check instead of painting or announcing.
     enterScope(currentScope().scope)

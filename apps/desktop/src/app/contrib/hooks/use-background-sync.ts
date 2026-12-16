@@ -6,6 +6,7 @@ import {
   graftRefreshedTailOntoBackfill,
   olderPageReader
 } from '@/app/chat/transcript-backfill'
+import { automaticCronRefreshDelay } from '@/app/cron/cron-actions'
 import {
   isSessionRecentlyInterrupted,
   recentInterruptRemainingMs
@@ -842,9 +843,7 @@ const LIVE_SESSION_STATUS_BACKSTOP_INTERVAL_MS = 60_000
 // Coalesce rapid sessions.changed bursts so one turn storm produces a leading
 // and at most one trailing session.active_list RPC inside the cooldown window.
 const LIVE_SESSION_STATUS_CHANGE_TICK_GAP_MS = 2_500
-// Coalesce tick-driven cron refreshes the same way: trailing-edge scheduled and
-// held while the window is not actively viewed.
-const CRON_CHANGE_TICK_GAP_MS = 15_000
+
 // A typing burst keeps the composer's contentEditable input handling on the
 // same renderer main thread as the list refresh above (#95033): with a large
 // session store, one refresh pass can block keystroke echo long enough that
@@ -1122,7 +1121,7 @@ interface BackgroundSyncParams {
  *  safety-net refreshes, not the live path, so they're the right thing to slow
  *  when the machine is spending its charge. Returns nothing — meant to live
  *  inside an effect. */
-function visiblePoll(intervalMs: number, tick: () => void): () => void {
+function visiblePoll(intervalMs: number, tick: () => void, due = () => true): () => void {
   const run = () => {
     // On macOS an unfocused or app-hidden BrowserWindow commonly remains
     // `visibilityState === "visible"`. Visibility alone therefore kept every
@@ -1134,11 +1133,16 @@ function visiblePoll(intervalMs: number, tick: () => void): () => void {
     }
   }
 
-  let intervalId = window.setInterval(run, batteryPollInterval(intervalMs, $onBattery.get()))
+  const poll = () => {
+    if (due()) {
+      run()
+    }
+  }
+  let intervalId = window.setInterval(poll, batteryPollInterval(intervalMs, $onBattery.get()))
 
   const unsubscribeBattery = $onBattery.listen(onBattery => {
     window.clearInterval(intervalId)
-    intervalId = window.setInterval(run, batteryPollInterval(intervalMs, onBattery))
+    intervalId = window.setInterval(poll, batteryPollInterval(intervalMs, onBattery))
   })
 
   document.addEventListener('visibilitychange', run)
@@ -1545,7 +1549,8 @@ export function useBackgroundSync({
 
     const dispose = visiblePoll(
       changeEventsAvailable ? LIVE_SESSION_STATUS_BACKSTOP_INTERVAL_MS : LIVE_SESSION_STATUS_POLL_INTERVAL_MS,
-      () => void refreshLiveStatuses()
+      () => void refreshLiveStatuses(),
+      () => !changeEventsAvailable || $busy.get() || Boolean(liveRuntimeIdsByProfile.get(normalizeProfileKey(activeGatewayProfile))?.size)
     )
 
     void refreshLiveStatuses()
@@ -1609,11 +1614,15 @@ export function useBackgroundSync({
       return
     }
 
-    let lastRunAt = 0
+    let lastRunAt = -Infinity
     let timer: null | number = null
     let dirtyWhileUnviewed = false
 
     const runCronRefresh = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer)
+        timer = null
+      }
       lastRunAt = Date.now()
       dirtyWhileUnviewed = false
       void refreshCronJobs()
@@ -1626,9 +1635,9 @@ export function useBackgroundSync({
         return
       }
 
-      const since = Date.now() - lastRunAt
+      const delay = automaticCronRefreshDelay(lastRunAt)
 
-      if (since >= CRON_CHANGE_TICK_GAP_MS) {
+      if (!delay) {
         runCronRefresh()
       } else if (timer === null) {
         timer = window.setTimeout(() => {
@@ -1640,7 +1649,7 @@ export function useBackgroundSync({
           }
 
           runCronRefresh()
-        }, CRON_CHANGE_TICK_GAP_MS - since)
+        }, delay)
       }
     }
 
@@ -1653,10 +1662,11 @@ export function useBackgroundSync({
     const dispose = visiblePoll(
       changeEventsAvailable ? CRON_BACKSTOP_INTERVAL_MS : CRON_POLL_INTERVAL_MS,
       () => {
-        if (dirtyWhileUnviewed || Date.now() - lastRunAt >= CRON_CHANGE_TICK_GAP_MS) {
-          runCronRefresh()
+        if (dirtyWhileUnviewed || !automaticCronRefreshDelay(lastRunAt)) {
+          scheduleCronRefresh()
         }
-      }
+      },
+      () => !changeEventsAvailable
     )
 
     // Decoupled from refreshSessions(): run one initial cron fetch per open gateway.

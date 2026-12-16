@@ -15,9 +15,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { translateBotsIn } from './i18n-test-helper'
 
-const { connection, gateway, requestProfile } = vi.hoisted(() => ({
+const { connection, gateway, onEvent, requestProfile } = vi.hoisted(() => ({
   connection: { id: null as unknown },
   gateway: { state: null as unknown },
+  onEvent: vi.fn(() => () => undefined),
   requestProfile: vi.fn()
 }))
 
@@ -30,7 +31,7 @@ vi.mock('@hermes/plugin-sdk', async importOriginal => {
 
   return {
     ...sdk,
-    host: { ...sdk.host, requestProfile, state: { ...sdk.host.state, connectionId, gateway: state, profile: atom('default') } },
+    host: { ...sdk.host, onEvent, requestProfile, state: { ...sdk.host.state, connectionId, gateway: state, profile: atom('default') } },
     usePluginI18n: () => translateBotsIn('en')
   }
 })
@@ -76,6 +77,19 @@ it('lists rooms once the socket opens, with no Refresh button and no error text'
   expect(await screen.findByRole('button', { name: 'Launch crew' })).toBeTruthy()
   expect(screen.queryByRole('button', { name: /refresh/i })).toBeNull()
   expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('refreshes rooms on an owning groups.changed and ignores other gateways', async () => {
+  gatewayState().set('open')
+  renderGatewayRooms()
+  await screen.findByRole('button', { name: 'Launch crew' })
+  const event = vi.mocked(onEvent).mock.calls.at(-1) as unknown as [string, (evt: { connectionId: string }) => void]
+  expect(event[0]).toBe('groups.changed')
+  requestProfile.mockClear()
+  await act(async () => { event[1]({ connectionId: 'elsewhere' }) })
+  expect(requestProfile).not.toHaveBeenCalled()
+  await act(async () => { event[1]({ connectionId: 'local' }) })
+  expect(requestProfile).toHaveBeenCalledOnce()
 })
 
 it('keeps the last good list when a re-read fails', async () => {

@@ -1,3 +1,4 @@
+import { getSessionChanges, getSessionsBatch } from '@/api/sessions'
 import { getSession, type ProfileScope, type SessionInfo } from '@/hermes'
 import { sameCronSignature } from '@/lib/session-signatures'
 import { isMessagingSource, normalizeSessionSource } from '@/lib/session-source'
@@ -597,7 +598,8 @@ async function applySingleSessionDelta(
   owner: { connectionId: null | string; profile: string },
   sessionId: string,
   activeConnectionId: null | string,
-  bootGeneration: number
+  bootGeneration: number,
+  batch: ReturnType<typeof getSessionsBatch>
 ): Promise<SessionDeltaPatchResult> {
   const startedAt = beginDeltaFenceRead()
   const stamp: DeltaWriteStamp = {
@@ -611,9 +613,20 @@ async function applySingleSessionDelta(
     const membershipEpoch = captureMembershipWriteEpoch()
     const existing = findExistingRow(owner, sessionId)
     let fetched: SessionInfo
+    let legacyRead = false
 
     try {
-      fetched = await getSession(sessionId, fetchScopeFor(owner, activeConnectionId))
+      const page = await batch
+      if (!isCoreDeltaWriteCurrent(owner, sessionId, stamp)) {
+        return emptyDeltaPatchResult()
+      }
+      const row = page?.sessions.find(item => item.id === sessionId)
+      if (page && (!row || page.repair || page.errors?.[sessionId])) {
+        // A missing or ambiguous batch result cannot prove deletion.
+        return emptyDeltaPatchResult({ fallbackToFullRefresh: true })
+      }
+      legacyRead = page === null
+      fetched = row ?? await getSession(sessionId, fetchScopeFor(owner, activeConnectionId))
     } catch (err) {
       if (!isCoreDeltaWriteCurrent(owner, sessionId, stamp)) {
         return emptyDeltaPatchResult()
@@ -621,7 +634,7 @@ async function applySingleSessionDelta(
 
       const allow = allowedTargetsFor(owner, stamp, sessionId)
 
-      if (isNotFoundError(err)) {
+      if (legacyRead && isNotFoundError(err)) {
         const { needsProjectTreeRefresh, removedArchived } = removeSessionEverywhere(owner, sessionId, true, allow)
 
         return emptyDeltaPatchResult({ needsProjectTreeRefresh, touchedArchived: removedArchived })
@@ -660,10 +673,38 @@ async function applySingleSessionDelta(
   }
 }
 
-/** Apply targeted in-order S5 `sessions.changed` deltas by fetching only the named chat rows
- *  via `GET /api/sessions/{id}` and patching `$sessions`, `$messagingSessions`, `$cronSessions`,
- *  `$portalProjectSessions`, and `$projectTree` in place. Falls back cleanly to a full refresh
- *  on network error, lineage compression rotation, or a brand-new untitled row lacking preview. */
+/** Cursor frames carry hints. Discover from the previous cursor, never
+ * from the high water mark we just received. */
+export async function discoverSessionChanges(
+  batch: MergedSessionsChangeBatch,
+  cursors: Map<string, string>,
+  activeConnectionId: null | string
+): Promise<void> {
+  for (const [key, entry] of batch.byOwner) {
+    if (!entry.cursor) {
+      continue
+    }
+    const previous = cursors.get(key)
+    cursors.set(key, entry.cursor)
+    if (previous && !entry.fullRefresh) {
+      const page = await getSessionChanges(previous, fetchScopeFor(entry, activeConnectionId)).catch(() => null)
+      if (page?.delta && !page.repair && page.change_cursor && Array.isArray(page.tombstones) && Array.isArray(page.sessions)) {
+        cursors.set(key, page.change_cursor)
+        for (const id of page.tombstones) {
+          entry.deletedIds.add(id)
+        }
+        for (const row of page.sessions) {
+          entry.sessionIds.add(row.id)
+        }
+        entry.treeChanged ||= Boolean(page.tombstones.length || page.sessions.length)
+        continue
+      }
+    }
+    entry.fullRefresh = true
+    entry.treeChanged = true
+  }
+}
+
 export async function applySessionsChangeDelta(
   entries: readonly MergedOwnerSessionsDelta[],
   activeConnectionId: null | string
@@ -688,30 +729,27 @@ export async function applySessionsChangeDelta(
       needsProjectTreeRefresh ||= removed.needsProjectTreeRefresh
     }
 
-    for (const sessionId of entry.sessionIds) {
-      if (entry.deletedIds.has(sessionId)) {
-        continue
-      }
-
+    const ids = [...entry.sessionIds].filter(id => !entry.deletedIds.has(id))
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const chunk = ids.slice(offset, offset + 100)
+      const batch = getSessionsBatch(chunk, fetchScopeFor(owner, activeConnectionId))
+      const results = await Promise.all(chunk.map(id =>
+        applySingleSessionDelta(owner, id, activeConnectionId, batchBootGeneration, batch)
+      ))
       if ($gatewayBootGeneration.get() !== batchBootGeneration) {
         return emptyDeltaPatchResult()
       }
+      for (const single of results) {
+        fallbackToFullRefresh ||= single.fallbackToFullRefresh
+        touchedArchived ||= single.touchedArchived
+        needsProjectTreeRefresh ||= single.needsProjectTreeRefresh
 
-      const single = await applySingleSessionDelta(owner, sessionId, activeConnectionId, batchBootGeneration)
+        for (const target of single.stalePortalProjects) {
+          const key = `${changeNoticeOwnerKey(target.connectionId, target.profile)}\u0000${target.projectId}`
 
-      if ($gatewayBootGeneration.get() !== batchBootGeneration) {
-        return emptyDeltaPatchResult()
-      }
-
-      fallbackToFullRefresh ||= single.fallbackToFullRefresh
-      touchedArchived ||= single.touchedArchived
-      needsProjectTreeRefresh ||= single.needsProjectTreeRefresh
-
-      for (const target of single.stalePortalProjects) {
-        const key = `${changeNoticeOwnerKey(target.connectionId, target.profile)}\u0000${target.projectId}`
-
-        if (!stalePortalByKey.has(key)) {
-          stalePortalByKey.set(key, target)
+          if (!stalePortalByKey.has(key)) {
+            stalePortalByKey.set(key, target)
+          }
         }
       }
     }

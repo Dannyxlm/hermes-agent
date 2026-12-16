@@ -18,6 +18,7 @@ const key = (owner: AgentSidebarOwner) => `${owner.connectionId}:${owner.profile
 
 beforeEach(() => {
   vi.useFakeTimers()
+  vi.spyOn(window.document, 'hasFocus').mockReturnValue(true)
   $sessionsLoading.set(false)
   $sessionsLoading.set(true)
   $projectTreeLoading.set(true)
@@ -29,6 +30,18 @@ afterEach(() => {
   resetLiveSync()
   $projectTreeLoading.set(false)
   $sidebarSnapshotRefreshing.set(false)
+})
+
+it('holds the queued tree while unfocused and drains it on focus', async () => {
+  vi.mocked(window.document.hasFocus).mockReturnValue(false)
+  const run = vi.spyOn(sync, 'syncPortalAgentProjects').mockResolvedValue()
+  const all = owners('vps', 1)
+  const view = renderHook(() => useSyncPortalBackendProjects('open', all, new Map(), 'vps', 'owner-0'))
+  expect(run).not.toHaveBeenCalled()
+  vi.mocked(window.document.hasFocus).mockReturnValue(true)
+  await act(async () => { window.dispatchEvent(new Event('focus')) })
+  expect(run).toHaveBeenCalledOnce()
+  view.unmount()
 })
 
 it('runs the active owner first and gives each gateway two background slots after both foreground reads', async () => {

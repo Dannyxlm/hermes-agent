@@ -46,18 +46,9 @@ function facing(leftX: number, petW: number): string {
  * the shared `pet.info` RPC; renders nothing until a pet is installed +
  * enabled.
  *
- * Adopting a pet is fully in-app: type `/pet boba` in the composer. That
- * writes `display.pet.*` from the slash worker, so we keep polling `pet.info`
- * while no pet is active and the mascot pops in within a few seconds — no
- * reload, no CLI. Once a pet is live we still refresh more slowly so generated
- * pets rewritten on disk (or renamed/rebuilt by the hatch flow) repaint without
- * restarting the app.
- *
- * Event-capable backends also drive refreshes via `pet.changed`, but a slow
- * backstop poll stays in place: the watcher seeds the pet signature silently
- * at gateway boot and only broadcasts when it *moves*, and the one-shot
- * connect pull can race a still-warming `pet.info` (fail-open enabled:false).
- * Without the backstop the mascot stays hidden until Settings re-seeds it.
+ * A gateway can silently seed its watcher after the first fail-open read.
+ * Retry during startup, then rely on pet.changed and focus. Older gateways
+ * still need a timer to discover adoptions.
  *
  * Promotion to a separate frameless OS-level window is a follow-up — the
  * sprite + state logic here is reused as-is, only the host changes.
@@ -104,7 +95,7 @@ export function FloatingPet() {
   )
 
   // Fetch pet.info on connect. pet.changed re-runs this effect when the
-  // signature moves; a slow backstop covers silent seed + cold-start races.
+  // signature moves; bounded retries cover a silent cold-start seed.
   // Older backends (no change_events) keep the legacy fast-while-inactive poll.
   const active = info.enabled && Boolean(info.spritesheetBase64)
   useEffect(() => {
@@ -124,7 +115,8 @@ export function FloatingPet() {
       return
     }
 
-    const pull = async () => {
+    let pending = false
+    const readPet = async () => {
       try {
         if (active) {
           try {
@@ -193,6 +185,17 @@ export function FloatingPet() {
         // cosmetic feature — never surface gateway errors
       }
     }
+    const pull = async () => {
+      if (pending || cancelled) {
+        return
+      }
+      pending = true
+      try {
+        await readPet()
+      } finally {
+        pending = false
+      }
+    }
 
     const pullIfVisible = () => {
       if (document.visibilityState === 'visible') {
@@ -221,10 +224,8 @@ export function FloatingPet() {
       }, delay)
     )
 
-    // Always keep a timer. Event-capable backends use the slow backstop (same
-    // contract as cron/sessions in use-background-sync); legacy keeps the
-    // historical fast-while-inactive cadence.
-    const timer = window.setInterval(pullIfVisible, petInfoPollIntervalMs(changeEventsAvailable, active))
+    const interval = petInfoPollIntervalMs(changeEventsAvailable, active)
+    const timer = interval === null ? null : window.setInterval(pullIfVisible, interval)
 
     return () => {
       cancelled = true
@@ -234,7 +235,7 @@ export function FloatingPet() {
         window.clearTimeout(id)
       }
 
-      window.clearInterval(timer)
+      if (timer !== null) {window.clearInterval(timer)}
     }
   }, [gatewayState, active, changeEventsAvailable, petChange, requestGateway])
 

@@ -9,6 +9,7 @@ import type {
 } from '@/global'
 import { BrowserApiError, BrowserReauthRequiredError } from '@/lib/browser-transport'
 import { isUnroutedRestPath } from '@/lib/gateway-rpc'
+import { $workspaceChangeTick } from '@/store/workspace-events'
 
 export const PREVIEW_WATCH_POLL_MS = 1_500
 export const PREVIEW_WATCH_DEBOUNCE_MS = 120
@@ -32,6 +33,7 @@ interface TargetRecord {
   key: string
   missing: boolean
   path: string
+  quietPolls: number
   pollAgain: boolean
   pollTimer: null | number
   profile: null | string
@@ -138,7 +140,7 @@ function statRoutePath(filePath: string, sessionId?: string): string {
 }
 
 function isDocumentHidden(): boolean {
-  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  return typeof document !== 'undefined' && (document.visibilityState === 'hidden' || !document.hasFocus())
 }
 
 /** Server-backed file-change detection for browser-hosted previews. Each unique
@@ -161,6 +163,7 @@ export function createBrowserPreviewWatchBridge({
   let disposed = false
   let nextId = 0
   let visibilityAttached = false
+  let stopWorkspace: (() => void) | undefined
 
   const clearTargetTimers = (target: TargetRecord) => {
     if (target.pollTimer !== null) {
@@ -177,6 +180,9 @@ export function createBrowserPreviewWatchBridge({
   const detachVisibility = () => {
     if (visibilityAttached && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('blur', pause)
+      window.removeEventListener('focus', resume)
+      stopWorkspace?.()
       visibilityAttached = false
     }
   }
@@ -184,6 +190,9 @@ export function createBrowserPreviewWatchBridge({
   const attachVisibility = () => {
     if (!visibilityAttached && typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityChange)
+      window.addEventListener('blur', pause)
+      window.addEventListener('focus', resume)
+      stopWorkspace = $workspaceChangeTick.listen(resume)
       visibilityAttached = true
     }
   }
@@ -339,7 +348,10 @@ export function createBrowserPreviewWatchBridge({
         if (target.missing || nextStamp !== target.stamp) {
           target.missing = false
           target.stamp = nextStamp
+          target.quietPolls = 0
           scheduleEmit(target)
+        } else {
+          nextDelay = backoffDelay(++target.quietPolls)
         }
       }
     } catch (error) {
@@ -384,6 +396,7 @@ export function createBrowserPreviewWatchBridge({
         target.pollTimer = null
       }
 
+      target.quietPolls = 0
       void pollTarget(target)
     }
   }
@@ -429,6 +442,7 @@ export function createBrowserPreviewWatchBridge({
       key,
       missing: false,
       path: params.path,
+      quietPolls: 0,
       pollAgain: false,
       pollTimer: null,
       profile: params.profile,

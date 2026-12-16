@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 
+import { documentIsActivelyViewed } from '@/app/contrib/hooks/window-actively-viewed'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { refreshBackgroundProcesses } from '@/store/composer-status'
 import { $liveWorkRoster, latestRosterKindAt } from '@/store/live-work-roster'
@@ -110,7 +111,7 @@ export function useBackgroundProcessSync(
     }
 
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') {
+      if (documentIsActivelyViewed()) {
         void refreshBackgroundProcesses(sessionId)
       }
     }, BACKGROUND_POLL_MS)
