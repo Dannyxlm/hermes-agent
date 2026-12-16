@@ -61,7 +61,9 @@ FINAL_CAP, FINAL_CAP_MANY = 12_000, 3_000
 PREVIEW_CAP = 200
 READ_DEFAULT, READ_MAX = 10, 50
 WAIT_MANY_MAX = 12
-RUN_BUDGET_DEFAULT_S, RUN_BUDGET_MIN_S, RUN_BUDGET_MAX_S = 7_200, 60, 28_800
+# 5 h default (Danny, 2026-12-16): build + gate + release lanes overran the old 2 h turn, whose
+# wrap-up notice lands at 80% (~96 min) and stops them mid-gate.
+RUN_BUDGET_DEFAULT_S, RUN_BUDGET_MIN_S, RUN_BUDGET_MAX_S = 18_000, 60, 28_800
 DEFAULT_THREAD_OPTION = "build"
 REASONING = ["none", "minimal", "low", "medium", "high", "xhigh"]
 ACTIVE = {"running", "queued", "paused"}
