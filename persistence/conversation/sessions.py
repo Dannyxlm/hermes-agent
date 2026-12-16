@@ -51,6 +51,7 @@ __all__ = [
     "CronRunIdentity",
     "DeclaredScopeIdentity",
     "DeleteManyOutcome",
+    "InboxSessionRow",
     "LiveListingFacts",
     "LiveListingRow",
     "NewSession",
@@ -381,6 +382,19 @@ class NewSession:
             raise ValueError("NewSession.source must be non-empty")
         if self.lineage_kind is not SessionLineageKind.NONE and not self.parent_session_id:
             raise ValueError(f"lineage_kind {self.lineage_kind.value!r} requires parent_session_id")
+
+
+@dataclass(frozen=True, slots=True)
+class InboxSessionRow:
+    """One live session row projected for Inbox without prompt, tool, or token-accounting columns."""
+
+    session_id: SessionId
+    model_config: Mapping[str, JsonValue]
+    started_at: float
+    ended_at: Optional[float]
+    last_read_at: Optional[float]
+    last_active: Optional[float]
+    unread: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -1227,6 +1241,15 @@ class SessionRepository(Protocol):
         """
         ...
 
+    def recent_inbox_rows(self, key: str, limit: int) -> tuple[InboxSessionRow, ...]:
+        """The newest *limit* LIVE sessions carrying ``key`` in ``model_config``, projected for Inbox.
+
+        Uses the exact 2-stage projection (newest *limit* live marked rows ordered by
+        ``started_at DESC, id DESC``, excluding ``end_reason='compression'``) with no prompt/tool/
+        token-accounting columns and no ``flush_for_read()`` / ``flush_token_counts()`` write barrier.
+        """
+        ...
+
     def prompt_refresh_epoch(self, session_id: SessionId) -> int:
         """The newest refresh epoch that applies to the session: the larger of the profile-wide epoch and the session's own, 0 when neither was requested."""
         ...
@@ -1301,6 +1324,12 @@ class SessionRepository(Protocol):
 
     def summary(self, session_id: SessionId, *, compact_rows: bool = False) -> Optional[SessionListEntry]:
         """One row with the listing facets, unprojected."""
+        ...
+
+    def compact_summaries(
+        self, session_ids: Sequence[SessionId], *, include_preview: bool = True,
+    ) -> dict[SessionId, SessionListEntry]:
+        """Batch compact listing entries for *session_ids* without draining queued token counts."""
         ...
 
     def records_created_surface(self) -> bool:

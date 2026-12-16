@@ -17,6 +17,7 @@ from persistence.conversation.sessions import (
     YOLO_KEY,
     ArchiveChange,
     CanonicalTitleLocked,
+    InboxSessionRow,
     ONBOARDING_RUN_KEY,
     OnboardingAdvance,
     ReplaceSessionConfig,
@@ -323,6 +324,29 @@ class SessionTitlesConfigMixin:
                 and (row.get("end_reason") or "") != "compression"]
         rows.sort(key=lambda row: (row["started_at"], row["session_id"]), reverse=True)
         return tuple(SessionId(row["session_id"]) for row in rows[:limit])
+
+    def recent_inbox_rows(self, key: str, limit: int) -> tuple[InboxSessionRow, ...]:
+        scope = self._backend.scope
+        if limit <= 0:
+            return ()
+        table = self._table(scope)
+        rows = [row for row in table.values()
+                if row["model_config"].get(key) is not None
+                and (row.get("end_reason") or "") != "compression"]
+        rows.sort(key=lambda row: (row["started_at"], row["session_id"]), reverse=True)
+        out: list[InboxSessionRow] = []
+        for row in rows[:limit]:
+            entry = self._entry(scope, table, row, compact=True)
+            out.append(InboxSessionRow(
+                session_id=SessionId(row["session_id"]),
+                model_config=copy.deepcopy(row["model_config"]),
+                started_at=entry.session.started_at,
+                ended_at=entry.session.ended_at,
+                last_read_at=entry.session.last_read_at,
+                last_active=entry.last_active,
+                unread=entry.unread,
+            ))
+        return tuple(out)
 
     def update_model(
         self,

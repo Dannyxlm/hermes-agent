@@ -599,6 +599,28 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         sid = self.scope['session_id']
         return [sid] if limit > 0 and self.get_session_model_config_value(sid, key) is not None else []
 
+    def recent_inbox_rows(self, key, limit):
+        # The scan a worker can answer: its own session (it may read no other row).
+        if limit <= 0:
+            return ()
+        from persistence.conversation.sessions import InboxSessionRow, parse_model_config
+        from persistence.core.identity import SessionId
+        sid = self.scope['session_id']
+        row = self.get_session(sid)
+        if not row or (row.get('end_reason') or '') == 'compression':
+            return ()
+        cfg = parse_model_config(row.get('model_config'))
+        if cfg.get(key) is None:
+            return ()
+        last_read = row.get('last_read_at')
+        last_active = row.get('last_activity_at') or row.get('started_at')
+        unread = last_read is not None and float(last_active or 0) > float(last_read)
+        return (InboxSessionRow(
+            session_id=SessionId(sid), model_config=cfg, started_at=float(row.get('started_at') or 0.0),
+            ended_at=row.get('ended_at'), last_read_at=last_read,
+            last_active=None if last_active is None else float(last_active), unread=unread,
+        ),)
+
     def session_ids_with_model_config_key(self, key):
         # The scan a worker can answer: its own session (it may read no other row).
         sid = self.scope['session_id']

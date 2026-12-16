@@ -53,9 +53,10 @@ READ_METHODS = {
     "session.transcript": SLOW,
     # Process- and store-wide rosters (Inbox, Agents, Projects, model picker, skill review, usage).
     "profiles.list": SLOW, "session.family": SLOW, "family.overview": SLOW, "model.options": SLOW,
-    "skills.changes.list": SLOW, "usage.rollup": SLOW,
+    "skills.changes.list": SLOW, "usage.rollup": SLOW, "commands.catalog": SLOW,
     "session.active_list": FAST, "subagent.roster": FAST, "projects.list": FAST, "spawn_tree.list": FAST,
     "mobile.capabilities": FAST, "mobile.bots": FAST, "mobile.snapshot": FAST, "session.info": FAST,
+    "inbox.list": FAST,
     "files.index": SLOW, "links.index": SLOW,
 }
 # Running reads per socket, per class. The legacy dispatcher runs them on _POOL; the authority's

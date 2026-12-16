@@ -17,7 +17,7 @@ from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
 from persistence.conversation.sessions import (
     END_REASON_SESSION_RESET, ArchiveChange, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
-    ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
+    InboxSessionRow, ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
     PickerRoot, PickerSegment, RecentBrowseQuery, RecentBrowseTimeout,
     RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
     SessionCountQuery, SessionCwdUsage, SessionEdge, SessionExists, SessionFacetEntry, SessionLifecycleStatus,
@@ -40,9 +40,13 @@ from ._store.core import is_kanban_owned_session, retag_kanban_worker_sessions
 from ._store.gateway import list_gateway_sessions
 from ._store.local import LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_policy_target_expr
 from ._store.local_migration import LEGACY_PREFIX
-from ._store.model_config import recent_model_config_key_ids, session_ids_with_model_config_key, update_conversation_model_config_value
+from ._store.model_config import (
+    recent_model_config_key_ids, recent_model_config_key_inbox_rows, session_ids_with_model_config_key,
+    update_conversation_model_config_value,
+)
 from ._store.portability import (
-    cron_run_identity, distinct_session_cwds, get_session_rich_row, list_cron_job_runs, list_skill_scaffolded_sessions,
+    cron_run_identity, distinct_session_cwds, get_session_compact_rows_batch, get_session_rich_row,
+    list_cron_job_runs, list_skill_scaffolded_sessions,
 )
 from ._store.prompt_refresh import count_sessions_with_stored_prompt, prompt_refresh_epoch, request_prompt_refresh
 from ._store.search import search_sessions_by_id
@@ -905,6 +909,26 @@ class SQLiteSessionRepository:
         with refusals(holder):
             return _ids(recent_model_config_key_ids(holder, key, limit))
 
+    def recent_inbox_rows(self, key: str, limit: int) -> tuple[InboxSessionRow, ...]:
+        holder = self._store.holder()
+        with refusals(holder):
+            rows = recent_model_config_key_inbox_rows(holder, key, limit)
+        out: list[InboxSessionRow] = []
+        for row in rows:
+            sid = SessionId(row["id"])
+            started = stored_instant(row.get("started_at"), session_id=sid, field="started_at")
+            ended = stored_instant(row.get("ended_at"), session_id=sid, field="ended_at")
+            out.append(InboxSessionRow(
+                session_id=sid,
+                model_config=_parse_model_config(row.get("model_config")),
+                started_at=(started or UNTRUSTED_INSTANT).timestamp(),
+                ended_at=None if ended is None else ended.timestamp(),
+                last_read_at=row.get("last_read_at"),
+                last_active=_last_active(row),
+                unread=session_unread(row),
+            ))
+        return tuple(out)
+
     def prompt_refresh_epoch(self, session_id: SessionId) -> int:
         holder = self._store.holder()
         with refusals(holder, session_id):
@@ -1093,6 +1117,14 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id):
             row = get_session_rich_row(holder, session_id, compact_rows=compact_rows)
         return _list_entry(holder, row, compact=compact_rows) if row else None
+
+    def compact_summaries(
+        self, session_ids: Sequence[SessionId], *, include_preview: bool = True,
+    ) -> dict[SessionId, SessionListEntry]:
+        holder = self._store.holder()
+        with refusals(holder):
+            rows = get_session_compact_rows_batch(holder, session_ids, include_preview=include_preview)
+        return {SessionId(sid): _list_entry(holder, row, compact=True) for sid, row in rows.items()}
 
     def search_by_id(
         self,

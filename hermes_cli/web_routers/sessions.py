@@ -859,11 +859,162 @@ async def get_session_list_membership(profile: str = Query(..., min_length=1), i
     return await asyncio.to_thread(read)
 
 
+MAX_BATCH_IDS = 100
+MAX_BATCH_REQUEST_BYTES = 16 * 1024
+
+
+def _enrich_session_detail_row(
+    store, sid: str, session: dict, serving_profile: str, profile: Optional[str], *,
+    thread_parent_id: Optional[str], compact: bool,
+) -> dict:
+    """Stamp owner, thread-parent, cron identity/liveness, and compact stripping identically for
+    single-row detail and batch hydration."""
+    session["profile"] = serving_profile
+    session["is_default_profile"] = serving_profile == "default"
+    session["thread_parent_id"] = thread_parent_id
+    from hermes_cli.web_routers.cron import cron_run_scheduler_owned
+
+    if session.get("source") == "cron" and (identity := store.sessions.cron_run_identity(sid)) is not None:
+        session.update(cron_job_id=identity.cron_job_id, cron_execution_id=identity.cron_execution_id)
+    owned = cron_run_scheduler_owned(session, profile)
+    if owned is not None:
+        session["scheduler_owned"] = owned
+    if compact:
+        # Opt-in compact metadata omits blobs; rich detail retains them.
+        for key in ("system_prompt", "model_config", "tool_names"):
+            session.pop(key, None)
+    return session
+
+
+def _resolve_repo_roots_outside_db(sessions: list[dict]) -> None:
+    """Mirror ``tui_gateway/project_tree.py:_session_repo_root`` outside SQLite, deduplicating per cwd."""
+    resolved_cache: dict[str, Optional[str]] = {}
+    for session in sessions:
+        cwd = (session.get("cwd") or "").strip()
+        if not cwd or "\x00" in cwd or not os.path.isabs(cwd):
+            continue
+        if cwd not in resolved_cache:
+            info = git_probe.resolve(cwd)
+            resolved_cache[cwd] = info.get("repo_root") if info else None
+        if resolved_cache[cwd]:
+            session["git_repo_root"] = resolved_cache[cwd]
+
+
+@manage_router.get("/api/sessions/batch")
+async def get_sessions_batch(
+    ids: str = Query(..., min_length=1), profile: Optional[str] = None, compact: bool = True,
+):
+    """Pure-read batch hydration for known session IDs within one profile.
+
+    Registered BEFORE ``/api/sessions/{session_id}`` so Starlette never matches ``"batch"`` as an id.
+    Uses the barrier-free ``compact_summaries`` repository op (zero ``flush_token_counts()``) when
+    ``compact=True``, with full owner/thread-parent/activity/cron/repo-root parity. Discovery and
+    tombstones remain strictly on ``GET /api/sessions?changed_since=...``.
+    """
+    if len(ids.encode("utf-8")) > MAX_BATCH_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413, detail=f"Batch request exceeds {MAX_BATCH_REQUEST_BYTES} bytes",
+        )
+    requested: list[str] = []
+    seen: set[str] = set()
+    for part in ids.split(","):
+        cleaned = part.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            requested.append(cleaned)
+    if not requested:
+        raise HTTPException(status_code=400, detail="ids must contain at least one session id")
+    if len(requested) > MAX_BATCH_IDS:
+        raise HTTPException(
+            status_code=400, detail=f"Too many session ids (max {MAX_BATCH_IDS})",
+        )
+
+    def _batch():
+        from hermes_cli.sqlite_safe_read import sqlite_state_meta_int
+
+        serving_profile = _serving_profile(profile)
+        db_path = _session_db_path_for_profile(profile)
+        ok_rev, rev_int = sqlite_state_meta_int(db_path, "sessions_list_revision")
+        scoped_revision = f"{serving_profile}:{rev_int}" if ok_rev and rev_int is not None else None
+        repair = not ok_rev
+
+        def _read(store):
+            now = time.time()
+            sessions_out: list[dict] = []
+            missing: list[str] = []
+            errors: dict[str, str] = {}
+
+            exact_entries = (
+                store.sessions.compact_summaries(requested)
+                if compact and hasattr(store.sessions, "compact_summaries")
+                else {}
+            )
+            resolved_pairs: list[tuple[str, str, object]] = []
+            for raw_id in requested:
+                if raw_id in exact_entries:
+                    resolved_pairs.append((raw_id, raw_id, exact_entries[raw_id]))
+                    continue
+                try:
+                    sid = _resolve_session_id(store, raw_id)
+                except HTTPException as exc:
+                    errors[raw_id] = str(exc.detail)
+                    continue
+                if not sid:
+                    missing.append(raw_id)
+                    continue
+                if sid in exact_entries:
+                    resolved_pairs.append((raw_id, sid, exact_entries[sid]))
+                    continue
+                entry = (
+                    store.sessions.compact_summaries([sid]).get(sid)
+                    if compact and hasattr(store.sessions, "compact_summaries")
+                    else (store.sessions.summary(sid, compact_rows=compact)
+                          if hasattr(store.sessions, "summary") else None)
+                )
+                if entry is not None:
+                    resolved_pairs.append((raw_id, sid, entry))
+                    continue
+                record = store.sessions.get(sid)
+                if record is None:
+                    missing.append(raw_id)
+                else:
+                    resolved_pairs.append((raw_id, sid, record))
+
+            found_sids = [sid for _, sid, _ in resolved_pairs]
+            thread_parents = store.lineage.thread_parents(found_sids) if found_sids else {}
+            for _raw_id, sid, obj in resolved_pairs:
+                if hasattr(obj, "as_list_row"):
+                    row = obj.as_list_row()
+                    row["is_active"] = _is_active(row, now)
+                else:
+                    row = obj.as_session_row()
+                sessions_out.append(_enrich_session_detail_row(
+                    store, sid, row, serving_profile, profile,
+                    thread_parent_id=thread_parents.get(sid), compact=compact,
+                ))
+            return sessions_out, missing, errors
+
+        sessions_out, missing, errors = _with_db(profile, _read, read_only=True)
+        _resolve_repo_roots_outside_db(sessions_out)
+        return {
+            "scoped_revision": scoped_revision,
+            "sessions": sessions_out,
+            "missing": missing,
+            "errors": errors,
+            "repair": repair,
+        }
+
+    return await asyncio.to_thread(_batch)
+
+
 @manage_router.get("/api/sessions/{session_id}")
 async def get_session_detail(session_id: str, profile: Optional[str] = None, compact: bool = False):
     def _detail(store):
         sid = _resolve_session_id(store, session_id)
-        entry = store.sessions.summary(sid) if sid and hasattr(store.sessions, "summary") else None
+        entry = (
+            store.sessions.summary(sid, compact_rows=compact)
+            if sid and hasattr(store.sessions, "summary") else None
+        )
         if entry is not None:
             session = entry.as_list_row()
             session["is_active"] = _is_active(session, time.time())
@@ -874,35 +1025,15 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None, com
             session = record.as_session_row()
         # Always stamp the owner: unowned default-profile rows made multi-profile
         # clients resolve them to whichever gateway happened to be active.
-        session["profile"] = _serving_profile(profile)
-        session["is_default_profile"] = session["profile"] == "default"
-        session["thread_parent_id"] = store.lineage.thread_parents([sid]).get(sid)
-        # A cron run's liveness is scheduler ownership, not the 300s activity
-        # window (#88443): a run inside a long tool call is still owned. A
-        # unified-runtime run's local id names no job, so stamp its identity first.
-        from hermes_cli.web_routers.cron import cron_run_scheduler_owned
-
-        if session.get("source") == "cron" and (identity := store.sessions.cron_run_identity(sid)) is not None:
-            session.update(cron_job_id=identity.cron_job_id, cron_execution_id=identity.cron_execution_id)
-        owned = cron_run_scheduler_owned(session, profile)
-        if owned is not None:
-            session["scheduler_owned"] = owned
-        if compact:
-            # Opt-in phone metadata omits blobs; rich detail retains them.
-            for key in ("system_prompt", "model_config", "tool_names"):
-                session.pop(key, None)
-        return session
+        serving_profile = _serving_profile(profile)
+        return _enrich_session_detail_row(
+            store, sid, session, serving_profile, profile,
+            thread_parent_id=store.lineage.thread_parents([sid]).get(sid), compact=compact,
+        )
 
     def _detail_with_repo_root():
         session = _with_db(profile, _detail, read_only=True)
-        cwd = (session.get("cwd") or "").strip()
-        if cwd and "\x00" not in cwd and os.path.isabs(cwd):
-            # Mirror `tui_gateway/project_tree.py:_session_repo_root` outside the
-            # SQLite connection so single-row S5 delta reads on linked worktrees
-            # carry the common repo root even when SQLite `git_repo_root` is NULL.
-            info = git_probe.resolve(cwd)
-            if info and info.get("repo_root"):
-                session["git_repo_root"] = info["repo_root"]
+        _resolve_repo_roots_outside_db([session])
         return session
 
     return await asyncio.to_thread(_detail_with_repo_root)

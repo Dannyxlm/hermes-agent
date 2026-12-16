@@ -5410,12 +5410,14 @@ export interface CommandsCatalogParams {
   session_id?: string | null
   profile?: string | null
   since_revision?: string | null
+  known_revision?: string | null
   include_entries?: boolean
 }
 export interface CommandsCatalogResult {
   catalog_version?: number | null
   profile?: string | null
   revision?: string | null
+  unchanged?: boolean | null
   observed_at?: string | null
   entries?: LiveCatalogEntry[]
   pairs?: string[][]
@@ -7017,10 +7019,13 @@ export interface CronCancelResult {
 export interface InboxListParams {
   profile?: string | null
   limit?: number
+  known_revision?: string | null
 }
 export interface InboxListResult {
-  items: InboxItem[]
+  items?: InboxItem[]
   unread_count: number
+  revision?: string | null
+  unchanged?: boolean | null
 }
 /** A scheduled job's finished (or still running) run session filed into the profile's Inbox. */
 export interface InboxItem {

@@ -18,15 +18,20 @@ is derived only from facts the gateway established (``continuing_surface``, from
 toolset and hint by adding its label here and in ``gateway.session_policy.SURFACES``.
 """
 import asyncio
+import hashlib
 import json
+import threading
 from dataclasses import asdict, replace
 from functools import partial
+from pathlib import Path
 
 from persistence.core.errors import AuthorityRefusal
+from persistence_assembly import store_location
 
 from cron.inbox import INBOX_MARKER
 from gateway.session_persistence import authority_persistence
 from hermes_cli.dashboard_auth.ws_tickets import INTERNAL_PROVIDER
+from hermes_cli.sqlite_safe_read import sqlite_data_version_token
 
 # Creation labels whose clients may continue an inbox item (``SURFACES`` key -> continues).
 CONTINUE_SOURCES = frozenset({'gui'})
@@ -73,16 +78,129 @@ def _item(store, session_id):
             'unread': unread, 'running': record.ended_at is None and not continued}
 
 
-def _list(store, limit):
-    # One bounded query returns the newest LIST_MAX live marked ids (the partial index
-    # ``idx_sessions_model_config_key_live`` makes it a walk over the marked rows, not a scan of every
-    # session, and a compressed root never appears: its continuation child carries the marker). Reading
-    # an item costs two more queries, so only the newest LIST_MAX are read; the unread badge counts that
-    # window. The page is its newest *limit* by delivery time.
-    ids = store.sessions.recent_model_config_key_ids(INBOX_MARKER, LIST_MAX)
-    items = [item for sid in ids if (item := _item(store, sid)) is not None]
+_DEFAULT_ITEM = _item
+
+_INBOX_CACHE_LOCK = threading.Lock()
+_INBOX_CACHE_MAX = 64
+# (resolved db_path, window_limit) -> (dv_token, global_epoch, path_epoch, items_tuple, unread_count)
+_INBOX_CACHE: dict[tuple[str, int], tuple[tuple, int, int, tuple[dict, ...], int]] = {}
+_INBOX_MUTATION_EPOCHS: dict[str, int] = {}
+_INBOX_GLOBAL_EPOCH = 0
+
+
+def _store_db_path(store) -> Path | None:
+    scope = getattr(store, 'scope', None)
+    if scope is None:
+        return None
+    try:
+        path = store_location(scope)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if path is None:
+        return None
+    try:
+        return Path(path).resolve()
+    except OSError:
+        return Path(path)
+
+
+def invalidate_inbox_cache(db_path: Path | str | None = None) -> None:
+    """Invalidate cached Inbox projections (all profiles when *db_path* is None)."""
+    global _INBOX_GLOBAL_EPOCH
+    with _INBOX_CACHE_LOCK:
+        if db_path is None:
+            _INBOX_GLOBAL_EPOCH += 1
+            _INBOX_CACHE.clear()
+            return
+        try:
+            key = str(Path(db_path).resolve())
+        except OSError:
+            key = str(db_path)
+        _INBOX_MUTATION_EPOCHS[key] = _INBOX_MUTATION_EPOCHS.get(key, 0) + 1
+        for cache_key in [k for k in _INBOX_CACHE if k[0] == key]:
+            _INBOX_CACHE.pop(cache_key, None)
+
+
+def _bump_inbox_mutation_epoch(store) -> None:
+    db_path = _store_db_path(store)
+    invalidate_inbox_cache(db_path)
+
+
+def _project_row(row) -> dict | None:
+    cfg = row.model_config or {}
+    marker = cfg.get(INBOX_MARKER)
+    if not isinstance(marker, dict):
+        return None
+    continued = bool(cfg.get(CONTINUED))
+    unread = row.last_read_at == 0 if continued else bool(row.unread)
+    return {
+        'session_id': str(row.session_id),
+        'job_id': str(marker.get('job_id') or ''),
+        'job_name': str(marker.get('job_name') or marker.get('job_id') or ''),
+        'delivered_at': float(marker.get('delivered_at') or 0),
+        'preview': str(marker.get('preview') or ''),
+        'unread': unread,
+        'running': row.ended_at is None and not continued,
+    }
+
+
+def _inbox_revision(items: list[dict] | tuple[dict, ...], unread_count: int) -> str:
+    payload = json.dumps({'items': items, 'unread_count': unread_count}, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
+
+
+def _list_uncached(store) -> tuple[list[dict], int]:
+    # One bounded 2-stage query returns the newest LIST_MAX live marked rows (the partial index
+    # ``idx_sessions_model_config_key_live`` walks only marked rows ordered by ``started_at DESC, id DESC``,
+    # excluding ``end_reason='compression'``), with zero ``flush_for_read()`` / ``flush_token_counts()``.
+    if _item is not _DEFAULT_ITEM or not hasattr(store.sessions, 'recent_inbox_rows'):
+        ids = store.sessions.recent_model_config_key_ids(INBOX_MARKER, LIST_MAX)
+        items = [item for sid in ids if (item := _item(store, sid)) is not None]
+    else:
+        rows = store.sessions.recent_inbox_rows(INBOX_MARKER, LIST_MAX)
+        items = [item for row in rows if (item := _project_row(row)) is not None]
     items.sort(key=lambda item: item['delivered_at'], reverse=True)
-    return {'items': items[:limit], 'unread_count': sum(item['unread'] for item in items)}
+    return items, sum(item['unread'] for item in items)
+
+
+def _list(store, limit, known_revision: str | None = None):
+    db_path = _store_db_path(store)
+    can_cache = _item is _DEFAULT_ITEM and db_path is not None
+    dv_token = sqlite_data_version_token(db_path) if can_cache else None
+    cache_key = (str(db_path), LIST_MAX) if (can_cache and dv_token is not None) else None
+    if cache_key is not None:
+        with _INBOX_CACHE_LOCK:
+            global_epoch = _INBOX_GLOBAL_EPOCH
+            path_epoch = _INBOX_MUTATION_EPOCHS.get(cache_key[0], 0)
+            cached = _INBOX_CACHE.get(cache_key)
+            if (cached is not None and cached[0] == dv_token
+                    and cached[1] == global_epoch and cached[2] == path_epoch):
+                items_seq, unread_count = cached[3], cached[4]
+            else:
+                items_seq = None
+                unread_count = 0
+    else:
+        global_epoch = path_epoch = 0
+        items_seq = None
+        unread_count = 0
+
+    if items_seq is None:
+        items_list, unread_count = _list_uncached(store)
+        items_seq = tuple(items_list)
+        if cache_key is not None:
+            with _INBOX_CACHE_LOCK:
+                if (_INBOX_GLOBAL_EPOCH == global_epoch
+                        and _INBOX_MUTATION_EPOCHS.get(cache_key[0], 0) == path_epoch):
+                    _INBOX_CACHE.pop(cache_key, None)
+                    _INBOX_CACHE[cache_key] = (dv_token, global_epoch, path_epoch, items_seq, unread_count)
+                    while len(_INBOX_CACHE) > _INBOX_CACHE_MAX:
+                        _INBOX_CACHE.pop(next(iter(_INBOX_CACHE)), None)
+
+    page = [dict(item) for item in items_seq[:limit]]
+    revision = _inbox_revision(page, unread_count)
+    if known_revision is not None and known_revision == revision:
+        return {'items': [], 'unread_count': unread_count, 'revision': revision, 'unchanged': True}
+    return {'items': page, 'unread_count': unread_count, 'revision': revision}
 
 
 async def list_items(connection, ref, params):
@@ -91,13 +209,17 @@ async def list_items(connection, ref, params):
     limit = params.get('limit', LIST_LIMIT)
     if type(limit) is not int or not 1 <= limit <= LIST_MAX:
         raise AuthorityRefusal('invalid_params', field='limit', detail=f'must be an integer 1..{LIST_MAX}')
-    return await asyncio.to_thread(_list, authority_persistence(connection.authority), limit)
+    known_revision = params.get('known_revision')
+    if known_revision is not None and not isinstance(known_revision, str):
+        raise AuthorityRefusal('invalid_params', field='known_revision', detail='must be a string')
+    return await asyncio.to_thread(_list, authority_persistence(connection.authority), limit, known_revision)
 
 
 def _mark(store, session_id, read):
     if _item(store, session_id) is None:
         raise AuthorityRefusal('not_found')
     store.sessions.set_read(session_id, read)
+    _bump_inbox_mutation_epoch(store)
     return {'session_id': session_id, 'unread': not read}
 
 
@@ -150,6 +272,7 @@ def _clear_prompt_snapshot(store, session_id):
     store.sessions.update_system_prompt(target, None)
     store.sessions.update_tool_pin(target, None)
     store.sessions.patch_model_config_at_tip(session_id, {CONTINUED: True})  # beside the marker
+    _bump_inbox_mutation_epoch(store)
 
 
 async def continue_if_inbox(connection, ref):

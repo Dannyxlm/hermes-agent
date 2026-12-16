@@ -16752,6 +16752,18 @@
             "default": null,
             "title": "Since Revision"
           },
+          "known_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Known Revision"
+          },
           "include_entries": {
             "default": false,
             "title": "Include Entries",
@@ -16799,6 +16811,18 @@
             ],
             "default": null,
             "title": "Revision"
+          },
+          "unchanged": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unchanged"
           },
           "observed_at": {
             "anyOf": [
@@ -30432,6 +30456,18 @@
             "default": 50,
             "title": "Limit",
             "type": "integer"
+          },
+          "known_revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Known Revision"
           }
         },
         "title": "InboxListParams",
@@ -30450,10 +30486,33 @@
           "unread_count": {
             "title": "Unread Count",
             "type": "integer"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision"
+          },
+          "unchanged": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unchanged"
           }
         },
         "required": [
-          "items",
           "unread_count"
         ],
         "title": "InboxListResult",
