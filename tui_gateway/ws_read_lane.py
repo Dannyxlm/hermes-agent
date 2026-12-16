@@ -57,6 +57,9 @@ READ_METHODS = {
     "session.active_list": FAST, "subagent.roster": FAST, "projects.list": FAST, "spawn_tree.list": FAST,
     "mobile.capabilities": FAST, "mobile.bots": FAST, "mobile.snapshot": FAST, "session.info": FAST,
     "inbox.list": FAST,
+    "groups.list": SLOW, "pet.info": FAST, "config.get": FAST,
+    "free_tier.status": FAST, "approval.pending": FAST, "session.worktrees": FAST,
+    # projects.tree can reconcile discovery and must stay on the serial lane.
     "files.index": SLOW, "links.index": SLOW,
 }
 # Running reads per socket, per class. The legacy dispatcher runs them on _POOL; the authority's
@@ -78,6 +81,18 @@ _POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2 * sum(LEGACY_LIMITS.
 
 def is_read(req: Any) -> bool:
     return isinstance(req, dict) and req.get("method") in READ_METHODS
+
+
+def needs_restore(req, connection):
+    """A cold session can require route publication and a flushing identity read.
+    Let the serial lane do that before admitting concurrent polls of the mount."""
+    if connection is None or req.get("method") not in {"session.worktrees", "config.get", "approval.pending"}:
+        return False
+    params = req.get("params")
+    if not isinstance(params, dict) or not _named(params.get("session_id")):
+        return False
+    authority = getattr(connection, "authority", None)
+    return bool(params.get("profile")) or params["session_id"] not in getattr(authority, "sessions", {})
 
 
 def _named(value: Any) -> bool:

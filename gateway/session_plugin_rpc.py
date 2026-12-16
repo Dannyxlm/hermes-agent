@@ -24,6 +24,22 @@ async def _off_loop(connection, func):
     return await (offload(func) if offload is not None else asyncio.to_thread(func))
 
 
+def plugin_rpc_absent(authority, method):
+    """Use the manager's live key set as the cache. Registration, unload and
+    same-size replacements are visible immediately. A busy scan is unknown."""
+    from pathlib import Path
+    from hermes_cli.plugin_events import PLUGIN_EVENT_PREFIX
+    if not isinstance(method, str) or not method.startswith(PLUGIN_EVENT_PREFIX):
+        return True
+    from hermes_cli.plugins import _loaded_registry_nowait
+    from hermes_cli.plugins_loader import _plugin_home_scope
+    home = Path(authority.profile_id)
+    config = getattr(getattr(authority, 'runner', None), 'config', None)
+    scoped = getattr(config, 'multiplex_profiles', False) and home.is_absolute()
+    with _plugin_home_scope(home) if scoped else contextlib.nullcontext():
+        return _loaded_registry_nowait(lambda manager: method not in manager._plugin_rpc_methods)
+
+
 async def resolve_plugin_rpc(connection, method):
     """The plugin handler serving ``method``, looked up in a worker: discovery waits on the lock a
     concurrent ``reload-plugins`` holds, which must stall this call only, never the gateway loop."""

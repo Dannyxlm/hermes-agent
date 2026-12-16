@@ -384,6 +384,24 @@ def _rpc_all_profiles(server, links, principal, params):
     return result
 
 
+def _files_page(index, principal, params):
+    # Cursors and workspace walks require a fresh directory revision. A published
+    # first page still checks grants, state commits and live files on every hit.
+    if any(params.get(k) for k in ('cursor', 'snapshot_id', 'directory_path', 'include_workspace')):
+        return query_index(index, principal, params)
+    from tui_gateway.profile_roster_cache import cached_projection
+    meta = _publication(index)
+    if not meta.get('generation') or meta.get('refresh_pending'):
+        return query_index(index, principal, params)
+    key = ('files.index', index.home, index.profile, principal, _database_token(index.home / 'state.db'),
+           config_version_or_none(index.home / 'config.yaml'), _database_token(index.home / 'projects.db'),
+           meta['generation'], meta['index_revision'], meta['updated_at'], index.snapshot_inputs(),
+           json.dumps(params, sort_keys=True))
+    result = cached_projection(key, lambda: query_index(index, principal, params))
+    index.check_page_files(result['items'])
+    return result
+
+
 def _rpc(server, links, rid, body):
     try:
         principal = _principal(server)
@@ -396,7 +414,7 @@ def _rpc(server, links, rid, body):
         home = server._profile_home(profile) or server._hermes_home
         with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
             index = deliverable_store(profile, files_index=True)
-            result = query_index(index, principal, params, links=links)
+            result = query_index(index, principal, params, links=True) if links else _files_page(index, principal, params)
             if result['coverage']['refresh_pending']:
                 _schedule_refresh(server, home, index)
         return server._ok(rid, result)

@@ -146,7 +146,14 @@ def _(rid, params):
     limit = _mobile_limit(params)
     offset = _mobile_limit(params, "offset", 0, 100000, 0)
     from tui_gateway.profile_roster_cache import cached_mobile_bot_canonical, cached_ui_meta_fields
-    profiles = list_profiles(lazy_skill_count=True, include_liveness=False, include_aliases=False)
+    from tui_gateway.profile_roster_cache import cached_projection, profile_yaml_signature
+    from hermes_cli.profiles import _get_default_hermes_home, list_profile_names
+    root = _get_default_hermes_home()
+    names = tuple(list_profile_names())
+    versions = tuple(profile_yaml_signature(root if name == "default" else root / "profiles" / name)
+                     for name in names)
+    profiles = cached_projection(("mobile.bots", root, names, versions), lambda: list_profiles(
+        lazy_skill_count=True, include_liveness=False, include_aliases=False))
     live_by_profile_and_session = {}
     for session in list(_sessions.values()):
         identity = (Path(session.get("profile_home") or _hermes_home).resolve(), session.get("session_key"))

@@ -96,7 +96,7 @@ async def dispatch_group_control(connection, method, params):
         from gateway.run import _profile_runtime_scope
         from persistence.gateway.hosted_rooms import HostedRoomError
         from gateway import session_group_peers as peers
-        with _profile_runtime_scope(home):
+        with _profile_runtime_scope(home, hydrate_secrets=method not in {'profiles.list', 'groups.list'}):
             if method == 'profiles.list':
                 return _profiles(authority, actor, home, supplied, siblings)
             try:
@@ -468,7 +468,10 @@ def _profiles(authority, actor, home, params, siblings=()):
         raise AuthorityRefusal('invalid_params')
     from gateway.session_authorities import served_profile_name
     name = served_profile_name(home)
-    profile = _profile_info(name, home, is_default=name == 'default', lazy_skill_count=True)
+    from tui_gateway.profile_roster_cache import cached_projection
+    key = ('profiles.list', home, name, _lstat_key(home / 'config.yaml'), _lstat_key(home / 'profile.yaml'))
+    profile = cached_projection(key, lambda: _profile_info(
+        name, home, is_default=name == 'default', lazy_skill_count=True, include_liveness=False, include_aliases=False))
     row = {'name': name, 'path': str(home), 'is_default': profile.is_default,
            'model': profile.model, 'provider': profile.provider,
            'description': profile.description or '', 'display_name': profile.display_name or '',

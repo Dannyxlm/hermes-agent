@@ -22,7 +22,13 @@ def _family_profiles(*, root=None, since=None):
             empty[profile] = Profile(profile, {}, [])
         else:
             paths[profile] = home / "state.db"
-    profiles, failed = read_graph(paths, read_profile, root=root, since=since)
+    from tui_gateway.profile_roster_cache import cached_projection, store_signature
+    if root is None:
+        versions = tuple((name, path, store_signature(path.parent)) for name, path in paths.items())
+        profiles, failed = cached_projection(("family.overview", own, versions, since),
+                                             lambda: read_graph(paths, read_profile, since=since))
+    else:
+        profiles, failed = read_graph(paths, read_profile, root=root, since=since)
     profiles.update(empty)
     return profiles, unavailable + failed
 

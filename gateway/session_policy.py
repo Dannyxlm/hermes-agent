@@ -6,6 +6,7 @@ from functools import cached_property
 import contextlib
 import json
 import logging
+import threading
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from persistence.core.errors import AuthorityRefusal
@@ -876,6 +877,28 @@ def render_launch_skills(params, session_id):
     return prompt or None
 
 
+_HOOK_STAMPS = {}
+_HOOK_LOCK = threading.Lock()
+
+
+def _hook_stamp():
+    from agent.prepared_scopes import scope_generation
+    from agent.shell_hooks import allowlist_path
+    from hermes_constants import get_hermes_home
+    home = get_hermes_home()
+    parts = []
+    for path in (home / 'config.yaml', allowlist_path(), home / '.env'):
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            parts.append(None)
+        except OSError:
+            return home, None
+        else:
+            parts.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+    return home, (scope_generation(), *parts) if parts[0] else None
+
+
 def accept_launch_hooks(policy):
     """`--accept-hooks` / `HERMES_ACCEPT_HOOKS=1` on a launch: consent to the profile's configured
     shell hooks in the per-user allowlist (no prompt; kept in memory if that write fails), which
@@ -884,7 +907,33 @@ def accept_launch_hooks(policy):
     if json.loads(policy.request_json).get('accept_hooks') and not policy.ignore_user_config:
         from agent.shell_hooks import accept_for_launch
         from gateway.run import _load_gateway_config
-        accept_for_launch(_load_gateway_config())
+        from hermes_constants import get_hermes_home
+        with _HOOK_LOCK:
+            accept_for_launch(_load_gateway_config())
+            _HOOK_STAMPS.pop(get_hermes_home(), None)
+
+
+def _hooks_in_sync(config):
+    """sync_from_config returns None even when it skipped removals. Verify the
+    actual registrations before caching, including a transient failure of the
+    sync's own allowlist read that a second successful read alone would miss."""
+    from agent import shell_hooks as hooks
+    if not config:
+        return False
+    specs, complete = hooks._hook_specs(config)
+    if specs is None or not complete:
+        return False
+    home = hooks._home_key()
+    with hooks._sync_lock:
+        allowed, readable = hooks._read_allowlist()
+        if not readable:
+            return False
+        pairs = hooks._approved_pairs(allowed['approvals'])
+        pairs.update((event, cmd) for key, event, cmd in hooks._launch_consent if key == home)
+        accept = hooks._resolve_effective_accept(config, False)
+        expected = {hooks._key(home, spec) for spec in specs if accept or (spec.event, spec.command) in pairs}
+        with hooks._registered_lock:
+            return expected == {key for key in hooks._registered if key[0] == home}
 
 
 def refresh_profile_hooks(policy):
@@ -901,7 +950,21 @@ def refresh_profile_hooks(policy):
     from agent.shell_hooks import sync_from_config
     from gateway.run import _load_gateway_config
     try:
-        sync_from_config(_load_gateway_config)  # it never removes on an empty (failed-open) config
+        with _HOOK_LOCK:
+            home, stamp = _hook_stamp()
+            if stamp is not None and _HOOK_STAMPS.get(home) == stamp:
+                return
+            _HOOK_STAMPS.pop(home, None)
+            config = None
+
+            def load():
+                nonlocal config
+                config = _load_gateway_config()
+                return config
+
+            sync_from_config(load)
+            if stamp is not None and _hooks_in_sync(config) and _hook_stamp() == (home, stamp):
+                _HOOK_STAMPS[home] = stamp
     except Exception:  # health: allow BLE001 -- best effort; a hook re-sync never blocks opening a session
         logger.warning("shell-hook re-sync failed; keeping the registered hooks", exc_info=True)
 
