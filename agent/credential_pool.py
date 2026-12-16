@@ -2073,7 +2073,9 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             try:
                 from agent.account_router.router import reorder
                 ordered = reorder(self.provider, model, available)
-                if len(ordered) == len(available) and {id(e) for e in ordered} == {id(e) for e in available}:
+                # The router may drop rows (manual-only, unpinned) but never adds or duplicates one.
+                kept = {id(e) for e in available}
+                if len({id(e) for e in ordered}) == len(ordered) and all(id(e) in kept for e in ordered):
                     available = ordered
             except Exception:
                 logger.debug("Account router unavailable; retaining static order", exc_info=True)

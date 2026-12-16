@@ -234,8 +234,10 @@ read where the router reads it, so a borrowed pool shows the root's) has `until`
 and names an account in this pool. Read-only; unreadable router state is `null`, never an
 error. Under `smart`, POST `/provider/accounts/primary` also pins the account for the policy's
 `pin_hours` (default 6), even when it is already first, and answers with the new `pin`. Account:
-`{id,label,priority,is_primary,status,retry_after,can_set_primary,read_only_reason,
-usage:{status,fetched_at,stale,refreshing,windows,message}}`.
+`{id,label,priority,is_primary,status,retry_after,can_set_primary,read_only_reason,manual_only,
+usage:{status,fetched_at,stale,refreshing,windows,message}}`. `manual_only` is true for a `smart`
+pool row named in `account_router.manual_only.<provider>` (by label or id): the router never picks
+it on its own, so it serves only while it holds the "Use now" pin. It stays `can_set_primary`.
 Usage window: `{label,used_percent,remaining_percent,reset_at,detail}`.
 Labels are deliberately generic `Account N` (no saved labels/emails/token fragments).
 Only fill-first pools can reorder; dead/fixed-position accounts and borrowed root

@@ -5,7 +5,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from agent.account_router.router import load_policy, ordered_ids
+from agent.account_router.router import load_policy, manual_only_ids, ordered_ids
 from agent.account_router.scorer import rank
 from agent.account_router.snapshot import decode_meters, merge_meters, read_snapshot, snapshot_path
 
@@ -60,15 +60,20 @@ def status(providers):
         state = read_snapshot(snapshot_path(provider))
         meters = decode_meters(state, provider)
         ids = [e.id for e in entries]
+        manual = manual_only_ids(provider, policy, {e.id: e.label for e in entries})
         scopes = ("all", "fable", "opus", "sonnet") if provider == "anthropic" else ("all",)
         pin = state.get("pins", {}).get(provider, {})
         for scope in scopes:
             model = None if scope == "all" else "claude-" + scope + "-router"
+            # Scored over every row so a manual-only account's meter still reads.
             scores = {id: (score, reason) for id, score, reason in rank(provider, model, ids, meters, now, policy)}
-            order = ordered_ids(provider, model, ids, meters, state, now, policy)
+            order = ordered_ids(provider, model, ids, meters, state, now, policy, manual=manual)
+            # Manual-only rows the router skips are listed after the selectable order.
+            order += [id for id in ids if id in manual and id not in order]
             rows = [{"entry_id": id, "score": scores[id][0], "reason": scores[id][1],
                      "meter_age_seconds": max(0, now - meters[id].fetched_at) if id in meters else None,
-                     "pinned": pin.get("entry_id") == id and pin.get("until", 0) > now}
+                     "pinned": pin.get("entry_id") == id and pin.get("until", 0) > now,
+                     "manual_only": id in manual}
                     for id in order]
             decision = state.get("decisions", {}).get(provider, {}).get(scope, {})
             result.append({"provider": provider, "scope": scope, "order": rows,
@@ -91,5 +96,6 @@ def auth_router_command(args):
         for row in rows:
             print(f"{row['provider']}/{row['scope']}:")
             for entry in row["order"]:
+                manual = " manual-only" if entry["manual_only"] else ""
                 print(f"  {entry['entry_id']} score={entry['score']} age={entry['meter_age_seconds']}s "
-                      f"pin={entry['pinned']} ({entry['reason']})")
+                      f"pin={entry['pinned']}{manual} ({entry['reason']})")
