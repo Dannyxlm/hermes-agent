@@ -38,6 +38,7 @@ class _WidgetSigEntry:
     msg_count: int
     max_msg_id: int
     msg_ts_checksum: int
+    session_revs: dict[str, tuple[Any, Any]]
     msg_stats_by_session: dict[str, tuple[Any, Any, Any]]
     signature: tuple[tuple[Any, ...], ...]
 
@@ -248,10 +249,15 @@ class SQLiteMobileReads:
 
             member_ids = [row[0] for row in session_rows]
             member_id_set = set(member_ids)
+            session_revs = {row[0]: (row[14], row[15]) for row in session_rows}
             msg_stats: dict[str, tuple[Any, Any, Any]] | None = None
 
             if cached is not None:
-                new_member_ids = [sid for sid in member_ids if sid not in cached.msg_stats_by_session]
+                stale_member_ids = [
+                    sid for sid in member_ids
+                    if sid not in cached.msg_stats_by_session
+                    or cached.session_revs.get(sid) != session_revs[sid]
+                ]
                 if (
                     msg_count == cached.msg_count
                     and max_msg_id == cached.max_msg_id
@@ -262,8 +268,8 @@ class SQLiteMobileReads:
                         for sid in member_ids
                         if sid in cached.msg_stats_by_session
                     }
-                    if new_member_ids:
-                        msg_stats.update(_fetch_message_stats_for_sessions(holder, new_member_ids))
+                    if stale_member_ids:
+                        msg_stats.update(_fetch_message_stats_for_sessions(holder, stale_member_ids))
                 elif msg_count >= cached.msg_count and max_msg_id >= cached.max_msg_id:
                     delta = holder._read_one(
                         f"SELECT COUNT(*), {_MSG_CHECKSUM_EXPR} FROM messages WHERE id > ?",
@@ -282,9 +288,9 @@ class SQLiteMobileReads:
                         dirty_ids = [
                             row[0] for row in touched if row[0] in member_id_set
                         ]
-                        if new_member_ids:
+                        if stale_member_ids:
                             dirty_set = set(dirty_ids)
-                            dirty_ids.extend(sid for sid in new_member_ids if sid not in dirty_set)
+                            dirty_ids.extend(sid for sid in stale_member_ids if sid not in dirty_set)
                         msg_stats = {
                             sid: cached.msg_stats_by_session[sid]
                             for sid in member_ids
@@ -309,6 +315,7 @@ class SQLiteMobileReads:
                     msg_count=msg_count,
                     max_msg_id=max_msg_id,
                     msg_ts_checksum=msg_ts_checksum,
+                    session_revs=session_revs,
                     msg_stats_by_session=msg_stats,
                     signature=signature,
                 )

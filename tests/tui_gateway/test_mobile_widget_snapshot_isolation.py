@@ -365,18 +365,19 @@ def test_etag_and_swr_isolation_between_two_principals(push_service, mobile_home
     etag_b = resp_b.headers["etag"]
     assert etag_a != etag_b
 
-    # Principal A revalidating with its own ETag -> 304 Not Modified.
-    reval_a = asyncio.run(
-        mobile_widget_http.widget_snapshot_response(
-            _make_request(query="inbox=1", token=token_a, if_none_match=etag_a),
-            service=push_service,
-            read_plane=False,
-            hermes_home=mobile_home,
+    # Principal A revalidating with its own ETag, wildcard *, or multi-ETag list -> 304 Not Modified.
+    for inm in (etag_a, "*", f'"other-etag", {etag_a}'):
+        reval_a = asyncio.run(
+            mobile_widget_http.widget_snapshot_response(
+                _make_request(query="inbox=1", token=token_a, if_none_match=inm),
+                service=push_service,
+                read_plane=False,
+                hermes_home=mobile_home,
+            )
         )
-    )
-    assert reval_a.status_code == 304
-    assert reval_a.headers["etag"] == etag_a
-    assert reval_a.headers["cache-control"] == "no-store"
+        assert reval_a.status_code == 304, inm
+        assert reval_a.headers["etag"] == etag_a
+        assert reval_a.headers["cache-control"] == "no-store"
 
     # Principal B sending Principal A's ETag -> MUST NOT get 304; gets 200 with Principal B's own body & ETag.
     cross_b = asyncio.run(
@@ -435,3 +436,22 @@ def test_incremental_widget_signature_uses_data_version_and_only_scans_dirty_ses
     assert sig4 != sig3
     assert len(fetched_batches) == 2
     assert fetched_batches[1] == ["chat-007"]
+
+    # In-place message update (same COUNT/MAX(id)/timestamp, e.g., compaction or finish_reason flip
+    # with bumped transcript_revision) -> refreshes ONLY that session's reply stats!
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE messages SET finish_reason='tool_calls' WHERE session_id='chat-007' AND timestamp=9999.0"
+        )
+        conn.execute(
+            "UPDATE sessions SET transcript_revision=COALESCE(transcript_revision, 0) + 1 WHERE id='chat-007'"
+        )
+        conn.commit()
+    with open_persistence_reader(path) as db:
+        sig5 = mobile_reads(db).widget_signature()
+    assert sig5 != sig4
+    assert len(fetched_batches) == 3
+    assert fetched_batches[2] == ["chat-007"]
+    row_007_before = next(r for r in sig4 if r[0] == "chat-007")
+    row_007_after = next(r for r in sig5 if r[0] == "chat-007")
+    assert row_007_after[-2] != row_007_before[-2]

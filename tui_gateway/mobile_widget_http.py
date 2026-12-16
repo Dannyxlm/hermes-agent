@@ -134,6 +134,6 @@ async def widget_snapshot_response(request, *, service=None, read_plane=None, he
 
     etag = _snapshot_etag(token, snapshot)
     response_headers = {**headers, "ETag": etag}
-    if etag_matches_if_none_match(request.headers.get("if-none-match", ""), etag):
+    if etag_matches_if_none_match(etag, request.headers.get("if-none-match", "")):
         return Response(status_code=304, headers=response_headers)
     return JSONResponse(snapshot, headers=response_headers)
