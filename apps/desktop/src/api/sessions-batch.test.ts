@@ -40,6 +40,8 @@ it('discovers rows and tombstones since the previous cursor and repairs a journa
   expect((await notice('c1')).fullRefresh).toBe(true)
   const entry = await notice('c2')
   expect(api.mock.calls[0][0]).toMatchObject({ ...owner, path: expect.stringContaining('changed_since=c1') })
+  const query = new URL(api.mock.calls[0][0].path, window.location.origin).searchParams
+  expect(query.get('exclude_sources')?.split(',').sort()).toEqual(['kanban', 'oneshot', 'subagent', 'tool'])
   expect([...entry.sessionIds]).toEqual(['unhinted'])
   expect([...entry.deletedIds]).toEqual(['gone'])
   api.mockResolvedValueOnce({ delta: true, repair: true })

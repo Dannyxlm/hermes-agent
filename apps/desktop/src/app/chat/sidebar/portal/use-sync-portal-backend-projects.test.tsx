@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { STARTUP_REQUEST_TIMEOUT_MS } from '@/api/client'
 import type { AgentSidebarOwner } from '@/store/agent-sidebar-preferences'
-import { notifyProjectsChanged, resetLiveSync } from '@/store/live-sync'
+import { notifyProjectsChanged, notifySessionsChanged, resetLiveSync } from '@/store/live-sync'
 import * as sync from '@/store/portal-projects-sync'
 import { $projects, $projectTreeLoading } from '@/store/projects'
 import { $sessionsLoading } from '@/store/session'
@@ -30,6 +30,21 @@ afterEach(() => {
   resetLiveSync()
   $projectTreeLoading.set(false)
   $sidebarSnapshotRefreshing.set(false)
+})
+
+it('queues the cursor owner before discovery while ordinary chat-only notices stay quiet', async () => {
+  $sessionsLoading.set(false)
+  $projectTreeLoading.set(false)
+  const run = vi.spyOn(sync, 'syncPortalAgentProjects').mockResolvedValue()
+  const all = owners('vps', 2)
+  const view = renderHook(() => useSyncPortalBackendProjects('open', all, new Map(), 'vps', 'owner-0'))
+  await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+  run.mockClear()
+  notifySessionsChanged({ changes: [{ profile: 'owner-0', seq: 1, session_ids: ['chat'] }] }, all[0])
+  notifySessionsChanged({ profile: 'owner-1', cursor: 'c1' }, all[1])
+  await act(async () => { await vi.advanceTimersByTimeAsync(800) })
+  expect(run.mock.calls.map(([owner]) => key(owner))).toEqual(['vps:owner-1'])
+  view.unmount()
 })
 
 it('holds the queued tree while unfocused and drains it on focus', async () => {

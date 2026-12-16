@@ -1,5 +1,5 @@
 import { atom, host, useQuery, useValue } from '@hermes/plugin-sdk'
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import type { CanonicalGroupMessages } from './canonical-group-locales'
 import { disbandCanonicalGroup, discoverCanonicalGroups, listCanonicalRooms } from './canonical-groups'
@@ -249,22 +249,26 @@ export function useGatewayGroupRooms(): GatewayGroupRoom[] {
   const revision = useValue($canonicalGroupListRevision)
   const disbanded = useValue($disbandedGatewayRooms)
 
+  // A shell event tap says nothing about the connected gateway's broadcasts.
+  const [receivesChanges, setReceivesChanges] = useState(false)
   const { data, refetch } = useQuery({
     queryKey: [...ROOMS_KEY, connectionId, profile],
     enabled: Boolean(connectionId && profile) && gateway === 'open',
     queryFn: () => listGatewayGroupRooms({ connectionId: connectionId!, profile }),
-    refetchInterval: typeof host.onEvent === 'function' ? false : 10_000,
+    refetchInterval: receivesChanges ? 60_000 : 10_000,
     retry: false,
     // Always stale, so the socket reopening (boot, reconnect, wake) re-reads at once.
     staleTime: 0
   })
 
   useEffect(() => {
+    setReceivesChanges(false)
     if (!connectionId || !profile || gateway !== 'open' || typeof host.onEvent !== 'function') {
       return
     }
     return host.onEvent('groups.changed', event => {
       if ((!event.connectionId || event.connectionId === connectionId) && (!event.profile || event.profile === profile)) {
+        setReceivesChanges(true)
         void refetch()
       }
     })

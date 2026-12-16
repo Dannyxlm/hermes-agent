@@ -682,7 +682,10 @@ export async function getSessionsBatch(ids: string[], owner: ProfileScope): Prom
 
 export function getSessionChanges(cursor: string, owner: ProfileScope) {
   const scope = sessionScoped(owner)
-  const query = new URLSearchParams({ archived: 'include', changed_since: cursor, order: 'recent' })
+  // The journal cannot answer a delta for a listing that admits untracked sources.
+  const query = new URLSearchParams({
+    archived: 'include', changed_since: cursor, exclude_sources: 'kanban,tool,oneshot,subagent', order: 'recent'
+  })
   if (scope.profile) {
     query.set('profile', scope.profile)
   }

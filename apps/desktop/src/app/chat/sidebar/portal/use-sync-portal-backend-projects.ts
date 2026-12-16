@@ -62,7 +62,8 @@ export function recordSessionsNoticeForPortalSync(
   let added = false
 
   for (const change of notice.changes) {
-    if (!change.fullRefresh && !change.treeChanged) {
+    // Cursor discovery runs asynchronously in the sidebar, after this tick.
+    if (!change.cursor && !change.fullRefresh && !change.treeChanged) {
       continue
     }
 

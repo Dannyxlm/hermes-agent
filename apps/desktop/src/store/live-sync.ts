@@ -5,6 +5,9 @@ import type {
 } from '@hermes/shared'
 import { atom } from 'nanostores'
 
+import type { HermesApiRequest } from '@/global'
+import { BACKGROUND_HEADER, BrowserApiError, type BrowserBootstrap, browserFetch } from '@/lib/browser-transport'
+
 import {
   changeNoticeConnectionMatches,
   changeNoticeOwnerKey,
@@ -177,6 +180,31 @@ export function listingRevisionHeader(connectionId: null | string, path: string)
   // Fetch header values must be byte strings even for non-ASCII profile names.
   return entries.length ? JSON.stringify(Object.fromEntries(entries)).replace(/[^\x20-\x7e]/g,
     char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')) : undefined
+}
+
+/** Local read-plane requests need the HTTP response headers before the
+ * browser bridge merges the gateway payloads and discards those headers. */
+export async function readLocalListing<T>(bootstrap: BrowserBootstrap, request: HermesApiRequest): Promise<T> {
+  const headers = new Headers()
+  const floor = listingRevisionHeader(null, request.path)
+  if (floor) {
+    headers.set('X-Hermes-Min-Revision', floor)
+  }
+  if (request.passive) {
+    headers.set(BACKGROUND_HEADER, '1')
+  }
+
+  const read = () => browserFetch(bootstrap, {
+    ...request, headers, body: undefined, timeoutMs: request.timeoutMs ?? 30_000
+  })
+  const first = await read()
+  const { response, text } = first.response.ok && first.response.headers.get('X-Hermes-Cache-Stale') === '1'
+    ? await read()
+    : first
+  if (!response.ok) {
+    throw new BrowserApiError(response.status, text, response.statusText)
+  }
+  return JSON.parse(text) as T
 }
 
 const sessionsSeqByOwner = new Map<string, SeqWatermark>()

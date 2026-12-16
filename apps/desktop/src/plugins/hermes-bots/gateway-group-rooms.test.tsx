@@ -60,6 +60,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   $canonicalGroupBindings.set({})
   $disbandedGatewayRooms.set(new Set())
   vi.clearAllMocks()
@@ -89,6 +90,27 @@ it('refreshes rooms on an owning groups.changed and ignores other gateways', asy
   await act(async () => { event[1]({ connectionId: 'elsewhere' }) })
   expect(requestProfile).not.toHaveBeenCalled()
   await act(async () => { event[1]({ connectionId: 'local' }) })
+  expect(requestProfile).toHaveBeenCalledOnce()
+})
+
+it('polls until this gateway actually broadcasts groups.changed and rechecks after reconnect', async () => {
+  vi.useFakeTimers()
+  gatewayState().set('open')
+  renderGatewayRooms()
+  const advance = async () => act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+  const [, emit] = onEvent.mock.calls.at(-1) as unknown as [string, (event: { connectionId: string }) => void]
+  await act(async () => { emit({ connectionId: 'elsewhere' }) })
+  requestProfile.mockClear()
+  await advance()
+  expect(requestProfile).toHaveBeenCalledOnce()
+  await act(async () => { emit({ connectionId: 'local' }) })
+  requestProfile.mockClear()
+  await advance()
+  expect(requestProfile).not.toHaveBeenCalled()
+  await act(async () => { gatewayState().set('connecting') })
+  await act(async () => { gatewayState().set('open') })
+  requestProfile.mockClear()
+  await advance()
   expect(requestProfile).toHaveBeenCalledOnce()
 })
 

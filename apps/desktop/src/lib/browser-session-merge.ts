@@ -3,6 +3,7 @@ import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 import type { DesktopRegistryConnection, HermesApiRequest } from '@/global'
 import type { BrowserSavedConnections } from '@/lib/browser-saved-connections'
 import { browserApi, type BrowserBootstrap } from '@/lib/browser-transport'
+import { readLocalListing } from '@/store/live-sync'
 
 import {
   buildSidebarSessionSliceParams,
@@ -426,7 +427,7 @@ async function fetchPagedSessionPrefix(
   }
 }
 
-async function fetchGatewayAggregatePage(
+export async function fetchGatewayAggregatePage(
   bootstrap: BrowserBootstrap,
   request: HermesApiRequest,
   pathname: string,
@@ -439,8 +440,9 @@ async function fetchGatewayAggregatePage(
     pathname === '/api/profiles/sessions' &&
     ((!options.singleGateway && offset > 0) || limit > AGGREGATE_SESSION_PAGE_LIMIT)
 
+  const read = !request.connectionId || request.connectionId === LOCAL_CONNECTION_ID ? readLocalListing : browserApi
   const fetchPage = <T>(path?: string) =>
-    browserApi<T>(bootstrap, {
+    read<T>(bootstrap, {
       ...request,
       ...(options.passive ? { method: 'GET', passive: true, profile: undefined } : {}),
       ...(path ? { path } : {}),
@@ -771,7 +773,7 @@ async function fetchPinnedGatewaySessions<T>(
     await resolveSavedGatewaysBounded(relays, timeoutMs)
   }
 
-  const raw = await fetchGatewaySessions(bootstrapFor(owner), request, parsed.pathname, parsed.searchParams, {
+  const raw = await fetchGatewaySessions(bootstrapFor(owner), { ...request, connectionId: owner }, parsed.pathname, parsed.searchParams, {
     passive: false,
     singleGateway: true
   })
@@ -860,7 +862,7 @@ export async function fetchMergedBrowserSessions<T>(
     try {
       const raw = await fetchGatewaySessions(
         bootstrapFor(connectionId),
-        { method: 'GET', path: request.path },
+        { connectionId, method: 'GET', path: request.path },
         parsed.pathname,
         parsed.searchParams,
         { passive: true, timeoutMs }

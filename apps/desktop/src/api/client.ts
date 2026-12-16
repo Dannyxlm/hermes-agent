@@ -14,13 +14,15 @@ import {
 import { atom, map, type MapStore } from 'nanostores'
 
 import type { HermesApiRequest, HermesConnection } from '@/global'
-import { BACKGROUND_HEADER, BrowserApiError, browserBootstrap, browserFetch } from '@/lib/browser-transport'
+import { fetchGatewayAggregatePage } from '@/lib/browser-session-merge'
+import { browserBootstrap } from '@/lib/browser-transport'
 import { desktopClientIdentity } from '@/lib/client-identity'
 import { isBrowserHostedDesktop } from '@/lib/platform'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
-import { currentListingGeneration, listingRevisionHeader } from '@/store/live-sync'
+import { currentListingGeneration, readLocalListing } from '@/store/live-sync'
 import { deviceDeclaration, registerDeviceDeclarer } from '@/store/user-device'
 
+import type { MobileCapabilitiesResult } from '../../../shared/src/gateway-contract.generated'
 import { isAllProfilesSessionListRequest, tagRegistrySessionResponse } from '../../electron/profile-session-routing'
 
 import {
@@ -891,6 +893,15 @@ export class HermesGateway extends JsonRpcGatewayClient {
     }
   }
 
+  // The cursor contract advertises support via mobile.capabilities. Only a
+  // separate client.capabilities call subscribes a socket, even after client.hello.
+  private async subscribeSessionChanges(generation: number): Promise<void> {
+    const capabilities = await super.request<MobileCapabilitiesResult>('mobile.capabilities', {})
+    if (generation === this.connectionGeneration && capabilities?.features?.includes('session_change_cursor')) {
+      await super.request('client.capabilities', { session_change_cursor: true })
+    }
+  }
+
   constructor({
     dialTarget = () => null,
     ...options
@@ -923,11 +934,21 @@ export class HermesGateway extends JsonRpcGatewayClient {
     })
     // The wire follows the peer's explicit advertisement, read before any subscriber runs; a
     // native dial is canonical by provenance.
-    super.on('gateway.ready', event =>
+    super.on('gateway.ready', event => {
       this.readiness.adoptReady(this.connectionGeneration, () => {
         this.canonical = event.payload?.session_authority === true
       })
-    )
+      if (event.payload?.change_events) {
+        // Older gateways keep sending ordinary notices if either call is unavailable.
+        void this.subscribeSessionChanges(this.connectionGeneration).catch(() => undefined)
+      }
+    })
+    super.on('sessions.changed', ({ payload }) => {
+      // The secondary-gateway router recognizes scoped frames by profiles or changes.
+      if (payload?.cursor && payload.profile && !payload.profiles?.length) {
+        payload.profiles = [payload.profile]
+      }
+    })
     super.onState(state => {
       const close = state === 'closed' ? this.lastSocketClose : null
       const detail =
@@ -1084,49 +1105,25 @@ function backgroundUnlessUser(request: HermesApiRequest): HermesApiRequest {
   return { ...request, passive: true }
 }
 
-// The JSON bridge does not expose response headers. Read the local HTTP
-// listing through the same authenticated browser transport. Keep native,
-// Cloud routing and multi-gateway aggregation on their owning bridges.
+// The registry bridge owns fan-out, pop-out pinning and per-gateway fallbacks,
+// including a local-only Webapp while its saved connections are loading.
 function readListing<T>(request: HermesApiRequest): Promise<T> | undefined {
-  if (!isBrowserHostedDesktop() || (request.connectionId && request.connectionId !== 'local')) {
+  if (!isBrowserHostedDesktop() || (request.connectionId && request.connectionId !== 'local') ||
+      (window.hermesDesktop.connections && isAllProfilesSessionListRequest(request.method, request.path))) {
     return
   }
   const bootstrap = browserBootstrap()
   if (!bootstrap) {
     return
   }
-  if (window.hermesDesktop.connections && isAllProfilesSessionListRequest(request.method, request.path)) {
-    const registry = $connectionsRegistry.get()
-    if (!registry || registry.connections.some(connection => connection.id !== 'local')) {
-      return
-    }
-  }
-  const headers = new Headers()
-  const floor = listingRevisionHeader(request.connectionId ?? null, request.path)
-  if (floor) {
-    headers.set('X-Hermes-Min-Revision', floor)
-  }
-  if (request.passive) {
-    headers.set(BACKGROUND_HEADER, '1')
-  }
+  const [pathname, search] = request.path.split('?')
+  const result = pathname === '/api/profiles/sessions/sidebar'
+    ? fetchGatewayAggregatePage(bootstrap, request, pathname, new URLSearchParams(search), {
+        passive: false, singleGateway: true
+      })
+    : readLocalListing(bootstrap, request)
 
-  const read = () => browserFetch(bootstrap, {
-    ...request, headers, body: undefined, timeoutMs: request.timeoutMs ?? 30_000
-  })
-  return read().then(async first => {
-    const { response, text } = first.response.ok && first.response.headers.get('X-Hermes-Cache-Stale') === '1'
-      ? await read()
-      : first
-    if (response.status === 404 && window.hermesDesktop.connections &&
-        isAllProfilesSessionListRequest(request.method, request.path)) {
-      // The gateway merger also implements the legacy per-slice fallback.
-      return window.hermesDesktop.api<T>(request)
-    }
-    if (!response.ok) {
-      throw new BrowserApiError(response.status, text, response.statusText)
-    }
-    return tagRegistrySessionResponse(request.path, JSON.parse(text), 'local') as T
-  })
+  return result.then(payload => tagRegistrySessionResponse(request.path, payload, 'local') as T)
 }
 
 const profileListPaths = new Set([

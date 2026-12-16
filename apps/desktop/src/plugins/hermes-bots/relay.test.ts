@@ -216,13 +216,37 @@ it('reuses quiet topology, handles 0→1→2→1 and replacement, releases pins 
     profile.set('research')
     await vi.advanceTimersByTimeAsync(0)
     expect(inventory).toHaveBeenCalledTimes(7)
-    expect(clears()).toEqual(['a', 'a', 'c'])
+    expect(clears()).toEqual(['a', 'a', 'c', 'c', 'c'])
   } finally {
     stopBotRelay()
     delete hostMock.state
     window.hermesDesktop = original
   }
   expect(unsubscribe).toHaveBeenCalledOnce()
+})
+
+it('clears a newly served profile on the same sole gateway and retries only failed clears', async () => {
+  const routes = [route('a')]
+  hostMock.profileRoutes = vi.fn(async () => [...routes])
+  let fail = true
+  const calls = respondWith(call => {
+    if (call.method === 'bot_relay.roster.sync' && call.route.profile === 'ops' && fail) {
+      fail = false
+      throw new Error('not connected')
+    }
+    return {}
+  })
+  const { startBotRelay, stopBotRelay } = await loadRelay()
+  try {
+    startBotRelay()
+    await vi.advanceTimersByTimeAsync(0)
+    routes.push(route('a', { profile: 'ops' }))
+    await vi.advanceTimersByTimeAsync(180_000)
+    expect(calls.filter(call => call.method === 'bot_relay.roster.sync').map(call => call.route.profile))
+      .toEqual(['default', 'ops', 'ops'])
+  } finally {
+    stopBotRelay()
+  }
 })
 
 describe('push-notified drain (#93091)', () => {

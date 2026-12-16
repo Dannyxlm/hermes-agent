@@ -57,8 +57,8 @@ interface RelayLifecycle {
   rosterBusy: boolean
   /** Invalidates pending roster reads when the relay stops or restarts. */
   rosterGeneration: number
-  /** Id of the sole connection whose roster clear went out; null once the peer set relays again. */
-  rosterClearedFor: null | string
+  /** Each served profile has its own roster, even on a single gateway. */
+  rosterClearedFor: Set<string>
   rosterTimer: null | ReturnType<typeof setInterval>
 }
 
@@ -71,7 +71,7 @@ const relay: RelayLifecycle = {
   pushUnsub: null,
   rosterBusy: false,
   rosterGeneration: 0,
-  rosterClearedFor: null,
+  rosterClearedFor: new Set(),
   rosterTimer: null
 }
 
@@ -302,6 +302,7 @@ function relayConnections() {
 }
 
 function invalidateTopology() {
+  relay.rosterClearedFor.clear()
   topologyGeneration++
   topology = undefined
   labelsForTopology = undefined
@@ -321,12 +322,7 @@ function observeTopology() {
     void drainRelayOutboxes()
   }
   const stops = [
-    registry.onChanged(change => {
-      if (change.connectionId === relay.rosterClearedFor) {
-        relay.rosterClearedFor = null
-      }
-      refresh()
-    }),
+    registry.onChanged(refresh),
     host.state.gateway.listen(state => {
       if (state === 'open') {
         refresh()
@@ -474,42 +470,32 @@ async function syncRelayRosters() {
       syncRelayRetention(peerCount(connections) >= 2 ? connections : [])
     }
     if (peerCount(connections) < 2) {
-      // Nothing to relay — but the gateways that remain still hold the last
-      // pushed roster, so a departed machine's agents would stay in every
-      // bot's prompt (and as message_agent targets) until a second connection
-      // reappears. Push the now-empty roster once per sole connection so it
-      // forgets it — a replacement sole connection has never been told. An
-      // empty route list (registry not loaded yet) must not spend the clear.
-      if (peerCount(connections) === 1 && connections[0].id !== relay.rosterClearedFor) {
-        const cleared = await Promise.all(
-          connections.map(async connection => {
-            if (!isCurrent()) {
-              return false
-            }
-
-            try {
-              await host.requestProfile(connection.route, 'bot_relay.roster.sync', { agents: [] })
-
-              return true
-            } catch {
-              // An older backend without the relay RPCs, but also a socket that is not up yet —
-              // requestProfile throws for both. Either way this gateway still holds the departed
-              // machine's agents, so the clear is NOT spent and the next tick tries again.
-              return false
-            }
-          })
-        )
-
-        // Spend it only once every gateway has actually forgotten.
-        if (isCurrent() && cleared.every(Boolean)) {
-          relay.rosterClearedFor = connections[0].id
+      // Shells without topology notifications rediscover routes every tick.
+      // A removed profile must earn a fresh clear if it returns.
+      const routes = new Map(connections.map(({ route }) => [JSON.stringify(route), route]))
+      for (const key of relay.rosterClearedFor) {
+        if (!routes.has(key)) {
+          relay.rosterClearedFor.delete(key)
         }
       }
+      await Promise.all([...routes].map(async ([key, route]) => {
+        if (relay.rosterClearedFor.has(key) || !isCurrent()) {
+          return
+        }
+        try {
+          await host.requestProfile(route, 'bot_relay.roster.sync', { agents: [] })
+          if (isCurrent()) {
+            relay.rosterClearedFor.add(key)
+          }
+        } catch {
+          // A socket still coming up retries this profile alone next tick.
+        }
+      }))
 
       return
     }
 
-    relay.rosterClearedFor = null
+    relay.rosterClearedFor.clear()
     const agentsByConnection = new Map<string, RelayAgentRow[]>()
     // One profiles.list per connection: its routes share a socket and answer one profile set.
     const firstRoutes = connections.filter((connection, index) => connections.findIndex(other => other.id === connection.id) === index)
@@ -883,7 +869,7 @@ function isRelayedBrowserSecondaryWindow(): boolean {
 
 export function startBotRelay() {
   relay.disposed = false
-  relay.rosterClearedFor = null
+  relay.rosterClearedFor.clear()
 
   // A relayed Webapp session pop-out tab connects only to its pinned gateway
   // through the hub's /api/relay/<id> proxy and must not start the hub-wide
