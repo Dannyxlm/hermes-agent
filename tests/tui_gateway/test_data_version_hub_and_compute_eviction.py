@@ -465,3 +465,38 @@ def test_same_key_in_two_profiles_routes_only_to_matching_home(tmp_path, monkeyp
     assert not server._notif_route_snapshot(owners, [event], registry)
     assert delivered == [("second", (tmp_path / "second").resolve(), [event])]
     assert not notification_park.parked()
+
+
+def test_notification_worker_survives_transient_poll_exception_without_clearing_owners(monkeypatch):
+    stop = threading.Event()
+    owners = {stop: ("tab", {"session_key": "k1"})}
+    calls = []
+
+    def flaky_poll(regs):
+        calls.append(len(regs))
+        if len(calls) == 1:
+            raise RuntimeError("transient poll boom")
+        stop.set()
+
+    monkeypatch.setattr(server, "_poll_notifications", flaky_poll)
+    monkeypatch.setattr(server, "_NOTIF_REFUSAL_BACKOFF_S", 0.0)
+    monkeypatch.setattr(server, "_notif_log_failure", lambda *a: None)
+    server._run_notification_worker(owners, None)
+    assert calls == [1, 1]
+    assert owners == {}
+
+
+def test_poll_display_changes_catches_config_backend_unavailable(monkeypatch):
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    monkeypatch.setattr(server, "_lease_watcher_started", threading.Event())
+    server._lease_watcher_started.set()
+    called = []
+
+    def boom():
+        called.append("lease")
+        raise ConfigBackendUnavailable("config offline")
+
+    monkeypatch.setattr(server, "_poll_lease_files", boom)
+    server._poll_display_changes()
+    assert called == ["lease"]

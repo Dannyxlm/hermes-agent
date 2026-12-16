@@ -1663,11 +1663,12 @@ def _ensure_lease_watcher() -> None:
 
 def _poll_display_changes() -> None:
     if _lease_watcher_started.is_set():
+        from hermes_cli.config_backend import ConfigBackendUnavailable
         try:
             _poll_lease_files()
             _poll_idle_screens()
             _poll_runtime_files()
-        except Exception:  # health: allow BLE001 -- a display failure must not silence session changes
+        except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a display failure must not silence session changes
             logger.debug("lease watcher poll failed", exc_info=True)
 
 

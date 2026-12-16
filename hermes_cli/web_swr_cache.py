@@ -263,6 +263,8 @@ def verify_request_scope(
         principal = str(getattr(tp, "principal", "") or "")
         scopes = ",".join(sorted(str(s) for s in (getattr(tp, "scopes", ()) or ())))
         cred = _credential_digest(request)
+        if (tp is None or (not provider and not principal)) and not cred:
+            raise HTTPException(status_code=401, detail="Unauthorized")
         parts = f"token:{provider}:{principal}:{scopes}:{cred}"
         return VerifiedRequestScope(
             principal_id=f"token:{_digest(parts)}",

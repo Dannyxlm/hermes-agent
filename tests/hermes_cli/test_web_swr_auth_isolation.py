@@ -854,7 +854,10 @@ def test_verify_request_scope_token_auth_and_read_plane_loopback_avoids_web_serv
     @tok_app.middleware("http")
     async def _tok_mw(request: Request, call_next):
         tok = request.headers.get("x-test-tok")
-        if tok:
+        if tok == "empty-unprincipled":
+            request.state.token_authenticated = True
+            request.state.token_principal = None
+        elif tok:
             request.state.token_authenticated = True
             request.state.token_principal = TokenPrincipal(
                 principal=tok, provider="svc-token", scopes=("read",),
@@ -868,12 +871,33 @@ def test_verify_request_scope_token_auth_and_read_plane_loopback_avoids_web_serv
 
     with TestClient(tok_app) as client:
         assert client.get("/probe").status_code == 401
+        # token_authenticated=True with token_principal=None and empty credential digest MUST fail closed (401)
+        assert client.get("/probe", headers={"x-test-tok": "empty-unprincipled"}).status_code == 401
         r1 = client.get("/probe", headers={"x-test-tok": "svc-a", "Authorization": "Bearer secret-a"})
         r2 = client.get("/probe", headers={"x-test-tok": "svc-b", "Authorization": "Bearer secret-b"})
         assert r1.status_code == 200 and r2.status_code == 200
         assert r1.json()["auth_variant"] == "verified"
         assert r1.json()["principal_id"].startswith("token:")
         assert r1.json()["principal_id"] != r2.json()["principal_id"]
+
+    # 1b. Non-gated :9120 loopback path resolves app_state cleanly via web_server._has_valid_session_token
+    monkeypatch.delenv("HERMES_READ_PLANE_ONLY", raising=False)
+    gw_app = FastAPI()
+    gw_app.state.auth_required = False
+
+    @gw_app.get("/gw-probe")
+    def _gw_probe(request: Request):
+        sc = swr.verify_request_scope(request)
+        return {"principal_id": sc.principal_id, "auth_variant": sc.auth_variant}
+
+    import hermes_cli.web_server as _ws
+    monkeypatch.setattr(_ws, "_has_valid_session_token", lambda req: req.headers.get("x-hermes-session-token") == "gw-ok")
+    with TestClient(gw_app) as client:
+        assert client.get("/gw-probe").status_code == 401
+        r_gw = client.get("/gw-probe", headers={"X-Hermes-Session-Token": "gw-ok"})
+        assert r_gw.status_code == 200
+        assert r_gw.json()["principal_id"].startswith("loopback:")
+        assert r_gw.json()["auth_variant"] == "verified"
 
     # 2. Read-plane loopback verify_request_scope must NOT touch hermes_cli.web_server
     root = tmp_path / ".hermes"

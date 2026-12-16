@@ -1139,7 +1139,7 @@ def _poll_notifications(registrations):
                 # New tabs can register during the blocking queue wait.
                 with _notif_lock:
                     owners = registrations.copy()
-                if _notif_route_snapshot(owners, ready, process_registry):
+                if _notif_route_snapshot(owners, ready, process_registry) and owners:
                     next(iter(owners)).wait(_NOTIF_REFUSAL_BACKOFF_S)
         finally:
             release(ready)
@@ -1227,7 +1227,17 @@ def _run_notification_worker(owners, previous):
     if previous is not None:
         previous.join()
     try:
-        _poll_notifications(owners)
+        while True:
+            try:
+                _poll_notifications(owners)
+                break
+            except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- one transient error must never kill the shared notification worker for all sessions
+                _notif_log_failure("notification worker loop failed", exc)
+                with _notif_lock:
+                    if not any(not stop.is_set() and not pair[1].get("_finalized")
+                               for stop, pair in owners.items()):
+                        break
+                time.sleep(_NOTIF_REFUSAL_BACKOFF_S)
     finally:
         with _notif_lock:
             owners.clear()
