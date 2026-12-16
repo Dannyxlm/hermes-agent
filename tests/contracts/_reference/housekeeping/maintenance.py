@@ -351,6 +351,20 @@ class InMemoryMaintenance:
         with authority_state(self._backend, self._scope).transaction() as staged:
             return prune(staged, now)
 
+    def prune_expired_state_meta_batch(
+        self,
+        *,
+        now: float,
+        cursor=None,
+        batch_size: int = 200,
+        max_wall_ms: float = 150.0,
+        max_bytes: int = 8 * 1024 * 1024,
+    ):
+        from .expiry import prune_batch
+
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            return prune_batch(staged, now, cursor=cursor, batch_size=batch_size)
+
     def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *, criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False, media_root: str) -> PruneResult:
         if criteria.include_open:
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")

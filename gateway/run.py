@@ -4013,12 +4013,9 @@ def _run_planned_stop_watcher(
 
 
 def _housekeeping_chore(label: str, fn, *args, **kwargs) -> None:
-    """Run one housekeeping chore; failures log at debug (a persistent failure such as a broken
-    import after a partial update would otherwise warn every tick forever) and never stop the loop."""
-    try:
-        fn(*args, **kwargs)
-    except Exception as exc:
-        logger.debug("%s error: %s", label, exc)
+    """Run one housekeeping chore; failures log at debug and never stop the loop."""
+    from gateway.run_housekeeping_disk import run_housekeeping_chore_with_telemetry
+    run_housekeeping_chore_with_telemetry(logger, label, fn, args, kwargs)
 
 
 def _housekeeping_channel_directory(adapters, loop) -> None:
