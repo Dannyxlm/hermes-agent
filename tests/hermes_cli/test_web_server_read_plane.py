@@ -163,10 +163,10 @@ def test_read_plane_health_allowlist_method_and_host_gates(tmp_path, monkeypatch
         # 5. Default-deny: non-allowlisted routes + OpenAPI docs return 503 (nginx failover contract)
         for blocked_path in (
             "/api/status",
-            "/api/config",
+            "/api/desktop-plugins/root",
             "/api/files/read",
             "/api/sessions",
-            "/api/cron/jobs",
+            "/api/sessions/search",
             "/api/cron/jobs/job-rp-1",
             "/api/cron/jobs/job-rp-1/runs",
             "/api/cron/delivery-targets",
@@ -240,8 +240,9 @@ def test_read_plane_zero_write_on_chmod_0444_db_and_0555_dir(tmp_path, monkeypat
             assert r_msgs.status_code == 200, r_msgs.text
             assert len(r_msgs.json()["messages"]) == 2
 
-            # P0-1: cron read routes are NOT mounted on :9121 (return 503 so nginx fails over to :9120).
-            for cron_path in ("/api/cron/jobs", "/api/cron/jobs/job-rp-1", "/api/cron/jobs/job-rp-1/runs"):
+            # Only the list is served. Detail and runs still require the gateway.
+            assert client.get("/api/cron/jobs", headers=headers).status_code == 200
+            for cron_path in ("/api/cron/jobs/job-rp-1", "/api/cron/jobs/job-rp-1/runs"):
                 assert client.get(cron_path, headers=headers).status_code == 503
 
             r_skills = client.get("/api/skills", headers=headers)
@@ -295,7 +296,7 @@ def test_read_plane_refuses_writable_session_db_and_drift_reconcile(tmp_path, mo
     assert admin_called == []
 
 
-def test_read_plane_refuses_delta_cursor_queries_on_messages(tmp_path, monkeypatch):
+def test_read_plane_round_trips_durable_cursor_on_messages(tmp_path, monkeypatch):
     root = _seed_profile_env(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
     monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "rp-delta-token")
@@ -304,15 +305,18 @@ def test_read_plane_refuses_delta_cursor_queries_on_messages(tmp_path, monkeypat
     headers = {"Host": "127.0.0.1", "X-Hermes-Session-Token": "rp-delta-token"}
 
     with TestClient(app) as client:
-        for query in ("after_row_id=1", "have_cursor=abc", "return_cursor=true"):
-            resp = client.get(f"/api/sessions/sess-rp-1/messages?{query}", headers=headers)
-            assert resp.status_code == 503, f"expected 503 for {query}, got {resp.status_code}"
-            assert "primary gateway" in resp.json()["detail"].lower()
-
-        # Standard non-delta query succeeds
-        ok = client.get("/api/sessions/sess-rp-1/messages?limit=10", headers=headers)
-        assert ok.status_code == 200
-        assert len(ok.json()["messages"]) == 2
+        path = "/api/sessions/sess-rp-1/messages?display_only=true"
+        baseline = client.get(path + "&return_cursor=true", headers=headers).json()
+        assert len(baseline["messages"]) == 2
+        tip, cursor = baseline["tip_row_id"], baseline["history_cursor"]
+        delta = client.get(f"{path}&after_row_id={tip}&have_cursor={cursor}", headers=headers).json()
+        assert delta["delta_status"] == "append"
+        assert delta["messages"] == []
+        assert delta["history_cursor"] == cursor
+        reset = client.get(f"{path}&after_row_id={tip}&have_cursor={'0' * 64}", headers=headers).json()
+        assert reset["delta_status"] == "reset"
+        assert reset["messages"] == baseline["messages"]
+        assert client.get(path, headers={**headers, "X-Hermes-Gateway-Ticket": "test"}).status_code == 503
 
 
 def test_read_plane_cross_process_sessions_list_revision_busts_cache(tmp_path, monkeypatch):
@@ -510,6 +514,10 @@ def test_read_plane_maps_closed_wal_readonly_db_to_503_for_failover(tmp_path, mo
                 "/api/profiles/sessions/sidebar",
                 "/api/profiles/projects/tree",
                 "/api/sessions/sess-rp-1/messages",
+                "/api/sessions/sess-rp-1/messages?display_only=true&return_cursor=true",
+                "/api/sessions/sess-rp-1/timeline",
+                "/api/sessions/sess-rp-1",
+                "/api/sessions/batch?ids=sess-rp-1",
             ):
                 resp = client.get(endpoint, headers=headers)
                 assert resp.status_code == 503, f"expected 503 for closed WAL on {endpoint}, got {resp.status_code}: {resp.text}"
@@ -628,3 +636,178 @@ def test_read_plane_session_messages_validates_tool_preview_chars(tmp_path, monk
             headers=headers,
         )
         assert invalid.status_code == 422
+
+
+def _isolated_reads(root, paths, *, reader):
+    """Cold processes must agree without sharing session, config, auth or SWR caches."""
+    import subprocess
+    import sys
+
+    child = """
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from starlette.testclient import TestClient
+
+home = Path(os.environ["HERMES_HOME"])
+if os.environ["HERMES_READ_PLANE_ONLY"] == "1":
+    from hermes_cli.web_server_read_plane import create_read_plane_app
+    app = create_read_plane_app(webapp_home=home)
+else:
+    from hermes_cli.web_server import app
+    from tui_gateway import server
+    from tui_gateway.mobile_push_store import PushStore
+    service = SimpleNamespace(store=PushStore(home / "mobile-push/outbox.sqlite3", time.time))
+    server._mobile_push_service = lambda: service
+    app.state.ui_surface = "webapp"
+    app.state.webapp_home = home
+    app.state.auth_required = False
+    app.state.provisioned_session_token = os.environ["HERMES_DASHBOARD_SESSION_TOKEN"]
+
+client = TestClient(app, base_url="http://127.0.0.1")
+results = {}
+for path in json.load(sys.stdin):
+    widget = path.startswith("/api/mobile/widgets/")
+    headers = ({"Authorization": "Bearer " + "aa" * 32} if widget else
+               {"X-Hermes-Session-Token": os.environ["HERMES_DASHBOARD_SESSION_TOKEN"]})
+    response = client.get(path, headers=headers)
+    body = response.json()
+    if widget:
+        body.pop("generated_at", None)
+    if path.startswith("/api/sessions/cron_"):
+        assert body["scheduler_owned"] is True
+    if path.startswith("/api/sessions/batch?ids=cron_"):
+        assert body["sessions"][0]["scheduler_owned"] is True
+    if path == "/api/cron/jobs":
+        assert body[0]["live_execution"]["id"] == "run"
+    digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    results[path] = [response.status_code, digest]
+os.write(1, json.dumps(results).encode())
+"""
+    env = dict(os.environ, HOME=str(root.parent / "machine"), HERMES_HOME=str(root),
+               HERMES_READ_PLANE_ONLY=str(int(reader)), HERMES_DASHBOARD_SESSION_TOKEN="isolated-test",
+               HERMES_DASHBOARD_NO_BACKGROUND_SERVICES="1")
+    run = subprocess.run([sys.executable, "-c", child], env=env, input=json.dumps(paths),
+                         capture_output=True, text=True, timeout=45, check=False)
+    assert run.returncode == 0, run.stderr[-1800:]
+    return json.loads(run.stdout.splitlines()[-1])
+
+
+def _locked_reads(root, paths):
+    from contextlib import ExitStack
+
+    def inventory():
+        return {p: (p.stat().st_mode, p.stat().st_size, p.stat().st_mtime_ns)
+                for p in (root, *root.rglob("*"))}
+
+    with ExitStack() as cleanup:
+        for path in inventory():
+            cleanup.callback(path.chmod, stat.S_IMODE(path.stat().st_mode))
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        before = inventory()
+        result = _isolated_reads(root, paths, reader=True)
+        assert inventory() == before
+        return result
+
+
+def test_isolated_read_plane_matches_gateway_under_readonly_home(tmp_path, monkeypatch):
+    import time
+    import uuid
+    from contextlib import closing
+
+    from cron import executions
+    from hermes_cli import gateway_connections, ui_preferences
+    from tests.persistence_sqlite.core._fork_store import SessionDB
+    from tui_gateway.inbox_summaries import publish_widget_attention_sidecar
+    from tui_gateway.mobile_push_payloads import Scope
+    from tui_gateway.mobile_push_store import PushStore
+
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    (root / "config.yaml").write_text("webapp:\n  enabled: true\n  host: 127.0.0.1\n  port: 9120\n")
+    ui_preferences.store_path().write_text(json.dumps({"revision": 3, "values": {"theme": "light"}}))
+    gateway_connections.store_path().write_text(json.dumps({"version": 1, "revision": 2, "connections": []}))
+    named = root / "profiles" / "ops"
+    named.mkdir(parents=True)
+    (named / "config.yaml").write_text("agent:\n  max_turns: 12\n")
+    cron_session = "cron_job-rp-1_20261201_000000"
+    with SessionDB(db_path=root / "state.db") as db:
+        db.create_session(cron_session, source="cron")
+    plugins = root / "desktop-plugins"
+    plugin = plugins / "demo" / "plugin.js"
+    plugin.parent.mkdir(parents=True)
+    plugin.write_text("export default {}")
+    local = tmp_path / "local.txt"
+    local.write_text("data")
+    for db in ("state.db", "projects.db"):
+        with closing(sqlite3.connect(root / db)) as conn:
+            conn.execute("PRAGMA journal_mode=DELETE")
+
+    widget = "/api/mobile/widgets/snapshot"
+    paths = [
+        widget, "/api/profiles", "/api/gateway-connections", "/api/ui-preferences", "/api/config",
+        "/api/config?include_defaults=false", "/api/config?profile=ops", "/api/sessions/sess-rp-1/timeline",
+        f"/api/sessions/{cron_session}", f"/api/sessions/batch?ids={cron_session},sess-rp-1",
+        "/api/sessions/batch?ids=sess-rp-1,missing", "/api/sessions/sess-rp-1",
+        "/api/sessions/sess-rp-1/messages?return_cursor=true&display_only=true",
+        f"/api/fs/stat?path={local}", f"/api/fs/stat?path={local}&session_id=sess-rp-1",
+        f"/api/desktop-plugins/list?path={plugins}",
+        f"/api/desktop-plugins/read?path={plugin}", "/api/cron/jobs",
+    ]
+    with closing(PushStore(root / "mobile-push/outbox.sqlite3", time.time)) as store, \
+            closing(sqlite3.connect(root / "cron/executions.db")) as ledger:
+        ledger.execute("PRAGMA journal_mode=WAL")
+        executions._initialize_schema(ledger)
+        ledger.execute(
+            "INSERT INTO executions(id,job_id,source,process_id,pid,status,claimed_at,process_started_at) "
+            "VALUES ('run','job-rp-1','test','scheduler',?,'running','2026-12-01T00:00:00+00:00',?)",
+            (os.getpid(), executions._process_start_time(os.getpid()) or 1),
+        )
+        ledger.commit()
+        scope = Scope("native_session", "default", "sess-rp-1")
+        store.register("owner", scope, installation_id=str(uuid.uuid4()), connection_id=str(uuid.uuid4()),
+                       token="ab" * 32, environment="sandbox", kind="widget", read_token="aa" * 32)
+        store.start_run(scope, run_id="read-plane-test")
+        expected = _isolated_reads(root, paths, reader=False)
+        assert all(status == 200 for status, _ in expected.values()), expected
+        publish_widget_attention_sidecar(root)
+        actual = _locked_reads(root, paths)
+        for path in paths:
+            assert actual[path] == expected[path], path
+        publish_widget_attention_sidecar(root, now=1)
+        assert _locked_reads(root, [widget])[widget][0] == 503
+
+
+def test_read_plane_delegates_ssh_and_uncertain_cron_ownership(tmp_path, monkeypatch):
+    from contextlib import closing
+    from cron import executions
+
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    (root / "config.yaml").write_text("terminal:\n  backend: ssh\n")
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "test-fallback")
+    monkeypatch.setattr("hermes_cli.ssh_workspace_fs.get_ssh_workspace_fs",
+                        lambda *_: pytest.fail("read plane must not dial SSH"))
+    db = root / "cron/executions.db"
+    headers = {"Host": "127.0.0.1", "X-Hermes-Session-Token": "test-fallback"}
+    with TestClient(create_read_plane_app(webapp_home=root), headers=headers) as client:
+        assert client.get("/api/fs/stat?path=demo").status_code == 503
+        client.app.state.ui_surface = "webapp"
+        for operation in ("list", "read"):
+            assert client.get(f"/api/desktop-plugins/{operation}?path=demo").status_code == 503
+        assert not (root / "desktop-plugins").exists()
+        paths = ("/api/cron/jobs", "/api/sessions/sess-rp-1", "/api/sessions/batch?ids=sess-rp-1")
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            executions._initialize_schema(conn)
+            conn.execute("INSERT INTO executions(id,job_id,source,process_id,pid,status,claimed_at) "
+                         "VALUES ('attempt','job-rp-1','test','writer',1,'running','2026-12-01')")
+            conn.commit()
+            for path in paths:
+                assert client.get(path).status_code == 503
+        for path in paths:
+            assert client.get(path).status_code == 503
+        assert not Path(f"{db}-shm").exists()
