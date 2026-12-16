@@ -68,6 +68,34 @@ _SELECT_LEASE = "SELECT * FROM hosted_room_driver_leases WHERE room_id=?"
 _SELECT_TASK = "SELECT * FROM hosted_room_driver_tasks WHERE room_id=? AND task_id=?"
 _TASK_INDEX_SQL = """CREATE INDEX {if_not_exists}idx_hosted_room_driver_tasks_status
            ON hosted_room_driver_tasks(room_id, status, source_event_seq, created_at, task_id)"""
+_TERMINAL_TASK_INDEX_SQL = """CREATE INDEX {if_not_exists}idx_hosted_room_driver_tasks_terminal
+           ON hosted_room_driver_tasks(room_id, terminal_at DESC, task_id ASC)
+           WHERE status IN ('settled', 'failed', 'cancelled')"""
+_REQUIRED_INDEXES = frozenset({
+    "idx_hosted_room_driver_tasks_status",
+    "idx_hosted_room_driver_tasks_terminal",
+})
+_PRUNE_RANKED_SUBQUERY = """(
+        SELECT t.task_id,
+               t.terminal_at,
+               ROW_NUMBER() OVER (ORDER BY t.terminal_at DESC, t.task_id ASC) AS rn
+        FROM hosted_room_driver_tasks t
+        WHERE t.room_id=? AND t.status IN ('settled', 'failed', 'cancelled')
+          AND EXISTS (SELECT 1 FROM hosted_room_policy_publications p
+                      WHERE p.room_id=t.room_id AND p.task_id=t.task_id
+                        AND p.kind IN ('turn.settled', 'turn.failed', 'turn.cancelled'))
+    )"""
+_PRUNE_CHECK_SQL = (
+    f"SELECT 1 FROM {_PRUNE_RANKED_SUBQUERY} "
+    "WHERE rn > ? OR (terminal_at IS NOT NULL AND terminal_at <= ?) LIMIT 1"
+)
+_PRUNE_WRITE_BATCH = min(MAX_TASK_PRUNE_BATCH, 200)
+_PRUNE_DELETE_SQL = (
+    "DELETE FROM hosted_room_driver_tasks WHERE room_id=? AND task_id IN ("
+    f"SELECT task_id FROM {_PRUNE_RANKED_SUBQUERY} "
+    "WHERE rn > ? OR (terminal_at IS NOT NULL AND terminal_at <= ?) "
+    "ORDER BY rn ASC LIMIT ?)"
+)
 
 # --- Fenced task UPDATE statements (one per state-machine transition) ---------
 # Every transition is "UPDATE ... SET <set> WHERE room_id=? AND task_id=? AND <fence>"; the fence names the
@@ -150,7 +178,7 @@ def _create_task_table(conn: sqlite3.Connection, table: str = "hosted_room_drive
             FOREIGN KEY (room_id) REFERENCES hosted_rooms(room_id))""")
 
 
-# Creates the lease and task tables, validates them, then adds the status index.
+# Creates the lease and task tables, validates them, then adds the driver task indexes.
 def _initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute("""CREATE TABLE IF NOT EXISTS hosted_room_driver_leases (
             room_id TEXT PRIMARY KEY, gateway_id TEXT NOT NULL,
@@ -161,6 +189,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     _create_task_table(conn)
     _validate_schema(conn)
     conn.execute(_TASK_INDEX_SQL.format(if_not_exists="IF NOT EXISTS "))
+    conn.execute(_TERMINAL_TASK_INDEX_SQL.format(if_not_exists="IF NOT EXISTS "))
 
 
 # Refuses driver tables whose columns or ``hosted_rooms`` foreign keys differ from this schema.
@@ -177,20 +206,33 @@ def _validate_schema(conn: sqlite3.Connection) -> None:
             raise DriverStateError(f"{table} is missing its hosted_rooms foreign key")
 
 
-# True when both driver tables and the status index exist.
-def _schema_objects_exist(conn: sqlite3.Connection) -> bool:
+def _has_driver_tables(conn: sqlite3.Connection) -> bool:
     rows = conn.execute("""SELECT name FROM sqlite_master WHERE type='table'
            AND name IN ('hosted_room_driver_leases', 'hosted_room_driver_tasks')""").fetchall()
-    if {row[0] for row in rows} != {"hosted_room_driver_leases", "hosted_room_driver_tasks"}:
+    return {row[0] for row in rows} == {"hosted_room_driver_leases", "hosted_room_driver_tasks"}
+
+
+def _has_current_status_check(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='hosted_room_driver_tasks'").fetchone()
+    sql = str(row[0] or "").lower() if row else ""
+    return "'stopping'" in sql and "'deferred'" in sql
+
+
+# True when both driver tables and both task indexes exist.
+def _schema_objects_exist(conn: sqlite3.Connection) -> bool:
+    if not _has_driver_tables(conn):
         return False
-    index = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_hosted_room_driver_tasks_status'").fetchone()
-    return index is not None
+    indexes = conn.execute(
+        """SELECT name FROM sqlite_master WHERE type='index'
+           AND name IN ('idx_hosted_room_driver_tasks_status', 'idx_hosted_room_driver_tasks_terminal')""").fetchall()
+    return {row[0] for row in indexes} == _REQUIRED_INDEXES
 
 
 def _migrate_task_status_constraint(conn: sqlite3.Connection) -> None:
     """Expand the unpublished task-state CHECK without losing durable work."""
     conn.execute("DROP INDEX IF EXISTS idx_hosted_room_driver_tasks_status")
+    conn.execute("DROP INDEX IF EXISTS idx_hosted_room_driver_tasks_terminal")
     _create_task_table(conn, "hosted_room_driver_tasks_next")
     columns = ", ".join(_TASK_COLUMN_ORDER)
     conn.execute(
@@ -198,17 +240,13 @@ def _migrate_task_status_constraint(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE hosted_room_driver_tasks")
     conn.execute("ALTER TABLE hosted_room_driver_tasks_next RENAME TO hosted_room_driver_tasks")
     conn.execute(_TASK_INDEX_SQL.format(if_not_exists=""))
+    conn.execute(_TERMINAL_TASK_INDEX_SQL.format(if_not_exists=""))
 
 
 def _schema_ready(conn: sqlite3.Connection, path: Path) -> bool:
-    """The step's ``ready``: both tables and the status index exist and the task-status CHECK covers the current
+    """The step's ``ready``: both tables and both task indexes exist and the task-status CHECK covers the current
     states. Existing tables are validated on every open, so an incompatible table refuses every driver verb."""
-    if not _schema_objects_exist(conn):
-        return False
-    row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='hosted_room_driver_tasks'").fetchone()
-    sql = str(row[0] or "").lower() if row else ""
-    if not ("'stopping'" in sql and "'deferred'" in sql):  # task-status CHECK already covers the current states
+    if not _schema_objects_exist(conn) or not _has_current_status_check(conn):
         return False
     _validate_schema(conn)
     return True
@@ -216,7 +254,8 @@ def _schema_ready(conn: sqlite3.Connection, path: Path) -> bool:
 
 def _initialize_store(conn: sqlite3.Connection, path: Path) -> None:
     """The step's ``initialize``: the status-constraint migration and validation of existing tables, else the schema."""
-    if _schema_objects_exist(conn):
+    if _has_driver_tables(conn) and not _has_current_status_check(conn):
+        _validate_schema(conn)
         _migrate_task_status_constraint(conn)
         _validate_schema(conn)
     else:
@@ -851,30 +890,29 @@ class SQLiteHostedRoomDriverRepository:
                                        retention_seconds: float = TERMINAL_TASK_RETENTION_SECONDS,
                                        retain: int = MAX_RETAINED_TERMINAL_TASKS) -> int:
         now = clock(now)
+        cutoff = now - float(retention_seconds)
+
+        def _has_prunable(conn: sqlite3.Connection) -> bool:
+            publications = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosted_room_policy_publications'").fetchone()
+            if publications is None:
+                return False
+            return conn.execute(_PRUNE_CHECK_SQL, (room_id, retain, cutoff)).fetchone() is not None
 
         def _txn(conn: sqlite3.Connection) -> int:
             publications = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='hosted_room_policy_publications'").fetchone()
             if publications is None:
                 return 0
-            rows = conn.execute("""SELECT t.task_id, t.terminal_at FROM hosted_room_driver_tasks t
-                    WHERE t.room_id=? AND t.status IN ('settled', 'failed', 'cancelled')
-                      AND EXISTS (SELECT 1 FROM hosted_room_policy_publications p
-                                  WHERE p.room_id=t.room_id AND p.task_id=t.task_id
-                                    AND p.kind IN ('turn.settled', 'turn.failed', 'turn.cancelled'))
-                    ORDER BY t.terminal_at DESC, t.task_id ASC""", (room_id,)).fetchall()
-            cutoff = now - float(retention_seconds)
-            candidates = [
-                str(row["task_id"]) for index, row in enumerate(rows)
-                if index >= retain or (row["terminal_at"] is not None and float(row["terminal_at"]) <= cutoff)
-            ][:MAX_TASK_PRUNE_BATCH]
-            if not candidates:
-                return 0
             deleted = conn.execute(
-                f"DELETE FROM hosted_room_driver_tasks WHERE room_id=? AND task_id IN ({','.join('?' * len(candidates))})",
-                (room_id, *candidates))
+                _PRUNE_DELETE_SQL,
+                (room_id, room_id, retain, cutoff, _PRUNE_WRITE_BATCH))
             return max(0, int(deleted.rowcount))
+
         with translated():
+            self._files.refuse_read_only()
+            if not self._files._hosted_read(placement, _has_prunable):
+                return 0
             return self._files._hosted_write(placement, _txn, immediate=True)
 
     # ── reads ───────────────────────────────────────────────────────────────

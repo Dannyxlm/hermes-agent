@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -473,31 +474,31 @@ class SQLiteSessionRepository:
         def _atomic(conn):
             if conflict := create_conflict(conn, session_id):  # one BEGIN IMMEDIATE write: a racing create sees the row
                 return None, conflict
+            clean_title = sanitize_title(str(title)) if title is not None else None
+            if clean_title:
+                _resolve_title_conflict(holder, conn, session_id, clean_title)
             conn.execute(
                 """INSERT INTO sessions (
-                   id, source, model, model_config, system_prompt, started_at
-                ) VALUES (?, ?, ?, ?, ?, ?)""",
+                   id, source, model, model_config, system_prompt, started_at, title
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (session_id, source, model, json.dumps(model_config) if model_config else None,
-                 system_prompt, time.time()))
-            if title is not None:
-                clean_title = sanitize_title(str(title))
-                if clean_title:
-                    try:
-                        _resolve_title_conflict(holder, conn, session_id, clean_title)
-                    except ValueError as exc:  # the DB's uniqueness rule; undo the INSERT
-                        conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-                        return None, ("title", str(exc))
-                conn.execute("UPDATE sessions SET title = ? WHERE id = ?", (clean_title, session_id))
+                 system_prompt, time.time(), clean_title))
             return dict(conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()), None
 
-        with refusals(holder, session_id):
-            row, conflict = holder._execute_write(_atomic)
+        with refusals(holder, session_id), _title_refusals(session_id):
+            conflict = None
+            if not holder.read_only and not getattr(holder, "_db_corrupt", False):
+                try:
+                    with holder._read_ctx(pooled_only=True) as ro_conn:
+                        if ro_conn is not None:
+                            conflict = create_conflict(ro_conn, session_id)
+                except sqlite3.Error:
+                    conflict = None
             if conflict is None:
-                return session_record(row)
-            code, message = conflict
-            if code == "title":
-                with _title_refusals(session_id):
-                    raise ValueError(message)
+                row, conflict = holder._execute_write(_atomic)
+                if conflict is None:
+                    return session_record(row)
+            code, _message = conflict
             existing = get_session(holder, session_id) if code == "session_exists" else None
         if existing is not None:
             raise SessionExists(session_record(existing))
