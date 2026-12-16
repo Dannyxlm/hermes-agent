@@ -539,6 +539,7 @@ canonical_method("cron.cancel", params=CronAdmissionParams, result=CronCancelRes
 
 class InboxListParams(ProfileParams):
     limit: int = 50
+    known_revision: str | None = None
 
 
 class InboxItem(Result):
@@ -554,8 +555,10 @@ class InboxItem(Result):
 
 
 class InboxListResult(Result):
-    items: list[InboxItem]
+    items: list[InboxItem] = Field(default_factory=list)
     unread_count: int
+    revision: str | None = None
+    unchanged: bool | None = None
 
 
 canonical_method("inbox.list", params=InboxListParams, result=InboxListResult,

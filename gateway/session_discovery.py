@@ -5,12 +5,12 @@ from pathlib import Path
 from persistence.core.errors import AuthorityRefusal
 
 
-async def discover_commands(authority, actor, params, *, completion=False):
+async def discover_commands(authority, actor, params, *, completion=False, on_refresh=None):
     if 'session:read' not in actor.capabilities or actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('permission_denied')
-    allowed = {'profile', 'text', 'session_id'} if completion else {'profile', 'session_id'}
+    allowed = {'profile', 'text', 'session_id'} if completion else {'profile', 'session_id', 'known_revision'}
     if (not isinstance(params, dict) or set(params) - allowed
-            or any(not isinstance(value, str) for value in params.values())):
+            or any(value is not None and not isinstance(value, str) for value in params.values())):
         raise AuthorityRefusal('invalid_params')
     scope = None
     if params.get('session_id'):
@@ -30,7 +30,9 @@ async def discover_commands(authority, actor, params, *, completion=False):
         from tui_gateway.command_discovery import command_catalog, slash_completions
         with _profile_runtime_scope(home):
             return (slash_completions(params.get('text', ''), scope=scope) if completion
-                    else command_catalog(scope=scope))
+                    else command_catalog(
+                        scope=scope, on_refresh=on_refresh,
+                        known_revision=params.get('known_revision')))
 
     return await asyncio.to_thread(discover)
 
