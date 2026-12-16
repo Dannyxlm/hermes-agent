@@ -7,7 +7,8 @@ reads/scheduling, and mobile-push outbox draining on the primary gateway (:9120)
 
 Security invariants:
 - Default-deny route allowlist: ONLY the 11 allowlisted GET routes + ``GET /api/health`` are mounted
-  (OpenAPI / Swagger docs disabled). Every other path returns 404.
+  (OpenAPI / Swagger docs disabled). Every other unserved path returns 503 so reverse-proxy
+  failover/rollback during deploy skew delegates cleanly to :9120.
 - Strict HTTP method gate: any method outside ``GET``, ``HEAD``, ``OPTIONS`` returns 405 with
   ``Allow: GET, HEAD, OPTIONS`` before reaching any handler.
 - Host-header validation (``_is_accepted_host``) and trusted local-origin CORS matching :9120.
@@ -53,6 +54,12 @@ from hermes_constants import get_hermes_home
 _log = logging.getLogger("hermes_cli.web_server_read_plane")
 
 READ_PLANE_ALLOWED_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+READ_PLANE_UNSERVED_STATUS: int = 503
+READ_PLANE_MESSAGES_UNSUPPORTED_QUERY_PARAMS: tuple[str, ...] = (
+    "after_row_id",
+    "have_cursor",
+    "return_cursor",
+)
 _SESSION_HEADER_NAME = "x-hermes-session-token"
 
 
@@ -193,9 +200,10 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
         request: Request = None,
     ):
         # Delta/cursor queries require the primary gateway's live in-process event_replay ledger.
+        # Return 503 (never 400) so nginx proxy_next_upstream failover/rollback delegates cleanly to :9120.
         if after_row_id is not None or have_cursor is not None or return_cursor:
             raise HTTPException(
-                status_code=400,
+                status_code=READ_PLANE_UNSERVED_STATUS,
                 detail="History delta/cursor queries must target the primary gateway",
             )
         return await sessions_routes.get_session_messages(
@@ -261,7 +269,17 @@ def create_read_plane_app(
     # Middleware registration order (Starlette onion: last added runs first).
     # Execution order on incoming request:
     #   CORS -> RouteMetrics -> Host check -> Method gate (405) -> Token/Native auth
-    #   -> Gated OAuth/Cookie auth -> Loopback session-token auth -> Route handler.
+    #   -> Gated OAuth/Cookie auth -> Loopback session-token auth -> Unserved route 503 gate -> Route handler.
+
+    @app.middleware("http")
+    async def _unserved_route_to_503(request: Request, call_next):
+        response = await call_next(request)
+        if response.status_code == 404 and request.scope.get("route") is None:
+            return JSONResponse(
+                status_code=READ_PLANE_UNSERVED_STATUS,
+                content={"detail": "Route not served by read plane; delegating to primary gateway"},
+            )
+        return response
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):

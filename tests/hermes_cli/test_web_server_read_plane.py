@@ -158,7 +158,7 @@ def test_read_plane_health_allowlist_method_and_host_gates(tmp_path, monkeypatch
             assert m_resp.status_code == 405, f"{method} should return 405"
             assert m_resp.headers.get("allow") == "GET, HEAD, OPTIONS"
 
-        # 5. Default-deny: non-allowlisted routes + OpenAPI docs return 404
+        # 5. Default-deny: non-allowlisted routes + OpenAPI docs return 503 (nginx failover contract)
         for blocked_path in (
             "/api/status",
             "/api/config",
@@ -173,7 +173,7 @@ def test_read_plane_health_allowlist_method_and_host_gates(tmp_path, monkeypatch
             "/redoc",
         ):
             r = client.get(blocked_path, headers=headers)
-            assert r.status_code == 404, f"{blocked_path} must not be mounted on read plane"
+            assert r.status_code == 503, f"{blocked_path} must return 503 on read plane for failover"
 
         # 6. CORS preflight on trusted loopback origin succeeds
         preflight = client.options(
@@ -238,9 +238,9 @@ def test_read_plane_zero_write_on_chmod_0444_db_and_0555_dir(tmp_path, monkeypat
             assert r_msgs.status_code == 200, r_msgs.text
             assert len(r_msgs.json()["messages"]) == 2
 
-            # P0-1: cron read routes are NOT mounted on :9121 (handled on :9120 where WAL -shm works).
+            # P0-1: cron read routes are NOT mounted on :9121 (return 503 so nginx fails over to :9120).
             for cron_path in ("/api/cron/jobs", "/api/cron/jobs/job-rp-1", "/api/cron/jobs/job-rp-1/runs"):
-                assert client.get(cron_path, headers=headers).status_code == 404
+                assert client.get(cron_path, headers=headers).status_code == 503
 
             r_skills = client.get("/api/skills", headers=headers)
             assert r_skills.status_code == 200, r_skills.text
@@ -304,7 +304,7 @@ def test_read_plane_refuses_delta_cursor_queries_on_messages(tmp_path, monkeypat
     with TestClient(app) as client:
         for query in ("after_row_id=1", "have_cursor=abc", "return_cursor=true"):
             resp = client.get(f"/api/sessions/sess-rp-1/messages?{query}", headers=headers)
-            assert resp.status_code == 400, f"expected 400 for {query}, got {resp.status_code}"
+            assert resp.status_code == 503, f"expected 503 for {query}, got {resp.status_code}"
             assert "primary gateway" in resp.json()["detail"].lower()
 
         # Standard non-delta query succeeds
