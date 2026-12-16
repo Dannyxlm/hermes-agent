@@ -160,7 +160,7 @@ def clear_stale_git_locks(repo_root: Path, *, min_age_seconds: Optional[int] = N
     )
 
 
-def clear_stale_index_lock(index_file: Path) -> list[str]:
+def clear_stale_index_lock(index_file: Path, *, min_age_seconds: Optional[int] = None) -> list[str]:
     """Recover an alternate index's abandoned lock (for example a checkpoint index).
 
     The caller serializes operations on its store. Keep the normal age floor AND
@@ -174,7 +174,7 @@ def clear_stale_index_lock(index_file: Path) -> list[str]:
             return []
     except OSError:
         return []
-    return _sweep_locks(index_file.parent, (lock_name,), None)
+    return _sweep_locks(index_file.parent, (lock_name,), min_age_seconds)
 
 
 def clear_stale_object_store_locks(git_dir: Path) -> list[str]:
