@@ -130,8 +130,10 @@ def _log_writer_owner(db, waiter_site) -> None:
     )
 
 
-def maintain_after_commit(db):
+def maintain_after_commit(db, *, mutated: bool = True):
     """Count committed writes and run due maintenance after releasing the writer mutex."""
+    if not mutated:
+        return
     db._write_count += 1
     if db._write_count % db._CHECKPOINT_EVERY_N_WRITES == 0:
         db._try_wal_checkpoint()

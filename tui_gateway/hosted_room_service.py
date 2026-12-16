@@ -48,6 +48,7 @@ _HOSTED_ROOM_TERMINAL_GRACE_SECONDS = 30.0
 
 _TERMINAL_STATUSES = ("deferred", "settled", "failed", "cancelled")
 _LIVE_STATUSES = ("queued", "running", "stopping")
+_TERMINAL_PRUNE_INTERVAL_SECONDS = 1800.0
 _STOPPABLE_STATUSES = ("queued", "running", "indeterminate", "deferred", "stopping")
 _RETRYABLE_STATUSES = ("indeterminate", "deferred")
 # Continue and the router answer re-read the log when an event lands between their read and their write.
@@ -241,6 +242,7 @@ class HostedRoomService:
         # never call Stop, recovery or the network while holding either lock.
         self.peer_route_lock = threading.Lock()
         self._disbanding_rooms: set[str] = set()
+        self._last_pruned_at: dict[str, float] = {}
         self._prepare_stalls = prepare_stall.PrepareStallTracker()
         self._router_calls = router_call.RouterCalls(self.store, self.placement)
         try:
@@ -822,10 +824,14 @@ class HostedRoomService:
                 room = self._room(binding.room_id)
                 snapshot = self._policy_snapshot(room)
             self.policy_checkpoint.compact_completed(room_id=binding.room_id)
-            driver.prune_published_terminal_tasks(
-                self.store, placement=self.placement, room_id=binding.room_id, clock=self.runtime.clock)
             if next(iter(self._list_tasks(binding.room_id, _LIVE_STATUSES)), None) is not None:
                 return
+            now = self.runtime.clock()
+            last_pruned = self._last_pruned_at.get(binding.room_id)
+            if changed or last_pruned is None or (now - last_pruned) >= _TERMINAL_PRUNE_INTERVAL_SECONDS:
+                driver.prune_published_terminal_tasks(
+                    self.store, placement=self.placement, room_id=binding.room_id, clock=self.runtime.clock)
+                self._last_pruned_at[binding.room_id] = now
             # The snapshot holds one active discussion; its latest user message opened it.
             source_seq = max(
                 (int(event["seq"]) for event in snapshot.events if event.get("kind") == "message.user"), default=None)
