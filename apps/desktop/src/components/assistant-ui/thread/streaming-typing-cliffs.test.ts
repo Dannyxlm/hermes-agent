@@ -56,6 +56,38 @@ describe('O(1) thread list & timeline signature caches', () => {
     expect(cache.structural(replaced)).toBe('0:x1:user\n1:x2:assistant\n2:x3:user')
     expect(userIds(replaced)).toBe('x1\nx3')
   })
+
+  it('updates identity() when durable metadata.custom.rowId or part.sourceRowId binds on the tail message', () => {
+    const cache = createThreadSignatureCache()
+    const u1 = { content: [{ text: 'prompt', type: 'text' }], id: 'u1', role: 'user' }
+    const a1Live = { content: [{ text: 'streaming...', type: 'text' }], id: 'assistant-stream-1', role: 'assistant' }
+
+    const sigLive = cache.identity([u1, a1Live])
+    expect(sigLive).toBe('u1\t\nassistant-stream-1\t')
+
+    // Live turn binds its durable rowId via metadata.custom.rowId under the same id
+    const a1WithRowId = {
+      content: [{ text: 'streaming done', type: 'text' }],
+      id: 'assistant-stream-1',
+      metadata: { custom: { rowId: 42 } },
+      role: 'assistant'
+    }
+    const sigWithRowId = cache.identity([u1, a1WithRowId])
+    expect(sigWithRowId).toBe('u1\t\nassistant-stream-1\t42')
+
+    // Additional part sourceRowId binds on the tail message under the same id
+    const a1WithPartSourceRowId = {
+      content: [
+        { sourceRowId: 42, text: 'part 1', type: 'text' },
+        { sourceRowId: 43, text: 'part 2', type: 'text' }
+      ],
+      id: 'assistant-stream-1',
+      metadata: { custom: { rowId: 42 } },
+      role: 'assistant'
+    }
+    const sigWithPartRow = cache.identity([u1, a1WithPartSourceRowId])
+    expect(sigWithPartRow).toBe('u1\t\nassistant-stream-1\t42,43')
+  })
 })
 
 describe('isolated composer draft atom preserving flush edges', () => {

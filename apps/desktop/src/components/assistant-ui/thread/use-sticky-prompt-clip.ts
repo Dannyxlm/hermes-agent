@@ -260,6 +260,8 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
 
   const reconcile = () => {
     const groups = new Set(content.querySelectorAll<HTMLElement>(GROUP))
+    let hasNewGroups = false
+    let removedGroups = false
 
     for (const group of observed) {
       if (!groups.has(group)) {
@@ -267,21 +269,42 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement, ed
         sizes.unobserve(group)
         observed.delete(group)
         visible.delete(group)
+        removedGroups = true
       }
     }
+
+    let viewportRect: DOMRect | null = null
 
     for (const group of groups) {
-      if (!observed.has(group)) {
-        intersections.observe(group)
-        observed.add(group)
+      // Already-observed groups are tracked asynchronously by IntersectionObserver
+      // and ResizeObserver — skip synchronous getBoundingClientRect() per commit.
+      if (observed.has(group)) {
+        continue
+      }
+
+      intersections.observe(group)
+      observed.add(group)
+      hasNewGroups = true
+
+      // Seed initial visibility for newly mounted groups before IO delivers.
+      viewportRect ??= viewport.getBoundingClientRect()
+      const rect = group.getBoundingClientRect()
+
+      if (rect.bottom > viewportRect.top && rect.top < viewportRect.bottom) {
+        visible.add(group)
+        sizes.observe(group)
+      } else {
+        visible.delete(group)
+        sizes.unobserve(group)
       }
     }
 
-    // Let IntersectionObserver asynchronously populate `visible` for newly
-    // mounted groups and coalesce layout reads into the next animation frame
-    // instead of forcing synchronous getBoundingClientRect() per group inside
-    // useLayoutEffect on every streaming commit.
-    schedule()
+    if (hasNewGroups || (removedGroups && clipped.size > 0)) {
+      cancelAnimationFrame(frame)
+      measure()
+    } else {
+      schedule()
+    }
   }
 
   sizes.observe(viewport)

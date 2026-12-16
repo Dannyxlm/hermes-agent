@@ -35,16 +35,23 @@ function loadCodeMirror(): Promise<CodeMirrorRuntime> {
       import('@codemirror/state'),
       import('@codemirror/view'),
       import('./code-editor-theme')
-    ]).then(([commands, language, languageData, state, view, theme]) => ({
-      commands,
-      language,
-      languageData,
-      state,
-      view,
-      theme,
-      layoutTheme: createLayoutTheme(view.EditorView),
-      framedTheme: view.EditorView.theme({ '.cm-line': { padding: '0' } })
-    }))
+    ])
+      .then(([commands, language, languageData, state, view, theme]) => ({
+        commands,
+        language,
+        languageData,
+        state,
+        view,
+        theme,
+        layoutTheme: createLayoutTheme(view.EditorView),
+        framedTheme: view.EditorView.theme({ '.cm-line': { padding: '0' } })
+      }))
+      .catch(error => {
+        // Reset on transient chunk failure so remounting or reopening can retry.
+        codeMirrorPromise = null
+
+        throw error
+      })
   }
 
   return codeMirrorPromise
@@ -367,6 +374,8 @@ export function CodeEditor({
       // caret in the buffer ready to type, no extra click required.
       view.focus()
       setEditorReady(true)
+    }).catch(() => {
+      // Non-fatal: transient chunk load failures reset codeMirrorPromise for retry.
     })
 
     return () => {

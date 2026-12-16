@@ -510,7 +510,7 @@ export function MarkdownPreview({ filePath, text }: { filePath?: string; text: s
 
   useEffect(() => {
     if (mayContainMath) {
-      void ensureKatexLoaded()
+      void ensureKatexLoaded().catch(() => {})
     }
   }, [mayContainMath])
 

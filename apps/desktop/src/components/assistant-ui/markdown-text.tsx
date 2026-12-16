@@ -813,7 +813,7 @@ function MarkdownTextSurface({
 
   useEffect(() => {
     if (mayContainMath) {
-      void ensureKatexLoaded()
+      void ensureKatexLoaded().catch(() => {})
     }
   }, [mayContainMath])
 

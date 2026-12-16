@@ -1,7 +1,7 @@
 import { messagePaintWeight } from '@/lib/render-weight'
 
 import { responseMessageRole } from './response-group'
-import { transcriptIdentitySignature } from './row-keys'
+import { renderedRowIds, transcriptIdentitySignature } from './row-keys'
 
 const paintWeightByContent = new WeakMap<object, number>()
 
@@ -55,6 +55,7 @@ export function createThreadSignatureCache() {
   let prevWeightParts: number[] = []
   let prevWeightValue = ''
   let prevIdentityMessages: readonly ThreadSignatureMessageLike[] | null = null
+  let prevIdentityTailRowIds = ''
   let prevIdentityValue = ''
 
   const structural = (messages: readonly ThreadSignatureMessageLike[]): string => {
@@ -143,9 +144,10 @@ export function createThreadSignatureCache() {
 
     const len = messages.length
     const prev = prevIdentityMessages
+    const tailRowIds = len > 0 ? renderedRowIds(messages[len - 1] as never).join(',') : ''
 
     if (prev && len === prev.length && len > 0 && prefixUnchanged(messages, prev, len - 1)) {
-      if (messages[len - 1].id === prev[len - 1].id && messages[len - 1].role === prev[len - 1].role) {
+      if (messages[len - 1].id === prev[len - 1].id && tailRowIds === prevIdentityTailRowIds) {
         prevIdentityMessages = messages
 
         return prevIdentityValue
@@ -154,6 +156,7 @@ export function createThreadSignatureCache() {
 
     const next = transcriptIdentitySignature(messages as never)
     prevIdentityMessages = messages
+    prevIdentityTailRowIds = tailRowIds
     prevIdentityValue = next
 
     return next

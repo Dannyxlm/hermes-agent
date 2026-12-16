@@ -99,22 +99,32 @@ function hydratePendingMathNodes(katex: KatexModule): void {
   }
 }
 
-export function ensureKatexLoaded(): Promise<KatexModule> {
+export function ensureKatexLoaded(
+  loader: () => Promise<[ { default: KatexModule }, unknown ]> = () =>
+    Promise.all([import('katex'), import('katex/dist/katex.min.css')])
+): Promise<KatexModule> {
   if (katexModule) {
     return Promise.resolve(katexModule)
   }
 
   if (!katexLoadPromise) {
-    katexLoadPromise = Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([mod]) => {
-      katexModule = mod.default
-      hydratePendingMathNodes(katexModule)
+    katexLoadPromise = loader()
+      .then(([mod]) => {
+        katexModule = mod.default
+        hydratePendingMathNodes(katexModule)
 
-      for (const listener of katexListeners) {
-        listener()
-      }
+        for (const listener of katexListeners) {
+          listener()
+        }
 
-      return katexModule
-    })
+        return katexModule
+      })
+      .catch(error => {
+        // Reset on transient chunk/network failure so a subsequent render can retry.
+        katexLoadPromise = null
+
+        throw error
+      })
   }
 
   return katexLoadPromise
@@ -261,7 +271,7 @@ function createMemoizedRehypeKatex(options: KatexMemoOptions = {}): Pluggable {
 
         if (!cached) {
           if (!katexModule) {
-            void ensureKatexLoaded()
+            void ensureKatexLoaded().catch(() => {})
 
             const placeholder: ElementContent = {
               type: 'element',
