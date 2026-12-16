@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button'
 import { useI18n } from '@/i18n'
 import { bootLoadingHeadline } from '@/lib/boot-copy'
 import { wakingMessage } from '@/lib/cloud-waking'
+import { $hotBootShellPainted } from '@/lib/swr-idb'
 import { cn } from '@/lib/utils'
 import type { MountedWingBreeze } from '@/lib/wing-breeze/dom'
 import downstrokeBursts from '@/lib/wing-breeze/downstroke-bursts.json'
@@ -24,6 +25,7 @@ import { $onboardingDecided } from '@/store/onboarding-presence'
 import { $gatewayState } from '@/store/session'
 import { $decideExit as $guideDecideExit } from '@/store/setup-guide'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
+import { $sidebarSnapshotRefreshing } from '@/store/sidebar-snapshot'
 import { isMainWindow } from '@/store/windows'
 
 // The wing the loading screen is drawn with (HADESK-464): the shipped `downstroke-bursts` preset —
@@ -195,8 +197,16 @@ export function GatewayConnectingOverlay() {
   }
 
   // A Cloud primary is available asleep or waking: the app start renders the shell at once.
+  // When cached shell data (L1 hot-boot shell or sidebar snapshot) is already painted,
+  // keep the connecting overlay non-blocking so it never obscures the painted shell.
   const cloudPrimary = useIsCloudPrimary()
-  const connecting = !cloudPrimary && isInitialConnect(boot, gatewaySwitching, gatewayState, coldBootDoneRef.current)
+  const hotBootShellPainted = useStore($hotBootShellPainted)
+  const sidebarSnapshotRefreshing = useStore($sidebarSnapshotRefreshing)
+  const cachedShellPainted = hotBootShellPainted || sidebarSnapshotRefreshing
+  const connecting =
+    !cloudPrimary &&
+    !cachedShellPainted &&
+    isInitialConnect(boot, gatewaySwitching, gatewayState, coldBootDoneRef.current)
 
   // Latches once we've actually shown the overlay, so the brief frame where
   // gatewayState flips to "open" (connecting -> false) before the exit phase
@@ -231,12 +241,12 @@ export function GatewayConnectingOverlay() {
     // on its Sign in again prompt) leaves too: boot is done, and the prompt must not sit behind this.
     // A Cloud primary is available while its first dial is still out (asleep or cold-starting): the
     // screen shown before the saved rows named it leaves without waiting on that dial.
-    const ready = gatewayState === 'open' || bootDone || cloudPrimary
+    const ready = gatewayState === 'open' || bootDone || cloudPrimary || cachedShellPainted
 
     if (ready && shownRef.current && !onboardingHolds) {
       setPhase('gone')
     }
-  }, [phase, preview, gatewayState, bootDone, cloudPrimary, onboardingHolds])
+  }, [phase, preview, gatewayState, bootDone, cloudPrimary, cachedShellPainted, onboardingHolds])
 
   // The dissolve: the wing sheds its last feathers while the copy fades, then the screen itself goes.
   // The phase advances on the clock rather than on the animation, so a canvas that never mounted

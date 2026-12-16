@@ -2,12 +2,14 @@ import { PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
 import { arrayMove } from '@dnd-kit/sortable'
 import { useStore } from '@nanostores/react'
 import {
+  type CSSProperties,
   Fragment,
   type HTMLAttributes,
   type KeyboardEvent,
   memo,
   type MouseEvent,
   type PointerEvent,
+  type Ref,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -55,6 +57,7 @@ import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $sessionTiles, runtimeSessionOwner } from '@/store/session-states'
 import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
 import { recordMessagingSourceTooltipShown } from '@/store/sidebar-messaging'
+import { useTranscriptHoverPrefetch } from '@/store/transcript-hover-prefetch'
 
 import { PIN_DROP_SELECTOR, startSessionDrag, UNPIN_DROP_SELECTOR } from '../session-drag'
 
@@ -593,6 +596,116 @@ function handEscapeToListDrag() {
   window.addEventListener('blur', off, { once: true })
 }
 
+/** Isolated subscriber for an unnamed selected branch row so `$messages`
+ *  streaming deltas never re-run selectors across every mounted sidebar row. */
+const LiveBranchTitle = memo(function LiveBranchTitle({
+  branchParent,
+  popoverEligible,
+  revealing,
+  row,
+  titleRef,
+  titleStyle
+}: {
+  branchParent: SessionInfo
+  popoverEligible: boolean
+  revealing: boolean
+  row: SessionInfo
+  titleRef: Ref<HTMLSpanElement>
+  titleStyle: CSSProperties | undefined
+}) {
+  const liveBranchMessage = useStoreSelector($messages, messages => firstNewUserMessageText(row, messages))
+  const title = branchDisplayTitle(
+    liveBranchMessage ? { ...row, first_branch_message: liveBranchMessage } : row,
+    branchParent
+  )
+  const titleSpan = (
+    <span
+      className={revealing ? 'portal-session-title portal-title-reveal' : 'portal-session-title'}
+      data-slot="session-title"
+      ref={titleRef}
+      style={titleStyle}
+    >
+      {title}
+    </span>
+  )
+
+  return popoverEligible ? titleSpan : <OverflowTip label={title}>{titleSpan}</OverflowTip>
+})
+
+function useStoredRowHoverPrefetch(row: SessionInfo, selected: boolean, ambiguous: boolean) {
+  const ownerRoute = sessionOwnerRouteFromRow(row)
+  const scope = ownerRoute
+    ? { connectionId: ownerRoute.connectionId, profile: ownerRoute.profile }
+    : row.profile || 'default'
+  const prefetch = useTranscriptHoverPrefetch({
+    disabled: selected || ambiguous || Boolean(row.provisional),
+    scope,
+    sessionId: row.id
+  })
+
+  return {
+    boostOnPress: (event: PointerEvent<HTMLDivElement>) => {
+      if (
+        event.button === 0 &&
+        shellOwnsPress(event) &&
+        event.pointerType !== 'touch' &&
+        !(event.target as HTMLElement).closest('.portal-row-action')
+      ) {
+        prefetch.onPointerDown(event)
+      }
+    },
+    onPointerEnter: prefetch.onPointerEnter,
+    onPointerLeave: prefetch.onPointerLeave,
+    onPointerMove: prefetch.onPointerMove
+  }
+}
+
+function StoredRowTitleContent({
+  branchParent,
+  popoverEligible,
+  revealing,
+  row,
+  selected,
+  title,
+  titleRef,
+  titleStyle
+}: {
+  branchParent?: SessionInfo | null
+  popoverEligible: boolean
+  revealing: boolean
+  row: SessionInfo
+  selected: boolean
+  title: string
+  titleRef: Ref<HTMLSpanElement>
+  titleStyle: CSSProperties | undefined
+}) {
+  if (branchParent && selected && !row.first_branch_message) {
+    return (
+      <LiveBranchTitle
+        branchParent={branchParent}
+        popoverEligible={popoverEligible}
+        revealing={revealing}
+        row={row}
+        titleRef={titleRef}
+        titleStyle={titleStyle}
+      />
+    )
+  }
+
+  const titleSpan = (
+    <span
+      className={revealing ? 'portal-session-title portal-title-reveal' : 'portal-session-title'}
+      data-slot="session-title"
+      ref={titleRef}
+      style={titleStyle}
+    >
+      {title}
+    </span>
+  )
+
+  return popoverEligible ? titleSpan : <OverflowTip label={title}>{titleSpan}</OverflowTip>
+}
+
 function StoredSessionRow({
   row,
   selected,
@@ -608,12 +721,7 @@ function StoredSessionRow({
   const branchCopy = usePortalBranchCopy()
   const navigate = useStableNavigate()
   const rowRef = useRef<HTMLDivElement | null>(null)
-  const liveBranchMessage = useStoreSelector($messages, messages =>
-    branchParent && selected && !row.first_branch_message ? firstNewUserMessageText(row, messages) : null
-  )
-  const title = branchParent
-    ? branchDisplayTitle(liveBranchMessage ? { ...row, first_branch_message: liveBranchMessage } : row, branchParent)
-    : sessionTitle(row)
+  const title = branchParent ? branchDisplayTitle(row, branchParent) : sessionTitle(row)
   const dotState = useStoreSelector($sessionDotStateById, states => states[row.id] ?? 'idle')
   const activeSubagents = useStoreSelector($sessionSubagentSummaryById, map => map[row.id]?.activeCount ?? 0)
   const mode = useStore($interfaceMode)
@@ -644,6 +752,7 @@ function StoredSessionRow({
 
   const pinned = props.pinnedIds.has(sessionRowKey(row))
   const ambiguous = props.ambiguousIds.has(row.id)
+  const hoverPrefetch = useStoredRowHoverPrefetch(row, selected, ambiguous)
   // Carried into a pane a chat opens there (split · stack · link), as it does from classic. A row
   // whose id is live in two owners has no single target a bare-id drop can name, so both its drag
   // and its menus stand down (see the twin guard below). A provisional new-chat row renders
@@ -676,17 +785,6 @@ function StoredSessionRow({
   // focusable button, as in the classic sidebar: plugin decorations (`sessionRow.*`) sit in the row
   // beside that button, never inside it, so an interactive one stays a control of its own.
   // Both wear aria-current: the row for the selection rule, the button so Tab announces the page.
-  const titleSpan = (
-    <span
-      className={revealing ? 'portal-session-title portal-title-reveal' : 'portal-session-title'}
-      data-slot="session-title"
-      ref={titleRef}
-      style={titleStyle}
-    >
-      {title}
-    </span>
-  )
-
   const button = (
     <div
       aria-current={selected ? 'page' : undefined}
@@ -727,7 +825,8 @@ function StoredSessionRow({
       // carries a chat into a pane — or, the other way, lands it back in a list as a pin · unpin.
       // Each declines where the other commits, so no timing rule arbitrates them. A press that
       // started in the row's menu or a dialog is not a grab, and a finger scrolls the list.
-      onPointerDown={event =>
+      onPointerDown={event => {
+        hoverPrefetch.boostOnPress(event)
         beginRowGesture({
           carryable,
           event,
@@ -749,7 +848,10 @@ function StoredSessionRow({
             ),
           reorderHandle: sortable?.dragHandleProps
         })
-      }
+      }}
+      onPointerEnter={hoverPrefetch.onPointerEnter}
+      onPointerLeave={hoverPrefetch.onPointerLeave}
+      onPointerMove={hoverPrefetch.onPointerMove}
       ref={attachRow}
     >
       <SessionRowMark row={row} state={dotState} />
@@ -782,7 +884,16 @@ function StoredSessionRow({
         }}
       >
         <BranchArrow branchParent={branchParent} />
-        {popoverEligible ? titleSpan : <OverflowTip label={title}>{titleSpan}</OverflowTip>}
+        <StoredRowTitleContent
+          branchParent={branchParent}
+          popoverEligible={popoverEligible}
+          revealing={revealing}
+          row={row}
+          selected={selected}
+          title={title}
+          titleRef={titleRef}
+          titleStyle={titleStyle}
+        />
       </RowButton>
       {branchTag && (
         <Tip

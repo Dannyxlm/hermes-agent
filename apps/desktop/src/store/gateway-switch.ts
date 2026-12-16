@@ -7,6 +7,7 @@ import { wipeAuthBoundCaches } from '@/lib/auth-cache-lifecycle'
 import { resetGithubPrPreviews } from '@/lib/github-pr-links'
 import { resetLinearIssuePreviews } from '@/lib/linear-issue-links'
 import { invalidateProfileScopedQueries } from '@/lib/query-client'
+import { wipeSwrIdb } from '@/lib/swr-idb'
 import { clearArtifactRegistry } from '@/store/artifacts'
 import { invalidateCronJobsRequests, setCronJobs } from '@/store/cron'
 import { resetDeadSessionPrune } from '@/store/dead-session-prune'
@@ -44,6 +45,7 @@ import { resetSidebarSnapshotLiveState } from '@/store/sidebar-snapshot'
 import { reloadOpenStarmapGraph, resetStarmapGraph } from '@/store/starmap'
 import { clearAllSessionTodos } from '@/store/todos'
 import { clearToolOutputExpansions } from '@/store/tool-output-expansion'
+import { clearTranscriptHoverPrefetch } from '@/store/transcript-hover-prefetch'
 import { clearTranscriptTailPaging } from '@/store/transcript-tail'
 import { clearTranscriptTails } from '@/store/transcript-tail-cache'
 
@@ -310,6 +312,8 @@ export function wipeSessionListsForGatewaySwitch(): void {
   // all auth-bound caches (bumping logoutEpoch to block stale/other-tab writes
   // while re-arming this tab for the incoming gateway) plus in-memory paging.
   wipeAuthBoundCaches({ rearmTab: true, reason: 'gateway-switch' })
+  void wipeSwrIdb()
+  clearTranscriptHoverPrefetch()
   clearTranscriptTails()
   clearLatestSessionMessagesPrefetch()
   clearTranscriptTailPaging()
