@@ -41,14 +41,13 @@ def _answer(registry: dict, **extra: Any) -> dict:
 def _connections_store_generation() -> tuple[Any, ...]:
     from hermes_cli.web_swr_cache import WEB_SWR_CACHE
 
-    path = getattr(store, "registry_path", None)
-    stamp = None
-    if callable(path):
-        try:
-            st = path().stat()
-            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        except OSError:
-            stamp = None
+    try:
+        st = store.store_path().stat()
+        stamp: Any = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        stamp = None
+    except OSError:
+        stamp = object()
     return (WEB_SWR_CACHE.route_epoch("/api/gateway-connections"), stamp, id(store.read_registry))
 
 

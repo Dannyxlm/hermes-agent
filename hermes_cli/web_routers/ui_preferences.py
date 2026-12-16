@@ -29,17 +29,16 @@ class PreferencesPatch(BaseModel):
     seed: bool = False
 
 
-def _ui_prefs_generation():
+def _ui_prefs_generation() -> tuple[object, ...]:
     from hermes_cli.web_swr_cache import WEB_SWR_CACHE
 
-    stamp = None
-    path_fn = getattr(ui_preferences, "preferences_path", None)
-    if callable(path_fn):
-        try:
-            st = path_fn().stat()
-            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        except OSError:
-            stamp = None
+    try:
+        st = ui_preferences.store_path().stat()
+        stamp: object = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        stamp = None
+    except OSError:
+        stamp = object()
     return (WEB_SWR_CACHE.route_epoch("/api/ui-preferences"), stamp, id(ui_preferences.read_preferences))
 
 

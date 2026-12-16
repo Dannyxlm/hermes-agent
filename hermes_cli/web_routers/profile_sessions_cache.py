@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 import functools
 import inspect
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -950,10 +951,79 @@ def invalidate_profiles_list_cache() -> None:
         _PROFILES_LIST_REVALIDATING.clear()
 
 
+def _stat_token(path: Path) -> object:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return object()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _profile_dir_stamp(name: str, pdir: Path) -> tuple[Any, ...]:
+    return (
+        name,
+        _stat_token(pdir),
+        _stat_token(pdir / "config.yaml"),
+        _stat_token(pdir / "profile.yaml"),
+        _stat_token(pdir / "distribution.yaml"),
+        _stat_token(pdir / ".env"),
+        _stat_token(pdir / "gateway.pid"),
+        _stat_token(pdir / "gateway_state.json"),
+    )
+
+
+def _profiles_disk_generation() -> tuple[Any, ...]:
+    """On-disk generation signature for ``GET /api/profiles`` across processes."""
+    from hermes_cli import profiles as profiles_mod
+    from hermes_constants import _DELETED_PROFILES_DIR
+
+    default_home = profiles_mod._get_default_hermes_home()
+    profiles_root = profiles_mod._get_profiles_root()
+    tombstones_dir = profiles_root / _DELETED_PROFILES_DIR
+
+    profile_stamps: list[tuple[Any, ...]] = [_profile_dir_stamp("default", default_home)]
+    try:
+        named_entries = sorted(
+            (e.name, Path(e.path))
+            for e in os.scandir(profiles_root)
+            if e.name != _DELETED_PROFILES_DIR and e.is_dir(follow_symlinks=True)
+        )
+    except FileNotFoundError:
+        named_entries = []
+    except OSError:
+        return (object(),)
+
+    for name, pdir in named_entries:
+        profile_stamps.append(_profile_dir_stamp(name, pdir))
+
+    tombstone_stamps: list[tuple[str, object]] = []
+    try:
+        for e in sorted(os.scandir(tombstones_dir), key=lambda item: item.name):
+            tombstone_stamps.append((e.name, _stat_token(Path(e.path))))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return (object(),)
+
+    return (
+        str(default_home),
+        str(profiles_root),
+        _stat_token(default_home / "profiles.json"),
+        _stat_token(default_home / "active_profile"),
+        _stat_token(profiles_root),
+        _stat_token(tombstones_dir),
+        tuple(tombstone_stamps),
+        tuple(profile_stamps),
+        id(profiles_mod.list_profiles),
+    )
+
+
 def profiles_list_cache_key(process_home: str) -> tuple:
     with _PROFILES_LIST_LOCK:
         epoch = _PROFILES_LIST_EPOCH
-    return (get_hermes_home_override(), process_home, epoch)
+    return (get_hermes_home_override(), process_home, epoch, _profiles_disk_generation())
 
 
 def profiles_list_cache_lookup(cache_key: tuple) -> tuple[bytes | None, bool]:
@@ -978,6 +1048,11 @@ def profiles_list_cache_store(cache_key: tuple, body: bytes) -> None:
                 finished + _PROFILES_LIST_STALE_TTL_S,
                 body,
             )
+            while len(_PROFILES_LIST_CACHE) > _MAX_ENTRIES:
+                oldest = next(iter(_PROFILES_LIST_CACHE))
+                if oldest == cache_key:
+                    break
+                _PROFILES_LIST_CACHE.pop(oldest, None)
 
 
 def schedule_profiles_list_revalidate(cache_key: tuple, read_sync: Callable[[], dict[str, Any]]) -> None:

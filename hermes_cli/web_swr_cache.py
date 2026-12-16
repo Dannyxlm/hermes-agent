@@ -257,6 +257,20 @@ def verify_request_scope(
             surface=req_surface,
             cache_scope_cookie=cache_scope_cookie,
         )
+    if getattr(request.state, "token_authenticated", False) is True:
+        tp = getattr(request.state, "token_principal", None)
+        provider = str(getattr(tp, "provider", "") or "")
+        principal = str(getattr(tp, "principal", "") or "")
+        scopes = ",".join(sorted(str(s) for s in (getattr(tp, "scopes", ()) or ())))
+        cred = _credential_digest(request)
+        parts = f"token:{provider}:{principal}:{scopes}:{cred}"
+        return VerifiedRequestScope(
+            principal_id=f"token:{_digest(parts)}",
+            auth_variant="verified",
+            auth_required=auth_required,
+            surface=req_surface,
+            cache_scope_cookie=cache_scope_cookie,
+        )
 
     from hermes_cli.dashboard_auth.plugin_activation import has_plugin_activation_token
     try:
@@ -285,10 +299,17 @@ def verify_request_scope(
             cache_scope_cookie="",
         )
 
-    # 4. Loopback mode (web_server.app with auth_required=False) vs bare router test app
+    # 4. Loopback mode (web_server.app or web_server_read_plane with auth_required=False) vs bare router test app
     if app is not None:
-        from hermes_cli import web_server
-        if web_server._has_valid_session_token(request):
+        from hermes_cli.read_plane_mode import is_read_plane_only
+
+        if is_read_plane_only() or getattr(app_state, "read_plane_only", False) is True:
+            from hermes_cli.web_server_read_plane import _has_valid_read_plane_session_token
+            has_loopback_token = _has_valid_read_plane_session_token(request)
+        else:
+            from hermes_cli import web_server
+            has_loopback_token = web_server._has_valid_session_token(request)
+        if has_loopback_token:
             cred = _credential_digest(request)
             return VerifiedRequestScope(
                 principal_id=f"loopback:{cred or 'token'}",

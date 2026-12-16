@@ -31,6 +31,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.routing import Route
 
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
@@ -260,7 +261,17 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
 
     @app.api_route("/api/health", methods=["GET", "HEAD"])
     async def read_plane_health():
-        return {"status": "ok", "role": "read_plane", "read_only": True}
+        from hermes_cli.read_plane_manifest import MANIFEST_SCHEMA_VERSION
+
+        route_count = len({r.path for r in app.routes if isinstance(r, Route)})
+        return {
+            "status": "ok",
+            "role": "read_plane",
+            "read_only": True,
+            "unserved_status": READ_PLANE_UNSERVED_STATUS,
+            "read_plane_manifest_schema_version": MANIFEST_SCHEMA_VERSION,
+            "read_plane_route_count": route_count,
+        }
 
     @app.api_route(SNAPSHOT_PATH, methods=["GET", "HEAD"])
     async def widget_snapshot(request: Request):

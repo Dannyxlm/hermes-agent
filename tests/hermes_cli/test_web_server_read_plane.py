@@ -136,9 +136,19 @@ def test_read_plane_health_allowlist_method_and_host_gates(tmp_path, monkeypatch
 
     with TestClient(app) as client:
         # 1. Public health check (GET & HEAD) with no auth token
+        from hermes_cli.read_plane_manifest import MANIFEST_SCHEMA_VERSION, build_read_plane_manifest
+
+        expected_route_count = len(build_read_plane_manifest(read_plane_app=app)["read_plane_routes"])
         resp = client.get("/api/health", headers={"Host": "127.0.0.1"})
         assert resp.status_code == 200
-        assert resp.json() == {"status": "ok", "role": "read_plane", "read_only": True}
+        assert resp.json() == {
+            "status": "ok",
+            "role": "read_plane",
+            "read_only": True,
+            "unserved_status": 503,
+            "read_plane_manifest_schema_version": MANIFEST_SCHEMA_VERSION,
+            "read_plane_route_count": expected_route_count,
+        }
 
         head_resp = client.head("/api/health", headers={"Host": "127.0.0.1"})
         assert head_resp.status_code == 200

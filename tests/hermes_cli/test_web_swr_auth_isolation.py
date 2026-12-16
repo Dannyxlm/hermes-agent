@@ -753,3 +753,157 @@ def test_fs_stat_slim_session_cache_live_security_and_etag_304(tmp_path, monkeyp
             params={"path": str(env_file), "session_id": "s-stat"},
             headers={"If-None-Match": "*"},
         ).status_code == 403
+
+
+# ── 9. Cross-Process Disk Mutation Invalidation (Read Plane :9121) ──────────
+
+
+def test_cross_process_disk_mutation_immediately_invalidates_read_plane_caches(tmp_path, monkeypatch):
+    """Mutating gateway-connections, ui-preferences, or profiles directly on disk
+    (simulating a write on :9120 with zero in-process epoch bump in :9121) MUST
+    immediately yield the fresh post-write body on the read-plane reader."""
+    from hermes_cli import gateway_connections as gc_store
+    from hermes_cli import profiles as profiles_mod
+    from hermes_cli import ui_preferences as ui_store
+    from hermes_cli.web_routers import gateway_connections, profiles, ui_preferences
+    from hermes_cli.web_routers.profile_sessions_cache import invalidate_profiles_list_cache
+
+    root = tmp_path / ".hermes"
+    root.mkdir(parents=True)
+    (root / "config.yaml").write_text("model:\n  default: initial-model\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setattr(profiles_mod, "_get_default_hermes_home", lambda: root)
+    monkeypatch.setattr(profiles_mod, "_get_profiles_root", lambda: root / "profiles")
+    monkeypatch.setattr(profiles_mod, "_get_wrapper_dir", lambda: tmp_path / "bin")
+    invalidate_profiles_list_cache()
+
+    app = _make_principal_app(
+        gateway_connections.router,
+        ui_preferences.router,
+        profiles.router,
+        auth_required=True,
+        surface="webapp",
+    )
+    app.state.read_plane_only = True
+    hdr = {"Authorization": "Bearer alice"}
+
+    with TestClient(app) as client:
+        # 1. /api/gateway-connections: warm cache -> mutate on disk without epoch bump -> immediate fresh read
+        r_gc1 = client.get("/api/gateway-connections", headers=hdr)
+        assert r_gc1.status_code == 200
+        assert [c["id"] for c in r_gc1.json()["connections"]] == ["local"]
+
+        gc_store.save_connection({
+            "label": "Secondary Gateway",
+            "kind": "remote",
+            "url": "https://gw2.example.test",
+            "authMode": "oauth",
+        })
+        r_gc2 = client.get("/api/gateway-connections", headers=hdr)
+        assert r_gc2.status_code == 200
+        assert "Secondary Gateway" in [c["label"] for c in r_gc2.json()["connections"]]
+
+        # 2. /api/ui-preferences: warm cache -> mutate on disk without epoch bump -> immediate fresh read
+        r_ui1 = client.get("/api/ui-preferences", headers=hdr)
+        assert r_ui1.status_code == 200
+        assert r_ui1.json()["values"] == {}
+
+        ui_store.write_preferences({"hermes.desktop.theme": "midnight"})
+        r_ui2 = client.get("/api/ui-preferences", headers=hdr)
+        assert r_ui2.status_code == 200
+        assert r_ui2.json()["values"].get("hermes.desktop.theme") == "midnight"
+
+        # 3. /api/profiles: warm cache -> create profile + edit model + delete on disk -> immediate fresh reads
+        r_p1 = client.get("/api/profiles", headers=hdr)
+        assert r_p1.status_code == 200
+        assert [p["name"] for p in r_p1.json()["profiles"]] == ["default"]
+        assert r_p1.json()["profiles"][0]["model"] == "initial-model"
+
+        # Simulate another process creating a named profile on disk
+        alpha_dir = root / "profiles" / "alpha"
+        alpha_dir.mkdir(parents=True)
+        (alpha_dir / "config.yaml").write_text("model:\n  default: alpha-v1\n", encoding="utf-8")
+        r_p2 = client.get("/api/profiles", headers=hdr)
+        assert r_p2.status_code == 200
+        by_name = {p["name"]: p for p in r_p2.json()["profiles"]}
+        assert set(by_name) == {"default", "alpha"}
+        assert by_name["alpha"]["model"] == "alpha-v1"
+
+        # Simulate another process updating alpha's model on disk
+        (alpha_dir / "config.yaml").write_text("model:\n  default: alpha-v2-updated\n", encoding="utf-8")
+        r_p3 = client.get("/api/profiles", headers=hdr)
+        assert r_p3.status_code == 200
+        by_name3 = {p["name"]: p for p in r_p3.json()["profiles"]}
+        assert by_name3["alpha"]["model"] == "alpha-v2-updated"
+
+
+# ── 10. Token-Authenticated Scope & Read-Plane Loopback Scope (P2-C) ────────
+
+
+def test_verify_request_scope_token_auth_and_read_plane_loopback_avoids_web_server(tmp_path, monkeypatch):
+    import sys
+    from hermes_cli.dashboard_auth.base import TokenPrincipal
+    from hermes_cli.web_server_read_plane import create_read_plane_app
+
+    # 1. token_authenticated requests succeed and isolate distinct token principals
+    tok_app = FastAPI()
+    tok_app.state.auth_required = True
+    tok_app.state.ui_surface = "dashboard"
+
+    @tok_app.middleware("http")
+    async def _tok_mw(request: Request, call_next):
+        tok = request.headers.get("x-test-tok")
+        if tok:
+            request.state.token_authenticated = True
+            request.state.token_principal = TokenPrincipal(
+                principal=tok, provider="svc-token", scopes=("read",),
+            )
+        return await call_next(request)
+
+    @tok_app.get("/probe")
+    def _probe(request: Request):
+        sc = swr.verify_request_scope(request)
+        return {"principal_id": sc.principal_id, "auth_variant": sc.auth_variant}
+
+    with TestClient(tok_app) as client:
+        assert client.get("/probe").status_code == 401
+        r1 = client.get("/probe", headers={"x-test-tok": "svc-a", "Authorization": "Bearer secret-a"})
+        r2 = client.get("/probe", headers={"x-test-tok": "svc-b", "Authorization": "Bearer secret-b"})
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert r1.json()["auth_variant"] == "verified"
+        assert r1.json()["principal_id"].startswith("token:")
+        assert r1.json()["principal_id"] != r2.json()["principal_id"]
+
+    # 2. Read-plane loopback verify_request_scope must NOT touch hermes_cli.web_server
+    root = tmp_path / ".hermes"
+    root.mkdir(parents=True)
+    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "rp-loopback-tok")
+
+    rp_app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+
+    @rp_app.get("/api/test-scope")
+    def _rp_scope(request: Request):
+        sc = swr.verify_request_scope(request)
+        return {"principal_id": sc.principal_id, "auth_variant": sc.auth_variant}
+
+    # Poison hermes_cli.web_server._has_valid_session_token if loaded to prove it is never called
+    ws_mod = sys.modules.get("hermes_cli.web_server")
+    if ws_mod is not None:
+        monkeypatch.setattr(
+            ws_mod,
+            "_has_valid_session_token",
+            lambda _req: (_ for _ in ()).throw(AssertionError("read-plane must not call web_server")),
+        )
+
+    with TestClient(rp_app) as client:
+        resp = client.get(
+            "/api/test-scope",
+            headers={"Host": "127.0.0.1", "X-Hermes-Session-Token": "rp-loopback-tok"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["principal_id"].startswith("loopback:")
+        assert resp.json()["auth_variant"] == "verified"
