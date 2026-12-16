@@ -30,6 +30,7 @@ import {
   L1_HOT_BOOT_SHELL_MAX_BYTES,
   loadHotBootShell,
   markHotBootShellPainted,
+  persistTranscriptTailWithIdb,
   readSwrIdbTranscriptTail,
   readSwrIdbValue,
   saveHotBootShell,
@@ -510,6 +511,13 @@ describe('swr-idb hardened principal-scoped IndexedDB SWR', () => {
     expect(await writeSwrIdbTranscriptTail('idb-sess', [msg('m-idb', 'idb-body')], { profile: 'default' })).toBe(true)
     expect(window.localStorage.getItem('hermes.transcript-tail.v2-index')).toBeNull()
     expect(window.localStorage.getItem(L1_HOT_BOOT_SHELL_KEY)).not.toBeNull()
+
+    // Subsequent chat switches via persistTranscriptTailWithIdb must NOT rewrite legacy localStorage tails.
+    persistTranscriptTailWithIdb('idb-sess-2', [msg('m-idb-2', 'idb-body-2')], { profile: 'default' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(window.localStorage.getItem('hermes.transcript-tail.v2-index')).toBeNull()
+    expect(await readSwrIdbTranscriptTail('idb-sess-2', { profile: 'default' })).toHaveLength(1)
 
     // Non-blocking GatewayConnectingOverlay when cached shell is painted.
     $desktopBoot.set({

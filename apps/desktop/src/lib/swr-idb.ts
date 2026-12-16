@@ -831,7 +831,10 @@ export function persistTranscriptTailWithIdb(
   messages: ChatMessage[],
   scope?: TranscriptTailScope
 ): void {
-  saveTranscriptTail(storedSessionId, messages, scope)
+  if (!swrIdbActivated) {
+    saveTranscriptTail(storedSessionId, messages, scope)
+  }
+
   scheduleSwrIdbTranscriptTailWrite(storedSessionId, messages, scope)
 }
 
