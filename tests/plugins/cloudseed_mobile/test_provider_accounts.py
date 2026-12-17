@@ -41,9 +41,11 @@ def test_grok_probe_maps_used_weekly_percent(monkeypatch, grok_entry, base_url, 
     result = accounts._probe_usage('xai-oauth', grok_entry)
 
     assert result['status'] == 'available'
-    assert result['windows'] == [{'label': 'Current week', 'used_percent': percent,
-                                 'remaining_percent': 100 - percent,
-                                 'reset_at': PERIOD_END, 'detail': None}]
+    [window] = result['windows']
+    observed = window.pop('observed_at')
+    assert observed == result['fetched_at'][:19] + 'Z'  # the same reading, in whole seconds
+    assert window == {'kind': 'weekly', 'label': 'Current week', 'used_percent': percent,
+                      'remaining_percent': 100 - percent, 'reset_at': PERIOD_END, 'detail': None}
     get_json.assert_called_once_with(BILLING_URL, {
         'Authorization': f'Bearer {grok_entry.access_token}', 'X-XAI-Token-Auth': 'xai-grok-cli',
         'x-userid': 'user-a', 'x-grok-client-version': '1.0.45',

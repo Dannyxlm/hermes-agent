@@ -1,0 +1,159 @@
+{
+  "ok": true,
+  "profile_id": "default",
+  "generated_at": "2026-12-17T19:24:55.878118Z",
+  "providers": [
+    {
+      "id": "anthropic",
+      "display_name": "Anthropic",
+      "strategy": "smart",
+      "revision": "4bb2ca44978f2de348d6b096d35db8fdb465f875a5e0c38d962652f0b8ae0204",
+      "scope": "shared_root",
+      "scope_label": "Shared Ava accounts",
+      "can_set_primary": true,
+      "read_only_reason": null,
+      "primary_id": "ant-primary",
+      "pin": null,
+      "accounts": [
+        {
+          "id": "ant-primary",
+          "label": "Primary-ANT",
+          "priority": 0,
+          "is_primary": true,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": false,
+          "usage": {
+            "status": "unknown",
+            "fetched_at": null,
+            "stale": false,
+            "refreshing": false,
+            "windows": [],
+            "message": "Usage has not been loaded."
+          }
+        },
+        {
+          "id": "ant-backup",
+          "label": "Backup-ANT",
+          "priority": 1,
+          "is_primary": false,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": true,
+          "usage": {
+            "status": "unknown",
+            "fetched_at": null,
+            "stale": false,
+            "refreshing": false,
+            "windows": [],
+            "message": "Usage has not been loaded."
+          }
+        }
+      ]
+    },
+    {
+      "id": "openai-codex",
+      "display_name": "Codex",
+      "strategy": "smart",
+      "revision": "ced6a36a57056fec941a2760a81c88b455e6713d0f9eff8b797c7fe688dbb471",
+      "scope": "shared_root",
+      "scope_label": "Shared Ava accounts",
+      "can_set_primary": true,
+      "read_only_reason": null,
+      "primary_id": "codex-work",
+      "pin": {
+        "account_id": "codex-spare",
+        "until": "2026-12-18T01:24:49Z"
+      },
+      "accounts": [
+        {
+          "id": "codex-work",
+          "label": "Work-Codex",
+          "priority": 0,
+          "is_primary": true,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": false,
+          "usage": {
+            "status": "unknown",
+            "fetched_at": null,
+            "stale": false,
+            "refreshing": false,
+            "windows": [],
+            "message": "Usage has not been loaded."
+          }
+        },
+        {
+          "id": "codex-spare",
+          "label": "Spare-Codex",
+          "priority": 1,
+          "is_primary": false,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": false,
+          "usage": {
+            "status": "unknown",
+            "fetched_at": null,
+            "stale": false,
+            "refreshing": false,
+            "windows": [],
+            "message": "Usage has not been loaded."
+          }
+        }
+      ]
+    },
+    {
+      "id": "xai-oauth",
+      "display_name": "Grok",
+      "strategy": "smart",
+      "revision": "a4d29c96171d7567ccd37a44a19d3007bc6765d20f036b94b3452e2ba0ef5c0b",
+      "scope": "shared_root",
+      "scope_label": "Shared Ava accounts",
+      "can_set_primary": true,
+      "read_only_reason": null,
+      "primary_id": "grok-team",
+      "pin": null,
+      "accounts": [
+        {
+          "id": "grok-team",
+          "label": "Team-Grok",
+          "priority": 0,
+          "is_primary": true,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": false,
+          "usage": {
+            "status": "unknown",
+            "fetched_at": null,
+            "stale": false,
+            "refreshing": false,
+            "windows": [],
+            "message": "Usage has not been loaded."
+          }
+        }
+      ]
+    }
+  ],
+  "api_credit_accounts": [
+    {
+      "id": "openai-api-primary",
+      "label": "Primary",
+      "family": "openai"
+    },
+    {
+      "id": "claude-api",
+      "label": "Primary",
+      "family": "anthropic"
+    }
+  ]
+}

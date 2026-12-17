@@ -75,7 +75,7 @@ from hermes_cli.auth_minimax import (
     _refresh_minimax_oauth_state, build_minimax_oauth_token_provider,
     resolve_minimax_oauth_runtime_credentials)
 from hermes_cli.auth_xai import (
-    XAI_GROK_PROXY_REQUIRED_HEADERS, _login_xai_oauth, _read_xai_oauth_tokens, _refresh_xai_oauth_tokens,
+    XAI_GROK_PROXY_REQUIRED_HEADERS, _apply_xai_singleton_pool_label, _keep_owner_xai_label, _login_xai_oauth, _read_xai_oauth_tokens, _refresh_xai_oauth_tokens,
     _save_xai_oauth_tokens, _write_through_xai_oauth_to_global_root, _xai_access_token_is_expiring,
     _xai_oauth_device_code_login, _xai_oauth_discovery, _xai_oauth_poll_device_token,
     _xai_oauth_request_device_code, _xai_proactive_refresh_skew_seconds, _xai_validate_inference_base_url,
@@ -866,7 +866,7 @@ def _persist_provider_state_to_store(
     """Merge one provider into a specific auth store under that store's lock."""
     with _auth_store_lock(target_path=target_path):
         auth_store = _load_auth_store(target_path)
-        _store_provider_state(auth_store, provider_id, dict(state), set_active=set_active)
+        _store_provider_state(auth_store, provider_id, _keep_owner_xai_label(auth_store, provider_id, state), set_active=set_active)
         return _save_auth_store(auth_store, target_path=target_path)
 
 
@@ -1162,8 +1162,7 @@ def write_credential_pool(
         sanitized = [
             sanitize_borrowed_credential_payload(e, provider_id) if isinstance(e, dict) else e
             for e in entries]
-        existing_list = pool.get(provider_id)
-        existing_list = existing_list if isinstance(existing_list, list) else []
+        existing_list = found if isinstance(found := pool.get(provider_id), list) else []
         existing_by_id = _entry_ids(existing_list)
         new_ids = set(_entry_ids(sanitized))
         status_cleared = {cid for cid in (status_cleared_ids or ()) if cid}
@@ -1180,6 +1179,7 @@ def write_credential_pool(
             if disk_id and disk_id not in new_ids and disk_id not in removed:
                 merged.append(sanitize_borrowed_credential_payload(disk_entry, provider_id))
         _arbitrate_pool_order(provider_id, auth_store, merged, existing_by_id, order)
+        _apply_xai_singleton_pool_label(provider_id, auth_store, merged)
         pool[provider_id] = merged
         _save_auth_store(auth_store)
         return merged

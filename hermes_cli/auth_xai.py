@@ -130,6 +130,44 @@ def _write_through_xai_oauth_to_global_root(state: dict[str, Any]) -> None:
         logger.debug("xAI OAuth: write-through to global root failed: %s", exc)
 
 
+def _owner_xai_state(store: dict[str, Any]) -> dict[str, Any]:
+    providers = store.get("providers") if isinstance(store, dict) else None
+    state = providers.get("xai-oauth") if isinstance(providers, dict) else None
+    return state if isinstance(state, dict) else {}
+
+
+def _xai_singleton_label(state: dict[str, Any]) -> str:
+    """The owner-set display name on ``providers.xai-oauth``, or "" when unset or unusable."""
+    label = state.get("label")
+    if not isinstance(label, str):
+        return ""
+    label = label.strip()
+    return label if label and len(label) <= 80 and label.isprintable() else ""
+
+
+def _apply_xai_singleton_pool_label(provider_id: str, store: dict[str, Any], rows: list[Any]) -> bool:
+    """Give the ``device_code`` row the owning store's display name, not a stale snapshot's."""
+    label = _xai_singleton_label(_owner_xai_state(store)) if provider_id == "xai-oauth" else ""
+    changed = False
+    for index, row in enumerate(rows if label else ()):
+        if isinstance(row, dict) and row.get("source") == "device_code" and row.get("label") != label:
+            rows[index] = {**row, "label": label}
+            changed = True
+    return changed
+
+
+def _keep_owner_xai_label(store: dict[str, Any], provider_id: str, state: dict[str, Any]) -> dict[str, Any]:
+    """A token write-through is not a display-setting write: a borrower may have read the
+    singleton before the owner renamed it, so the owning store's label (or its absence) wins."""
+    state = dict(state)
+    owner = _owner_xai_state(store)
+    if provider_id == "xai-oauth" and "label" in owner:
+        state["label"] = owner["label"]
+    elif provider_id == "xai-oauth":
+        state.pop("label", None)
+    return state
+
+
 def _save_xai_oauth_tokens(
     tokens: dict[str, Any], *, discovery: Optional[dict[str, Any]] = None, redirect_uri: str = "",
     last_refresh: Optional[str] = None, auth_mode: str = "oauth_device_code",

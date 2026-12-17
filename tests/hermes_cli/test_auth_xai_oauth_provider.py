@@ -591,6 +591,75 @@ def test_credential_pool_seeds_xai_oauth_from_singleton(tmp_path, monkeypatch):
     assert entry.base_url == DEFAULT_XAI_OAUTH_BASE_URL
 
 
+def test_xai_singleton_label_survives_reseed_and_stale_pool_write(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from agent.credential_pool import load_pool, persist_pool_entries
+    from hermes_cli import auth
+    import hermes_constants
+
+    root = tmp_path / "hermes"
+    fresh = _jwt_with_exp(int(time.time()) + 7200)
+    path = _setup_hermes_auth(root, access_token=fresh)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: root)
+    original = load_pool("xai-oauth").entries()[0]
+    store = json.loads(path.read_text())
+    store["providers"]["xai-oauth"]["label"] = "Personal Grok"
+    manual = replace(original, id="manual-row", source="manual:fixture", priority=7, label="Other Grok")
+    store["credential_pool"]["xai-oauth"].append(manual.to_dict())
+    path.write_text(json.dumps(store))
+
+    def assert_saved_label():
+        rows = {row["source"]: row for row in auth.read_credential_pool("xai-oauth")}
+        assert rows["device_code"]["label"] == "Personal Grok"
+        assert rows["device_code"]["id"] == original.id
+        assert rows["device_code"]["priority"] == original.priority
+        assert rows[manual.source] == manual.to_dict()
+
+    seeded = load_pool("xai-oauth").entries()[0]
+    assert seeded.label == "Personal Grok"
+    assert_saved_label()
+
+    rotated = replace(original, access_token=_jwt_with_exp(int(time.time()) + 9000),
+                      refresh_token="rotated-fixture", last_refresh="2030-01-08T00:00:00Z")
+    for home in (root, root / "profiles" / "worker"):
+        home.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        pool = load_pool("xai-oauth")
+        assert pool.entries()[0].label == "Personal Grok"
+        pool._sync_device_code_entry_to_auth_store(rotated)
+        persist_pool_entries("xai-oauth", [rotated.to_dict()])
+        assert_saved_label()
+        assert auth.get_provider_auth_state("xai-oauth")["label"] == "Personal Grok"
+    assert not (root / "profiles" / "worker" / "auth.json").exists()
+
+
+def test_borrowed_xai_singleton_write_through_cannot_restore_old_display_label(tmp_path, monkeypatch):
+    import hermes_constants
+    from hermes_cli import auth
+
+    root = tmp_path / "hermes"
+    path = _setup_hermes_auth(root)
+    root_store = json.loads(path.read_text())
+    latest = root_store["providers"]["xai-oauth"]
+    latest["label"] = "Current name"
+    path.write_text(json.dumps(root_store))
+    borrower = root / "profiles" / "worker"
+    borrower.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(borrower))
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: root)
+    stale = {**latest, "label": "Old name", "tokens": {**latest["tokens"], "access_token": "rotated-fixture"}}
+
+    # The write-through callers (pool refresh and side-tool refresh) both land here.
+    auth._persist_provider_state_to_store("xai-oauth", stale, path)
+
+    saved = json.loads(path.read_text())["providers"]["xai-oauth"]
+    assert saved["label"] == "Current name"
+    assert saved["tokens"] == stale["tokens"]
+    assert not (borrower / "auth.json").exists()
+
+
 def test_credential_pool_device_code_seed_respects_suppression(tmp_path, monkeypatch):
     from agent.credential_pool import load_pool
     from hermes_cli.auth import suppress_credential_source
