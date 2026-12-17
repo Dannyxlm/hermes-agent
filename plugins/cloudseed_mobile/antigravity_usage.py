@@ -4,7 +4,8 @@ A read counts only with a free-use receipt: ``command.name == "usage"``, zero tu
 strict-integer zero token counters. Anything that is not evidence of a free read (partial output,
 an unparseable or changed reply, a nonzero counter) latches ``paused`` and stops polling until an
 explicit recheck succeeds. A silent timeout gets one later retry; a second in a row also pauses.
-Between reads the last verified pools carry over for at most 20 minutes, never once paused.
+A verified reading is served for at most 20 minutes (carried over while a later read is late or
+failed, never once paused), and a window is dropped once its reset time passes.
 
 Metadata reads never spawn ``agy``; only the explicit usage route runs (or awaits) the probe.
 Turning ``cloudseed_mobile.antigravity_usage`` off drops all state and fences in-flight probes.
@@ -134,6 +135,13 @@ def run_probe(home: Path) -> tuple[str, list[dict], float]:
         return "paused", [], now
 
 
+def _current(pools: list[dict], now: float) -> list[dict]:
+    """Pools with only the windows whose reset is still ahead: after it, the reading is wrong."""
+    def ahead(window):
+        return window["reset_at"] is None or datetime.fromisoformat(window["reset_at"]).timestamp() > now
+    return [{**pool, "windows": [w for w in pool["windows"] if ahead(w)]} for pool in pools]
+
+
 class _Meter:
     def __init__(self):
         self.lock = threading.RLock()  # a job that settles at submit runs its callback under it
@@ -153,12 +161,14 @@ class _Meter:
 
     def view(self, now: float) -> dict:
         status = self.status
+        fresh = self.verified_at is not None and now - self.verified_at <= CARRY_OVER
+        if status == "ok" and not fresh:
+            status = "unknown"  # an old read is no reading, never a live one
         if status == "unknown" and self.job is not None:
             status = "loading"
         transient = status in ("delayed", "unavailable")
-        carried = (transient and self.verified_at is not None and now - self.verified_at <= CARRY_OVER)
-        pools = self.pools if status == "ok" or carried else []
-        observed = self.verified_at if pools else self.outcome_at
+        pools = _current(self.pools, now) if fresh and (status == "ok" or transient) else []
+        observed = self.verified_at if pools else None if status in ("unknown", "loading") else self.outcome_at
         return {"status": status, "paused": self.paused, "delayed": transient,
                 "refreshing": self.job is not None, "observed_at": iso(observed) if observed else None,
                 "message": None if status == "ok" else _MESSAGES[status],

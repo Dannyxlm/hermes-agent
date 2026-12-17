@@ -114,7 +114,8 @@ def read_reference(raw: str, host_home: Path) -> str | None:
         if not path.resolve(strict=True).is_relative_to((host_home / ".config").resolve(strict=True)):
             return None
         owner = os.getuid() if hasattr(os, "getuid") else None  # windows-footgun: ok (gated; no owner check there, so refuse)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             if (not stat.S_ISREG(info.st_mode) or owner is None or info.st_uid != owner
@@ -276,17 +277,21 @@ def _window(now: float) -> tuple[int, int]:
 
 
 def _verified(index: int, plan: _Credentials, header: bytes, primary: bytes, accepted: set, check: Future | None) -> bool:
-    """A secondary org must be a distinct organization, and the one its verify key belongs to."""
+    """A secondary org must be a distinct organization, and the one its verify key belongs to.
+    Without a verify key, distinct from the primary is the only check, so the primary must answer."""
     if index == 0:
         return True
     if not header or header == primary or header in accepted:
         return False
-    return not plan.org.verify_key_env or (check is not None and check.result()[1] == header)
+    if not plan.org.verify_key_env:
+        return bool(primary)
+    return check is not None and check.result()[1] == header
 
 
 def collect(plans: list[_Credentials], op: _OnePassword | None, host_home: Path,
-            accounts: list[dict], db_path: Path, now: float | None = None) -> dict:
-    now = time.time() if now is None else now
+            accounts: list[dict], db_path: Path, now: float) -> dict:
+    """One report for the UTC day of ``now``, the requesting call's clock, so a collection that
+    finishes after midnight still answers the request that started it."""
     start, midnight = _window(now)
     url = COSTS_URL.format(start=start, end=midnight + 86400)
     with ThreadPoolExecutor(max_workers=2 * len(plans) + 1, thread_name_prefix="api-spend-read") as pool:
@@ -376,14 +381,14 @@ def _finish(entry: _Cache, future: Future):
 
 def refresh(home: Path, key: str, make_job, *, force: bool) -> dict | None:
     """Return a fresh-enough report, running (or joining) one bounded collection if needed.
-    ``make_job`` runs on the request thread only when a collection starts, and returns the
-    zero-argument collection (credentials already resolved) for the worker."""
+    ``make_job(now)`` runs on the request thread only when a collection starts, and returns the
+    zero-argument collection (credentials already resolved) for the worker, reporting for ``now``."""
     now = time.time()
     entry = _cache(home)
     with entry.lock:
         if cached(home, key, now, max_age=REFRESH_RETRY if force else CACHE_TTL) is None and entry.job is None:
             entry.job_scope = (key, _window(now)[1])
-            future = _executor.submit(make_job())
+            future = _executor.submit(make_job(now))
             entry.job = future
             future.add_done_callback(lambda f: _finish(entry, f))
         future = entry.job
@@ -391,4 +396,4 @@ def refresh(home: Path, key: str, make_job, *, force: bool) -> dict | None:
         wait([future], timeout=ROUTE_WAIT)
         if future.done():
             _finish(entry, future)  # identity guard makes the callback a no-op afterwards
-    return cached(home, key, time.time())
+    return cached(home, key, now)

@@ -266,22 +266,25 @@ Additive fields; older servers omit them and clients fall back to the fields abo
   last 24h; `stale` after 20 minutes. When no fresher live probe exists, `usage` comes from the
   router's metered windows (`session`, `weekly`, `period`, `fable`, `opus`, `sonnet`), each with its
   own `observed_at`; non-finite or out-of-range percentages, readings older than 24h or more than
-  120s ahead are dropped, and the reading is `stale` when its newest window is over 20 minutes old.
+  120s ahead, and windows whose `reset_at` has passed are dropped (the old percentage is known to
+  be wrong), and the reading is `stale` when its newest window is over 20 minutes old.
 - `profile_pools` (`default` profile only, else `[]`): read-only pools other profiles own, from
   `profiles/<name>/state/account_router.json` (name `[a-z0-9][a-z0-9_-]{0,63}`, no symlinks, written
   in the last 24h, at most 32 profiles; rows deduplicated against the root's and capped at 160 in
   all). Pool: `{profile_id,id,display_name,scope:"other_profile",scope_label,can_set_primary:false,
   read_only_reason,accounts}`; account ids are opaque hashes, `status` is `ready` only when the
-  router has a recent reading.
+  router has a reading from the last 24h (it stays `ready`, with no windows, after they reset).
 - `antigravity` (`default` profile with `cloudseed_mobile.antigravity_usage: true`, else `null`):
   `{status,paused,delayed,refreshing,observed_at,message,pools:[{id:"gemini"|"3p",label,windows}]}`.
   Only `/provider/accounts/usage?provider=antigravity&refresh=1` runs the host account's
   `~/.local/bin/agy usage --json` (35s, fixed argv, minimal environment, no update or browser). A read
   counts only with a free-use receipt (`command.name == "usage"`, zero turns, five strict-integer
   zero token counters); anything else (partial output, unparseable or changed reply) latches
-  `paused` until `recheck=1` succeeds. One silent timeout is `delayed`; a second pauses. Between
-  reads the last verified pools carry over for 20 minutes. Disabled buckets and windows whose reset
-  has passed are omitted. Turning the setting off drops all state and fences in-flight probes.
+  `paused` until `recheck=1` succeeds. One silent timeout is `delayed`; a second pauses. A verified
+  reading is served for at most 20 minutes (as `ok`, or carried over while a later read is late or
+  failed); after that the state reads `unknown` until the next read. Disabled buckets and windows
+  whose reset has passed (checked when served, not only when read) are omitted. Turning the setting
+  off drops all state and fences in-flight probes.
 - `api_spend` (`default` profile; on metadata only while a report is warm): month-to-date OpenAI
   organization spend plus this home's UTC-month call counts. Opt in with
   `cloudseed_mobile.api_spend_orgs`, a list of `{id,label,family:"openai",admin_key_env,

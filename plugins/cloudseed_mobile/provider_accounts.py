@@ -360,11 +360,11 @@ def get_api_spend(*, refresh=False):
         if spend:
             orgs, credit, key = spend
 
-            def job():
+            def job(now):
                 # Secrets resolve here, on the request thread inside the profile's secret scope.
                 host = scope.host_home()
                 plans, op = api_spend.credentials(orgs, cfg, host)
-                return lambda: api_spend.collect(plans, op, host, credit, home / "state.db")
+                return lambda: api_spend.collect(plans, op, host, credit, home / "state.db", now)
             report = api_spend.refresh(home, key, job, force=refresh)
         return {"ok": True, "profile_id": profile_id, "generated_at": _now(),
                 "cloudgauge_version": CLOUDGAUGE_VERSION, "api_spend": report}

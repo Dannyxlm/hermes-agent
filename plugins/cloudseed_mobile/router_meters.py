@@ -58,7 +58,8 @@ def stable_id(provider: str, entry_id: str) -> str:
 def read_snapshot(path: Path, *, now: float, max_age: float | None = None) -> dict | None:
     """A version-1 router snapshot, or None. Never follows a symlinked file."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return None
     try:
@@ -141,6 +142,8 @@ def _window(raw, stamps: dict, now: float) -> tuple[float, dict] | None:
         return None
     if reset is not None and (not finite(reset) or not 0 <= reset <= _MAX_EPOCH):
         return None
+    if reset is not None and reset <= now:
+        return None  # the window rolled over: its old percentage is known to be wrong
     name = scope or kind
     return stamp, {"kind": name, "label": WINDOW_LABELS[name], "used_percent": float(used),
                    "remaining_percent": 100.0 - used,
@@ -167,6 +170,13 @@ def router_usage(meter: dict, now: float) -> tuple[dict, float] | None:
              "refreshing": False, "message": None,
              "windows": [found[kind][1] for kind in WINDOW_LABELS if kind in found]}
     return usage, newest
+
+
+def metered_recently(meter: dict, now: float) -> bool:
+    """The router has a valid reading for this row in the last 24h, even if its windows rolled over."""
+    stamps = _mapping(meter, "extras").get("window_fetched_at")
+    return isinstance(stamps, dict) and any(
+        finite(stamp) and _observed_age(stamp, now) is not None for stamp in list(stamps.values())[:32])
 
 
 def _entry_ids(state: dict, provider: str) -> list[str]:
@@ -200,9 +210,11 @@ def profile_snapshots(root: Path, now: float) -> list[tuple[str, dict]]:
     return found
 
 
-def _unreported() -> dict:
+def _unreported(ready: bool) -> dict:
+    message = ("Quota windows reset since the last reading." if ready
+               else "This profile's router has not reported usage.")
     return {"status": "unknown", "fetched_at": None, "stale": False, "refreshing": False,
-            "windows": [], "message": "This profile's router has not reported usage."}
+            "windows": [], "message": message}
 
 
 def profile_pools(root: Path, seen: set[tuple[str, str]], budget: int, now: float, label_for, display_names) -> list[dict]:
@@ -221,15 +233,16 @@ def profile_pools(root: Path, seen: set[tuple[str, str]], budget: int, now: floa
                 budget -= 1
                 meter = meter_for(state, provider, entry_id)
                 metered = router_usage(meter, now)
+                ready = metered_recently(meter, now)
                 accounts.append({
                     "id": stable_id(provider, entry_id),
                     "label": label_for(_mapping(labels, provider).get(entry_id), index + 1),
                     "priority": index, "is_primary": index == 0,
                     # The router only meters rows whose saved login answered; nothing else is known.
-                    "status": "ready" if metered else "unknown", "retry_after": None,
+                    "status": "ready" if ready else "unknown", "retry_after": None,
                     "can_set_primary": False, "read_only_reason": reason, "manual_only": False,
                     "plan": plan_label(meter), "banked_resets": banked_resets(provider, meter, now),
-                    "usage": metered[0] if metered else _unreported(),
+                    "usage": metered[0] if metered else _unreported(ready),
                 })
             if accounts:
                 pools.append({"profile_id": name, "id": provider, "display_name": display_names[provider],

@@ -215,6 +215,46 @@ _BAD_COSTS = {
 }
 
 
+def _orgs_without_verify_key(home):
+    from hermes_cli.config_backend import write_config_key
+    write_config_key(home.root / 'config.yaml', 'cloudseed_mobile.api_spend_orgs', [
+        {'id': 'primary', 'label': 'Primary', 'family': 'openai', 'admin_key_env': 'FIXTURE_ADMIN_KEY'},
+        {'id': 'secondary', 'label': 'Partner', 'family': 'openai', 'admin_key_env': 'FIXTURE_ADMIN_SECONDARY_KEY'}])
+
+
+def test_secondary_without_verify_key_needs_a_primary_answer(client, home, curl, monkeypatch):
+    _orgs_without_verify_key(home)
+    monkeypatch.setenv('FIXTURE_ADMIN_SECONDARY_KEY', SECONDARY_ADMIN)
+    monkeypatch.setattr(api_spend, 'REFRESH_RETRY', 0)
+    assert [o['status'] for o in client.get(P + '/api-spend').json()['api_spend']['orgs']] == ['reported', 'reported']
+    # The partner slot holds a key for the primary's own org while the primary read fails:
+    # with nothing to compare against, it is unverifiable, never the primary's spend.
+    curl.orgs[SECONDARY_ADMIN] = curl.orgs[ADMIN]
+    curl.replies[(ADMIN, api_spend.COSTS_URL.split('?')[0])] = subprocess.CalledProcessError(22, 'curl')
+    spend = client.get(P + '/api-spend', params={'refresh': 1}).json()['api_spend']
+    assert [o['status'] for o in spend['orgs']] == ['unavailable', 'unavailable'] and spend['status'] == 'unavailable'
+
+
+def test_collection_straddling_utc_midnight_still_answers_its_request(tmp_path, monkeypatch):
+    import time as real_time
+    midnight = 1_798_761_600  # a UTC midnight
+    clock = [midnight - 5]
+    monkeypatch.setattr(api_spend, 'time', SimpleNamespace(time=lambda: clock[0], monotonic=real_time.monotonic))
+    asked = []
+
+    def make_job(now):
+        asked.append(now)
+
+        def job():
+            clock[0] = midnight + 5  # the reads finish after midnight
+            return {'as_of': now}
+        return job
+    report = api_spend.refresh(tmp_path, 'fixture-key', make_job, force=True)
+    assert asked == [midnight - 5] and report == {'as_of': midnight - 5}
+    assert api_spend.refresh(tmp_path, 'fixture-key', make_job, force=False) == {'as_of': midnight + 5}  # new day, new read
+    assert asked == [midnight - 5, midnight + 5]
+
+
 @pytest.mark.parametrize('case', list(_BAD_COSTS))
 def test_failed_or_partial_costs_are_unavailable(client, home, curl, case):
     curl.replies[(ADMIN, api_spend.COSTS_URL.split('?')[0])] = _BAD_COSTS[case](_now())

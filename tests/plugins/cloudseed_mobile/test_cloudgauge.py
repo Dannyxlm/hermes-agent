@@ -124,6 +124,15 @@ def test_router_windows_drop_invalid_old_and_future_readings(monkeypatch, tmp_pa
     assert usage['stale'] is True
 
 
+def test_router_window_past_its_reset_is_never_served(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    _router(home, {'anthropic': {'ant-a': _meter('default_claude_max_5x', [
+        ('session', None, 80, NOW - 600, 900), ('weekly', None, 40, NOW + 86400, 900)])}})
+    usage = _account(accounts.get_accounts(), 'anthropic', 'ant-a')['usage']
+    # The session reset ten minutes ago: its 80% is known to be wrong, and no new value is inferred.
+    assert [(w['kind'], w['used_percent']) for w in usage['windows']] == [('weekly', 40.0)]
+
+
 def test_fresher_live_probe_wins_and_older_probe_yields_to_router(monkeypatch, tmp_path):
     home = _home(monkeypatch, tmp_path)
     _router(home, {'anthropic': {'ant-a': _meter('default_claude_max_5x', [('weekly', None, 70, None, 600)])}})
@@ -200,6 +209,17 @@ def test_other_profiles_pools_are_read_only_deduped_and_disambiguated(monkeypatc
     assert {_account(accounts.get_accounts(), 'anthropic', 'ant-a')['label']} <= labels
     codex = pools[1]['accounts'][0]
     assert codex['label'] == 'Account 1' and codex['banked_resets']['count'] == 2
+
+
+def test_profile_row_whose_windows_all_reset_stays_ready_without_windows(monkeypatch, tmp_path):
+    home = _home(monkeypatch, tmp_path)
+    _profile_router(home, 'helper', {'anthropic': {
+        'rolled': _meter('default_claude_ai', [('session', None, 90, NOW - 60, 600)]),
+        'silent': _meter('default_claude_ai', [('session', None, 10, NOW + 600, 90000)])}})
+    rolled, silent = accounts.get_accounts()['profile_pools'][0]['accounts']
+    assert rolled['status'] == 'ready' and rolled['usage']['windows'] == []
+    assert rolled['usage']['status'] == 'unknown' and 'reset' in rolled['usage']['message']
+    assert silent['status'] == 'unknown' and silent['usage']['windows'] == []  # its only reading is too old
 
 
 def test_profile_pools_respect_the_row_cap(monkeypatch, tmp_path):
@@ -357,6 +377,30 @@ def test_antigravity_reported_error_is_transient_and_carries_last_pools(monkeypa
     meter = agy._meter(tmp_path.resolve())
     meter.verified_at -= agy.CARRY_OVER + 1
     assert accounts.get_accounts()['antigravity']['pools'] == []  # carryover is bounded
+
+
+def test_antigravity_ok_reading_expires_after_twenty_minutes(monkeypatch, tmp_path, fake_agy):
+    queue, launches = fake_agy
+    _agy_home(monkeypatch, tmp_path)
+    queue(_receipt())
+    assert _refresh()['status'] == 'ok'
+    agy._meter(tmp_path.resolve()).verified_at -= agy.CARRY_OVER + 1
+    aged = accounts.get_accounts()['antigravity']
+    # Matches the never-read state: an old reading is never served as live.
+    assert {k: aged[k] for k in ('status', 'pools', 'observed_at', 'delayed', 'paused')} == {
+        'status': 'unknown', 'pools': [], 'observed_at': None, 'delayed': False, 'paused': False}
+    queue(_receipt())
+    assert _refresh()['status'] == 'ok' and launches() == 2
+
+
+def test_antigravity_window_past_its_reset_is_dropped_when_served(monkeypatch, tmp_path, fake_agy):
+    queue, _ = fake_agy
+    _agy_home(monkeypatch, tmp_path)
+    queue(_receipt())
+    assert [w['kind'] for w in _refresh()['pools'][0]['windows']] == ['session', 'weekly']
+    agy._meter(tmp_path.resolve()).pools[0]['windows'][0]['reset_at'] = '2000-01-01T00:00:00Z'  # reset passed since
+    served = accounts.get_accounts()['antigravity']
+    assert served['status'] == 'ok' and [w['kind'] for w in served['pools'][0]['windows']] == ['weekly']
 
 
 def test_antigravity_opt_out_drops_state_and_fences_inflight_probe(monkeypatch, tmp_path, fake_agy):
