@@ -25,7 +25,8 @@ logger = logging.getLogger(__name__)
 # profile-scoped work (e.g. the desktop multiplex cron ticker persisting another profile's
 # ``next_run_at``). Entries are published atomically under ``_cache_lock`` as one
 # ``identity -> (name, ZoneInfo | None)`` value, so racing resolvers can never publish a mixed
-# identity/value pair. Call reset_cache() after in-place config changes.
+# identity/value pair. Config-sourced entries re-resolve when config.yaml's mtime changes (below);
+# call reset_cache() after environment changes or to force an immediate re-read.
 _cache_lock = threading.Lock()
 _tz_cache: dict[tuple[str, str], tuple[str, Optional[ZoneInfo]]] = {}
 # Config-sourced entries also remember the config file's mtime and when it was last checked, so a
@@ -174,6 +175,10 @@ def _timezone_entry() -> tuple[str, Optional[ZoneInfo]]:
     with _cache_lock:
         if entry is None:
             result = _tz_cache.setdefault(cache_identity, (name, tz))
+            if result[0] != name:
+                # Another first resolver won with a value read before ours; don't vouch for it with
+                # our newer mtime, so the next check re-resolves.
+                return result
         else:
             # Refresh after a config change: keep the existing object when nothing changed.
             result = entry if entry[0] == name else (name, tz)

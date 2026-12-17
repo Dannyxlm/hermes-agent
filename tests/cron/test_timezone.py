@@ -390,3 +390,29 @@ class TestCronTimezone:
 
         next_run = datetime.fromisoformat(job["next_run_at"])
         assert next_run.tzinfo is not None
+
+
+def test_losing_first_resolver_does_not_stamp_winners_stale_value(tmp_path, monkeypatch):
+    """A first resolution that loses the race must not record its newer mtime for the winner's
+    older value; the next check re-resolves instead of pinning the stale zone."""
+    home = tmp_path / "home"
+    home.mkdir()
+    config = home / "config.yaml"
+    config.write_text("timezone: America/Edmonton\n", encoding="utf-8")
+    monkeypatch.delenv("HERMES_TIMEZONE", raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(hermes_time, "_CONFIG_RECHECK_SECONDS", 0.0)
+    hermes_time.reset_cache()
+    identity = hermes_time._timezone_cache_identity()
+    real_resolve = hermes_time._resolve_timezone_name
+
+    def racing_resolve():
+        # The "winner" published Toronto (read before the write) while we were resolving.
+        hermes_time._tz_cache.setdefault(identity, ("America/Toronto", None))
+        return real_resolve()
+
+    monkeypatch.setattr(hermes_time, "_resolve_timezone_name", racing_resolve)
+    assert hermes_time.get_timezone_name() == "America/Toronto"
+    monkeypatch.setattr(hermes_time, "_resolve_timezone_name", real_resolve)
+    assert hermes_time.get_timezone_name() == "America/Edmonton"
+    hermes_time.reset_cache()
