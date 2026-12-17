@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react'
+import { type ReactNode, useEffect, useState } from 'react'
 
 import { SETTINGS_ROUTE } from '@/app/routes'
 import { SETTING_IDS } from '@/app/settings/settings-manifest'
 import { settingsSearchTargetQuery } from '@/app/settings/settings-search'
 import { BrandMark } from '@/components/brand-mark'
-import { CodexUpdateHandoff } from '@/components/codex-update-handoff'
 import { SyncStatusCard } from '@/components/sync-status-card'
 import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -15,6 +14,7 @@ import { UpdateStatusCard, VersionHero } from '@/components/update-status'
 import { VersionDetails } from '@/components/version-details'
 import type { DesktopUpdateCommit, DesktopUpdateStatus, DesktopVersionInfo } from '@/global'
 import { useI18n } from '@/i18n'
+import { askAvaToUpdate } from '@/lib/ava-update-handoff'
 import { usesCodexUpdates } from '@/lib/codex-update'
 import { buildCommitChangelog, type CommitGroup, formatFullChangelogText } from '@/lib/commit-changelog'
 import { AlertCircle, ExternalLink } from '@/lib/icons'
@@ -34,7 +34,8 @@ function totalItems(groups: readonly CommitGroup[]) {
 
 /** Release notes (stable) or the latest merged PRs (main); undefined while loading. */
 function useUpdateNotes(status: DesktopUpdateStatus | null, updateAvailable: boolean) {
-  const enabled = Boolean(status?.supported && !status.error && updateAvailable)
+  const preloaded = status?.managedStable
+  const enabled = Boolean(!preloaded && status?.supported && !status.error && updateAvailable)
   const source = status && enabled ? updateNotesSource(status) : null
   const [items, setItems] = useState<{ for: DesktopUpdateStatus; items: string[] } | null>(null)
 
@@ -53,6 +54,14 @@ function useUpdateNotes(status: DesktopUpdateStatus | null, updateAvailable: boo
       live = false
     }
   }, [enabled, status])
+
+  if (preloaded && updateAvailable) {
+    return {
+      items: [...preloaded.highlights],
+      kind: 'release' as const,
+      url: preloaded.releaseUrl
+    }
+  }
 
   return {
     items: items?.for === status ? items.items : undefined,
@@ -265,6 +274,7 @@ interface UpdatesOverlayIdleViewProps {
   behind: number
   checking: boolean
   commits: readonly DesktopUpdateCommit[]
+  footerDetails?: ReactNode
   onForceInstall?: () => void
   onInstall: () => void
   onLater: () => void
@@ -280,6 +290,7 @@ export function UpdatesOverlayIdleView({
   behind,
   checking,
   commits,
+  footerDetails,
   onForceInstall,
   onInstall,
   onLater,
@@ -389,6 +400,7 @@ export function UpdatesOverlayIdleView({
         />
         <SyncStatusCard />
         {details}
+        {footerDetails}
       </div>
     )
   }
@@ -416,29 +428,44 @@ export function UpdatesOverlayIdleView({
   // A stable release this checkout already contains is a move back, never "a new update".
   const rollbackTag = rollbackRelease(status)
   const channelCopy = t.settings.about.channel
+  const askAvaManaged = usesCodexUpdates(status)
 
   const { title, body } = rollbackTag
     ? { title: channelCopy.rollbackTitle(rollbackTag), body: channelCopy.rollbackBody(rollbackTag) }
-    : resolveUpdateCopy({
-        target,
-        shownItems,
-        channel: status?.channel === 'stable' ? 'stable' : 'main',
-        latestTag: updateReleaseTag(status),
-        mechanism: status?.mechanism,
-        copy: u
-      })
+    : askAvaManaged
+      ? {
+          title: u.availableTitle,
+          body: status.managedStable?.latestTag ? u.releaseAvailable(status.managedStable.latestTag) : u.managedSubtitle
+        }
+      : resolveUpdateCopy({
+          target,
+          shownItems,
+          channel: status?.channel === 'stable' ? 'stable' : 'main',
+          latestTag: updateReleaseTag(status),
+          mechanism: status?.mechanism,
+          copy: u
+        })
 
   const handleCopyFullLog = () => formatFullChangelogText(commits, behind, status.branch)
   const readyToRestart = target === 'client' && Boolean(status.preparedVersion)
 
-  const preflight = buildPreflightPitch(target, backendWait, onForceInstall, u.wait.updateWhenIdle)
+  const preflight = askAvaManaged
+    ? { installDisabled: false, installLabelOverride: undefined, notice: null }
+    : buildPreflightPitch(target, backendWait, onForceInstall, u.wait.updateWhenIdle)
 
   if (portal) {
     return (
       <PortalUpdatePitch
         body={body}
         changelog={groups.flatMap(group => group.items)}
-        installAction={usesCodexUpdates(status) ? <CodexUpdateHandoff status={status} /> : undefined}
+        footer={footerDetails}
+        installAction={
+          askAvaManaged ? (
+            <Button className="discovery-welcome-action" onClick={() => askAvaToUpdate(status)}>
+              {u.askAvaUpdateAction}
+            </Button>
+          ) : undefined
+        }
         installDisabled={preflight.installDisabled}
         installLabelOverride={preflight.installLabelOverride}
         notes={notes}
@@ -471,8 +498,10 @@ export function UpdatesOverlayIdleView({
       {preflight.notice}
 
       <div className="grid gap-2">
-        {usesCodexUpdates(status) ? (
-          <CodexUpdateHandoff status={status} />
+        {askAvaManaged ? (
+          <Button className="font-semibold" onClick={() => askAvaToUpdate(status)} size="lg">
+            {u.askAvaUpdateAction}
+          </Button>
         ) : (
           <Button className="font-semibold" disabled={preflight.installDisabled} onClick={onInstall} size="lg">
             {idleInstallLabel(
@@ -492,6 +521,7 @@ export function UpdatesOverlayIdleView({
       {remaining > 0 && <p className="text-center text-xs text-muted-foreground">{u.moreChanges(remaining)}</p>}
 
       <SyncStatusCard />
+      {footerDetails}
     </div>
   )
 }

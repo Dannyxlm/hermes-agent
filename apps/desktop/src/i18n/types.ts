@@ -3363,6 +3363,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
   }
 
   updates: {
+    askAvaUpdateAction: string
     codexUpdateAction: string
     codexUpdateHint: string
     codexUpdateCopied: string
@@ -3412,6 +3413,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     managedInvalid: string
     managedUnreadable: string
     managedRunningRelease: string
+    managedCurrentVersion: string
     managedUpstream: string
     managedCommitsBehind: (count: number) => string
     managedCandidate: string

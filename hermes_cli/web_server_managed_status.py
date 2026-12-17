@@ -45,7 +45,41 @@ _MANAGED_UPDATE_CANDIDATE_STATUSES = {
 }
 _MANAGED_UPDATE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _MANAGED_UPDATE_TRACKED_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_MANAGED_STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 _log = logging.getLogger("hermes_cli.web_server")
+
+
+def _managed_parse_stable_tag(value: Any) -> Optional[str]:
+    text = _managed_safe_string(value, maximum=64)
+    if text is None:
+        return None
+    if not text.startswith("v"):
+        text = f"v{text}"
+    match = _MANAGED_STABLE_TAG_RE.fullmatch(text)
+    if match is None or int(match.group(1)) >= 2000:
+        return None
+    return text
+
+
+def _managed_official_release_tag() -> Optional[str]:
+    ws = _web_server()
+    project_root = getattr(ws, "PROJECT_ROOT", None)
+    if project_root is not None:
+        try:
+            release_path = Path(project_root).resolve(strict=True) / ".hermes-release.json"
+        except (OSError, RuntimeError):
+            release_path = None
+        if release_path is not None:
+            raw, _err = _managed_read_bounded_json(release_path)
+            if isinstance(raw, dict):
+                tag = _managed_parse_stable_tag(raw.get("official_release_tag"))
+                if tag is not None:
+                    return tag
+    try:
+        info = ws.get_version_info()
+    except Exception:
+        return None
+    return _managed_parse_stable_tag(getattr(info, "base_version", None))
 
 
 def _managed_safe_string(
@@ -270,6 +304,7 @@ def _managed_source_base(
         "availability": availability,
         "stale": availability == "stale",
         "status_error": status_error,
+        "official_release_tag": _managed_official_release_tag(),
         "can_build_candidate": False,
         "candidate_request_available": (
             ws._managed_update_train_enabled()

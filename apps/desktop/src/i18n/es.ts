@@ -4337,6 +4337,8 @@ export const esOverrides = {
     }
   },
   updates: {
+    askAvaUpdateAction: 'Pedir a Ava que actualice',
+    managedCurrentVersion: 'Versión actual',
     codexUpdateAction: 'Actualizar con Codex',
     codexUpdateHint: 'Copia una solicitud de actualización para pegarla en Codex. Aquí no se envía ni instala nada.',
     codexUpdateCopied: 'Solicitud copiada. Pégala en Codex para continuar; no se ha iniciado ninguna actualización.',

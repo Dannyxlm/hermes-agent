@@ -4356,6 +4356,8 @@ export const frOverrides = {
     }
   },
   updates: {
+    askAvaUpdateAction: 'Demander à Ava de mettre à jour',
+    managedCurrentVersion: 'Version actuelle',
     codexUpdateAction: 'Mettre à jour via Codex',
     codexUpdateHint: 'Copie une demande de mise à jour à coller dans Codex. Rien n’est envoyé ni installé ici.',
     codexUpdateCopied: 'Demande copiée. Collez-la dans Codex pour continuer ; aucune mise à jour n’a démarré.',

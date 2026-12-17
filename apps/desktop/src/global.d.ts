@@ -1112,6 +1112,7 @@ export interface DesktopManagedSourceUpdate {
   runningRelease?: string
   releaseId?: string
   hermesVersion?: string
+  officialReleaseTag?: string | null
   runningSource?: string
   runningUpstreamBase?: string
   trackedUpstream?: string
@@ -1236,7 +1237,16 @@ export interface DesktopUpdateStatus {
   dirty?: boolean
   fetchedAt?: number
   managedSource?: DesktopManagedSourceUpdate
+  managedStable?: DesktopManagedStableSummary
   upstreamTracking?: DesktopUpstreamTracking
+}
+
+export interface DesktopManagedStableSummary {
+  currentTag: string | null
+  latestTag: string
+  releasesBehind: number
+  highlights: readonly string[]
+  releaseUrl: string
 }
 
 export type DesktopUpdateDirtyStrategy = 'abort' | 'stash' | 'force'

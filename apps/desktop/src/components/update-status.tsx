@@ -2,12 +2,12 @@ import { useStore } from '@nanostores/react'
 import { type ReactElement, type ReactNode, useState } from 'react'
 
 import { BrandMark } from '@/components/brand-mark'
-import { CodexUpdateHandoff } from '@/components/codex-update-handoff'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { LogView } from '@/components/ui/log-view'
 import type { DesktopUpdateStatus, DesktopVersionInfo } from '@/global'
 import { type Translations, useI18n } from '@/i18n'
+import { askAvaToUpdate } from '@/lib/ava-update-handoff'
 import { usesCodexUpdates } from '@/lib/codex-update'
 import { AlertTriangle, CheckCircle2, ExternalLink, Loader2, RefreshCw } from '@/lib/icons'
 import { rollbackRelease } from '@/lib/update-copy'
@@ -109,6 +109,10 @@ function availableLine(
 
   if (rollback && back) {
     return rollback(back)
+  }
+
+  if (status?.managedStable?.latestTag) {
+    return u.releaseAvailable(status.managedStable.latestTag)
   }
 
   return behind > 0 ? u.updateReady(behind) : u.updateReadyUnknown
@@ -488,6 +492,7 @@ function UpdateStatusCardBody({
   const { t } = useI18n()
   const u = t.updates
   const { checking, handleCheck, justChecked, status, view } = useUpdateStatusView(target)
+  const releaseNotesUrl = status?.managedStable?.releaseUrl ?? RELEASE_NOTES_URL
 
   return (
     <div
@@ -535,9 +540,16 @@ function UpdateStatusCardBody({
           </Button>
 
           {status && usesCodexUpdates(status) ? (
-            <Button onClick={() => openUpdateOverlayFor(target)} size="sm" variant="textStrong">
-              {u.seeWhatsNew}
-            </Button>
+            view.updateAvailable && !view.applying ? (
+              <>
+                <Button onClick={() => askAvaToUpdate(status)} size="sm">
+                  {u.askAvaUpdateAction}
+                </Button>
+                <Button onClick={() => openUpdateOverlayFor(target)} size="sm" variant="textStrong">
+                  {u.seeWhatsNew}
+                </Button>
+              </>
+            ) : null
           ) : (
             <UpdateActions target={target} u={u} view={view} />
           )}
@@ -545,10 +557,10 @@ function UpdateStatusCardBody({
           {showReleaseNotes && (
             <Button asChild className="ml-auto" size="sm" variant="text">
               <a
-                href={RELEASE_NOTES_URL}
+                href={releaseNotesUrl}
                 onClick={event => {
                   event.preventDefault()
-                  void window.hermesDesktop?.openExternal?.(RELEASE_NOTES_URL)
+                  void window.hermesDesktop?.openExternal?.(releaseNotesUrl)
                 }}
                 rel="noreferrer"
                 target="_blank"
@@ -560,11 +572,6 @@ function UpdateStatusCardBody({
           )}
         </div>
       )}
-      {status && usesCodexUpdates(status) && !view.applying ? (
-        <div className="mt-3">
-          <CodexUpdateHandoff status={status} />
-        </div>
-      ) : null}
     </div>
   )
 }

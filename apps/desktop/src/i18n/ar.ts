@@ -175,6 +175,8 @@ export const arOverrides = {
   statusStack: arChat.statusStack,
   updates: {
     ...arBoot.updates,
+    askAvaUpdateAction: 'اطلب من Ava التحديث',
+    managedCurrentVersion: 'الإصدار الحالي',
     codexUpdateAction: 'التحديث عبر Codex',
     codexUpdateHint: 'ينسخ طلب تحديث للصقه في Codex. لا يتم إرسال أو تثبيت أي شيء من هنا.',
     codexUpdateCopied: 'تم نسخ الطلب. الصقه في Codex للمتابعة؛ لم يبدأ أي تحديث.',

@@ -45,8 +45,10 @@ interface PortalUpdatePitchProps {
   installLabelOverride?: string
   /** Disable the primary install button while pre-flight active-work is still loading. */
   installDisabled?: boolean
-  /** Replaces the primary install button (fork-built Desktops hand the update to Codex). */
+  /** Replaces the primary install button (fork-built Desktops hand the update to Ava). */
   installAction?: ReactNode
+  /** Optional collapsible details rendered below the release-notes link. */
+  footer?: ReactNode
   onInstall: () => void
   onLater: () => void
 }
@@ -69,6 +71,7 @@ function pitchItems({ changelog, notes, rollbackTag }: PortalUpdatePitchProps): 
 export function PortalUpdatePitch(props: PortalUpdatePitchProps) {
   const {
     body,
+    footer,
     installAction,
     installDisabled,
     installLabelOverride,
@@ -143,6 +146,7 @@ export function PortalUpdatePitch(props: PortalUpdatePitchProps) {
           <Codicon aria-hidden className="discovery-rename-arrow" name="arrow-right" />
         </a>
       )}
+      {footer}
     </div>
   )
 }

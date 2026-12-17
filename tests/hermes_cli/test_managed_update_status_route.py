@@ -93,3 +93,47 @@ def test_missing_or_invalid_receipt_is_visible_without_inventing_zero(managed_st
     assert payload["update_available"] is False
     assert payload["can_apply"] is False
     assert payload["managed_source"]["availability"] == ("invalid" if invalid else "missing")
+
+
+def test_managed_route_exposes_official_release_tag_from_release_metadata(
+    managed_status, tmp_path, monkeypatch
+):
+    client, status_path, receipt = managed_status
+    release_dir = tmp_path / "release-v102"
+    release_dir.mkdir()
+    release_file = release_dir / ".hermes-release.json"
+    release_file.write_text(json.dumps({"official_release_tag": "v1.0.2"}))
+    release_file.chmod(0o444)
+    symlink_root = tmp_path / "current-link"
+    symlink_root.symlink_to(release_dir)
+    monkeypatch.setattr(server, "PROJECT_ROOT", symlink_root)
+
+    status_path.write_text(json.dumps(receipt))
+    status_path.chmod(0o600)
+
+    response = client.get("/api/hermes/update/check")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["managed_source"]["official_release_tag"] == "v1.0.2"
+
+
+def test_managed_route_ignores_calver_official_release_tag(
+    managed_status, tmp_path, monkeypatch
+):
+    client, status_path, receipt = managed_status
+    release_dir = tmp_path / "release-calver"
+    release_dir.mkdir()
+    release_file = release_dir / ".hermes-release.json"
+    release_file.write_text(json.dumps({"official_release_tag": "v2026.8.27"}))
+    release_file.chmod(0o444)
+    monkeypatch.setattr(server, "PROJECT_ROOT", release_dir)
+
+    status_path.write_text(json.dumps(receipt))
+    status_path.chmod(0o600)
+
+    response = client.get("/api/hermes/update/check")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["managed_source"]["official_release_tag"] is None

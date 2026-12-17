@@ -4,17 +4,27 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import type { DesktopUpdateStatus } from '@/global'
+import { $shellChoice } from '@/store/shell-variant'
 import {
   $backendUpdateApply,
+  $backendUpdateStatus,
   $updateApply,
   $updateOverlayOpen,
   $updateOverlayTarget,
-  $updateStatus
+  $updateStatus,
+  resetUpdateApplyState
 } from '@/store/updates'
 
 import { DesktopUpstreamTrackingView, ManagedSourceUpdateView, UpdatesOverlay } from './updates-overlay'
 
-afterEach(() => cleanup())
+afterEach(() => {
+  cleanup()
+  $shellChoice.set(false)
+  $updateOverlayOpen.set(false)
+  $backendUpdateStatus.set(null)
+  $updateStatus.set(null)
+  resetUpdateApplyState()
+})
 
 function managedStatus(
   overrides: Partial<NonNullable<DesktopUpdateStatus['managedSource']>> = {}
@@ -111,7 +121,7 @@ describe('DesktopUpstreamTrackingView', () => {
     expect(onDone).toHaveBeenCalledOnce()
   })
 
-  it('keeps official change details and the Codex handoff available together', () => {
+  it('keeps official change details and the Ask Ava handoff available together', () => {
     const base = 'c'.repeat(40)
     const target = 'd'.repeat(40)
     renderManaged(
@@ -127,7 +137,7 @@ describe('DesktopUpstreamTrackingView', () => {
       />
     )
     expect(screen.getByText('feat: Useful desktop change')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Update through Codex' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Ask Ava to update' })).toBeTruthy()
     expect(screen.getByRole('link', { name: 'Release notes' }).getAttribute('href')).toBe(
       `https://github.com/NousResearch/hermes-agent/compare/${base}...${target}`
     )
@@ -281,5 +291,105 @@ describe('ManagedSourceUpdateView', () => {
     expect(screen.getByText('CloudSeed overlays')).toBeTruthy()
     expect(screen.getByText('Unknown')).toBeTruthy()
     expect(screen.queryByText('46')).toBeNull()
+  })
+})
+
+describe('UpdatesOverlay healthy managed backend', () => {
+  it('renders the native Portal update sheet with What’s new highlights, Ask Ava to update, and collapsible technical details', () => {
+    $shellChoice.set(true)
+    const base = managedStatus({
+      commitsBehind: 4183,
+      officialReleaseTag: 'v1.0.2',
+      overlayCount: 13,
+      runningRelease: 'managed-release-20260727-abcdef123456-9876543210ab'
+    })
+    $backendUpdateStatus.set({
+      ...base,
+      behind: 4,
+      channel: 'stable',
+      latestTag: 'v1.0.6',
+      managedStable: {
+        currentTag: 'v1.0.2',
+        highlights: [
+          'Mobile push notifications on Hermes Cloud',
+          'Composer autocomplete from past prompts, like the CLI'
+        ],
+        latestTag: 'v1.0.6',
+        releasesBehind: 4,
+        releaseUrl: 'https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.6'
+      },
+      sourceVersion: '1.0.6',
+      targetSha: undefined,
+      updateAvailable: true
+    })
+    $updateOverlayTarget.set('backend')
+    $updateOverlayOpen.set(true)
+
+    render(<UpdatesOverlay />)
+
+    expect(screen.getByText('New update available')).toBeTruthy()
+    expect(screen.getByText('Version v1.0.6 is available.')).toBeTruthy()
+    expect(screen.getByText('Mobile push notifications on Hermes Cloud')).toBeTruthy()
+    expect(screen.getByText('Composer autocomplete from past prompts, like the CLI')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Ask Ava to update' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Maybe later' })).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Release notes' }).getAttribute('href')).toBe(
+      'https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.6'
+    )
+    expect(screen.queryByRole('button', { name: 'Update through Codex' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Build candidate' })).toBeNull()
+    expect(screen.getByText('Technical details')).toBeTruthy()
+  })
+
+  it('shows the native up-to-date card when the managed backend matches the latest stable release', () => {
+    $shellChoice.set(true)
+    const base = managedStatus({
+      commitsBehind: 4183,
+      officialReleaseTag: 'v1.0.6',
+      overlayCount: 13
+    })
+    $backendUpdateStatus.set({
+      ...base,
+      aheadOfRelease: false,
+      behind: 0,
+      channel: 'stable',
+      latestTag: 'v1.0.6',
+      managedStable: {
+        currentTag: 'v1.0.6',
+        highlights: [],
+        latestTag: 'v1.0.6',
+        releasesBehind: 0,
+        releaseUrl: 'https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.6'
+      },
+      sourceVersion: '1.0.6',
+      targetSha: undefined,
+      updateAvailable: false
+    })
+    $updateOverlayTarget.set('backend')
+    $updateOverlayOpen.set(true)
+
+    render(<UpdatesOverlay />)
+
+    expect(screen.queryByText('New update available')).toBeNull()
+    expect(screen.getByText('The backend is running the latest version (Stable v1.0.6).')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Update through Codex' })).toBeNull()
+  })
+
+  it('falls back to the degraded managed ops view when the monitor receipt is invalid', () => {
+    $shellChoice.set(true)
+    $backendUpdateStatus.set(
+      managedStatus({
+        availability: 'invalid',
+        schemaVersion: 'hermes-update-status.v1',
+        statusError: 'status_schema_invalid'
+      })
+    )
+    $updateOverlayTarget.set('backend')
+    $updateOverlayOpen.set(true)
+
+    render(<UpdatesOverlay />)
+
+    expect(screen.getByText('Source monitor status is invalid.')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Ask Ava to update' })).toBeTruthy()
   })
 })

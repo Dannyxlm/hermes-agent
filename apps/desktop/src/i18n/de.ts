@@ -4346,6 +4346,8 @@ export const deOverrides = {
     }
   },
   updates: {
+    askAvaUpdateAction: 'Ava um Update bitten',
+    managedCurrentVersion: 'Aktuelle Version',
     codexUpdateAction: 'Über Codex aktualisieren',
     codexUpdateHint: 'Kopiert eine Update-Anfrage zum Einfügen in Codex. Hier wird nichts gesendet oder installiert.',
     codexUpdateCopied: 'Anfrage kopiert. Zum Fortfahren in Codex einfügen; es wurde kein Update gestartet.',
