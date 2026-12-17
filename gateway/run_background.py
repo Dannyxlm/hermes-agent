@@ -82,6 +82,8 @@ class GatewayBackgroundMixin:
                 from gateway.session_context import declare_stateless_channel
                 # This finite /bg session has no route for a completion after its final reply.
                 declare_stateless_channel()
+                from gateway.session_execution import connect_new_mcp_servers_before_build
+                connect_new_mcp_servers_before_build(enabled_toolsets, user_config)
                 agent = AIAgent(
                     model=turn_route["model"],
                     **turn_route["runtime"],

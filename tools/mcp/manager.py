@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Mapping, Optional, Set, Tuple
 
@@ -36,6 +37,7 @@ from tools.mcp.models import (
 )
 from tools.mcp.policy import _check_circuit_breaker
 from tools.mcp.schema import MCP_TOOL_NAME_PREFIX
+from hermes_cli.mcp_startup import _resolve_discovery_timeout
 from hermes_cli.profile_env import is_process_home
 
 logger = logging.getLogger("tools.mcp.client")
@@ -669,6 +671,67 @@ def _unregistered(wanted: set[str], scope) -> set[str]:
 
 def _awaiting_connect(wanted: set[str], scope) -> list[str]:
     return sorted(name for name in _unregistered(wanted, scope) if not _connect_cooldown_active(name))
+
+
+def _awaiting_first_connect(wanted: set[str], scope) -> list[str]:
+    """*wanted* servers this scope has no live or lazy registration for and has never failed to
+    connect: enabled in config since the last discovery, a first connect in flight included. A server
+    whose connect failed is the reconcile's to retry on its backoff, never a turn's to wait for."""
+    with _store.lock:
+        return sorted(name for name in wanted
+                      if (key := _resolve_server_key(name, scope, current=False)) not in _store.servers
+                      and key not in _store.lazy_configs and not _store.connect_failures.get(_server_key(name)))
+
+
+def connect_new_mcp_servers_for_toolsets(toolsets, config: Mapping[str, Any], *,
+                                         timeout: Optional[float] = None) -> list[str]:
+    """Connect, before an agent snapshots its tools, the servers *toolsets* select that *config*
+    enables but this registry scope has never connected; wait at most *timeout* seconds (default
+    ``mcp_single_query_discovery_timeout``, resolved only when there is something to connect).
+
+    A long-running process (the gateway) connects a server added or enabled after its startup
+    discovery only on its next housekeeping reconcile, up to a minute later; an agent built in that
+    window resolved the server's toolset to no tools, and a one-turn session never saw them. Cheap
+    when nothing is new (set lookups under the store lock; the live config is read only when a
+    server needs connecting). A connect still running at *timeout* carries on in the background and
+    the next turn's MCP refresh picks it up. Returns the selected servers not ready when it returns."""
+    from tools.toolsets import enabled_mcp_server_names  # health: allow PLC0415 -- avoid toolsets<->registry<->mcp cycle
+    selected = {str(name) for name in toolsets or ()}
+    wanted = enabled_mcp_server_names(dict(config or {}))
+    if not selected or not wanted:
+        return []
+    if not {"all", "*"} & selected:
+        wanted &= selected | {name[4:] for name in selected if name.startswith("mcp-")}
+    scope = _models._mcp_registry_scope()
+    pending = _awaiting_first_connect(wanted, scope)
+    if not pending:
+        return []
+    if timeout is None:
+        timeout = _resolve_discovery_timeout(None, single_query=True)
+
+    def _connect() -> None:
+        from tools.mcp.auth import suppress_interactive_oauth  # health: allow PLC0415 -- auth stays lazy (keeps the mcp SDK off startup)
+        try:
+            with suppress_interactive_oauth():
+                discover_mcp_tools(allowed_mcp_names=pending)
+        except Exception:
+            logger.warning("MCP connect before agent build failed for %s", ", ".join(pending), exc_info=True)
+
+    logger.info("MCP server(s) %s enabled since the last discovery; connecting before the agent build",
+                ", ".join(pending))
+    # Its own thread so the wait is bounded; the copied context keeps the profile's home and secret scope.
+    worker = threading.Thread(target=copy_context().run, args=(_connect,), name="mcp-connect-before-build",
+                              daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, timeout))
+    with _store.lock:  # ``_not_connected`` counts a connect still in flight as known, not ready
+        connecting = {name for name in pending
+                      if _resolve_server_key(name, scope, current=False) in _store.connecting}
+    missing = sorted(_not_connected(set(pending), scope) | connecting)
+    if missing:
+        logger.warning("MCP server(s) %s not connected within %.1fs; this agent is built without their tools",
+                       ", ".join(missing), timeout)
+    return missing
 
 
 def retry_mcp_connections_now() -> None:

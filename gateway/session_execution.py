@@ -32,6 +32,19 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 logger = logging.getLogger("gateway.run")
 
 
+def connect_new_mcp_servers_before_build(enabled_toolsets, user_config) -> None:
+    """Bring up, before a fresh agent snapshots its tools, the MCP servers its toolsets select that
+    were enabled after this gateway's last discovery (``hermes mcp enable``, a config edit). The
+    housekeeping reconcile connects them up to a minute later, and an agent built in between ran
+    without them: a one-shot ``hermes chat -q`` never saw the tools. Bounded by
+    ``mcp_single_query_discovery_timeout``; runs on the turn's executor thread, never the loop."""
+    try:
+        from tools.mcp.manager import connect_new_mcp_servers_for_toolsets
+        connect_new_mcp_servers_for_toolsets(enabled_toolsets, user_config or {})
+    except Exception:  # health: allow BLE001 -- a failed pre-connect must never fail the turn
+        logger.warning("MCP connect before agent build failed", exc_info=True)
+
+
 class GatewaySessionAgentMixin:
     # ── agent resolution (cache reuse vs fresh build) ───────────────────────────────────────
 
@@ -173,6 +186,7 @@ class GatewaySessionAgentMixin:
         guest = is_guest_source(runner, src)
         if guest:
             guest_turn_toolsets(runner, src, ctx.user_config)
+        connect_new_mcp_servers_before_build(ctx.enabled_toolsets, ctx.user_config)
         agent = ctx.AIAgent(
             model=turn_route["model"], **turn_route["runtime"], **_checkpoint_agent_kwargs(ctx.user_config),
             max_iterations=max_iterations, quiet_mode=not bool(policy and policy.verbose), verbose_logging=False,
