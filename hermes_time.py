@@ -25,9 +25,15 @@ logger = logging.getLogger(__name__)
 # profile-scoped work (e.g. the desktop multiplex cron ticker persisting another profile's
 # ``next_run_at``). Entries are published atomically under ``_cache_lock`` as one
 # ``identity -> (name, ZoneInfo | None)`` value, so racing resolvers can never publish a mixed
-# identity/value pair. Call reset_cache() after in-place config changes.
+# identity/value pair. Config-sourced entries re-resolve when config.yaml's mtime changes (below);
+# call reset_cache() after environment changes or to force an immediate re-read.
 _cache_lock = threading.Lock()
 _tz_cache: dict[tuple[str, str], tuple[str, Optional[ZoneInfo]]] = {}
+# Config-sourced entries also remember the config file's mtime and when it was last checked, so a
+# long-lived process (the gateway, its cron ticker) follows an edited ``timezone`` within
+# ``_CONFIG_RECHECK_SECONDS`` instead of keeping the startup value until restart.
+_tz_stamp: dict[tuple[str, str], tuple[Optional[int], float]] = {}
+_CONFIG_RECHECK_SECONDS = 5.0
 
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 # ASCII plus surrogateescape'd bytes only: the shape of native text decoded with the wrong codec.
@@ -127,13 +133,36 @@ def _resolve_timezone_name() -> str:
     return ""
 
 
+def _config_mtime(path: str) -> Optional[int]:
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
 def _timezone_entry() -> tuple[str, Optional[ZoneInfo]]:
-    """Cached ``(configured name, ZoneInfo | None)`` for the active profile."""
+    """Cached ``(configured name, ZoneInfo | None)`` for the active profile.
+
+    A config-sourced entry is re-resolved when config.yaml's mtime changes (checked at most every
+    ``_CONFIG_RECHECK_SECONDS``); an environment-sourced entry never changes in-process."""
     cache_identity = _timezone_cache_identity()
+    from_config = cache_identity[0] == "config"
     with _cache_lock:
         entry = _tz_cache.get(cache_identity)
-        if entry is not None:
+        stamp = _tz_stamp.get(cache_identity)
+    if entry is not None:
+        if not from_config:
             return entry
+        checked = time.monotonic()
+        if stamp is not None and checked - stamp[1] < _CONFIG_RECHECK_SECONDS:
+            return entry
+        mtime = _config_mtime(cache_identity[1])
+        if stamp is not None and mtime == stamp[0]:
+            with _cache_lock:
+                _tz_stamp[cache_identity] = (mtime, checked)
+            return entry
+    # Stat BEFORE reading, so a write that lands during resolution is seen on the next check.
+    mtime = _config_mtime(cache_identity[1]) if from_config else None
     # Resolve outside the lock (config file I/O); first writer wins so concurrent resolvers of the
     # same identity converge on one ZoneInfo object.
     name = _resolve_timezone_name()
@@ -144,7 +173,19 @@ def _timezone_entry() -> tuple[str, Optional[ZoneInfo]]:
         except Exception as exc:
             logger.warning("Invalid timezone '%s': %s. Falling back to server local time.", name, exc)
     with _cache_lock:
-        return _tz_cache.setdefault(cache_identity, (name, tz))
+        if entry is None:
+            result = _tz_cache.setdefault(cache_identity, (name, tz))
+            if result[0] != name:
+                # Another first resolver won with a value read before ours; don't vouch for it with
+                # our newer mtime, so the next check re-resolves.
+                return result
+        else:
+            # Refresh after a config change: keep the existing object when nothing changed.
+            result = entry if entry[0] == name else (name, tz)
+            _tz_cache[cache_identity] = result
+        if from_config:
+            _tz_stamp[cache_identity] = (mtime, time.monotonic())
+        return result
 
 
 def get_timezone() -> Optional[ZoneInfo]:
@@ -162,6 +203,7 @@ def reset_cache() -> None:
     """Clear the cached timezone so the next call re-resolves it (after config/env changes)."""
     with _cache_lock:
         _tz_cache.clear()
+        _tz_stamp.clear()
 
 
 def now() -> datetime:
