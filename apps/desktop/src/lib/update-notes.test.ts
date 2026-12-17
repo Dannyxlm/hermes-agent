@@ -1,14 +1,21 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   compareStableSemver,
   extractOfficialStableTag,
   extractReleaseHighlights,
+  fetchManagedStableSummary,
   formatStableTag,
   latestMergedPrTitles,
+  resetManagedStableReleasesCacheForTests,
   summarizeStableReleases,
   updateNotesSource
 } from './update-notes'
+
+afterEach(() => {
+  resetManagedStableReleasesCacheForTests()
+  vi.unstubAllGlobals()
+})
 
 describe('update notes', () => {
   it('summarizes a release as its highlight headlines, and falls back to the first bullet list', () => {
@@ -71,8 +78,8 @@ describe('update notes', () => {
     expect(updateNotesSource({ channel: 'stable', rollback: true, sourceVersion: '0.21.0' })).toBeNull()
   })
 
-  it('extracts highlights from real NousResearch prose and window-rollup patch notes', () => {
-    const v106 = [
+  it('extracts highlights from full NousResearch v1.0.6 prose+bullets and window-rollup patch notes without collapsing category labels', () => {
+    const fullV106 = [
       '# Hermes Agent v1.0.6',
       '',
       '## Mobile push notifications on Hermes Cloud',
@@ -80,7 +87,18 @@ describe('update notes', () => {
       'Pairing could succeed while Team Gateway left push notifications disconnected.',
       '',
       '## Desktop downloads',
-      '| Platform | Installer |'
+      '| Platform | Installer |',
+      '|---|---|',
+      '| macOS | [Download](https://example.com) |',
+      '',
+      '## Also in this patch',
+      '',
+      '- **Desktop:** Hermes tells you when it has recovered from a crash.',
+      '- **Chat:** Hermes shrinks inline images and guards against resetting the session when a provider rejects an oversized request ([#167519](https://github.com/NousResearch/hermes-agent/pull/167519)).',
+      '- **Terminal:** Gateway timeout messages explain what didn’t answer instead of showing an internal method name.',
+      '',
+      '## Updating',
+      '- **CLI:** Run `hermes update`.'
     ].join('\n')
 
     const v104 = [
@@ -92,12 +110,50 @@ describe('update notes', () => {
       'Also in the window, undocumented here on purpose: composer autocomplete from past prompts (a; b), like the CLI; model lists that refresh when opened; live mic words and a waveform in voice calls; and more.'
     ].join('\n')
 
-    expect(extractReleaseHighlights(v106)).toEqual(['Mobile push notifications on Hermes Cloud'])
+    expect(extractReleaseHighlights(fullV106)).toEqual([
+      'Mobile push notifications on Hermes Cloud',
+      'Desktop: Hermes tells you when it has recovered from a crash',
+      'Chat: Hermes shrinks inline images and guards against resetting the session when a provider rejects an oversized request',
+      'Terminal: Gateway timeout messages explain what didn’t answer instead of showing an internal method name'
+    ])
+    expect(extractReleaseHighlights('- **Chat**: keeps full colon-after-bold text')).toEqual([
+      'Chat: keeps full colon-after-bold text'
+    ])
     expect(extractReleaseHighlights(v104)).toEqual([
       'Composer autocomplete from past prompts (a; b), like the CLI',
       'Model lists that refresh when opened',
       'Live mic words and a waveform in voice calls'
     ])
+  })
+
+  it('retains the last good stable release cache when a forced refresh fails', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v1.0.6',
+              prerelease: false,
+              draft: false,
+              html_url: 'https://github.com/NousResearch/hermes-agent/releases/tag/v1.0.6',
+              body: '## Mobile push notifications on Hermes Cloud\nFixed relay push.'
+            }
+          ]),
+          { status: 200 }
+        )
+      )
+      .mockRejectedValueOnce(new Error('offline'))
+
+    vi.stubGlobal('fetch', fetchMock)
+
+    const first = await fetchManagedStableSummary('v1.0.2')
+    expect(first?.latestTag).toBe('v1.0.6')
+    expect(first?.releasesBehind).toBe(1)
+
+    const forcedDuringOutage = await fetchManagedStableSummary('v1.0.2', { force: true })
+    expect(forcedDuringOutage?.latestTag).toBe('v1.0.6')
+    expect(forcedDuringOutage?.highlights).toEqual(['Mobile push notifications on Hermes Cloud'])
   })
 
   it('summarizes official stable releases since the running tag while ignoring canaries and CalVer tags', () => {

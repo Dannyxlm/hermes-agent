@@ -45,7 +45,7 @@ _MANAGED_UPDATE_CANDIDATE_STATUSES = {
 }
 _MANAGED_UPDATE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _MANAGED_UPDATE_TRACKED_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_MANAGED_STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+_MANAGED_STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$", re.ASCII)
 _log = logging.getLogger("hermes_cli.web_server")
 
 

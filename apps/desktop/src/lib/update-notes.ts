@@ -16,6 +16,9 @@ const MAX_ITEMS = 5
 const PULLS_TTL_MS = 10 * 60_000
 // Official stable releases change infrequently; cache for 15 minutes unless forced.
 const STABLE_RELEASES_TTL_MS = 15 * 60_000
+// Back off briefly after a failed GitHub read so offline checks don't stall every poll.
+const STABLE_RELEASES_FAILURE_TTL_MS = 60_000
+const STABLE_RELEASES_TIMEOUT_MS = 4000
 const STABLE_TAG_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:\+.*)?$/
 
 export type UpdateNotesSource = { kind: 'release'; tag: null | string } | { kind: 'prs' }
@@ -86,13 +89,26 @@ function plain(markdown: string): string {
     .trim()
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\*\*|__|`/g, '')
-    .replace(/\s*\([^()]*#\d+[^()]*\)\s*$/, '')
+    .replace(/\s*\([^()]*#\d+[^()]*\)[\s.:;,]*$/, '')
     .replace(/[\s.:;,]+$/, '')
 }
 
 // How-to-install and credits sections are not "what changed".
 const SKIPPED_SECTION = /updating|upgrad|install|contributor|changelog/i
-const SKIPPED_PROSE_HEADING = /updating|upgrad|install|contributor|changelog|downloads?|about this release|windows app on/i
+const SKIPPED_PROSE_HEADING =
+  /updating|upgrad|install|contributor|changelog|downloads?|about this release|windows app on|also in this patch|what's new|highlights/i
+
+function extractBulletHeadline(bulletText: string): string {
+  const boldLead = /^\*\*(.+?)\*\*(.*)$/.exec(bulletText)
+
+  // A bold lead-in is the item's own headline unless it is a category label like "**Desktop:** ..."
+  // or "**Chat**: ...", which needs the description after the colon to mean anything.
+  if (boldLead && !boldLead[1]!.trim().endsWith(':') && !boldLead[2]!.trimStart().startsWith(':')) {
+    return plain(boldLead[1]!)
+  }
+
+  return plain(bulletText)
+}
 
 function sentenceCase(text: string): string {
   return text ? `${text[0]!.toUpperCase()}${text.slice(1)}` : text
@@ -188,23 +204,45 @@ function extractProseReleaseItems(lines: readonly string[], max: number): string
   return items
 }
 
-/** Up to five headlines: the Highlights section's bullets, else the body's first change list,
- *  falling back to "Also in the window" rollups or non-download section headlines. */
+/** Up to five headlines: the Highlights section's bullets, else the body's first change list
+ *  (preserving any earlier prose-only feature heading), falling back to "Also in the window"
+ *  rollups or non-download section headlines. */
 export function extractReleaseHighlights(body: string, max = MAX_ITEMS): string[] {
   const lines = body.split(/\r?\n/)
   const start = lines.findIndex(line => /^#{1,6}\s.*highlights/i.test(line))
   const items: string[] = []
+  const proseSectionHeadings: string[] = []
   let skipped = false
+  let pendingProseHeading: null | string = null
+  let pendingHeadingHasProse = false
+  let pendingHeadingHasBullets = false
+
+  const flushProseHeading = () => {
+    if (pendingProseHeading && pendingHeadingHasProse && !pendingHeadingHasBullets) {
+      proseSectionHeadings.push(pendingProseHeading)
+    }
+    pendingProseHeading = null
+    pendingHeadingHasProse = false
+    pendingHeadingHasBullets = false
+  }
 
   for (const line of start >= 0 ? lines.slice(start + 1) : lines) {
     const heading = /^#{1,6}\s+(.*)$/.exec(line)
 
     if (heading) {
+      flushProseHeading()
+
       if (start >= 0 || items.length > 0) {
         break
       }
 
       skipped = SKIPPED_SECTION.test(heading[1])
+      const isSectionHeading = /^#{2,4}\s+/.test(line)
+      const cleanedHeading = plain(heading[1])
+      pendingProseHeading =
+        start < 0 && isSectionHeading && cleanedHeading && !SKIPPED_PROSE_HEADING.test(heading[1])
+          ? cleanedHeading
+          : null
 
       continue
     }
@@ -212,18 +250,29 @@ export function extractReleaseHighlights(body: string, max = MAX_ITEMS): string[
     const bullet = skipped ? null : /^[-*]\s+(.+)$/.exec(line)
 
     if (!bullet) {
+      const trimmed = line.trim()
+      if (pendingProseHeading && trimmed && !trimmed.startsWith('|') && !trimmed.startsWith('<!--')) {
+        pendingHeadingHasProse = true
+      }
+
       continue
     }
 
-    // A bold lead-in is the item's own headline; the prose after it is detail.
-    const text = plain(/^\*\*(.+?)\*\*/.exec(bullet[1])?.[1] ?? bullet[1])
+    pendingHeadingHasBullets = true
+    const text = extractBulletHeadline(bullet[1])
 
     if (text && items.push(text) >= max) {
       break
     }
   }
 
+  flushProseHeading()
+
   if (items.length > 0) {
+    if (start < 0 && proseSectionHeadings.length > 0) {
+      return [...proseSectionHeadings, ...items].slice(0, max)
+    }
+
     return items
   }
 
@@ -378,10 +427,10 @@ export function latestMergedPrTitles(
     .map(pull => (pull.title ?? '').replace(/\s+/g, ' ').trim())
 }
 
-async function getJson(url: string): Promise<unknown> {
+async function getJson(url: string, timeoutMs = 8000): Promise<unknown> {
   const response = await fetch(url, {
     headers: { Accept: 'application/vnd.github+json' },
-    signal: AbortSignal.timeout(8000)
+    signal: AbortSignal.timeout(timeoutMs)
   })
 
   if (!response.ok) {
@@ -394,26 +443,54 @@ async function getJson(url: string): Promise<unknown> {
 const releases = new Map<string, Promise<string[]>>()
 let pulls: null | { at: number; rows: Promise<readonly PullRow[]> } = null
 let stableReleasesCache: null | { at: number; rows: Promise<readonly GitHubReleaseRow[]> } = null
+let stableReleasesLastGood: null | { at: number; rows: readonly GitHubReleaseRow[] } = null
+let stableReleasesFailedAt = 0
 
 export function resetManagedStableReleasesCacheForTests(): void {
   stableReleasesCache = null
+  stableReleasesLastGood = null
+  stableReleasesFailedAt = 0
 }
 
 function recentStableReleases(force = false): Promise<readonly GitHubReleaseRow[]> {
-  if (force || !stableReleasesCache || Date.now() - stableReleasesCache.at > STABLE_RELEASES_TTL_MS) {
-    const rows = getJson(`${API}/releases?per_page=30`).then((json): readonly GitHubReleaseRow[] =>
-      Array.isArray(json) ? (json as readonly GitHubReleaseRow[]) : []
-    )
+  const now = Date.now()
 
-    stableReleasesCache = { at: Date.now(), rows }
-    rows.catch(() => {
-      if (stableReleasesCache?.rows === rows) {
-        stableReleasesCache = null
-      }
-    })
+  if (!force && stableReleasesCache && now - stableReleasesCache.at <= STABLE_RELEASES_TTL_MS) {
+    return stableReleasesCache.rows
   }
 
-  return stableReleasesCache.rows
+  if (!force && stableReleasesFailedAt && now - stableReleasesFailedAt <= STABLE_RELEASES_FAILURE_TTL_MS) {
+    return stableReleasesLastGood ? Promise.resolve(stableReleasesLastGood.rows) : Promise.reject(new Error('backed off'))
+  }
+
+  const rows = getJson(`${API}/releases?per_page=50`, STABLE_RELEASES_TIMEOUT_MS).then(
+    (json): readonly GitHubReleaseRow[] => {
+      const parsed = Array.isArray(json) ? (json as readonly GitHubReleaseRow[]) : []
+      stableReleasesLastGood = { at: Date.now(), rows: parsed }
+      stableReleasesFailedAt = 0
+
+      return parsed
+    }
+  )
+
+  stableReleasesCache = { at: now, rows }
+  rows.catch(() => {
+    stableReleasesFailedAt = Date.now()
+
+    if (stableReleasesCache?.rows === rows) {
+      stableReleasesCache = stableReleasesLastGood
+        ? { at: stableReleasesLastGood.at, rows: Promise.resolve(stableReleasesLastGood.rows) }
+        : null
+    }
+  })
+
+  return rows.catch(error => {
+    if (stableReleasesLastGood) {
+      return stableReleasesLastGood.rows
+    }
+
+    throw error
+  })
 }
 
 /** Fetch public official stable releases and compare against `currentTag`; null when unreachable. */

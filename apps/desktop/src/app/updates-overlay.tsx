@@ -372,18 +372,19 @@ export function UpdatesOverlay() {
   const portal = usePortalShell()
 
   const healthyManaged = isBackend && isHealthyManagedSource(status)
+  const codexManaged = usesCodexUpdates(status)
 
   useEffect(() => {
     if (
       open &&
       isBackend &&
       phase === 'idle' &&
-      !usesCodexUpdates(status) &&
+      !codexManaged &&
       !$backendUpdateWait.get().preflightLoading
     ) {
       void refreshBackendUpdatePreflight()
     }
-  }, [isBackend, open, phase, status])
+  }, [codexManaged, isBackend, open, phase])
 
   const canCloseApplying = isBackend
   // Only degraded managed-source and read-only upstream status panels stay on the narrow ops shell;

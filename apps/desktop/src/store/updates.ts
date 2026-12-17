@@ -909,9 +909,9 @@ export function checkBackendUpdates({
     stillOnKey: () => backendStatusScopeKey() === requestKey,
     execute: async () => {
       const mapped = mapBackendCheck(await checkHermesUpdate(force))
+      const previous = backendStatusScopeKey() === requestKey ? $backendUpdateStatus.get() : null
 
       if (
-        resolveStableReleases &&
         mapped.managedSource &&
         (mapped.managedSource.availability === 'ready' || mapped.managedSource.availability === 'stale') &&
         verifiedManagedBehind(mapped.managedSource) !== null
@@ -919,10 +919,14 @@ export function checkBackendUpdates({
         const currentTag = extractOfficialStableTag(mapped)
 
         if (currentTag) {
-          const stable = await fetchManagedStableSummary(currentTag, { force })
+          const stable = resolveStableReleases ? await fetchManagedStableSummary(currentTag, { force }) : null
 
           if (stable) {
             return applyManagedStableSummary(mapped, stable)
+          }
+
+          if (previous?.managedStable && previous.managedStable.currentTag === currentTag) {
+            return applyManagedStableSummary(mapped, previous.managedStable)
           }
         }
       }
