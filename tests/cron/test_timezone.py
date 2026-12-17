@@ -109,6 +109,42 @@ class TestGetTimezone:
         monkeypatch.setenv("HERMES_HOME", str(first_home))
         assert str(hermes_time.get_timezone()) == "Asia/Tokyo"
 
+    def test_edited_config_timezone_is_followed_without_restart(self, tmp_path, monkeypatch):
+        """A long-lived process follows an edited config.yaml ``timezone`` (no reset/restart)."""
+        home = tmp_path / "home"
+        home.mkdir()
+        config = home / "config.yaml"
+        config.write_text("timezone: America/Toronto\n", encoding="utf-8")
+        monkeypatch.delenv("HERMES_TIMEZONE", raising=False)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setattr(hermes_time, "_CONFIG_RECHECK_SECONDS", 0.0)
+        assert str(hermes_time.get_timezone()) == "America/Toronto"
+        first = hermes_time.get_timezone()
+        assert hermes_time.get_timezone() is first  # unchanged file: same cached object
+
+        config.write_text("timezone: America/Edmonton\n", encoding="utf-8")
+        stamp = os.stat(config).st_mtime_ns + 1_000_000_000
+        os.utime(config, ns=(stamp, stamp))
+        assert str(hermes_time.get_timezone()) == "America/Edmonton"
+        assert hermes_time.get_timezone_name() == "America/Edmonton"
+
+    def test_config_recheck_is_throttled(self, tmp_path, monkeypatch):
+        """Within the recheck window the cached zone is served without touching the file."""
+        home = tmp_path / "home"
+        home.mkdir()
+        config = home / "config.yaml"
+        config.write_text("timezone: America/Toronto\n", encoding="utf-8")
+        monkeypatch.delenv("HERMES_TIMEZONE", raising=False)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setattr(hermes_time, "_CONFIG_RECHECK_SECONDS", 3600.0)
+        assert str(hermes_time.get_timezone()) == "America/Toronto"
+        config.write_text("timezone: America/Edmonton\n", encoding="utf-8")
+        stamp = os.stat(config).st_mtime_ns + 1_000_000_000
+        os.utime(config, ns=(stamp, stamp))
+        assert str(hermes_time.get_timezone()) == "America/Toronto"
+        hermes_time.reset_cache()
+        assert str(hermes_time.get_timezone()) == "America/Edmonton"
+
     def test_multiplex_prefers_routed_profile_config_over_env(self, tmp_path, monkeypatch):
         """Under the multiplexed gateway HERMES_TIMEZONE holds only the DEFAULT profile's value
         (bridged at startup), so a routed profile must resolve from its own config.yaml."""
