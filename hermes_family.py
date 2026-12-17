@@ -162,6 +162,10 @@ def terminal_cause_for(row: dict, live: dict):
     cause = row.get("terminal_cause")
     if cause not in TERMINAL or cause == "owner_restart":
         cause = live.get("terminal_cause") or cause
+    # Older orphan reaps (ws_orphan_reap / startup_orphan_reap) stamped thread launches with
+    # 'unknown' or 'owner_restart'; a thread is owner-hosted and governed by its newest turn.
+    if is_thread(row) and cause in {"unknown", "owner_restart"} and row.get("turn_last") in THREAD_TURN:
+        return None
     return cause
 
 
@@ -286,6 +290,7 @@ class Family:
         row = self.rows[key]
         profile, sid = row["profile"], row["session_id"]
         live = self._signal(profile, sid) if sid else self.live.get((profile, row.get("backend_ref") or row.get("launch_id")), {})
+        cause = terminal_cause_for(row, live)
         status = status_for(row, live, self.now)
         pending = live.get("pending_kind") if status == "needs_you" else None
         step = row.get("last_activity_kind") or live.get("step_kind")
@@ -303,6 +308,13 @@ class Family:
             actions.append("resume")
         if status in LIVE and kind in {"helper", "process"} and live.get("can_stop"):
             actions.append("stop")
+        if is_thread(row) and cause is None:
+            ended_at = ((activity_at(row, live) or row.get("finished_at") or row.get("created_at"))
+                        if status in FINISHED else None)
+        else:
+            ended_at = next((value for value in (row.get("finished_at"), live.get("ended_at"),
+                                                 None if row.get("launch_id") else row.get("ended_at"))
+                             if value is not None), None)
         return {"node_id": key, "parent_node_id": None if root else row.get("parent"), "kind": kind,
                 "profile": profile, "session_id": sid, "title": row.get("title") if row.get("launch_id") else None,
                 "full_title": session.get("title"), "projectId": session.get("projectId"), "workspace": session.get("cwd"),
@@ -310,13 +322,9 @@ class Family:
                 "step_kind": step, "step_tool": (row.get("last_activity_tool") or live.get("step_tool")) if step == "tool" else None,
                 "activity_text": row.get("last_activity_description"),
                 "started_at": row.get("created_at", row.get("started_at")),
-                "ended_at": next((value for value in (row.get("finished_at"), live.get("ended_at"),
-                                                       None if row.get("launch_id") else row.get("ended_at"),
-                                                       (activity_at(row, live) or row.get("created_at"))
-                                                       if is_thread(row) and status in FINISHED else None)
-                                  if value is not None), None),
+                "ended_at": ended_at,
                 "last_activity_at": activity_at(row, live),
-                "model": row.get("model"), "terminal_cause": terminal_cause_for(row, live),
+                "model": row.get("model"), "terminal_cause": cause,
                 "needs_you": needs, "next_run_at": row.get("next_run_at") if kind == "check_in" else None,
                 "exit_code": live.get("exit_code") if kind == "process" else None,
                 "command": live.get("command") if kind == "process" else None,

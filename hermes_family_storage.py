@@ -104,7 +104,8 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
              "AND (m.tool_calls IS NULL OR m.tool_calls='[]') "
              "AND (w.kind='lane' AND w.terminal_cause IN ('success','error','user_stop','parent_stop') AND w.finished_at>=? "
              # A thread (a chat the thread tool opened) has no process to finish; its last reply is its report.
-             "OR w.terminal_cause IS NULL AND substr(w.launch_id,1,7)='thread:') ORDER BY m.id DESC LIMIT 1) AS report_hint"
+             "OR (w.terminal_cause IS NULL OR w.terminal_cause IN ('unknown','owner_restart')) "
+             "AND substr(w.launch_id,1,7)='thread:') ORDER BY m.id DESC LIMIT 1) AS report_hint"
              if "messages" in tables and has_launches else "")
     launch_params = ((-1e300 if since is None else since,) if hints else ())
     launches = [dict(r) for r in conn.execute(cte + "SELECT w.*" + hints + " FROM work_launches w WHERE " + launch_where,
