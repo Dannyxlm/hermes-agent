@@ -115,3 +115,29 @@ def test_a_later_restart_does_not_reclassify_an_already_requested_user_stop():
     agent._hard_interrupt_requested.set()
     stamp_stop(agent, 'owner_restart')
     assert agent._launch_stop_cause == 'user_stop'
+
+
+def test_session_end_does_not_stamp_thread_launches_but_preserves_non_thread_lanes(tmp_path):
+    with SessionDB(tmp_path / 'state.db') as db:
+        for sid, lid in (('t-ws', 'thread:ws'), ('t-restart', 'thread:restart'),
+                         ('t-close', 'thread:close'), ('lane-ws', 'lane:ws')):
+            db.create_session(sid, 'tui')
+            fixture_launch(db, sid, lid=lid)
+        db.end_session('t-ws', 'ws_orphan_reap')
+        db.end_session('t-restart', 'startup_orphan_reap')
+        db.end_session('t-close', 'agent_close')
+        db.end_session('lane-ws', 'ws_orphan_reap')
+        for lid in ('thread:ws', 'thread:restart', 'thread:close'):
+            finished_at, term = db._read_one(
+                'SELECT finished_at, terminal_cause FROM work_launches WHERE launch_id=?', (lid,))
+            assert finished_at is None and term is None
+        assert cause(db, 'lane:ws') == 'unknown'
+        # Reopening a thread for another turn and reaping again still leaves its launch row unstamped.
+        db.reopen_session('t-ws')
+        db.end_session('t-ws', 'ws_orphan_reap')
+        reaped = db._read_one('SELECT finished_at, terminal_cause FROM work_launches WHERE launch_id=?',
+                              ('thread:ws',))
+        assert reaped is not None and reaped[0] is None and reaped[1] is None
+        # Direct finish_launch(launch_id, cause) still works when explicitly invoked.
+        db.finish_launch('thread:close', 'user_stop')
+        assert cause(db, 'thread:close') == 'user_stop'
