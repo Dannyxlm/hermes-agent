@@ -520,8 +520,14 @@ def list_accounts(response: Response):
 
 
 @router.get('/provider/accounts/usage')
-def account_usage(provider: str, refresh: bool = False):
-    return guarded(lambda: accounts.get_account_usage(provider, refresh=refresh))
+def account_usage(provider: str, refresh: bool = False, recheck: bool = False):
+    return guarded(lambda: accounts.get_account_usage(provider, refresh=refresh, recheck=recheck))
+
+
+@router.get('/provider/accounts/api-spend')
+def account_api_spend(response: Response, refresh: bool = False):
+    response.headers['Cache-Control'] = 'private, no-store'
+    return guarded(lambda: accounts.get_api_spend(refresh=refresh))
 
 
 @router.post('/provider/accounts/primary')

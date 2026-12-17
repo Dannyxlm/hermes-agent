@@ -1,0 +1,421 @@
+{
+  "ok": true,
+  "profile_id": "default",
+  "generated_at": "2026-12-17T19:24:52.128541Z",
+  "cloudgauge_version": 1,
+  "providers": [
+    {
+      "id": "anthropic",
+      "display_name": "Anthropic",
+      "strategy": "smart",
+      "revision": "4bb2ca44978f2de348d6b096d35db8fdb465f875a5e0c38d962652f0b8ae0204",
+      "scope": "shared_root",
+      "scope_label": "Shared Ava accounts",
+      "can_set_primary": true,
+      "read_only_reason": null,
+      "primary_id": "ant-primary",
+      "pin": null,
+      "accounts": [
+        {
+          "id": "ant-primary",
+          "label": "Primary-ANT",
+          "priority": 0,
+          "is_primary": true,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": false,
+          "plan": "Max 20x",
+          "banked_resets": null,
+          "usage": {
+            "status": "available",
+            "fetched_at": "2026-12-17T19:23:19Z",
+            "stale": false,
+            "refreshing": false,
+            "message": null,
+            "windows": [
+              {
+                "kind": "session",
+                "label": "Current session",
+                "used_percent": 12.0,
+                "remaining_percent": 88.0,
+                "reset_at": "2026-12-17T21:54:49Z",
+                "observed_at": "2026-12-17T19:23:19Z",
+                "detail": null
+              },
+              {
+                "kind": "weekly",
+                "label": "Current week",
+                "used_percent": 49.0,
+                "remaining_percent": 51.0,
+                "reset_at": "2026-12-19T15:51:29Z",
+                "observed_at": "2026-12-17T19:23:19Z",
+                "detail": null
+              },
+              {
+                "kind": "fable",
+                "label": "Fable week",
+                "used_percent": 55.0,
+                "remaining_percent": 45.0,
+                "reset_at": "2026-12-19T15:51:29Z",
+                "observed_at": "2026-12-17T19:23:19Z",
+                "detail": null
+              }
+            ]
+          }
+        },
+        {
+          "id": "ant-backup",
+          "label": "Backup-ANT",
+          "priority": 1,
+          "is_primary": false,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": true,
+          "plan": "Max 5x",
+          "banked_resets": null,
+          "usage": {
+            "status": "available",
+            "fetched_at": "2026-12-17T19:23:19Z",
+            "stale": false,
+            "refreshing": false,
+            "message": null,
+            "windows": [
+              {
+                "kind": "weekly",
+                "label": "Current week",
+                "used_percent": 3.5,
+                "remaining_percent": 96.5,
+                "reset_at": "2026-12-21T06:44:49Z",
+                "observed_at": "2026-12-17T19:23:19Z",
+                "detail": null
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "openai-codex",
+      "display_name": "Codex",
+      "strategy": "smart",
+      "revision": "ced6a36a57056fec941a2760a81c88b455e6713d0f9eff8b797c7fe688dbb471",
+      "scope": "shared_root",
+      "scope_label": "Shared Ava accounts",
+      "can_set_primary": true,
+      "read_only_reason": null,
+      "primary_id": "codex-work",
+      "pin": {
+        "account_id": "codex-spare",
+        "until": "2026-12-18T01:24:49Z"
+      },
+      "accounts": [
+        {
+          "id": "codex-work",
+          "label": "Work-Codex",
+          "priority": 0,
+          "is_primary": true,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": false,
+          "plan": "Pro",
+          "banked_resets": {
+            "count": 2,
+            "observed_at": "2026-12-17T19:23:19Z",
+            "stale": false
+          },
+          "usage": {
+            "status": "available",
+            "fetched_at": "2026-12-17T19:23:19Z",
+            "stale": false,
+            "refreshing": false,
+            "message": null,
+            "windows": [
+              {
+                "kind": "weekly",
+                "label": "Current week",
+                "used_percent": 31.0,
+                "remaining_percent": 69.0,
+                "reset_at": "2026-12-20T02:58:09Z",
+                "observed_at": "2026-12-17T19:23:19Z",
+                "detail": null
+              }
+            ]
+          }
+        },
+        {
+          "id": "codex-spare",
+          "label": "Spare-Codex",
+          "priority": 1,
+          "is_primary": false,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": false,
+          "plan": "Plus",
+          "banked_resets": {
+            "count": 0,
+            "observed_at": "2026-12-17T19:23:19Z",
+            "stale": false
+          },
+          "usage": {
+            "status": "available",
+            "fetched_at": "2026-12-17T19:23:19Z",
+            "stale": false,
+            "refreshing": false,
+            "message": null,
+            "windows": [
+              {
+                "kind": "weekly",
+                "label": "Current week",
+                "used_percent": 0.0,
+                "remaining_percent": 100.0,
+                "reset_at": "2026-12-23T14:18:09Z",
+                "observed_at": "2026-12-17T19:23:19Z",
+                "detail": null
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "xai-oauth",
+      "display_name": "Grok",
+      "strategy": "smart",
+      "revision": "a4d29c96171d7567ccd37a44a19d3007bc6765d20f036b94b3452e2ba0ef5c0b",
+      "scope": "shared_root",
+      "scope_label": "Shared Ava accounts",
+      "can_set_primary": true,
+      "read_only_reason": null,
+      "primary_id": "grok-team",
+      "pin": null,
+      "accounts": [
+        {
+          "id": "grok-team",
+          "label": "Team-Grok",
+          "priority": 0,
+          "is_primary": true,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": true,
+          "read_only_reason": null,
+          "manual_only": false,
+          "plan": "Grok Pro",
+          "banked_resets": null,
+          "usage": {
+            "status": "available",
+            "fetched_at": "2026-12-17T19:23:19Z",
+            "stale": false,
+            "refreshing": false,
+            "message": null,
+            "windows": [
+              {
+                "kind": "weekly",
+                "label": "Current week",
+                "used_percent": 8.0,
+                "remaining_percent": 92.0,
+                "reset_at": "2026-12-20T16:51:29Z",
+                "observed_at": "2026-12-17T19:23:19Z",
+                "detail": null
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "profile_pools": [
+    {
+      "profile_id": "helper",
+      "id": "anthropic",
+      "display_name": "Anthropic",
+      "scope": "other_profile",
+      "scope_label": "helper profile",
+      "can_set_primary": false,
+      "read_only_reason": "Managed by the helper profile.",
+      "accounts": [
+        {
+          "id": "e759e8e57bbca88944ebed7e",
+          "label": "Helper-ANT",
+          "priority": 0,
+          "is_primary": true,
+          "status": "ready",
+          "retry_after": null,
+          "can_set_primary": false,
+          "read_only_reason": "Managed by the helper profile.",
+          "manual_only": false,
+          "plan": "Claude",
+          "banked_resets": null,
+          "usage": {
+            "status": "available",
+            "fetched_at": "2026-12-17T19:23:19Z",
+            "stale": false,
+            "refreshing": false,
+            "message": null,
+            "windows": [
+              {
+                "kind": "session",
+                "label": "Current session",
+                "used_percent": 4.0,
+                "remaining_percent": 96.0,
+                "reset_at": "2026-12-17T23:01:29Z",
+                "observed_at": "2026-12-17T19:23:19Z",
+                "detail": null
+              }
+            ]
+          }
+        },
+        {
+          "id": "7f1408f402ff8b77f3276a44",
+          "label": "Account 2",
+          "priority": 1,
+          "is_primary": false,
+          "status": "unknown",
+          "retry_after": null,
+          "can_set_primary": false,
+          "read_only_reason": "Managed by the helper profile.",
+          "manual_only": false,
+          "plan": "Claude",
+          "banked_resets": null,
+          "usage": {
+            "status": "unknown",
+            "fetched_at": null,
+            "stale": false,
+            "refreshing": false,
+            "windows": [],
+            "message": "This profile's router has not reported usage."
+          }
+        }
+      ]
+    }
+  ],
+  "antigravity": {
+    "status": "ok",
+    "paused": false,
+    "delayed": false,
+    "refreshing": false,
+    "observed_at": "2026-12-17T19:24:51Z",
+    "message": null,
+    "pools": [
+      {
+        "id": "gemini",
+        "label": "Gemini",
+        "windows": [
+          {
+            "kind": "session",
+            "label": "5-hour",
+            "used_percent": 6.6,
+            "remaining_percent": 93.4,
+            "reset_at": "2026-12-17T23:34:49Z",
+            "observed_at": "2026-12-17T19:24:51Z",
+            "detail": null
+          },
+          {
+            "kind": "weekly",
+            "label": "Weekly",
+            "used_percent": 2.0,
+            "remaining_percent": 98.0,
+            "reset_at": "2026-12-23T14:18:09Z",
+            "observed_at": "2026-12-17T19:24:51Z",
+            "detail": null
+          }
+        ]
+      },
+      {
+        "id": "3p",
+        "label": "Claude + GPT",
+        "windows": [
+          {
+            "kind": "session",
+            "label": "5-hour",
+            "used_percent": 0.0,
+            "remaining_percent": 100.0,
+            "reset_at": null,
+            "observed_at": "2026-12-17T19:24:51Z",
+            "detail": null
+          },
+          {
+            "kind": "weekly",
+            "label": "Weekly",
+            "used_percent": 0.0,
+            "remaining_percent": 100.0,
+            "reset_at": "2026-12-22T10:31:29Z",
+            "observed_at": "2026-12-17T19:24:51Z",
+            "detail": null
+          }
+        ]
+      }
+    ]
+  },
+  "api_credit_accounts": [
+    {
+      "id": "openai-api-primary",
+      "label": "Primary",
+      "family": "openai"
+    },
+    {
+      "id": "claude-api",
+      "label": "Primary",
+      "family": "anthropic"
+    }
+  ],
+  "api_spend": {
+    "status": "ok",
+    "as_of": "2026-12-17T19:24:52Z",
+    "period_start": "2026-12-01T00:00:00Z",
+    "orgs": [
+      {
+        "id": "primary",
+        "label": "Primary",
+        "family": "openai",
+        "status": "reported",
+        "usd": 20.5,
+        "today_usd": 0.5,
+        "through": "2026-12-17T19:24:52Z"
+      },
+      {
+        "id": "partner",
+        "label": "Partner",
+        "family": "openai",
+        "status": "reported",
+        "usd": 20.5,
+        "today_usd": 0.5,
+        "through": "2026-12-17T19:24:52Z"
+      }
+    ],
+    "activity_available": true,
+    "routes": [
+      {
+        "id": "openai-api-primary",
+        "label": "Primary",
+        "family": "openai",
+        "calls": 42,
+        "input_tokens": 120000,
+        "output_tokens": 9000
+      },
+      {
+        "id": "claude-api",
+        "label": "Primary",
+        "family": "anthropic",
+        "calls": 7,
+        "input_tokens": 30000,
+        "output_tokens": 2000
+      },
+      {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "family": "openrouter",
+        "calls": 3,
+        "input_tokens": 4000,
+        "output_tokens": 800
+      }
+    ]
+  }
+}

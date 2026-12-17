@@ -2,6 +2,8 @@
 
 Never load_pool() on inventory/usage: that entry point seeds, heals and refreshes
 credentials. Writes use native ordering under its canonical cross-process lock.
+CloudGauge fields (plan, banked resets, router-metered windows, other profiles' pools,
+Antigravity, API spend) are read-only projections; metadata reads never touch the network.
 """
 from __future__ import annotations
 
@@ -19,8 +21,15 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from types import SimpleNamespace
 
+from plugins.cloudseed_mobile import antigravity_usage, api_spend, router_meters
+
 PROVIDERS = {"anthropic": "Anthropic", "openai-codex": "Codex", "xai-oauth": "Grok"}
 _API_CREDIT_FAMILIES = {"https://api.openai.com/v1": "openai", "https://api.anthropic.com": "anthropic"}
+CLOUDGAUGE_VERSION = 1
+ANTIGRAVITY = "antigravity"
+# Direct-probe window labels (native account_usage wording) -> CloudGauge window kind.
+_PROBE_KINDS = {"Current session": "session", "Session": "session", "Current week": "weekly", "Weekly": "weekly",
+                "Current period": "period", "Fable week": "fable", "Opus week": "opus", "Sonnet week": "sonnet"}
 _USAGE_TTL = 60
 _USAGE_RETRY = 15
 _USAGE_CAPACITY = 128
@@ -183,11 +192,33 @@ def _manual_only(provider, strategy, entries):
         return frozenset()
 
 
-def _section(provider, profile_id, home, auth):
+def _epoch(stamp):
+    try:
+        return datetime.fromisoformat(stamp).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return float("-inf")
+
+
+def _with_router_usage(cached, meter, now):
+    """The live probe when it is the fresher reading, else the router's metered windows."""
+    metered = router_meters.router_usage(meter, now)
+    if metered is None:
+        return cached
+    usage, newest = metered
+    if cached["status"] == "available" and _epoch(cached["fetched_at"]) >= newest:
+        return cached
+    usage["refreshing"] = cached["refreshing"]
+    return usage
+
+
+def _section(provider, profile_id, home, auth, now=None):
     from plugins.cloudseed_mobile.account_render import _entry_is_pool_exhausted, _entry_pool_retry_after, _safe_entry_label
     entries, _rows, _store, owner, strategy, reason, revision = _pool_state(provider, profile_id, home, auth)
     shared = owner.resolve() != (home / "auth.json").resolve() or auth._global_auth_file_path() is None
     manual = _manual_only(provider, strategy, entries)
+    now = time.time() if now is None else now
+    # The owning home's router meters these rows (a borrowed pool is metered by the root's).
+    router = router_meters.read_snapshot(owner.parent.resolve() / "state" / "account_router.json", now=now)
     accounts = []
     for i, entry in enumerate(entries):
         status = "dead" if entry.last_status == "dead" else "cooldown" if _entry_is_pool_exhausted(entry) else "ready"
@@ -198,12 +229,15 @@ def _section(provider, profile_id, home, auth):
             unavailable = "Sign in to this account again before making it primary."
         if unavailable is None and not can_move:
             unavailable = "Hermes fixes this account's position behind manually added accounts."
+        meter = router_meters.meter_for(router, provider, entry.id)
         accounts.append({"id": entry.id, "label": label, "priority": i,
                          "is_primary": i == 0, "status": status,
                          "retry_after": _entry_pool_retry_after(entry),
                          "can_set_primary": can_move, "read_only_reason": unavailable,
                          "manual_only": entry.id in manual,
-                         "usage": _cached_usage(owner.parent.resolve(), provider, entry)})
+                         "plan": router_meters.plan_label(meter),
+                         "banked_resets": router_meters.banked_resets(provider, meter, now),
+                         "usage": _with_router_usage(_cached_usage(owner.parent.resolve(), provider, entry), meter, now)})
     return {"id": provider, "display_name": PROVIDERS[provider], "strategy": strategy,
             "revision": revision, "scope": "shared_root" if shared else "profile",
             "scope_label": "Shared Ava accounts" if shared else "This Hermes profile",
@@ -212,18 +246,31 @@ def _section(provider, profile_id, home, auth):
             "accounts": accounts}
 
 
-def _api_credit_accounts(profile_id):
-    # Unlike subscription accounts, these are opt-in root config metadata only.
-    # Use the raw view so neither key_env nor ${...} references are resolved.
+def _owner_config(profile_id):
+    """The root profile's config, raw: opt-in CloudGauge settings are owner metadata, and the raw
+    view never resolves key_env or ${...} references (a label must never expand a secret)."""
     if profile_id != "default":
-        return []
+        return {}
     from hermes_cli.config import read_user_config_raw
-    from plugins.cloudseed_mobile.account_render import _valid_display_label
-
     try:
         cfg = read_user_config_raw()
     except Exception:  # health: allow BLE001 -- optional config inventory must not fail subscription reads or expose parse errors
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _mobile_settings(cfg):
+    mobile = cfg.get("cloudseed_mobile")
+    return mobile if isinstance(mobile, dict) else {}
+
+
+def _api_credit_accounts(profile_id, cfg=None):
+    # Unlike subscription accounts, these are opt-in root config metadata only.
+    if profile_id != "default":
         return []
+    from plugins.cloudseed_mobile.account_render import _valid_display_label
+
+    cfg = _owner_config(profile_id) if cfg is None else cfg
     mobile = cfg.get("cloudseed_mobile")
     providers = cfg.get("providers")
     selections = mobile.get("api_credit_providers") if isinstance(mobile, dict) else None
@@ -259,11 +306,68 @@ def _api_credit_family(provider):
     return family if value_ref or (env_ref and not key_ref) else None
 
 
+def _profile_pools(profile_id, home, sections, now):
+    from plugins.cloudseed_mobile.account_render import display_label
+    if profile_id != "default":
+        return []
+    seen = {(section["id"], account["id"]) for section in sections for account in section["accounts"]}
+    return router_meters.profile_pools(home, seen, router_meters.MAX_ROWS - len(seen), now, display_label, PROVIDERS)
+
+
+def _antigravity_enabled(profile_id, cfg):
+    return profile_id == "default" and _mobile_settings(cfg).get("antigravity_usage") is True
+
+
+def _inventory(profile_id, home, auth, cfg):
+    """Fields shared by the metadata and usage routes: subscription sections, other profiles'
+    pools and Antigravity, with identical labels made distinguishable across all of them."""
+    now = time.time()
+    sections = [_section(p, profile_id, home, auth, now) for p in PROVIDERS]
+    pools = _profile_pools(profile_id, home, sections, now)
+    router_meters.disambiguate(
+        [(s["id"], router_meters.stable_id(s["id"], a["id"]), a) for s in sections for a in s["accounts"]]
+        + [(p["id"], a["id"], a) for p in pools for a in p["accounts"]])
+    return {"ok": True, "profile_id": profile_id, "generated_at": _now(), "cloudgauge_version": CLOUDGAUGE_VERSION,
+            "providers": sections, "profile_pools": pools,
+            "antigravity": antigravity_usage.view(home, _antigravity_enabled(profile_id, cfg))}
+
+
+def _api_spend_scope(profile_id, cfg):
+    """``(orgs, api_credit_accounts, cache key)`` when spend applies to this profile, else None."""
+    if profile_id != "default":
+        return None
+    orgs = api_spend.parse_orgs(_mobile_settings(cfg).get("api_spend_orgs"))
+    credit = _api_credit_accounts(profile_id, cfg)
+    return (orgs, credit, api_spend.config_key(orgs, credit)) if orgs or credit else None
+
+
 def get_accounts():
     with _scope() as (profile_id, home, auth):
+        cfg = _owner_config(profile_id)
+        result = _inventory(profile_id, home, auth, cfg)
+        spend = _api_spend_scope(profile_id, cfg)
+        # Metadata only shows a warm report; the api-spend route is the one that fetches.
+        return {**result, "api_credit_accounts": _api_credit_accounts(profile_id, cfg),
+                "api_spend": api_spend.cached(home, spend[2], time.time()) if spend else None}
+
+
+def get_api_spend(*, refresh=False):
+    from plugins.cloudseed_mobile import scope
+    with _scope() as (profile_id, home, _auth):
+        cfg = _owner_config(profile_id)
+        spend = _api_spend_scope(profile_id, cfg)
+        report = None
+        if spend:
+            orgs, credit, key = spend
+
+            def job():
+                # Secrets resolve here, on the request thread inside the profile's secret scope.
+                host = scope.host_home()
+                plans, op = api_spend.credentials(orgs, cfg, host)
+                return lambda: api_spend.collect(plans, op, host, credit, home / "state.db")
+            report = api_spend.refresh(home, key, job, force=refresh)
         return {"ok": True, "profile_id": profile_id, "generated_at": _now(),
-                "providers": [_section(p, profile_id, home, auth) for p in PROVIDERS],
-                "api_credit_accounts": _api_credit_accounts(profile_id)}
+                "cloudgauge_version": CLOUDGAUGE_VERSION, "api_spend": report}
 
 
 def _valid_provider(provider):
@@ -393,10 +497,13 @@ def _probe_usage(provider, entry):
         windows = usage._usage_windows(rate_limit, usage._codex_window_labels(rate_limit), "used_percent", "reset_at")
     snapshot = SimpleNamespace(provider=provider, windows=windows, fetched_at=datetime.now(UTC))
     rendered = _serialize_account_usage_snapshot(snapshot)["windows"]
+    observed = router_meters.iso(snapshot.fetched_at.timestamp())
     for window in rendered:
         if not isinstance(window["used_percent"], (int, float)) or not math.isfinite(window["used_percent"]):
             window["used_percent"] = window["remaining_percent"] = None
-    return {"status": "available" if rendered else "unavailable", "fetched_at": _now(),
+        window.update(kind=_PROBE_KINDS.get(window["label"]), observed_at=observed)
+    return {"status": "available" if rendered else "unavailable",
+            "fetched_at": snapshot.fetched_at.isoformat().replace("+00:00", "Z"),
             "stale": False, "refreshing": False, "windows": rendered,
             "message": None if rendered else "The provider did not return usage limits for this account."}
 
@@ -427,7 +534,12 @@ def _finish_probe(key, epoch, future):
             _usage_cache.pop(min(_usage_cache, key=lambda k: _usage_cache[k][0]))
 
 
-def get_account_usage(provider, *, refresh=False):
+def get_account_usage(provider, *, refresh=False, recheck=False):
+    if provider == ANTIGRAVITY:
+        with _scope() as (profile_id, home, auth):
+            cfg = _owner_config(profile_id)
+            antigravity_usage.refresh(home, _antigravity_enabled(profile_id, cfg), force=refresh, recheck=recheck)
+            return _inventory(profile_id, home, auth, cfg)
     provider = _valid_provider(provider)
     with _scope() as (profile_id, home, auth):
         entries, _, _, owner, _, _, _ = _pool_state(provider, profile_id, home, auth)
@@ -458,5 +570,5 @@ def get_account_usage(provider, *, refresh=False):
             for key, epoch, future in jobs:
                 if future.done():
                     _finish_probe(key, epoch, future)
-        return {"ok": True, "profile_id": profile_id, "generated_at": _now(),
-                "providers": [_section(p, profile_id, home, auth) for p in PROVIDERS]}
+        # Metadata fields minus the API-credit inventory and spend, which have their own route.
+        return _inventory(profile_id, home, auth, _owner_config(profile_id))

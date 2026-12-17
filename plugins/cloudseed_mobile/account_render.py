@@ -5,6 +5,9 @@ import re
 from datetime import datetime, timedelta, timezone, UTC
 from agent.account_usage import _parse_dt
 
+# A singleton login with no owner-set name carries its source as the label.
+_SOURCE_NAMES = frozenset({'device_code', 'device-code'})
+
 
 def _until(entry):
     if entry.last_status != 'exhausted':
@@ -34,12 +37,17 @@ def _valid_display_label(value):
     return re.fullmatch(r'[A-Za-z0-9 ._()\-]+', value) is not None
 
 
+def display_label(value, index):
+    """The owner's saved key name, or ``Account N``. Saved labels are untrusted: emails, token
+    fragments, provider errors and the bare login-source name (``device_code``) never show."""
+    if _valid_display_label(value) and value.strip().casefold() not in _SOURCE_NAMES:
+        return value
+    return f'Account {index}'
+
+
 def _safe_entry_label(entry, index):
-    # Show only the owner's saved key name. Saved labels are untrusted: emails,
-    # token fragments and provider errors fall back to a closed label. Token
-    # claims are never read for display (owner decision 2026-10-05: key names only).
-    label = getattr(entry, 'label', None)
-    return label if _valid_display_label(label) else f'Account {index}'
+    # Token claims are never read for display (owner decision 2026-10-05: key names only).
+    return display_label(getattr(entry, 'label', None), index)
 
 
 def _decode_jwt_claims_unverified(token):

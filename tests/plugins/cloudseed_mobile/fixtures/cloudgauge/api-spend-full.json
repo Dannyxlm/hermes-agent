@@ -1,0 +1,58 @@
+{
+  "ok": true,
+  "profile_id": "default",
+  "generated_at": "2026-12-17T19:24:52.118096Z",
+  "cloudgauge_version": 1,
+  "api_spend": {
+    "status": "ok",
+    "as_of": "2026-12-17T19:24:52Z",
+    "period_start": "2026-12-01T00:00:00Z",
+    "orgs": [
+      {
+        "id": "primary",
+        "label": "Primary",
+        "family": "openai",
+        "status": "reported",
+        "usd": 20.5,
+        "today_usd": 0.5,
+        "through": "2026-12-17T19:24:52Z"
+      },
+      {
+        "id": "partner",
+        "label": "Partner",
+        "family": "openai",
+        "status": "reported",
+        "usd": 20.5,
+        "today_usd": 0.5,
+        "through": "2026-12-17T19:24:52Z"
+      }
+    ],
+    "activity_available": true,
+    "routes": [
+      {
+        "id": "openai-api-primary",
+        "label": "Primary",
+        "family": "openai",
+        "calls": 42,
+        "input_tokens": 120000,
+        "output_tokens": 9000
+      },
+      {
+        "id": "claude-api",
+        "label": "Primary",
+        "family": "anthropic",
+        "calls": 7,
+        "input_tokens": 30000,
+        "output_tokens": 2000
+      },
+      {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "family": "openrouter",
+        "calls": 3,
+        "input_tokens": 4000,
+        "output_tokens": 800
+      }
+    ]
+  }
+}

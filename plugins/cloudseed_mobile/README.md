@@ -206,7 +206,8 @@ be <=256000 serialized UTF-8 bytes. There is no remote HTTP enqueue endpoint.
 
 ### Accounts
 
-- GET `/provider/accounts`: `{ok,profile_id,generated_at,providers:[...],api_credit_accounts:[...]}`.
+- GET `/provider/accounts`: `{ok,profile_id,generated_at,cloudgauge_version,providers:[...],
+  profile_pools:[...],antigravity,api_credit_accounts:[...],api_spend}`.
   `api_credit_accounts` is a separate, read-only list of `{id,label,family}` in
   the owner's `default` profile. Opt in by mapping named `providers:` keys to
   short display labels in `cloudseed_mobile.api_credit_providers`. An entry must
@@ -216,12 +217,15 @@ be <=256000 serialized UTF-8 bytes. There is no remote HTTP enqueue endpoint.
   command. The inventory does not resolve the references, verify credentials,
   or fetch balances. Named API accounts are not supported by either pool control.
 - GET `/provider/accounts/usage?provider=anthropic|openai-codex|xai-oauth&refresh=1`:
-  subscription inventory with each account's quota windows (no `api_credit_accounts` field); explicit bounded probe,
-  never inference, credential seed/heal/refresh or token fallback.
+  subscription inventory with each account's quota windows (no `api_credit_accounts` or `api_spend`
+  field); explicit bounded probe, never inference, credential seed/heal/refresh or token fallback.
+  `provider=antigravity` (optional `recheck=1`) runs or joins the Antigravity probe below instead.
   Grok (`xai-oauth`) reports used credits for the current week (or current period)
   and the period end from the official billing endpoint, only for saved accounts
   with an empty/default `https://api.x.ai/v1` route. Missing or invalid percentages
   remain unknown (`null`), never zero.
+- GET `/provider/accounts/api-spend?refresh=1`: `{ok,profile_id,generated_at,cloudgauge_version,api_spend}`
+  (`Cache-Control: private, no-store`). See CloudGauge below.
 - POST `/provider/accounts/primary`: exact JSON fields
   `{provider,account_id,profile_id,revision}`; same inventory shape after native
   `CredentialPool.move_entry` and persisted readback, stale revision yields 409.
@@ -238,8 +242,10 @@ error. Under `smart`, POST `/provider/accounts/primary` also pins the account fo
 usage:{status,fetched_at,stale,refreshing,windows,message}}`. `manual_only` is true for a `smart`
 pool row named in `account_router.manual_only.<provider>` (by label or id): the router never picks
 it on its own, so it serves only while it holds the "Use now" pin. It stays `can_set_primary`.
-Usage window: `{label,used_percent,remaining_percent,reset_at,detail}`.
-Labels are deliberately generic `Account N` (no saved labels/emails/token fragments).
+Usage window: `{kind,label,used_percent,remaining_percent,reset_at,observed_at,detail}`.
+Labels are the owner's saved key names when safe, otherwise generic `Account N` (never emails,
+token fragments or a bare `device_code` login source). Identical labels on distinct rows of one
+provider, across the root and other profiles' pools, read `Label · 1`, `Label · 2`.
 Only fill-first pools can reorder; dead/fixed-position accounts and borrowed root
 pools are fenced. Native cross-process auth lock and order-generation reconcile
 concurrent writers. Usage has four workers, bounded 128 in-flight/cache entries,
@@ -247,6 +253,52 @@ concurrent writers. Usage has four workers, bounded 128 in-flight/cache entries,
 Usage route waits at most 20s; metadata does not wait. External exception contents
 never reach the phone. Background probes operate only on copied account rows and
 native HTTP/parsing helpers, never context-unbound credential resolution.
+
+#### CloudGauge (`cloudgauge_version: 1`)
+
+Additive fields; older servers omit them and clients fall back to the fields above. Metadata
+(`GET /provider/accounts`) reads only local files and in-memory caches: no HTTP, no subprocess.
+
+- Each subscription account adds `plan` (`Max 20x`, `Max 5x`, `Claude`, `Pro`, `Plus`, `Pro Lite`,
+  `Grok Pro` or `null`) and, for Codex, `banked_resets: {count,observed_at,stale} | null`, both from
+  the owning home's `state/account_router.json` (read-only, symlink-refused, 4 MiB cap; unreadable
+  state is "no data", never an error). `banked_resets` needs a strict integer 0..9999 observed in the
+  last 24h; `stale` after 20 minutes. When no fresher live probe exists, `usage` comes from the
+  router's metered windows (`session`, `weekly`, `period`, `fable`, `opus`, `sonnet`), each with its
+  own `observed_at`; non-finite or out-of-range percentages, readings older than 24h or more than
+  120s ahead are dropped, and the reading is `stale` when its newest window is over 20 minutes old.
+- `profile_pools` (`default` profile only, else `[]`): read-only pools other profiles own, from
+  `profiles/<name>/state/account_router.json` (name `[a-z0-9][a-z0-9_-]{0,63}`, no symlinks, written
+  in the last 24h, at most 32 profiles; rows deduplicated against the root's and capped at 160 in
+  all). Pool: `{profile_id,id,display_name,scope:"other_profile",scope_label,can_set_primary:false,
+  read_only_reason,accounts}`; account ids are opaque hashes, `status` is `ready` only when the
+  router has a recent reading.
+- `antigravity` (`default` profile with `cloudseed_mobile.antigravity_usage: true`, else `null`):
+  `{status,paused,delayed,refreshing,observed_at,message,pools:[{id:"gemini"|"3p",label,windows}]}`.
+  Only `/provider/accounts/usage?provider=antigravity&refresh=1` runs the host account's
+  `~/.local/bin/agy usage --json` (35s, fixed argv, minimal environment, no update or browser). A read
+  counts only with a free-use receipt (`command.name == "usage"`, zero turns, five strict-integer
+  zero token counters); anything else (partial output, unparseable or changed reply) latches
+  `paused` until `recheck=1` succeeds. One silent timeout is `delayed`; a second pauses. Between
+  reads the last verified pools carry over for 20 minutes. Disabled buckets and windows whose reset
+  has passed are omitted. Turning the setting off drops all state and fences in-flight probes.
+- `api_spend` (`default` profile; on metadata only while a report is warm): month-to-date OpenAI
+  organization spend plus this home's UTC-month call counts. Opt in with
+  `cloudseed_mobile.api_spend_orgs`, a list of `{id,label,family:"openai",admin_key_env,
+  admin_key_ref_file?,verify_key_env?}` (the first is the primary org; the config is read raw, so
+  nothing is expanded). Keys are read through the profile's secret scope and reach `/usr/bin/curl`
+  only via its environment (`--variable`/`--expand-header`), never argv, logs or responses. An
+  `admin_key_ref_file` is an owner-only (`0600`) file under the account's `~/.config/` holding one
+  `op://…/credential` reference, resolved inside `op run` with the pinned `binary_path` and
+  `service_account_token_env` of Hermes's `secrets.onepassword` (else `vault.onepassword`) settings. Costs come from `/v1/organization/costs` as contiguous UTC days summed exactly;
+  today's bucket is provisional (`today_usd`). An org is `reported`, `needs_admin_key` or
+  `unavailable` (never `$0` for an unknown); a secondary org must answer with its own
+  `openai-organization` header, and with `verify_key_env` the same one `/v1/models` gives that key.
+  `routes` lists `api_credit_accounts` (plus OpenRouter when used) with `calls`, `input_tokens`,
+  `output_tokens` from a read-only `state.db` query (`null` when the database is unreadable).
+  Each HTTPS read is bounded at 15s (the Costs API has been seen taking ~9s), all run in parallel,
+  and the route waits at most 30s. Reports are cached 15 minutes per configuration and UTC day;
+  `refresh=1` re-reads at most every 15 seconds.
 
 ### Memory
 
