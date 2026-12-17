@@ -2,7 +2,6 @@ import { useStore } from '@nanostores/react'
 import { useEffect, useState } from 'react'
 
 import { BrandMark } from '@/components/brand-mark'
-import { CodexUpdateHandoff } from '@/components/codex-update-handoff'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -22,9 +21,11 @@ import type {
   UpdaterMechanismClient
 } from '@/global'
 import { useI18n } from '@/i18n'
+import { askAvaToUpdate } from '@/lib/ava-update-handoff'
 import { writeClipboardText } from '@/lib/clipboard'
 import { officialChangesUrl, usesCodexUpdates } from '@/lib/codex-update'
 import { AlertCircle, Check, Copy, Terminal } from '@/lib/icons'
+import { extractOfficialStableTag } from '@/lib/update-notes'
 import { cn } from '@/lib/utils'
 import { $backendUpdateWait, refreshBackendUpdatePreflight } from '@/store/backend-update-wait'
 import { usePortalShell } from '@/store/shell-variant'
@@ -131,6 +132,101 @@ interface OverlayBodyProps {
   updateAvailable: boolean
 }
 
+function isHealthyManagedSource(status: DesktopUpdateStatus | null): boolean {
+  const source = status?.managedSource
+
+  if (!source) {
+    return false
+  }
+
+  return (
+    (source.availability === 'ready' || source.availability === 'stale') &&
+    (Boolean(status.managedStable) || verifiedManagedBehind(source) !== null)
+  )
+}
+
+function ManagedTechnicalDetails({
+  checking,
+  onCheckNow,
+  status
+}: {
+  checking: boolean
+  onCheckNow: () => void
+  status: DesktopUpdateStatus
+}) {
+  const { t } = useI18n()
+  const u = t.updates
+  const source = status.managedSource
+
+  if (!source) {
+    return null
+  }
+
+  const currentTag = status.managedStable?.currentTag ?? extractOfficialStableTag(status)
+  const rawBehind = verifiedManagedBehind(source)
+  const overlayCount = rawBehind === null ? null : source.overlayCount
+  const canCheck = source.refreshRequestAvailable && !checking
+  const availabilityCopy = source.stale ? u.managedStale : u.managedReady
+
+  return (
+    <details className="min-w-0 px-4 text-xs">
+      <summary className="cursor-pointer select-none text-muted-foreground hover:text-foreground">
+        {u.technicalDetails}
+      </summary>
+      <div className="mt-3 grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
+        <div className="min-w-0 rounded-md border border-border/70 bg-muted/25 px-3 py-2">
+          <p className="font-medium">{availabilityCopy}</p>
+          {source.runningRelease ? (
+            <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground" title={source.runningRelease}>
+              {u.managedRunningRelease}: {source.runningRelease}
+            </p>
+          ) : null}
+        </div>
+
+        <dl className="grid min-w-0 grid-cols-2 gap-2 text-xs">
+          {currentTag ? (
+            <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
+              <dt className="text-muted-foreground">{u.managedCurrentVersion}</dt>
+              <dd className="mt-1 truncate font-semibold">{currentTag}</dd>
+            </div>
+          ) : null}
+          <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
+            <dt className="text-muted-foreground">{u.managedLocalPatches}</dt>
+            <dd className="mt-1 font-semibold">{overlayCount ?? u.managedUnknown}</dd>
+          </div>
+          <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
+            <dt className="text-muted-foreground">{u.managedUpstream}</dt>
+            <dd className="mt-1 truncate font-semibold">
+              {rawBehind === null ? u.managedUnknown : u.managedCommitsBehind(rawBehind)}
+            </dd>
+          </div>
+          <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
+            <dt className="text-muted-foreground">{u.managedSourceRefs}</dt>
+            <dd className="mt-1 font-semibold">
+              {source.sourceRefsRemotelyReachable === true
+                ? u.managedReachable
+                : source.sourceRefsRemotelyReachable === false
+                  ? u.managedNotReachable
+                  : u.managedUnknown}
+            </dd>
+          </div>
+        </dl>
+
+        <div className="flex items-center justify-between gap-2">
+          {source.refreshRequest?.requested ? (
+            <span className="text-muted-foreground">{u.managedRefreshRequested}</span>
+          ) : (
+            <span />
+          )}
+          <Button disabled={!canCheck} onClick={onCheckNow} size="sm" variant="secondary">
+            {checking ? u.checking : u.managedCheckNow}
+          </Button>
+        </div>
+      </div>
+    </details>
+  )
+}
+
 function OverlayBody({
   apply,
   backendWait,
@@ -205,7 +301,7 @@ function OverlayBody({
     return <DesktopUpstreamTrackingView checking={checking} onCheckNow={onCheck} onDone={onClose} status={status} />
   }
 
-  if (status && isBackend && status.managedSource) {
+  if (status && isBackend && status.managedSource && !isHealthyManagedSource(status)) {
     return (
       <ManagedSourceUpdateView
         building={building}
@@ -224,6 +320,11 @@ function OverlayBody({
       behind={behind}
       checking={checking}
       commits={status?.commits ?? []}
+      footerDetails={
+        status && isBackend && status.managedSource ? (
+          <ManagedTechnicalDetails checking={checking} onCheckNow={onCheck} status={status} />
+        ) : undefined
+      }
       onForceInstall={isBackend ? onForceInstall : undefined}
       onInstall={onInstall}
       onLater={onClose}
@@ -270,15 +371,25 @@ export function UpdatesOverlay() {
   const phase = readOnlyUpstream ? 'idle' : overlayPhase(apply)
   const portal = usePortalShell()
 
+  const healthyManaged = isBackend && isHealthyManagedSource(status)
+  const codexManaged = usesCodexUpdates(status)
+
   useEffect(() => {
-    if (open && isBackend && phase === 'idle' && !$backendUpdateWait.get().preflightLoading) {
+    if (
+      open &&
+      isBackend &&
+      phase === 'idle' &&
+      !codexManaged &&
+      !$backendUpdateWait.get().preflightLoading
+    ) {
       void refreshBackendUpdatePreflight()
     }
-  }, [isBackend, open, phase])
+  }, [codexManaged, isBackend, open, phase])
 
   const canCloseApplying = isBackend
-  // The read-only upstream and managed-source views are status panels, never the redesign's install pitch.
-  const managedView = phase === 'idle' && (readOnlyUpstream || (isBackend && Boolean(status?.managedSource)))
+  // Only degraded managed-source and read-only upstream status panels stay on the narrow ops shell;
+  // healthy managed updates flow through the native Portal / classic update sheet.
+  const managedView = phase === 'idle' && (readOnlyUpstream || (isBackend && Boolean(status?.managedSource) && !healthyManaged))
 
   const dialogClassName = managedView
     ? 'max-w-sm'
@@ -455,7 +566,7 @@ export function DesktopUpstreamTrackingView({
   const degraded = source.state !== 'ready' || source.identityDirty
 
   return (
-    <div className="grid gap-5 px-6 pb-6 pt-7 pr-8">
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-5 px-6 pb-6 pt-7 pr-8">
       <div className="flex flex-col items-center gap-3 text-center">
         <BrandMark className="size-14" />
         <DialogTitle className="text-center text-xl">
@@ -466,7 +577,7 @@ export function DesktopUpstreamTrackingView({
         </DialogDescription>
       </div>
 
-      <div className="rounded-md border border-border/70 bg-muted/25 px-4 py-3">
+      <div className="min-w-0 rounded-md border border-border/70 bg-muted/25 px-4 py-3">
         <div className="flex items-start gap-2">
           {degraded ? (
             <AlertCircle className="mt-0.5 size-4 shrink-0 text-ds-warning" />
@@ -484,25 +595,27 @@ export function DesktopUpstreamTrackingView({
       </div>
 
       <OfficialUpdateDetails base={source.officialBaseSha} commits={source.commits ?? []} target={source.targetSha} />
-      {usesCodexUpdates(status) ? <CodexUpdateHandoff status={status} /> : null}
+      {usesCodexUpdates(status) ? (
+        <Button onClick={() => askAvaToUpdate(status)}>{u.askAvaUpdateAction}</Button>
+      ) : null}
 
-      <details className="text-xs">
+      <details className="min-w-0 text-xs">
         <summary className="cursor-pointer text-muted-foreground">{u.technicalDetails}</summary>
         <div className="mt-3">
-          <dl className="grid grid-cols-2 gap-2 text-xs">
-            <div className="rounded-md border border-border/70 px-3 py-2">
+          <dl className="grid min-w-0 grid-cols-2 gap-2 text-xs">
+            <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
               <dt className="text-muted-foreground">{u.desktopUpstreamBehind}</dt>
               <dd className="mt-1 font-semibold">{source.behind === null ? u.managedUnknown : source.behind}</dd>
             </div>
-            <div className="rounded-md border border-border/70 px-3 py-2">
+            <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
               <dt className="text-muted-foreground">{u.desktopUpstreamAhead}</dt>
               <dd className="mt-1 font-semibold">{source.ahead === null ? u.managedUnknown : source.ahead}</dd>
             </div>
-            <div className="rounded-md border border-border/70 px-3 py-2">
+            <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
               <dt className="text-muted-foreground">{u.desktopUpstreamInstalled}</dt>
               <dd className="mt-1 truncate font-mono text-[11px] font-semibold">{installedIdentity}</dd>
             </div>
-            <div className="rounded-md border border-border/70 px-3 py-2">
+            <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
               <dt className="text-muted-foreground">{u.desktopUpstreamOfficial}</dt>
               <dd className="mt-1 truncate font-mono text-[11px] font-semibold">{officialIdentity}</dd>
             </div>
@@ -560,7 +673,7 @@ export function ManagedSourceUpdateView({
   const canBuild = source.canBuildCandidate && source.candidateRequestAvailable && !building
 
   return (
-    <div className="grid gap-5 px-6 pb-6 pt-7 pr-8">
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-5 px-6 pb-6 pt-7 pr-8">
       <div className="flex flex-col items-center gap-3 text-center">
         <BrandMark className="size-14" />
         <DialogTitle className="text-center text-xl">
@@ -569,7 +682,7 @@ export function ManagedSourceUpdateView({
         <DialogDescription className="max-w-prose text-center text-sm leading-5">{u.managedSubtitle}</DialogDescription>
       </div>
 
-      <div className="rounded-md border border-border/70 bg-muted/25 px-4 py-3">
+      <div className="min-w-0 rounded-md border border-border/70 bg-muted/25 px-4 py-3">
         <div className="flex items-start gap-2">
           {source.stale || source.availability !== 'ready' ? (
             <AlertCircle className="mt-0.5 size-4 shrink-0 text-ds-warning" />
@@ -579,7 +692,7 @@ export function ManagedSourceUpdateView({
           <div className="min-w-0">
             <p className="text-sm font-medium">{availabilityCopy}</p>
             {source.runningRelease ? (
-              <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
+              <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground" title={source.runningRelease}>
                 {u.managedRunningRelease}: {source.runningRelease}
               </p>
             ) : null}
@@ -592,22 +705,22 @@ export function ManagedSourceUpdateView({
         commits={status.commits ?? []}
         target={source.upstreamHead}
       />
-      <CodexUpdateHandoff status={status} />
+      <Button onClick={() => askAvaToUpdate(status)}>{u.askAvaUpdateAction}</Button>
 
-      <dl className="grid grid-cols-2 gap-2 text-xs">
-        <div className="rounded-md border border-border/70 px-3 py-2">
+      <dl className="grid min-w-0 grid-cols-2 gap-2 text-xs">
+        <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
           <dt className="text-muted-foreground">{u.managedUpstream}</dt>
           <dd className="mt-1 font-semibold">{behind === null ? u.managedUnknown : u.managedCommitsBehind(behind)}</dd>
         </div>
-        <div className="rounded-md border border-border/70 px-3 py-2">
+        <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
           <dt className="text-muted-foreground">{u.managedCandidate}</dt>
           <dd className="mt-1 font-semibold">{candidate}</dd>
         </div>
-        <div className="rounded-md border border-border/70 px-3 py-2">
+        <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
           <dt className="text-muted-foreground">{u.managedLocalPatches}</dt>
           <dd className="mt-1 font-semibold">{overlayCount ?? u.managedUnknown}</dd>
         </div>
-        <div className="rounded-md border border-border/70 px-3 py-2">
+        <div className="min-w-0 rounded-md border border-border/70 px-3 py-2">
           <dt className="text-muted-foreground">{u.managedSourceRefs}</dt>
           <dd className="mt-1 font-semibold">
             {source.sourceRefsRemotelyReachable === true

@@ -17,6 +17,7 @@ export interface BackendManagedSourceUpdate {
   running_release?: string
   release_id?: string
   hermes_version?: string
+  official_release_tag?: string | null
   running_source?: string
   running_upstream_base?: string
   tracked_upstream?: string

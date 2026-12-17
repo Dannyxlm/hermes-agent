@@ -1,5 +1,7 @@
 import type { DesktopUpdateStatus } from '@/global'
 
+import { extractOfficialStableTag, formatStableTag } from './update-notes'
+
 const SHA = /^[a-f0-9]{40}$/i
 
 export function usesCodexUpdates(status: DesktopUpdateStatus | null): boolean {
@@ -13,6 +15,22 @@ export function officialChangesUrl(base?: string | null, target?: string | null)
   return base && target && SHA.test(base) && SHA.test(target)
     ? `${repository}/compare/${base}...${target}`
     : `${repository}/releases`
+}
+
+/** Natural chat request addressed to Ava inside Hermes Desktop; never copies untrusted server messages. */
+export function avaUpdateRequest(status: DesktopUpdateStatus): string {
+  const currentTag = status.managedStable?.currentTag ?? extractOfficialStableTag(status)
+  const latestTag = formatStableTag(status.managedStable?.latestTag ?? status.latestTag)
+
+  if (currentTag && latestTag && currentTag !== latestTag) {
+    return `Hey Ava, can we update Hermes from ${currentTag} to ${latestTag}? Walk me through what's new and run our paired Ava + Desktop update with $ava-hermes-updater.`
+  }
+
+  if (latestTag) {
+    return `Hey Ava, can we update Hermes to ${latestTag}? Walk me through what's new and run our paired Ava + Desktop update with $ava-hermes-updater.`
+  }
+
+  return "Hey Ava, can we check for Hermes updates, walk through what's new, and run our paired Ava + Desktop update with $ava-hermes-updater?"
 }
 
 export function codexUpdateRequest(status: DesktopUpdateStatus): string {

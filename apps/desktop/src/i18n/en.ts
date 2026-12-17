@@ -3923,11 +3923,12 @@ export const en: Translations = {
   },
 
   updates: {
+    askAvaUpdateAction: 'Ask Ava to update',
     codexUpdateAction: 'Update through Codex',
     codexUpdateHint: 'Copies an update request to paste into Codex. Nothing is sent or installed from here.',
     codexUpdateCopied: 'Request copied. Paste it into Codex to continue; no update has started.',
     managedTitle: 'Hermes updates',
-    managedSubtitle: 'See what’s new, then prepare the update with Codex.',
+    managedSubtitle: 'See what’s new, then ask Ava to update.',
     discontinuedTitle: 'This build of Hermes is no longer supported',
     discontinuedBody:
       'This build of Hermes is no longer supported and may break — uninstall it. Your data stays on disk.',
@@ -3989,6 +3990,7 @@ export const en: Translations = {
     managedInvalid: 'Source monitor status is invalid.',
     managedUnreadable: 'Source monitor status could not be read.',
     managedRunningRelease: 'Running release',
+    managedCurrentVersion: 'Current version',
     managedUpstream: 'Upstream',
     managedCommitsBehind: count => `${count} upstream commit${count === 1 ? '' : 's'} behind`,
     managedCandidate: 'Candidate',

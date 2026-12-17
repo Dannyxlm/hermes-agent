@@ -3128,6 +3128,8 @@ export const ruOverrides = {
     }
   },
   updates: {
+    askAvaUpdateAction: 'Попросить Ava обновить',
+    managedCurrentVersion: 'Текущая версия',
     codexUpdateAction: 'Обновить через Codex',
     codexUpdateHint:
       'Копирует запрос на обновление для вставки в Codex. Здесь ничего не отправляется и не устанавливается.',

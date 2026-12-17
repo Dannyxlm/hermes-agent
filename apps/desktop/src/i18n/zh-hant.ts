@@ -227,6 +227,8 @@ export const zhHantOverrides = {
   statusStack: zhHantChat.statusStack,
   updates: {
     ...zhHantBoot.updates,
+    askAvaUpdateAction: '請 Ava 更新',
+    managedCurrentVersion: '目前版本',
     codexUpdateAction: '透過 Codex 更新',
     codexUpdateHint: '複製更新請求，供你貼到 Codex。此處不會傳送請求或安裝更新。',
     codexUpdateCopied: '請求已複製。請貼到 Codex 以繼續；更新尚未開始。',

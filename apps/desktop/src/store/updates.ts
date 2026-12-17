@@ -10,6 +10,7 @@ import { CANONICAL_GATEWAY_PROTOCOL } from '@/api/canonical-protocol'
 import { $apiRequestScope, connectionScoped, profileScoped, type ResolvedOwner, resolveOwnerNow } from '@/api/client'
 import type {
   DesktopManagedSourceUpdate,
+  DesktopManagedStableSummary,
   DesktopUpdateApplyOptions,
   DesktopUpdateApplyResult,
   DesktopUpdatePrestagePreference,
@@ -25,6 +26,7 @@ import { checkHermesUpdate, getActionStatus, setHermesUpdateChannel, updateHerme
 import { translateNow } from '@/i18n'
 import { usesCodexUpdates } from '@/lib/codex-update'
 import { persistString, storedString } from '@/lib/storage'
+import { extractOfficialStableTag, fetchManagedStableSummary } from '@/lib/update-notes'
 import {
   $backendUpdateWait,
   awaitPendingBackendCancel,
@@ -764,6 +766,7 @@ export function mapBackendCheck(res: BackendUpdateCheckResponse): DesktopUpdateS
     runningRelease: managed.running_release,
     releaseId: managed.release_id,
     hermesVersion: managed.hermes_version,
+    officialReleaseTag: managed.official_release_tag ?? null,
     runningSource: managed.running_source,
     runningUpstreamBase: managed.running_upstream_base,
     trackedUpstream: managed.tracked_upstream,
@@ -817,9 +820,31 @@ export function mapBackendCheck(res: BackendUpdateCheckResponse): DesktopUpdateS
   }
 }
 
+/** Overlay official stable-release status onto a verified managed backend check so
+ *  normal UI surfaces (dialog, rail, bell tray, About) follow stable tags instead of main commits. */
+export function applyManagedStableSummary(
+  status: DesktopUpdateStatus,
+  stable: DesktopManagedStableSummary
+): DesktopUpdateStatus {
+  return {
+    ...status,
+    aheadOfRelease: false,
+    behind: stable.releasesBehind,
+    channel: 'stable',
+    latestTag: stable.latestTag,
+    managedStable: stable,
+    sourceVersion: stable.latestTag.replace(/^v/, ''),
+    // Keep $updateSignal news keyed to latestTag ('v1.0.6') instead of a moving main SHA.
+    targetSha: undefined,
+    updateAvailable: stable.releasesBehind > 0
+  }
+}
+
 /** Only explicit user checks and post-update refreshes bypass the caches. */
 export interface UpdateCheckOptions {
   force?: boolean
+  /** Set false for internal paired-apply provenance checks that only need local monitor identity. */
+  resolveStableReleases?: boolean
 }
 
 // Key of the connection that wants the next check once the in-flight one
@@ -843,7 +868,8 @@ function drainPendingBackendCheck(requestKey: string): void {
 }
 
 export function checkBackendUpdates({
-  force = false
+  force = false,
+  resolveStableReleases = true
 }: UpdateCheckOptions = {}): Promise<DesktopUpdateStatus | null> {
   if (cloudOwnsUpdates('backend')) {
     return Promise.resolve(null)
@@ -864,7 +890,11 @@ export function checkBackendUpdates({
 
     if (running) {
       return running.then(
-        res => res ?? (backendStatusScopeKey() === requestKey ? checkBackendUpdates({ force }) : $backendUpdateStatus.get())
+        res =>
+          res ??
+          (backendStatusScopeKey() === requestKey
+            ? checkBackendUpdates({ force, resolveStableReleases })
+            : $backendUpdateStatus.get())
       )
     }
     backendCheckPendingKey = requestKey
@@ -877,7 +907,32 @@ export function checkBackendUpdates({
   return backendCheckLane.runCheck({
     key: requestKey,
     stillOnKey: () => backendStatusScopeKey() === requestKey,
-    execute: async () => mapBackendCheck(await checkHermesUpdate(force)),
+    execute: async () => {
+      const mapped = mapBackendCheck(await checkHermesUpdate(force))
+      const previous = backendStatusScopeKey() === requestKey ? $backendUpdateStatus.get() : null
+
+      if (
+        mapped.managedSource &&
+        (mapped.managedSource.availability === 'ready' || mapped.managedSource.availability === 'stale') &&
+        verifiedManagedBehind(mapped.managedSource) !== null
+      ) {
+        const currentTag = extractOfficialStableTag(mapped)
+
+        if (currentTag) {
+          const stable = resolveStableReleases ? await fetchManagedStableSummary(currentTag, { force }) : null
+
+          if (stable) {
+            return applyManagedStableSummary(mapped, stable)
+          }
+
+          if (previous?.managedStable && previous.managedStable.currentTag === currentTag) {
+            return applyManagedStableSummary(mapped, previous.managedStable)
+          }
+        }
+      }
+
+      return mapped
+    },
     commit: status => {
       $backendUpdateStatus.set(status)
       maybeNotifyUpdateAvailable(status, 'backend')
@@ -894,7 +949,7 @@ export function checkBackendUpdates({
       $backendUpdateChecking.set(false)
       drainPendingBackendCheck(requestKey)
     },
-    retry: () => checkBackendUpdates({ force })
+    retry: () => checkBackendUpdates({ force, resolveStableReleases })
   })
 }
 
@@ -1130,7 +1185,7 @@ export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promis
     const clientTarget = $updateStatus.get()?.targetSha
 
     if (isRemoteMode() && clientTarget && MANAGED_UPDATE_SHA_RE.test(clientTarget)) {
-      const backend = await checkBackendUpdates({ force: true })
+      const backend = await checkBackendUpdates({ force: true, resolveStableReleases: false })
       const managedSource = backend?.managedSource
 
       const activeIntegration =
@@ -1672,7 +1727,7 @@ async function runBackendUpdate(
 
       const message = started.message || translateNow('updates.applyStatus.candidateRequested')
       $backendUpdateApply.set({ ...IDLE, message })
-      await checkBackendUpdates()
+      await checkBackendUpdates({ resolveStableReleases: false })
 
       return { ok: true, message }
     }

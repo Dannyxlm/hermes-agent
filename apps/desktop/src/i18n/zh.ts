@@ -3800,6 +3800,8 @@ export const zhOverrides = {
   },
 
   updates: {
+    askAvaUpdateAction: '请 Ava 更新',
+    managedCurrentVersion: '当前版本',
     codexUpdateAction: '通过 Codex 更新',
     codexUpdateHint: '复制更新请求，供你粘贴到 Codex。此处不会发送请求或安装更新。',
     codexUpdateCopied: '请求已复制。请粘贴到 Codex 以继续；更新尚未开始。',

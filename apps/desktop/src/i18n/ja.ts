@@ -2904,6 +2904,8 @@ export const jaOverrides = {
   },
 
   updates: {
+    askAvaUpdateAction: 'Ava に更新を依頼',
+    managedCurrentVersion: '現在のバージョン',
     codexUpdateAction: 'Codex で更新',
     codexUpdateHint: 'Codex に貼り付ける更新リクエストをコピーします。ここでは送信もインストールも行いません。',
     codexUpdateCopied: 'リクエストをコピーしました。Codex に貼り付けて続行してください。更新はまだ開始していません。',

@@ -17,7 +17,14 @@ import { $newVersionReady } from '@/store/new-version'
 import { createNotificationTray, type TrayItemSource } from '@/store/notification-tray'
 import { $renameSplashReopenable, reopenRenameSplash } from '@/store/rename-splash'
 import { $updateSignal } from '@/store/update-signal'
-import { $backendUpdateApply, $updateOverlayOpen, openUpdateOverlayFor, startActiveUpdate } from '@/store/updates'
+import {
+  $backendUpdateApply,
+  $backendUpdateStatus,
+  $updateOverlayOpen,
+  $updateStatus,
+  openUpdateOverlayFor,
+  startActiveUpdate
+} from '@/store/updates'
 import { $usageStatsOfferPlace, clearUsageStatsOffer, openUsageStatsDetails } from '@/store/usage-stats-offer'
 import { $signUpRequired, startSignUp } from '@/store/visitor-access'
 
@@ -113,7 +120,13 @@ const $pendingUpdate = computed($updateSignal, signal =>
 )
 
 function AppUpdateCard({ close, unseen }: TrayCardProps) {
+  const { t } = useI18n()
   const copy = useDiscoveryCopy().updateItem
+  const pending = useStore($pendingUpdate)
+  const backendStatus = useStore($backendUpdateStatus)
+  const clientStatus = useStore($updateStatus)
+  const activeStatus = pending?.target === 'backend' ? backendStatus : clientStatus
+  const description = activeStatus?.latestTag ? t.updates.releaseAvailable(activeStatus.latestTag) : copy.description
 
   return (
     <TrayCard
@@ -124,7 +137,7 @@ function AppUpdateCard({ close, unseen }: TrayCardProps) {
           startActiveUpdate($pendingUpdate.get()?.target)
         }
       }}
-      description={copy.description}
+      description={description}
       glyph="zap"
       title={copy.title}
       unseen={unseen}
