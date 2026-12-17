@@ -27,6 +27,7 @@ from hermes_cli.config import load_env
 from agent.secret_scope import get_secret as _get_secret, get_secret_str
 from hermes_cli.auth_plugin_providers import plugin_refresh_hook
 from hermes_cli.auth_codex import _record_codex_quota_exhausted
+from hermes_cli.auth_xai import _apply_xai_singleton_pool_label, _xai_singleton_label
 from agent.credential_pool_plugin import apply_plugin_refresh_result, plugin_row_is_expiring, recover_failed_plugin_refresh
 from agent.credential_persistence import (
     fingerprint_secret_value,
@@ -846,6 +847,7 @@ def _update_root_pool_rows(
             if updated != disk_entry:
                 changed = True
             merged.append(updated)
+        changed |= _apply_xai_singleton_pool_label(provider, store, merged)
         if changed:
             pool[provider] = merged
             _save_auth_store(store, target_path=global_path)
@@ -2285,7 +2287,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
 # --- Seeding --------------------------------------------------------------
 
 
-def _upsert_entry(entries: list[PooledCredential], provider: str, source: str, payload: dict[str, Any]) -> bool:
+def _upsert_entry(entries: list[PooledCredential], provider: str, source: str, payload: dict[str, Any],
+                  *, replace_label: bool = False) -> bool:
     matching_indices = [idx for idx, entry in enumerate(entries) if entry.source == source]
     existing_idx = matching_indices[0] if matching_indices else None
     duplicate_indices = set(matching_indices[1:])
@@ -2315,7 +2318,7 @@ def _upsert_entry(entries: list[PooledCredential], provider: str, source: str, p
         if isinstance(known_fingerprint, str) and known_fingerprint:
             token_changed = fingerprint_secret_value(incoming_token) != known_fingerprint
     for key, value in payload.items():
-        if key in {"id", "priority"} or value is None or (key == "label" and existing.label):
+        if key in {"id", "priority"} or value is None or (key == "label" and existing.label and not replace_label):
             continue
         if key in _field_names:
             if getattr(existing, key) != value:
@@ -2389,12 +2392,12 @@ class _Seeder:
         self.active_sources: set[str] = set()
         self.is_suppressed = _is_source_suppressed_fn()
 
-    def upsert(self, source: str, payload: dict[str, Any]) -> bool:
+    def upsert(self, source: str, payload: dict[str, Any], *, replace_label: bool = False) -> bool:
         """Upsert unless suppressed (``hermes auth remove`` must stay stable across loads)."""
         if self.is_suppressed(self.provider, source):
             return False
         self.active_sources.add(source)
-        ingested = _upsert_entry(self.entries, self.provider, source, {"source": source, **payload})
+        ingested = _upsert_entry(self.entries, self.provider, source, {"source": source, **payload}, replace_label=replace_label)
         self.changed |= ingested
         return ingested
 
@@ -2578,17 +2581,14 @@ def _seed_tokens_singleton(seed: _Seeder, auth_store: dict[str, Any]) -> None:
     explicit one-time prompt via `hermes auth openai-codex`.
     """
     state, source_path = _load_provider_state_with_source(auth_store, seed.provider)
-    if owned_profile_reads_root_state(auth_store, seed.provider, source_path):
+    if state is None or owned_profile_reads_root_state(auth_store, seed.provider, source_path):
         return
-    tokens = state.get("tokens") if isinstance(state, dict) else None
+    tokens = state.get("tokens")
     if not (isinstance(tokens, dict) and tokens.get("access_token")):
         return
-    if seed.provider == "openai-codex":
-        base_url = auth_mod.DEFAULT_CODEX_BASE_URL
-        custom_label = str(state.get("label") or "").strip()
-    else:
-        base_url = auth_mod.DEFAULT_XAI_OAUTH_BASE_URL
-        custom_label = ""
+    codex = seed.provider == "openai-codex"
+    base_url = auth_mod.DEFAULT_CODEX_BASE_URL if codex else auth_mod.DEFAULT_XAI_OAUTH_BASE_URL
+    custom_label = str(state.get("label") or "").strip() if codex else _xai_singleton_label(state)
     seed.upsert("device_code", {
         "auth_type": AUTH_TYPE_OAUTH,
         "access_token": tokens.get("access_token", ""),
@@ -2596,7 +2596,7 @@ def _seed_tokens_singleton(seed: _Seeder, auth_store: dict[str, Any]) -> None:
         "base_url": base_url,
         "last_refresh": state.get("last_refresh"),
         "label": custom_label or label_from_token(tokens.get("access_token", ""), "device_code"),
-    })
+    }, replace_label=seed.provider == "xai-oauth" and bool(custom_label))
 
 
 def _seed_from_singletons(provider: str, entries: list[PooledCredential]) -> tuple[bool, set[str]]:
