@@ -1050,7 +1050,8 @@ def _profile_sessions_payload(
         targets, errors, time.time(), scope_for=scope_for, query=query, rank=rank, select=select,
         compact_rows=not full, snapshot=snapshot)
     totals = {name: group["count"] for name, group in groups.items()}
-    settled_total = sum(int(group.get("settled_count") or 0) for group in groups.values())
+    settled_by_profile = {name: int(group.get("settled_count") or 0) for name, group in groups.items()}
+    settled_total = sum(settled_by_profile.values())
     settled_by_ws: dict[str, int] = {}
     for group in groups.values():
         for ws, cnt in (group.get("settled_by_ws") or {}).items():
@@ -1071,7 +1072,8 @@ def _profile_sessions_payload(
         if use_keyset else {}
     )
     return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
-            "settled_count": settled_total, "settled_counts_by_workspace": settled_by_ws,
+            "settled_count": settled_total, "settled_counts_by_profile": settled_by_profile,
+            "settled_counts_by_workspace": settled_by_ws,
             "limit": limit, "offset": offset, "errors": errors,
             "storage": _corrupt_profile_stores(targets),
             **extra_cursor,
@@ -1165,13 +1167,16 @@ def _sidebar_sessions_payload(
     # Backfilled archived pins are outside the matching count.
     delivered = Counter(row["profile"] for row in windows["recents"] if not row.get("archived"))
     settled_total = 0
+    settled_by_profile: dict[str, int] = {}
     settled_by_ws: dict[str, int] = {}
     for name, slices in groups.items():
         if _slice_has_rows(slices):
             contributed.add(name)
         recents_truncated[name] = slices["usage"]["sessions"] > delivered[name]
         profile_totals[name] = slices["usage"]
-        settled_total += int(slices["usage"].get("settled_count") or 0)
+        prof_settled = int(slices["usage"].get("settled_count") or 0)
+        settled_by_profile[name] = prof_settled
+        settled_total += prof_settled
         for ws, cnt in (slices.get("settled_by_ws") or {}).items():
             settled_by_ws[ws] = settled_by_ws.get(ws, 0) + int(cnt)
 
@@ -1206,11 +1211,13 @@ def _sidebar_sessions_payload(
     body: dict[str, Any] = {
         "recents": {"sessions": windows["recents"], "profiles_truncated": recents_truncated,
                     "profiles_usage": profile_totals, "settled_count": settled_total,
+                    "settled_counts_by_profile": settled_by_profile,
                     "settled_counts_by_workspace": settled_by_ws},
         "cron": {"sessions": windows["cron"]},
         "messaging": {"sessions": windows["messaging"],
                       "total": sum(len(group["messaging"]) for group in groups.values())},
-        "settled_count": settled_total, "settled_counts_by_workspace": settled_by_ws,
+        "settled_count": settled_total, "settled_counts_by_profile": settled_by_profile,
+        "settled_counts_by_workspace": settled_by_ws,
         "errors": errors, "storage": storage}
     # A sibling profile still listed does not make the failed profile's absence
     # a successful empty slice. Stamp that profile as a failed load with Retry.
