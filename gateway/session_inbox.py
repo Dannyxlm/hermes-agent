@@ -41,7 +41,13 @@ CONTINUED = 'cron_inbox_continued'
 
 
 def handlers(connection):
-    return {'inbox.list': partial(list_items, connection), 'inbox.read': partial(mark_read, connection)}
+    return {
+        'inbox.list': partial(list_items, connection),
+        'inbox.read': partial(mark_read, connection),
+        'inbox.read_all': partial(read_all_items, connection),
+        'inbox.settle': partial(settle_items, connection),
+        'inbox.unsettle': partial(unsettle_items, connection),
+    }
 
 
 def continuing_surface(actor, transport):
@@ -155,7 +161,11 @@ def _list_uncached(store) -> tuple[list[dict], int]:
     # excluding ``end_reason='compression'``), with zero ``flush_for_read()`` / ``flush_token_counts()``.
     if _item is not _DEFAULT_ITEM or not hasattr(store.sessions, 'recent_inbox_rows'):
         ids = store.sessions.recent_model_config_key_ids(INBOX_MARKER, LIST_MAX)
-        items = [item for sid in ids if (item := _item(store, sid)) is not None]
+        items = [
+            item for sid in ids
+            if not getattr(store.sessions.get(sid), 'settled', False)
+            and (item := _item(store, sid)) is not None
+        ]
     else:
         rows = store.sessions.recent_inbox_rows(INBOX_MARKER, LIST_MAX)
         items = [item for row in rows if (item := _project_row(row)) is not None]
@@ -230,6 +240,118 @@ async def mark_read(connection, ref, params):
     if not isinstance(params.get('session_id'), str) or type(read) is not bool:
         raise AuthorityRefusal('invalid_params')
     return await asyncio.to_thread(_mark, authority_persistence(connection.authority), params['session_id'], read)
+
+
+def _has_open_inbox_ask(authority, session_ids: list[str]) -> bool:
+    """True when any session in ``session_ids`` has an open human ask in gateway or sidecar registries."""
+    from gateway.session_prompt_hooks import PERSON_METHODS
+    from gateway.session_server_requests import open_requests as gateway_open_requests
+    sessions_map = getattr(authority, 'sessions', None) or {}
+    for sid in session_ids:
+        live = sessions_map.get(sid)
+        if live is None:
+            continue
+        controls = getattr(live, 'controls', None)
+        if controls is not None and controls.waiting_kinds():
+            return True
+        stream = getattr(live, 'event_stream', None)
+        if stream is not None:
+            for req in gateway_open_requests(stream, sid):
+                if req.get('method') in PERSON_METHODS:
+                    return True
+    try:
+        from tui_gateway import server_requests as sidecar_requests
+        if any(sidecar_requests.has_pending_human(sid) for sid in session_ids):
+            return True
+    except (ImportError, AttributeError, RuntimeError):
+        return False
+    return False
+
+
+def _read_all(store) -> dict:
+    updated_ids = store.runtime.inbox_read_all(INBOX_MARKER, limit=LIST_MAX)
+    _bump_inbox_mutation_epoch(store)
+    unread_count = _list(store, LIST_MAX)['unread_count']
+    return {'updated_ids': updated_ids, 'unread_count': unread_count}
+
+
+async def read_all_items(connection, ref, params):
+    if 'session:control' not in connection.actor.capabilities:
+        raise AuthorityRefusal('permission_denied')
+    return await asyncio.to_thread(_read_all, authority_persistence(connection.authority))
+
+
+def _settle(authority, store, *, session_id: str | None = None, mode: str | None = None) -> dict:
+    settled_ids, prev_unread_ids = store.runtime.inbox_settle(
+        INBOX_MARKER,
+        session_id=session_id,
+        mode=mode,
+        limit=LIST_MAX,
+        live_busy_check=lambda ids: _has_open_inbox_ask(authority, ids),
+    )
+    _bump_inbox_mutation_epoch(store)
+    unread_count = _list(store, LIST_MAX)['unread_count']
+    return {
+        'settled_ids': settled_ids,
+        'previous_unread_ids': prev_unread_ids,
+        'unread_count': unread_count,
+    }
+
+
+async def settle_items(connection, ref, params):
+    if 'session:control' not in connection.actor.capabilities:
+        raise AuthorityRefusal('permission_denied')
+    session_id = params.get('session_id')
+    mode = params.get('mode')
+    has_sid = session_id is not None
+    has_mode = mode is not None
+    if has_sid == has_mode:
+        raise AuthorityRefusal('invalid_params', detail="specify either session_id or mode='read'")
+    if has_sid and (not isinstance(session_id, str) or not session_id.strip()):
+        raise AuthorityRefusal('invalid_params', field='session_id', detail='must be a non-empty string')
+    if has_mode and mode != 'read':
+        raise AuthorityRefusal('invalid_params', field='mode', detail="must be 'read'")
+    return await asyncio.to_thread(
+        _settle,
+        connection.authority,
+        authority_persistence(connection.authority),
+        session_id=session_id.strip() if isinstance(session_id, str) else None,
+        mode=mode,
+    )
+
+
+def _unsettle(store, session_ids: list[str], restore_unread_ids: list[str] | None = None) -> dict:
+    unsettled_ids = store.runtime.inbox_unsettle(
+        INBOX_MARKER,
+        session_ids,
+        restore_unread_ids=set(restore_unread_ids or ()),
+    )
+    _bump_inbox_mutation_epoch(store)
+    unread_count = _list(store, LIST_MAX)['unread_count']
+    return {'unsettled_ids': unsettled_ids, 'unread_count': unread_count}
+
+
+async def unsettle_items(connection, ref, params):
+    if 'session:control' not in connection.actor.capabilities:
+        raise AuthorityRefusal('permission_denied')
+    session_ids = params.get('session_ids')
+    if (
+        not isinstance(session_ids, list)
+        or not session_ids
+        or len(session_ids) > LIST_MAX
+        or any(not isinstance(sid, str) or not sid.strip() for sid in session_ids)
+    ):
+        raise AuthorityRefusal('invalid_params', field='session_ids', detail=f'must be 1..{LIST_MAX} session ids')
+    restore_unread_ids = params.get('restore_unread_ids')
+    if restore_unread_ids is not None and (
+        not isinstance(restore_unread_ids, list)
+        or len(restore_unread_ids) > LIST_MAX
+        or any(not isinstance(sid, str) or not sid.strip() for sid in restore_unread_ids)
+    ):
+        raise AuthorityRefusal('invalid_params', field='restore_unread_ids', detail='must be a list of session ids')
+    clean_ids = [sid.strip() for sid in session_ids]
+    clean_restore = [sid.strip() for sid in restore_unread_ids] if restore_unread_ids is not None else None
+    return await asyncio.to_thread(_unsettle, authority_persistence(connection.authority), clean_ids, clean_restore)
 
 
 def _continuable(store, session_id):

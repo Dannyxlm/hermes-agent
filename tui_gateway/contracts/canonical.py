@@ -579,6 +579,48 @@ canonical_method("inbox.read", params=InboxReadParams, result=InboxReadResult,
                  doc="Mark one Inbox item read (or unread): the session's shared last_read_at watermark.")
 
 
+class InboxReadAllParams(ProfileParams):
+    pass
+
+
+class InboxReadAllResult(Result):
+    updated_ids: list[str] = Field(default_factory=list)
+    unread_count: int
+
+
+canonical_method("inbox.read_all", params=InboxReadAllParams, result=InboxReadAllResult,
+                 doc="Mark every currently unread non-settled Inbox item read across its full lineage in one transaction.")
+
+
+class InboxSettleParams(ProfileParams):
+    session_id: str | None = None
+    mode: Literal["read"] | None = None
+
+
+class InboxSettleResult(Result):
+    settled_ids: list[str] = Field(default_factory=list)
+    previous_unread_ids: list[str] = Field(default_factory=list)
+    unread_count: int
+
+
+canonical_method("inbox.settle", params=InboxSettleParams, result=InboxSettleResult,
+                 doc="Atomically settle one idle marked Inbox item (session_id) or all read idle ask-free Inbox items (mode='read').")
+
+
+class InboxUnsettleParams(ProfileParams):
+    session_ids: list[str]
+    restore_unread_ids: list[str] | None = None
+
+
+class InboxUnsettleResult(Result):
+    unsettled_ids: list[str] = Field(default_factory=list)
+    unread_count: int
+
+
+canonical_method("inbox.unsettle", params=InboxUnsettleParams, result=InboxUnsettleResult,
+                 doc="Restore settled=0 (and optional unread watermarks) on a batch of marked Inbox items for one-click Undo.")
+
+
 class KanbanRunParams(Params):
     board: str
     task_id: str

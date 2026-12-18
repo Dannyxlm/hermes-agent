@@ -176,6 +176,43 @@ class SQLiteSessionRuntimeRepository:
         with refused():
             return disarm_settled_on_ask_holder(self._store.holder(), session_id)
 
+    def inbox_read_all(self, marker_key: str, *, limit: int = 200) -> list[str]:
+        """Atomically mark every currently unread non-settled inbox row within *limit* read."""
+        from ._inbox_batch import inbox_read_all
+        with refused():
+            return inbox_read_all(self._store.holder(), marker_key, limit=limit)
+
+    def inbox_settle(
+        self,
+        marker_key: str,
+        *,
+        session_id: str | None = None,
+        mode: str | None = None,
+        limit: int = 200,
+        live_busy_check=None,
+    ) -> tuple[list[str], list[str]]:
+        """Atomically settle one marked inbox item or all read idle ask-free inbox items (``mode='read'``)."""
+        from ._inbox_batch import inbox_settle
+        with refused():
+            return inbox_settle(
+                self._store.holder(), marker_key, session_id=session_id, mode=mode,
+                limit=limit, live_busy_check=live_busy_check,
+            )
+
+    def inbox_unsettle(
+        self,
+        marker_key: str,
+        session_ids: list[str],
+        *,
+        restore_unread_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Validate inbox markers on every ID and atomically restore settled=0 (+ optional unread watermarks)."""
+        from ._inbox_batch import inbox_unsettle
+        with refused():
+            return inbox_unsettle(
+                self._store.holder(), marker_key, session_ids, restore_unread_ids=restore_unread_ids,
+            )
+
     def forget_finished_viewer_closes(self, epoch: int) -> int:
         with refused():
             return _runtime_ends.forget_finished_closes(self._store.holder(), epoch=epoch)

@@ -7052,6 +7052,32 @@ export interface InboxReadResult {
   session_id: string
   unread: boolean
 }
+export interface InboxReadAllParams {
+  profile?: string | null
+}
+export interface InboxReadAllResult {
+  updated_ids?: string[]
+  unread_count: number
+}
+export interface InboxSettleParams {
+  profile?: string | null
+  session_id?: string | null
+  mode?: 'read' | null
+}
+export interface InboxSettleResult {
+  settled_ids?: string[]
+  previous_unread_ids?: string[]
+  unread_count: number
+}
+export interface InboxUnsettleParams {
+  profile?: string | null
+  session_ids: string[]
+  restore_unread_ids?: string[] | null
+}
+export interface InboxUnsettleResult {
+  unsettled_ids?: string[]
+  unread_count: number
+}
 export interface KanbanRunParams {
   board: string
   task_id: string
@@ -9731,6 +9757,12 @@ export interface CanonicalRpcMethods {
   'inbox.list': { params: InboxListParams; result: InboxListResult }
   /** Mark one Inbox item read (or unread): the session's shared last_read_at watermark. */
   'inbox.read': { params: InboxReadParams; result: InboxReadResult }
+  /** Mark every currently unread non-settled Inbox item read across its full lineage in one transaction. */
+  'inbox.read_all': { params: InboxReadAllParams; result: InboxReadAllResult }
+  /** Atomically settle one idle marked Inbox item (session_id) or all read idle ask-free Inbox items (mode='read'). */
+  'inbox.settle': { params: InboxSettleParams; result: InboxSettleResult }
+  /** Restore settled=0 (and optional unread watermarks) on a batch of marked Inbox items for one-click Undo. */
+  'inbox.unsettle': { params: InboxUnsettleParams; result: InboxUnsettleResult }
   /** Native-owner only: admit the dispatcher's current claim on a kanban task. */
   'kanban.run': { params: KanbanRunParams; result: KanbanRunResult }
   'profiles.list': { params: CanonicalProfilesParams; result: CanonicalProfilesResult }
@@ -9818,6 +9850,9 @@ export const CANONICAL_RPC_METHODS = [
   'image.attach_bytes',
   'inbox.list',
   'inbox.read',
+  'inbox.read_all',
+  'inbox.settle',
+  'inbox.unsettle',
   'kanban.run',
   'profiles.list',
   'prompt.cancel',
