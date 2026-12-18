@@ -107,7 +107,7 @@ def _has_open_sidecar_human_ask(session_ids: Iterable[str]) -> bool:
         from tui_gateway import server_requests
     except (ImportError, AttributeError, RuntimeError):
         return False
-    return any(server_requests.has_pending_human(sid) for sid in session_ids)
+    return server_requests.has_pending_human_for_stored(session_ids)
 
 
 def _find_active_turn_fence(holder, conn, check_ids: list[str]) -> str | None:
@@ -175,7 +175,7 @@ def _has_live_turn_lease(holder, conn, check_ids: list[str]) -> bool:
 
 def _cascade_thread_children(
     holder, conn, parent_lineage: list[str], *, now: float, own_profile: str | None = None,
-) -> tuple[set[str], list[dict[str, Any]], list[dict[str, str]]]:
+) -> tuple[set[str], list[str], list[dict[str, str]]]:
     """Settle idle unpinned non-archived ask-free same-profile ``thread:*`` children in the same txn,
     and return ``pending_cross_profile_children`` for caller dispatch (R5 / KTD7)."""
     placeholders = ",".join("?" for _ in parent_lineage)
@@ -192,7 +192,7 @@ def _cascade_thread_children(
     resolved_own_profile = own_profile or _own_profile_name(holder) or "default"
     parent_set = set(parent_lineage)
     affected: set[str] = set()
-    cascaded_targets: list[dict[str, Any]] = []
+    cascaded_targets: list[str] = []
     pending_cross: list[dict[str, str]] = []
     seen_same: set[str] = set()
     seen_cross: set[tuple[str, str]] = set()
@@ -226,7 +226,6 @@ def _cascade_thread_children(
             require_idle(holder, conn, child_check_ids)
         except (AuthorityRefusal, SessionTurnLeaseLostError, SessionCompressionInProgressError):
             continue
-        prev_last_read = child_row["last_read_at"]
         conn.execute(
             f"UPDATE sessions SET settled = 1, settled_at = ?, settle_after_run = NULL, pinned = 0, "
             f"last_read_at = MAX(COALESCE(last_read_at, 0.0), ?) WHERE id IN ({child_ph})",
@@ -234,7 +233,7 @@ def _cascade_thread_children(
         )
         affected.update(child_lineage)
         seen_same.update(child_lineage)
-        cascaded_targets.append({"session_id": child_sid, "previous_last_read_at": prev_last_read})
+        cascaded_targets.append(child_sid)
 
     return affected, cascaded_targets, pending_cross
 

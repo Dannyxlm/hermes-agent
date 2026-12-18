@@ -484,7 +484,7 @@ def test_parent_settle_cascades_eligible_same_profile_thread_children_and_lists_
         expected_revision=0,
     )
     assert outcome.result["settled"] is True
-    assert [t["session_id"] for t in outcome.result["cascaded_targets"]] == ["c-idle"]
+    assert outcome.result["cascaded_targets"] == ["c-idle"]
     assert outcome.result["pending_cross_profile_children"] == [{"profile": "matisse", "session_id": "c-remote-1"}]
 
     assert _row(store, "parent")["settled"] == 1

@@ -248,3 +248,31 @@ def test_search_includes_settled_and_patch_session_forwards_settle_fields(rest_c
         after = store.sessions.get("patch-target")
         assert after.settled is False
         assert after.pinned is True
+
+
+def test_session_detail_and_batch_coerce_settled_and_hide_fence_string(rest_client):
+    client, home = rest_client
+    _seed(home, "detail-armed", ts=1_700_001_000.0, settled=False, settle_after_run="adm:3:secret-fence-1")
+    _seed(home, "detail-settled", ts=1_700_000_900.0, settled=True, settled_at=1_700_002_500.0)
+
+    detail_resp = client.get("/api/sessions/detail-armed")
+    assert detail_resp.status_code == 200, detail_resp.text
+    detail = detail_resp.json()
+    assert detail["settled"] is False
+    assert detail["settle_after_run"] is True
+    assert not isinstance(detail["settle_after_run"], str)
+
+    settled_resp = client.get("/api/sessions/detail-settled")
+    assert settled_resp.status_code == 200, settled_resp.text
+    settled = settled_resp.json()
+    assert settled["settled"] is True
+    assert settled["settled_at"] == 1_700_002_500.0
+    assert settled["settle_after_run"] is False
+
+    batch_resp = client.get("/api/sessions/batch?ids=detail-armed,detail-settled")
+    assert batch_resp.status_code == 200, batch_resp.text
+    by_id = {row["id"]: row for row in batch_resp.json()["sessions"]}
+    assert by_id["detail-armed"]["settled"] is False
+    assert by_id["detail-armed"]["settle_after_run"] is True
+    assert by_id["detail-settled"]["settled"] is True
+    assert by_id["detail-settled"]["settle_after_run"] is False

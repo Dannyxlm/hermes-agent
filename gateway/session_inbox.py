@@ -261,7 +261,7 @@ def _has_open_inbox_ask(authority, session_ids: list[str]) -> bool:
                     return True
     try:
         from tui_gateway import server_requests as sidecar_requests
-        if any(sidecar_requests.has_pending_human(sid) for sid in session_ids):
+        if sidecar_requests.has_pending_human_for_stored(session_ids):
             return True
     except (ImportError, AttributeError, RuntimeError):
         return False

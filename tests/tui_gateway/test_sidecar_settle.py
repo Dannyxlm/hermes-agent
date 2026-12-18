@@ -144,3 +144,42 @@ def test_sidecar_prompt_turn_finalizer_commits_before_lease_release_and_respects
         store.coordination.release_turn_lease(session_id=SessionId("s-pt"), holder=holder)
     finally:
         store.close()
+
+
+def test_has_pending_human_for_stored_resolves_sidecar_runtime_handle(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from persistence.sqlite.authority._settle import _has_open_sidecar_human_ask
+
+    server_requests.reset_for_tests()
+    fake_server = ModuleType("tui_gateway.server")
+    fake_server._sessions = {  # type: ignore[attr-defined]
+        "a1b2c3d4": {
+            "session_key": "stored-key-1",
+            "agent": SimpleNamespace(session_id="stored-agent-1"),
+        },
+        "e5f60708": {
+            "session_key": "stored-bridge-1",
+            "agent": SimpleNamespace(session_id="stored-bridge-agent"),
+        },
+    }
+    monkeypatch.setitem(sys.modules, "tui_gateway.server", fake_server)
+    try:
+        human_req = server_requests.ServerRequest(
+            "a1b2c3d4", "clarify", {"questions": [{"qid": "q1", "question": "Proceed?"}]},
+        )
+        bridge_req = server_requests.ServerRequest("e5f60708", "preview.read", {"session_id": "e5f60708"})
+        with server_requests._lock:
+            server_requests._open[human_req.id] = human_req
+            server_requests._open[bridge_req.id] = bridge_req
+
+        assert server_requests.has_pending_human_for_stored(["stored-key-1"]) is True
+        assert server_requests.has_pending_human_for_stored(["stored-agent-1"]) is True
+        assert _has_open_sidecar_human_ask(["stored-key-1"]) is True
+        # Machine-answered bridge method does not count as pending human input.
+        assert server_requests.has_pending_human_for_stored(["stored-bridge-1"]) is False
+        assert server_requests.has_pending_human_for_stored(["unrelated-sid"]) is False
+    finally:
+        fake_server._sessions.clear()
+        server_requests.reset_for_tests()

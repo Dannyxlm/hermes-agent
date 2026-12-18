@@ -980,6 +980,10 @@ def _enrich_session_detail_row(
     session["profile"] = serving_profile
     session["is_default_profile"] = serving_profile == "default"
     session["thread_parent_id"] = thread_parent_id
+    # SQLite stores settled as 0/1 and settle_after_run as an internal fence string; expose booleans.
+    session["settled"] = bool(session.get("settled"))
+    session["settled_at"] = session.get("settled_at")
+    session["settle_after_run"] = bool(session.get("settle_after_run"))
     from hermes_cli.web_routers.cron import cron_run_scheduler_owned
 
     if session.get("source") == "cron" and (identity := store.sessions.cron_run_identity(sid)) is not None:
