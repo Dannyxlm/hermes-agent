@@ -85,6 +85,12 @@ import { $sessionTiles, sessionOwnerOpenable } from '@/store/session-states'
 import { reportPendingUpdateRun } from '@/store/shared-metrics'
 import { usePortalShell } from '@/store/shell-variant'
 import { $archivedSessions } from '@/store/sidebar-archive'
+import {
+  $settledSessions,
+  registerSettleAdvanceHandlers,
+  settleSession,
+  unsettleSession
+} from '@/store/sidebar-settled'
 import { armWakeWord, stopClientCapture } from '@/store/wake-word'
 import { isAuxiliaryWindow, isBrowserWindow, isHudWindow } from '@/store/windows'
 import { useSkinCommand } from '@/themes/use-skin-command'
@@ -1121,12 +1127,36 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     void archiveSession(sessionId)
   }, [archiveSession])
 
+  // Settle (or arm Settle when done for) the selected session (`session.settle`, Mod+Shift+E).
+  const settleSelectedSession = useCallback(() => {
+    const sessionId = $selectedStoredSessionId.get()
+
+    if (!sessionId) {
+      return
+    }
+
+    const row =
+      ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId)) ??
+      $settledSessions.get().find(s => sessionMatchesStoredId(s, sessionId))
+
+    if (!row || row.archived) {
+      return
+    }
+
+    if (row.settled) {
+      void unsettleSession(row)
+    } else {
+      void settleSession(row, { advanceIfOpen: true })
+    }
+  }, [])
+
   // Single global listener for every rebindable hotkey plus the on-screen
   // keybind editor's capture mode (same as DesktopController).
   useKeybinds({
     archiveSelectedSession,
     openNewSessionTab,
     requestGateway,
+    settleSelectedSession,
     startFreshSession: startFreshSessionDraft,
     toggleCommandCenter,
     toggleSelectedPin
@@ -1153,6 +1183,15 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
   const openStoredSession = (sessionId: string, session?: SessionInfo) =>
     openStoredSessionFromWiring(sessionId, session, navigate, runtimeIdByStoredSessionIdRef.current)
+
+  useEffect(
+    () =>
+      registerSettleAdvanceHandlers({
+        openSession: (id, row) => openStoredSessionFromWiring(id, row, navigate, runtimeIdByStoredSessionIdRef.current),
+        startFreshDraft: () => startFreshSessionDraft(true)
+      }),
+    [navigate, runtimeIdByStoredSessionIdRef, startFreshSessionDraft]
+  )
 
   // The controller's entire callback surface, gathered into the stable
   // `actions` bag. `nextActions` is TS-checked against WiringActions each

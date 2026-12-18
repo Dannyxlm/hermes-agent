@@ -15,9 +15,11 @@ import { RowButton } from '@/components/ui/row-button'
 import { OverflowTip, Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
+import { settledCopy } from '@/i18n/settled'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { pathLeaf } from '@/lib/display-path'
 import { triggerHaptic } from '@/lib/haptics'
+import { Check, Clock, CornerDownLeft } from '@/lib/icons'
 import { middleClickHandlers } from '@/lib/middle-click'
 import { displayModelName } from '@/lib/model-status-label'
 import { sessionProjectLabel } from '@/lib/session-project-label'
@@ -31,12 +33,13 @@ import { normalizeProfileKey } from '@/store/profile'
 import { $projects } from '@/store/projects'
 import { $pullRequestsByBranch, sessionPrKey } from '@/store/pull-requests'
 import { sessionPinId } from '@/store/session'
-import { $sessionDotStateById, hasLiveTurn } from '@/store/session-dot-state'
+import { $sessionDotStateById, hasLiveTurn, showsRunningArc } from '@/store/session-dot-state'
 import { $sessionListDensity } from '@/store/session-list-density'
 import { canOpenSessionOwner } from '@/store/session-owner-open'
 import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $openStoredSessionIds } from '@/store/session-states'
 import { sessionCostUsd } from '@/store/sidebar-archive'
+import { cancelSettleWhenDone, settleSession, unsettleSession } from '@/store/sidebar-settled'
 import { $todoProgressBySession } from '@/store/todos'
 import { useTranscriptHoverPrefetch } from '@/store/transcript-hover-prefetch'
 
@@ -72,6 +75,9 @@ interface SidebarSessionRowProps extends React.ComponentProps<'div'> {
   onBranch?: () => void
   onDelete: () => void
   onPin: () => void
+  onSettle?: () => void
+  onSettleWithWorkers?: () => void
+  idleWorkerCount?: number
   /** Toggle the persisted read-state watermark. */
   onToggleUnread: () => void
   onResume: () => void
@@ -163,6 +169,9 @@ function SidebarSessionRowImpl({
   onBranch,
   onDelete,
   onPin,
+  onSettle,
+  onSettleWithWorkers,
+  idleWorkerCount,
   onToggleUnread,
   onResume,
   reorderable = false,
@@ -177,6 +186,7 @@ function SidebarSessionRowImpl({
 }: SidebarSessionRowProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
+  const sc = settledCopy(t)
   const rowHover = useSessionRowHover(session, isSelected)
   const title = sessionTitle(session)
   const density = useStore($sessionListDensity)
@@ -287,6 +297,29 @@ function SidebarSessionRowImpl({
   // whenever any session's status changes, but a row only repaints on its own.
   const dotState = useStoreSelector($sessionDotStateById, states => states[session.id] ?? 'idle')
   const liveTurn = hasLiveTurn(dotState)
+  const runningTurn = showsRunningArc(dotState)
+  const isSettled = Boolean(session.settled)
+  const isSettleArmed = Boolean(session.settle_after_run && !isSettled)
+  const handleSettle =
+    onSettle ??
+    (!session.archived && !session.provisional
+      ? () => {
+          if (isSettled) {
+            void unsettleSession(session)
+          } else if (isSettleArmed) {
+            void cancelSettleWhenDone(session)
+          } else {
+            void settleSession(session, { advanceIfOpen: true })
+          }
+        }
+      : undefined)
+  const settleActionLabel = isSettled
+    ? sc.unsettle
+    : isSettleArmed
+      ? sc.cancelSettleWhenDone
+      : runningTurn
+        ? sc.settleWhenDone
+        : sc.settle
 
   // Card header line: the workspace this belongs to — the project when it
   // resolves (same function the session color reads, so name and tint agree;
@@ -311,11 +344,17 @@ function SidebarSessionRowImpl({
   // this row: only rows whose own fraction changes repaint on todo events.
   const todoProgress = useStoreSelector($todoProgressBySession, progress => (card ? progress[session.id] : undefined))
 
-  // An archived session has no live status to paint, so the archive glyph takes
+  // An archived or settled session has no live status to paint, so its glyph takes
   // the lead slot the dot would occupy instead of adding a column of its own.
   const lead = session.archived ? (
     <SidebarRowLeadGlyph className="text-(--ui-text-quaternary)">
       <Codicon name="archive" size="0.75rem" />
+    </SidebarRowLeadGlyph>
+  ) : isSettled ? (
+    <SidebarRowLeadGlyph className="text-(--ui-text-quaternary)">
+      <span className="inline-flex" data-slot="settled-indicator">
+        <Codicon name="check" size="0.75rem" />
+      </span>
     </SidebarRowLeadGlyph>
   ) : null
 
@@ -351,17 +390,63 @@ function SidebarSessionRowImpl({
           {node}
         </span>
       ))}
+      {isSettleArmed && (
+        <Tip label={sc.settleWhenDone}>
+          <span
+            aria-label={sc.settleWhenDone}
+            className="inline-flex size-4 items-center justify-center text-(--ui-text-tertiary) group-hover:opacity-0"
+            data-settle-armed="true"
+          >
+            <Clock className="size-3" />
+          </span>
+        </Tip>
+      )}
+      {handleSettle && !session.archived && (
+        <Tip label={settleActionLabel}>
+          <Button
+            aria-label={settleActionLabel}
+            className={cn(
+              'pointer-events-none size-5 rounded-[4px] bg-transparent text-transparent transition-colors duration-100 hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:pointer-events-auto focus-visible:bg-(--ui-control-active-background) focus-visible:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring group-hover:pointer-events-auto group-hover:text-(--ui-text-tertiary) group-focus-within:pointer-events-auto group-focus-within:text-(--ui-text-tertiary) [&_svg]:size-3!',
+              trailing.length > 0 && 'absolute right-5',
+              pr && KEBAB_YIELDS
+            )}
+            data-session-settle-action=""
+            onClick={event => {
+              event.stopPropagation()
+              triggerHaptic('selection')
+              handleSettle()
+            }}
+            onPointerDown={event => event.stopPropagation()}
+            size="icon"
+            variant="ghost"
+          >
+            {isSettled ? (
+              <CornerDownLeft className="size-3" />
+            ) : runningTurn || isSettleArmed ? (
+              <Clock className="size-3" />
+            ) : (
+              <Check className="size-3" />
+            )}
+          </Button>
+        </Tip>
+      )}
       <SessionActionsMenu
         archived={Boolean(session.archived)}
+        idleWorkerCount={idleWorkerCount}
         onArchive={onArchive}
         onBranch={onBranch}
         onDelete={onDelete}
         onPin={onPin}
+        onSettle={handleSettle}
+        onSettleWithWorkers={onSettleWithWorkers}
         onToggleUnread={onToggleUnread}
         ownerRoute={sessionOwnerRouteFromRow(session)}
         pinned={isPinned}
         profile={session.profile}
+        running={runningTurn}
         sessionId={session.id}
+        settleAfterRun={isSettleArmed}
+        settled={isSettled}
         title={title}
         unread={unread}
       >
@@ -385,15 +470,21 @@ function SidebarSessionRowImpl({
   return (
     <SessionContextMenu
       archived={Boolean(session.archived)}
+      idleWorkerCount={idleWorkerCount}
       onArchive={onArchive}
       onBranch={onBranch}
       onDelete={onDelete}
       onPin={onPin}
+      onSettle={handleSettle}
+      onSettleWithWorkers={onSettleWithWorkers}
       onToggleUnread={onToggleUnread}
       ownerRoute={sessionOwnerRouteFromRow(session)}
       pinned={isPinned}
       profile={session.profile}
+      running={runningTurn}
       sessionId={session.id}
+      settleAfterRun={isSettleArmed}
+      settled={isSettled}
       title={title}
       unread={unread}
     >
@@ -447,7 +538,16 @@ function SidebarSessionRowImpl({
           // stay ordinary clicks, so resume / pin / open-in-window are
           // untouched.
           rowHover.boostOnPointerDown(event)
-          startSessionDrag({ id: session.id, profile: session.profile || 'default', title }, event)
+          startSessionDrag(
+            {
+              id: session.id,
+              ownerRoute: sessionOwnerRouteFromRow(session),
+              profile: session.profile || 'default',
+              settled: isSettled,
+              title
+            },
+            event
+          )
           dragHandleProps?.onPointerDown?.(event)
         }}
         // Cross-profile hover pre-warms that backend; the dwell starts on a real

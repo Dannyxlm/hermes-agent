@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 
 import { sidebarFetchProfile } from '@/app/session/hooks/bot-mode-fetch-scope'
 import { normalizeChangeConnectionId } from '@/store/change-notice-keys'
-import { $sidebarShowArchived } from '@/store/layout'
+import { $sidebarShowArchived, $sidebarShowSettled } from '@/store/layout'
 import {
   $gatewayBootGeneration,
   $sessionsChangeTick,
@@ -26,6 +26,7 @@ import {
 import type { SessionOwnerRoute } from '@/store/session-request-router'
 import { $sessionTiles, type SessionTile } from '@/store/session-states'
 import { loadArchivedSessions } from '@/store/sidebar-archive'
+import { $flatSettledExpanded, loadSettledSessions } from '@/store/sidebar-settled'
 
 import { documentIsActivelyViewed } from './window-actively-viewed'
 
@@ -114,6 +115,9 @@ async function executeScopedSessionsChangeBatch(
     if ($sidebarShowArchived.get()) {
       work.push(loadArchivedSessions())
     }
+    if ($sidebarShowSettled.get() || $flatSettledExpanded.get()) {
+      work.push(loadSettledSessions({ reset: true }))
+    }
   }
 
   if (batch.unscoped) {
@@ -162,7 +166,14 @@ async function executeScopedSessionsChangeBatch(
       if (!listMatch.fullRefresh && (result.fallbackToFullRefresh || result.touchedArchived) && $sidebarShowArchived.get()) {
         followUps.push(loadArchivedSessions())
       }
-      if (result.needsProjectTreeRefresh && !treeAlreadyRefreshed) {
+      if (
+        !listMatch.fullRefresh &&
+        (result.fallbackToFullRefresh || result.touchedSettled) &&
+        ($sidebarShowSettled.get() || $flatSettledExpanded.get())
+      ) {
+        followUps.push(loadSettledSessions({ reset: true }))
+      }
+      if ((result.needsProjectTreeRefresh || result.touchedSettled) && !treeAlreadyRefreshed) {
         followUps.push(refreshProjectTree())
       }
       for (const { connectionId, profile, projectId } of result.stalePortalProjects) {

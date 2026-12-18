@@ -11,6 +11,7 @@ import type { TipId } from '@/lib/tips/catalog'
 
 import type { FamilyTranslations } from './family'
 import type { PortalComposerCopy } from './portal-composer-types'
+import type { SettledTranslations } from './settled'
 import type { SimplifiedAgentsCopy } from './simplified-agents'
 import type { AppTourTranslations } from './types_app_tour'
 import type { ApprovalCopy } from './types_approval'
@@ -107,6 +108,7 @@ interface ModeOptionCopy {
 
 export interface Translations extends NoticeTranslations, BillingTranslations {
   family: FamilyTranslations
+  settled: SettledTranslations
   simplifiedAgents: SimplifiedAgentsCopy
   /** Shared-metrics consent: first-run dialog + Settings › Safety toggles. */
   sharedMetrics: SharedMetricsTranslations

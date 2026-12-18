@@ -113,6 +113,7 @@ import { closeSessionTile, dropSessionState, holdSessionOwnerUntilForeground, is
 import { broadcastSessionsChanged } from '@/store/session-sync'
 import { forgetSessionUnread } from '@/store/session-unread'
 import { $archivedSessions } from '@/store/sidebar-archive'
+import { removeSessionFromSettledSlices } from '@/store/sidebar-settled'
 import { restoreSessionTodosFromSnapshot } from '@/store/todos'
 import { paintHoverOrIdbTranscriptPreview } from '@/store/transcript-hover-prefetch'
 import { dropTranscriptTail } from '@/store/transcript-tail-cache'
@@ -2895,6 +2896,10 @@ export function useSessionActions({
 
       // Soft-hide: drop from every sidebar slice immediately, keep the data.
       dropListedSession(storedSessionId)
+      removeSessionFromSettledSlices(
+        { connectionId: archived?.connection_id?.trim() || null, profile: profile || 'default' },
+        storedSessionId
+      )
       tombstoneSessions(archivedIds)
       beginSessionMutation(archivedIds)
       $pinnedSessionIds.set(previousPinned.filter(id => id !== storedSessionId && id !== archivedPinId))

@@ -34,10 +34,12 @@ import { jaThemePicker } from './ja_theme_picker'
 import { jaUpdateChannel } from './ja_update_channel'
 import { jaUpdateWait } from './ja_update_wait'
 import { portalComposerCopy } from './portal-composer-copy'
+import { settledTranslations } from './settled'
 import { simplifiedAgentsCopy } from './simplified-agents'
 
 export const jaOverrides = {
   family: familyTranslations.ja,
+  settled: settledTranslations.ja,
   githubPrLink: {
     stateMerged: 'マージ済み',
     stateOpen: 'オープン',
@@ -63,7 +65,12 @@ export const jaOverrides = {
   },
   simplifiedAgents: simplifiedAgentsCopy['ja'],
   keybinds: {
-    actions: { 'agents.new': '新しいプロファイル（プロファイルページ）', 'nav.back': '戻る', 'nav.forward': '進む' }
+    actions: {
+      'agents.new': '新しいプロファイル（プロファイルページ）',
+      'nav.back': '戻る',
+      'nav.forward': '進む',
+      'session.settle': '現在のチャットを完了にする'
+    }
   },
   gatewayGroupOpen: {
     opening: 'グループチャットを開いています…',

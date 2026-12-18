@@ -34,10 +34,12 @@ import { defineLocale, type TranslationOverrides } from './define-locale'
 import { familyTranslations } from './family'
 import { introDe } from './intro-de'
 import { portalComposerCopy } from './portal-composer-copy'
+import { settledTranslations } from './settled'
 import { simplifiedAgentsCopy } from './simplified-agents'
 
 export const deOverrides = {
   family: familyTranslations.de,
+  settled: settledTranslations.de,
   catalog: {
     searchCategories: 'Kategorien suchen',
     noCategoryMatches: (query: string) => `Keine Kategorien entsprechen „${query}“.`,
@@ -652,6 +654,7 @@ export const deOverrides = {
       'session.focusSearch': 'Sessions durchsuchen',
       'session.togglePin': 'Aktuelle Session anheften / lösen',
       'session.archive': 'Aktuelle Session archivieren',
+      'session.settle': 'Aktuellen Chat abschließen',
       'workspace.newWorktree': 'Neues Worktree',
       'workspace.openFolder': 'Ordner als Projekt öffnen',
       'composer.focus': 'Composer fokussieren',

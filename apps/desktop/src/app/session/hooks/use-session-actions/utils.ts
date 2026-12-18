@@ -1810,6 +1810,7 @@ function upsertResolvedSession(
   // settled rollback can publish normally.
   if (
     session.archived ||
+    session.settled ||
     identities.some(id => (id ? removed.has(id) : false)) ||
     tombstoneLifecycleChanged(tombstoneGenerationsAtRequestStart, identities)
   ) {

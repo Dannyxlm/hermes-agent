@@ -6,6 +6,7 @@ import { defineLocale, type TranslationOverrides } from './define-locale'
 import { familyTranslations } from './family'
 import { introZh } from './intro-zh'
 import { portalComposerCopy } from './portal-composer-copy'
+import { settledTranslations } from './settled'
 import { simplifiedAgentsCopy } from './simplified-agents'
 import { zhApproval } from './zh_approval'
 import { zhCatalog, zhSkillDeepLink } from './zh_catalog'
@@ -37,6 +38,7 @@ import { zhUpdateWait } from './zh_update_wait'
 
 export const zhOverrides = {
   family: familyTranslations.zh,
+  settled: settledTranslations.zh,
   githubPrLink: {
     stateMerged: '已合并',
     stateOpen: '开放',
@@ -444,6 +446,7 @@ export const zhOverrides = {
       'session.focusSearch': '搜索会话',
       'session.togglePin': '固定/取消固定当前会话',
       'session.archive': '归档当前会话',
+      'session.settle': '归拢当前聊天',
       'conversation.scrollPageUp': '向上翻动一页会话',
       'conversation.scrollPageDown': '向下翻动一页会话',
       'workspace.newWorktree': '新建工作树',

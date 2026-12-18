@@ -2,6 +2,7 @@ import { defineLocale, type TranslationOverrides } from './define-locale'
 import { familyTranslations } from './family'
 import { introZhHant } from './intro-zh-hant'
 import { portalComposerCopy } from './portal-composer-copy'
+import { settledTranslations } from './settled'
 import { simplifiedAgentsCopy } from './simplified-agents'
 import { zhHantArtifacts } from './zh-hant_artifacts'
 import { zhHantAssistant } from './zh-hant_assistant'
@@ -19,6 +20,7 @@ import { zhHantSettings } from './zh-hant_settings'
 
 export const zhHantOverrides = {
   family: familyTranslations.zhHant,
+  settled: settledTranslations.zhHant,
   githubPrLink: {
     stateMerged: '已合併',
     stateOpen: '開放',
@@ -43,7 +45,14 @@ export const zhHantOverrides = {
     labels: '標籤'
   },
   simplifiedAgents: simplifiedAgentsCopy['zh-hant'],
-  keybinds: { actions: { 'agents.new': '新增設定檔（設定檔頁面）', 'nav.back': '上一頁', 'nav.forward': '下一頁' } },
+  keybinds: {
+    actions: {
+      'agents.new': '新增設定檔（設定檔頁面）',
+      'nav.back': '上一頁',
+      'nav.forward': '下一頁',
+      'session.settle': '收攏目前聊天'
+    }
+  },
   gatewayGroupOpen: {
     opening: '正在開啟群組聊天…',
     lookupFailed: "無法在閘道上查找此群組，請重試。",

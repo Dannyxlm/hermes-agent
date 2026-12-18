@@ -1,16 +1,34 @@
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type * as React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { registry } from '@/contrib'
 import { CHAT_HEADER_IDENTITY_AREA, type ChatHeaderIdentityContribution } from '@/lib/chat-header-identity'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { $pinnedSessionIds } from '@/store/layout'
 import { $profiles } from '@/store/profile'
 import { $sessions } from '@/store/session'
+import { clearAllSessionStates, publishSessionState } from '@/store/session-states'
+import { $settledSessions } from '@/store/sidebar-settled'
+import type * as SidebarSettledStore from '@/store/sidebar-settled'
 
 import { ChatHeader } from './chat-header'
 
 const sessionActionsMenuProps = vi.hoisted(() => ({ current: null as null | Record<string, unknown> }))
+const settleSessionMock = vi.hoisted(() => vi.fn((..._args: unknown[]) => Promise.resolve({ ok: true })))
+const unsettleSessionMock = vi.hoisted(() => vi.fn((..._args: unknown[]) => Promise.resolve(true)))
+const cancelSettleWhenDoneMock = vi.hoisted(() => vi.fn((..._args: unknown[]) => Promise.resolve(true)))
+
+vi.mock('@/store/sidebar-settled', async importOriginal => {
+  const actual = await importOriginal<typeof SidebarSettledStore>()
+
+  return {
+    ...actual,
+    cancelSettleWhenDone: (...args: unknown[]) => cancelSettleWhenDoneMock(...args),
+    settleSession: (...args: unknown[]) => settleSessionMock(...args),
+    unsettleSession: (...args: unknown[]) => unsettleSessionMock(...args)
+  }
+})
 
 vi.mock('./sidebar/session-actions-menu', async () => {
   const React = await import('react')
@@ -47,6 +65,11 @@ describe('ChatHeader identity slot', () => {
     $pinnedSessionIds.set([])
     $profiles.set([])
     $sessions.set([])
+    $settledSessions.set([])
+    clearAllSessionStates()
+    settleSessionMock.mockClear()
+    unsettleSessionMock.mockClear()
+    cancelSettleWhenDoneMock.mockClear()
   })
 
   afterEach(() => {
@@ -54,6 +77,8 @@ describe('ChatHeader identity slot', () => {
     dispose = undefined
     cleanup()
     $sessions.set([])
+    $settledSessions.set([])
+    clearAllSessionStates()
     $profiles.set([])
   })
 
@@ -188,5 +213,38 @@ describe('ChatHeader identity slot', () => {
 
     expect(screen.getByText('Second Bot')).toBeTruthy()
     expect(screen.queryByText('First Bot')).toBeNull()
+  })
+
+  it('renders Settle, Settle when done, and Move back to active header actions for idle, running, and settled chats', () => {
+    $sessions.set([PLAIN_SESSION])
+    const { rerender } = renderHeader('plain-session')
+
+    const settleBtn = screen.getByRole('button', { name: 'Settle' })
+    fireEvent.click(settleBtn)
+    expect(settleSessionMock).toHaveBeenCalledWith(PLAIN_SESSION, { advanceIfOpen: true })
+
+    act(() => {
+      publishSessionState('runtime-1', { ...createClientSessionState('plain-session'), busy: true })
+    })
+    expect(screen.getByRole('button', { name: 'Settle when done' })).toBeTruthy()
+
+    act(() => {
+      clearAllSessionStates()
+      $sessions.set([])
+      $settledSessions.set([{ ...(PLAIN_SESSION as object), settled: true, settled_at: 1000 } as never])
+      rerender(
+        <ChatHeader
+          activeSessionId="runtime-1"
+          isRoutedSessionView={false}
+          onDeleteSelectedSession={vi.fn()}
+          onToggleSelectedPin={vi.fn()}
+          selectedSessionId="plain-session"
+        />
+      )
+    })
+
+    const unsettleBtn = screen.getByRole('button', { name: 'Unsettle' })
+    fireEvent.click(unsettleBtn)
+    expect(unsettleSessionMock).toHaveBeenCalledTimes(1)
   })
 })

@@ -612,6 +612,13 @@ export interface PaginatedSessions {
   /** Saved gateways this all-profiles answer holds no rows from (not connected, or their read
    *  failed): their known rows are kept, not dropped. Set by the native app's main process. */
   uncovered_connections?: string[]
+  /** Settled (non-archived) chat count piggybacked on active/list responses (0 extra fetches). */
+  settled_count?: number
+  /** Per-profile settled (non-archived) counts on `/api/profiles/sessions`. */
+  settled_counts_by_profile?: Record<string, number>
+  /** Keyset cursor for the next page of `settled=only&order=settled`. */
+  next_cursor?: null | string
+  settled_cursor?: null | string
 }
 
 export interface SessionCreateResponse {
@@ -630,6 +637,12 @@ export type ProjectMembershipEdit =
 
 export interface SessionInfo extends SessionListMembership {
   archived?: boolean
+  /** Durable settled flag (`sessions.settled`): finished chats tucked into the collapsed Settled shelf. */
+  settled?: boolean
+  /** Unix seconds when the session was settled (keyset order key for Settled shelves). */
+  settled_at?: null | number
+  /** True while queued settle ("Settle when done") is armed for the active turn. */
+  settle_after_run?: boolean
   cwd?: null | string
   /** Git branch checked out in {@link cwd} when the session started/resumed.
    *  The sidebar groups main-checkout sessions by this so feature-branch work
@@ -1432,6 +1445,10 @@ export interface ComputerUseStatus {
 export interface SessionSearchResult {
   /** Whether the matched session is archived. Older gateways may omit it. */
   archived?: boolean
+  /** Whether the matched session is settled. Older gateways may omit it. */
+  settled?: boolean
+  /** Unix seconds when the matched session was settled, if settled. */
+  settled_at?: null | number
   /** Recency of the matched conversation, straight from the sessions row —
    *  present on hits backed by a rich row (the search endpoint fills it).
    *  Used to order unloaded hits honestly; falls back to session_started. */

@@ -27,6 +27,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Input } from '@/components/ui/input'
 import { renameSession } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { settledCopy } from '@/i18n/settled'
 import { triggerHaptic } from '@/lib/haptics'
 import { ArchiveOff } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
@@ -210,6 +211,18 @@ interface SessionActions {
   /** The row is already archived (the sidebar's Archived view): the shared
    *  archive verb becomes Unarchive and restores the session (#98813). */
   archived?: boolean
+  /** Durable settled flag (`sessions.settled`). */
+  settled?: boolean
+  /** True while queued "Settle when done" is armed on this running chat. */
+  settleAfterRun?: boolean
+  /** True while this chat has an active running turn. */
+  running?: boolean
+  /** Settle / Settle when done / Cancel settle when done / Unsettle verb. */
+  onSettle?: () => void
+  /** Cascade settle including idle `thread:*` worker children. */
+  onSettleWithWorkers?: () => void
+  /** Count of idle `thread:*` children eligible for cascade settle. */
+  idleWorkerCount?: number
   profile?: string
   ownerRoute?: SessionOwnerRoute
   onPin?: () => void
@@ -531,10 +544,16 @@ function useSessionActions({
   pinned = false,
   unread = false,
   archived = false,
+  settled = false,
+  settleAfterRun = false,
+  running = false,
   profile,
   ownerRoute,
   onPin,
   onToggleUnread,
+  onSettle,
+  onSettleWithWorkers,
+  idleWorkerCount = 0,
   onBranch,
   onArchive,
   onDelete,
@@ -798,7 +817,41 @@ function useSessionActions({
       : []
 
   // DANGER — put it away / destroy it (delete stays last, destructive-red).
+  const sc = settledCopy(t)
+  const settleLabel = settled
+    ? sc.unsettle
+    : settleAfterRun
+      ? sc.cancelSettleWhenDone
+      : running
+        ? sc.settleWhenDone
+        : sc.settle
+  const settleIcon = settled ? 'history' : running || settleAfterRun ? 'clock' : 'check'
+
   const dangerItems: ActionItemSpec[] = [
+    ...(!archived && onSettle
+      ? [
+          spec({
+            icon: settleIcon,
+            label: settleLabel,
+            onSelect: () => {
+              triggerHaptic('selection')
+              onSettle()
+            }
+          })
+        ]
+      : []),
+    ...(!archived && !settled && onSettleWithWorkers && idleWorkerCount > 0
+      ? [
+          spec({
+            icon: 'check-all',
+            label: sc.settleWithWorkers(idleWorkerCount),
+            onSelect: () => {
+              triggerHaptic('selection')
+              onSettleWithWorkers()
+            }
+          })
+        ]
+      : []),
     spec({
       disabled: !onArchive,
       // Already archived (the Archived view): the same verb restores the row

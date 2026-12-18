@@ -341,3 +341,33 @@ test('warm session.activate forwards omit_messages onto canonical session.resume
   expect(snapshot.messages_omitted).toBe(true)
   expect(snapshot.message_count).toBe(140)
 })
+
+test('session.settle maps to fenced canonical session.mutate(operation="sidebar") and drops refusal retries cleanly', () => {
+  const protocol = new CanonicalDesktopProtocol()
+  protocol.result('session.resume', { session_id: 's' }, { session_id: 's', revision: 7, execution_generation: 2 })
+
+  const prepared = protocol.prepare('session.settle', {
+    cascade_children: true,
+    session_id: 's',
+    settled: true
+  })
+
+  expect(protocol.wire('session.settle', prepared)).toBe('session.mutate')
+  expect(prepared).toMatchObject({
+    expected_revision: 7,
+    operation: 'sidebar',
+    payload: { cascade_children: true, settled: true },
+    session_id: 's'
+  })
+
+  // Pending human ask refusal did not mutate: retry must mint a fresh request id.
+  protocol.failure(prepared, { data: { reason: 'pending_human_input' } })
+  const retry = protocol.prepare('session.settle', { session_id: 's', settled: true })
+  expect(retry.request_id).not.toBe(prepared.request_id)
+
+  const whenDone = protocol.prepare('session.settle', { session_id: 's', when_done: true })
+  expect(whenDone).toMatchObject({
+    operation: 'sidebar',
+    payload: { when_done: true }
+  })
+})

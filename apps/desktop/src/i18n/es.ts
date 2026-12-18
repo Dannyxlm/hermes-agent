@@ -34,10 +34,12 @@ import { esUpdateWait } from './es_update_wait'
 import { familyTranslations } from './family'
 import { introEs } from './intro-es'
 import { portalComposerCopy } from './portal-composer-copy'
+import { settledTranslations } from './settled'
 import { simplifiedAgentsCopy } from './simplified-agents'
 
 export const esOverrides = {
   family: familyTranslations.es,
+  settled: settledTranslations.es,
   catalog: {
     searchCategories: 'Buscar categorías',
     noCategoryMatches: (query: string) => `Ninguna categoría coincide con «${query}».`,
@@ -655,6 +657,7 @@ export const esOverrides = {
       'session.focusSearch': 'Buscar sesiones',
       'session.togglePin': 'Fijar / desfijar sesión actual',
       'session.archive': 'Archivar la sesión actual',
+      'session.settle': 'Cerrar el chat actual',
       'workspace.newWorktree': 'Nuevo worktree',
       'workspace.openFolder': 'Abrir carpeta como proyecto',
       'composer.focus': 'Enfocar compositor',

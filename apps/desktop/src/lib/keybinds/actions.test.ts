@@ -37,6 +37,15 @@ describe('KEYBIND_ACTIONS', () => {
     expect(KEYBIND_ACTIONS.filter(candidate => candidate.id === 'session.archive')).toHaveLength(1)
   })
 
+  it('registers session.settle on mod+shift+e', () => {
+    const action = keybindAction('session.settle')
+
+    expect(action).toMatchObject({ category: 'session', defaults: ['mod+shift+e'] })
+    expect(defaultBindings()['session.settle']).toEqual(['mod+shift+e'])
+    expect(en.keybinds.actions['session.settle']).toBe('Settle current chat')
+    expect(KEYBIND_ACTIONS.filter(candidate => candidate.id === 'session.settle')).toHaveLength(1)
+  })
+
   it('binds dictation to ⌃⇧D / Ctrl+Shift+D and keeps it editable on modified combos', () => {
     const action = keybindAction('composer.dictate')
 

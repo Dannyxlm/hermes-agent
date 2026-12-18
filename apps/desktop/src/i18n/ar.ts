@@ -14,10 +14,12 @@ import { arSettings } from './ar_settings'
 import { defineLocale, type TranslationOverrides } from './define-locale'
 import { familyTranslations } from './family'
 import { portalComposerCopy } from './portal-composer-copy'
+import { settledTranslations } from './settled'
 import { simplifiedAgentsCopy } from './simplified-agents'
 
 export const arOverrides = {
   family: familyTranslations.ar,
+  settled: settledTranslations.ar,
   githubPrLink: {
     stateMerged: 'مدموج',
     stateOpen: 'مفتوح',

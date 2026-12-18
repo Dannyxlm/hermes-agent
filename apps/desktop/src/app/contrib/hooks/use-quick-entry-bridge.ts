@@ -59,7 +59,7 @@ export function quickEntrySubmitAck(
 function sessionOptions(): QuickEntrySessionOption[] {
   return $sessions
     .get()
-    .filter(session => !session.archived)
+    .filter(session => !session.archived && !session.settled)
     .slice(0, QUICK_ENTRY_SESSION_OPTIONS)
     .map(session => ({
       id: session.id,

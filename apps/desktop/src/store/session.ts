@@ -29,7 +29,7 @@ import {
 import type { SessionInfo, UsageStats } from '@/types/hermes'
 
 import { identity, indexSessionAliases, lineageIdentity, ownerKeyOf, profileIdentity } from './session-page-owner'
-import { $removedSessionIds, isSessionRemovalPending, tombstoneRowIds } from './session-removal'
+import { $optimisticSettledIds, $removedSessionIds, isSessionRemovalPending, tombstoneRowIds } from './session-removal'
 import type { SessionOwnerRoute, SessionOwnerScope } from './session-request-router'
 import { clearUnreadOnOpen } from './session-unread-remote'
 
@@ -669,8 +669,12 @@ export function mergeSessionPage(
 
   const uniquePrevious = indexSessionAliases(previous)
 
+  const settledFences = $optimisticSettledIds.get()
+  const settledFenced = (session: SessionInfo): boolean =>
+    Boolean(session.settled) || (settledFences.size > 0 && tombstoneRowIds(session).some(id => settledFences.has(id)))
+
   const merged = incoming
-    .filter(session => !session.is_internal_child && !isThreadSession(session))
+    .filter(session => !session.is_internal_child && !isThreadSession(session) && !settledFenced(session))
     .map(session => {
       const exactPrev = prevById.get(identity(session)) ?? prevByLineage.get(lineageIdentity(session))
       const prev = exactPrev ?? (session.connection_id?.trim() ? undefined : uniquePrevious(session))
@@ -747,6 +751,7 @@ export function mergeSessionPage(
       // open tab must not resurrect it into the sidebar (#113273).
       !session.hidden &&
       !tombstoned(session) &&
+      !settledFenced(session) &&
       !alreadyListed(session) &&
       (keep.has(session.id) || (session._lineage_root_id != null && keep.has(session._lineage_root_id)))
   )

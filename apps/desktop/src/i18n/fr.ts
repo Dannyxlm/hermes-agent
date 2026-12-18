@@ -35,10 +35,12 @@ import { frUpdateChannel } from './fr_update_channel'
 import { frUpdateWait } from './fr_update_wait'
 import { introFr } from './intro-fr'
 import { portalComposerCopy } from './portal-composer-copy'
+import { settledTranslations } from './settled'
 import { simplifiedAgentsCopy } from './simplified-agents'
 
 export const frOverrides = {
   family: familyTranslations.fr,
+  settled: settledTranslations.fr,
   catalog: {
     searchCategories: 'Rechercher des catégories',
     noCategoryMatches: (query: string) => `Aucune catégorie ne correspond à « ${query} ».`,
@@ -653,6 +655,7 @@ export const frOverrides = {
       'session.focusSearch': 'Rechercher des sessions',
       'session.togglePin': 'Épingler / désépingler la session actuelle',
       'session.archive': 'Archiver la session actuelle',
+      'session.settle': 'Clore la discussion actuelle',
       'workspace.newWorktree': 'Nouveau worktree',
       'workspace.openFolder': 'Ouvrir le dossier comme projet',
       'composer.focus': 'Mettre le focus sur le compositeur',

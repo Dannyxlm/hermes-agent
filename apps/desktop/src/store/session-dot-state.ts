@@ -249,13 +249,13 @@ export const $sessionDotStateById = computed(
  *  `$sessionDotStateById` are ignored unless they are themselves a listed row. */
 export function unreadSessionCount(
   byId: Readonly<Record<string, SessionDotState>>,
-  ...lists: Array<readonly { archived?: boolean; id: string }[]>
+  ...lists: Array<readonly { archived?: boolean; id: string; settled?: boolean }[]>
 ): number {
   let n = 0
 
   for (const rows of lists) {
     for (const row of rows) {
-      if (!row.archived && byId[row.id] === 'unread') {
+      if (!row.archived && !row.settled && byId[row.id] === 'unread') {
         n++
       }
     }

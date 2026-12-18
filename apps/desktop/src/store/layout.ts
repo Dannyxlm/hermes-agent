@@ -61,6 +61,7 @@ const SIDEBAR_CARD_ROWS_STORAGE_KEY = 'hermes.desktop.sidebarCardRows'
 const SIDEBAR_SHOW_ALL_SESSIONS_STORAGE_KEY = 'hermes.desktop.sidebarShowAllSessions'
 const SIDEBAR_STATUS_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarStatusFilter'
 const SIDEBAR_SHOW_ARCHIVED_STORAGE_KEY = 'hermes.desktop.sidebarShowArchived'
+const SIDEBAR_SHOW_SETTLED_STORAGE_KEY = 'hermes.desktop.sidebarShowSettled'
 const SIDEBAR_HIDE_MESSAGING_STORAGE_KEY = 'hermes.desktop.sidebarHideMessaging'
 const SIDEBAR_PROJECT_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarProjectFilter'
 const SIDEBAR_PROFILE_FILTER_STORAGE_KEY = 'hermes.desktop.sidebarProfileFilter'
@@ -367,6 +368,10 @@ function sameRowMeta(a: SidebarRowMeta[], b: SidebarRowMeta[]): boolean {
 // flag both filters the list and drives the fetch.
 export const $sidebarShowArchived = persistentAtom(SIDEBAR_SHOW_ARCHIVED_STORAGE_KEY, false, Codecs.bool)
 
+// Settled sessions are lazily paged on shelf expand (`settled=only&order=settled`),
+// and this filter menu toggle opens the Settled view directly.
+export const $sidebarShowSettled = persistentAtom(SIDEBAR_SHOW_SETTLED_STORAGE_KEY, false, Codecs.bool)
+
 // Hides external messaging-app conversations from the Chats sidebar without
 // archiving, changing unread state, or disconnecting any platform (HADESK-611).
 export const $sidebarHideMessaging = persistentAtom(SIDEBAR_HIDE_MESSAGING_STORAGE_KEY, false, Codecs.bool)
@@ -415,9 +420,16 @@ export const $sidebarOrdering: ReadableAtom<SidebarOrdering> = computed(
 )
 
 export const $sidebarFiltersActive: ReadableAtom<boolean> = computed(
-  [$sidebarStatusFilter, $sidebarProjectFilter, $sidebarProfileFilter, $sidebarPrFilter, $sidebarShowArchived],
-  (statuses, projects, profiles, prs, archived) =>
-    statuses.length > 0 || projects.length > 0 || profiles.length > 0 || prs.length > 0 || archived
+  [
+    $sidebarStatusFilter,
+    $sidebarProjectFilter,
+    $sidebarProfileFilter,
+    $sidebarPrFilter,
+    $sidebarShowArchived,
+    $sidebarShowSettled
+  ],
+  (statuses, projects, profiles, prs, archived, settled) =>
+    statuses.length > 0 || projects.length > 0 || profiles.length > 0 || prs.length > 0 || archived || settled
 )
 
 /** Anything at all moved off the shipped view — what makes a reset worth
@@ -903,6 +915,10 @@ export function setSidebarShowArchived(show: boolean) {
   $sidebarShowArchived.set(show)
 }
 
+export function setSidebarShowSettled(show: boolean) {
+  $sidebarShowSettled.set(show)
+}
+
 export function setSidebarHideMessaging(hide: boolean) {
   $sidebarHideMessaging.set(hide)
 }
@@ -939,6 +955,7 @@ function clearSidebarFilters() {
   $sidebarProfileFilter.set([])
   $sidebarPrFilter.set([])
   $sidebarShowArchived.set(false)
+  $sidebarShowSettled.set(false)
   $sidebarHideMessaging.set(false)
 }
 
