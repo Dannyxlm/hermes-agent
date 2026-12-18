@@ -9,22 +9,30 @@ import { TitlebarIcon } from '@/app/shell/titlebar-icon'
 import { PageLoader } from '@/components/page-loader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Codicon } from '@/components/ui/codicon'
 import { EmptyState } from '@/components/ui/empty-state'
 import { ErrorState } from '@/components/ui/error-state'
 import { RowButton } from '@/components/ui/row-button'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
+import { Check, iconSize } from '@/lib/icons'
 import { MINUTE, relativeTime } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import {
   $inboxItems,
   $inboxLoaded,
   $inboxLoadError,
+  $inboxSettleAvailable,
+  clearReadInboxItems,
   type InboxItem,
+  markAllInboxRead,
   markInboxItemRead,
-  refreshInbox
+  markInboxItemsUnread,
+  refreshInbox,
+  settleInboxItem,
+  unsettleInboxItems
 } from '@/store/inbox'
-import { notifyError } from '@/store/notifications'
+import { notify, notifyError } from '@/store/notifications'
 import { $activeGatewayProfile } from '@/store/profile'
 import { forgetSessionOwnerHintsForSession, requestSessionResume } from '@/store/session'
 import { usePortalShell } from '@/store/shell-variant'
@@ -75,9 +83,15 @@ export function InboxView(props: InboxViewProps) {
   const items = useStore($inboxItems)
   const loaded = useStore($inboxLoaded)
   const loadError = useStore($inboxLoadError)
+  const settleAvailable = useStore($inboxSettleAvailable)
   const profile = useStore($activeGatewayProfile)
   const now = useMinuteClock()
   const [refreshing, setRefreshing] = useState(false)
+  const [markingAllRead, setMarkingAllRead] = useState(false)
+  const [clearingRead, setClearingRead] = useState(false)
+
+  const unreadCount = items.reduce((count, item) => count + (item.unread ? 1 : 0), 0)
+  const clearableReadCount = items.reduce((count, item) => count + (!item.unread && !item.running ? 1 : 0), 0)
 
   const refresh = async () => {
     setRefreshing(true)
@@ -109,21 +123,152 @@ export function InboxView(props: InboxViewProps) {
     }
   }
 
+  const handleToggleRead = (event: React.MouseEvent, item: InboxItem) => {
+    event.stopPropagation()
+    const nextRead = item.unread
+
+    void markInboxItemRead(item.session_id, nextRead).catch(error =>
+      notifyError(error, nextRead ? copy.markReadFailed : copy.markUnreadFailed)
+    )
+  }
+
+  const handleSettleOne = (event: React.MouseEvent, item: InboxItem) => {
+    event.stopPropagation()
+
+    if (item.running) {
+      return
+    }
+
+    void settleInboxItem(item.session_id)
+      .then(result => {
+        if (result.unsupported || result.settledIds.length === 0) {
+          return
+        }
+
+        notify({
+          action: {
+            label: copy.undo,
+            onClick: () => {
+              void unsettleInboxItems(result.settledIds, result.previousUnreadIds, result.settledItems).catch(error =>
+                notifyError(error, copy.undoFailed)
+              )
+            }
+          },
+          durationMs: 6_000,
+          kind: 'info',
+          message: copy.clearedOne
+        })
+      })
+      .catch(error => notifyError(error, copy.clearOneFailed))
+  }
+
+  const handleMarkAllRead = async () => {
+    if (markingAllRead || unreadCount === 0) {
+      return
+    }
+
+    setMarkingAllRead(true)
+
+    try {
+      const result = await markAllInboxRead()
+
+      if (result.updatedIds.length > 0) {
+        notify({
+          action: {
+            label: copy.undo,
+            onClick: () => {
+              void markInboxItemsUnread(result.updatedIds).catch(error => notifyError(error, copy.undoFailed))
+            }
+          },
+          durationMs: 6_000,
+          kind: 'info',
+          message: copy.markedAllRead(result.updatedIds.length)
+        })
+      }
+    } catch (error) {
+      notifyError(error, copy.markAllReadFailed)
+    } finally {
+      setMarkingAllRead(false)
+    }
+  }
+
+  const handleClearRead = async () => {
+    if (clearingRead || clearableReadCount === 0 || !settleAvailable) {
+      return
+    }
+
+    setClearingRead(true)
+
+    try {
+      const result = await clearReadInboxItems()
+
+      if (!result.unsupported && result.settledIds.length > 0) {
+        notify({
+          action: {
+            label: copy.undo,
+            onClick: () => {
+              void unsettleInboxItems(result.settledIds, result.previousUnreadIds, result.settledItems).catch(error =>
+                notifyError(error, copy.undoFailed)
+              )
+            }
+          },
+          durationMs: 6_000,
+          kind: 'info',
+          message: copy.clearedRead(result.settledIds.length)
+        })
+      }
+    } catch (error) {
+      notifyError(error, copy.clearReadFailed)
+    } finally {
+      setClearingRead(false)
+    }
+  }
+
+  const stopActionKey = (event: React.KeyboardEvent) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.stopPropagation()
+    }
+  }
+
   const portal = usePortalShell()
 
-  const refreshControl = (
-    <Tip label={refreshing ? copy.refreshing : copy.refresh}>
+  const headerControls = (
+    <div className="flex shrink-0 items-center gap-1.5">
       <Button
-        aria-label={refreshing ? copy.refreshing : copy.refresh}
-        className="text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground"
-        disabled={refreshing}
-        onClick={() => void refresh()}
-        size="icon-titlebar"
+        className="h-7 gap-1.5 px-2.5 text-xs text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground"
+        disabled={markingAllRead || unreadCount === 0}
+        onClick={() => void handleMarkAllRead()}
+        size="sm"
         variant="ghost"
       >
-        {refreshing ? <TitlebarIcon name="loading" spinning /> : <TitlebarIcon name="refresh" />}
+        <Codicon name="mail-read" size="0.875rem" />
+        <span>{copy.markAllRead}</span>
       </Button>
-    </Tip>
+      {settleAvailable && (
+        <Button
+          className="h-7 gap-1.5 px-2.5 text-xs text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground"
+          disabled={clearingRead || clearableReadCount === 0}
+          onClick={() => void handleClearRead()}
+          size="sm"
+          variant="ghost"
+        >
+          <Codicon name="clear-all" size="0.875rem" />
+          <span>{copy.clearRead}</span>
+        </Button>
+      )}
+      <Tip label={refreshing ? copy.refreshing : copy.refresh}>
+        <Button
+          aria-label={refreshing ? copy.refreshing : copy.refresh}
+          className="text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground"
+          disabled={refreshing}
+          onClick={() => void refresh()}
+          size="icon-titlebar"
+          variant="ghost"
+        >
+          {refreshing ? <TitlebarIcon name="loading" spinning /> : <TitlebarIcon name="refresh" />}
+        </Button>
+      </Tip>
+    </div>
   )
 
   const body =
@@ -154,9 +299,9 @@ export function InboxView(props: InboxViewProps) {
       <div className="h-full overflow-y-auto [scrollbar-gutter:stable]">
         <ul className="mx-auto flex max-w-3xl flex-col gap-2 px-3 pt-1 pb-3">
           {items.map(item => (
-            <li key={item.session_id}>
+            <li className="group relative" key={item.session_id}>
               <RowButton
-                className="flex w-full items-start gap-2.5 rounded-(--portal-radius-settings-card,var(--radius-xl)) bg-(--ui-bg-card) px-4 py-3 text-left hover:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] focus-visible:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/40"
+                className="flex w-full items-start gap-2.5 rounded-(--portal-radius-settings-card,var(--radius-xl)) bg-(--ui-bg-card) px-4 py-3 text-left group-hover:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] hover:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] focus-visible:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/40"
                 onClick={() => open(item)}
               >
                 <span
@@ -182,7 +327,7 @@ export function InboxView(props: InboxViewProps) {
                         {copy.running}
                       </Badge>
                     )}
-                    <span className="ml-auto shrink-0 text-[0.6875rem] text-(--ui-text-tertiary) tabular-nums">
+                    <span className="ml-auto min-w-14 shrink-0 text-right text-[0.6875rem] text-(--ui-text-tertiary) tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
                       {relativeTime(item.delivered_at * 1000, now, locale)}
                     </span>
                   </span>
@@ -191,6 +336,41 @@ export function InboxView(props: InboxViewProps) {
                   </span>
                 </span>
               </RowButton>
+              <div
+                className="pointer-events-none absolute top-2 right-3 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+                data-inbox-row-actions=""
+                onClick={event => event.stopPropagation()}
+                onKeyDown={stopActionKey}
+                onPointerDown={event => event.stopPropagation()}
+              >
+                <Tip label={item.unread ? copy.markRead : copy.markUnread}>
+                  <Button
+                    aria-label={item.unread ? copy.markRead : copy.markUnread}
+                    className="size-6 rounded-md text-(--ui-text-tertiary) hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:bg-(--ui-control-active-background) focus-visible:text-foreground"
+                    onClick={event => handleToggleRead(event, item)}
+                    size="icon"
+                    variant="ghost"
+                  >
+                    <Codicon name={item.unread ? 'mail-read' : 'mail'} size="0.875rem" />
+                  </Button>
+                </Tip>
+                {settleAvailable && (
+                  <Tip label={item.running ? copy.stillRunning : copy.doneTooltip}>
+                    <span className="inline-flex">
+                      <Button
+                        aria-label={item.running ? copy.stillRunning : copy.done}
+                        className="size-6 rounded-md text-(--ui-text-tertiary) hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:bg-(--ui-control-active-background) focus-visible:text-foreground"
+                        disabled={item.running}
+                        onClick={event => handleSettleOne(event, item)}
+                        size="icon"
+                        variant="ghost"
+                      >
+                        <Check className={iconSize.sm} />
+                      </Button>
+                    </span>
+                  </Tip>
+                )}
+              </div>
             </li>
           ))}
         </ul>
@@ -204,7 +384,7 @@ export function InboxView(props: InboxViewProps) {
       <section {...props} aria-label={copy.title} className={cn('inbox-page', props.className)} data-page-surface="">
         <div className="inbox-stage page-stage">
           <PageHeader
-            actions={refreshControl}
+            actions={headerControls}
             description={items.length === 0 ? undefined : copy.emptyDesc}
             title={copy.title}
           />
@@ -218,7 +398,7 @@ export function InboxView(props: InboxViewProps) {
     <PageSearchShell
       {...props}
       searchHidden={items.length === 0}
-      searchTrailingAction={refreshControl}
+      searchTrailingAction={headerControls}
       tabs={[{ id: 'all', label: copy.title, meta: loaded ? items.length : null }]}
     >
       {body}

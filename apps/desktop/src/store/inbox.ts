@@ -48,11 +48,46 @@ export interface InboxItem {
 interface InboxListResponse {
   items: InboxItem[]
   unread_count: number
+  revision?: string
+  unchanged?: boolean
 }
 
 interface InboxReadResponse {
   session_id: string
   unread: boolean
+}
+
+interface InboxReadAllResponse {
+  updated_ids: string[]
+  unread_count: number
+}
+
+interface InboxSettleResponse {
+  settled_ids: string[]
+  previous_unread_ids?: string[]
+  unread_count: number
+}
+
+interface InboxUnsettleResponse {
+  unsettled_ids: string[]
+  unread_count: number
+}
+
+export interface InboxSettleResult {
+  settledIds: string[]
+  previousUnreadIds: string[]
+  settledItems: InboxItem[]
+  unsupported: boolean
+}
+
+export interface InboxReadAllResult {
+  updatedIds: string[]
+  unreadCount: number
+}
+
+export interface InboxUnsettleResult {
+  unsettledIds: string[]
+  unsupported: boolean
 }
 
 // The whole server window: `inbox.list` reads only the newest 200
@@ -70,21 +105,61 @@ export const $inboxUnreadCount = atom(0)
 /** False until a backend answers `inbox.list`; false again on -32601 (older
  *  backend). Hides the sidebar entry rather than showing a dead page. */
 export const $inboxAvailable = atom(false)
+/** Optimistically true until `inbox.settle` / `inbox.unsettle` answers -32601 on
+ *  an older backend. Hides Clear read / Done quick actions cleanly when absent. */
+export const $inboxSettleAvailable = atom(true)
 /** True once the current scope's first list landed (the page's loading gate). */
 export const $inboxLoaded = atom(false)
 /** True when the current scope's first list failed (nothing to show yet), so
  *  the page offers Retry instead of loading forever. Cleared by a landed list. */
 export const $inboxLoadError = atom(false)
 
+interface PendingWriteEntry {
+  unread: boolean
+  inFlight: boolean
+  seq: number
+}
+
+interface PendingSettledEntry {
+  inFlight: boolean
+  seq: number
+}
+
+interface PendingUnsettledEntry {
+  item: InboxItem
+  inFlight: boolean
+  seq: number
+}
+
 interface ScopeState {
   scope: string
   /** Runs already seen FINISHED in this scope. Null = no baseline yet. */
-  settled: null | Set<string>
+  seenFinished: null | Set<string>
+  /** Monotonic mutation counter used to fence stale in-flight `inbox.list` replies. */
+  mutationSeq: number
+  /** Last known list rank per session_id so rollbacks/Undo restore exact order on timestamp ties. */
+  knownOrder: Map<string, number>
   /** session_id -> unread value we wrote and have not seen confirmed. */
-  pendingWrites: Map<string, boolean>
+  pendingWrites: Map<string, PendingWriteEntry>
+  /** session_ids optimistically cleared/settled so stale polls cannot repaint them. */
+  pendingSettled: Map<string, PendingSettledEntry>
+  /** session_ids optimistically unsettled (Undo) until confirmed back in `inbox.list`. */
+  pendingUnsettled: Map<string, PendingUnsettledEntry>
 }
 
-let state: ScopeState = { scope: '', settled: null, pendingWrites: new Map() }
+function emptyScopeState(scope = ''): ScopeState {
+  return {
+    scope,
+    seenFinished: null,
+    mutationSeq: 0,
+    knownOrder: new Map(),
+    pendingWrites: new Map(),
+    pendingSettled: new Map(),
+    pendingUnsettled: new Map()
+  }
+}
+
+let state: ScopeState = emptyScopeState()
 // Only one window per app raises new-result alerts; peers just mirror the list.
 let announces = true
 let inFlight: null | Promise<void> = null
@@ -114,11 +189,43 @@ function enterScope(scope: string): void {
     return
   }
 
-  state = { scope, settled: null, pendingWrites: new Map() }
+  state = emptyScopeState(scope)
   $inboxItems.set([])
   $inboxUnreadCount.set(0)
+  $inboxSettleAvailable.set(true)
   $inboxLoaded.set(false)
   $inboxLoadError.set(false)
+}
+
+function mergeItemsChronologically(existing: InboxItem[], restored: InboxItem[]): InboxItem[] {
+  if (restored.length === 0) {
+    return existing
+  }
+
+  const byId = new Map<string, InboxItem>()
+
+  for (const item of existing) {
+    byId.set(item.session_id, item)
+  }
+
+  for (const item of restored) {
+    byId.set(item.session_id, item)
+  }
+
+  return [...byId.values()].sort((a, b) => {
+    if (b.delivered_at !== a.delivered_at) {
+      return b.delivered_at - a.delivered_at
+    }
+
+    const rankA = state.knownOrder.get(a.session_id) ?? Number.MAX_SAFE_INTEGER
+    const rankB = state.knownOrder.get(b.session_id) ?? Number.MAX_SAFE_INTEGER
+
+    if (rankA !== rankB) {
+      return rankA - rankB
+    }
+
+    return a.session_id.localeCompare(b.session_id)
+  })
 }
 
 function announce(fresh: InboxItem[]): void {
@@ -144,45 +251,108 @@ function announce(fresh: InboxItem[]): void {
   })
 }
 
-function commit(response: InboxListResponse): void {
-  const items = (response.items ?? []).map(item => {
-    const written = state.pendingWrites.get(item.session_id)
+function commit(response: InboxListResponse, fetchSeq: number): void {
+  if (response.unchanged && $inboxLoaded.get()) {
+    return
+  }
 
-    if (written === undefined) {
+  const rawItems = response.items ?? []
+  const rawById = new Map(rawItems.map(item => [item.session_id, item]))
+  rawItems.forEach((item, index) => state.knownOrder.set(item.session_id, index))
+
+  // Retire settled fences once a list fetched AFTER the settle completed lands.
+  for (const [id, entry] of state.pendingSettled) {
+    if (!entry.inFlight && (fetchSeq >= entry.seq || !rawById.has(id))) {
+      state.pendingSettled.delete(id)
+    }
+  }
+
+  // Filter out items still fenced as optimistically settled.
+  let unreadDelta = 0
+  const filtered: InboxItem[] = []
+
+  for (const item of rawItems) {
+    const settledFence = state.pendingSettled.get(item.session_id)
+
+    if (settledFence && (settledFence.inFlight || fetchSeq < settledFence.seq)) {
+      if (item.unread) {
+        unreadDelta -= 1
+      }
+
+      continue
+    }
+
+    filtered.push(item)
+  }
+
+  // Keep optimistically unsettled items visible until a post-unsettle list confirms them.
+  const injected: InboxItem[] = []
+
+  for (const [id, entry] of state.pendingUnsettled) {
+    if (rawById.has(id) || (!entry.inFlight && fetchSeq >= entry.seq)) {
+      state.pendingUnsettled.delete(id)
+      continue
+    }
+
+    injected.push(entry.item)
+
+    if (entry.item.unread) {
+      unreadDelta += 1
+    }
+  }
+
+  const combined = injected.length > 0 ? mergeItemsChronologically(filtered, injected) : filtered
+
+  const items = combined.map(item => {
+    const writeEntry = state.pendingWrites.get(item.session_id)
+
+    if (!writeEntry) {
       return item
     }
 
-    if (written === item.unread) {
+    if (!writeEntry.inFlight && fetchSeq >= writeEntry.seq) {
       state.pendingWrites.delete(item.session_id)
+
+      return item
     }
 
-    return { ...item, unread: written }
+    if (writeEntry.unread === item.unread) {
+      state.pendingWrites.delete(item.session_id)
+
+      return item
+    }
+
+    return { ...item, unread: writeEntry.unread }
   })
 
-  let unreadCount = response.unread_count ?? items.filter(item => item.unread).length
+  let unreadCount = (response.unread_count ?? rawItems.filter(item => item.unread).length) + unreadDelta
 
-  for (const [id, written] of state.pendingWrites) {
-    const listed = response.items.find(item => item.session_id === id)
+  for (const [id, writeEntry] of state.pendingWrites) {
+    if (state.pendingSettled.has(id)) {
+      continue
+    }
 
-    if (listed && listed.unread !== written) {
-      unreadCount += written ? 1 : -1
+    const listed = rawById.get(id)
+
+    if (listed && listed.unread !== writeEntry.unread) {
+      unreadCount += writeEntry.unread ? 1 : -1
     }
   }
 
   const finished = items.filter(item => !item.running)
 
-  if (state.settled) {
-    const settled = state.settled
+  if (state.seenFinished) {
+    const seenFinished = state.seenFinished
 
     // The first routine result to land in an Inbox that had none (one alerting window counts it).
-    if (announces && settled.size === 0 && finished.length > 0) {
+    if (announces && seenFinished.size === 0 && finished.length > 0) {
       recordIaAction('ia.first_result.proactive', 'state')
     }
 
-    announce(finished.filter(item => item.unread && !settled.has(item.session_id)))
+    announce(finished.filter(item => item.unread && !seenFinished.has(item.session_id)))
   }
 
-  state.settled = new Set([...(state.settled ?? []), ...finished.map(item => item.session_id)])
+  state.seenFinished = new Set([...(state.seenFinished ?? []), ...finished.map(item => item.session_id)])
   $inboxItems.set(items)
   $inboxUnreadCount.set(Math.max(0, unreadCount))
   $inboxAvailable.set(true)
@@ -194,6 +364,7 @@ async function fetchOnce(): Promise<void> {
   const { connectionId, profile, scope } = currentScope()
 
   enterScope(scope)
+  const fetchSeq = state.mutationSeq
 
   try {
     const response = await requestGatewayForAgent<InboxListResponse>(connectionId, profile, 'inbox.list', {
@@ -201,7 +372,7 @@ async function fetchOnce(): Promise<void> {
     })
 
     if (isLive(scope)) {
-      commit(response)
+      commit(response, fetchSeq)
     }
   } catch (error) {
     if (!isLive(scope)) {
@@ -266,20 +437,446 @@ export async function markInboxItemRead(sessionId: string, read = true): Promise
     return
   }
 
-  state.pendingWrites.set(sessionId, !read)
+  const startSeq = ++state.mutationSeq
+  state.pendingWrites.set(sessionId, { inFlight: true, seq: startSeq, unread: !read })
 
   try {
     await requestGatewayForAgent<InboxReadResponse>(connectionId, profile, 'inbox.read', {
       read,
       session_id: sessionId
     })
+
+    if (!isLive(scope)) {
+      return
+    }
+
+    const entry = state.pendingWrites.get(sessionId)
+
+    if (entry && entry.seq === startSeq) {
+      state.pendingWrites.set(sessionId, { inFlight: false, seq: ++state.mutationSeq, unread: !read })
+    }
   } catch (error) {
     if (!isLive(scope)) {
       return
     }
 
-    state.pendingWrites.delete(sessionId)
-    paintUnread(sessionId, read)
+    const entry = state.pendingWrites.get(sessionId)
+
+    if (entry && entry.seq === startSeq) {
+      state.pendingWrites.delete(sessionId)
+      paintUnread(sessionId, read)
+    }
+
+    throw error
+  }
+}
+
+/** Mark every currently unread item in the Inbox as read in a single atomic
+ *  `inbox.read_all` RPC, falling back to per-item `inbox.read` on older backends
+ *  that answer `-32601`. Rolls back optimistically painted state on error. */
+export async function markAllInboxRead(): Promise<InboxReadAllResult> {
+  const { connectionId, profile, scope } = currentScope()
+
+  if (state.scope !== scope) {
+    return { unreadCount: $inboxUnreadCount.get(), updatedIds: [] }
+  }
+
+  const items = $inboxItems.get()
+  const unreadIds = items.filter(item => item.unread).map(item => item.session_id)
+
+  if (unreadIds.length === 0) {
+    return { unreadCount: $inboxUnreadCount.get(), updatedIds: [] }
+  }
+
+  const unreadSet = new Set(unreadIds)
+  const previousUnreadCount = $inboxUnreadCount.get()
+  const startSeq = ++state.mutationSeq
+
+  for (const id of unreadIds) {
+    state.pendingWrites.set(id, { inFlight: true, seq: startSeq, unread: false })
+  }
+
+  $inboxItems.set(items.map(item => (unreadSet.has(item.session_id) ? { ...item, unread: false } : item)))
+  $inboxUnreadCount.set(Math.max(0, previousUnreadCount - unreadIds.length))
+
+  try {
+    let response: InboxReadAllResponse
+
+    try {
+      response = await requestGatewayForAgent<InboxReadAllResponse>(connectionId, profile, 'inbox.read_all', {})
+    } catch (error) {
+      if (!isMissingRpcMethod(error)) {
+        throw error
+      }
+
+      // Older backend without `inbox.read_all`: preserve Mark all read via `inbox.read`.
+      await Promise.all(
+        unreadIds.map(sessionId =>
+          requestGatewayForAgent<InboxReadResponse>(connectionId, profile, 'inbox.read', {
+            read: true,
+            session_id: sessionId
+          })
+        )
+      )
+      response = { unread_count: Math.max(0, previousUnreadCount - unreadIds.length), updated_ids: unreadIds }
+    }
+
+    if (!isLive(scope)) {
+      return { unreadCount: 0, updatedIds: [] }
+    }
+
+    const doneSeq = ++state.mutationSeq
+
+    for (const id of unreadIds) {
+      const entry = state.pendingWrites.get(id)
+
+      if (entry && entry.seq === startSeq) {
+        state.pendingWrites.set(id, { inFlight: false, seq: doneSeq, unread: false })
+      }
+    }
+
+    if (typeof response.unread_count === 'number') {
+      $inboxUnreadCount.set(Math.max(0, response.unread_count))
+    }
+
+    return {
+      unreadCount: $inboxUnreadCount.get(),
+      updatedIds: response.updated_ids?.length ? response.updated_ids : unreadIds
+    }
+  } catch (error) {
+    if (!isLive(scope)) {
+      return { unreadCount: 0, updatedIds: [] }
+    }
+
+    const rollbackIds = new Set<string>()
+
+    for (const id of unreadIds) {
+      const entry = state.pendingWrites.get(id)
+
+      if (entry && entry.seq === startSeq) {
+        state.pendingWrites.delete(id)
+        rollbackIds.add(id)
+      }
+    }
+
+    if (rollbackIds.size > 0) {
+      $inboxItems.set($inboxItems.get().map(item => (rollbackIds.has(item.session_id) ? { ...item, unread: true } : item)))
+      $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() + rollbackIds.size))
+    }
+
+    throw error
+  }
+}
+
+/** Restore unread state for a batch of items (Undo for `markAllInboxRead`). */
+export async function markInboxItemsUnread(sessionIds: string[]): Promise<void> {
+  await Promise.all(sessionIds.map(sessionId => markInboxItemRead(sessionId, false)))
+}
+
+/** Clear/settle a single finished Inbox item (`inbox.settle`). Paints removal
+ *  optimistically, fences stale `inbox.list` polls, hides settle controls cleanly
+ *  on `-32601`, and rolls back on failure. */
+export async function settleInboxItem(sessionId: string): Promise<InboxSettleResult> {
+  const { connectionId, profile, scope } = currentScope()
+
+  if (state.scope !== scope) {
+    return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+  }
+
+  const items = $inboxItems.get()
+  const target = items.find(item => item.session_id === sessionId)
+
+  if (!target || target.running) {
+    return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+  }
+
+  const startSeq = ++state.mutationSeq
+  state.pendingWrites.delete(sessionId)
+  state.pendingUnsettled.delete(sessionId)
+  state.pendingSettled.set(sessionId, { inFlight: true, seq: startSeq })
+
+  $inboxItems.set(items.filter(item => item.session_id !== sessionId))
+
+  if (target.unread) {
+    $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() - 1))
+  }
+
+  const rollback = () => {
+    const entry = state.pendingSettled.get(sessionId)
+
+    if (!entry || entry.seq !== startSeq) {
+      return
+    }
+
+    state.pendingSettled.delete(sessionId)
+    $inboxItems.set(mergeItemsChronologically($inboxItems.get(), [target]))
+
+    if (target.unread) {
+      $inboxUnreadCount.set($inboxUnreadCount.get() + 1)
+    }
+  }
+
+  try {
+    const response = await requestGatewayForAgent<InboxSettleResponse>(connectionId, profile, 'inbox.settle', {
+      session_id: sessionId
+    })
+
+    if (!isLive(scope)) {
+      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+    }
+
+    const settledIds = response.settled_ids ?? [sessionId]
+    const previousUnreadIds = response.previous_unread_ids ?? (target.unread ? [sessionId] : [])
+
+    if (!settledIds.includes(sessionId)) {
+      // Backend skipped settling (e.g. continued chat mid-turn). Restore the row cleanly.
+      rollback()
+
+      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+    }
+
+    const entry = state.pendingSettled.get(sessionId)
+
+    if (entry && entry.seq === startSeq) {
+      state.pendingSettled.set(sessionId, { inFlight: false, seq: ++state.mutationSeq })
+    }
+
+    if (typeof response.unread_count === 'number') {
+      $inboxUnreadCount.set(Math.max(0, response.unread_count))
+    }
+
+    return { previousUnreadIds, settledIds, settledItems: [target], unsupported: false }
+  } catch (error) {
+    if (!isLive(scope)) {
+      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+    }
+
+    rollback()
+
+    if (isMissingRpcMethod(error)) {
+      $inboxSettleAvailable.set(false)
+
+      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: true }
+    }
+
+    throw error
+  }
+}
+
+/** Clear/settle all read, finished Inbox items in one atomic `inbox.settle({ mode: 'read' })`
+ *  RPC. Skips running items locally and reconciles any mid-turn continued chats the
+ *  backend declined to settle. */
+export async function clearReadInboxItems(): Promise<InboxSettleResult> {
+  const { connectionId, profile, scope } = currentScope()
+
+  if (state.scope !== scope) {
+    return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+  }
+
+  const items = $inboxItems.get()
+  const candidates = items.filter(item => !item.unread && !item.running)
+
+  if (candidates.length === 0) {
+    return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+  }
+
+  const candidateIds = new Set(candidates.map(item => item.session_id))
+  const startSeq = ++state.mutationSeq
+
+  for (const candidate of candidates) {
+    state.pendingWrites.delete(candidate.session_id)
+    state.pendingUnsettled.delete(candidate.session_id)
+    state.pendingSettled.set(candidate.session_id, { inFlight: true, seq: startSeq })
+  }
+
+  $inboxItems.set(items.filter(item => !candidateIds.has(item.session_id)))
+
+  const restoreItems = (toRestore: InboxItem[]) => {
+    const owned = toRestore.filter(item => state.pendingSettled.get(item.session_id)?.seq === startSeq)
+
+    for (const item of owned) {
+      state.pendingSettled.delete(item.session_id)
+    }
+
+    if (owned.length > 0) {
+      $inboxItems.set(mergeItemsChronologically($inboxItems.get(), owned))
+    }
+  }
+
+  try {
+    const response = await requestGatewayForAgent<InboxSettleResponse>(connectionId, profile, 'inbox.settle', {
+      mode: 'read'
+    })
+
+    if (!isLive(scope)) {
+      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+    }
+
+    const settledIds = response.settled_ids ?? []
+    const settledSet = new Set(settledIds)
+    const skipped = candidates.filter(candidate => !settledSet.has(candidate.session_id))
+    const settledItems = candidates.filter(candidate => settledSet.has(candidate.session_id))
+
+    if (skipped.length > 0) {
+      restoreItems(skipped)
+    }
+
+    const doneSeq = ++state.mutationSeq
+
+    for (const id of settledSet) {
+      const entry = state.pendingSettled.get(id)
+
+      if (!entry || entry.seq === startSeq) {
+        state.pendingSettled.set(id, { inFlight: false, seq: doneSeq })
+      }
+    }
+
+    // Ensure any additional read items settled server-side are also removed locally.
+    if (settledSet.size > 0) {
+      $inboxItems.set($inboxItems.get().filter(item => !settledSet.has(item.session_id)))
+    }
+
+    if (typeof response.unread_count === 'number') {
+      $inboxUnreadCount.set(Math.max(0, response.unread_count))
+    }
+
+    return {
+      previousUnreadIds: response.previous_unread_ids ?? [],
+      settledIds,
+      settledItems,
+      unsupported: false
+    }
+  } catch (error) {
+    if (!isLive(scope)) {
+      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+    }
+
+    restoreItems(candidates)
+
+    if (isMissingRpcMethod(error)) {
+      $inboxSettleAvailable.set(false)
+
+      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: true }
+    }
+
+    throw error
+  }
+}
+
+/** Undo clearing/settling one or more Inbox items (`inbox.unsettle`), restoring
+ *  their prior unread state when provided. */
+export async function unsettleInboxItems(
+  sessionIds: string[],
+  restoreUnreadIds: string[] = [],
+  optimisticItems: InboxItem[] = []
+): Promise<InboxUnsettleResult> {
+  const { connectionId, profile, scope } = currentScope()
+
+  if (state.scope !== scope || sessionIds.length === 0) {
+    return { unsettledIds: [], unsupported: false }
+  }
+
+  const restoreUnreadSet = new Set(restoreUnreadIds)
+  const startSeq = ++state.mutationSeq
+
+  for (const id of sessionIds) {
+    state.pendingSettled.delete(id)
+  }
+
+  const restoredSnapshots = optimisticItems.map(item => ({
+    ...item,
+    unread: restoreUnreadSet.has(item.session_id)
+  }))
+
+  const existingIds = new Set($inboxItems.get().map(item => item.session_id))
+  const newlyRestored = restoredSnapshots.filter(item => !existingIds.has(item.session_id))
+
+  if (newlyRestored.length > 0) {
+    for (const item of newlyRestored) {
+      state.pendingUnsettled.set(item.session_id, { inFlight: true, item, seq: startSeq })
+    }
+
+    $inboxItems.set(mergeItemsChronologically($inboxItems.get(), newlyRestored))
+    const addedUnread = newlyRestored.filter(item => item.unread).length
+
+    if (addedUnread > 0) {
+      $inboxUnreadCount.set($inboxUnreadCount.get() + addedUnread)
+    }
+  }
+
+  const rollback = () => {
+    const ownedIds = new Set(
+      newlyRestored.filter(item => state.pendingUnsettled.get(item.session_id)?.seq === startSeq).map(i => i.session_id)
+    )
+
+    if (ownedIds.size === 0) {
+      return
+    }
+
+    let removedUnread = 0
+
+    for (const id of ownedIds) {
+      const entry = state.pendingUnsettled.get(id)
+
+      if (entry?.item.unread) {
+        removedUnread += 1
+      }
+
+      state.pendingUnsettled.delete(id)
+    }
+
+    $inboxItems.set($inboxItems.get().filter(item => !ownedIds.has(item.session_id)))
+
+    if (removedUnread > 0) {
+      $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() - removedUnread))
+    }
+  }
+
+  try {
+    const params: { session_ids: string[]; restore_unread_ids?: string[] } = { session_ids: sessionIds }
+
+    if (restoreUnreadIds.length > 0) {
+      params.restore_unread_ids = restoreUnreadIds
+    }
+
+    const response = await requestGatewayForAgent<InboxUnsettleResponse>(connectionId, profile, 'inbox.unsettle', params)
+
+    if (!isLive(scope)) {
+      return { unsettledIds: [], unsupported: false }
+    }
+
+    const doneSeq = ++state.mutationSeq
+
+    for (const item of newlyRestored) {
+      const entry = state.pendingUnsettled.get(item.session_id)
+
+      if (entry && entry.seq === startSeq) {
+        state.pendingUnsettled.set(item.session_id, { ...entry, inFlight: false, seq: doneSeq })
+      }
+    }
+
+    if (typeof response.unread_count === 'number') {
+      $inboxUnreadCount.set(Math.max(0, response.unread_count))
+    }
+
+    if (newlyRestored.length === 0) {
+      void refreshInbox()
+    }
+
+    return { unsettledIds: response.unsettled_ids ?? sessionIds, unsupported: false }
+  } catch (error) {
+    if (!isLive(scope)) {
+      return { unsettledIds: [], unsupported: false }
+    }
+
+    rollback()
+
+    if (isMissingRpcMethod(error)) {
+      $inboxSettleAvailable.set(false)
+
+      return { unsettledIds: [], unsupported: true }
+    }
+
     throw error
   }
 }
@@ -331,7 +928,8 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
         return true
       }
       return change.sessionIds.some(id =>
-        state.pendingWrites.has(id) || state.settled?.has(id) ||
+        state.pendingWrites.has(id) || state.pendingSettled.has(id) || state.pendingUnsettled.has(id) ||
+        state.seenFinished?.has(id) ||
         $inboxItems.get().some(item => item.session_id === id) ||
         !$sessions.get().some(row => row.id === id && row.source && row.source !== 'cron' &&
           normalizeChangeProfile(row.profile) === profile &&
@@ -386,13 +984,14 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
 
 /** @internal Tests: forget scope, baseline and in-flight bookkeeping. */
 export function _resetInboxForTests(): void {
-  state = { scope: '', settled: null, pendingWrites: new Map() }
+  state = emptyScopeState()
   inFlight = null
   rerunRequested = false
   announces = true
   $inboxItems.set([])
   $inboxUnreadCount.set(0)
   $inboxAvailable.set(false)
+  $inboxSettleAvailable.set(true)
   $inboxLoaded.set(false)
   $inboxLoadError.set(false)
 }

@@ -25,11 +25,17 @@ import {
   $inboxItems,
   $inboxLoaded,
   $inboxLoadError,
+  $inboxSettleAvailable,
   $inboxUnreadCount,
   _resetInboxForTests,
+  clearReadInboxItems,
   type InboxItem,
+  markAllInboxRead,
   markInboxItemRead,
+  markInboxItemsUnread,
   refreshInbox,
+  settleInboxItem,
+  unsettleInboxItems,
   watchInbox
 } from './inbox'
 
@@ -253,5 +259,123 @@ describe('inbox store', () => {
     await refreshInbox()
     expect($inboxLoadError.get()).toBe(false)
     expect($inboxItems.get()).toHaveLength(1)
+  })
+
+  it('settles a single finished item optimistically, fences stale polls, and restores unread on Undo', async () => {
+    serveList([item('a', { delivered_at: 200, unread: true }), item('b', { delivered_at: 100, unread: false })])
+    await refreshInbox()
+
+    let resolveSettle!: (value: unknown) => void
+    requestGatewayForAgent.mockImplementationOnce(
+      () => new Promise(resolve => (resolveSettle = resolve))
+    )
+
+    const settlePromise = settleInboxItem('a')
+    expect($inboxItems.get().map(entry => entry.session_id)).toEqual(['b'])
+    expect($inboxUnreadCount.get()).toBe(0)
+
+    // Stale poll landing while inbox.settle is in flight must not repaint 'a'.
+    serveList([item('a', { delivered_at: 200, unread: true }), item('b', { delivered_at: 100, unread: false })])
+    await refreshInbox()
+    expect($inboxItems.get().map(entry => entry.session_id)).toEqual(['b'])
+    expect($inboxUnreadCount.get()).toBe(0)
+
+    resolveSettle({ previous_unread_ids: ['a'], settled_ids: ['a'], unread_count: 0 })
+    const result = await settlePromise
+    expect(result.settledIds).toEqual(['a'])
+    expect(result.previousUnreadIds).toEqual(['a'])
+    expect(result.unsupported).toBe(false)
+
+    // Undo restores 'a' as unread without triggering a spurious new-result notification.
+    requestGatewayForAgent.mockResolvedValueOnce({ unread_count: 1, unsettled_ids: ['a'] })
+    await unsettleInboxItems(result.settledIds, result.previousUnreadIds, result.settledItems)
+    expect($inboxItems.get().map(entry => entry.session_id)).toEqual(['a', 'b'])
+    expect($inboxItems.get()[0]?.unread).toBe(true)
+    expect($inboxUnreadCount.get()).toBe(1)
+    expect(notify).not.toHaveBeenCalled()
+
+    // Confirming list after unsettle also does not re-announce 'a'.
+    serveList([item('a', { delivered_at: 200, unread: true }), item('b', { delivered_at: 100, unread: false })])
+    await refreshInbox()
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it('rolls back single-row settle on error and ignores running items', async () => {
+    serveList([
+      item('running-1', { running: true, unread: false }),
+      item('done-1', { running: false, unread: true })
+    ])
+    await refreshInbox()
+
+    const runningResult = await settleInboxItem('running-1')
+    expect(runningResult.settledIds).toEqual([])
+    expect(requestGatewayForAgent).toHaveBeenCalledTimes(1)
+
+    requestGatewayForAgent.mockRejectedValueOnce(new Error('db locked'))
+    await expect(settleInboxItem('done-1')).rejects.toThrow('db locked')
+    expect($inboxItems.get().map(entry => entry.session_id)).toEqual(['running-1', 'done-1'])
+    expect($inboxUnreadCount.get()).toBe(1)
+  })
+
+  it('marks all read atomically (with -32601 fallback to inbox.read) and supports unread Undo', async () => {
+    serveList([item('a', { unread: true }), item('b', { unread: true }), item('c', { unread: false })])
+    await refreshInbox()
+
+    requestGatewayForAgent.mockResolvedValueOnce({ unread_count: 0, updated_ids: ['a', 'b'] })
+    const res = await markAllInboxRead()
+    expect(res.updatedIds).toEqual(['a', 'b'])
+    expect($inboxUnreadCount.get()).toBe(0)
+    expect($inboxItems.get().every(entry => !entry.unread)).toBe(true)
+
+    // Undo marks both unread via inbox.read(read: false).
+    requestGatewayForAgent.mockResolvedValue({ unread: true })
+    await markInboxItemsUnread(['a', 'b'])
+    expect($inboxUnreadCount.get()).toBe(2)
+
+    // Older backend answering -32601 on inbox.read_all falls back to inbox.read per unread item.
+    requestGatewayForAgent.mockRejectedValueOnce(Object.assign(new Error('Method not found'), { code: -32601 }))
+    requestGatewayForAgent.mockResolvedValue({ unread: false })
+    const fallbackRes = await markAllInboxRead()
+    expect(fallbackRes.updatedIds).toEqual(['a', 'b'])
+    expect($inboxUnreadCount.get()).toBe(0)
+  })
+
+  it('clears read finished items while preserving running and backend-skipped mid-turn chats', async () => {
+    serveList([
+      item('read-1', { delivered_at: 500, running: false, unread: false }),
+      item('read-midturn', { delivered_at: 400, running: false, unread: false }),
+      item('unread-1', { delivered_at: 300, running: false, unread: true }),
+      item('running-1', { delivered_at: 200, running: true, unread: false })
+    ])
+    await refreshInbox()
+
+    // Backend settles only read-1 and skips read-midturn because it is mid-turn.
+    requestGatewayForAgent.mockResolvedValueOnce({
+      previous_unread_ids: [],
+      settled_ids: ['read-1'],
+      unread_count: 1
+    })
+
+    const result = await clearReadInboxItems()
+    expect(result.settledIds).toEqual(['read-1'])
+    expect($inboxItems.get().map(entry => entry.session_id)).toEqual(['read-midturn', 'unread-1', 'running-1'])
+    expect($inboxUnreadCount.get()).toBe(1)
+  })
+
+  it('hides settle controls cleanly on -32601 without breaking inbox.list or inbox.read', async () => {
+    serveList([item('a', { unread: false }), item('b', { unread: true })])
+    await refreshInbox()
+    expect($inboxSettleAvailable.get()).toBe(true)
+
+    requestGatewayForAgent.mockRejectedValueOnce(Object.assign(new Error('Method not found'), { code: -32601 }))
+    const res = await settleInboxItem('a')
+    expect(res.unsupported).toBe(true)
+    expect($inboxSettleAvailable.get()).toBe(false)
+    expect($inboxItems.get().map(entry => entry.session_id)).toEqual(['a', 'b'])
+
+    // inbox.read still works cleanly.
+    requestGatewayForAgent.mockResolvedValueOnce({ session_id: 'b', unread: false })
+    await markInboxItemRead('b', true)
+    expect($inboxUnreadCount.get()).toBe(0)
   })
 })
