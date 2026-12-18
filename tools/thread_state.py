@@ -172,6 +172,43 @@ def tip(conn, session_id: str) -> str:
     return session_file_reads(conn).thread_tip(session_id)
 
 
+def session_meta(conn, session_id: str) -> dict | None:
+    """Read thread metadata (including ``settled`` and ``settle_after_run`` booleans) for a session row."""
+    try:
+        row = conn.execute(
+            "SELECT title, model, archived, settled, settle_after_run, last_activity_at "
+            "FROM sessions WHERE id=?",
+            (session_id,),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such column" not in str(exc).lower():
+            raise
+        row = conn.execute(
+            "SELECT title, model, archived, last_activity_at FROM sessions WHERE id=?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "title": row["title"],
+            "model": row["model"],
+            "archived": bool(row["archived"]),
+            "settled": False,
+            "settle_after_run": False,
+            "last_activity_at": row["last_activity_at"],
+        }
+    if row is None:
+        return None
+    return {
+        "title": row["title"],
+        "model": row["model"],
+        "archived": bool(row["archived"]),
+        "settled": bool(row["settled"]),
+        "settle_after_run": bool(row["settle_after_run"]),
+        "last_activity_at": row["last_activity_at"],
+    }
+
+
 def launches(conn, launcher_profile: str, launcher_ids, since: float = 0) -> list[dict]:
     """Thread launches one profile's store records for chats launched by these sessions."""
     ids = list(launcher_ids)
