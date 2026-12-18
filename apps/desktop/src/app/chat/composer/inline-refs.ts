@@ -24,6 +24,8 @@ export interface SessionDragPayload {
    *  backend that owns the chat. Absent on classic callers. */
   ownerRoute?: SessionOwnerRoute
   profile: string
+  /** True when the dragged row comes from a Settled shelf (eligible for drag-to-unsettle). */
+  settled?: boolean
   title: string
 }
 

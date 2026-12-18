@@ -37,9 +37,10 @@ import {
 } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
+import { settledCopy } from '@/i18n/settled'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { displayPath } from '@/lib/display-path'
-import { CornerDownRight, MoreHorizontal } from '@/lib/icons'
+import { Check, Clock, CornerDownLeft, CornerDownRight, MoreHorizontal } from '@/lib/icons'
 import { SESSION_ROW_AREAS } from '@/lib/session-row-slots'
 import { messagingSessionSource, sessionSourceLabel } from '@/lib/session-source'
 import { coarseElapsed } from '@/lib/time'
@@ -50,13 +51,14 @@ import { $activeGatewayProfile, defaultAgentDisplayName } from '@/store/profile'
 import { $projectOwnerBySessionId, $projects } from '@/store/projects'
 import { $activeSessionId, $freshDraftReady, $messages, knownSessionOwner, ownerLookupSessionRows, sessionPinId } from '@/store/session'
 import { $sessionColorById, $sessionColorOverrides, sessionColorFor } from '@/store/session-color'
-import { $sessionDotStateById, hasLiveTurn, type SessionDotState } from '@/store/session-dot-state'
+import { $sessionDotStateById, hasLiveTurn, type SessionDotState, showsRunningArc } from '@/store/session-dot-state'
 import { $focusedSessionIsTile, $focusedTreePaneId } from '@/store/session-focus'
 import { canOpenSessionOwner } from '@/store/session-owner-open'
 import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { $sessionTiles, runtimeSessionOwner } from '@/store/session-states'
 import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
 import { recordMessagingSourceTooltipShown } from '@/store/sidebar-messaging'
+import { cancelSettleWhenDone, settleSession, unsettleSession } from '@/store/sidebar-settled'
 import { useTranscriptHoverPrefetch } from '@/store/transcript-hover-prefetch'
 
 import { PIN_DROP_SELECTOR, startSessionDrag, UNPIN_DROP_SELECTOR } from '../session-drag'
@@ -252,6 +254,7 @@ interface SimplifiedSessionListProps {
   onResumeSession: (id: string, row?: SessionInfo) => void
   onDeleteSession: (id: string, session?: SessionInfo) => void
   onArchiveSession: (id: string, session?: SessionInfo) => void
+  onSettleSession?: (row: SessionInfo, options?: { cascadeChildren?: boolean }) => void
   onBranchSession: (id: string, profile?: string, session?: SessionInfo) => void
   onUpdate: (row: SessionInfo, field: 'pinned' | 'unread', value: boolean) => void
   /** Makes the rows draggable: called with every row of the list in its new order. */
@@ -706,6 +709,107 @@ function StoredRowTitleContent({
   return popoverEligible ? titleSpan : <OverflowTip label={title}>{titleSpan}</OverflowTip>
 }
 
+function createStoredRowSettleHandler(
+  row: SessionInfo,
+  isSettled: boolean,
+  isSettleArmed: boolean,
+  onSettleSession?: (row: SessionInfo) => void
+): (() => void) | undefined {
+  if (row.archived || row.provisional) {
+    return undefined
+  }
+
+  return () => {
+    if (onSettleSession) {
+      onSettleSession(row)
+
+      return
+    }
+
+    if (isSettled) {
+      void unsettleSession(row)
+    } else if (isSettleArmed) {
+      void cancelSettleWhenDone(row)
+    } else {
+      void settleSession(row, { advanceIfOpen: true })
+    }
+  }
+}
+
+function StoredRowSettledMarks({ isSettleArmed, isSettled }: { isSettleArmed: boolean; isSettled: boolean }) {
+  const { t } = useI18n()
+  const sc = settledCopy(t)
+
+  return (
+    <>
+      {isSettled && (
+        <span aria-label={sc.settled} className="portal-session-settled-mark" data-slot="settled-indicator">
+          <Check aria-hidden />
+        </span>
+      )}
+      {isSettleArmed && (
+        <span aria-label={sc.settleWhenDone} className="portal-session-settled-mark" data-settle-armed="true">
+          <Clock aria-hidden />
+        </span>
+      )}
+    </>
+  )
+}
+
+function StoredRowSettleAction({
+  handleSettle,
+  isSettleArmed,
+  isSettled,
+  runningTurn,
+  title
+}: {
+  handleSettle?: () => void
+  isSettleArmed: boolean
+  isSettled: boolean
+  runningTurn: boolean
+  title: string
+}) {
+  const { t } = useI18n()
+
+  if (!handleSettle) {
+    return null
+  }
+
+  const sc = settledCopy(t)
+  const settleLabel = isSettled
+    ? sc.unsettle
+    : isSettleArmed
+      ? sc.cancelSettleWhenDone
+      : runningTurn
+        ? sc.settleWhenDone
+        : sc.settle
+
+  return (
+    <Tip label={settleLabel}>
+      <Button
+        aria-label={`${settleLabel}: ${title}`}
+        className="portal-row-settle-action"
+        data-session-settle-action=""
+        onClick={event => {
+          event.stopPropagation()
+          handleSettle()
+        }}
+        onPointerDown={event => event.stopPropagation()}
+        size="icon-xs"
+        variant="ghost"
+      >
+        {isSettled ? (
+          <CornerDownLeft aria-hidden />
+        ) : runningTurn || isSettleArmed ? (
+          <Clock aria-hidden />
+        ) : (
+          <Check aria-hidden />
+        )}
+      </Button>
+    </Tip>
+  )
+}
+
 function StoredSessionRow({
   row,
   selected,
@@ -728,6 +832,9 @@ function StoredSessionRow({
   const popoverOpenHere = useStoreSelector($subagentPopoverTarget, target => target?.sessionId === row.id)
   const { onTransitionStart, revealing, titleRef, titleStyle } = useTitleRevealMask()
   const liveTurn = hasLiveTurn(dotState)
+  const runningTurn = showsRunningArc(dotState)
+  const isSettled = Boolean(row.settled)
+  const isSettleArmed = Boolean(row.settle_after_run && !isSettled)
   const popoverEligible = isSubagentPopoverEligible(dotState, activeSubagents)
   const popoverId = subagentPopoverIdFor(row.id)
   const stateLabel =
@@ -761,6 +868,8 @@ function StoredSessionRow({
   const carryable = !ambiguous && Boolean(row.id)
   const menu = useRowMenuPlacement()
 
+  const handleSettle = createStoredRowSettleHandler(row, isSettled, isSettleArmed, props.onSettleSession)
+
   const actions = {
     archived: Boolean(row.archived),
     onArchive: () => props.onArchiveSession(row.id, row),
@@ -772,11 +881,15 @@ function StoredSessionRow({
           recordIaAction(PIN_METRIC[surface], 'menu')
           props.onUpdate(row, 'pinned', !pinned)
         },
+    onSettle: handleSettle,
     onToggleUnread: () => props.onUpdate(row, 'unread', row.unread !== true),
     ownerRoute: sessionOwnerRouteFromRow(row),
     pinned,
     profile: row.profile,
+    running: runningTurn,
     sessionId: row.id,
+    settleAfterRun: isSettleArmed,
+    settled: isSettled,
     title,
     unread: row.unread === true
   }
@@ -836,6 +949,7 @@ function StoredSessionRow({
                 id: row.id,
                 ownerRoute: sessionOwnerRouteFromRow(row),
                 profile: row.profile || 'default',
+                ...(isSettled ? { settled: true } : {}),
                 title
               },
               event,
@@ -911,6 +1025,7 @@ function StoredSessionRow({
       <span className="contents" data-slot="session-row-trailing">
         <SessionRowSlot area={SESSION_ROW_AREAS.trailing} sessionId={sessionPinId(row)} />
       </span>
+      <StoredRowSettledMarks isSettleArmed={isSettleArmed} isSettled={isSettled} />
       <SessionRowTrailingMeta
         activeSubagents={activeSubagents}
         agentLabel={props.agentLabel}
@@ -937,6 +1052,15 @@ function StoredSessionRow({
       style={sortable?.style}
     >
       {button}
+      {!ambiguous && (
+        <StoredRowSettleAction
+          handleSettle={handleSettle}
+          isSettleArmed={isSettleArmed}
+          isSettled={isSettled}
+          runningTurn={runningTurn}
+          title={title}
+        />
+      )}
       {!ambiguous && (
         <Tooltip>
           <SessionActionsMenu {...actions} {...menu.placement} onOpenChange={menu.onOpenChange}>

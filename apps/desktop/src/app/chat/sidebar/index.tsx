@@ -57,6 +57,7 @@ import {
   $sidebarSessionOrderManual,
   $sidebarShowAllSessions,
   $sidebarShowArchived,
+  $sidebarShowSettled,
   $sidebarStatusFilter,
   $sidebarWorkspaceOrderIds,
   $sidebarWorkspaceParentOrderIds,
@@ -135,7 +136,6 @@ import { $removedSessionIds } from '@/store/session-removal'
 import { $workingSessionIds } from '@/store/session-states'
 import { ackAllSessionsRead } from '@/store/session-unread'
 import { markSessionUnread, sessionUnread } from '@/store/session-unread-remote'
-import { $archivedSessions, loadArchivedSessions } from '@/store/sidebar-archive'
 import { SIDEBAR_NAV_PREFS_AREA } from '@/store/sidebar-nav'
 import { $sidebarSessionRankIds } from '@/store/sidebar-sort'
 
@@ -186,6 +186,7 @@ import {
 } from './section-states'
 import { buildSessionByAnyId, resolvePinnedSessions } from './session-index'
 import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section'
+import { ClassicSidebarFooter, useClassicArchiveAndSettledPool } from './sidebar-settled-shelf'
 import { CONTEXT_SPLIT_KIT, SplitSubmenu } from './split-submenu'
 import { useEnteredProjectSessions } from './use-entered-project-sessions'
 import { useServerSessionSearch } from './use-server-session-search'
@@ -388,8 +389,8 @@ export function ChatSidebar({
   const pullRequests = useStore($pullRequestsByBranch)
   const filtersActive = useStore($sidebarFiltersActive)
   const showArchived = useStore($sidebarShowArchived)
+  const showSettled = useStore($sidebarShowSettled)
   const cardRows = useStore($sidebarCardRows)
-  const archivedSessions = useStore($archivedSessions)
   const dotStates = useStore($sessionDotStateById)
   // The active sort key as an id order. The flat list applies it within its
   // dividers; groups apply it to their own lanes.
@@ -520,11 +521,11 @@ export function ChatSidebar({
   // rows, no project tree, no date or status dividers.
   const { filterRows, hideMessaging, isHiddenRow, visibleMessagingSessions } = useClassicMessagingFilter(messagingSessions, displayScope)
 
-  const scopedSessions = useMemo(() => {
-    const pool = showArchived ? archivedSessions : sessions
-
-    return filterRows(filterSessionsByProfileScope(pool, displayScope))
-  }, [sessions, archivedSessions, showArchived, displayScope, filterRows])
+  const visiblePool = useClassicArchiveAndSettledPool(sessions, showArchived, showSettled)
+  const scopedSessions = useMemo(
+    () => filterRows(filterSessionsByProfileScope(visiblePool, displayScope)),
+    [visiblePool, displayScope, filterRows]
+  )
 
   // One predicate for the status/project filters, so the flat list and the
   // project lanes narrow by the same rule. A project lane holds rows the loaded
@@ -1346,14 +1347,6 @@ export function ChatSidebar({
     }
   }, [onLoadMoreSessions, recentsLoadMorePending])
 
-  // Archived rows are excluded from the sessions query, so the view has to
-  // fetch its own set.
-  useEffect(() => {
-    if (showArchived) {
-      void loadArchivedSessions()
-    }
-  }, [showArchived])
-
   // Ranking by size is a question about the whole list ("what did I burn money
   // on"), so it drops the calendar dividers and ranks globally — "Today" above
   // the priciest session you have ever had would be a lie. Time- and
@@ -1727,26 +1720,16 @@ export function ChatSidebar({
                   )
                 }
                 footer={
-                  // Hidden only when workspace-grouped — those groups page
-                  // themselves. Profile groups don't: this one footer fetches the
-                  // next page, which grows every profile at once.
-                  !agentsGrouped && !showSessionSkeletons && hasMoreSessions ? (
-                    <SidebarLoadMoreRow
-                      loading={sessionsLoading || recentsLoadMorePending}
-                      onClick={() => void onLoadMoreRecents()}
-                      // Recents are post-filtered to non-project sessions, so a
-                      // backend page size (50) is not a truthful "rows you'll
-                      // see" count. Use the generic label instead of a fake N.
-                      step={0}
-                    />
-                  ) : null
+                  <ClassicSidebarFooter
+                    {...{ activeConnectionId, activeSidebarSessionId, agentsGrouped, cardRows, displayScope, enteredProject, hasMoreSessions, inProject, onArchiveSession, onBranchSession, onDeleteSession, onLoadMoreRecents, onResumeSession, recentsLoadMorePending, sessionsLoading, showArchived, showSessionSkeletons, showSettled, toggleUnread, trimmedQuery }}
+                  />
                 }
                 forceEmptyState={showSessionSkeletons}
-                // Archived is a plain list, and so is a magnitude-ranked one.
+                // Archived and Settled are plain lists, and so is a magnitude-ranked one.
                 // Otherwise project lanes stay chronological whatever the flat
                 // list does — only the flat list can swap its dividers for
                 // WORKING / DONE.
-                grouping={showArchived || rankedGlobally ? 'none' : grouping === 'status' ? 'status' : 'date'}
+                grouping={showArchived || showSettled || rankedGlobally ? 'none' : grouping === 'status' ? 'status' : 'date'}
                 groups={displayAgentGroups}
                 headerAction={
                   // One cluster, not a fragment: the header is justify-between,

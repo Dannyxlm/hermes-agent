@@ -73,6 +73,9 @@ export interface SidebarProjectTree {
   profile?: string
   repos: SidebarWorkspaceTree[]
   sessionCount: number
+  /** Piggybacked count of settled (non-archived) conversations in this project (0 extra fetches). */
+  settledCount?: number
+  settled_count?: number
   // Tokens and spend over the same sessions `sessionCount` counts, summed by
   // the backend — the tree only carries a preview of the rows themselves.
   totalTokens?: number

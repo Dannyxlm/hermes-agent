@@ -6,6 +6,7 @@ import { agentSidebarKey, type AgentSidebarOwner } from '@/store/agent-sidebar-p
 import { sessionMatchesStoredId } from '@/store/session'
 import {
   captureSessionTombstoneGenerations,
+  isOptimisticallySettled,
   sessionRemovalIntersected,
   type SessionTombstoneGenerationSnapshot,
   tombstoneRowIds
@@ -704,7 +705,7 @@ export function seedMergedLiveRows(params: {
   const pageTail = clipToPagedWindow && backendEntry?.sessions ? pagedTailBoundary(backendEntry.sessions) : null
 
   for (const row of loadedProjectSessions) {
-    if (removedIds.has(row.id) || archivedIds.has(row.id) || row.archived) {
+    if (removedIds.has(row.id) || archivedIds.has(row.id) || row.archived || row.settled || isOptimisticallySettled(row)) {
       continue
     }
 

@@ -37,6 +37,13 @@ import { portalProjectSessionsEntry } from '@/store/portal-projects-local'
 import { syncPortalAgentProjects } from '@/store/portal-projects-sync'
 import { $projectTree, $startWorkSessionRequest } from '@/store/projects'
 import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
+import {
+  $projectSettledCounts,
+  $projectSettledSlices,
+  _resetSidebarSettledForTests,
+  projectSettledKey,
+  recordProjectSettledCount
+} from '@/store/sidebar-settled'
 import { deferred } from '@/test/deferred'
 import { stubMenuDomApis } from '@/test/jsdom'
 import { makeSessionInfo } from '@/test/session-info'
@@ -286,7 +293,7 @@ describe('PortalAgentProjects (HADESK-230)', () => {
         'ham',
         'default',
         'projects.project_sessions',
-        { profile: 'default', project_id: 'p_mercury' },
+        { profile: 'default', project_id: 'p_mercury', settled: 'exclude' },
         15_000
       )
     })
@@ -415,7 +422,7 @@ describe('PortalAgentProjects (HADESK-230)', () => {
         'ham',
         'default',
         'projects.project_sessions',
-        { profile: 'default', project_id: 'p_cutover' },
+        { profile: 'default', project_id: 'p_cutover', settled: 'exclude' },
         15_000
       )
     })
@@ -451,7 +458,7 @@ describe('PortalAgentProjects (HADESK-230)', () => {
         'ham',
         'default',
         'projects.project_sessions',
-        { profile: 'default', project_id: 'p_cutover' },
+        { profile: 'default', project_id: 'p_cutover', settled: 'exclude' },
         15_000
       )
     })
@@ -1106,5 +1113,69 @@ describe('PortalAgentProjects worktree branch tags (HADESK-531)', () => {
     fireEvent.click(screen.getByText('fix-dark-mode', { selector: '.portal-session-branch' }))
 
     expect(onResume).toHaveBeenCalledWith('feature-chat', expect.objectContaining({ id: 'feature-chat' }))
+  })
+})
+
+describe('PortalAgentProjects per-project Settled shelf and Settle all read (U8)', () => {
+  beforeEach(() => {
+    _resetSidebarSettledForTests()
+  })
+
+  it('renders collapsed Settled (N) disclosure with 0 fetches until expanded, then lazily pages settled rows', async () => {
+    const project = { created_at: 100, id: 'p_settled', name: 'Settled Proj' }
+    mergeBackendPortalProjects(remoteOwner, [project])
+    setPortalProjectSessionsLoaded(remoteOwner, 'p_settled', [], [], 0)
+    $portalProjectExpanded.set({ p_settled: true })
+    recordProjectSettledCount(remoteOwner, 'p_settled', 3)
+    requestGatewayForAgent.mockClear()
+
+    requestGatewayForAgent.mockResolvedValueOnce({
+      has_more: true,
+      next_cursor: '900:set-1',
+      project: {
+        hasMore: true,
+        id: 'p_settled',
+        label: 'Settled Proj',
+        nextCursor: '900:set-1',
+        path: null,
+        previewSessions: [
+          makeSessionInfo({ id: 'set-1', profile: 'default', settled: true, settled_at: 900, title: 'Finished release' })
+        ],
+        repos: [],
+        sessionCount: 0,
+        settledCount: 3
+      }
+    })
+
+    renderProjectList({})
+
+    const toggle = screen.getByRole('button', { name: 'Settled (3)' })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(toggle.getAttribute('data-session-settle-drop')).toBe('project:p_settled')
+    // Zero extra network calls while collapsed.
+    expect(requestGatewayForAgent).not.toHaveBeenCalled()
+
+    fireEvent.click(toggle)
+
+    await waitFor(() => {
+      expect(requestGatewayForAgent).toHaveBeenCalledWith(
+        'ham',
+        'default',
+        'projects.project_sessions',
+        expect.objectContaining({
+          limit: 25,
+          profile: 'default',
+          project_id: 'p_settled',
+          settled: 'only'
+        }),
+        expect.any(Number)
+      )
+    })
+
+    expect(await screen.findByText('Finished release')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Show more' })).toBeTruthy()
+    const key = projectSettledKey('ham', 'default', 'p_settled')
+    expect($projectSettledCounts.get()[key]).toBe(3)
+    expect($projectSettledSlices.get()[key]?.sessions.map(r => r.id)).toEqual(['set-1'])
   })
 })

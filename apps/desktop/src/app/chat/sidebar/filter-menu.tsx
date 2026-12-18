@@ -19,6 +19,7 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { useI18n } from '@/i18n'
+import { settledCopy } from '@/i18n/settled'
 import { desktopGit } from '@/lib/desktop-git'
 import { cn } from '@/lib/utils'
 import { $showsAdvancedChrome } from '@/store/interface-mode'
@@ -34,6 +35,7 @@ import {
   $sidebarRowMeta,
   $sidebarShowAllSessions,
   $sidebarShowArchived,
+  $sidebarShowSettled,
   $sidebarStatusFilter,
   $sidebarViewCustomized,
   $sidebarWorkspaceNodeOpen,
@@ -43,6 +45,7 @@ import {
   setSidebarOrdering,
   setSidebarShowAllSessions,
   setSidebarShowArchived,
+  setSidebarShowSettled,
   setWorkspaceNodesOpen,
   SIDEBAR_GROUPING_ORDER,
   type SidebarGrouping,
@@ -166,6 +169,7 @@ function HideMessagingFilterOption({
 export function SidebarFilterMenu({ className }: { className?: string }) {
   const { t } = useI18n()
   const f = t.sidebar.filter
+  const sc = settledCopy(t)
 
   const GROUPING_OPTIONS: Record<SidebarGrouping, Omit<Option<SidebarGrouping>, 'id'>> = {
     date: { icon: 'clock', label: f.updated },
@@ -224,6 +228,7 @@ export function SidebarFilterMenu({ className }: { className?: string }) {
   const narrowsByProfile = showAllProfiles && profileNames.length > 1
   const prFilter = useStore($sidebarPrFilter)
   const showArchived = useStore($sidebarShowArchived)
+  const showSettled = useStore($sidebarShowSettled)
   const filtersActive = useStore($sidebarFiltersActive)
   const viewCustomized = useStore($sidebarViewCustomized)
   const { hasActiveFilter, hideMessaging, isCustomized, messagingEligible } = useSidebarHideMessagingState(
@@ -484,8 +489,26 @@ export function SidebarFilterMenu({ className }: { className?: string }) {
           )}
 
           <OptionCheckbox
+            checked={showSettled}
+            onCheck={() => {
+              const next = !showSettled
+              if (next) {
+                setSidebarShowArchived(false)
+              }
+              setSidebarShowSettled(next)
+            }}
+            option={{ icon: 'check', id: 'settled', label: sc.showSettled }}
+          />
+
+          <OptionCheckbox
             checked={showArchived}
-            onCheck={() => setSidebarShowArchived(!showArchived)}
+            onCheck={() => {
+              const next = !showArchived
+              if (next) {
+                setSidebarShowSettled(false)
+              }
+              setSidebarShowArchived(next)
+            }}
             option={{ id: 'archived', label: f.archived }}
           />
 

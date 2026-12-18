@@ -7,7 +7,14 @@ import {
   normalizeChangeProfile
 } from './change-notice-keys'
 
-export type DeltaWriteTarget = 'archived' | 'cron' | 'messaging' | 'portalProjects' | 'projectTree' | 'recents'
+export type DeltaWriteTarget =
+  | 'archived'
+  | 'cron'
+  | 'messaging'
+  | 'portalProjects'
+  | 'projectTree'
+  | 'recents'
+  | 'settled'
 
 export interface DeltaRefreshCommit {
   connectionId?: null | string
@@ -101,7 +108,8 @@ const refreshWatermarksByTarget: Record<DeltaWriteTarget, TargetRefreshWatermark
   messaging: createTargetWatermarks(),
   portalProjects: createTargetWatermarks(),
   projectTree: createTargetWatermarks(),
-  recents: createTargetWatermarks()
+  recents: createTargetWatermarks(),
+  settled: createTargetWatermarks()
 }
 
 function ownerProjectWatermarkKey(ownerKey: string, projectId: string): string {

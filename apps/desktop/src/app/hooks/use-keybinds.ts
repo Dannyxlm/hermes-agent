@@ -116,6 +116,7 @@ import {
   switcherJustClosed
 } from '@/store/session-switcher'
 import { $portalShell } from '@/store/shell-variant'
+import { undoLastSettle } from '@/store/sidebar-settled'
 import { requestSimplifiedNewSession } from '@/store/simplified-new-session'
 import { toggleStatusbarVisible } from '@/store/statusbar-prefs'
 import { requestThreadPageScroll } from '@/store/thread-scroll'
@@ -186,6 +187,8 @@ export interface KeybindRuntimeDeps {
   toggleSelectedPin: () => void
   /** Archive the active session. */
   archiveSelectedSession: () => void
+  /** Settle (or arm settle-when-done for) the active session. */
+  settleSelectedSession?: () => void
 }
 
 /** A handler returns `false` to decline the chord (see `passthrough`); any other
@@ -449,6 +452,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     'session.focusSearch': requestSessionSearchFocus,
     'session.togglePin': deps.toggleSelectedPin,
     'session.archive': deps.archiveSelectedSession,
+    'session.settle': () => deps.settleSelectedSession?.(),
     'conversation.scrollPageUp': () => requestThreadPageScroll(-1, $focusedStoredSessionId.get()),
     'conversation.scrollPageDown': () => requestThreadPageScroll(1, $focusedStoredSessionId.get()),
     // openWorktreeDialog resolves the target. There is no test for a repo
@@ -714,12 +718,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
 
       // Unbound printable → type-to-focus. Bound chords (shift+n, …) win above.
       if (!actionIds) {
-        const typeChar = typeToFocusChar(event)
-
-        if (typeChar && composerFocusKeysAllowed(event, 'type')) {
-          event.preventDefault()
-          requestComposerFocus('active', { typeChar })
-        }
+        handleUnboundKey(event, combo)
 
         return
       }
@@ -840,4 +839,25 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
       window.removeEventListener('keydown', handleComposerFocusChord)
     }
   }, [])
+}
+
+function handleUnboundKey(event: KeyboardEvent, combo: string): void {
+  if (
+    combo === 'mod+z' &&
+    !isEditableTarget(event.target) &&
+    !isFocusWithin('[data-interactive-terminal], [role="dialog"], [role="alertdialog"], [role="menu"]') &&
+    undoLastSettle()
+  ) {
+    event.preventDefault()
+    markKeybindHandled(event)
+
+    return
+  }
+
+  const typeChar = typeToFocusChar(event)
+
+  if (typeChar && composerFocusKeysAllowed(event, 'type')) {
+    event.preventDefault()
+    requestComposerFocus('active', { typeChar })
+  }
 }

@@ -27,6 +27,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '
 import { Input } from '@/components/ui/input'
 import { renameSession } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { settledCopy } from '@/i18n/settled'
 import { triggerHaptic } from '@/lib/haptics'
 import { ArchiveOff } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
@@ -210,6 +211,18 @@ interface SessionActions {
   /** The row is already archived (the sidebar's Archived view): the shared
    *  archive verb becomes Unarchive and restores the session (#98813). */
   archived?: boolean
+  /** Durable settled flag (`sessions.settled`). */
+  settled?: boolean
+  /** True while queued "Settle when done" is armed on this running chat. */
+  settleAfterRun?: boolean
+  /** True while this chat has an active running turn. */
+  running?: boolean
+  /** Settle / Settle when done / Cancel settle when done / Unsettle verb. */
+  onSettle?: () => void
+  /** Cascade settle including idle `thread:*` worker children. */
+  onSettleWithWorkers?: () => void
+  /** Count of idle `thread:*` children eligible for cascade settle. */
+  idleWorkerCount?: number
   profile?: string
   ownerRoute?: SessionOwnerRoute
   onPin?: () => void
@@ -525,16 +538,76 @@ function openInNewTabMenuItem({
   }
 }
 
+function buildSettleDangerItems(options: {
+  archived: boolean
+  idleWorkerCount: number
+  onSettle?: () => void
+  onSettleWithWorkers?: () => void
+  running: boolean
+  settleAfterRun: boolean
+  settled: boolean
+  t: ReturnType<typeof useI18n>['t']
+}): ActionItemSpec[] {
+  if (options.archived) {
+    return []
+  }
+
+  const sc = settledCopy(options.t)
+  const items: ActionItemSpec[] = []
+
+  if (options.onSettle) {
+    const label = options.settled
+      ? sc.unsettle
+      : options.settleAfterRun
+        ? sc.cancelSettleWhenDone
+        : options.running
+          ? sc.settleWhenDone
+          : sc.settle
+    const icon = options.settled ? 'history' : options.running || options.settleAfterRun ? 'clock' : 'check'
+    const onSettle = options.onSettle
+
+    items.push({
+      icon,
+      label,
+      onSelect: () => {
+        triggerHaptic('selection')
+        onSettle()
+      }
+    })
+  }
+
+  if (!options.settled && options.onSettleWithWorkers && options.idleWorkerCount > 0) {
+    const onSettleWithWorkers = options.onSettleWithWorkers
+
+    items.push({
+      icon: 'check-all',
+      label: sc.settleWithWorkers(options.idleWorkerCount),
+      onSelect: () => {
+        triggerHaptic('selection')
+        onSettleWithWorkers()
+      }
+    })
+  }
+
+  return items
+}
+
 function useSessionActions({
   sessionId,
   title,
   pinned = false,
   unread = false,
   archived = false,
+  settled = false,
+  settleAfterRun = false,
+  running = false,
   profile,
   ownerRoute,
   onPin,
   onToggleUnread,
+  onSettle,
+  onSettleWithWorkers,
+  idleWorkerCount = 0,
   onBranch,
   onArchive,
   onDelete,
@@ -799,6 +872,16 @@ function useSessionActions({
 
   // DANGER — put it away / destroy it (delete stays last, destructive-red).
   const dangerItems: ActionItemSpec[] = [
+    ...buildSettleDangerItems({
+      archived,
+      idleWorkerCount,
+      onSettle,
+      onSettleWithWorkers,
+      running,
+      settleAfterRun,
+      settled,
+      t
+    }),
     spec({
       disabled: !onArchive,
       // Already archived (the Archived view): the same verb restores the row

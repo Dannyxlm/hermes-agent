@@ -202,3 +202,65 @@ export function isSessionRemovalPending(sessionId: null | string | undefined): b
 
   return $removedSessionIds.get().has(id) || $sessionMutationsInFlight.get().has(id)
 }
+
+// Optimistic settle fences: ids currently settling or just settled locally, kept
+// STRICTLY SEPARATE from `$removedSessionIds` so a settled chat remains 100%
+// readable/resumable (clicking it in the Settled shelf or Search must never hit
+// `isSessionRemovalPending`), while active list merges (`mergeSessionPage`,
+// Portal project caches, delta patches) still evict it without flickering back.
+export const $optimisticSettledIds = atom<Set<string>>(new Set())
+
+export function markOptimisticSettled(ids: Array<null | string | undefined>): void {
+  const current = $optimisticSettledIds.get()
+  const next = new Set(current)
+
+  for (const id of ids) {
+    const trimmed = id?.trim()
+
+    if (trimmed) {
+      next.add(trimmed)
+    }
+  }
+
+  if (next.size !== current.size) {
+    $optimisticSettledIds.set(next)
+  }
+}
+
+export function clearOptimisticSettled(ids: Array<null | string | undefined>): void {
+  const current = $optimisticSettledIds.get()
+
+  if (!current.size) {
+    return
+  }
+
+  const next = new Set(current)
+
+  for (const id of ids) {
+    const trimmed = id?.trim()
+
+    if (trimmed) {
+      next.delete(trimmed)
+    }
+  }
+
+  if (next.size !== current.size) {
+    $optimisticSettledIds.set(next)
+  }
+}
+
+export function isOptimisticallySettled(session: {
+  _lineage_ids?: null | string[]
+  _lineage_root_id?: null | string
+  id: string
+}): boolean {
+  const fenced = $optimisticSettledIds.get()
+
+  return fenced.size > 0 && tombstoneRowIds(session).some(id => fenced.has(id))
+}
+
+export function isSettledOrFenced(
+  session: Parameters<typeof isOptimisticallySettled>[0] & { settled?: boolean }
+): boolean {
+  return Boolean(session.settled) || isOptimisticallySettled(session)
+}

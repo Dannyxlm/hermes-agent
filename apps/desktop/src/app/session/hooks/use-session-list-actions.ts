@@ -26,7 +26,7 @@ import {
   SIDEBAR_SESSIONS_PAGE_SIZE
 } from '@/store/layout'
 import { captureMembershipWriteEpoch, keepLandedPortalMemberships } from '@/store/portal-projects-sync'
-import { messagingTotalsKey, normalizeProfileKey, sidebarProfileForScope } from '@/store/profile'
+import { $activeGatewayProfile, messagingTotalsKey, normalizeProfileKey, sidebarProfileForScope } from '@/store/profile'
 import {
   $messagingSessions,
   $selectedStoredSessionId,
@@ -57,6 +57,7 @@ import { messagingWindowEdge, reconcileMessagingRefresh } from '@/store/session-
 import { captureSessionTombstoneGenerations } from '@/store/session-removal'
 import { $sessionTiles, $workingSessionIds, getRecentlySettledSessionIds } from '@/store/session-states'
 import { recordSessionWindows } from '@/store/session-windows'
+import { recordSettledCountsFromList } from '@/store/sidebar-settled'
 import {
   ensureSidebarSnapshotForScope,
   finishSidebarSnapshotRefresh,
@@ -706,6 +707,12 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
         // refresh for the scope (#67600), so only an ownership loss drops it.
         if (owns() && gatewayActivationEpoch() === activationEpoch) {
           recordPinCounts(result)
+          recordSettledCountsFromList({
+            connectionId: fetchConn,
+            profile: sessionProfile === 'all' ? $activeGatewayProfile.get() : sessionProfile,
+            settledCount: result.recents?.settled_count ?? result.settled_count,
+            settledCountsByProfile: result.recents?.settled_counts_by_profile ?? result.settled_counts_by_profile
+          })
           const recents = result.recents
           const recentsErrors = recents.errors ?? result.errors
           const primaryRecentsErrors = ownerScopedProfileErrors(recentsErrors, fetchConn)

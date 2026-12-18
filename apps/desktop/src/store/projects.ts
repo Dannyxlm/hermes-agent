@@ -50,10 +50,12 @@ import {
   $removedSessionIds,
   $sessionMutationsInFlight,
   captureSessionTombstoneGenerations,
+  isOptimisticallySettled,
   sessionRemovalIntersected,
   type SessionTombstoneGenerationSnapshot,
   tombstoneRowIds
 } from '@/store/session-removal'
+import { recordProjectNodeSettledCount, recordProjectSettledCount } from '@/store/settled-counts'
 import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
 import { recordFeatureUse } from './desktop-metrics'
@@ -72,6 +74,7 @@ import {
   viewingAllProfiles,
   writableProjectProfile
 } from './project-gateway'
+import { buildProjectSessionsQueryParams, requestWithSettledCompatibility } from './project-settled-compat'
 
 export { projectProfile }
 
@@ -484,12 +487,24 @@ function applyProjectTreePayload(
   // The tree refreshes on every sessions.changed and window focus, and most of
   // those answers are unchanged. Keep unchanged nodes by reference so the
   // entered project doesn't refetch and rebuild on a no-op (#77591).
-  $projectTree.set(
-    replaceEqualDeep(
-      $projectTree.get(),
-      (res.projects ?? []).map(project => tagProjectSessionConnection(project, owner))
-    )
-  )
+  const projects = (res.projects ?? []).map(project => {
+    const tagged = tagProjectSessionConnection(project, owner)
+    const settledCount = tagged.settledCount ?? tagged.settled_count
+
+    if (tagged.id && typeof settledCount === 'number' && Number.isFinite(settledCount)) {
+      recordProjectSettledCount(
+        {
+          connectionId: tagged.connectionId ?? owner.connectionId,
+          profile: tagged.profile ?? (scopeProfile && scopeProfile !== 'all' ? scopeProfile : $activeGatewayProfile.get() || 'default')
+        },
+        tagged.id,
+        settledCount
+      )
+    }
+
+    return tagged
+  })
+  $projectTree.set(replaceEqualDeep($projectTree.get(), projects))
 
   if (refreshStartedAt !== undefined) {
     recordDeltaRefreshCommit({
@@ -537,16 +552,23 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
       ? projectParams(
           {
             per_project_limit: PROJECT_SESSIONS_PAGE_SIZE,
+            settled: 'exclude',
             ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
           },
           profile
         )
-      : projectParams({ preview_limit: projectTreePreviewLimit() }, profile)
+      : projectParams({ preview_limit: projectTreePreviewLimit(), settled: 'exclude' }, profile)
     let res: ProjectTreePayload
     let fetchStartedAt = nextDeltaFenceTick()
+    const sendTree = () =>
+      requestWithSettledCompatibility(
+        requestParams,
+        payload => gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', payload),
+        { gateway }
+      )
 
     try {
-      res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
+      res = await sendTree()
     } catch (error) {
       // A remote source switch can leave the first read RPC on a newly-opened
       // socket without a response even though the gateway remains healthy.
@@ -557,7 +579,7 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
       }
 
       fetchStartedAt = nextDeltaFenceTick()
-      res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
+      res = await sendTree()
     }
 
     if (generation !== projectTreeRefreshGeneration || !source.current() || !stillOnProjectsContext(context)) {
@@ -609,7 +631,7 @@ async function refreshProjectTreeAcrossProfiles(): Promise<void> {
     const fetchStartedAt = nextDeltaFenceTick()
     const res = await hermesApi<ProjectTreePayload>({
       ...(owner.connectionId ? { connectionId: owner.connectionId } : {}),
-      path: `/api/profiles/projects/tree?preview_limit=${projectTreePreviewLimit()}`,
+      path: `/api/profiles/projects/tree?preview_limit=${projectTreePreviewLimit()}&settled=exclude`,
       timeoutMs: PROJECT_TREE_REQUEST_TIMEOUT_MS
     })
 
@@ -659,8 +681,12 @@ function dropRemovedProjectSessions(
 
   const tombstones = $removedSessionIds.get()
 
-  return excludeProjectSessions(project, session =>
-    tombstoneRowIds(session).some(id => tombstones.has(id) || sessionRemovalIntersected(removalSnapshot, id))
+  return excludeProjectSessions(
+    project,
+    session =>
+      Boolean(session.settled) ||
+      isOptimisticallySettled(session) ||
+      tombstoneRowIds(session).some(id => tombstones.has(id) || sessionRemovalIntersected(removalSnapshot, id))
   )
 }
 
@@ -692,27 +718,33 @@ export async function fetchProjectSessions(
     context = await activeProjectsContext()
     const paged = await gatewaySupportsProjectSessionsPaging(context.gateway)
     const pinnedIds = paged && !cursor ? scopedPinnedIdsForConnection(context.connectionId) : []
-    const rpcParams = paged
-      ? projectParams(
-          {
-            limit: limit ?? PROJECT_SESSIONS_PAGE_SIZE,
-            project_id: projectId,
-            ...(cursor ? { cursor } : {}),
-            ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
-          },
-          context.profile
-        )
-      : projectParams({ project_id: projectId }, context.profile)
+    const rpcParams = projectParams(
+      buildProjectSessionsQueryParams(projectId, {
+        cursor,
+        limit: limit ?? PROJECT_SESSIONS_PAGE_SIZE,
+        paged,
+        pinnedIds
+      }),
+      context.profile
+    )
 
-    const res = await gatewayRequestOn<{ project: SidebarProjectTree | null }>(
-      context.gateway,
-      'projects.project_sessions',
-      rpcParams
+    const activeGatewayHandle = context.gateway
+    const res = await requestWithSettledCompatibility(
+      rpcParams,
+      payload =>
+        gatewayRequestOn<{ project: SidebarProjectTree | null }>(
+          activeGatewayHandle,
+          'projects.project_sessions',
+          payload
+        ),
+      { gateway: activeGatewayHandle }
     )
 
     if ((generation !== null && generation !== projectSessionsRefreshGeneration) || !stillOnProjectsContext(context)) {
       return null
     }
+
+    recordProjectNodeSettledCount({ connectionId: context.connectionId, profile: context.profile }, res.project)
 
     return dropRemovedProjectSessions(
       res.project ? tagProjectSessionConnection(res.project, context) : null,

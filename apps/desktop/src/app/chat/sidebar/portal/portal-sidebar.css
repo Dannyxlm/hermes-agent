@@ -1046,6 +1046,41 @@ button.portal-section-title:hover {
 /* Trailing actions take the meta label's place on hover, keyboard focus or an open menu. The box is a
    pointer's 28px square on the row's end inset; the row keeps its height (30px at the tightest, the
    compact density), and the touch target below still replaces it wholesale. */
+.portal-sidebar .portal-row-settle-action {
+  position: absolute;
+  inset-inline-end: 2.25rem;
+  top: 50%;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--portal-radius-control);
+  color: var(--ui-text-tertiary);
+  opacity: 0;
+  transform: translateY(-50%);
+}
+
+.portal-row-settle-action svg {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+.portal-sidebar .portal-row-settle-action:hover {
+  background: var(--portal-sidebar-press);
+  color: var(--ui-text-primary);
+}
+
+.portal-session-settled-mark {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  color: var(--ui-text-quaternary);
+}
+
+.portal-session-settled-mark svg {
+  width: 0.75rem;
+  height: 0.75rem;
+}
+
 .portal-sidebar .portal-row-action {
   position: absolute;
   inset-inline-end: 0.375rem;
@@ -1072,12 +1107,12 @@ button.portal-section-title:hover {
 .portal-session-item:is(:hover, :has(:focus-visible), [data-state='open'], :has(.portal-row-action[data-state='open'])):not(
     :has(.portal-session-source-badge:is(:hover, :focus-visible, [data-state='open']))
   )
-  > .portal-row-action {
+  > :is(.portal-row-action, .portal-row-settle-action) {
   opacity: 1;
 }
 
 .portal-session-item:has(.portal-session-source-badge:is(:hover, :focus-visible, [data-state='open']))
-  > .portal-row-action {
+  > :is(.portal-row-action, .portal-row-settle-action) {
   opacity: 0;
   pointer-events: none;
 }
@@ -1913,6 +1948,68 @@ button.portal-section-title:hover {
 .portal-session-more:focus-visible {
   outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
   outline-offset: var(--portal-focus-ring-offset);
+}
+
+/* Collapsed-by-default Settled (N) disclosure shelf (per-project and flat unfiled chats)
+   + drag-to-settle drop ring. */
+.portal-settled-shelf {
+  display: flex;
+  flex-direction: column;
+  margin-top: 0.125rem;
+}
+
+.portal-settled-disclosure {
+  display: flex;
+  flex: none;
+  min-width: 0;
+  min-height: var(--portal-sidebar-chat-row);
+  width: 100%;
+  align-items: center;
+  gap: 0.375rem;
+  padding-inline: var(--portal-sidebar-chat-title) var(--portal-sidebar-chat-end);
+  border: 0;
+  border-radius: var(--portal-sidebar-row-radius);
+  background: transparent;
+  color: var(--portal-sidebar-meta);
+  font-size: var(--portal-type-meta-size);
+  text-align: start;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.portal-settled-disclosure:hover {
+  background: var(--portal-sidebar-hover);
+  color: var(--ui-text-primary);
+}
+
+.portal-settled-disclosure:focus-visible,
+.portal-settled-disclosure[data-session-drop-hover='true'] {
+  background: var(--portal-sidebar-hover);
+  color: var(--ui-text-primary);
+  outline: var(--portal-focus-ring-width) solid var(--portal-focus-ring-color);
+  outline-offset: var(--portal-focus-ring-inset);
+}
+
+.portal-settled-disclosure-chevron,
+.portal-settled-disclosure-check {
+  width: 0.75rem;
+  height: 0.75rem;
+  flex: none;
+  color: var(--portal-sidebar-meta);
+}
+
+.portal-settled-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.portal-settled-empty {
+  padding-block: 0.25rem;
+  padding-inline: var(--portal-sidebar-chat-title) var(--portal-sidebar-chat-end);
+  color: var(--portal-sidebar-meta);
+  font-size: var(--portal-type-meta-size);
 }
 .portal-agent-sessions .portal-session-meta {
   margin-inline-start: 1rem;

@@ -16,19 +16,21 @@ export function effectivePortalOrdering(ordering: SidebarOrdering): SidebarOrder
 export function hasPortalSessionFilter(
   statusFilter: readonly SessionStatusBucket[],
   showArchived: boolean,
-  hideMessaging = false
+  hideMessaging = false,
+  showSettled = false
 ): boolean {
-  return statusFilter.length > 0 || showArchived || hideMessaging
+  return statusFilter.length > 0 || showArchived || showSettled || hideMessaging
 }
 
 export function isPortalFilterViewCustomized(
   statusFilter: readonly SessionStatusBucket[],
   showArchived: boolean,
   ordering: SidebarOrdering,
-  hideMessaging = false
+  hideMessaging = false,
+  showSettled = false
 ): boolean {
   return (
-    hasPortalSessionFilter(statusFilter, showArchived, hideMessaging) ||
+    hasPortalSessionFilter(statusFilter, showArchived, hideMessaging, showSettled) ||
     effectivePortalOrdering(ordering) !== 'updated'
   )
 }

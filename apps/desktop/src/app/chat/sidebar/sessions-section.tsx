@@ -662,7 +662,7 @@ const DROP_TARGET_RING =
   'rounded-[6px] data-[session-drop-hover=true]:outline-2 data-[session-drop-hover=true]:-outline-offset-2 data-[session-drop-hover=true]:outline-sidebar-ring'
 
 const sessionDropTargetProps = (pinned: boolean) =>
-  pinned ? { 'data-session-pin-drop': '' } : { 'data-session-unpin-drop': '' }
+  pinned ? { 'data-session-pin-drop': '' } : { 'data-session-unpin-drop': '', 'data-session-unsettle-drop': 'active' }
 
 interface SortableSessionRowProps {
   session: SessionInfo

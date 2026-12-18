@@ -23,6 +23,7 @@ import { patchPortalProjectSessionRow, removePortalProjectSessionRow } from '@/s
 import { captureMembershipWriteEpoch, keepLandedPortalMemberships } from '@/store/portal-projects-sync'
 import { ALL_PROFILES } from '@/store/profile'
 import { patchProjectTreeSessionRow, removeProjectTreeSessionRow } from '@/store/project-tree-delta'
+import { $projectTree } from '@/store/projects'
 import {
   $cronSessions,
   $messagingSessions,
@@ -35,11 +36,13 @@ import {
 import {
   $removedSessionIds,
   captureSessionTombstoneGenerations,
+  isOptimisticallySettled,
   tombstoneLifecycleChanged,
   tombstoneRowIds
 } from '@/store/session-removal'
 import { $sessionListSpansProfiles } from '@/store/shell-policy'
 import { $archivedSessions } from '@/store/sidebar-archive'
+import { reconcileSettledRowFromDelta, removeSessionFromSettledSlices } from '@/store/sidebar-settled'
 
 // Sources excluded from flat Recents; `acp` remains eligible in backend project
 // trees (`tui_gateway/methods_projects.py:_PROJECT_TREE_EXCLUDED_SOURCES`), while
@@ -94,6 +97,7 @@ interface AllowedDeltaTargets {
   messaging: boolean
   projectTree: boolean
   recents: boolean
+  settled: boolean
 }
 
 const ALL_DELTA_TARGETS: AllowedDeltaTargets = {
@@ -102,7 +106,8 @@ const ALL_DELTA_TARGETS: AllowedDeltaTargets = {
   isPortalProjectCurrent: () => true,
   messaging: true,
   projectTree: true,
-  recents: true
+  recents: true,
+  settled: true
 }
 
 function allowedTargetsFor(
@@ -117,7 +122,8 @@ function allowedTargetsFor(
       isDeltaTargetCurrent('portalProjects', owner, stamp.startedAt, { projectId, sessionId }),
     messaging: isDeltaTargetCurrent('messaging', owner, stamp.startedAt, { sessionId }),
     projectTree: isDeltaTargetCurrent('projectTree', owner, stamp.startedAt, { sessionId }),
-    recents: isDeltaTargetCurrent('recents', owner, stamp.startedAt, { sessionId })
+    recents: isDeltaTargetCurrent('recents', owner, stamp.startedAt, { sessionId }),
+    settled: isDeltaTargetCurrent('settled', owner, stamp.startedAt, { sessionId })
   }
 }
 
@@ -172,8 +178,9 @@ function removeSessionEverywhere(
   owner: { connectionId: null | string; profile: string },
   sessionId: string,
   includeArchived = false,
-  allow: AllowedDeltaTargets = ALL_DELTA_TARGETS
-): { needsProjectTreeRefresh: boolean; removedArchived: boolean } {
+  allow: AllowedDeltaTargets = ALL_DELTA_TARGETS,
+  includeSettled = includeArchived
+): { needsProjectTreeRefresh: boolean; removedArchived: boolean; removedSettled: boolean } {
   if (allow.recents) {
     removeFromSlice(setSessions, owner, sessionId)
   }
@@ -191,8 +198,9 @@ function removeSessionEverywhere(
   removePortalProjectSessionRow(owner, sessionId, allow.isPortalProjectCurrent)
 
   const removedArchived = includeArchived && allow.archived ? removeFromArchivedSlice(owner, sessionId) : false
+  const removedSettled = includeSettled && allow.settled ? removeSessionFromSettledSlices(owner, sessionId) : false
 
-  return { needsProjectTreeRefresh, removedArchived }
+  return { needsProjectTreeRefresh, removedArchived, removedSettled }
 }
 
 function recencyOf(row: SessionInfo): number {
@@ -208,7 +216,12 @@ function samePatchedSlice(prev: SessionInfo[], next: SessionInfo[]): boolean {
     const a = prev[idx]
     const b = next[idx]
 
-    if (Boolean(a.unread) !== Boolean(b.unread) || Boolean(a.is_active) !== Boolean(b.is_active)) {
+    if (
+      Boolean(a.unread) !== Boolean(b.unread) ||
+      Boolean(a.is_active) !== Boolean(b.is_active) ||
+      Boolean(a.settled) !== Boolean(b.settled) ||
+      Boolean(a.settle_after_run) !== Boolean(b.settle_after_run)
+    ) {
       return false
     }
   }
@@ -333,6 +346,9 @@ function normalizePatchedRow(
     ...fetched,
     ...(stampedConnectionId ? { connection_id: stampedConnectionId } : {}),
     archived: Boolean(fetched.archived),
+    settled: Boolean(fetched.settled),
+    settled_at: fetched.settled_at ?? null,
+    settle_after_run: Boolean(fetched.settle_after_run),
     is_active: isActive,
     is_default_profile: profile === 'default',
     last_active: fallbackLastActive,
@@ -358,6 +374,7 @@ export interface SessionDeltaPatchResult {
   needsProjectTreeRefresh: boolean
   stalePortalProjects: StalePortalProjectTarget[]
   touchedArchived: boolean
+  touchedSettled: boolean
 }
 
 function rowIsTombstoned(row: SessionInfo): boolean {
@@ -381,7 +398,28 @@ function fetchScopeFor(
 }
 
 function shouldRemoveFromSidebar(row: SessionInfo, hidden: boolean): boolean {
-  return Boolean(row.archived || hidden || row.is_internal_child || (row.message_count ?? 0) < 1 || rowIsTombstoned(row))
+  return Boolean(
+    row.archived ||
+      row.settled ||
+      isOptimisticallySettled(row) ||
+      hidden ||
+      row.is_internal_child ||
+      (row.message_count ?? 0) < 1 ||
+      rowIsTombstoned(row)
+  )
+}
+
+function reconcileSettledForDelta(
+  owner: { connectionId: null | string; profile: string },
+  row: SessionInfo,
+  existing: SessionInfo | undefined,
+  allowSettled: boolean
+): boolean {
+  if (!allowSettled) {
+    return false
+  }
+
+  return reconcileSettledRowFromDelta(owner, row, existing)
 }
 
 function reconcileArchivedForDelta(
@@ -523,11 +561,25 @@ function routePatchedSessionRow(
   activeConnectionId: null | string
 ): SessionDeltaPatchResult {
   const touchedArchived = reconcileArchivedForDelta(owner, row, allow.archived)
+  const touchedSettled = reconcileSettledForDelta(owner, row, existing, allow.settled)
 
   if (shouldRemoveFromSidebar(row, hidden)) {
-    const { needsProjectTreeRefresh } = removeSessionEverywhere(owner, row.id, !row.archived, allow)
+    const { needsProjectTreeRefresh } = removeSessionEverywhere(
+      owner,
+      row.id,
+      !row.archived,
+      allow,
+      !row.settled
+    )
 
-    return { fallbackToFullRefresh: false, needsProjectTreeRefresh, stalePortalProjects: [], touchedArchived }
+    return {
+      fallbackToFullRefresh: false,
+      needsProjectTreeRefresh:
+        needsProjectTreeRefresh || Boolean(row.settled && !existing?.settled && $projectTree.get().length > 0),
+      stalePortalProjects: [],
+      touchedArchived,
+      touchedSettled
+    }
   }
 
   const source = normalizeSessionSource(row.source ?? '')
@@ -539,7 +591,8 @@ function routePatchedSessionRow(
       fallbackToFullRefresh: false,
       needsProjectTreeRefresh: projectSync.needsProjectTreeRefresh,
       stalePortalProjects: projectSync.stalePortalProjects,
-      touchedArchived
+      touchedArchived,
+      touchedSettled
     }
   }
 
@@ -564,7 +617,8 @@ function routePatchedSessionRow(
       fallbackToFullRefresh: destinationAllowed,
       needsProjectTreeRefresh: evictionNeedsTree || projectSync.needsProjectTreeRefresh,
       stalePortalProjects: projectSync.stalePortalProjects,
-      touchedArchived
+      touchedArchived,
+      touchedSettled
     }
   }
 
@@ -574,7 +628,8 @@ function routePatchedSessionRow(
     fallbackToFullRefresh: false,
     needsProjectTreeRefresh: evictionNeedsTree || upsertSync.needsProjectTreeRefresh,
     stalePortalProjects: upsertSync.stalePortalProjects,
-    touchedArchived
+    touchedArchived,
+    touchedSettled
   }
 }
 
@@ -590,6 +645,7 @@ function emptyDeltaPatchResult(
     needsProjectTreeRefresh: false,
     stalePortalProjects: [],
     touchedArchived: false,
+    touchedSettled: false,
     ...overrides
   }
 }
@@ -635,9 +691,19 @@ async function applySingleSessionDelta(
       const allow = allowedTargetsFor(owner, stamp, sessionId)
 
       if (legacyRead && isNotFoundError(err)) {
-        const { needsProjectTreeRefresh, removedArchived } = removeSessionEverywhere(owner, sessionId, true, allow)
+        const { needsProjectTreeRefresh, removedArchived, removedSettled } = removeSessionEverywhere(
+          owner,
+          sessionId,
+          true,
+          allow,
+          true
+        )
 
-        return emptyDeltaPatchResult({ needsProjectTreeRefresh, touchedArchived: removedArchived })
+        return emptyDeltaPatchResult({
+          needsProjectTreeRefresh,
+          touchedArchived: removedArchived,
+          touchedSettled: removedSettled
+        })
       }
 
       return emptyDeltaPatchResult({ fallbackToFullRefresh: anyListTargetAllowed(allow) })
@@ -712,6 +778,7 @@ export async function applySessionsChangeDelta(
   const batchBootGeneration = $gatewayBootGeneration.get()
   let fallbackToFullRefresh = false
   let touchedArchived = false
+  let touchedSettled = false
   let needsProjectTreeRefresh = false
   const stalePortalByKey = new Map<string, StalePortalProjectTarget>()
 
@@ -726,6 +793,7 @@ export async function applySessionsChangeDelta(
       advanceDeltaWriteFence(owner, deletedId)
       const removed = removeSessionEverywhere(owner, deletedId, true)
       touchedArchived ||= removed.removedArchived
+      touchedSettled ||= removed.removedSettled
       needsProjectTreeRefresh ||= removed.needsProjectTreeRefresh
     }
 
@@ -742,6 +810,7 @@ export async function applySessionsChangeDelta(
       for (const single of results) {
         fallbackToFullRefresh ||= single.fallbackToFullRefresh
         touchedArchived ||= single.touchedArchived
+        touchedSettled ||= single.touchedSettled
         needsProjectTreeRefresh ||= single.needsProjectTreeRefresh
 
         for (const target of single.stalePortalProjects) {
@@ -759,7 +828,8 @@ export async function applySessionsChangeDelta(
     fallbackToFullRefresh,
     needsProjectTreeRefresh,
     stalePortalProjects: [...stalePortalByKey.values()],
-    touchedArchived
+    touchedArchived,
+    touchedSettled
   }
 }
 

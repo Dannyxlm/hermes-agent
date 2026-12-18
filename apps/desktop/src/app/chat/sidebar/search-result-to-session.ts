@@ -20,6 +20,8 @@ export function searchResultToSession(result: SessionSearchResult): SessionInfo 
 
   return {
     archived: result.archived ?? false,
+    settled: result.settled ?? false,
+    settled_at: result.settled_at ?? null,
     cwd: null,
     ended_at: null,
     id: result.session_id,

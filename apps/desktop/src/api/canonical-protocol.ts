@@ -29,6 +29,20 @@ export const canonicalProfile = (profile: unknown): string =>
 export const canonicalSessionKey = (sessionId: unknown, profile?: unknown): string =>
   JSON.stringify([canonicalProfile(profile), sessionId])
 
+const SETTLE_MUTATION_BOOL_KEYS = ['settled', 'when_done', 'settle_after_run', 'cascade_children', 'pinned', 'unread'] as const
+
+function settleMutationPayload(params: Record<string, unknown>): Record<string, unknown> {
+  const payload: Record<string, unknown> = {}
+
+  for (const key of SETTLE_MUTATION_BOOL_KEYS) {
+    if (typeof params[key] === 'boolean') {
+      payload[key] = params[key]
+    }
+  }
+
+  return payload
+}
+
 const admissionObservers = new Set<(admissionId: string, status: string) => void>()
 
 /** Every `prompt.submit` this Desktop's canonical clients send (composer, edit and regenerate,
@@ -248,10 +262,10 @@ function policyEdit(method: string, params: Record<string, unknown>): { session:
 const POLICY_EDIT_METHODS = new Set(['slash.exec', 'config.set', 'session.workspace.move', 'session.cwd.set'])
 const BRANCH_METHODS = new Set(['session.branch', 'session.branch_stored', 'session.branch_whole'])
 // Value-setting mutations: re-applying one is harmless, so a later acknowledged edit retires it.
-const VALUE_OPERATIONS = new Set(['rename', 'archive', 'model', 'reasoning', 'workspace'])
+const VALUE_OPERATIONS = new Set(['rename', 'archive', 'sidebar', 'model', 'reasoning', 'workspace'])
 // `session.model`: a whole canonical model selection (model / provider / reasoning) plus the owner's
 // token, as the owner asked it (a deferred pick's confirmation): the same request the TUI resends.
-const MUTATION_METHODS = new Set(['session.title', 'session.archive', 'session.compress', 'session.rewind', 'session.model', ...BRANCH_METHODS])
+const MUTATION_METHODS = new Set(['session.title', 'session.archive', 'session.settle', 'session.compress', 'session.rewind', 'session.model', ...BRANCH_METHODS])
 
 export class CanonicalDesktopProtocol {
   private creates = new Map<string, string>()
@@ -284,8 +298,13 @@ export class CanonicalDesktopProtocol {
     // alone, so keeping the refused request would resend it for every later /undo instead of deriving.
     if (typeof reason === 'string' && params.operation === 'rewind') { this.forgetMutation(params) }
 
-    // A typed busy refusal of a rewind or a move wrote nothing either; the retry is a new request at the new revision.
-    if (reason !== 'revision_conflict' && reason !== 'stale_generation' && !(reason === 'session_busy' && ['rewind', 'workspace'].includes(params.operation as string))) { return }
+    // A typed busy/ask refusal of a rewind, move, or sidebar settle wrote nothing either; the retry is a new request at the new revision.
+    if (
+      reason !== 'revision_conflict' &&
+      reason !== 'stale_generation' &&
+      !(reason === 'session_busy' && ['rewind', 'sidebar', 'workspace'].includes(params.operation as string)) &&
+      !(reason === 'pending_human_input' && params.operation === 'sidebar')
+    ) { return }
 
     // A confirmed fence refusal did not mutate. Ambiguous transport failures keep
     // the original revision/id so a retry cannot overwrite another user's edit.
@@ -455,6 +474,10 @@ export class CanonicalDesktopProtocol {
     const field = ({ 'session.title': 'title', 'session.archive': 'archived' } as Record<string, string>)[method]
 
     if (field) { return this.retainedMutation(params.session_id, params.profile, field === 'title' ? 'rename' : 'archive', { [field]: params[field] }, false) }
+
+    if (method === 'session.settle') {
+      return this.retainedMutation(params.session_id, params.profile, 'sidebar', settleMutationPayload(params), false)
+    }
 
     // Branch and compress fence the execution generation like the slash directives.
     const fenced = ({

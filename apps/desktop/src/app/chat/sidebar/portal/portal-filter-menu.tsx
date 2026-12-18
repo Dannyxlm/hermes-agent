@@ -17,14 +17,17 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
+import { settledCopy } from '@/i18n/settled'
 import { cn } from '@/lib/utils'
 import { type DesktopActionVia } from '@/store/desktop-metrics'
 import {
   $sidebarOrdering,
   $sidebarShowArchived,
+  $sidebarShowSettled,
   $sidebarStatusFilter,
   setSidebarOrdering,
   setSidebarShowArchived,
+  setSidebarShowSettled,
   type SidebarOrdering,
   toggleSidebarStatusFilter
 } from '@/store/layout'
@@ -59,6 +62,7 @@ function OptionGlyph({ option }: { option: FilterOption }) {
 export function resetPortalSidebarFilters(via?: DesktopActionVia): void {
   $sidebarStatusFilter.set([])
   setSidebarShowArchived(false)
+  setSidebarShowSettled(false)
   applySidebarHideMessagingChange(false, via)
 
   if (effectivePortalOrdering($sidebarOrdering.get()) !== 'updated') {
@@ -71,9 +75,10 @@ export function usePortalFilterCustomized(): boolean {
   const ordering = effectivePortalOrdering(useStore($sidebarOrdering))
   const statusFilter = useStore($sidebarStatusFilter)
   const showArchived = useStore($sidebarShowArchived)
+  const showSettled = useStore($sidebarShowSettled)
   const hideMessaging = useStore($sidebarEffectiveHideMessaging)
 
-  return isPortalFilterViewCustomized(statusFilter, showArchived, ordering, hideMessaging)
+  return isPortalFilterViewCustomized(statusFilter, showArchived, ordering, hideMessaging, showSettled)
 }
 
 /** Redesign sidebar filter & sort menu (HADESK-247): reuses the shared sidebar sort/status/archived
@@ -81,9 +86,11 @@ export function usePortalFilterCustomized(): boolean {
 export function PortalFilterMenu() {
   const { t } = useI18n()
   const f = t.sidebar.filter
+  const sc = settledCopy(t)
   const ordering = effectivePortalOrdering(useStore($sidebarOrdering))
   const statusFilter = useStore($sidebarStatusFilter)
   const showArchived = useStore($sidebarShowArchived)
+  const showSettled = useStore($sidebarShowSettled)
   const messagingEligible = useStore($sidebarMessagingEligible)
   const hideMessaging = useStore($sidebarEffectiveHideMessaging)
   const hasCost = useStore($sessionsHaveCost)
@@ -161,10 +168,28 @@ export function PortalFilterMenu() {
 
         <DropdownMenuGroup>
           <DropdownMenuCheckboxItem
+            checked={showSettled}
+            onSelect={event => {
+              keepOpen(event)
+              const next = !showSettled
+              if (next) {
+                setSidebarShowArchived(false)
+              }
+              setSidebarShowSettled(next)
+            }}
+          >
+            <Codicon aria-hidden className="text-muted-foreground" name="check" size="0.8125rem" />
+            {sc.showSettled}
+          </DropdownMenuCheckboxItem>
+          <DropdownMenuCheckboxItem
             checked={showArchived}
             onSelect={event => {
               keepOpen(event)
-              setSidebarShowArchived(!showArchived)
+              const next = !showArchived
+              if (next) {
+                setSidebarShowSettled(false)
+              }
+              setSidebarShowArchived(next)
             }}
           >
             <Codicon aria-hidden className="text-muted-foreground" name="archive" size="0.8125rem" />
@@ -204,13 +229,15 @@ export function PortalFilterMenu() {
 export function PortalActiveFilterBar() {
   const { t } = useI18n()
   const f = t.sidebar.filter
+  const sc = settledCopy(t)
   const ordering = effectivePortalOrdering(useStore($sidebarOrdering))
   const statusFilter = useStore($sidebarStatusFilter)
   const showArchived = useStore($sidebarShowArchived)
+  const showSettled = useStore($sidebarShowSettled)
   const messagingEligible = useStore($sidebarMessagingEligible)
   const hideMessaging = useStore($sidebarEffectiveHideMessaging)
 
-  if (!isPortalFilterViewCustomized(statusFilter, showArchived, ordering, hideMessaging)) {
+  if (!isPortalFilterViewCustomized(statusFilter, showArchived, ordering, hideMessaging, showSettled)) {
     return null
   }
 
@@ -232,6 +259,10 @@ export function PortalActiveFilterBar() {
   }
 
   const parts: string[] = []
+
+  if (showSettled) {
+    parts.push(sc.settled)
+  }
 
   if (showArchived) {
     parts.push(f.archived)

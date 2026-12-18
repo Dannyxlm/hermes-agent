@@ -31,10 +31,12 @@ import { ruSharedMetrics } from './ru_shared_metrics'
 import { ruThemePicker } from './ru_theme_picker'
 import { ruUpdateChannel } from './ru_update_channel'
 import { ruUpdateWait } from './ru_update_wait'
+import { settledTranslations } from './settled'
 import { simplifiedAgentsCopy } from './simplified-agents'
 
 export const ruOverrides = {
   family: familyTranslations.ru,
+  settled: settledTranslations.ru,
   githubPrLink: {
     stateMerged: 'Слит',
     stateOpen: 'Открыт',
@@ -310,6 +312,7 @@ export const ruOverrides = {
       'session.focusSearch': 'Поиск по сеансам',
       'session.togglePin': 'Закрепить / открепить текущий сеанс',
       'session.archive': 'В архив текущий сеанс',
+      'session.settle': 'Завершить текущий чат',
       'conversation.scrollPageUp': 'Прокрутить диалог на страницу вверх',
       'conversation.scrollPageDown': 'Прокрутить диалог на страницу вниз',
       'workspace.newWorktree': 'Новый worktree',

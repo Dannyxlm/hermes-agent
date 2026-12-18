@@ -93,14 +93,17 @@ import {
   visiblePortalCarriedRows
 } from '@/store/portal-projects-carried'
 import { $activeGatewayProfile } from '@/store/profile'
+import { requestWithSettledCompatibility } from '@/store/project-settled-compat'
 import { PROJECT_SESSIONS_PAGE_SIZE, refreshProjects, refreshProjectTree } from '@/store/projects'
 import { $sessions, sessionMatchesStoredId } from '@/store/session'
 import {
   $removedSessionIds,
   captureSessionTombstoneGenerations,
+  isOptimisticallySettled,
   sessionRemovalIntersected,
   tombstoneRowIds
 } from '@/store/session-removal'
+import { recordProjectSettledCount } from '@/store/settled-counts'
 
 interface InFlightPortalJob {
   epoch: PortalSyncEpoch
@@ -741,6 +744,14 @@ async function agentSupportsProjectSessionsPaging(connectionId: null | string, p
   return gateway.projectSessionsPaging === true
 }
 
+function portalSettledCompatScope(owner: AgentSidebarOwner, syncEpoch: PortalSyncEpoch) {
+  return {
+    epochToken: `${syncEpoch.connectionEpoch}:${syncEpoch.ownerEpoch}`,
+    gateway: gatewayRouteState?.(owner.connectionId, owner.profile)?.gateway ?? null,
+    ownerKey: agentSidebarKey(owner)
+  }
+}
+
 function dropTombstonedPortalRows(
   rows: SessionInfo[],
   removalSnapshot: ReturnType<typeof captureSessionTombstoneGenerations>
@@ -748,7 +759,10 @@ function dropTombstonedPortalRows(
   const tombstones = $removedSessionIds.get()
 
   return rows.filter(
-    row => !tombstoneRowIds(row).some(id => tombstones.has(id) || sessionRemovalIntersected(removalSnapshot, id))
+    row =>
+      !row.settled &&
+      !isOptimisticallySettled(row) &&
+      !tombstoneRowIds(row).some(id => tombstones.has(id) || sessionRemovalIntersected(removalSnapshot, id))
   )
 }
 
@@ -789,17 +803,23 @@ export function fetchPortalProjectSessions(
           limit: PROJECT_SESSIONS_PAGE_SIZE,
           profile: owner.profile,
           project_id: projectId,
+          settled: 'exclude',
           ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
         }
-      : { profile: owner.profile, project_id: projectId }
+      : { profile: owner.profile, project_id: projectId, settled: 'exclude' }
     const fetchStartedAt = nextDeltaFenceTick()
 
-    const payload = await requestGatewayForAgent<{ project?: SidebarProjectTree | null }>(
-      owner.connectionId,
-      owner.profile,
-      'projects.project_sessions',
+    const payload = await requestWithSettledCompatibility(
       params,
-      TREE_SYNC_TIMEOUT_MS
+      rpcParams =>
+        requestGatewayForAgent<{ project?: SidebarProjectTree | null }>(
+          owner.connectionId,
+          owner.profile,
+          'projects.project_sessions',
+          rpcParams,
+          TREE_SYNC_TIMEOUT_MS
+        ),
+      portalSettledCompatScope(owner, syncEpoch)
     )
 
     if (!isPortalSyncCurrent(owner, syncEpoch)) {
@@ -810,6 +830,11 @@ export function fetchPortalProjectSessions(
 
     if (node) {
       setPortalProjectTrees(owner, [node], true)
+      const settledCount = node.settledCount ?? node.settled_count
+
+      if (typeof settledCount === 'number' && Number.isFinite(settledCount)) {
+        recordProjectSettledCount(owner, projectId, settledCount)
+      }
     }
 
     const rows = dropTombstonedPortalRows(node ? flattenProjectTreeSessions(node, owner) : [], removalSnapshot)
@@ -884,17 +909,23 @@ export function loadMorePortalProjectSessions(owner: AgentSidebarOwner, projectI
   const removalSnapshot = captureSessionTombstoneGenerations()
   const syncEpoch = capturePortalSyncEpoch(owner)
 
-  const job = requestGatewayForAgent<{ project?: SidebarProjectTree | null }>(
-    owner.connectionId,
-    owner.profile,
-    'projects.project_sessions',
+  const job = requestWithSettledCompatibility(
     {
       cursor,
       limit: PROJECT_SESSIONS_PAGE_SIZE,
       profile: owner.profile,
-      project_id: projectId
+      project_id: projectId,
+      settled: 'exclude'
     },
-    TREE_SYNC_TIMEOUT_MS
+    rpcParams =>
+      requestGatewayForAgent<{ project?: SidebarProjectTree | null }>(
+        owner.connectionId,
+        owner.profile,
+        'projects.project_sessions',
+        rpcParams,
+        TREE_SYNC_TIMEOUT_MS
+      ),
+    portalSettledCompatScope(owner, syncEpoch)
   )
     .then(payload => {
       if (!isPortalSyncCurrent(owner, syncEpoch)) {
@@ -902,6 +933,11 @@ export function loadMorePortalProjectSessions(owner: AgentSidebarOwner, projectI
       }
 
       const node = payload?.project ?? null
+      const settledCount = node?.settledCount ?? node?.settled_count
+
+      if (typeof settledCount === 'number' && Number.isFinite(settledCount)) {
+        recordProjectSettledCount(owner, projectId, settledCount)
+      }
       const pageRows = dropTombstonedPortalRows(node ? flattenProjectTreeSessions(node, owner) : [], removalSnapshot)
       const sessionIds = node?.sessionIds?.length ? node.sessionIds.filter(Boolean) : pageRows.map(row => row.id)
       const sessionCount =
@@ -941,16 +977,22 @@ export function loadMorePortalProjectSessions(owner: AgentSidebarOwner, projectI
 
 /** REST and WS use the same first-page shape. A preview-only gateway
  * may silently ignore paging arguments, so check the page marker too. */
-async function readPortalTree(owner: AgentSidebarOwner, params: {
-  per_project_limit?: number
-  pinned_ids?: string[]
-  profile: string
-  preview_limit?: number
-}) {
+async function readPortalTree(
+  owner: AgentSidebarOwner,
+  params: {
+    per_project_limit?: number
+    pinned_ids?: string[]
+    profile: string
+    preview_limit?: number
+    settled?: 'exclude' | 'include' | 'only'
+  },
+  syncEpoch: PortalSyncEpoch
+) {
   if (params.per_project_limit && isBrowserHostedDesktop()) {
     const query = new URLSearchParams({
       per_project_limit: String(params.per_project_limit),
-      profile: owner.profile
+      profile: owner.profile,
+      settled: params.settled ?? 'exclude'
     })
     if (params.pinned_ids?.length) {
       query.set('pinned_ids', params.pinned_ids.join(','))
@@ -973,9 +1015,28 @@ async function readPortalTree(owner: AgentSidebarOwner, params: {
       }
     }
   }
-  return requestGatewayForAgent<{ projects?: SidebarProjectTree[] }>(
-    owner.connectionId, owner.profile, 'projects.tree', params, TREE_SYNC_TIMEOUT_MS
+  return requestWithSettledCompatibility(
+    params,
+    rpcParams =>
+      requestGatewayForAgent<{ projects?: SidebarProjectTree[] }>(
+        owner.connectionId,
+        owner.profile,
+        'projects.tree',
+        rpcParams,
+        TREE_SYNC_TIMEOUT_MS
+      ),
+    portalSettledCompatScope(owner, syncEpoch)
   )
+}
+
+function recordPortalTreeSettledCounts(owner: AgentSidebarOwner, nodes: readonly SidebarProjectTree[]): void {
+  for (const node of nodes) {
+    const settledCount = node.settledCount ?? node.settled_count
+
+    if (node.id && typeof settledCount === 'number' && Number.isFinite(settledCount)) {
+      recordProjectSettledCount(owner, node.id, settledCount)
+    }
+  }
 }
 
 /** Pull backend `projects.db` projects AND authoritative `projects.tree` counts/membership for an agent.
@@ -1019,9 +1080,10 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
       ? {
           per_project_limit: PROJECT_SESSIONS_PAGE_SIZE,
           profile: owner.profile,
+          settled: 'exclude' as const,
           ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
         }
-      : { preview_limit: 3, profile: owner.profile }
+      : { preview_limit: 3, profile: owner.profile, settled: 'exclude' as const }
     const treeFetchStartedAt = nextDeltaFenceTick()
     const treeMembershipEpoch = captureMembershipWriteEpoch()
     const treeCarryClock = portalCarryClock()
@@ -1053,7 +1115,7 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
         }
         publishList(projects)
       }),
-      readPortalTree(owner, treeParams)
+      readPortalTree(owner, treeParams, syncEpoch)
     ])
 
     if (!currentRead()) {
@@ -1067,6 +1129,8 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
     if (treeResult.status === 'fulfilled') {
       const allNodes = keepProjects(treeResult.value?.projects ?? [])
       const explicit = allNodes.filter(node => !node.isAuto && !node.isNoProject)
+
+      recordPortalTreeSettledCounts(owner, explicit)
       // A click on a newly visible project may have committed a newer direct
       // read. Preserve that page and its lanes only for IDs still in this tree.
       const newer = new Set(explicit
@@ -1087,7 +1151,7 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
           allNodes
             .filter(node => node.isNoProject)
             .flatMap(node => node.previewSessions ?? [])
-            .filter(row => !row.archived && !row.hidden && isSidebarChatSource(row.source)),
+            .filter(row => !row.archived && !row.hidden && !row.settled && isSidebarChatSource(row.source)),
           removalSnapshot
         ),
         treeMembershipEpoch
@@ -1705,7 +1769,12 @@ function applyDetachedLookupResult(params: {
   if (result.status === 'fulfilled' && result.value?.id) {
     const hasBackendProjectId = Object.hasOwn(result.value, 'project_id')
     const [row] = keepLandedPortalMemberships([detachedOwnerRow(result.value, owner)], fetchMembershipEpoch)
-    const removed = row.archived || row.hidden || tombstoneRowIds(row).some(id => sessionRemovalIntersected(tombstones, id))
+    const removed =
+      row.archived ||
+      row.hidden ||
+      row.settled ||
+      isOptimisticallySettled(row) ||
+      tombstoneRowIds(row).some(id => sessionRemovalIntersected(tombstones, id))
 
     if (removed) {
       forgetIds.push(detachedId)

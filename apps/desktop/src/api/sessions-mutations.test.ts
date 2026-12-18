@@ -2,6 +2,8 @@ import { beforeEach, expect, it, vi } from 'vitest'
 
 import type * as ClientApi from './client'
 
+vi.mock('@/lib/browser-session-merge', () => ({ fetchGatewayAggregatePage: vi.fn() }))
+vi.mock('@/lib/browser-transport', () => ({ browserBootstrap: vi.fn(() => null) }))
 vi.mock('@/lib/legacy-session-owner-backfill', () => ({ maybeBackfillLegacySessionOwners: vi.fn() }))
 vi.mock('@/store/transcript-tail', () => ({ recordTranscriptTail: vi.fn() }))
 vi.mock('./client', async importOriginal => ({
@@ -10,10 +12,16 @@ vi.mock('./client', async importOriginal => ({
 import { hermesApi, setApiRequestConnection, setApiRequestProfile, setSessionOwnerResolver } from './client'
 import {
   deleteSession,
+  getSessionChanges,
   getSessionMutationSnapshot,
+  listAllProfileSessions,
+  listSessions,
+  listSettledSessions,
   renameSession,
   setSessionArchived,
   setSessionPinnedRemote,
+  setSessionSettleAfterRun,
+  setSessionSettled,
   setSessionUnreadRemote
 } from './sessions'
 
@@ -463,5 +471,74 @@ it('still pins a known local owner when the ambient connection is unknown (untag
       path: '/api/sessions/local-row-1',
       profile: 'laptop'
     }
+  ])
+})
+
+it('sends settled=exclude on active list reads, settled=only on settled paging, and settled=include on delta changes', async () => {
+  const paths: string[] = []
+  vi.mocked(hermesApi).mockImplementation(async request => {
+    paths.push(request.path)
+
+    return { sessions: [], total: 0 } as never
+  })
+
+  await listSessions(25)
+  await listAllProfileSessions(25, 0, 'exclude', 'recent', 'work')
+  await listSettledSessions({ cursor: '1234:s-9', limit: 25, profile: 'work' })
+  await getSessionChanges('cursor-1', { connectionId: 'owner', profile: 'work' })
+
+  expect(paths[0]).toContain('archived=exclude&settled=exclude&order=recent')
+  expect(paths[1]).toContain('archived=exclude&settled=exclude&order=recent&profile=work')
+  expect(paths[2]).toContain('archived=exclude&settled=only&order=settled&profile=work&settled_cursor=1234%3As-9')
+  expect(paths[3]).toContain('archived=include')
+  expect(paths[3]).toContain('settled=include')
+  expect(paths[3]).toContain('changed_since=cursor-1')
+})
+
+it('sends fenced PATCH payloads for setSessionSettled and setSessionSettleAfterRun', async () => {
+  const bodies: unknown[] = []
+  vi.mocked(hermesApi).mockImplementation(async request => {
+    if (!request.method || request.method === 'GET') {
+      return { exists: true, runtime_generation: 3, runtime_revision: 7 } as never
+    }
+
+    bodies.push(request.body)
+
+    return { ok: true, settled: true, settled_at: 42 } as never
+  })
+
+  await setSessionSettled('s-settle', true, 'work', { cascadeChildren: true })
+  await setSessionSettled('s-settle', false, 'work', { restorePinned: true, restoreUnread: true })
+  await setSessionSettleAfterRun('s-run', true, 'work')
+  await setSessionSettleAfterRun('s-run', false, 'work')
+
+  expect(bodies).toEqual([
+    expect.objectContaining({
+      cascade_children: true,
+      expected_generation: 3,
+      expected_revision: 7,
+      profile: 'work',
+      settled: true
+    }),
+    expect.objectContaining({
+      expected_generation: 3,
+      expected_revision: 7,
+      pinned: true,
+      profile: 'work',
+      settled: false,
+      unread: true
+    }),
+    expect.objectContaining({
+      expected_generation: 3,
+      expected_revision: 7,
+      profile: 'work',
+      when_done: true
+    }),
+    expect.objectContaining({
+      expected_generation: 3,
+      expected_revision: 7,
+      profile: 'work',
+      settle_after_run: false
+    })
   ])
 })

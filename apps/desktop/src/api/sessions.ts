@@ -141,19 +141,25 @@ function pageWindow(sessions: SessionInfo[], limit: number): SessionInfo[] {
   return [...kept, ...pinnedBackfill]
 }
 
+export type SessionSettledFilter = 'exclude' | 'include' | 'only'
+export type SessionListOrder = 'created' | 'recent' | 'settled'
+
 export async function listSessions(
   limit = 40,
   minMessages = 0,
   archived: 'exclude' | 'include' | 'only' = 'exclude',
-  order: 'created' | 'recent' = 'recent'
+  order: SessionListOrder = 'recent',
+  settled: SessionSettledFilter = archived === 'only' ? 'include' : 'exclude',
+  settledCursor?: string
 ): Promise<PaginatedSessions> {
   const owner = captureListOwner()
+  const cursorParam = settledCursor ? `&settled_cursor=${encodeURIComponent(settledCursor)}` : ''
 
   const result = await hermesApi<PaginatedSessions>({
     ...profileScoped(),
     path:
       `/api/sessions?limit=${limit}&offset=0&min_messages=${Math.max(0, minMessages)}` +
-      `&archived=${archived}&order=${order}`,
+      `&archived=${archived}&settled=${settled}&order=${order}${cursorParam}`,
     timeoutMs: SESSION_LIST_REQUEST_TIMEOUT_MS
   })
 
@@ -181,10 +187,12 @@ export async function listAllProfileSessions(
   limit = 40,
   minMessages = 0,
   archived: 'exclude' | 'include' | 'only' = 'exclude',
-  order: 'created' | 'recent' = 'recent',
+  order: SessionListOrder = 'recent',
   profile: 'all' | (string & {}) = 'all',
   filter: SessionSourceFilter = {},
-  offset = 0
+  offset = 0,
+  settled: SessionSettledFilter = archived === 'only' ? 'include' : 'exclude',
+  settledCursor?: string
 ): Promise<PaginatedSessions> {
   const owner = captureListOwner()
   const sourceParam = filter.source ? `&source=${encodeURIComponent(filter.source)}` : ''
@@ -192,12 +200,14 @@ export async function listAllProfileSessions(
   const excludeParam = filter.excludeSources?.length
     ? `&exclude_sources=${encodeURIComponent(filter.excludeSources.join(','))}`
     : ''
+  const cursorParam = settledCursor ? `&settled_cursor=${encodeURIComponent(settledCursor)}` : ''
 
   const result = await hermesApi<PaginatedSessions>({
     ...listProfileScoped(profile),
     path:
       `/api/profiles/sessions?limit=${limit}&offset=${Math.max(0, offset)}&min_messages=${Math.max(0, minMessages)}` +
-      `&archived=${archived}&order=${order}&profile=${encodeURIComponent(profile)}${sourceParam}${excludeParam}`,
+      `&archived=${archived}&settled=${settled}&order=${order}&profile=${encodeURIComponent(profile)}` +
+      `${sourceParam}${excludeParam}${cursorParam}`,
     timeoutMs: SESSION_LIST_REQUEST_TIMEOUT_MS
   })
 
@@ -206,6 +216,26 @@ export async function listAllProfileSessions(
     sessions: pageWindow(stampRowsWithOwningConnection(result.sessions, owner, true), limit),
     offset: Math.max(0, offset)
   }
+}
+
+/** Page settled (non-archived) conversations via keyset order (`settled=only&order=settled`). */
+export function listSettledSessions(options: {
+  cursor?: string
+  filter?: SessionSourceFilter
+  limit?: number
+  profile?: 'all' | (string & {})
+} = {}): Promise<PaginatedSessions> {
+  return listAllProfileSessions(
+    options.limit ?? 25,
+    0,
+    'exclude',
+    'settled',
+    options.profile ?? 'all',
+    options.filter ?? {},
+    0,
+    'only',
+    options.cursor
+  )
 }
 
 // Batched sidebar slices in one request: recents (scoped to the active profile),
@@ -234,6 +264,10 @@ export interface SidebarSessionSlice {
   errors?: Array<{ connection_id?: string; profile: string; error: string }>
   /** Saved gateways this slice holds no rows from (see `PaginatedSessions.uncovered_connections`). */
   uncovered_connections?: string[]
+  /** Piggybacked settled conversation count for this slice's scope. */
+  settled_count?: number
+  /** Per-profile settled conversation counts piggybacked on the slice. */
+  settled_counts_by_profile?: Record<string, number>
 }
 
 /** Which profiles filled their per-profile window in a returned page. The
@@ -264,6 +298,10 @@ export interface SidebarSessionsResponse {
   /** `{profile: 'corrupt'}` for each profile whose state.db the backend has found
    *  structurally damaged. Absent from older backends. */
   storage?: Record<string, 'corrupt'>
+  /** Piggybacked settled conversation count across the requested sidebar scope. */
+  settled_count?: number
+  /** Per-profile settled conversation counts piggybacked on `/sidebar`. */
+  settled_counts_by_profile?: Record<string, number>
 }
 
 export interface SidebarSessionsRequest {
@@ -319,6 +357,8 @@ async function listSidebarSessionsLegacy(req: SidebarSessionsRequest): Promise<S
     recents: {
       profiles_truncated: profilesTruncatedFrom(recents.sessions, req.recentsLimit),
       sessions: recents.sessions,
+      ...(typeof recents.settled_count === 'number' ? { settled_count: recents.settled_count } : {}),
+      ...(recents.settled_counts_by_profile ? { settled_counts_by_profile: recents.settled_counts_by_profile } : {}),
       ...(recentsErrors.length ? { errors: recentsErrors } : {}),
       ...(recents.uncovered_connections ? { uncovered_connections: recents.uncovered_connections } : {})
     },
@@ -371,7 +411,8 @@ export async function listSidebarSessions(req: SidebarSessionsRequest): Promise<
     recents_profile: req.recentsProfile,
     recents_limit: String(Math.max(1, req.recentsLimit)),
     cron_limit: String(Math.max(1, req.cronLimit)),
-    messaging_limit: String(Math.max(1, req.messagingLimit))
+    messaging_limit: String(Math.max(1, req.messagingLimit)),
+    settled: 'exclude'
   })
 
   if (req.recentsExclude.length) {
@@ -427,7 +468,9 @@ export async function listSidebarSessions(req: SidebarSessionsRequest): Promise<
     },
     errors: result.errors,
     profiles_failed: result.profiles_failed,
-    storage: result.storage
+    storage: result.storage,
+    ...(typeof result.settled_count === 'number' ? { settled_count: result.settled_count } : {}),
+    ...(result.settled_counts_by_profile ? { settled_counts_by_profile: result.settled_counts_by_profile } : {})
   }
 }
 
@@ -519,6 +562,67 @@ export function mutateSessionHttp<T>(
     key,
     () => hermesApi<SessionMutationSnapshot>({ ...scope, path: `${path}/mutation-snapshot${suffix}` }),
     send
+  )
+}
+
+export interface SessionSettleResponse {
+  ok: boolean
+  settled?: boolean
+  settled_at?: null | number
+  settle_after_run?: boolean
+  previous_pinned?: boolean
+  previous_last_read_at?: null | number
+  cascaded_targets?: string[]
+  pending_cross_profile_children?: Array<{ profile: string; session_id: string }>
+  revision?: number
+}
+
+export interface SetSessionSettledOptions {
+  cascadeChildren?: boolean
+  restorePinned?: boolean
+  restoreUnread?: boolean
+  whenDone?: boolean
+}
+
+export function setSessionSettled(
+  id: string,
+  settled: boolean,
+  profile?: ProfileScope,
+  options: SetSessionSettledOptions = {}
+): Promise<SessionSettleResponse> {
+  const payload: Record<string, unknown> = options.whenDone
+    ? { when_done: true, ...(options.cascadeChildren ? { cascade_children: true } : {}) }
+    : settled
+      ? { settled: true, ...(options.cascadeChildren ? { cascade_children: true } : {}) }
+      : {
+          settled: false,
+          ...(options.restorePinned ? { pinned: true } : {}),
+          ...(options.restoreUnread ? { unread: true } : {})
+        }
+
+  return mutateSessionHttp<SessionSettleResponse>(
+    id,
+    'PATCH',
+    payload,
+    profile && typeof profile === 'object' ? profile : sessionWriteProfile(profile)
+  )
+}
+
+export function setSessionSettleAfterRun(
+  id: string,
+  armed: boolean,
+  profile?: ProfileScope,
+  options: { cascadeChildren?: boolean } = {}
+): Promise<SessionSettleResponse> {
+  const payload: Record<string, unknown> = armed
+    ? { when_done: true, ...(options.cascadeChildren ? { cascade_children: true } : {}) }
+    : { settle_after_run: false }
+
+  return mutateSessionHttp<SessionSettleResponse>(
+    id,
+    'PATCH',
+    payload,
+    profile && typeof profile === 'object' ? profile : sessionWriteProfile(profile)
   )
 }
 
@@ -683,8 +787,14 @@ export async function getSessionsBatch(ids: string[], owner: ProfileScope): Prom
 export function getSessionChanges(cursor: string, owner: ProfileScope) {
   const scope = sessionScoped(owner)
   // The journal cannot answer a delta for a listing that admits untracked sources.
+  // Explicitly include both archived and settled rows so cross-device settles arrive
+  // in delta patches and evict cleanly from active sidebar slices.
   const query = new URLSearchParams({
-    archived: 'include', changed_since: cursor, exclude_sources: 'kanban,tool,oneshot,subagent', order: 'recent'
+    archived: 'include',
+    changed_since: cursor,
+    exclude_sources: 'kanban,tool,oneshot,subagent',
+    order: 'recent',
+    settled: 'include'
   })
   if (scope.profile) {
     query.set('profile', scope.profile)

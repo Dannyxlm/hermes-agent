@@ -186,7 +186,7 @@ function patchNoProjectPreviewRow(
 
     changed = true
 
-    if (!assignedElsewhere && !updated.archived && !updated.hidden) {
+    if (!assignedElsewhere && !updated.archived && !updated.hidden && !updated.settled) {
       nextRows.push(mergePatchedRow(row, updated))
     }
   }
@@ -220,7 +220,7 @@ function patchLocalProjectRows(owner: AgentSidebarOwner, updated: SessionInfo): 
 
       changed = true
 
-      if (!assignedBackend && !updated.archived && !updated.hidden) {
+      if (!assignedBackend && !updated.archived && !updated.hidden && !updated.settled) {
         nextRows.push({ ...item, row: mergePatchedRow(item.row, updated) })
       }
     }
@@ -254,7 +254,7 @@ function patchCarriedSessionRow(owner: AgentSidebarOwner, updated: SessionInfo):
 
     nextCarried ??= { ...carried }
 
-    if (updated.archived || updated.hidden) {
+    if (updated.archived || updated.hidden || updated.settled) {
       delete nextCarried[key]
       forgetIds.push(updated.id, ...tombstoneRowIds(entry.row))
     } else {

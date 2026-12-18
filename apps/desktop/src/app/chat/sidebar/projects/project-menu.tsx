@@ -20,11 +20,13 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { useI18n } from '@/i18n'
+import { settledCopy } from '@/i18n/settled'
 import { isDesktopFsRemoteMode } from '@/lib/desktop-fs'
 import { cn } from '@/lib/utils'
 import { confirm } from '@/store/confirm'
-import { $panesFlipped, dismissAutoProject, restoreAutoProject } from '@/store/layout'
+import { $panesFlipped, $pinnedSessionIds, dismissAutoProject, restoreAutoProject } from '@/store/layout'
 import { notify } from '@/store/notifications'
+import { $activeGatewayProfile } from '@/store/profile'
 import {
   copyPath,
   deleteProject,
@@ -34,6 +36,9 @@ import {
   setActiveProject,
   setProjectAppearance
 } from '@/store/projects'
+import { $sessions } from '@/store/session'
+import { settleReadProjectSessions } from '@/store/sidebar-settled'
+import type { SessionInfo } from '@/types/hermes'
 
 import { SIDEBAR_FOCUS_VISIBLE } from '../chrome'
 
@@ -59,7 +64,50 @@ function useProjectActions({
 }) {
   const { t } = useI18n()
   const p = t.sidebar.projects
+  const sc = settledCopy(t)
   const target = { id: project.id, name: project.label }
+
+  const collectProjectRows = (): SessionInfo[] => {
+    const byId = new Map<string, SessionInfo>()
+    const idSet = new Set(project.sessionIds ?? [])
+
+    for (const repo of project.repos ?? []) {
+      for (const group of repo.groups ?? []) {
+        for (const row of group.sessions ?? []) {
+          byId.set(row.id, row)
+        }
+      }
+    }
+
+    for (const row of project.previewSessions ?? []) {
+      if (!byId.has(row.id)) {
+        byId.set(row.id, row)
+      }
+    }
+
+    for (const row of $sessions.get()) {
+      if ((row.project_id === project.id || idSet.has(row.id)) && !byId.has(row.id)) {
+        byId.set(row.id, row)
+      }
+    }
+
+    return [...byId.values()]
+  }
+
+  const settleAllReadItem: ActionItemSpec = {
+    disabled: project.sessionCount === 0 && (project.previewSessions?.length ?? 0) === 0,
+    icon: 'check',
+    key: 'settle-all-read',
+    label: sc.settleAllRead,
+    onSelect: () => {
+      const rows = collectProjectRows()
+      const owner = {
+        connectionId: project.connectionId ?? null,
+        profile: project.profile ?? ($activeGatewayProfile.get() || 'default')
+      }
+      void settleReadProjectSessions(owner, project.id, rows, new Set($pinnedSessionIds.get()))
+    }
+  }
 
   const removeAuto = () => {
     // Capture the id now: the row unmounts (and, when scoped, the scope exits)
@@ -162,7 +210,7 @@ function useProjectActions({
         variant: 'destructive'
       }
 
-  return { dangerItem, identityItems, pathItems }
+  return { dangerItem, identityItems, pathItems, settleAllReadItem }
 }
 
 // Per-project actions. The kebab keeps its row-anchored Appearance popover; the
@@ -194,7 +242,7 @@ export function ProjectMenu({
   // when the panes are flipped (sidebar on the right).
   const panesFlipped = useStore($panesFlipped)
 
-  const { dangerItem, identityItems, pathItems } = useProjectActions({
+  const { dangerItem, identityItems, pathItems, settleAllReadItem } = useProjectActions({
     isActive,
     onExitScope,
     project,
@@ -279,6 +327,8 @@ export function ProjectMenu({
           )}
           {pathItems.map(item => renderActionItem(DROPDOWN_KIT, item))}
           <DropdownMenuSeparator />
+          {renderActionItem(DROPDOWN_KIT, settleAllReadItem)}
+          <DropdownMenuSeparator />
           {renderActionItem(DROPDOWN_KIT, dangerItem)}
         </DropdownMenuContent>
       </DropdownMenu>
@@ -322,7 +372,7 @@ export function ProjectContextMenu({
   const { t } = useI18n()
   const p = t.sidebar.projects
 
-  const { dangerItem, identityItems, pathItems } = useProjectActions({
+  const { dangerItem, identityItems, pathItems, settleAllReadItem } = useProjectActions({
     isActive,
     onExitScope,
     project,
@@ -357,6 +407,8 @@ export function ProjectContextMenu({
       )}
       {(identityItems.length > 0 || canTheme) && <kit.Separator />}
       {pathItems.map(item => renderActionItem(kit, item))}
+      <kit.Separator />
+      {renderActionItem(kit, settleAllReadItem)}
       <kit.Separator />
       {renderActionItem(kit, dangerItem)}
     </>

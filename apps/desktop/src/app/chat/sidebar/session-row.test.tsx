@@ -166,7 +166,7 @@ function makeSession(overrides: Partial<SessionInfo> & { title: string }): Sessi
 
 const noop = vi.fn()
 
-const renderRow = (session: SessionInfo, extra?: { card?: boolean }) =>
+const renderRow = (session: SessionInfo, extra?: { card?: boolean; onResume?: () => void; onSettle?: () => void }) =>
   render(
     <SidebarSessionRow
       card={extra?.card}
@@ -175,7 +175,8 @@ const renderRow = (session: SessionInfo, extra?: { card?: boolean }) =>
       onArchive={noop}
       onDelete={noop}
       onPin={noop}
-      onResume={noop}
+      onResume={extra?.onResume ?? noop}
+      onSettle={extra?.onSettle}
       onToggleUnread={noop}
       session={session}
       unread={false}
@@ -305,6 +306,7 @@ describe('SidebarSessionRow keyboard stops', () => {
     $sidebarRowMeta.set(['updated'])
     const { container } = renderRow(makeSession({ title: 'Keyboard session' }), { card })
     const primary = screen.getByRole('button', { name: 'Keyboard session' })
+    const settle = screen.getByRole('button', { name: 'Settle' })
     const actions = screen.getByRole('button', { name: 'Session actions' })
     const timestamp = container.querySelector('time')!
 
@@ -316,7 +318,7 @@ describe('SidebarSessionRow keyboard stops', () => {
       element => element.tabIndex >= 0
     )
 
-    expect(stops).toEqual(card ? [actions, primary] : [primary, actions])
+    expect(stops).toEqual(card ? [settle, actions, primary] : [primary, settle, actions])
     actions.focus()
     expect(globalThis.document.activeElement).toBe(actions)
   })
@@ -340,18 +342,34 @@ describe('SidebarSessionRow keyboard stops', () => {
 
     const primary = screen.getByRole('button', { name: 'Feature session' })
     const pullRequest = screen.getByRole('button', { name: 'Open pull request #7' })
+    const settle = screen.getByRole('button', { name: 'Settle' })
     const actions = screen.getByRole('button', { name: 'Session actions' })
 
     const stops = [...container.querySelectorAll<HTMLElement>('button, [tabindex]')].filter(
       element => element.tabIndex >= 0
     )
 
-    expect(stops).toEqual([primary, pullRequest, actions])
+    expect(stops).toEqual([primary, pullRequest, settle, actions])
     pullRequest.focus()
     expect(globalThis.document.activeElement).toBe(pullRequest)
     noop.mockClear()
     fireEvent.click(pullRequest)
     expect(noop).not.toHaveBeenCalled()
+  })
+
+  it('shows settled lead glyph and stops propagation when clicking quick settle', () => {
+    const onSettle = vi.fn()
+    const onResume = vi.fn()
+    const { container } = renderRow(makeSession({ settled: true, title: 'Settled search hit' }), {
+      onResume,
+      onSettle
+    })
+
+    expect(container.querySelector('[data-slot="settled-indicator"]')).not.toBeNull()
+    const unsettleButton = screen.getByRole('button', { name: 'Unsettle' })
+    fireEvent.click(unsettleButton)
+    expect(onSettle).toHaveBeenCalledTimes(1)
+    expect(onResume).not.toHaveBeenCalled()
   })
 })
 

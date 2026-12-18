@@ -300,6 +300,7 @@ export function SimplifiedAgentList(props: SimplifiedAgentListProps) {
       // classic sections' own unpin target (sessions-section.tsx): a chat carried out of Pinned
       // and let go on it is unpinned by the pinned list's own drag (HADESK-58, HADESK-167).
       data-session-unpin-drop=""
+      data-session-unsettle-drop="active"
       data-slot="agent-section"
     >
       <PortalSectionHeader

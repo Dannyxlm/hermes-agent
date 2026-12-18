@@ -4,9 +4,14 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { dismissAutoProject, restoreAutoProject } from '@/store/layout'
 import { notify } from '@/store/notifications'
 import { revealPath } from '@/store/projects'
+import { settleReadProjectSessions } from '@/store/sidebar-settled'
 
 import { ProjectMenu } from './project-menu'
 import type { SidebarProjectTree } from './workspace-groups'
+
+vi.mock('@/store/sidebar-settled', () => ({
+  settleReadProjectSessions: vi.fn().mockResolvedValue({ settledCount: 1, skippedCount: 0 })
+}))
 
 afterEach(() => {
   cleanup()
@@ -58,6 +63,15 @@ vi.mock('@/store/layout', () => ({
     listen: () => () => {},
     subscribe: (fn: (v: boolean) => void) => {
       fn(false)
+
+      return () => {}
+    }
+  },
+  $pinnedSessionIds: {
+    get: () => [],
+    listen: () => () => {},
+    subscribe: (fn: (v: string[]) => void) => {
+      fn([])
 
       return () => {}
     }
@@ -165,5 +179,19 @@ describe('ProjectMenu', () => {
     expect(reveal.getAttribute('aria-disabled')).toBe('true')
     fireEvent.click(reveal)
     expect(revealPath).not.toHaveBeenCalled()
+  }, 15000)
+
+  it('invokes settleReadProjectSessions from the Settle all read project action', async () => {
+    const projectWithChats = {
+      ...project,
+      previewSessions: [{ id: 's-read', profile: 'default', unread: false }],
+      sessionCount: 1
+    } as unknown as SidebarProjectTree
+
+    render(<ProjectMenu isActive={false} project={projectWithChats} />)
+    openTriggerMenu(screen.getByRole('button', { name: 'Actions' }))
+
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Settle all read' }))
+    expect(settleReadProjectSessions).toHaveBeenCalledTimes(1)
   }, 15000)
 })

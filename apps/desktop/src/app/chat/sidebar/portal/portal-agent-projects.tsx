@@ -3,13 +3,15 @@ import { type DragEvent, type ReactNode, useEffect, useRef, useState } from 'rea
 
 import { requestComposerFocus } from '@/app/chat/composer/focus'
 import { $contextMenu } from '@/app/context-menu/store'
+import { $sessionTileDragging } from '@/components/pane-shell/tree/store'
 import { ActionsContextMenu, ActionsMenu, type MenuKit } from '@/components/ui/actions-menu'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { ChevronRight, MoreVertical, Pencil, Plus, Trash2 } from '@/lib/icons'
+import { settledCopy } from '@/i18n/settled'
+import { Check, ChevronDown, ChevronRight, MoreVertical, Pencil, Plus, Trash2 } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
@@ -63,6 +65,13 @@ import {
   setActiveProject
 } from '@/store/projects'
 import { $selectedStoredSessionId } from '@/store/session'
+import {
+  $projectSettledCounts,
+  $projectSettledSlices,
+  loadProjectSettledSessions,
+  projectSettledKey,
+  settleReadProjectSessions
+} from '@/store/sidebar-settled'
 
 import type { NewSessionSplitHandler } from '../../new-session-drag'
 import { ProjectAppearancePicker } from '../projects/project-appearance'
@@ -98,6 +107,7 @@ interface ProjectRowProps {
   /** Sorted filed session ids for local-only projects so an open project fetches newly filed older chats. */
   localFiledKey?: string
   owner: AgentSidebarOwner
+  pinnedIds?: ReadonlySet<string>
   project: PortalProject
   searching: boolean
   sessions: SessionInfo[]
@@ -132,9 +142,11 @@ interface PortalProjectMenuProps {
   onMove?: (delta: -1 | 1) => void
   onRequestDelete: () => void
   onRequestRename: () => void
+  onSettleAllRead?: () => void
   onStartChat: (event?: { ctrlKey?: boolean; metaKey?: boolean }) => void
   owner: AgentSidebarOwner
   project: PortalProject
+  settleAllReadDisabled?: boolean
 }
 
 /** Shared project actions for both the ⋯ dropdown and the row's right-click menu. */
@@ -147,12 +159,15 @@ function PortalProjectMenuItems({
   onMove,
   onRequestDelete,
   onRequestRename,
+  onSettleAllRead,
   onStartChat,
   owner,
-  project
+  project,
+  settleAllReadDisabled = false
 }: PortalProjectMenuProps & { kit: MenuKit }) {
   const { t } = useI18n()
   const p = t.sidebar.projects
+  const sc = settledCopy(t)
   const copy = usePortalProjectsCopy()
   const activeProjectId = useStore($activeProjectId)
 
@@ -162,6 +177,12 @@ function PortalProjectMenuItems({
         <Plus aria-hidden className="size-3.5" />
         {copy.newChat}
       </kit.Item>
+      {onSettleAllRead && (
+        <kit.Item disabled={settleAllReadDisabled} onSelect={onSettleAllRead}>
+          <Check aria-hidden className="size-3.5" />
+          {sc.settleAllRead}
+        </kit.Item>
+      )}
       <kit.Separator />
       {project.path ? (
         <>
@@ -415,9 +436,92 @@ interface ProjectChatsProps {
   onLoadOlder?: () => void
   onStartChat: (event?: { ctrlKey?: boolean; metaKey?: boolean }) => void
   open: boolean
+  owner: AgentSidebarOwner
+  projectId: string
   renderChats: (sessions: SessionInfo[], worktreeTags?: PortalWorktreeTags) => ReactNode
+  searching: boolean
   sessions: SessionInfo[]
   worktreeTags?: PortalWorktreeTags
+}
+
+function PortalProjectSettledShelf({
+  owner,
+  projectId,
+  renderChats,
+  searching
+}: {
+  owner: AgentSidebarOwner
+  projectId: string
+  renderChats: (sessions: SessionInfo[], worktreeTags?: PortalWorktreeTags) => ReactNode
+  searching: boolean
+}) {
+  const { t } = useI18n()
+  const sc = settledCopy(t)
+  const key = projectSettledKey(owner.connectionId, owner.profile, projectId)
+  const count = useStoreSelector($projectSettledCounts, counts => counts[key] ?? 0)
+  const slice = useStoreSelector($projectSettledSlices, slices => slices[key])
+  const draggingSession = useStore($sessionTileDragging)
+  const [expanded, setExpanded] = useState(false)
+
+  const visibleCount = Math.max(count, slice?.sessions.length ?? 0)
+
+  if (searching || (visibleCount === 0 && !expanded && !draggingSession)) {
+    return null
+  }
+
+  const toggle = () => {
+    const next = !expanded
+    setExpanded(next)
+
+    if (next && !slice?.loaded && !slice?.loading) {
+      void loadProjectSettledSessions(owner, projectId)
+    }
+  }
+
+  return (
+    <div className="portal-settled-shelf" data-slot="portal-project-settled-shelf">
+      <button
+        aria-expanded={expanded}
+        className="portal-settled-disclosure"
+        data-session-settle-drop={`project:${projectId}`}
+        data-slot="portal-project-settled-toggle"
+        onClick={toggle}
+        type="button"
+      >
+        {expanded ? (
+          <ChevronDown aria-hidden className="portal-settled-disclosure-chevron" />
+        ) : (
+          <ChevronRight aria-hidden className="portal-settled-disclosure-chevron" />
+        )}
+        <Check aria-hidden className="portal-settled-disclosure-check" />
+        <span className="truncate">{sc.settledCount(visibleCount)}</span>
+      </button>
+      {expanded && (
+        <div className="portal-settled-body" data-slot="portal-project-settled-body">
+          {slice?.loading && slice.sessions.length === 0 ? (
+            <div className="portal-settled-empty">{t.common.loading}</div>
+          ) : slice && slice.sessions.length > 0 ? (
+            <>
+              {renderChats(slice.sessions)}
+              {slice.hasMore && (
+                <button
+                  className="portal-session-more w-full justify-start"
+                  data-slot="portal-project-settled-more"
+                  disabled={slice.loading}
+                  onClick={() => void loadProjectSettledSessions(owner, projectId)}
+                  type="button"
+                >
+                  {slice.loading ? t.common.loading : sc.showMore}
+                </button>
+              )}
+            </>
+          ) : (
+            <div className="portal-settled-empty">{sc.empty}</div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 /** The expanded project's chats, or its loading/empty states. */
@@ -432,7 +536,10 @@ function ProjectChats({
   onLoadOlder,
   onStartChat,
   open,
+  owner,
+  projectId,
   renderChats,
+  searching,
   sessions,
   worktreeTags
 }: ProjectChatsProps) {
@@ -494,6 +601,12 @@ function ProjectChats({
           <span>{newChatLabel}</span>
         </button>
       ) : null}
+      <PortalProjectSettledShelf
+        owner={owner}
+        projectId={projectId}
+        renderChats={renderChats}
+        searching={searching}
+      />
     </div>
   )
 }
@@ -511,6 +624,7 @@ function PortalProjectRow({
   localFiledKey = '',
   open,
   owner,
+  pinnedIds,
   project,
   renderChats,
   searching,
@@ -659,6 +773,9 @@ function PortalProjectRow({
       event.preventDefault()
     }
   }
+  const handleSettleAllRead = () => {
+    void settleReadProjectSessions(owner, project.id, sessions, pinnedIds ?? new Set())
+  }
   const dragHandlers = renaming ? {} : { onDragEnd, onDragLeave, onDragOver, onDragStart, onDrop }
   const rowTooltip = project.path ? `${project.name} — ${project.path}` : project.name
   const menuProps: PortalProjectMenuProps = {
@@ -670,9 +787,11 @@ function PortalProjectRow({
     onMove,
     onRequestDelete: requestDelete,
     onRequestRename: requestRename,
+    onSettleAllRead: handleSettleAllRead,
     onStartChat: startChatInProject,
     owner,
-    project
+    project,
+    settleAllReadDisabled: sessions.length === 0
   }
 
   return (
@@ -743,7 +862,10 @@ function PortalProjectRow({
         onLoadOlder={onLoadOlder}
         onStartChat={startChatInProject}
         open={open}
+        owner={owner}
+        projectId={project.id}
         renderChats={renderChats}
+        searching={searching}
         sessions={sessions}
         worktreeTags={worktreeTags}
       />
@@ -759,6 +881,7 @@ export interface PortalAgentProjectsProps {
   /** Create a new chat as its own tab (classic's occupied-"+" rule; ⌘/⌃ always). */
   onNewSessionSplit?: NewSessionSplitHandler
   owner: AgentSidebarOwner
+  pinnedIds?: ReadonlySet<string>
   projects: readonly PortalProject[]
   projectCounts?: ReadonlyMap<string, number>
   projectFailed?: ReadonlyMap<string, boolean>
@@ -788,6 +911,7 @@ export function PortalAgentProjects({
   onLoadOlderProject,
   onNewSessionSplit,
   owner,
+  pinnedIds,
   projectCounts,
   projectFailed,
   projectHasMore,
@@ -990,6 +1114,7 @@ export function PortalAgentProjects({
             onNewSessionSplit={onNewSessionSplit}
             open={open}
             owner={owner}
+            pinnedIds={pinnedIds}
             project={project}
             renderChats={renderChats}
             searching={searching}

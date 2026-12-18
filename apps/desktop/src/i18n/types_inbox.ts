@@ -15,7 +15,23 @@ export interface InboxCopy {
   noPreview: string
   refresh: string
   refreshing: string
+  markRead: string
+  markUnread: string
   markReadFailed: string
+  markUnreadFailed: string
+  markAllRead: string
+  markAllReadFailed: string
+  markedAllRead: (count: number) => string
+  clearRead: string
+  clearReadFailed: string
+  clearedRead: (count: number) => string
+  done: string
+  doneTooltip: string
+  stillRunning: string
+  clearOneFailed: string
+  clearedOne: string
+  undo: string
+  undoFailed: string
   /** Alert title when several results landed at once. */
   newResultsTitle: (count: number) => string
   newResultsBody: string

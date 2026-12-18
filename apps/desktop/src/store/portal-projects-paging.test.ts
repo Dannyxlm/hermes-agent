@@ -426,7 +426,13 @@ describe('store/portal-projects S4 paged sync, shelf, filter, and lifecycle', ()
           }
         }
         if (method === 'projects.project_sessions') {
-          expect(params).toEqual({ cursor: 'cur-1', limit: 25, profile: 'default', project_id: 'p_big' })
+          expect(params).toEqual({
+            cursor: 'cur-1',
+            limit: 25,
+            profile: 'default',
+            project_id: 'p_big',
+            settled: 'exclude'
+          })
           return {
             project: {
               hasMore: true,
