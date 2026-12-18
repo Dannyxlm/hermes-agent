@@ -628,7 +628,7 @@ class Pruner:
             raise PruneError(f"checkpoint ref has no readable history: {ref}")
         return commits
 
-    def _rewrite(self, ref: str, original: list[str], keep: list[str]) -> None:
+    def _rewrite(self, ref: str, original: list[str], keep: list[str], trees: Optional[dict[str, str]] = None) -> None:
         parent = None
         for sha in keep:
             metadata = self._git(["log", "-1", "--format=%T%x00%aI%x00%cI%x00%B", sha])  # whole body: keeps the take-time line
@@ -636,6 +636,7 @@ class Pruner:
             if len(fields) != 4:
                 raise PruneError(f"invalid checkpoint metadata: {sha}")
             tree, author_date, committer_date, message = fields
+            tree = (trees or {}).get(tree, tree)
             args = ["commit-tree", tree, "--no-gpg-sign", "-m", message]
             if parent is not None:
                 args += ["-p", parent]
@@ -647,6 +648,18 @@ class Pruner:
         # Never overwrite a snapshot published since we read this history.
         self._git(["update-ref", ref, parent, original[-1]])
         self._mark_gc_pending()
+
+    def rewrite_trees(self, ref: str, retree: Callable[[str], str]) -> int:
+        """Rebuild every snapshot of ``ref`` on ``retree(tree)``, keeping count, order, dates and messages.
+
+        Returns how many distinct snapshot trees changed; with none the ref is left as it was.
+        """
+        commits = self._commits(ref)
+        trees = {tree: retree(tree) for tree in self._git(["log", "--format=%T", ref]).split()}
+        changed = {old: new for old, new in trees.items() if old != new}
+        if changed:
+            self._rewrite(ref, commits, commits, changed)
+        return len(changed)
 
     def trim(self, ref: str, keep_count: int) -> None:
         """Snapshot-count budget on the checkpoint-take path: rewrites the ref, defers the gc."""

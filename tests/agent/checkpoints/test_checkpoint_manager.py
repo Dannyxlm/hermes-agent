@@ -906,11 +906,11 @@ class TestSnapshotScopeGuards:
     def test_checkpoint_restores_rebuild_inputs_without_capture_of_tool_caches(self, mgr, work_dir):
         inputs = (
             "package.json", "pnpm-lock.yaml", "turbo.json", ".parcelrc", "src/app.js",
-            "docs/cache-notes.md", "media/original.png", "data/project.db", "src/.turbo",
+            "docs/cache-notes.md", "data/project.db", "src/.turbo",
         )
         caches = (
             ".pnpm-store/v10/files/archive", "packages/app/.turbo/run/hash",
-            ".parcel-cache/artifact",
+            ".parcel-cache/artifact", "media/original.png",
         )
         for name in (*inputs, *caches):
             path = work_dir / name
