@@ -30518,6 +30518,46 @@
         "title": "InboxListResult",
         "type": "object"
       },
+      "InboxReadAllParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          }
+        },
+        "title": "InboxReadAllParams",
+        "type": "object"
+      },
+      "InboxReadAllResult": {
+        "additionalProperties": false,
+        "properties": {
+          "updated_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Updated Ids",
+            "type": "array"
+          },
+          "unread_count": {
+            "title": "Unread Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unread_count"
+        ],
+        "title": "InboxReadAllResult",
+        "type": "object"
+      },
       "InboxReadParams": {
         "additionalProperties": false,
         "properties": {
@@ -30566,6 +30606,78 @@
           "unread"
         ],
         "title": "InboxReadResult",
+        "type": "object"
+      },
+      "InboxSettleParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "const": "read",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mode"
+          }
+        },
+        "title": "InboxSettleParams",
+        "type": "object"
+      },
+      "InboxSettleResult": {
+        "additionalProperties": false,
+        "properties": {
+          "settled_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Settled Ids",
+            "type": "array"
+          },
+          "previous_unread_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Previous Unread Ids",
+            "type": "array"
+          },
+          "unread_count": {
+            "title": "Unread Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unread_count"
+        ],
+        "title": "InboxSettleResult",
         "type": "object"
       },
       "InboxSummaryScope": {
@@ -30622,6 +30734,71 @@
           "pending_complete"
         ],
         "title": "InboxSummaryScope",
+        "type": "object"
+      },
+      "InboxUnsettleParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Session Ids",
+            "type": "array"
+          },
+          "restore_unread_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Restore Unread Ids"
+          }
+        },
+        "required": [
+          "session_ids"
+        ],
+        "title": "InboxUnsettleParams",
+        "type": "object"
+      },
+      "InboxUnsettleResult": {
+        "additionalProperties": false,
+        "properties": {
+          "unsettled_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unsettled Ids",
+            "type": "array"
+          },
+          "unread_count": {
+            "title": "Unread Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unread_count"
+        ],
+        "title": "InboxUnsettleResult",
         "type": "object"
       },
       "IndexCoverage": {
@@ -46310,6 +46487,11 @@
             "title": "Sessioncount",
             "type": "integer"
           },
+          "settledCount": {
+            "default": 0,
+            "title": "Settledcount",
+            "type": "integer"
+          },
           "lastActive": {
             "default": 0.0,
             "title": "Lastactive",
@@ -46648,6 +46830,42 @@
             ],
             "default": null,
             "title": "Archived"
+          },
+          "settled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settled"
+          },
+          "settled_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settled At"
+          },
+          "settle_after_run": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settle After Run"
           },
           "actual_cost_usd": {
             "anyOf": [
@@ -47229,6 +47447,23 @@
             ],
             "default": null,
             "title": "Pinned Ids"
+          },
+          "settled": {
+            "anyOf": [
+              {
+                "enum": [
+                  "include",
+                  "exclude",
+                  "only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settled"
           }
         },
         "required": [
@@ -47438,6 +47673,23 @@
             ],
             "default": null,
             "title": "Pinned Ids"
+          },
+          "settled": {
+            "anyOf": [
+              {
+                "enum": [
+                  "include",
+                  "exclude",
+                  "only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settled"
           }
         },
         "title": "ProjectsTreeParams",
@@ -69694,6 +69946,60 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/InboxReadResult"
+        }
+      }
+    },
+    {
+      "name": "inbox.read_all",
+      "summary": "Mark every currently unread non-settled Inbox item read across its full lineage in one transaction.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/InboxReadAllParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/InboxReadAllResult"
+        }
+      }
+    },
+    {
+      "name": "inbox.settle",
+      "summary": "Atomically settle one idle marked Inbox item (session_id) or all read idle ask-free Inbox items (mode='read').",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/InboxSettleParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/InboxSettleResult"
+        }
+      }
+    },
+    {
+      "name": "inbox.unsettle",
+      "summary": "Restore settled=0 (and optional unread watermarks) on a batch of marked Inbox items for one-click Undo.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/InboxUnsettleParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/InboxUnsettleResult"
         }
       }
     },

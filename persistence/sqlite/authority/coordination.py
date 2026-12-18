@@ -315,6 +315,36 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             ).fetchone()
         return float(row[0]) if row else None
 
+    def turn_lease_info(self, *, session_id: SessionId, holder: str) -> Optional[tuple[float, float]]:
+        """``(acquired_at, expires_at)`` of the lease row held by ``holder``, or None."""
+        if not session_id or not holder:
+            return None
+        store = self._store.holder()
+        with translated(), store._read_ctx() as conn:
+            row = conn.execute(
+                "SELECT acquired_at, expires_at FROM session_turn_leases WHERE conversation_id = ? AND holder = ?",
+                (_session_turn_lease_key_on_conn(store, conn, session_id), holder),
+            ).fetchone()
+        return (float(row[0]), float(row[1])) if row else None
+
+    def finalize_sidecar_settle_after_run(
+        self, *, session_id: SessionId, holder: str, acquired_at: float,
+        clean: bool, unsettle_on_failure: bool = False,
+    ) -> bool:
+        """Commit or disarm sidecar ``settle_after_run`` BEFORE releasing the turn lease (R4 / KTD5)."""
+        if not session_id or not holder:
+            return False
+        from ._settle import finalize_sidecar_settle_after_run_on_conn
+
+        store = self._store.holder()
+        def _do(conn):
+            return finalize_sidecar_settle_after_run_on_conn(
+                store, conn, session_id=str(session_id), lease_holder=holder,
+                acquired_at=acquired_at, clean=clean, unsettle_on_failure=unsettle_on_failure,
+            )
+        with translated():
+            return bool(store._execute_write(_do))
+
     def list_active_turn_lease_ids(self) -> tuple[SessionId, ...]:
         now = time.time()
         try:

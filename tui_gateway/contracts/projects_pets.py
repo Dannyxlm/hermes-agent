@@ -276,6 +276,7 @@ class ProjectTreeNode(Result):
     isAuto: bool = False
     isNoProject: bool = False
     sessionCount: int = 0
+    settledCount: int = 0
     lastActive: float = 0.0
     totalTokens: int = 0
     totalCostUsd: float = 0.0
@@ -298,6 +299,8 @@ class ProjectsTreeParams(ProfileParams):
     per_project_limit: int | None = None
     #: Client-known pinned session ids (honored alongside DB ``sessions.pinned``) for ``shelfSessions``.
     pinned_ids: list[str] | None = None
+    #: Filter settled rows: ``"include"`` (default for R14 backward compatibility), ``"exclude"``, or ``"only"``.
+    settled: Literal["include", "exclude", "only"] | None = None
 
 
 class ProjectsTreeResult(Result):
@@ -320,6 +323,8 @@ class ProjectsProjectSessionsParams(ProfileParams):
     cursor: str | None = None
     #: Client-known pinned session ids (honored on page 1 alongside DB ``sessions.pinned``).
     pinned_ids: list[str] | None = None
+    #: Filter settled rows: ``"include"`` (default for R14 backward compatibility), ``"exclude"``, or ``"only"``.
+    settled: Literal["include", "exclude", "only"] | None = None
 
 
 class ProjectsProjectSessionsResult(Result):

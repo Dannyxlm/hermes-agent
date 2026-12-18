@@ -41,7 +41,7 @@ def session_ids_with_model_config_key(db, key: str) -> list[str]:
     return [row["id"] for row in rows]
 
 
-def recent_model_config_key_ids(db, key: str, limit: int) -> list[str]:
+def recent_model_config_key_ids(db, key: str, limit: int, *, exclude_settled: bool = False) -> list[str]:
     """The newest *limit* LIVE sessions whose model_config carries ``key``.
 
     "Live" excludes a compressed root: its continuation child holds the conversation and the rotation
@@ -52,18 +52,20 @@ def recent_model_config_key_ids(db, key: str, limit: int) -> list[str]:
     """
     if limit <= 0:
         return []
+    settled_clause = "AND settled = 0 " if exclude_settled else ""
     with db._read_ctx() as conn:
         rows = conn.execute(
             f"SELECT id FROM sessions WHERE {_sql_json_extract('model_config', '$.' + key)} IS NOT NULL "
-            "AND COALESCE(end_reason, '') != 'compression' "
+            f"AND COALESCE(end_reason, '') != 'compression' {settled_clause}"
             "ORDER BY started_at DESC, id DESC LIMIT ?", (int(limit),)).fetchall()
     return [row["id"] for row in rows]
 
 
 def recent_model_config_key_inbox_rows(db, key: str, limit: int) -> list[dict[str, Any]]:
     """Exact 2-stage projection for Inbox:
-    (1) Select the newest *limit* LIVE marked rows matching ``idx_sessions_model_config_key_live``
-        ordered by ``started_at DESC, id DESC``, excluding ``end_reason='compression'``.
+    (1) Select the newest *limit* LIVE non-settled marked rows matching ``idx_sessions_model_config_key_live``
+        ordered by ``started_at DESC, id DESC``, excluding ``end_reason='compression'`` and ``settled=1``
+        BEFORE ``LIMIT`` so settled runs never starve the 200-item Inbox window.
     (2) Compute ``last_active`` ONLY over that bounded window, without ``flush_for_read()`` /
         ``flush_token_counts()`` and without prompt, tool, or token-accounting blobs.
     """
@@ -77,6 +79,7 @@ def recent_model_config_key_inbox_rows(db, key: str, limit: int) -> list[dict[st
             f" FROM sessions"
             f" WHERE {_sql_json_extract('model_config', '$.' + key)} IS NOT NULL"
             f" AND COALESCE(end_reason, '') != 'compression'"
+            f" AND settled = 0"
             f" ORDER BY started_at DESC, id DESC LIMIT ?"
             f") SELECT w.id, w.model_config, w.started_at, w.ended_at, w.last_read_at,"
             f" {_sql_session_last_active('w')} AS last_active"

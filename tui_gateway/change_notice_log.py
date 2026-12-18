@@ -36,7 +36,7 @@ MAX_TRACKED_ROWS = 10_000
 MAX_DELTA_SESSION_IDS = 64
 
 _PLACEMENT_FIELDS = frozenset({
-    "archived", "cwd", "git_branch", "git_repo_root", "hidden", "parent_session_id", "project_id", "source",
+    "archived", "cwd", "git_branch", "git_repo_root", "hidden", "parent_session_id", "project_id", "settled", "source",
 })
 _MTIME_FALLBACK_TAG = "mtime-fallback"
 

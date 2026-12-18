@@ -315,11 +315,47 @@ def _resolve_session_id(store, session_id: str) -> Optional[str]:
             raise
 
 
+def _parse_settled_cursor(raw: Optional[str]) -> Optional[tuple[float, str]]:
+    """Decode ``<settled_at>:<session_id>`` keyset cursor for ``order=settled``; 400 on malformed input."""
+    if raw is None or not raw.strip():
+        return None
+    import math
+    ts_str, sep, sid = raw.strip().partition(":")
+    if not sep or not sid:
+        raise HTTPException(status_code=400, detail="settled_cursor must have format '<timestamp>:<session_id>'")
+    try:
+        ts = float(ts_str)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="settled_cursor timestamp must be a finite number") from exc
+    if not math.isfinite(ts):
+        raise HTTPException(status_code=400, detail="settled_cursor timestamp must be a finite number")
+    return (ts, sid)
+
+
+def _format_settled_cursor(row: dict) -> Optional[str]:
+    sid = row.get("id")
+    ts = row.get("settled_at")
+    if not sid or ts is None:
+        return None
+    return f"{float(ts)!r}:{sid}"
+
+
 def _listing_rows(store, *, limit, offset, order_by_last_active, compact_rows, include_pinned,
-                  selection_only=False, root_ids=None, exclude_threads=False, **scope):
+                  selection_only=False, root_ids=None, exclude_threads=False,
+                  order: Optional[str] = None, settled_cursor: Optional[tuple[float, str]] = None, **scope):
+    if order == "settled":
+        query_order = SessionOrder.SETTLED
+    elif order_by_last_active:
+        query_order = SessionOrder.LAST_ACTIVE
+    else:
+        query_order = SessionOrder.STARTED_AT
+    effective_pinned = False if scope.get("settled") == "only" else include_pinned
     query = SessionQuery(
-        order=SessionOrder.LAST_ACTIVE if order_by_last_active else SessionOrder.STARTED_AT,
-        include_pinned=include_pinned, **_listing_filters(**scope))
+        order=query_order,
+        include_pinned=effective_pinned,
+        settled_cursor=settled_cursor,
+        **_listing_filters(**scope),
+    )
     window = SessionWindow(limit=None if limit == -1 else limit, offset=offset)
     return store.sessions.listing_rows(
         query, window, compact_rows=compact_rows, exclude_threads=exclude_threads,
@@ -331,7 +367,17 @@ def _listing_counts(store, *, exclude_threads=False, **scope):
     return store.sessions.listing_counts(query, exclude_threads=exclude_threads)
 
 
-def _list_scope(home: Path, *, source, sources, exclude_sources, cwd_prefix, min_messages, archived) -> dict:
+def _listing_counts_with_settled(store, *, exclude_threads=False, **scope) -> tuple[int, int, int, dict[str, int]]:
+    query = SessionCountQuery(exclude_children=True, **_listing_filters(**scope))
+    if hasattr(store.sessions, "listing_counts_with_settled"):
+        return store.sessions.listing_counts_with_settled(query, exclude_threads=exclude_threads)
+    total, archived = store.sessions.listing_counts(query, exclude_threads=exclude_threads)
+    return total, archived, 0, {}
+
+
+def _list_scope(
+    home: Path, *, source, sources, exclude_sources, cwd_prefix, min_messages, archived, settled: str = "include",
+) -> dict:
     """The ``list_sessions_rich`` / ``listing_counts`` filters of one list request."""
     # Source scoping: the desktop splits recents (exclude=cron) from
     # the cron-jobs section (source=cron) into two independent lists.
@@ -343,27 +389,32 @@ def _list_scope(home: Path, *, source, sources, exclude_sources, cwd_prefix, min
         exclude_sources=exclude_list or None, cwd_prefix=(cwd_prefix or None),
         min_message_count=max(0, min_messages), include_archived=archived == "include",
         archived_only=archived == "only", include_subagents=include_subagents,
-        exclude_threads=True)
+        settled=settled, exclude_threads=True)
 
 
-# (store, filters) -> (journal cursor, total, archived_count) of the last answer. A list's totals move
-# only when a journaled session row does, so an empty ``changed_since`` read at that same cursor can
+# (store, filters) -> (journal cursor, total, archived_count, settled_count, settled_counts_by_workspace) of the last answer.
+# A list's totals move only when a journaled session row does, so an empty ``changed_since`` read at that same cursor can
 # answer from here without opening the store.
-_LIST_TOTALS: dict[tuple, tuple[str, int, int]] = {}
+_LIST_TOTALS: dict[tuple, tuple[str, int, int, int, dict[str, int]]] = {}
 
 
 def _totals_key(db_path, scope: dict) -> tuple:
     return os.path.realpath(db_path), json.dumps(scope, sort_keys=True)
 
 
-def _list_payload(db_path, row_profile, sessions, total, archived_count, limit, offset, extra):
+def _list_payload(
+    db_path, row_profile, sessions, total, archived_count, limit, offset, extra,
+    *, settled_count: int = 0, settled_counts_by_workspace: Optional[dict[str, int]] = None,
+):
     # ``storage`` tells an empty page apart from an unreadable store (#72046); same
     # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
     health = storage_health(profile_scope(home=Path(db_path).parent))
     storage = {row_profile: StorageState.CORRUPT.value} if health.storage_state() is StorageState.CORRUPT else {}
     from tui_gateway.inbox_summaries import summary_scope
     return {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
-            "archived_count": archived_count, "storage": storage,
+            "archived_count": archived_count, "settled_count": settled_count,
+            "settled_counts_by_workspace": dict(settled_counts_by_workspace or {}),
+            "storage": storage,
             "inbox_summary_scope": summary_scope(row_profile, replies_complete=not storage), **extra}
 
 
@@ -378,17 +429,95 @@ def _unchanged_delta(db_path, scope: dict, changed_since: str, limit: int, row_p
     last = _LIST_TOTALS.get(_totals_key(db_path, scope))
     if cursor is None or last is None or last[0] != cursor:
         return None
-    return _list_payload(db_path, row_profile, [], last[1], last[2], limit, 0,
-                         {"delta": True, "repair": False, "tombstones": [], "change_cursor": cursor})
+    return _list_payload(
+        db_path, row_profile, [], last[1], last[2], limit, 0,
+        {"delta": True, "repair": False, "tombstones": [], "change_cursor": cursor},
+        settled_count=last[3], settled_counts_by_workspace=last[4],
+    )
 
 
-def _remember_listing_totals(db_path, scope, cursor_fields, total, archived_count):
+def _remember_listing_totals(
+    db_path, scope, cursor_fields, total, archived_count,
+    settled_count: int = 0, settled_counts_by_workspace: Optional[dict[str, int]] = None,
+):
     """Only reuse counts under a cursor captured before reading this page."""
     cursor = cursor_fields.get("change_cursor")
     if isinstance(cursor, str) and cursor:
         if len(_LIST_TOTALS) >= 64:
             _LIST_TOTALS.clear()
-        _LIST_TOTALS[_totals_key(db_path, scope)] = (cursor, total, archived_count)
+        _LIST_TOTALS[_totals_key(db_path, scope)] = (
+            cursor, total, archived_count, settled_count, dict(settled_counts_by_workspace or {}),
+        )
+
+
+def _fetch_sessions_window(
+    store, db_path, scope: dict, *, limit: int, offset: int, order: str, settled: str, full: bool,
+    changed_since: Optional[str], change_cursor: bool, parsed_settled_cursor: Optional[tuple[float, str]],
+) -> tuple[Optional[list[dict]], int, dict, Optional[dict]]:
+    """Fetch either a delta window or a full/keyset session page; returns ``(sessions, offset, cursor_fields, repair_resp)``."""
+    cursor_fields: dict = {}
+    if changed_since is not None:
+        from tui_gateway import session_change_cursor as changes
+        if changes.listing_is_tracked(source=scope["source"], sources=scope["sources"],
+                                      exclude_sources=scope["exclude_sources"],
+                                      include_subagents=scope["include_subagents"]):
+            from types import SimpleNamespace
+            cursor_store = SimpleNamespace(db_path=db_path, get_compression_lineage=store.lineage.lineage)
+            answer = changes.delta(cursor_store, changed_since, lambda ids: _listing_rows(store,
+                limit=len(ids), offset=0, order_by_last_active=order == "recent", order=order,
+                compact_rows=not full, include_pinned=settled != "only", root_ids=ids, **scope))
+        else:  # the filter lists sessions the journal never tracks: a delta could miss them
+            answer = None
+        if answer is None or answer["repair"]:
+            return None, 0, {}, {"sessions": [], "tombstones": [], "delta": True, "repair": True,
+                                 "change_cursor": None, "limit": limit, "offset": 0}
+        return answer["rows"], 0, {
+            "delta": True, "repair": False, "tombstones": answer["tombstones"],
+            "change_cursor": answer["change_cursor"],
+        }, None
+    if change_cursor:
+        from tui_gateway import session_change_cursor as changes
+        changes.refresh(db_path)  # the cursor must not be newer than these rows
+        cursor_fields = {"change_cursor": changes.current_cursor(db_path)}
+    use_keyset = order == "settled" and limit > 0
+    fetch_limit = limit + 1 if use_keyset else limit
+    fetch_offset = 0 if parsed_settled_cursor is not None else offset
+    sessions = _listing_rows(
+        store, limit=fetch_limit, offset=fetch_offset, order_by_last_active=order == "recent",
+        order=order, settled_cursor=parsed_settled_cursor, compact_rows=not full,
+        include_pinned=settled != "only", **scope,
+    )
+    if use_keyset:
+        has_more = len(sessions) > limit
+        sessions = sessions[:limit]
+        cursor_fields["next_settled_cursor"] = (
+            _format_settled_cursor(sessions[-1]) if has_more and sessions else None
+        )
+    return sessions, offset, cursor_fields, None
+
+
+def _decorate_session_list_rows(store, db_path, sessions: list[dict], row_profile: str, *, full: bool) -> None:
+    """Attach replies, attention, active flag, profile ownership and JSON booleans in place."""
+    now = time.time()
+    from tui_gateway.inbox_summaries import page_attention, page_replies
+    attention = page_attention(sessions, db_path.parent)
+    replies = page_replies(store, sessions)
+    for s in sessions:
+        if s["id"] in replies:
+            s["last_assistant_reply"] = replies[s["id"]]
+        if s["id"] in attention:
+            s["attention"] = attention[s["id"]]
+        s["is_active"] = _is_active(s, now)
+        s["profile"] = row_profile
+        s["is_default_profile"] = row_profile == "default"
+        # SQLite stores the flags as 0/1; expose real JSON booleans (settle_after_run fence stays internal!).
+        s["archived"] = bool(s.get("archived"))
+        s["pinned"] = bool(s.get("pinned"))
+        s["settled"] = bool(s.get("settled"))
+        s["settled_at"] = s.get("settled_at")
+        s["settle_after_run"] = bool(s.get("settle_after_run"))
+    if not full:
+        _strip_session_list_rows(sessions)
 
 
 # ``le=100`` on limit: an unbounded limit lets one request drag every session
@@ -397,14 +526,21 @@ def _remember_listing_totals(db_path, scope, cursor_fields, total, archived_coun
 def get_sessions(
     request: Request,
     limit: int = Query(20, ge=0, le=100), offset: int = Query(0, ge=0), min_messages: int = 0,
-    archived: str = "exclude", order: str = "created", source: str | None = None, sources: str | None = None,
+    archived: str = "exclude", settled: str = "include", order: str = "created",
+    settled_cursor: Optional[str] = None,
+    source: str | None = None, sources: str | None = None,
     exclude_sources: str | None = None, cwd_prefix: str | None = None, full: bool = False,
     profile: Optional[str] = None, changed_since: Optional[str] = None, change_cursor: bool = False):
     """List sessions.
 
     ``order=recent`` sorts by latest activity across the compression chain, so
     a long-running chat stays on page one after it auto-compresses onto a fresh
-    id.  Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
+    id.  ``order=settled`` sorts by ``settled_at DESC, id DESC`` with keyset
+    pagination via ``settled_cursor=<settled_at>:<session_id>``.
+    Rows omit ``system_prompt`` / ``model_config`` unless ``full=1``.
+
+    ``settled`` defaults to ``"include"`` for backward compatibility with older clients (R14);
+    pass ``settled=exclude`` on active lists or ``settled=only`` on Settled/Done shelves.
 
     Change cursor (``tui_gateway.session_change_cursor``, additive): ``change_cursor=1`` adds the
     scope's ``change_cursor`` (taken before the rows are read; use page one's). ``changed_since=<cursor>``
@@ -416,16 +552,25 @@ def get_sessions(
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(
             status_code=400, detail="archived must be one of: exclude, only, include")
-    if order not in ("created", "recent"):
-        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+    if settled not in ("include", "exclude", "only"):
+        raise HTTPException(
+            status_code=400, detail="settled must be one of: include, exclude, only")
+    if order not in ("created", "recent", "settled"):
+        raise HTTPException(status_code=400, detail="order must be one of: created, recent, settled")
+    parsed_settled_cursor = _parse_settled_cursor(settled_cursor)
     profile_name = _cron_profile_home(profile)[0] if profile else None
-    query = dict(source=source, sources=sources, exclude_sources=exclude_sources, cwd_prefix=cwd_prefix,
-                 min_messages=min_messages, archived=archived)
+
+    def _build_scope(home_dir: Path) -> dict:
+        return _list_scope(
+            home_dir, source=source, sources=sources, exclude_sources=exclude_sources,
+            cwd_prefix=cwd_prefix, min_messages=min_messages, archived=archived, settled=settled,
+        )
+
     try:
         scope = None
         if changed_since is not None:
             db_path = _session_db_path_for_profile(profile)
-            scope = _list_scope(db_path.parent, **query)
+            scope = _build_scope(db_path.parent)
             unchanged = _unchanged_delta(db_path, scope, changed_since, limit, profile_name or _cron_default_profile())
             if unchanged is not None:
                 return unchanged
@@ -434,63 +579,23 @@ def get_sessions(
             db_path = store_location(store.scope)
             if db_path is None:
                 raise HTTPException(status_code=503, detail="Session store location is unavailable.")
-            scope = scope or _list_scope(db_path.parent, **query)
-            cursor_fields: dict = {}
-            if changed_since is not None:
-                from tui_gateway import session_change_cursor as changes
-                if changes.listing_is_tracked(source=scope["source"], sources=scope["sources"],
-                                              exclude_sources=scope["exclude_sources"],
-                                              include_subagents=scope["include_subagents"]):
-                    from types import SimpleNamespace
-                    cursor_store = SimpleNamespace(
-                        db_path=db_path, get_compression_lineage=store.lineage.lineage)
-                    answer = changes.delta(cursor_store, changed_since, lambda ids: _listing_rows(store,
-                        limit=len(ids), offset=0, order_by_last_active=order == "recent",
-                        compact_rows=not full, include_pinned=True, root_ids=ids, **scope))
-                else:  # the filter lists sessions the journal never tracks: a delta could miss them
-                    answer = None
-                if answer is None or answer["repair"]:
-                    return {"sessions": [], "tombstones": [], "delta": True, "repair": True,
-                            "change_cursor": None, "limit": limit, "offset": 0}
-                sessions, offset = answer["rows"], 0
-                cursor_fields = {"delta": True, "repair": False, "tombstones": answer["tombstones"],
-                                 "change_cursor": answer["change_cursor"]}
-            else:
-                if change_cursor:
-                    from tui_gateway import session_change_cursor as changes
-                    changes.refresh(db_path)  # the cursor must not be newer than these rows
-                    cursor_fields = {"change_cursor": changes.current_cursor(db_path)}
-                sessions = _listing_rows(store,
-                    limit=limit,
-                    offset=offset,
-                    order_by_last_active=order == "recent",
-                    # Skip the system_prompt blob inside SQLite too (pairs with
-                    # _strip_session_list_rows below).
-                    compact_rows=not full,
-                    include_pinned=True,
-                    **scope)
-            total, archived_count = _listing_counts(store, **scope)
-            _remember_listing_totals(db_path, scope, cursor_fields, total, archived_count)
-            now = time.time()
+            scope = scope or _build_scope(db_path.parent)
+            sessions, offset, cursor_fields, repair_resp = _fetch_sessions_window(
+                store, db_path, scope, limit=limit, offset=offset, order=order, settled=settled, full=full,
+                changed_since=changed_since, change_cursor=change_cursor,
+                parsed_settled_cursor=parsed_settled_cursor,
+            )
+            if repair_resp is not None or sessions is None:
+                return repair_resp
+            total, archived_count, settled_count, settled_by_ws = _listing_counts_with_settled(store, **scope)
+            _remember_listing_totals(
+                db_path, scope, cursor_fields, total, archived_count, settled_count, settled_by_ws,
+            )
             row_profile = profile_name or _cron_default_profile()
-            from tui_gateway.inbox_summaries import page_attention, page_replies
-            attention = page_attention(sessions, db_path.parent)
-            replies = page_replies(store, sessions)
-            for s in sessions:
-                if s["id"] in replies:
-                    s["last_assistant_reply"] = replies[s["id"]]
-                if s["id"] in attention:
-                    s["attention"] = attention[s["id"]]
-                s["is_active"] = _is_active(s, now)
-                s["profile"] = row_profile
-                s["is_default_profile"] = row_profile == "default"
-                # SQLite stores the flags as 0/1; expose real JSON booleans.
-                s["archived"] = bool(s.get("archived"))
-                s["pinned"] = bool(s.get("pinned"))
-            if not full:
-                _strip_session_list_rows(sessions)
+            _decorate_session_list_rows(store, db_path, sessions, row_profile, full=full)
             return _conditional_list_response(request, _list_payload(
-                db_path, row_profile, sessions, total, archived_count, limit, offset, cursor_fields))
+                db_path, row_profile, sessions, total, archived_count, limit, offset, cursor_fields,
+                settled_count=settled_count, settled_counts_by_workspace=settled_by_ws))
     except HTTPException:
         raise
     except StoreReplaced as exc:
@@ -641,7 +746,10 @@ async def search_sessions(
                         "preview": entry.preview or None,
                         "parent_session_id": row.parent_session_id,
                         "profile": _serving_profile(profile),
-                        "archived": row.archived})
+                        "archived": row.archived,
+                        "settled": bool(row.settled),
+                        "settled_at": row.settled_at,
+                        "settle_after_run": bool(row.settle_after_run)})
                 else:
                     payload["id"] = sid
                 seen[root] = payload
@@ -872,6 +980,10 @@ def _enrich_session_detail_row(
     session["profile"] = serving_profile
     session["is_default_profile"] = serving_profile == "default"
     session["thread_parent_id"] = thread_parent_id
+    # SQLite stores settled as 0/1 and settle_after_run as an internal fence string; expose booleans.
+    session["settled"] = bool(session.get("settled"))
+    session["settled_at"] = session.get("settled_at")
+    session["settle_after_run"] = bool(session.get("settle_after_run"))
     from hermes_cli.web_routers.cron import cron_run_scheduler_owned
 
     if session.get("source") == "cron" and (identity := store.sessions.cron_run_identity(sid)) is not None:
@@ -1627,8 +1739,10 @@ async def rename_session_endpoint(session_id: str, body: SessionRename, request:
         # Read stamps cover the whole compression family, never a foreign segment.
         # The owner below still performs the sole revision-fenced write.
         await asyncio.to_thread(_with_db, body.profile, _check_read_family, read_only=True)
-    payload = {key: getattr(body, key) for key in ('title', 'archived', 'hidden', 'pinned', 'unread', 'read_through_row_id')
-               if getattr(body, key) is not None}
+    payload = {key: getattr(body, key) for key in (
+        'title', 'archived', 'hidden', 'pinned', 'unread', 'read_through_row_id',
+        'settled', 'when_done', 'settle_after_run', 'cascade_children',
+    ) if getattr(body, key) is not None}
     if 'project_membership' in body.model_fields_set:
         if body.project_membership is None:
             raise HTTPException(status_code=400, detail='invalid_params')

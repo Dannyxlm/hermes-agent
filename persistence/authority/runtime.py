@@ -66,7 +66,18 @@ __all__ = [
 ]
 
 #: The sidebar metadata fields and their exact value types.
-METADATA_FIELDS: Mapping[str, type] = {"title": str, "archived": bool, "hidden": bool, "pinned": bool, "unread": bool, "read_through_row_id": int}
+METADATA_FIELDS: Mapping[str, type] = {
+    "title": str,
+    "archived": bool,
+    "hidden": bool,
+    "pinned": bool,
+    "unread": bool,
+    "read_through_row_id": int,
+    "settled": bool,
+    "when_done": bool,
+    "settle_after_run": bool,
+    "cascade_children": bool,
+}
 
 #: The rewind refusal's ``detail`` for a target compaction summarized; clients match the ``compacted:`` prefix.
 COMPACTED_TARGET_DETAIL = "compacted: target user message was summarized when the session was compressed"
@@ -329,9 +340,16 @@ class Sidebar(_Command):
     pinned: bool | None = None
     unread: bool | None = None
     read_through_row_id: int | None = None
+    settled: bool | None = None
+    when_done: bool | None = None
+    settle_after_run: bool | None = None
+    cascade_children: bool | None = None
     project_membership: ProjectMembership | None = None
     operation: ClassVar[str] = "sidebar"
-    _keys: ClassVar[tuple[str, ...]] = ("title", "archived", "hidden", "pinned", "unread", "read_through_row_id")
+    _keys: ClassVar[tuple[str, ...]] = (
+        "title", "archived", "hidden", "pinned", "unread", "read_through_row_id",
+        "settled", "when_done", "settle_after_run", "cascade_children",
+    )
 
     def payload(self) -> dict[str, Any]:
         # Named, not zero-argument super(): ``slots=True`` rebuilds the class, and that form then
@@ -406,6 +424,25 @@ def _parse_transcript(operation: str, payload: dict[str, Any]) -> MutationComman
     return None
 
 
+def _valid_settle_sidebar(payload: dict[str, Any]) -> bool:
+    """Validate settled/when_done/settle_after_run/cascade_children combinations on ``sidebar``."""
+    settled = payload.get("settled")
+    when_done = payload.get("when_done")
+    sar = payload.get("settle_after_run")
+    has_settle_intent = settled is True or when_done is True or sar is True
+    if "cascade_children" in payload and not (has_settle_intent or "settled" in payload or "when_done" in payload or "settle_after_run" in payload):
+        return False
+    if when_done is False and "settled" not in payload and "settle_after_run" not in payload:
+        return False
+    if settled is False and (when_done is True or sar is True):
+        return False
+    if payload.get("archived") is True and has_settle_intent:
+        return False
+    if settled is True and (payload.get("pinned") is True or payload.get("unread") is True):
+        return False
+    return True
+
+
 def _parse_metadata(operation: str, payload: dict[str, Any]) -> MutationCommand:
     required = {"rename": {"title"}, "archive": {"archived"}}
     allowed_sidebar = METADATA_FIELDS.keys() | {"project_membership"}
@@ -419,6 +456,8 @@ def _parse_metadata(operation: str, payload: dict[str, Any]) -> MutationCommand:
     membership = parse_project_membership(payload["project_membership"]) if "project_membership" in payload else None
     scalars = {key: value for key, value in payload.items() if key != "project_membership"}
     if any(type(value) is not METADATA_FIELDS[key] for key, value in scalars.items()):
+        raise AuthorityRefusal("invalid_params")
+    if operation == "sidebar" and not _valid_settle_sidebar(scalars):
         raise AuthorityRefusal("invalid_params")
     if operation == "rename":
         return Rename(scalars["title"])

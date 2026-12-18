@@ -115,6 +115,9 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
+        from ._settle import reopen_settled_on_admission_conn
+        reopen_settled_on_admission_conn(
+            conn, session_id=session_id, principal_id=principal_id, request_id=request_id, payload=payload)
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
 
@@ -278,6 +281,10 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
         finish_for_session(conn, row['target_session_id'], result_cause(result, outcome=outcome), turn_only=True)
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
+        from ._settle import apply_session_settle_on_completion
+        apply_session_settle_on_completion(
+            holder, conn, session_id=row['target_session_id'], admission_id=admission_id,
+            generation=generation, outcome=outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
@@ -294,6 +301,8 @@ def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
             raise AuthorityRefusal('stale_generation')
         if row['status'] == 'queued':
             conn.execute(_CANCEL_QUEUED, (admission_id,))
+            from ._settle import clear_settle_after_run_on_conn
+            clear_settle_after_run_on_conn(conn, [row['target_session_id']], unsettle=False)
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
 
@@ -411,11 +420,27 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
         _epoch(conn, epoch)
         from ..workers._runtime_workers import retire_stale_children
         retire_stale_children(conn, epoch)
+        stale_worker_sids = [
+            r[0] for r in conn.execute(
+                "SELECT DISTINCT session_id FROM worker_executions WHERE status IN ('registered','running') AND owner_epoch!=?",
+                (epoch,),
+            ).fetchall()
+        ]
+        stale_adm_sids = [
+            r[0] for r in conn.execute(
+                "SELECT DISTINCT target_session_id FROM session_admissions WHERE status='started' AND owner_epoch!=?",
+                (epoch,),
+            ).fetchall()
+        ]
         conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch!=?", (epoch,))
         # A steer handed to a lost claim may or may not have reached its agent: never replayed.
         conn.execute("UPDATE session_admissions SET outcome='interrupted' WHERE status='terminal' AND outcome=? "
                      "AND owner_epoch!=?", (STEERING, epoch))
-        return conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=?", (epoch,)).rowcount
+        recovered = conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=?", (epoch,)).rowcount
+        if stale_worker_sids or stale_adm_sids:
+            from ._settle import clear_settle_after_run_on_conn
+            clear_settle_after_run_on_conn(conn, [*stale_worker_sids, *stale_adm_sids], unsettle=False)
+        return recovered
     return holder._execute_write(write)
 
 
@@ -471,6 +496,9 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         _retire_admission_workers(conn, row, row['owner_epoch'])
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                      (outcome, admission_id))
+        from ._settle import clear_settle_after_run_on_conn
+        clear_settle_after_run_on_conn(
+            conn, [row['target_session_id']], unsettle=(outcome in ('failed', 'interrupted')))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)

@@ -43,7 +43,56 @@ def _metadata(repo: Any, session_id: str, payload: Mapping[str, Any]) -> tuple[s
     store = repo._backend
     affected: set[str] = set()
     result: dict[str, Any] = {}
+    if "archived" in payload:
+        arch_val = bool(payload["archived"])
+        values: dict[str, Any] = {"archived": arch_val, "auto_archived": False}
+        if arch_val:
+            values.update({"settled": False, "settled_at": None, "settle_after_run": None})
+        affected.update(store.sessions._set_lineage_flag(store.scope, SessionId(session_id), values))
+        if arch_val:
+            affected.update(store.sessions._retire_canonical_bot_chat(store.scope, session_id))
+        result["archived"] = arch_val
+    if {"settled", "when_done", "settle_after_run", "cascade_children"} & payload.keys():
+        settled_val = payload.get("settled")
+        when_done = bool(payload.get("when_done"))
+        sar_val = payload.get("settle_after_run")
+        now = time.time()
+        if sar_val is False and settled_val is None and not when_done:
+            affected.update(store.sessions._set_lineage_flag(store.scope, SessionId(session_id), {"settle_after_run": None}))
+            result["settle_after_run"] = False
+        elif settled_val is False:
+            affected.update(store.sessions._set_lineage_flag(
+                store.scope, SessionId(session_id),
+                {"settled": False, "settled_at": None, "unsettled_at": now, "settle_after_run": None},
+            ))
+            result.update({"settled": False, "settled_at": None, "unsettled_at": now, "settle_after_run": False})
+        else:
+            row = repo._tables()["sessions"].get(session_id)
+            if row is not None and row.get("hidden") and (row.get("title") or "") == "Bot Chat":
+                raise AuthorityRefusal("bot_chat_protected")
+            if row is not None and row.get("archived"):
+                raise AuthorityRefusal("invalid_params")
+            if row is not None and row.get("settled"):
+                affected.update(store.sessions._lineage_ids(repo._tables()["sessions"], session_id))
+                result.update({
+                    "settled": True, "settled_at": row.get("settled_at"), "settle_after_run": False,
+                    "pinned": bool(row.get("pinned")), "previous_pinned": False,
+                    "previous_last_read_at": row.get("last_read_at"), "already_settled": True,
+                })
+            else:
+                prev_pinned = bool(row.get("pinned")) if row else False
+                prev_read = row.get("last_read_at") if row else None
+                affected.update(store.sessions._set_lineage_flag(
+                    store.scope, SessionId(session_id),
+                    {"settled": True, "settled_at": now, "settle_after_run": None, "pinned": False, "last_read_at": now},
+                ))
+                result.update({
+                    "settled": True, "settled_at": now, "settle_after_run": False, "pinned": False, "unread": False,
+                    "previous_pinned": prev_pinned, "previous_last_read_at": prev_read,
+                })
     for key, value in payload.items():
+        if key in {"archived", "settled", "when_done", "settle_after_run", "cascade_children", "read_through_row_id"}:
+            continue
         if key == "title":
             # The listing shows a compressed conversation under its live tip's title, so the rename lands there; every
             # segment can rename that tip, so a committed write advances the whole lineage's revision.
@@ -68,12 +117,8 @@ def _metadata(repo: Any, session_id: str, payload: Mapping[str, Any]) -> tuple[s
             result["project_id"] = stored
             continue
         column = "last_read_at" if key == "unread" else key
-        values: dict[str, Any] = {column: (0.0 if value else time.time()) if key == "unread" else bool(value)}
-        if key == "archived":
-            values["auto_archived"] = False
+        values = {column: (0.0 if value else time.time()) if key == "unread" else bool(value)}
         affected.update(store.sessions._set_lineage_flag(store.scope, SessionId(session_id), values))
-        if key == "archived" and value:
-            affected.update(store.sessions._retire_canonical_bot_chat(store.scope, session_id))
         result[key] = value
     return affected, result
 

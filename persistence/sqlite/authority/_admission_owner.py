@@ -218,6 +218,8 @@ def _mark_unknown(holder, *, epoch, admission_id, generation, transfers=None):
         # A steer it carried is never replayed: interrupted if delivered, else queued again.
         settle_steer_transfers(conn, epoch=epoch, generation=generation,
                                transfers=transfers, outcome='unknown')
+        from ._settle import clear_settle_after_run_on_conn
+        clear_settle_after_run_on_conn(conn, [current['target_session_id']], unsettle=False)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (current['target_session_id'],))
         return 'unknown'
     return holder._execute_write(write)

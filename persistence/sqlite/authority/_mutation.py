@@ -35,7 +35,7 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
                            request_id: str, expected_revision: int,
                            operation: str, payload: dict, expected_generation: int | None = None,
                            live_guard=None, history=None, prepare_only=False, prepared=None, media_root=None,
-                           owner=None, profile_dir=None):
+                           owner=None, profile_dir=None, profile_id=None):
     """Commit a closed metadata edit and its retry receipt in the same transaction.
 
     Returns ``(result, gone, replayed)``: the receipt result, the session-gone event the commit owes its caller
@@ -97,7 +97,8 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
                 require_idle(holder, conn, list({session_id, snapshot['target']}))
             return {'snapshot': snapshot}, None, False
         affected, projection = apply_action(holder, conn, session_id, operation, payload, prepared=prepared,
-                                            media_root=media_root, owner=owner, memberships=memberships)
+                                            media_root=media_root, owner=owner, memberships=memberships,
+                                            profile_id=profile_id)
         gone = None
         if operation == 'delete':
             gone = SessionGone(tuple(projection.get('deleted_ids') or (session_id,)), 'delete')
@@ -116,7 +117,7 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
 
 
 def apply_action(holder, conn, session_id, operation, payload, *, prepared=None, media_root=None, owner=None,
-                 memberships=None):
+                 memberships=None, profile_id=None):
     if operation == 'compress':
         from ._mutation_publish import compress_in_transaction
         return compress_in_transaction(holder, conn, session_id, payload, prepared)
@@ -135,9 +136,29 @@ def apply_action(holder, conn, session_id, operation, payload, *, prepared=None,
     from ..conversation._store.compression import _compression_tip_on
     from ..conversation._store.sessions import _LINEAGE_CTE_SQL, _set_lineage_column_in_transaction
     from ..conversation._store.titles import _retire_canonical_bot_chat_in_transaction, _set_session_title_in_transaction, sanitize_title
+    from ._settle import SETTLE_PAYLOAD_KEYS, apply_settle_in_transaction
     affected = set()
     result = {}
+    # Apply ``archived`` before settle so ``{archived: False, settled: True}`` unarchives first,
+    # and ``{archived: True}`` clears settled state via ``_set_lineage_column_in_transaction``.
+    if 'archived' in payload:
+        arch_val = payload['archived']
+        affected.update(_set_lineage_column_in_transaction(holder, conn, 'archived', session_id, int(arch_val)))
+        if arch_val:
+            # Desktop's Archive is this sidebar write: it retires the canonical Bot Chat like set_archived.
+            affected.update(_retire_canonical_bot_chat_in_transaction(holder, conn, session_id))
+        result['archived'] = arch_val
+    # Explicit settled / when_done / settle_after_run / cascade_children branch before remaining fields
+    # so Undo payloads like ``{settled: False, pinned: True, unread: True}`` restore pin/read state atomically.
+    if SETTLE_PAYLOAD_KEYS & payload.keys():
+        settle_affected, settle_result = apply_settle_in_transaction(
+            holder, conn, session_id, payload, owner=owner, own_profile=profile_id,
+        )
+        affected.update(settle_affected)
+        result.update(settle_result)
     for key, value in payload.items():
+        if key in SETTLE_PAYLOAD_KEYS or key == 'archived':
+            continue
         if key == 'title':
             # The listing shows a compressed conversation under its live tip's title, so a rename
             # addressed to an ended segment (a stale tab/row) lands there. Every segment can rename
@@ -173,9 +194,6 @@ def apply_action(holder, conn, session_id, operation, payload, *, prepared=None,
             result['project_id'] = stored
         else:
             affected.update(_set_lineage_column_in_transaction(holder, conn, key, session_id, int(value)))
-            if key == 'archived' and value:
-                # Desktop's Archive is this sidebar write: it retires the canonical Bot Chat like set_archived.
-                affected.update(_retire_canonical_bot_chat_in_transaction(holder, conn, session_id))
             result[key] = value
     return affected, result
 

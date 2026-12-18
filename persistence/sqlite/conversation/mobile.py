@@ -218,7 +218,7 @@ class SQLiteMobileReads:
                     return cached.signature
 
         with refusals(holder):
-            clauses, params = _session_filter_where(exclude_children=True)
+            clauses, params = _session_filter_where(exclude_children=True, settled="exclude")
             clauses.append("s.hidden = 0")
             # Metadata-only member scan (no per-session message subqueries).
             session_rows = holder._read_all(f"""
@@ -235,7 +235,7 @@ class SQLiteMobileReads:
                 SELECT s.id, s.parent_session_id, s.source, s.session_key, s.user_id,
                        s.model_config, s.started_at, s.ended_at, s.end_reason, s.title,
                        s.archived, s.hidden, s.last_read_at, s.last_activity_at,
-                       s.message_count, s.transcript_revision
+                       s.message_count, s.transcript_revision, s.settled
                 FROM sessions s JOIN members m ON m.id = s.id
                 ORDER BY s.id
             """, params)

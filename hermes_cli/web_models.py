@@ -327,6 +327,10 @@ class SessionRename(BaseModel):
     # With ``unread: false``: the newest reply row the client displayed. The stamp is that reply's time (never
     # later than now), so a reply that landed meanwhile stays unread. Advertised as the ``read_through`` feature.
     read_through_row_id: Optional[StrictInt] = Field(None, gt=0)
+    settled: Optional[StrictBool] = None
+    when_done: Optional[StrictBool] = None
+    settle_after_run: Optional[StrictBool] = None
+    cascade_children: Optional[StrictBool] = None
     project_membership: Optional[ProjectMembershipEdit] = None
     profile: Optional[str] = None  # session owned by another profile (opens its state.db)
 

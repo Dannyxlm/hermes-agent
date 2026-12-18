@@ -17,7 +17,10 @@ from tests.tui_gateway.test_methods_mobile import mobile_home, rpc
 from tui_gateway import server, server_requests, session_change_cursor
 
 PHONE_EXCLUDES = "acp,cron,kanban,oneshot,subagent,tool,telegram"
-LEGACY_KEYS = {"sessions", "total", "limit", "offset", "archived_count", "storage", "inbox_summary_scope"}
+LEGACY_KEYS = {
+    "sessions", "total", "limit", "offset", "archived_count",
+    "settled_count", "settled_counts_by_workspace", "storage", "inbox_summary_scope",
+}
 
 
 class Peer:

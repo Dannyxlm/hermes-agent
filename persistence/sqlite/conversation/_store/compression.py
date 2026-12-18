@@ -346,8 +346,9 @@ def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_sess
                    parent_session_id, cwd, git_branch, git_repo_root,
                    profile_name, user_id, session_key, chat_id, chat_type,
                    thread_id, display_name, origin_json, pinned, started_at,
-                   archived, auto_archived, project_id
-                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   archived, auto_archived, project_id,
+                   settled, settled_at, unsettled_at, settle_after_run
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             child_session_id, source, created_source, model, json.dumps(model_config) if model_config else None,
             system_prompt_hash, parent["tool_names"], parent_session_id, cwd or parent["cwd"], parent["git_branch"],
@@ -361,7 +362,11 @@ def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_sess
             # archived (a mixed lineage let the sweep re-stamp its fresh tip as auto-archived).
             (parent["archived"] or 0) if continuation else 0,
             (parent["auto_archived"] or 0) if continuation else 0,
-            parent["project_id"] if inherit_project else None),
+            parent["project_id"] if inherit_project else None,
+            int(parent["settled"] or 0) if continuation else 0,
+            parent["settled_at"] if continuation else None,
+            parent["unsettled_at"] if continuation else None,
+            parent["settle_after_run"] if continuation else None),
     )
 
 
@@ -428,7 +433,7 @@ def _publish_compression_child_on_conn(
                       user_id, session_key, chat_id, chat_type,
                       thread_id, display_name, origin_json, profile_name, tool_names,
                       archived, auto_archived, pinned, model_config, created_source,
-                      project_id
+                      project_id, settled, settled_at, unsettled_at, settle_after_run
                FROM sessions WHERE id = ?""",
         (parent_session_id,),
     ).fetchone()

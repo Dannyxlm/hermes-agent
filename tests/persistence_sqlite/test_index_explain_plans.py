@@ -13,6 +13,7 @@ PINNED = "idx_sessions_listing_pinned"
 THREAD = "idx_work_launches_thread_child"
 VISIBLE = "idx_sessions_visible_msg1_source"
 DELEGATE = "idx_sessions_delegate_from"
+SETTLED = "idx_sessions_settled_live"
 
 
 @pytest.fixture
@@ -155,7 +156,44 @@ def test_no_wide_listing_or_unusable_usage_index(db):
     assert "idx_sessions_listing_scope" not in indexes
     # usage_totals uses COALESCE(archived, 0) = 0. A plain archived predicate cannot serve it.
     plain_archived = re.compile(r"\barchived\s*=\s*0\b", re.IGNORECASE)
-    assert {name for name, sql in indexes.items() if sql and plain_archived.search(sql)} == {VISIBLE}
+    assert {name for name, sql in indexes.items() if sql and plain_archived.search(sql)} == {VISIBLE, SETTLED}
+
+
+def test_settled_only_uses_partial_index_and_keyset_cursor(db):
+    db.connection.executemany(
+        """INSERT INTO sessions(id,source,started_at,archived,hidden,pinned,settled,settled_at)
+           VALUES (?,'cli',?,?,?,?,?,?)""",
+        [
+            ("s-newest", 1, 0, 0, 0, 1, 300.0),
+            ("s-tie-b", 2, 0, 0, 0, 1, 200.0),
+            ("s-tie-a", 3, 0, 0, 0, 1, 200.0),
+            ("s-oldest", 4, 0, 0, 0, 1, 100.0),
+            ("s-active", 5, 0, 0, 1, 0, None),
+            ("s-archived", 6, 1, 0, 0, 1, 400.0),
+        ],
+    )
+    db.connection.commit()
+    _assert_plan_and_parity(
+        db,
+        SETTLED,
+        lambda: _listed_ids(
+            db, settled="only", order_by_settled=True, include_pinned=True, limit=10,
+        ),
+        ["s-newest", "s-tie-b", "s-tie-a", "s-oldest"],
+    )
+    # Reinstall index for keyset cursor verification.
+    db.connection.executescript(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_settled_live "
+        "ON sessions(settled_at DESC, id DESC) WHERE archived = 0 AND settled = 1;"
+    )
+    _assert_plan_and_parity(
+        db,
+        SETTLED,
+        lambda: _listed_ids(
+            db, settled="only", order_by_settled=True, settled_cursor=(200.0, "s-tie-b"), limit=10,
+        ),
+        ["s-tie-a", "s-oldest"],
+    )
 
 
 def _session_write_frames(db, path, *, wide):

@@ -263,6 +263,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     transcript_revision INTEGER NOT NULL DEFAULT 0,
     prompt_cache_clock TEXT,
     project_id TEXT,
+    settled INTEGER NOT NULL DEFAULT 0,
+    settled_at REAL,
+    unsettled_at REAL,
+    settle_after_run TEXT,
     FOREIGN KEY (parent_session_id) REFERENCES sessions(id),
     FOREIGN KEY (system_prompt_hash) REFERENCES system_prompts(hash)
 );
@@ -652,7 +656,7 @@ _STRUCTURE_REVISION_BUMP = (
 )
 _STRUCTURE_PLACEMENT_COLUMNS = (
     "archived", "cwd", "end_reason", "git_branch", "git_repo_root",
-    "hidden", "parent_session_id", "pinned", "profile_name", "project_id", "source",
+    "hidden", "parent_session_id", "pinned", "profile_name", "project_id", "settled", "source",
 )
 _STRUCTURE_UPDATE_FIELDS = ", ".join((*_STRUCTURE_PLACEMENT_COLUMNS, "message_count"))
 _STRUCTURE_UPDATE_CHANGES = "\n  OR ".join(
@@ -862,6 +866,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_model_config_key_live
     ON sessions(started_at DESC)
     WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$.cron_inbox') IS NOT NULL
       AND COALESCE(end_reason, '') != 'compression';
+CREATE INDEX IF NOT EXISTS idx_sessions_settled_live
+    ON sessions(settled_at DESC, id DESC)
+    WHERE archived = 0 AND settled = 1;
 """
 
 

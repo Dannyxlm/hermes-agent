@@ -41,9 +41,11 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from typing import Any, Callable
 
 from approval.clarify_batch import settle_batch
@@ -312,6 +314,45 @@ def _emit_cancel(req: ServerRequest, reason: str) -> None:
         _emit("request.cancel", req.sid, payload)
 
 
+def _stored_ids_for_runtime_sid(sid: str) -> set[str]:
+    """Return *sid* plus stored ``session_key`` / ``agent.session_id`` mapped from ``tui_gateway.server._sessions``."""
+    target_ids = {sid}
+    server_mod = sys.modules.get("tui_gateway.server")
+    if server_mod is not None:
+        sessions_map = getattr(server_mod, "_sessions", None)
+        if isinstance(sessions_map, dict):
+            sess = sessions_map.get(sid)
+            if isinstance(sess, dict):
+                if sk := sess.get("session_key"):
+                    target_ids.add(str(sk))
+                if agent_sid := getattr(sess.get("agent"), "session_id", None):
+                    target_ids.add(str(agent_sid))
+    return target_ids
+
+
+def _disarm_settled_for_human_request(req: ServerRequest) -> None:
+    """Clear ``settled`` and ``settle_after_run`` when a human-answered sidecar request opens (off ``_lock``)."""
+    from .human_input import HUMAN_METHODS
+
+    if req.method not in HUMAN_METHODS or not req.sid or not req.profile_home:
+        return
+    try:
+        from pathlib import Path
+        db_path = Path(req.profile_home) / "state.db"
+        if not db_path.exists():
+            return
+        target_ids = _stored_ids_for_runtime_sid(req.sid)
+        from persistence_assembly import open_persistence, profile_scope
+        store = open_persistence(profile_scope(home=Path(req.profile_home)))
+        try:
+            for sid in target_ids:
+                store.runtime.disarm_settled_for_ask(sid)
+        finally:
+            store.close()
+    except Exception:  # health: allow BLE001 -- best-effort disarm never breaks a request
+        logger.debug("sidecar settled disarm on %s failed for %s", req.method, req.sid, exc_info=True)
+
+
 def _register(req: ServerRequest) -> None:
     from tui_gateway.contracts import registry as contracts
 
@@ -335,6 +376,7 @@ def _register(req: ServerRequest) -> None:
         req.writing = True
         _open[req.id] = req
     _attention_changed(req)
+    _disarm_settled_for_human_request(req)
     try:
         (req.transport.write if req.transport is not None else _write)(frame)
     finally:
@@ -627,6 +669,26 @@ def has_pending_human(sid: str) -> bool:
     from .human_input import HUMAN_METHODS
     with _lock:
         return any(req.sid == sid and req.method in HUMAN_METHODS and not req.expired() for req in _open.values())
+
+
+def has_pending_human_for_stored(stored_ids: Iterable[str]) -> bool:
+    """Return True when any unexpired open human-input request belongs to a stored id in *stored_ids*.
+
+    Sidecar requests are keyed by the 8-hex runtime handle ``req.sid``; resolves each open request
+    via ``tui_gateway.server._sessions`` (``session_key`` / ``agent.session_id``) as well as direct
+    ``req.sid`` matches.
+    """
+    wanted = {str(s) for s in stored_ids if s}
+    if not wanted:
+        return False
+    from .human_input import HUMAN_METHODS
+    with _lock:
+        open_sids = {req.sid for req in _open.values() if req.method in HUMAN_METHODS and not req.expired()}
+    if not open_sids:
+        return False
+    if wanted & open_sids:
+        return True
+    return any(bool(wanted & _stored_ids_for_runtime_sid(rsid)) for rsid in open_sids)
 
 
 def scoped_pending(sid: str, *, profile_home: str) -> list[dict]:

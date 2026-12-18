@@ -11,7 +11,7 @@ from persistence.sqlite.conversation._store.sql_common import _id_chunks, _place
 
 from .sql_common import _sql_session_last_active
 
-SELECTION_COLUMNS = 's.id, s.started_at, s.ended_at, s.end_reason, s.archived, s.pinned'
+SELECTION_COLUMNS = 's.id, s.started_at, s.ended_at, s.end_reason, s.archived, s.pinned, s.settled, s.settled_at'
 
 
 def hydrate_listing_rows(db, selected, compact_rows, *, include_preview: bool = True):
@@ -77,6 +77,7 @@ def project_compression_tips(
         for key in (
             "id", "ended_at", "end_reason", "message_count", "tool_call_count", "title", "last_active",
             "preview", "model", "system_prompt", "cwd", "git_branch", "git_repo_root", "transcript_revision",
+            "settled", "settled_at", "unsettled_at", "settle_after_run",
         ):
             if key in tip_row:
                 merged[key] = tip_row[key]

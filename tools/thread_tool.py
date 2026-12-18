@@ -1,7 +1,7 @@
 """Threads: lead parallel work through the user's own visible chats.
 
 ``thread`` opens chats ("threads") with a brief, messages them (queued, or interrupting the turn
-it sent), waits on them, reads them, lists, renames, settles (archives) and stops them, and offers
+it sent), waits on them, reads them, lists, renames, settles and stops them, and offers
 the collaborator menu (models, reasoning, teammate profiles). It is a client of the canonical
 session owner, the same RPCs Desktop, the phone and ``hermes chat`` use (``session.create`` with
 launch provenance, ``session.mutate``, ``prompt.submit``, ``prompt.cancel``,
@@ -38,6 +38,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -109,6 +110,8 @@ class Thread:
     model: str | None
     launch: dict | None
     archived: bool
+    settled: bool = False
+    settle_after_run: bool = False
 
     def handle(self, caller: Caller) -> str:
         return _handle(caller, self.profile, self.session_id)
@@ -181,13 +184,20 @@ def _resolve(caller: Caller, handle) -> Thread:
             raise missing
         lineage = ts.lineage(conn, sid)
         current = ts.tip(conn, sid)
-        row = conn.execute("SELECT title, model, archived FROM sessions WHERE id=?", (current,)).fetchone()
+        row = ts.session_meta(conn, current)
         launch = ts.launch_of(conn, profile, lineage)
     from gateway.owner_identity import same_owner
     if not same_owner(_subject(home, current), caller.subject):
         raise missing
-    return Thread(profile, home, current, lineage, (row["title"] or "") if row else "", row["model"] if row else None,
-                  launch, bool(row["archived"]) if row else False)
+    return Thread(
+        profile, home, current, lineage,
+        (row["title"] or "") if row else "",
+        row["model"] if row else None,
+        launch,
+        bool(row["archived"]) if row else False,
+        settled=bool(row["settled"]) if row else False,
+        settle_after_run=bool(row["settle_after_run"]) if row else False,
+    )
 
 
 def _require_own(caller: Caller, thread: Thread, verb: str) -> None:
@@ -913,16 +923,23 @@ def _list(caller: Caller, args: dict) -> dict:
                 continue
             seen |= ids
             current = ts.tip(conn, launch["child_session_id"])
-            info = conn.execute("SELECT title, model, archived, last_activity_at FROM sessions WHERE id=?",
-                                (current,)).fetchone()
-            if info is None or (info["archived"] and not include):
+            info = ts.session_meta(conn, current)
+            if info is None or ((info["settled"] or info["archived"]) and not include):
                 continue
             preview, _ = _cap(ts.last_reply(conn, ids), PREVIEW_CAP)
             profile = launch["child_profile"]
-            out.append({"thread_id": _handle(caller, profile, current),
-                        "title": info["title"], "status": ts.thread_status(ts.admissions(conn, ids)),
-                        "profile": profile, "model": info["model"], "settled": bool(info["archived"]),
-                        "last_activity_at": info["last_activity_at"], "preview": preview})
+            out.append({
+                "thread_id": _handle(caller, profile, current),
+                "title": info["title"],
+                "status": ts.thread_status(ts.admissions(conn, ids)),
+                "profile": profile,
+                "model": info["model"],
+                "settled": bool(info["settled"]),
+                "settle_after_run": bool(info["settle_after_run"]),
+                "archived": bool(info["archived"]),
+                "last_activity_at": info["last_activity_at"],
+                "preview": preview,
+            })
             attention = ts.unacknowledged(caller.home, ts.admissions(conn, ids))
             if attention:
                 out[-1]["needs_lead"] = attention
@@ -972,24 +989,86 @@ def _stop(caller: Caller, args: dict) -> dict:
             **_run(_with_owner(thread.home, caller.subject, go))}
 
 
-def _mutate(caller: Caller, thread: Thread, operation: str, payload: dict, request_id: str) -> dict:
+def _mutate(
+    caller: Caller,
+    thread: Thread,
+    operation: str,
+    payload: dict,
+    request_id: str | Callable[[int], str],
+) -> dict:
     async def go(client):
         snap, at = await _attach(client, thread)
-        return await client.rpc("session.mutate", session_id=at.session_id, request_id=request_id,
-                                expected_revision=snap["revision"], operation=operation, payload=payload)
+        rev = snap["revision"]
+        rid = request_id(rev) if callable(request_id) else request_id
+        return await client.rpc(
+            "session.mutate",
+            session_id=at.session_id,
+            request_id=rid,
+            expected_revision=rev,
+            operation=operation,
+            payload=payload,
+        )
     return _run(_with_owner(thread.home, caller.subject, go))
 
 
 def _settle(caller: Caller, args: dict) -> dict:
     thread = _resolve(caller, args.get("thread_id"))
     _require_own(caller, thread, "settle")
+    when_done = args.get("when_done") is True
     status = ts.thread_status(_rows(thread))
-    if status in {"running", "queued"}:
-        raise ThreadError("thread_busy", "That thread is still working: wait for it, or stop it first.")
-    if not thread.archived:
-        _mutate(caller, thread, "archive", {"archived": True}, f"{ts.REQUEST_PREFIX}settle-{_key(None, thread.session_id)}")
-    return {"thread_id": thread.handle(caller), "title": thread.title, "status": status, "settled": True,
-            "note": "Archived: out of the chat list, still searchable and readable. Family keeps it until it ages out."}
+    if status in {"running", "queued"} and not when_done:
+        raise ThreadError(
+            "thread_busy",
+            "That thread is still working: wait for it, stop it first, or pass when_done=true to settle once its turn finishes.",
+        )
+    settled_note = (
+        "Settled: out of the active chat list, still visible in Family and Search, "
+        "and reopens automatically on any new message."
+    )
+    if when_done:
+        receipt = _mutate(
+            caller,
+            thread,
+            "sidebar",
+            {"when_done": True},
+            lambda rev: f"{ts.REQUEST_PREFIX}settle-when-done-{_key(None, thread.session_id, rev)}",
+        )
+        if bool(receipt.get("settle_after_run")) and not bool(receipt.get("settled")):
+            return {
+                "thread_id": thread.handle(caller),
+                "title": thread.title,
+                "status": status,
+                "settled": False,
+                "settle_after_run": True,
+                "note": (
+                    "Armed to settle when done: moves out of the active chat list once the current turn "
+                    "finishes cleanly, and reopens automatically on any new message or ask."
+                ),
+            }
+        return {
+            "thread_id": thread.handle(caller),
+            "title": thread.title,
+            "status": status,
+            "settled": True,
+            "settle_after_run": False,
+            "note": settled_note,
+        }
+    if not thread.settled:
+        _mutate(
+            caller,
+            thread,
+            "sidebar",
+            {"settled": True},
+            lambda rev: f"{ts.REQUEST_PREFIX}settle-{_key(None, thread.session_id, rev)}",
+        )
+    return {
+        "thread_id": thread.handle(caller),
+        "title": thread.title,
+        "status": status,
+        "settled": True,
+        "settle_after_run": False,
+        "note": settled_note,
+    }
 
 
 def _rename_action(caller: Caller, args: dict) -> dict:
@@ -1035,8 +1114,8 @@ THREAD_SCHEMA = {
         "and runs this next). "
         "wait (until the threads' turns finish, at most "
         f"{WAIT_MAX_S}s; a timeout never stops the work). read (page any of the user's local chats). list (this "
-        "chat's threads). stop (cancel what you queued and interrupt your running turn there). settle (archive a "
-        "finished thread). rename. collaborators (the models, reasoning levels and teammate profiles create can "
+        "chat's threads). stop (cancel what you queued and interrupt your running turn there). settle (settle a "
+        "finished thread out of the active list, or pass when_done=true while running). rename. collaborators (the models, reasoning levels and teammate profiles create can "
         "use).\n"
         "When to use: threads for work worth seeing or joining, that runs a while, or that runs in parallel (2-4 "
         "for comparisons, parallel research or independent reviews; one writer per checkout). delegate_task for "
@@ -1078,7 +1157,8 @@ THREAD_SCHEMA = {
             "after": _p("integer", "read: messages after this id (from next_after)."),
             "limit": _p("integer", f"read: how many messages (default {READ_DEFAULT}, max {READ_MAX})."),
             "full": _p("boolean", f"read: up to {MESSAGE_CAP_FULL} chars per message instead of {MESSAGE_CAP}."),
-            "include_settled": _p("boolean", "list: include settled (archived) threads."),
+            "include_settled": _p("boolean", "list: include settled (and archived) threads."),
+            "when_done": _p("boolean", "settle: if the thread is still running, arm settle-when-done to settle on clean completion."),
             "request_id": _p("string", "create, send: idempotency key. A repeat with the same key (or, by default, the "
                              "same content) returns the same work instead of doing it twice."),
         },

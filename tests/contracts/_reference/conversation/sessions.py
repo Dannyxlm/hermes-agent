@@ -133,6 +133,10 @@ def blank_session_row(session_id: str, *, lineage_kind: Any, model_config: Optio
         "last_activity_description": None,
         "last_activity_provenance": None,
         "project_id": None,
+        "settled": False,
+        "settled_at": None,
+        "unsettled_at": None,
+        "settle_after_run": None,
     }
     for field in _SPEC_FIELDS:
         row[field] = None
@@ -306,6 +310,10 @@ class InMemorySessionRepository(LaunchReservations, SessionTitlesConfigMixin, Se
             # The store keeps the pin content-addressed; only a joined read resolves the hash to its text.
             tool_names=pin if resolve_tool_pin or pin is None else hashlib.sha256(pin.encode("utf-8")).hexdigest(),
             project_id=row.get("project_id"),
+            settled=bool(row.get("settled")),
+            settled_at=row.get("settled_at"),
+            unsettled_at=row.get("unsettled_at"),
+            settle_after_run=row.get("settle_after_run"),
             **self._owned_columns(scope, row["session_id"]),
         )
 

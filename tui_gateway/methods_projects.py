@@ -426,6 +426,8 @@ def _project_tree_row(entry) -> dict:
         "title": s.title, "title_source": None if s.title_source is None else s.title_source.value, "preview": entry.preview,
         "started_at": s.started_at or 0, "ended_at": s.ended_at, "last_active": entry.last_active or s.started_at or 0,
         "source": s.source, "archived": bool(s.archived), "pinned": bool(s.pinned),
+        "settled": bool(s.settled), "settled_at": s.settled_at,
+        "settle_after_run": bool(s.settle_after_run),
         "message_count": s.message_count or 0, "tool_call_count": s.tool_call_count or 0,
         "input_tokens": s.input_tokens or 0, "output_tokens": s.output_tokens or 0,
         "actual_cost_usd": s.actual_cost_usd, "estimated_cost_usd": s.estimated_cost_usd, "model": s.model,
@@ -435,13 +437,19 @@ def _project_tree_row(entry) -> dict:
 
 def _project_tree_rows(
     persistence, session_limit: int | None, *, include_pinned: bool = False, include_preview: bool = True,
+    settled: str = "include",
 ) -> list[dict]:
     """Rank only the store's rows. Project assignment and path policy follow separately."""
     # compact_rows: selecting the system-prompt blob only to drop it costs tens of MB of reads.
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+    from tui_gateway.project_tree_paging import normalize_settled_mode
+    settled_mode = normalize_settled_mode(settled)
     query = SessionQuery(
-        order=SessionOrder.LAST_ACTIVE, min_message_count=1, include_children=False,
-        exclude_sources=tuple(_PROJECT_TREE_EXCLUDED_SOURCES), include_archived=False, include_pinned=include_pinned,
+        order=SessionOrder.SETTLED if settled_mode == "only" else SessionOrder.LAST_ACTIVE,
+        min_message_count=1, include_children=False,
+        exclude_sources=tuple(_PROJECT_TREE_EXCLUDED_SOURCES), include_archived=False,
+        include_pinned=False if settled_mode == "only" else include_pinned,
+        settled=settled_mode,
     )
     window = SessionWindow(limit=session_limit)
     if _is_handle(persistence) and hasattr(persistence.sessions, "listing_rows"):
@@ -454,15 +462,40 @@ def _project_tree_rows(
             # Raw store flags can be integers. Match the JSON booleans in _project_tree_row.
             row["pinned"] = bool(row.get("pinned"))
             row["archived"] = bool(row.get("archived"))
+            row["settled"] = bool(row.get("settled"))
+            row["settle_after_run"] = bool(row.get("settle_after_run"))
     else:
         rows = persistence.sessions.list_sessions(query, window, compact_rows=True, include_preview=include_preview)
         sessions = [_project_tree_row(row) for row in rows]
     return sessions
 
 
+def _project_tree_settled_rows(persistence) -> list[dict]:
+    """Lightweight settled selection rows (``archived = 0 AND settled = 1``) for per-project ``settledCount``."""
+    if persistence is None:
+        return []
+    from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
+    query = SessionQuery(
+        order=SessionOrder.SETTLED, min_message_count=1, include_children=False,
+        exclude_sources=tuple(_PROJECT_TREE_EXCLUDED_SOURCES), include_archived=False,
+        include_pinned=False, settled="only",
+    )
+    window = SessionWindow(limit=None)
+    if _is_handle(persistence) and hasattr(persistence.sessions, "listing_rows"):
+        rows = persistence.sessions.listing_rows(
+            query, window, compact_rows=True, exclude_threads=True, include_preview=False)
+        for row in rows:
+            row["settled"] = bool(row.get("settled"))
+            row["settle_after_run"] = bool(row.get("settle_after_run"))
+        return rows
+    rows = persistence.sessions.list_sessions(query, window, compact_rows=True, include_preview=False)
+    return [_project_tree_row(row) for row in rows]
+
+
 def _project_tree_inputs(
     persistence, session_limit: int | None, *, include_discovered: bool, include_pinned: bool = False,
-    include_preview: bool = True, ranked_sessions: list[dict] | None = None,
+    include_preview: bool = True, ranked_sessions: list[dict] | None = None, settled: str = "include",
+    settled_sessions_out: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict], str | None]:
     """Gather (sessions, projects, discovered_repos, active_id) for build_tree.
     ``include_discovered`` is the zero-session-repo overview tier; drill-in skips it (and
@@ -470,10 +503,15 @@ def _project_tree_inputs(
     sessions = ranked_sessions
     if sessions is None:
         sessions = _project_tree_rows(
-            persistence, session_limit, include_pinned=include_pinned, include_preview=include_preview)
+            persistence, session_limit, include_pinned=include_pinned, include_preview=include_preview,
+            settled=settled)
+    settled_rows: list[dict] = []
+    if settled == "exclude" and settled_sessions_out is not None and persistence is not None:
+        settled_rows = _project_tree_settled_rows(persistence)
+        settled_sessions_out[:] = settled_rows
 
     # Parallel-warm the git cache so build_tree's resolver doesn't cold-probe each cwd in turn.
-    git_probe.warm_roots(s["cwd"] for s in sessions if s.get("cwd"))
+    git_probe.warm_roots(s["cwd"] for s in (*sessions, *settled_rows) if s.get("cwd"))
     from hermes_cli import projects_db as pdb
     from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
 
@@ -583,21 +621,31 @@ def _build_project_tree(
     only_project_id: str | None = None, include_pinned: bool = False, include_lane_counts: bool = False,
     collect_sessions: dict | None = None, fetched_count_out: list[int] | None = None, include_preview: bool = True,
     ranked_sessions: list[dict] | None = None, excluded_paths: tuple[str, ...] | None = None,
+    settled: str = "include", settled_sessions: list[dict] | None = None,
 ) -> tuple[dict, str | None]:
     """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
     from tui_gateway import project_tree
-    needs_reader = ranked_sessions is None or include_discovered
+    needs_settled = settled == "exclude" and settled_sessions is None
+    needs_reader = ranked_sessions is None or include_discovered or needs_settled
     reader = _persistence_for(db) if needs_reader and persistence is None else contextlib.nullcontext(persistence)
+    collected_settled: list[dict] = []
     with reader as persistence:
         sessions, projects, discovered, active_id = _project_tree_inputs(
             persistence, session_limit, include_discovered=include_discovered, include_pinned=include_pinned,
-            include_preview=include_preview, ranked_sessions=ranked_sessions)
+            include_preview=include_preview, ranked_sessions=ranked_sessions, settled=settled,
+            settled_sessions_out=collected_settled if needs_settled else None)
+    effective_settled = (
+        settled_sessions
+        if settled_sessions is not None
+        else (collected_settled if settled == "exclude" else None)
+    )
     if fetched_count_out is not None:
         fetched_count_out[:] = [len(sessions)]
     # build_tree also resolves declared project folders and discovered roots — warm them too.
     git_probe.warm_roots(
         [str(f.get("path") or "") for p in projects for f in (p.get("folders") or [])]
-        + [str(r.get("root") or "") for r in discovered])
+        + [str(r.get("root") or "") for r in discovered]
+        + [str(s.get("cwd") or "") for s in (effective_settled or ()) if s.get("cwd")])
     exclusions = _repo_discovery_policy()["exclude_paths"] if excluded_paths is None else list(excluded_paths)
     is_excluded = _project_path_excluder(exclusions)
     tree = project_tree.build_tree(
@@ -606,7 +654,9 @@ def _build_project_tree(
         is_junk_cwd=_per_build_memo(_is_session_cwd_junk), exists=_per_build_memo(os.path.isdir),
         is_excluded_path=_per_build_memo(is_excluded),
         only_project_id=only_project_id, include_lane_counts=include_lane_counts,
-        collect_sessions=collect_sessions)
+        collect_sessions=collect_sessions,
+        settled_sessions=effective_settled,
+        order_by_settled=settled == "only")
     return tree, active_id
 
 

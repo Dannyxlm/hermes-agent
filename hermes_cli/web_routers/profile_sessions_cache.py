@@ -869,7 +869,13 @@ def profile_sessions_response_cache(listing: _Listing) -> Callable[[Callable[_P,
                     return func(*args, **kwargs)
             if listing == "sessions" and (
                 arguments.get("full") or arguments.get("archived", "exclude") not in ("exclude", "only", "include")
+                or arguments.get("settled", "include") not in ("include", "exclude", "only")
                 or arguments.get("order", "recent") not in ("created", "recent")
+                or arguments.get("settled_cursor") is not None
+            ):
+                return func(*args, **kwargs)
+            if listing in ("sidebar", "projects") and (
+                arguments.get("settled", "include") not in ("include", "exclude", "only")
             ):
                 return func(*args, **kwargs)
             floor = parse_min_revision_header(min_revision_raw)
@@ -1102,13 +1108,17 @@ def slice_profile_tree_for_portal(
     per_project_limit: int,
     pinned_ids: tuple[str, ...],
     hydrate_fn: Callable[[list[dict[str, Any]]], bool],
+    settled: str = "include",
 ) -> dict[str, Any] | None:
+    from tui_gateway.project_tree import session_order_key, settled_order_key
     from tui_gateway.project_tree_paging import (
         _project_snapshot_id,
         clamp_page_size,
+        normalize_settled_mode,
         slice_project_page,
     )
 
+    settled_mode = normalize_settled_mode(settled)
     limit = clamp_page_size(per_project_limit)
     pinned_set = set(pinned_ids)
     paged_projects: list[dict[str, Any]] = []
@@ -1118,10 +1128,15 @@ def slice_profile_tree_for_portal(
 
     for project in raw_tree.get("projects") or []:
         ordered = collect_ordered_project_sessions(project)
-        snap_id = _project_snapshot_id(project["id"], project, ordered)
+        if settled_mode == "only":
+            ordered.sort(key=settled_order_key, reverse=True)
+        else:
+            ordered.sort(key=session_order_key, reverse=True)
+        snap_id = _project_snapshot_id(project["id"], project, ordered, settled=settled_mode)
         sliced = slice_project_page(
             project, ordered, limit=limit, cursor=None, snapshot_id=snap_id,
             pinned_ids=pinned_set, running_ids=set(), hydrate_lanes=False,
+            settled=settled_mode,
         )
         if truncated and not sliced["hasMore"]:
             sliced["hasMore"] = None

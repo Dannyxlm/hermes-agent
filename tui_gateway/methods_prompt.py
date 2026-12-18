@@ -644,7 +644,29 @@ def _reopen_if_finalized(db, session_id: str) -> None:
             persistence.sessions.reopen(session_id)
 
 
-def _persist_session_row_for_submit(rid, session, text=None, display_kind=None):
+def _unsettle_on_sidecar_submit(db, session_id: str, *, principal_id: str = "", request_id: str = "") -> None:
+    """Mirror R6 / KTD6 auto-unsettle truth table on sidecar prompt submits."""
+    if not session_id or db is None:
+        return
+    try:
+        if hasattr(db, "runtime") and hasattr(db.runtime, "reopen_settled_on_submit"):
+            db.runtime.reopen_settled_on_submit(session_id, principal_id=principal_id, request_id=request_id)
+            return
+        persistence_for = globals().get("_persistence_for")
+        if callable(persistence_for):
+            with persistence_for(db) as persistence:
+                if persistence is not None and hasattr(persistence, "runtime") and hasattr(
+                    persistence.runtime, "reopen_settled_on_submit"
+                ):
+                    persistence.runtime.reopen_settled_on_submit(
+                        session_id, principal_id=principal_id, request_id=request_id,
+                    )
+    except Exception:
+        logger.debug("sidecar auto-unsettle failed for %s", session_id, exc_info=True)  # ty: ignore[unresolved-reference]
+
+
+def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, *, principal_id: str = "",
+                                    request_id: str = ""):
     """Lazily persist the DB row now that the user sent a message (a branch becomes real
     here), then the message itself (#111868: a freeze during the first build must leave a
     resumable transcript); the error reply is the only user-visible signal (desktop maps it to a toast)."""
@@ -663,7 +685,9 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None):
             # an ended_at set at mount time is cleared HERE, before the turn's first write.
             with _session_db(session) as db:
                 if db is not None:
-                    _reopen_if_finalized(db, str(session.get("session_key") or ""))
+                    sk = str(session.get("session_key") or "")
+                    _reopen_if_finalized(db, sk)
+                    _unsettle_on_sidecar_submit(db, sk, principal_id=principal_id, request_id=request_id)
             _persist_submit_user_row(session, text, display_kind)
             return None
     except Exception as exc:
@@ -989,6 +1013,14 @@ def _submit_busy_prompt(
             if "result" in busy_response:
                 # KTD7: queued input keeps its origin; steered/redirected input joins the running turn.
                 _mobile_push_note_submission(session, params, busy_response["result"].get("status"))
+                with contextlib.suppress(Exception):
+                    with _session_db(session) as db:  # ty: ignore[unresolved-reference]
+                        if db is not None:
+                            _unsettle_on_sidecar_submit(
+                                db, str(session.get("session_key") or ""),
+                                principal_id=str(params.get("principal_id") or ""),
+                                request_id=str(params.get("request_id") or ""),
+                            )
             return busy_response
         if attachment_admission is not None:
             attachment_admission["dispatch_started"] = False
@@ -1015,7 +1047,13 @@ def _dispatch_submit_isolated(
     try:
         with _session_db(session) as db:
             if db is not None:
-                _reopen_if_finalized(db, str(session.get("session_key") or ""))
+                sk = str(session.get("session_key") or "")
+                _reopen_if_finalized(db, sk)
+                _unsettle_on_sidecar_submit(
+                    db, sk,
+                    principal_id=str(params.get("principal_id") or ""),
+                    request_id=str(params.get("request_id") or ""),
+                )
     except Exception:
         logger.debug("finalized-session reopen before isolated dispatch failed for %s",
                      sid, exc_info=True)
@@ -1169,7 +1207,11 @@ def _dispatch_admitted_submit(
                     _invalidate_gateway_caches(session.get("profile_home"))
             return isolated_response
     with _submit_stage("persist"):
-        if (err := _persist_session_row_for_submit(rid, session, text, display_kind)) is not None:
+        if (err := _persist_session_row_for_submit(
+            rid, session, text, display_kind,
+            principal_id=str(params.get("principal_id") or ""),
+            request_id=str(params.get("request_id") or ""),
+        )) is not None:
             return err
     if (err := _fence_submit_attachments(rid, session, operations, receipts)) is not None:
         return err

@@ -736,7 +736,10 @@ class SQLiteSessionMaintenance(SessionPortability):
             return bool(holder._execute_write(
                 lambda conn: _set_lineage_column_in_transaction(
                     holder, conn, "archived", session_id, 1,
-                    extra_set_sql=", auto_archived = CASE WHEN archived = 0 THEN 1 ELSE auto_archived END")
+                    extra_set_sql=(
+                        ", auto_archived = CASE WHEN archived = 0 THEN 1 ELSE auto_archived END, "
+                        "settled = 0, settled_at = NULL, settle_after_run = NULL"
+                    ))
             ))
 
     # ── backend heartbeats ────────────────────────────────────────────────

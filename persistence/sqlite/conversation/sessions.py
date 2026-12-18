@@ -33,7 +33,7 @@ from .._schema import TITLE_SOURCE_USER
 from .._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from .._state.common import _shape_preview
 from ._store import stored_reads
-from ._store.listing_counts import listing_counts
+from ._store.listing_counts import listing_counts, listing_counts_with_settled
 from ._store.session_list import hydrate_listing_rows
 from ._store.compression import _compression_tip_on, get_compression_family, reopen_if_explicitly_closed
 from ._store.core import is_kanban_owned_session, retag_kanban_worker_sessions
@@ -234,6 +234,10 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
         tool_names=row.get("tool_names"),
         prompt_cache_clock=row.get("prompt_cache_clock"),
         project_id=row.get("project_id"),
+        settled=bool(row.get("settled")),
+        settled_at=row.get("settled_at"),
+        unsettled_at=row.get("unsettled_at"),
+        settle_after_run=row.get("settle_after_run"),
         fork_after_row_id=(
             fid
             if isinstance(
@@ -1040,7 +1044,9 @@ class SQLiteSessionRepository:
                 include_hidden=query.include_hidden, include_subagents=query.include_subagents,
                 local_created_sources=_optional_list(query.local_created_sources), workspace_key=query.workspace_key,
                 include_preview=include_preview, root_ids=root_ids, exclude_threads=exclude_threads,
-                selection_only=selection_only,
+                selection_only=selection_only, settled=query.settled,
+                order_by_settled=query.order is SessionOrder.SETTLED,
+                settled_cursor=query.settled_cursor,
             )
 
     def hydrate_listing(
@@ -1060,6 +1066,21 @@ class SQLiteSessionRepository:
                 sources=_listed(query.sources), exclude_sources=_listed(query.exclude_sources),
                 cwd_prefix=query.cwd_prefix, min_message_count=query.min_message_count,
                 include_subagents=query.include_subagents, local_created_sources=_optional_list(query.local_created_sources),
+                settled=query.settled,
+            )
+
+    def listing_counts_with_settled(
+        self, query: SessionCountQuery, *, exclude_threads: bool = False, include_workspaces: bool = True,
+    ) -> tuple[int, int, int, dict[str, int]]:
+        holder = self._store.holder()
+        with refusals(holder):
+            return listing_counts_with_settled(
+                holder, include_archived=query.include_archived, archived_only=query.archived_only,
+                exclude_threads=exclude_threads, exclude_children=query.exclude_children,
+                sources=_listed(query.sources), exclude_sources=_listed(query.exclude_sources),
+                cwd_prefix=query.cwd_prefix, min_message_count=query.min_message_count,
+                include_subagents=query.include_subagents, local_created_sources=_optional_list(query.local_created_sources),
+                settled=query.settled, include_workspaces=include_workspaces,
             )
 
     def list_sessions(
@@ -1109,7 +1130,7 @@ class SQLiteSessionRepository:
             session_id=SessionId(row["id"]), source=row["source"] or "", title=row["title"],
             started_at=float(row["started_at"] or 0.0), ended_at=row["ended_at"],
             message_count=row["message_count"], model=row["model"], hidden=bool(row["hidden"]),
-            archived=bool(row["archived"]),
+            archived=bool(row["archived"]), settled=bool(row.get("settled")),
         )
 
     def summary(self, session_id: SessionId, *, compact_rows: bool = False) -> Optional[SessionListEntry]:
@@ -1151,6 +1172,7 @@ class SQLiteSessionRepository:
                 include_archived=query.include_archived, archived_only=query.archived_only,
                 exclude_children=query.exclude_children, exclude_sources=_listed(query.exclude_sources),
                 include_subagents=query.include_subagents, local_created_sources=_optional_list(query.local_created_sources),
+                settled=query.settled,
             ))
 
     def count_at_least(self, minimum: int = 1) -> bool:

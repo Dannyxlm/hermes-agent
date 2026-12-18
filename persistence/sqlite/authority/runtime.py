@@ -119,7 +119,8 @@ class SQLiteSessionRuntimeRepository:
                 holder, epoch=epoch, principal_id=principal_id, session_id=session_id, request_id=request_id,
                 expected_revision=expected_revision, expected_generation=expected_generation, live_guard=live_guard,
                 history=history, prepared=_legacy_prepared(prepared), media_root=media_root, owner=owner,
-                profile_dir=self._store.scope.profile_dir, **_mutation_call(command))
+                profile_dir=self._store.scope.profile_dir, profile_id=self._store.scope.name,
+                **_mutation_call(command))
         return MutationOutcome(result=result, replayed=replayed, gone=gone)
 
     def defer_model_pick(self, epoch: int, *, key: str, digest: str, session_id: str, pick: DeferredPick) -> dict[str, Any]:
@@ -158,6 +159,59 @@ class SQLiteSessionRuntimeRepository:
     def forget_viewer_close(self, epoch: int, *, session_id: str, record: str) -> bool:
         with refused():
             return _runtime_ends.forget_persisted_close(self._store.holder(), epoch=epoch, session_id=session_id, record=record)
+
+    def disarm_settled_for_ask(self, session_id: str) -> list[str]:
+        """Clear ``settled`` and ``settle_after_run`` across ``session_id``'s lineage when a human ask opens."""
+        from ._settle import disarm_settled_on_ask_holder
+        with refused():
+            return disarm_settled_on_ask_holder(self._store.holder(), session_id)
+
+    def reopen_settled_on_submit(
+        self, session_id: str, *, principal_id: str = "", request_id: str = "",
+    ) -> list[str]:
+        """Auto-unsettle ``session_id``'s lineage on a non-automation submit (R6 / KTD6)."""
+        from ._settle import disarm_settled_on_ask_holder, should_reopen_settled_admission
+        if not should_reopen_settled_admission(principal_id=principal_id, request_id=request_id):
+            return []
+        with refused():
+            return disarm_settled_on_ask_holder(self._store.holder(), session_id)
+
+    def inbox_read_all(self, marker_key: str, *, limit: int = 200) -> list[str]:
+        """Atomically mark every currently unread non-settled inbox row within *limit* read."""
+        from ._inbox_batch import inbox_read_all
+        with refused():
+            return inbox_read_all(self._store.holder(), marker_key, limit=limit)
+
+    def inbox_settle(
+        self,
+        marker_key: str,
+        *,
+        session_id: str | None = None,
+        mode: str | None = None,
+        limit: int = 200,
+        live_busy_check=None,
+    ) -> tuple[list[str], list[str]]:
+        """Atomically settle one marked inbox item or all read idle ask-free inbox items (``mode='read'``)."""
+        from ._inbox_batch import inbox_settle
+        with refused():
+            return inbox_settle(
+                self._store.holder(), marker_key, session_id=session_id, mode=mode,
+                limit=limit, live_busy_check=live_busy_check,
+            )
+
+    def inbox_unsettle(
+        self,
+        marker_key: str,
+        session_ids: list[str],
+        *,
+        restore_unread_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Validate inbox markers on every ID and atomically restore settled=0 (+ optional unread watermarks)."""
+        from ._inbox_batch import inbox_unsettle
+        with refused():
+            return inbox_unsettle(
+                self._store.holder(), marker_key, session_ids, restore_unread_ids=restore_unread_ids,
+            )
 
     def forget_finished_viewer_closes(self, epoch: int) -> int:
         with refused():

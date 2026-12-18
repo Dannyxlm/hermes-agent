@@ -182,7 +182,8 @@ def _projection(db, home, *, sidecar=None):
         )
         if cut is None or cut.signature != signature:
             rows = db.sessions.listing_rows(
-                SessionQuery(order=SessionOrder.LAST_ACTIVE), SessionWindow(limit=None), compact_rows=True,
+                SessionQuery(order=SessionOrder.LAST_ACTIVE, settled="exclude"),
+                SessionWindow(limit=None), compact_rows=True,
             )
             cut = _Projection(signature, rows, _replies(rows, signature))
         attention = (
@@ -207,6 +208,8 @@ def _projection(db, home, *, sidecar=None):
 def _items(rows, replies, attention):
     items = []
     for row in rows:
+        if row.get("settled"):
+            continue
         sid = row['id']
         items.append({"session_id": row.get('_lineage_root_id') or sid,
                       "title": row.get('title') or "Chat", "source": row.get('source'),
