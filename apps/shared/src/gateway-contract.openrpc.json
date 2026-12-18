@@ -46310,6 +46310,11 @@
             "title": "Sessioncount",
             "type": "integer"
           },
+          "settledCount": {
+            "default": 0,
+            "title": "Settledcount",
+            "type": "integer"
+          },
           "lastActive": {
             "default": 0.0,
             "title": "Lastactive",
@@ -46648,6 +46653,42 @@
             ],
             "default": null,
             "title": "Archived"
+          },
+          "settled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settled"
+          },
+          "settled_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settled At"
+          },
+          "settle_after_run": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settle After Run"
           },
           "actual_cost_usd": {
             "anyOf": [
@@ -47229,6 +47270,23 @@
             ],
             "default": null,
             "title": "Pinned Ids"
+          },
+          "settled": {
+            "anyOf": [
+              {
+                "enum": [
+                  "include",
+                  "exclude",
+                  "only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settled"
           }
         },
         "required": [
@@ -47438,6 +47496,23 @@
             ],
             "default": null,
             "title": "Pinned Ids"
+          },
+          "settled": {
+            "anyOf": [
+              {
+                "enum": [
+                  "include",
+                  "exclude",
+                  "only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Settled"
           }
         },
         "title": "ProjectsTreeParams",

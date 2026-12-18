@@ -105,7 +105,7 @@ def _is_canonical_bot_chat_rows(rows) -> bool:
 def _has_open_sidecar_human_ask(session_ids: Iterable[str]) -> bool:
     try:
         from tui_gateway import server_requests
-    except Exception:
+    except (ImportError, AttributeError, RuntimeError):
         return False
     return any(server_requests.has_pending_human(sid) for sid in session_ids)
 

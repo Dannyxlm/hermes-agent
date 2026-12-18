@@ -149,6 +149,11 @@ def _(rid, params: dict) -> dict:
     """Project -> repo -> lane overview with counts + a few preview sessions per project, plus the
     flat set of session ids claimed by any project (excluded from flat Recents). Lanes carry no
     session rows; drill-in uses ``projects.project_sessions``."""
+    from tui_gateway.project_tree_paging import normalize_settled_mode
+    try:
+        settled = normalize_settled_mode(params.get("settled"))
+    except ValueError as exc:
+        return _err(rid, 5063, str(exc))  # ty: ignore[unresolved-reference]
     with _profile_db(params) as db:
         if db is None:
             return _ok(rid, {"projects": [], "active_id": None, "scoped_session_ids": []})
@@ -157,7 +162,8 @@ def _(rid, params: dict) -> dict:
             return handle_projects_tree_paged(rid, params, db)
         tree, active_id = _stamped_project_tree(
             db, params, preview_limit=int(params.get("preview_limit") or 3), hydrate=False,
-            session_limit=int(params.get("session_limit") or 2000), include_discovered=True)
+            session_limit=int(params.get("session_limit") or 2000), include_discovered=settled != "only",
+            settled=settled)
         return _ok(rid, {"projects": tree["projects"], "active_id": active_id,
                          "scoped_session_ids": tree["scoped_session_ids"]})
 
@@ -165,9 +171,14 @@ def _(rid, params: dict) -> dict:
 @_projects_handler("projects.project_sessions")
 def _(rid, params: dict) -> dict:
     """Fully hydrated lanes for one project, from the same grouping as ``projects.tree``."""
+    from tui_gateway.project_tree_paging import normalize_settled_mode
     project_id = str(params.get("project_id") or "")
     if not project_id:
         return _err(rid, 5063, "project_id required")
+    try:
+        settled = normalize_settled_mode(params.get("settled"))
+    except ValueError as exc:
+        return _err(rid, 5063, str(exc))  # ty: ignore[unresolved-reference]
     with _profile_db(params) as db:
         if db is None:
             return _ok(rid, {"project": None})
@@ -178,7 +189,7 @@ def _(rid, params: dict) -> dict:
         tree, _active = _stamped_project_tree(
             db, params, preview_limit=0, hydrate=True,
             session_limit=int(params.get("session_limit") or 5000), include_discovered=False,
-            only_project_id=project_id)
+            only_project_id=project_id, settled=settled)
         return _ok(rid, {"project": next(iter(tree["projects"]), None)})
 
 

@@ -5003,6 +5003,7 @@ export interface ProjectsTreeParams {
   session_limit?: number | null
   per_project_limit?: number | null
   pinned_ids?: string[] | null
+  settled?: 'include' | 'exclude' | 'only' | null
 }
 export interface ProjectsTreeResult {
   projects: ProjectTreeNode[]
@@ -5019,6 +5020,7 @@ export interface ProjectTreeNode {
   isAuto?: boolean
   isNoProject?: boolean
   sessionCount?: number
+  settledCount?: number
   lastActive?: number
   totalTokens?: number
   totalCostUsd?: number
@@ -5070,6 +5072,9 @@ export interface ProjectTreeSession {
   pinned?: boolean | null
   unread?: boolean | null
   archived?: boolean | null
+  settled?: boolean | null
+  settled_at?: number | null
+  settle_after_run?: boolean | null
   actual_cost_usd?: number | null
   estimated_cost_usd?: number | null
   handoff_platform?: string | null
@@ -5087,6 +5092,7 @@ export interface ProjectsProjectSessionsParams {
   limit?: number | null
   cursor?: string | null
   pinned_ids?: string[] | null
+  settled?: 'include' | 'exclude' | 'only' | null
 }
 export interface ProjectsProjectSessionsResult {
   project?: ProjectTreeNode | null

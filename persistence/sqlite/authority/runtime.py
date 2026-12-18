@@ -166,6 +166,16 @@ class SQLiteSessionRuntimeRepository:
         with refused():
             return disarm_settled_on_ask_holder(self._store.holder(), session_id)
 
+    def reopen_settled_on_submit(
+        self, session_id: str, *, principal_id: str = "", request_id: str = "",
+    ) -> list[str]:
+        """Auto-unsettle ``session_id``'s lineage on a non-automation submit (R6 / KTD6)."""
+        from ._settle import disarm_settled_on_ask_holder, should_reopen_settled_admission
+        if not should_reopen_settled_admission(principal_id=principal_id, request_id=request_id):
+            return []
+        with refused():
+            return disarm_settled_on_ask_holder(self._store.holder(), session_id)
+
     def forget_finished_viewer_closes(self, epoch: int) -> int:
         with refused():
             return _runtime_ends.forget_finished_closes(self._store.holder(), epoch=epoch)

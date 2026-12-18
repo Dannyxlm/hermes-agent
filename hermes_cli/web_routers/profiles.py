@@ -53,7 +53,9 @@ from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
 )
 from hermes_cli.web_server_sessions import _open_session_db_at_path
-from hermes_cli.web_routers.sessions import _listing_counts, _listing_rows
+from hermes_cli.web_routers.sessions import (
+    _format_settled_cursor, _listing_counts, _listing_counts_with_settled, _listing_rows, _parse_settled_cursor,
+)
 from gateway.session_persistence import owner_rule
 from persistence import AuthorityRefusal, SessionId, StorageState
 from persistence.conversation.sessions import SessionQuery, SessionWindow
@@ -207,22 +209,34 @@ def _tag_rows(rows: list[dict[str, Any]], name: str, now: float) -> list[dict[st
         )
         s["archived"] = bool(s.get("archived"))
         s["pinned"] = bool(s.get("pinned"))
+        s["settled"] = bool(s.get("settled"))
+        s["settle_after_run"] = bool(s.get("settle_after_run"))
     return rows
 
 
 def _pinned_window(rows: list[dict[str, Any]], offset: int, cap: int,
-                   archived: str = "include") -> list[dict[str, Any]]:
+                   archived: str = "include", settled: str = "include") -> list[dict[str, Any]]:
     """Page the same population as the SQL count before appending backfilled pins.
 
-    An archived pin must not push a live row past the last page, or vice versa.
+    An archived or settled pin must not push a live row past the last page, or vice versa.
+    ``settled='only'`` disables pin back-fill completely so settled shelves page shift-free.
     Preserve the order within each group. A pin on a previous page stays there.
     """
+    if settled == "only":
+        eligible = [
+            row for row in rows
+            if (archived == "include" or bool(row.get("archived")) == (archived == "only"))
+            and bool(row.get("settled"))
+        ]
+        return eligible[offset:offset + cap]
     window, extra, outside = [], [], []
     cursor = 0
     for row in rows:
         if archived != "include" and bool(row.get("archived")) != (archived == "only"):
             if row.get("pinned"):
                 outside.append(row)
+            continue
+        if settled == "exclude" and bool(row.get("settled")):
             continue
         if offset <= cursor < offset + cap:
             window.append(row)
@@ -794,7 +808,7 @@ def _sidebar_singleflight_cache(
     return wrapped
 
 
-def _rank_key(name, home, session_limit):
+def _rank_key(name, home, session_limit, settled: str = "include"):
     """The REST tree query always includes previews, excludes pins and ignores discovery.
     Capture the owner and committed version before opening the reader.
     """
@@ -804,7 +818,7 @@ def _rank_key(name, home, session_limit):
     if path is None or not path.exists():
         return None
     return (str(path), _sidebar_version(path, home), name, get_hermes_home_override(),
-            ("projects", session_limit))
+            ("projects", session_limit, settled))
 
 
 def _project_owner_snapshot(name, home, *, force_revisions: bool = False):
@@ -875,102 +889,11 @@ def _expand_surface_sources(
     return None, sorted(live), sorted(created)
 
 
-def _fold_case(text: str) -> str:
-    """Case-fold that matches whatever a client locale lowers to: Turkish dotted/dotless I fold to ``i``, so
-    the server's matches are a superset of the client's own locale-aware filter, which still runs."""
-    return text.casefold().replace("\u0307", "").replace("\u0131", "i")
-
-
-class _PinnedReach:
-    """Whether a listed row's delete would remove a pinned record, by the writer's own target walk
-    (``delete_footprint``: every segment of the conversation, a sibling continuation, a delegate subtree),
-    so no unlisted record escapes the check. A walk the store refuses counts as pinned: a clean-up must not
-    offer what it cannot vouch for.
-
-    The walk scans the store, so it runs only for rows that share a family with a pinned record. Every edge
-    the walk follows (a continuation, a reset segment, a delegate child) is a parent link or a
-    ``_delegate_from`` marker, so one read of those links per profile tells which rows can reach a pin."""
-
-    def __init__(self, store, owner) -> None:
-        self._store, self._owner = store, owner
-        self._hot: Optional[set[str]] = None
-
-    def _families_with_a_pin(self) -> set[str]:
-        entries = self._store.sessions.list_sessions(
-            SessionQuery(include_children=True, include_subagents=True, include_archived=True, include_hidden=True,
-                         include_pinned=True, project_compression_tips=False),
-            SessionWindow(limit=None), compact_rows=True, include_preview=False)
-        link: dict[str, str] = {}  # union-find over parent links and delegate markers
-
-        def root(sid: str) -> str:
-            while (up := link.get(sid, sid)) != sid:
-                link[sid] = link.get(up, up)
-                sid = up
-            return sid
-
-        def join(child: str, parent: Optional[str]) -> None:
-            if parent:
-                link[root(child)] = root(parent)
-
-        pinned = []
-        for entry in entries:
-            record = entry.session
-            join(record.session_id, record.parent_session_id)
-            if record.pinned:
-                pinned.append(record.session_id)
-        for sid in self._store.sessions.session_ids_with_model_config_key("_delegate_from") if pinned else ():
-            record = self._store.sessions.get(sid)
-            marker = None if record is None else record.model_config.get("_delegate_from")
-            join(sid, marker if isinstance(marker, str) else None)
-        hot = {root(sid) for sid in pinned}
-        return {entry.session.session_id for entry in entries if root(entry.session.session_id) in hot}
-
-    def __call__(self, row: dict[str, Any]) -> bool:
-        if row.get("pinned"):
-            return True
-        if self._hot is None:
-            self._hot = self._families_with_a_pin()
-        if row["id"] not in self._hot:
-            return False
-        try:
-            targets = self._store.runtime.delete_footprint(SessionId(row["id"]), owner=self._owner).targets
-        except AuthorityRefusal:
-            return True
-        return any((record := self._store.sessions.get(SessionId(sid))) is not None and record.pinned for sid in targets)
-
-
-@dataclass(frozen=True)
-class _ListRowFilter:
-    """Row predicates a client would otherwise apply over EVERY page (#165272): Desktop's History
-    search (``search`` in a row's title, first-message preview or id, case-insensitive) and its
-    clean-up dry run (``active_before``: last activity before that epoch; ``max_messages``;
-    ``exclude_pinned``: no chat whose delete would remove a pinned record, by the delete's own target walk).
-    While one is set the profile is read once and matched here, ``total`` counts the matches, and the
-    archived view is a predicate (a pinned back-fill row outside it is not a match)."""
-
-    archived: str
-    search: str = ""
-    active_before: Optional[float] = None
-    max_messages: Optional[int] = None
-    exclude_pinned: bool = False
-    #: The owner rule the delete walk reads stored owners by (the canonical delete's own ``owner_rule()``).
-    owner: Any = None
-
-    @property
-    def active(self) -> bool:
-        return (bool(self.search) or self.active_before is not None or self.max_messages is not None
-                or self.exclude_pinned)
-
-    def matches(self, row: dict[str, Any], pinned: Optional[Callable[[dict[str, Any]], bool]]) -> bool:
-        """``pinned``: the profile's :class:`_PinnedReach` while ``exclude_pinned`` is set."""
-        if self.archived != "include" and bool(row.get("archived")) != (self.archived == "only"):
-            return False
-        haystack = _fold_case(f"{row.get('title') or ''}\n{row.get('preview') or ''}\n{row.get('id') or ''}")
-        last_active = row.get("last_active") or row.get("started_at") or 0
-        return ((not self.search or self.search in haystack)
-                and (self.active_before is None or 0 < last_active < self.active_before)
-                and (self.max_messages is None or (row.get("message_count") or 0) <= self.max_messages)
-                and not (pinned is not None and pinned(row)))
+from hermes_cli.web_routers.profile_listing_filters import (
+    _ListRowFilter,
+    _PinnedReach,
+    _fold_case,
+)
 
 
 def _conditional_listing(request: Optional[Request], listing: Any) -> Response:
@@ -1002,7 +925,8 @@ def get_profiles_sessions(
     # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
     # over-fetches ``limit + offset``.
     limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
-    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    archived: str = "exclude", settled: str = "include", order: str = "recent",
+    settled_cursor: str | None = None, profile: str = "all",
     source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
     search: str | None = None, active_before: float | None = None, max_messages: int | None = Query(None, ge=0),
     exclude_pinned: bool = False, titles_only: bool = False):
@@ -1015,7 +939,8 @@ def get_profiles_sessions(
     if titles_only and (full or profile.strip() in ("", "all")):
         raise HTTPException(status_code=400, detail="titles_only requires one profile and full=false")
     return _conditional_listing(request, _profile_sessions_payload(
-        limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+        limit=limit, offset=offset, min_messages=min_messages, archived=archived, settled=settled,
+        order=order, settled_cursor=settled_cursor,
         profile=profile, source=source, sources=sources, exclude_sources=exclude_sources, full=full,
         search=search, active_before=active_before, max_messages=max_messages,
         exclude_pinned=exclude_pinned, titles_only=titles_only,
@@ -1025,7 +950,8 @@ def get_profiles_sessions(
 @profile_sessions_response_cache("sessions")
 def _profile_sessions_payload(
     limit: int = 20, offset: int = 0, min_messages: int = 0,
-    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    archived: str = "exclude", settled: str = "include", order: str = "recent",
+    settled_cursor: str | None = None, profile: str = "all",
     source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
     search: str | None = None, active_before: float | None = None, max_messages: int | None = None,
     exclude_pinned: bool = False, *, titles_only: bool = False, snapshot: ListingSnapshot | None = None,
@@ -1036,8 +962,11 @@ def _profile_sessions_payload(
     ``exclude_pinned`` filter rows server-side (:class:`_ListRowFilter`); the answer echoes the applied ``search``."""
     if archived not in ("exclude", "only", "include"):
         raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
-    if order not in ("created", "recent"):
-        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+    if settled not in ("include", "exclude", "only"):
+        raise HTTPException(status_code=400, detail="settled must be one of: include, exclude, only")
+    if order not in ("created", "recent", "settled"):
+        raise HTTPException(status_code=400, detail="order must be one of: created, recent, settled")
+    parsed_settled_cursor = _parse_settled_cursor(settled_cursor)
 
     targets = (list(snapshot.targets) if snapshot is not None else
                [_cron_profile_home(profile)] if profile and profile != "all"
@@ -1050,14 +979,18 @@ def _profile_sessions_payload(
     filters = dict(
         source=source_name, sources=included,
         exclude_sources=excluded, min_message_count=max(0, min_messages),
-        include_archived=archived == "include", archived_only=archived == "only")
+        include_archived=archived == "include", archived_only=archived == "only",
+        settled=settled)
     # Over-fetch per profile so the merged+sorted window is correct for the requested page.
     # ``limit`` is already bounded to 500 by FastAPI; the offset is caller-controlled
     # pagination state, so include it instead of capping the source window at 500.
     # Otherwise page 3 of a 577-row profile is permanently empty even though ``total``
     # reports the remaining rows.
-    per_profile = limit + offset
-    row_filter = _ListRowFilter(archived=archived, search=_fold_case((search or "").strip()),
+    use_keyset = order == "settled" and limit > 0
+    per_profile = (limit + 1) if (use_keyset and parsed_settled_cursor is not None) else (
+        (limit + offset + 1) if use_keyset else (limit + offset)
+    )
+    row_filter = _ListRowFilter(archived=archived, settled=settled, search=_fold_case((search or "").strip()),
                                 active_before=active_before, max_messages=max_messages,
                                 exclude_pinned=exclude_pinned, owner=owner_rule() if exclude_pinned else None)
 
@@ -1077,41 +1010,71 @@ def _profile_sessions_payload(
             scoped["local_created_sources"] = local_created
         if row_filter.active:
             # The predicates need full previews and counts. Keep this unbounded result out of the cache.
-            rows = _listing_rows(store, limit=-1, offset=0, order_by_last_active=order == "recent",
-                                 compact_rows=not full, include_pinned=True, **scoped)
+            rows = _listing_rows(store, limit=-1, offset=0, order_by_last_active=order == "recent", order=order,
+                                 settled_cursor=parsed_settled_cursor,
+                                 compact_rows=not full, include_pinned=settled != "only", **scoped)
             pinned = _PinnedReach(store, row_filter.owner) if row_filter.exclude_pinned else None
             rows = [row for row in rows if row_filter.matches(row, pinned)]
-            return {"sessions": rows, "count": len(rows)}
-        rows = _listing_rows(store, limit=per_profile, offset=0, order_by_last_active=order == "recent",
-                             compact_rows=not full, include_pinned=True, selection_only=True, **scoped)
-        total_count, _ = _listing_counts(store, **scoped)
-        return {"sessions": rows, "count": total_count}
+            return {"sessions": rows, "count": len(rows), "settled_count": 0, "settled_by_ws": {}}
+        rows = _listing_rows(store, limit=per_profile, offset=0, order_by_last_active=order == "recent", order=order,
+                             settled_cursor=parsed_settled_cursor,
+                             compact_rows=not full, include_pinned=settled != "only", selection_only=True, **scoped)
+        total_count, _arch, settled_count, settled_by_ws = _listing_counts_with_settled(store, **scoped)
+        return {
+            "sessions": rows, "count": total_count,
+            "settled_count": settled_count, "settled_by_ws": settled_by_ws,
+        }
+
+    keyset_has_more = [False]
 
     def select(groups):
         merged = [dict(row, profile=name) for name, _ in targets if name in groups
                   for row in groups[name]["sessions"]]
+        if order == "settled":
+            merged.sort(key=lambda s: (float(s.get("settled_at") or 0), str(s.get("id") or "")), reverse=True)
+            if parsed_settled_cursor is not None:
+                selected = merged[:limit]
+                keyset_has_more[0] = len(merged) > limit
+                return {"sessions": selected}
+            selected = _pinned_window(merged, offset, limit, archived, settled)
+            keyset_has_more[0] = len(merged) > offset + limit
+            return {"sessions": selected}
         sort_key = "last_active" if order == "recent" else "started_at"
         merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
-        return {"sessions": _pinned_window(merged, offset, limit, archived)}
+        return {"sessions": _pinned_window(merged, offset, limit, archived, settled)}
 
     query = None
-    if not full and not row_filter.active and per_profile <= 500:
-        query = ("sessions", per_profile, min_messages, archived, order, source, sources, exclude_sources)
+    if not full and not row_filter.active and per_profile <= 500 and parsed_settled_cursor is None:
+        query = ("sessions", per_profile, min_messages, archived, settled, order, source, sources, exclude_sources)
     groups, windows = _read_ranked_windows(
         targets, errors, time.time(), scope_for=scope_for, query=query, rank=rank, select=select,
         compact_rows=not full, snapshot=snapshot)
     totals = {name: group["count"] for name, group in groups.items()}
+    settled_total = sum(int(group.get("settled_count") or 0) for group in groups.values())
+    settled_by_ws: dict[str, int] = {}
+    for group in groups.values():
+        for ws, cnt in (group.get("settled_by_ws") or {}).items():
+            settled_by_ws[ws] = settled_by_ws.get(ws, 0) + int(cnt)
     window = windows["sessions"]
 
     if titles_only:
         # Project after hydration so compressed tips keep inherited titles and the root's start time.
-        fields = ("id", "profile", "title", "started_at", "pinned", "archived", "_lineage_root_id", "_lineage_ids")
+        fields = (
+            "id", "profile", "title", "started_at", "pinned", "archived",
+            "settled", "settled_at", "settle_after_run", "_lineage_root_id", "_lineage_ids",
+        )
         window = [{key: row[key] for key in fields if key in row} for row in window]
     elif not full:
         _strip_session_list_rows(window)
+    extra_cursor = (
+        {"next_settled_cursor": _format_settled_cursor(window[-1]) if (keyset_has_more[0] and window) else None}
+        if use_keyset else {}
+    )
     return {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
+            "settled_count": settled_total, "settled_counts_by_workspace": settled_by_ws,
             "limit": limit, "offset": offset, "errors": errors,
             "storage": _corrupt_profile_stores(targets),
+            **extra_cursor,
             **({"search": row_filter.search} if row_filter.search else {})}
 
 
@@ -1119,6 +1082,7 @@ def _profile_sessions_payload(
 def _sidebar_sessions_payload(
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
     cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None,
+    settled: str = "include",
     *, snapshot: ListingSnapshot | None = None, min_revision_header: str | None = None):
     """Batched sidebar session slices (recents / cron / messaging) — one profile-DB open per
     refresh instead of three ``/api/profiles/sessions`` calls. Same row projection and 300s
@@ -1131,6 +1095,8 @@ def _sidebar_sessions_payload(
 
     See #42651, #65710, #70629.
     """
+    if settled not in ("include", "exclude", "only"):
+        raise HTTPException(status_code=400, detail="settled must be one of: include, exclude, only")
     recents_scope = (recents_profile or "all").strip() or "all"
     recents_exclude_list = [s for s in (recents_exclude or "").split(",") if s.strip()]
     messaging_exclude_list = [s for s in (messaging_exclude or "").split(",") if s.strip()]
@@ -1152,8 +1118,8 @@ def _sidebar_sessions_payload(
         # past the window, or its Pinned row renders empty.
         return _listing_rows(
             store, source=source, exclude_sources=exclude or None, limit=cap[key], offset=0,
-            min_message_count=1, include_archived=False, archived_only=False,
-            order_by_last_active=True, compact_rows=True, include_pinned=True,
+            min_message_count=1, include_archived=False, archived_only=False, settled=settled,
+            order_by_last_active=True, compact_rows=True, include_pinned=settled != "only",
             include_subagents=include_subagents, exclude_threads=True, selection_only=True)
 
     def _build_slices(store, recents_subagents):
@@ -1165,11 +1131,13 @@ def _sidebar_sessions_payload(
         # real size. Counted here, inside the per-store cache, so it costs one COUNT per change
         # of the store and nothing per refresh.
         include_subagents, exclude = recents_subagents
-        sessions, _ = _listing_counts(
+        sessions, _arch, settled_count, settled_by_ws = _listing_counts_with_settled(
             store, exclude_sources=exclude, min_message_count=1, include_subagents=include_subagents,
-            exclude_threads=True)
+            settled=settled, exclude_threads=True)
         slices = {"recents": recents,
-                  "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd, "sessions": sessions},
+                  "usage": {"tokens": usage.tokens, "cost_usd": usage.cost_usd, "sessions": sessions,
+                            "settled_count": settled_count},
+                  "settled_by_ws": settled_by_ws,
                   "cron": _slice(store, "cron"), "messaging": _slice(store, "messaging")}
         return slices
 
@@ -1183,24 +1151,29 @@ def _sidebar_sessions_payload(
             rows = [dict(row, profile=name) for name, _ in scanned if name in groups
                     for row in groups[name][key]]
             rows.sort(key=_recency, reverse=True)
-            windows[key] = _pinned_window(rows, 0, cap[key], "exclude")
+            windows[key] = _pinned_window(rows, 0, cap[key], "exclude", settled)
         return windows
 
     def scope_for(home):
         return subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
 
     query = ("sidebar", cap["recents"], tuple(recents_exclude_list), cap["cron"], cap["messaging"],
-             tuple(messaging_exclude_list))
+             tuple(messaging_exclude_list), settled)
     groups, windows = _read_ranked_windows(
         scanned, errors, now, snapshot=snapshot, scope_for=scope_for, query=query, rank=_build_slices, select=select)
     # Only the merged window tells which profiles lost rows to the global cutoff.
     # Backfilled archived pins are outside the matching count.
     delivered = Counter(row["profile"] for row in windows["recents"] if not row.get("archived"))
+    settled_total = 0
+    settled_by_ws: dict[str, int] = {}
     for name, slices in groups.items():
         if _slice_has_rows(slices):
             contributed.add(name)
         recents_truncated[name] = slices["usage"]["sessions"] > delivered[name]
         profile_totals[name] = slices["usage"]
+        settled_total += int(slices["usage"].get("settled_count") or 0)
+        for ws, cnt in (slices.get("settled_by_ws") or {}).items():
+            settled_by_ws[ws] = settled_by_ws.get(ws, 0) + int(cnt)
 
     for window in windows.values():
         _strip_session_list_rows(window)
@@ -1232,10 +1205,12 @@ def _sidebar_sessions_payload(
 
     body: dict[str, Any] = {
         "recents": {"sessions": windows["recents"], "profiles_truncated": recents_truncated,
-                    "profiles_usage": profile_totals},
+                    "profiles_usage": profile_totals, "settled_count": settled_total,
+                    "settled_counts_by_workspace": settled_by_ws},
         "cron": {"sessions": windows["cron"]},
         "messaging": {"sessions": windows["messaging"],
                       "total": sum(len(group["messaging"]) for group in groups.values())},
+        "settled_count": settled_total, "settled_counts_by_workspace": settled_by_ws,
         "errors": errors, "storage": storage}
     # A sibling profile still listed does not make the failed profile's absence
     # a successful empty slice. Stamp that profile as a failed load with Retry.
@@ -1252,7 +1227,8 @@ def _sidebar_sessions_payload(
 def get_profiles_sessions_sidebar(
     request: Request = None,
     recents_profile: str = "all", recents_limit: int = 20, recents_exclude: str | None = None,
-    cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None):
+    cron_limit: int = 50, messaging_limit: int = 100, messaging_exclude: str | None = None,
+    settled: str = "include"):
     """The batched sidebar read with the conditional treatment ``/api/sessions`` gets (#165247).
 
     The payload comes from ``profile_sessions_response_cache`` (query parameters plus each
@@ -1265,6 +1241,7 @@ def get_profiles_sessions_sidebar(
         recents_profile=recents_profile, recents_limit=recents_limit,
         recents_exclude=recents_exclude, cron_limit=cron_limit,
         messaging_limit=messaging_limit, messaging_exclude=messaging_exclude,
+        settled=settled,
         min_revision_header=_min_revision_from_request(request))
     if request is None:
         return json.loads(body.body) if isinstance(body, Response) else body
@@ -1337,7 +1314,7 @@ def _merge_profile_tree(
         existing["repos"] = list(repos.values())
         existing.setdefault("sessionIds", []).extend(project.get("sessionIds") or [])
         existing["sessionIdGroups"].extend(project["sessionIdGroups"])
-        for total_key in ("sessionCount", "totalTokens", "totalCostUsd"):
+        for total_key in ("sessionCount", "settledCount", "totalTokens", "totalCostUsd"):
             existing[total_key] = (existing.get(total_key) or 0) + (project.get(total_key) or 0)
         existing["lastActive"] = max(existing.get("lastActive") or 0, project.get("lastActive") or 0)
         if paged_mode:
@@ -1384,6 +1361,7 @@ def get_profiles_projects_tree(
     preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None,
     per_project_limit: Optional[int] = Query(None, ge=1, le=200),
     pinned_ids: Optional[str] = None,
+    settled: str = "include",
     *, request: Request = None,
 ):
     """As in the sidebar, reuse the encoded tree on HTTP and return owned dicts in-process."""
@@ -1391,6 +1369,7 @@ def get_profiles_projects_tree(
     body = _projects_tree_payload(
         preview_limit, session_limit, profile,
         per_project_limit=per_project_limit, pinned_ids=norm_pinned,
+        settled=settled,
         min_revision_header=_min_revision_from_request(request),
     )
     if request is None:
@@ -1402,6 +1381,7 @@ def get_profiles_projects_tree(
 def _projects_tree_payload(
     preview_limit: int, session_limit: int, profile: Optional[str],
     *, per_project_limit: Optional[int] = None, pinned_ids: tuple[str, ...] = (),
+    settled: str = "include",
     snapshot: ListingSnapshot | None = None, min_revision_header: str | None = None,
 ):
     """Project tree for every profile at once, for the all-profiles sidebar.
@@ -1416,6 +1396,8 @@ def _projects_tree_payload(
     ``profile`` limits the scan to that one profile: a native grant may read only its own, so
     the Desktop merges one such read per profile by each project's ``mergeKey``.
     """
+    if settled not in ("include", "exclude", "only"):
+        raise HTTPException(status_code=400, detail="settled must be one of: include, exclude, only")
     from tui_gateway import server as gateway_server
     from tui_gateway.project_tree_paging import clamp_page_size
 
@@ -1432,7 +1414,9 @@ def _projects_tree_payload(
         name, home = target
         home = Path(home)
         local_errors: list[dict[str, str]] = []
-        subtree_limits = ("paged", session_limit) if paged_mode else ("preview", preview_limit, session_limit)
+        subtree_limits = (
+            ("paged", session_limit, settled) if paged_mode else ("preview", preview_limit, session_limit, settled)
+        )
         outer_home_override = get_hermes_home_override()
         subtree_key = _subtree_cache_key(name, home, subtree_limits, home_override=outer_home_override)
         cached_subtree = (
@@ -1449,31 +1433,43 @@ def _projects_tree_payload(
                     hydrate_fn=lambda rows: _hydrate_rows_from_preview_lru(
                         rows, home, store=None, local_errors=local_errors, name=name
                     ),
+                    settled=settled,
                 )
                 return name, sliced, local_errors
             return name, cached_subtree, local_errors
 
-        key = _rank_key(name, home, session_limit)
+        key = _rank_key(name, home, session_limit, settled)
         cached = _sidebar_profile_cache_get(key) if key else None
 
         def _fetch_project_tree_rows(store):
             try:
-                return gateway_server._project_tree_rows(store, session_limit, include_preview=False)
+                return gateway_server._project_tree_rows(
+                    store, session_limit, include_preview=False, settled=settled,
+                )
             except TypeError:
                 return gateway_server._project_tree_rows(store, session_limit)
 
         def build(store):
             with _hermes_home_scope(home):
-                rows = cached
-                if rows is None:
+                settled_rows = None
+                if isinstance(cached, dict) and "rows" in cached:
+                    rows = cached["rows"]
+                    settled_rows = cached.get("settled_rows")
+                elif cached is not None:
+                    rows = cached
+                else:
                     rows = _fetch_project_tree_rows(store)
+                    if settled == "exclude" and store is not None and hasattr(gateway_server, "_project_tree_settled_rows"):
+                        settled_rows = gateway_server._project_tree_settled_rows(store)
                     if key is not None and key[1] == _sidebar_version(Path(key[0]), home):
-                        _sidebar_profile_cache_put(key, rows)
+                        cache_val = {"rows": rows, "settled_rows": settled_rows} if settled == "exclude" else rows
+                        _sidebar_profile_cache_put(key, cache_val)
                 truncated = bool(session_limit and len(rows) >= session_limit)
                 tree, _active_id = gateway_server._build_project_tree(
                     None, preview_limit=preview_limit, hydrate=paged_mode, session_limit=session_limit,
                     include_discovered=False, persistence=store, ranked_sessions=rows,
-                    excluded_paths=exclusions.get(name), include_preview=False)
+                    excluded_paths=exclusions.get(name), include_preview=False,
+                    settled=settled, settled_sessions=settled_rows)
                 if paged_mode:
                     if subtree_key is not None and subtree_key == _subtree_cache_key(
                         name, home, subtree_limits, home_override=outer_home_override
@@ -1487,6 +1483,7 @@ def _projects_tree_payload(
                         hydrate_fn=lambda rows: _hydrate_rows_from_preview_lru(
                             rows, home, store=store, local_errors=local_errors, name=name
                         ),
+                        settled=settled,
                     )
                 visible_rows = [
                     row

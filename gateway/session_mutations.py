@@ -249,8 +249,8 @@ def _has_open_human_ask(authority, ref, owner) -> bool:
         from tui_gateway import server_requests as sidecar_requests
         if any(sidecar_requests.has_pending_human(sid) for sid in ids):
             return True
-    except Exception:
-        pass
+    except (ImportError, AttributeError, RuntimeError):
+        logger.debug('sidecar human-ask probe unavailable for %s', ref.session_id, exc_info=True)
     return False
 
 

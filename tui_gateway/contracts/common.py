@@ -172,6 +172,9 @@ class StoredSessionRow(OpenModel):
     pinned: bool | None = None
     unread: bool | None = None
     archived: bool | None = None
+    settled: bool | None = None
+    settled_at: float | None = None
+    settle_after_run: bool | None = None
     actual_cost_usd: float | None = None
     estimated_cost_usd: float | None = None
     handoff_platform: str | None = None

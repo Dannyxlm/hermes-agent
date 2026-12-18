@@ -9,7 +9,11 @@ post-turn follow-ups (queued prompt, goal continuation, notifications).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import os
+from typing import Any
+import uuid
 
 from tui_gateway import user_device_sidecar
 
@@ -839,7 +843,7 @@ def _acquire_sidecar_turn_lease(session: dict, st: _TurnRun, run_params: Any) ->
         st.sidecar_lease_acquired_at = acquired_at
         return holder
     except Exception:
-        logger.debug("sidecar turn lease pre-acquire skipped for %s", session_id, exc_info=True)
+        logger.debug("sidecar turn lease pre-acquire skipped for %s", session_id, exc_info=True)  # ty: ignore[unresolved-reference]
         with contextlib.suppress(Exception):
             store.coordination.release_turn_lease(session_id=SessionId(session_id), holder=holder)
         return None
@@ -883,17 +887,17 @@ def _finalize_sidecar_settle_after_run(
                 unsettle_on_failure=unsettle_on_failure,
             ))
         except Exception:
-            logger.debug("sidecar settle_after_run finalizer failed for %s", current_sid, exc_info=True)
+            logger.debug("sidecar settle_after_run finalizer failed for %s", current_sid, exc_info=True)  # ty: ignore[unresolved-reference]
             return False
     if unsettle_on_failure and current_sid:
         try:
-            with _session_db(session) as db, _persistence_for(db) as persistence:
+            with _session_db(session) as db, _persistence_for(db) as persistence:  # ty: ignore[unresolved-reference]
                 if persistence is not None and hasattr(persistence, "runtime") and hasattr(
                     persistence.runtime, "disarm_settled_for_ask"
                 ):
                     persistence.runtime.disarm_settled_for_ask(current_sid)
         except Exception:
-            logger.debug("sidecar fallback failure unsettle failed for %s", current_sid, exc_info=True)
+            logger.debug("sidecar fallback failure unsettle failed for %s", current_sid, exc_info=True)  # ty: ignore[unresolved-reference]
     return False
 
 

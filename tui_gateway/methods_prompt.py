@@ -649,21 +649,20 @@ def _unsettle_on_sidecar_submit(db, session_id: str, *, principal_id: str = "", 
     if not session_id or db is None:
         return
     try:
-        from persistence.sqlite.authority._settle import should_reopen_settled_admission
-        if not should_reopen_settled_admission(principal_id=principal_id, request_id=request_id):
-            return
-        if hasattr(db, "runtime") and hasattr(db.runtime, "disarm_settled_for_ask"):
-            db.runtime.disarm_settled_for_ask(session_id)
+        if hasattr(db, "runtime") and hasattr(db.runtime, "reopen_settled_on_submit"):
+            db.runtime.reopen_settled_on_submit(session_id, principal_id=principal_id, request_id=request_id)
             return
         persistence_for = globals().get("_persistence_for")
         if callable(persistence_for):
             with persistence_for(db) as persistence:
                 if persistence is not None and hasattr(persistence, "runtime") and hasattr(
-                    persistence.runtime, "disarm_settled_for_ask"
+                    persistence.runtime, "reopen_settled_on_submit"
                 ):
-                    persistence.runtime.disarm_settled_for_ask(session_id)
+                    persistence.runtime.reopen_settled_on_submit(
+                        session_id, principal_id=principal_id, request_id=request_id,
+                    )
     except Exception:
-        logger.debug("sidecar auto-unsettle failed for %s", session_id, exc_info=True)
+        logger.debug("sidecar auto-unsettle failed for %s", session_id, exc_info=True)  # ty: ignore[unresolved-reference]
 
 
 def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, *, principal_id: str = "",
@@ -1015,7 +1014,7 @@ def _submit_busy_prompt(
                 # KTD7: queued input keeps its origin; steered/redirected input joins the running turn.
                 _mobile_push_note_submission(session, params, busy_response["result"].get("status"))
                 with contextlib.suppress(Exception):
-                    with _session_db(session) as db:
+                    with _session_db(session) as db:  # ty: ignore[unresolved-reference]
                         if db is not None:
                             _unsettle_on_sidecar_submit(
                                 db, str(session.get("session_key") or ""),
