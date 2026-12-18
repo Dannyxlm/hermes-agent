@@ -267,7 +267,7 @@ export async function loadSettledSessions(options: { profile?: 'all' | (string &
     // Safety net: an older backend ignoring `settled=only` would echo active rows.
     const incoming = (page.sessions ?? []).filter(row => row.settled === true && !row.archived)
     const merged = reset ? sortSettledRows(incoming) : dedupeSettledRows($settledSessions.get(), incoming)
-    const serverCursor = page.next_cursor ?? page.settled_cursor ?? null
+    const serverCursor = page.next_settled_cursor ?? page.next_cursor ?? page.settled_cursor ?? null
     const hasMore =
       serverCursor !== null
         ? incoming.length > 0

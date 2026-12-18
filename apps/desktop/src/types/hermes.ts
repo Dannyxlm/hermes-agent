@@ -617,6 +617,7 @@ export interface PaginatedSessions {
   /** Per-profile settled (non-archived) counts on `/api/profiles/sessions`. */
   settled_counts_by_profile?: Record<string, number>
   /** Keyset cursor for the next page of `settled=only&order=settled`. */
+  next_settled_cursor?: null | string
   next_cursor?: null | string
   settled_cursor?: null | string
 }
