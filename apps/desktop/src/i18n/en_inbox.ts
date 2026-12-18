@@ -31,5 +31,16 @@ export const enInbox: InboxCopy = {
   undo: 'Undo',
   undoFailed: 'Could not undo',
   newResultsTitle: (count: number) => `${count} new scheduled job results`,
-  newResultsBody: 'Open the Inbox to read them.'
+  newResultsBody: 'Open the Inbox to read them.',
+  tabAll: 'All',
+  tabChats: 'Chats',
+  tabScheduled: 'Scheduled',
+  emptyChatsTitle: 'No chats need attention',
+  emptyChatsDesc: 'Unread replies and chats waiting on your input appear here.',
+  attentionApproval: 'Approval',
+  attentionClarify: 'Question',
+  attentionInput: 'Input',
+  pendingAskTooltip: 'Answer the pending request first',
+  kindChat: 'Chat',
+  kindScheduled: 'Scheduled'
 }

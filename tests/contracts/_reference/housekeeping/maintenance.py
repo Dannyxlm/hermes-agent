@@ -492,8 +492,142 @@ class InMemoryMaintenance:
             return False
         for sid in self._backend.sessions._lineage_ids(table, session_id):
             if sid in table and not table[sid]["archived"]:
-                table[sid].update(archived=True, auto_archived=True)
+                table[sid].update(archived=True, auto_archived=True, settled=False, settled_at=None, settle_after_run=None)
         return True
+
+    def auto_settle_inactive_sessions(
+        self,
+        *,
+        default_days: Optional[float] = None,
+        by_project: Optional[Mapping[str, Any]] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+        has_open_ask: Optional[Callable[[Sequence[str]], bool]] = None,
+    ) -> tuple[SessionId, ...]:
+        if limit <= 0 or (default_days is None and not by_project):
+            return ()
+        ts = time.time() if now is None else float(now)
+        excluded_sources = {"cron", "kanban", "tool", "oneshot", "subagent"}
+        table = self._rows()
+        tail = self._pinned_tail()
+        settled: list[SessionId] = []
+        visited: set[str] = set()
+        for row in sorted(table.values(), key=lambda r: (self._recency(r), r["started_at"])):
+            if len(settled) >= limit:
+                break
+            sid = str(row["session_id"])
+            if sid in visited or row["end_reason"] == END_REASON_COMPRESSION:
+                continue
+            days = self._resolve_ref_settle_days(row, default_days, by_project)
+            if days is None:
+                continue
+            cutoff = ts - days * _DAY
+            lineage = [str(member) for member in self._backend.sessions._lineage_ids(table, sid) if member in table]
+            visited.update(lineage)
+            if not self._ref_can_auto_settle(table, lineage, tail, excluded_sources, cutoff, has_open_ask):
+                continue
+            for member in lineage:
+                table[member].update(settled=True, settled_at=ts, settle_after_run=None)
+            settled.append(SessionId(sid))
+        return tuple(settled)
+
+    @staticmethod
+    def _resolve_ref_settle_days(
+        row: Mapping[str, Any],
+        default_days: Optional[float],
+        by_project: Optional[Mapping[str, Any]],
+    ) -> Optional[float]:
+        def _pos(raw: Any) -> Optional[float]:
+            if isinstance(raw, bool) or raw is None:
+                return None
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                return None
+            return val if math.isfinite(val) and val > 0 else None
+
+        if isinstance(by_project, Mapping):
+            pid = str(row.get("project_id") or "").strip()
+            if pid and pid in by_project:
+                return _pos(by_project[pid])
+            cwd = str(row.get("cwd") or "").strip()
+            if cwd and cwd in by_project:
+                return _pos(by_project[cwd])
+        return _pos(default_days)
+
+    def _ref_can_auto_settle(
+        self,
+        table: Mapping[str, Mapping[str, Any]],
+        lineage: Sequence[str],
+        tail: set[str],
+        excluded_sources: set[str],
+        cutoff: float,
+        has_open_ask: Optional[Callable[[Sequence[str]], bool]],
+    ) -> bool:
+        if not lineage:
+            return False
+        for member in lineage:
+            row = table[member]
+            if (
+                row.get("archived") or row.get("settled") or row.get("pinned") or row.get("hidden")
+                or member in tail
+                or (row.get("title") or "") == CANONICAL_BOT_CHAT_TITLE
+                or row.get("source") in excluded_sources
+                or row.get("settle_after_run") is not None
+                or (row.get("unsettled_at") is not None and float(row["unsettled_at"]) >= cutoff)
+                or self._guarded(member)
+            ):
+                return False
+        if max(self._recency(table[m]) for m in lineage) >= cutoff:
+            return False
+        return not (has_open_ask is not None and has_open_ask(lineage))
+
+    def auto_archive_settled_sessions(
+        self,
+        *,
+        settled_days: Optional[float] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+        has_open_ask: Optional[Callable[[Sequence[str]], bool]] = None,
+    ) -> tuple[SessionId, ...]:
+        if isinstance(settled_days, bool) or settled_days is None or settled_days <= 0 or limit <= 0:
+            return ()
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - float(settled_days) * _DAY
+        excluded_sources = {"cron", "kanban", "tool", "oneshot", "subagent"}
+        table = self._rows()
+        archived: list[SessionId] = []
+        visited: set[str] = set()
+        candidates = [
+            row for row in table.values()
+            if not row.get("archived") and row.get("settled") and row.get("settled_at") is not None
+            and float(row["settled_at"]) < cutoff and row.get("end_reason") != END_REASON_COMPRESSION
+            and (row.get("title") or "") != CANONICAL_BOT_CHAT_TITLE
+            and row.get("source") not in excluded_sources
+            and not ((row.get("model_config") or {}).get("cron_inbox") or (row.get("model_config") or {}).get("_delegate_from"))
+        ]
+        candidates.sort(key=lambda r: (float(r["settled_at"]), r["started_at"]))
+        for row in candidates:
+            if len(archived) >= limit:
+                break
+            sid = str(row["session_id"])
+            if sid in visited:
+                continue
+            lineage = [str(member) for member in self._backend.sessions._lineage_ids(table, sid) if member in table]
+            visited.update(lineage)
+            if any(
+                table[m].get("archived") or table[m].get("pinned") or self._guarded(m)
+                or table[m].get("source") in excluded_sources
+                or bool((table[m].get("model_config") or {}).get("cron_inbox") or (table[m].get("model_config") or {}).get("_delegate_from"))
+                for m in lineage
+            ):
+                continue
+            if has_open_ask is not None and has_open_ask(lineage):
+                continue
+            for member in lineage:
+                table[member].update(archived=True, auto_archived=True, settled=False, settled_at=None, settle_after_run=None)
+            archived.append(SessionId(sid))
+        return tuple(archived)
 
     # ── logical export ────────────────────────────────────────────────────
 

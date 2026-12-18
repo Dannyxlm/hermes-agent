@@ -10,9 +10,16 @@ import { $notifications, clearNotifications } from '@/store/notifications'
 import { providePortalPresentation } from '@/store/shell-presentation'
 import { $shellChoice } from '@/store/shell-variant'
 
+import * as CronOpen from '../cron/open-cron-run'
+import * as OpenSessionMod from '../open-session'
 import { CRON_ROUTE } from '../routes'
 
 import { InboxView } from './index'
+
+// jsdom does not implement scrollIntoView, which PageTabs invokes on tab click.
+if (!HTMLElement.prototype.scrollIntoView) {
+  HTMLElement.prototype.scrollIntoView = () => {}
+}
 
 // The gateway answers `inbox.list` with nothing filed by default; individual tests may override.
 vi.mock('@/store/gateway', async importActual => ({
@@ -39,7 +46,7 @@ async function renderInbox(redesign: boolean) {
   // The shell leaf drives wording; $shellChoice drives which page (and DOM) the component renders.
   providePortalPresentation(atom(redesign))
   $shellChoice.set(redesign)
-  render(
+  const rendered = render(
     <MemoryRouter initialEntries={['/inbox']}>
       <I18nProvider configClient={null} initialLocale="en">
         <InboxView />
@@ -48,6 +55,8 @@ async function renderInbox(redesign: boolean) {
     </MemoryRouter>
   )
   await act(async () => {})
+
+  return rendered
 }
 
 it('says which routine results land here and where to check the rest', async () => {
@@ -251,4 +260,146 @@ it('renders Mark all read and Clear read in both Portal and Classic headers and 
   expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
   expect(screen.getByText('Digest A')).toBeTruthy()
   expect(screen.getByText('Digest B')).toBeTruthy()
+})
+
+it('renders All | Chats | Scheduled tabs in Portal and Classic, protects pending asks, and routes chat vs cron clicks', async () => {
+  const openCronSpy = vi.spyOn(CronOpen, 'openCronRun').mockImplementation(() => {})
+  const openSessionSpy = vi.spyOn(OpenSessionMod, 'openSession').mockImplementation(() => {})
+
+  vi.mocked(Gateway.requestGatewayForAgent).mockImplementation(async (_conn, _profile, method, params) => {
+    if (method === 'inbox.list') {
+      return {
+        counts: { all: 3, chats: 2, scheduled: 1 },
+        items: [
+          {
+            attention: { count: 1, kind: 'approval' as const },
+            delivered_at: 1_800_000_200,
+            job_id: '',
+            job_name: 'Deploy Prod',
+            kind: 'chat' as const,
+            preview: 'Approve kubectl apply?',
+            running: false,
+            session_id: 'chat-ask',
+            title: 'Deploy Prod',
+            unread: false
+          },
+          {
+            delivered_at: 1_800_000_100,
+            job_id: '',
+            job_name: 'API Debug',
+            kind: 'chat' as const,
+            preview: 'Fixed the timeout bug.',
+            running: false,
+            session_id: 'chat-unread',
+            title: 'API Debug',
+            unread: true
+          },
+          {
+            delivered_at: 1_800_000_050,
+            job_id: 'job-1',
+            job_name: 'Morning Digest',
+            kind: 'scheduled' as const,
+            preview: 'All suites green.',
+            running: false,
+            session_id: 'run-1',
+            unread: false
+          }
+        ],
+        unread_count: 1
+      }
+    }
+
+    if (method === 'inbox.read') {
+      const p = params as { read: boolean; session_id: string }
+
+      return { session_id: p.session_id, unread: !p.read }
+    }
+
+    return {}
+  })
+
+  try {
+    await renderInbox(true)
+
+    // Segmented tabs rendered with live counts.
+    const allTab = screen.getByRole('tab', { name: 'All, 3' })
+    const chatsTab = screen.getByRole('tab', { name: 'Chats, 2' })
+    const scheduledTab = screen.getByRole('tab', { name: 'Scheduled, 1' })
+    expect(allTab.getAttribute('aria-selected')).toBe('true')
+    expect(chatsTab.getAttribute('aria-selected')).toBe('false')
+    expect(scheduledTab.getAttribute('aria-selected')).toBe('false')
+
+    // Pending-ask row displays Approval badge and disables Done with pending-ask reason.
+    expect(screen.getByText('Approval')).toBeTruthy()
+    const askDone = screen.getByRole('button', { name: 'Answer the pending request first' }) as HTMLButtonElement
+    expect(askDone.disabled).toBe(true)
+
+    // Switch to Chats tab -> hides scheduled item.
+    fireEvent.click(chatsTab)
+    expect(screen.getByText('Deploy Prod')).toBeTruthy()
+    expect(screen.getByText('API Debug')).toBeTruthy()
+    expect(screen.queryByText('Morning Digest')).toBeNull()
+
+    // Clicking a Chat row calls openSession directly (NOT openCronRun) and marks it read.
+    await act(async () => {
+      fireEvent.click(screen.getByText('API Debug'))
+    })
+    expect(openSessionSpy).toHaveBeenCalledWith('chat-unread', expect.any(Function))
+    expect(openCronSpy).not.toHaveBeenCalled()
+
+    // Switch to Scheduled tab -> shows only scheduled item; clicking it uses openCronRun.
+    fireEvent.click(scheduledTab)
+    expect(screen.queryByText('API Debug')).toBeNull()
+    expect(screen.getByText('Morning Digest')).toBeTruthy()
+    fireEvent.click(screen.getByText('Morning Digest'))
+    expect(openCronSpy).toHaveBeenCalledTimes(1)
+
+    // Classic shell also renders All | Chats | Scheduled tabs with live badge counts.
+    cleanup()
+    _resetInboxForTests()
+    const classic = await renderInbox(false)
+    expect(classic.container.querySelector('[data-tour="tab-all"]')?.textContent).toContain('All')
+    expect(classic.container.querySelector('[data-tour="tab-all"]')?.textContent).toContain('3')
+    expect(classic.container.querySelector('[data-tour="tab-chats"]')?.textContent).toContain('Chats')
+    expect(classic.container.querySelector('[data-tour="tab-chats"]')?.textContent).toContain('2')
+    expect(classic.container.querySelector('[data-tour="tab-scheduled"]')?.textContent).toContain('Scheduled')
+    expect(classic.container.querySelector('[data-tour="tab-scheduled"]')?.textContent).toContain('1')
+  } finally {
+    openCronSpy.mockRestore()
+    openSessionSpy.mockRestore()
+  }
+})
+
+it('falls back to scheduled-only UI when an older backend answers 4001 invalid_params on scope', async () => {
+  let listCalls = 0
+  vi.mocked(Gateway.requestGatewayForAgent).mockImplementation(async (_conn, _profile, method, params) => {
+    if (method === 'inbox.list') {
+      listCalls += 1
+      if ((params as { scope?: string })?.scope) {
+        throw Object.assign(new Error('invalid_params'), { code: 4001, data: { reason: 'invalid_params' } })
+      }
+
+      return {
+        items: [
+          {
+            delivered_at: 1_800_000_000,
+            job_id: 'job-legacy',
+            job_name: 'Legacy Cron Digest',
+            preview: 'Older backend run.',
+            running: false,
+            session_id: 'legacy-1',
+            unread: true
+          }
+        ],
+        unread_count: 1
+      }
+    }
+
+    return {}
+  })
+
+  await renderInbox(true)
+  expect(listCalls).toBe(2)
+  expect(screen.getByText('Legacy Cron Digest')).toBeTruthy()
+  expect(screen.queryByRole('tab', { name: /Chats/ })).toBeNull()
 })

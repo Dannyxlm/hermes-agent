@@ -1,18 +1,14 @@
 /**
- * Inbox: finished scheduled-job (cron) runs, newest first, with a backend read
- * state. The gateway is the authority (`inbox.list` / `inbox.read`, profile
- * scoped); these atoms are a cache of the ACTIVE profile's inbox on the active
- * connection.
+ * Unified Inbox (`All | Chats | Scheduled`): scheduled-job runs plus unread and
+ * attention-bearing user chats, backed by the canonical gateway (`inbox.list`,
+ * `inbox.read`, `inbox.read_all`, `inbox.settle`, `inbox.unsettle`).
  *
- * Read state is the backend session-unread watermark, so opening the run
- * anywhere (sidebar, another surface) clears it too; the next refresh shows
- * that. `markInboxItemRead` is the explicit write from the Inbox view:
- * optimistic, rolled back on failure, and a list page that lands mid-write
- * cannot repaint the old value over it.
+ * Legacy servers that predate the `scope` parameter answer RPC error `4000` /
+ * `4001` (`invalid_params` / `extra_forbidden`); we fall back cleanly to
+ * scheduled-only mode and latch that verdict per connection.
  *
- * New-result notifications fire only for runs that FINISH after the first list
- * in a scope (the baseline): a run first seen while still running notifies
- * when it completes; nothing replays on launch, reconnect or profile switch.
+ * New-result notifications fire only for scheduled runs that FINISH after the
+ * first list in a scope (the baseline); chats keep their own turn/ask alerts.
  */
 import { atom } from 'nanostores'
 
@@ -33,16 +29,39 @@ import { dispatchNativeNotification } from '@/store/native-notifications'
 import { notify } from '@/store/notifications'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $gatewayState, $sessions } from '@/store/session'
+import {
+  type InboxSettledSyncSnapshot,
+  syncSidebarOnInboxSettled,
+  syncSidebarOnInboxUnsettled
+} from '@/store/sidebar-settled'
 
-export interface InboxItem {
-  session_id: string
-  job_id: string
-  job_name: string
-  /** Unix seconds. */
-  delivered_at: number
-  preview: string
-  unread: boolean
-  running: boolean
+import {
+  deriveInboxCounts,
+  filterInboxItemsByTab,
+  hasPendingAsk,
+  type InboxAttention,
+  type InboxCounts,
+  type InboxItem,
+  type InboxScopeTab,
+  isChatInboxItem,
+  isInboxItemClearableRead,
+  isInboxItemSettleable,
+  isUnsupportedInboxScopeError,
+  itemMatchesInboxTab,
+  mergeInboxItems
+} from './inbox-helpers'
+
+export {
+  deriveInboxCounts,
+  filterInboxItemsByTab,
+  hasPendingAsk,
+  type InboxAttention,
+  type InboxCounts,
+  type InboxItem,
+  type InboxScopeTab,
+  isChatInboxItem,
+  isInboxItemClearableRead,
+  isInboxItemSettleable
 }
 
 interface InboxListResponse {
@@ -50,6 +69,7 @@ interface InboxListResponse {
   unread_count: number
   revision?: string
   unchanged?: boolean
+  counts?: InboxCounts
 }
 
 interface InboxReadResponse {
@@ -65,6 +85,8 @@ interface InboxReadAllResponse {
 interface InboxSettleResponse {
   settled_ids: string[]
   previous_unread_ids?: string[]
+  previous_pinned_ids?: string[]
+  skipped_ids?: string[]
   unread_count: number
 }
 
@@ -75,8 +97,11 @@ interface InboxUnsettleResponse {
 
 export interface InboxSettleResult {
   settledIds: string[]
+  skippedIds: string[]
   previousUnreadIds: string[]
+  previousPinnedIds: string[]
   settledItems: InboxItem[]
+  sidebarSnapshots: InboxSettledSyncSnapshot[]
   unsupported: boolean
 }
 
@@ -90,28 +115,25 @@ export interface InboxUnsettleResult {
   unsupported: boolean
 }
 
-// The whole server window: `inbox.list` reads only the newest 200
-// runs (`LIST_MAX`, gateway/session_inbox.py) and counts `unread_count` over that same
-// window, so asking for all of it keeps every counted unread run listed.
 const INBOX_LIST_LIMIT = 200
-// A cron run's finish moves state.db several times in a row; one list read
-// after the burst settles is enough.
 const TICK_COALESCE_MS = 1_500
-// Older backends broadcast no change events: poll slowly instead.
 const BACKSTOP_POLL_MS = 60_000
 
 export const $inboxItems = atom<InboxItem[]>([])
 export const $inboxUnreadCount = atom(0)
-/** False until a backend answers `inbox.list`; false again on -32601 (older
- *  backend). Hides the sidebar entry rather than showing a dead page. */
+/** Per-tab live item counts (`all`, `chats`, `scheduled`). */
+export const $inboxCounts = atom<InboxCounts>({ all: 0, chats: 0, scheduled: 0 })
+/** Active `/inbox` tab (`all` | `chats` | `scheduled`). Falls back to `scheduled` on legacy hosts. */
+export const $inboxTab = atom<InboxScopeTab>('all')
+/** False until a backend answers `inbox.list`; false again on -32601 (older backend). */
 export const $inboxAvailable = atom(false)
-/** Optimistically true until `inbox.settle` / `inbox.unsettle` answers -32601 on
- *  an older backend. Hides Clear read / Done quick actions cleanly when absent. */
+/** Optimistically true until `inbox.list(scope='all')` answers `4000`/`4001` on an older backend. */
+export const $inboxUnifiedAvailable = atom(true)
+/** Optimistically true until `inbox.settle` / `inbox.unsettle` answers -32601 on an older backend. */
 export const $inboxSettleAvailable = atom(true)
 /** True once the current scope's first list landed (the page's loading gate). */
 export const $inboxLoaded = atom(false)
-/** True when the current scope's first list failed (nothing to show yet), so
- *  the page offers Retry instead of loading forever. Cleared by a landed list. */
+/** True when the current scope's first list failed (nothing to show yet). */
 export const $inboxLoadError = atom(false)
 
 interface PendingWriteEntry {
@@ -133,7 +155,7 @@ interface PendingUnsettledEntry {
 
 interface ScopeState {
   scope: string
-  /** Runs already seen FINISHED in this scope. Null = no baseline yet. */
+  /** Scheduled runs already seen FINISHED in this scope. Null = no baseline yet. */
   seenFinished: null | Set<string>
   /** Monotonic mutation counter used to fence stale in-flight `inbox.list` replies. */
   mutationSeq: number
@@ -160,72 +182,86 @@ function emptyScopeState(scope = ''): ScopeState {
 }
 
 let state: ScopeState = emptyScopeState()
-// Only one window per app raises new-result alerts; peers just mirror the list.
+// Per-connection latch: once a host answers 4000/4001 on `scope`, stop probing `scope` on that host.
+const unifiedSupportByConnection = new Map<string, boolean>()
 let announces = true
 let inFlight: null | Promise<void> = null
 let rerunRequested = false
 
 interface InboxScope {
   connectionId: null | string
+  connectionKey: string
   profile: string
   scope: string
 }
 
 function currentScope(): InboxScope {
   const connectionId = $activeConnectionId.get() ?? null
+  const connectionKey = connectionId ?? ''
   const profile = $activeGatewayProfile.get()
 
-  return { connectionId, profile, scope: `${connectionId ?? ''}\u0000${profile}` }
+  return { connectionId, connectionKey, profile, scope: `${connectionKey}\u0000${profile}` }
 }
 
-/** A reply belongs on screen only while its scope is both the cached one and
- *  the one the window is on NOW (a switch may not have re-entered yet). */
 function isLive(scope: string): boolean {
   return state.scope === scope && currentScope().scope === scope
 }
 
-function enterScope(scope: string): void {
+function unifiedSupportedFor(connectionKey: string): boolean {
+  return unifiedSupportByConnection.get(connectionKey) ?? true
+}
+
+function latchUnifiedUnavailable(connectionKey: string): void {
+  unifiedSupportByConnection.set(connectionKey, false)
+  $inboxUnifiedAvailable.set(false)
+
+  if ($inboxTab.get() !== 'scheduled') {
+    $inboxTab.set('scheduled')
+  }
+}
+
+function clearUnifiedLatch(connectionKey: string): void {
+  if (!unifiedSupportByConnection.delete(connectionKey)) {
+    return
+  }
+
+  if (currentScope().connectionKey === connectionKey) {
+    $inboxUnifiedAvailable.set(true)
+    $inboxTab.set('all')
+  }
+}
+
+function enterScope(scope: string, connectionKey: string): void {
   if (state.scope === scope) {
     return
   }
 
+  const unified = unifiedSupportedFor(connectionKey)
   state = emptyScopeState(scope)
   $inboxItems.set([])
   $inboxUnreadCount.set(0)
+  $inboxCounts.set({ all: 0, chats: 0, scheduled: 0 })
+  $inboxUnifiedAvailable.set(unified)
+  $inboxTab.set(unified ? 'all' : 'scheduled')
   $inboxSettleAvailable.set(true)
   $inboxLoaded.set(false)
   $inboxLoadError.set(false)
 }
 
-function mergeItemsChronologically(existing: InboxItem[], restored: InboxItem[]): InboxItem[] {
-  if (restored.length === 0) {
-    return existing
+/** Switch the active `/inbox` tab (`all` | `chats` | `scheduled`). */
+export function setInboxTab(tab: InboxScopeTab): void {
+  if (!$inboxUnifiedAvailable.get()) {
+    $inboxTab.set('scheduled')
+
+    return
   }
 
-  const byId = new Map<string, InboxItem>()
+  $inboxTab.set(tab)
+}
 
-  for (const item of existing) {
-    byId.set(item.session_id, item)
-  }
-
-  for (const item of restored) {
-    byId.set(item.session_id, item)
-  }
-
-  return [...byId.values()].sort((a, b) => {
-    if (b.delivered_at !== a.delivered_at) {
-      return b.delivered_at - a.delivered_at
-    }
-
-    const rankA = state.knownOrder.get(a.session_id) ?? Number.MAX_SAFE_INTEGER
-    const rankB = state.knownOrder.get(b.session_id) ?? Number.MAX_SAFE_INTEGER
-
-    if (rankA !== rankB) {
-      return rankA - rankB
-    }
-
-    return a.session_id.localeCompare(b.session_id)
-  })
+function updateItemsAndCounts(items: InboxItem[]): void {
+  $inboxItems.set(items)
+  $inboxCounts.set(deriveInboxCounts(items))
 }
 
 function announce(fresh: InboxItem[]): void {
@@ -239,8 +275,6 @@ function announce(fresh: InboxItem[]): void {
   const body = single ? first.preview || translateNow('inbox.noPreview') : translateNow('inbox.newResultsBody')
 
   notify({ icon: 'inbox', kind: 'info', message: body, title })
-  // Global: a cron result belongs to no open chat. Fires only while Hermes is
-  // in the background; a click lands on the Inbox page via the activate path.
   dispatchNativeNotification({
     activate: INBOX_ROUTE,
     body,
@@ -256,7 +290,6 @@ function applySettledFences(
   rawById: Map<string, InboxItem>,
   fetchSeq: number
 ): { filtered: InboxItem[]; unreadDelta: number } {
-  // Retire settled fences once a list fetched AFTER the settle completed lands.
   for (const [id, entry] of state.pendingSettled) {
     if (!entry.inFlight && (fetchSeq >= entry.seq || !rawById.has(id))) {
       state.pendingSettled.delete(id)
@@ -351,43 +384,76 @@ function commit(response: InboxListResponse, fetchSeq: number): void {
 
   const { filtered, unreadDelta: settledDelta } = applySettledFences(rawItems, rawById, fetchSeq)
   const { injected, unreadDelta: unsettledDelta } = collectInjectedUnsettled(rawById, fetchSeq)
-  const combined = injected.length > 0 ? mergeItemsChronologically(filtered, injected) : filtered
+  const combined = injected.length > 0 ? mergeInboxItems(filtered, injected, state.knownOrder) : filtered
   const items = combined.map(item => applyPendingWriteOverlay(item, fetchSeq))
 
   const baseUnread = response.unread_count ?? rawItems.filter(item => item.unread).length
   const unreadCount = baseUnread + settledDelta + unsettledDelta + computePendingUnreadDelta(rawById)
 
-  const finished = items.filter(item => !item.running)
+  // Only announce newly finished scheduled runs; chats have their own turn/ask notifications.
+  const finishedScheduled = items.filter(item => !isChatInboxItem(item) && !item.running)
 
   if (state.seenFinished) {
     const seenFinished = state.seenFinished
 
-    // The first routine result to land in an Inbox that had none (one alerting window counts it).
-    if (announces && seenFinished.size === 0 && finished.length > 0) {
+    if (announces && seenFinished.size === 0 && finishedScheduled.length > 0) {
       recordIaAction('ia.first_result.proactive', 'state')
     }
 
-    announce(finished.filter(item => item.unread && !seenFinished.has(item.session_id)))
+    announce(finishedScheduled.filter(item => item.unread && !seenFinished.has(item.session_id)))
   }
 
-  state.seenFinished = new Set([...(state.seenFinished ?? []), ...finished.map(item => item.session_id)])
-  $inboxItems.set(items)
+  state.seenFinished = new Set([...(state.seenFinished ?? []), ...finishedScheduled.map(item => item.session_id)])
+  updateItemsAndCounts(items)
   $inboxUnreadCount.set(Math.max(0, unreadCount))
   $inboxAvailable.set(true)
   $inboxLoaded.set(true)
   $inboxLoadError.set(false)
 }
 
-async function fetchOnce(): Promise<void> {
-  const { connectionId, profile, scope } = currentScope()
-
-  enterScope(scope)
-  const fetchSeq = state.mutationSeq
+async function fetchListWithScopeFallback(
+  connectionId: null | string,
+  connectionKey: string,
+  profile: string
+): Promise<InboxListResponse> {
+  if (!unifiedSupportedFor(connectionKey)) {
+    return requestGatewayForAgent<InboxListResponse>(connectionId, profile, 'inbox.list', {
+      limit: INBOX_LIST_LIMIT
+    })
+  }
 
   try {
     const response = await requestGatewayForAgent<InboxListResponse>(connectionId, profile, 'inbox.list', {
+      limit: INBOX_LIST_LIMIT,
+      scope: 'all'
+    })
+    unifiedSupportByConnection.set(connectionKey, true)
+    $inboxUnifiedAvailable.set(true)
+
+    return response
+  } catch (error) {
+    if (!isUnsupportedInboxScopeError(error)) {
+      throw error
+    }
+
+    // Pre-PR4 server without `scope` on `inbox.list` (4000 / 4001 invalid_params):
+    // latch scheduled-only mode per connection and retry cleanly without `scope`.
+    latchUnifiedUnavailable(connectionKey)
+
+    return requestGatewayForAgent<InboxListResponse>(connectionId, profile, 'inbox.list', {
       limit: INBOX_LIST_LIMIT
     })
+  }
+}
+
+async function fetchOnce(): Promise<void> {
+  const { connectionId, connectionKey, profile, scope } = currentScope()
+
+  enterScope(scope, connectionKey)
+  const fetchSeq = state.mutationSeq
+
+  try {
+    const response = await fetchListWithScopeFallback(connectionId, connectionKey, profile)
 
     if (isLive(scope)) {
       commit(response, fetchSeq)
@@ -399,18 +465,16 @@ async function fetchOnce(): Promise<void> {
 
     if (isMissingRpcMethod(error)) {
       $inboxAvailable.set(false)
-      $inboxItems.set([])
+      updateItemsAndCounts([])
       $inboxUnreadCount.set(0)
     } else if (!$inboxLoaded.get()) {
       $inboxLoadError.set(true)
     }
-    // After a landed list a failure is transient: keep it; the next tick retries.
   }
 }
 
 /** Fetch the active scope's inbox. Coalesced: calls during an in-flight fetch
- *  collapse into ONE follow-up fetch, so a burst of change ticks costs two
- *  requests at most. */
+ *  collapse into ONE follow-up fetch. */
 export function refreshInbox(): Promise<void> {
   if (inFlight) {
     rerunRequested = true
@@ -446,23 +510,28 @@ function paintUnread(sessionId: string, unread: boolean): boolean {
   return true
 }
 
-/** Mark one run read (or unread): paint now, write `inbox.read`, roll back if
- *  the backend refuses. No-op when the row is unknown or already in that state. */
+/** Mark one Inbox item (scheduled run or chat) read or unread. */
 export async function markInboxItemRead(sessionId: string, read = true): Promise<void> {
   const { connectionId, profile, scope } = currentScope()
+  const target = $inboxItems.get().find(item => item.session_id === sessionId)
 
-  if (state.scope !== scope || !paintUnread(sessionId, !read)) {
+  if (state.scope !== scope || !target || !paintUnread(sessionId, !read)) {
     return
   }
 
   const startSeq = ++state.mutationSeq
   state.pendingWrites.set(sessionId, { inFlight: true, seq: startSeq, unread: !read })
+  const params: { read: boolean; scope?: InboxScopeTab; session_id: string } = {
+    read,
+    session_id: sessionId
+  }
+
+  if (isChatInboxItem(target)) {
+    params.scope = 'chats'
+  }
 
   try {
-    await requestGatewayForAgent<InboxReadResponse>(connectionId, profile, 'inbox.read', {
-      read,
-      session_id: sessionId
-    })
+    await requestGatewayForAgent<InboxReadResponse>(connectionId, profile, 'inbox.read', params)
 
     if (!isLive(scope)) {
       return
@@ -489,25 +558,102 @@ export async function markInboxItemRead(sessionId: string, read = true): Promise
   }
 }
 
-/** Mark every currently unread item in the Inbox as read in a single atomic
- *  `inbox.read_all` RPC, falling back to per-item `inbox.read` on older backends
- *  that answer `-32601`. Rolls back optimistically painted state on error. */
-export async function markAllInboxRead(): Promise<InboxReadAllResult> {
-  const { connectionId, profile, scope } = currentScope()
+async function sendReadAllRpc(
+  connectionId: null | string,
+  connectionKey: string,
+  profile: string,
+  activeTab: InboxScopeTab,
+  unreadItems: InboxItem[],
+  nextUnreadCount: number
+): Promise<InboxReadAllResponse> {
+  const sendScoped = $inboxUnifiedAvailable.get() && activeTab !== 'scheduled'
+
+  try {
+    return await requestGatewayForAgent<InboxReadAllResponse>(
+      connectionId,
+      profile,
+      'inbox.read_all',
+      sendScoped ? { scope: activeTab } : {}
+    )
+  } catch (error) {
+    if (sendScoped && isUnsupportedInboxScopeError(error)) {
+      latchUnifiedUnavailable(connectionKey)
+
+      return requestGatewayForAgent<InboxReadAllResponse>(connectionId, profile, 'inbox.read_all', {})
+    }
+
+    if (!isMissingRpcMethod(error)) {
+      throw error
+    }
+
+    await Promise.all(
+      unreadItems.map(item =>
+        requestGatewayForAgent<InboxReadResponse>(connectionId, profile, 'inbox.read', {
+          read: true,
+          session_id: item.session_id
+        })
+      )
+    )
+
+    return { unread_count: nextUnreadCount, updated_ids: unreadItems.map(item => item.session_id) }
+  }
+}
+
+function finalizePendingReadWrites(ids: readonly string[], startSeq: number): void {
+  const doneSeq = ++state.mutationSeq
+
+  for (const id of ids) {
+    const entry = state.pendingWrites.get(id)
+
+    if (entry && entry.seq === startSeq) {
+      state.pendingWrites.set(id, { inFlight: false, seq: doneSeq, unread: false })
+    }
+  }
+}
+
+function rollbackPendingReadWrites(ids: readonly string[], startSeq: number): void {
+  const rollbackIds = new Set<string>()
+
+  for (const id of ids) {
+    const entry = state.pendingWrites.get(id)
+
+    if (entry && entry.seq === startSeq) {
+      state.pendingWrites.delete(id)
+      rollbackIds.add(id)
+    }
+  }
+
+  if (rollbackIds.size > 0) {
+    $inboxItems.set($inboxItems.get().map(item => (rollbackIds.has(item.session_id) ? { ...item, unread: true } : item)))
+    $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() + rollbackIds.size))
+  }
+}
+
+function syncTotalUnreadCount(responseCount: number | undefined, appliesToTotal: boolean): void {
+  if (appliesToTotal && typeof responseCount === 'number') {
+    $inboxUnreadCount.set(Math.max(0, responseCount))
+  }
+}
+
+/** Mark every currently unread item in the active tab read (never settles chats). */
+export async function markAllInboxRead(tab?: InboxScopeTab): Promise<InboxReadAllResult> {
+  const { connectionId, connectionKey, profile, scope } = currentScope()
 
   if (state.scope !== scope) {
     return { unreadCount: $inboxUnreadCount.get(), updatedIds: [] }
   }
 
+  const activeTab: InboxScopeTab = $inboxUnifiedAvailable.get() ? (tab ?? $inboxTab.get()) : 'scheduled'
   const items = $inboxItems.get()
-  const unreadIds = items.filter(item => item.unread).map(item => item.session_id)
+  const unreadItems = items.filter(item => itemMatchesInboxTab(item, activeTab) && item.unread)
+  const unreadIds = unreadItems.map(item => item.session_id)
 
   if (unreadIds.length === 0) {
     return { unreadCount: $inboxUnreadCount.get(), updatedIds: [] }
   }
 
   const unreadSet = new Set(unreadIds)
-  const previousUnreadCount = $inboxUnreadCount.get()
+  const optimisticUnreadCount = Math.max(0, $inboxUnreadCount.get() - unreadIds.length)
   const startSeq = ++state.mutationSeq
 
   for (const id of unreadIds) {
@@ -515,47 +661,24 @@ export async function markAllInboxRead(): Promise<InboxReadAllResult> {
   }
 
   $inboxItems.set(items.map(item => (unreadSet.has(item.session_id) ? { ...item, unread: false } : item)))
-  $inboxUnreadCount.set(Math.max(0, previousUnreadCount - unreadIds.length))
+  $inboxUnreadCount.set(optimisticUnreadCount)
 
   try {
-    let response: InboxReadAllResponse
-
-    try {
-      response = await requestGatewayForAgent<InboxReadAllResponse>(connectionId, profile, 'inbox.read_all', {})
-    } catch (error) {
-      if (!isMissingRpcMethod(error)) {
-        throw error
-      }
-
-      // Older backend without `inbox.read_all`: preserve Mark all read via `inbox.read`.
-      await Promise.all(
-        unreadIds.map(sessionId =>
-          requestGatewayForAgent<InboxReadResponse>(connectionId, profile, 'inbox.read', {
-            read: true,
-            session_id: sessionId
-          })
-        )
-      )
-      response = { unread_count: Math.max(0, previousUnreadCount - unreadIds.length), updated_ids: unreadIds }
-    }
+    const response = await sendReadAllRpc(
+      connectionId,
+      connectionKey,
+      profile,
+      activeTab,
+      unreadItems,
+      optimisticUnreadCount
+    )
 
     if (!isLive(scope)) {
       return { unreadCount: 0, updatedIds: [] }
     }
 
-    const doneSeq = ++state.mutationSeq
-
-    for (const id of unreadIds) {
-      const entry = state.pendingWrites.get(id)
-
-      if (entry && entry.seq === startSeq) {
-        state.pendingWrites.set(id, { inFlight: false, seq: doneSeq, unread: false })
-      }
-    }
-
-    if (typeof response.unread_count === 'number') {
-      $inboxUnreadCount.set(Math.max(0, response.unread_count))
-    }
+    finalizePendingReadWrites(unreadIds, startSeq)
+    syncTotalUnreadCount(response.unread_count, activeTab === 'all' || !$inboxUnifiedAvailable.get())
 
     return {
       unreadCount: $inboxUnreadCount.get(),
@@ -566,21 +689,7 @@ export async function markAllInboxRead(): Promise<InboxReadAllResult> {
       return { unreadCount: 0, updatedIds: [] }
     }
 
-    const rollbackIds = new Set<string>()
-
-    for (const id of unreadIds) {
-      const entry = state.pendingWrites.get(id)
-
-      if (entry && entry.seq === startSeq) {
-        state.pendingWrites.delete(id)
-        rollbackIds.add(id)
-      }
-    }
-
-    if (rollbackIds.size > 0) {
-      $inboxItems.set($inboxItems.get().map(item => (rollbackIds.has(item.session_id) ? { ...item, unread: true } : item)))
-      $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() + rollbackIds.size))
-    }
+    rollbackPendingReadWrites(unreadIds, startSeq)
 
     throw error
   }
@@ -591,114 +700,167 @@ export async function markInboxItemsUnread(sessionIds: string[]): Promise<void> 
   await Promise.all(sessionIds.map(sessionId => markInboxItemRead(sessionId, false)))
 }
 
-/** Clear/settle a single finished Inbox item (`inbox.settle`). Paints removal
- *  optimistically, fences stale `inbox.list` polls, hides settle controls cleanly
- *  on `-32601`, and rolls back on failure. */
+function emptySettleResult(unsupported = false): InboxSettleResult {
+  return {
+    previousPinnedIds: [],
+    previousUnreadIds: [],
+    settledIds: [],
+    settledItems: [],
+    sidebarSnapshots: [],
+    skippedIds: [],
+    unsupported
+  }
+}
+
+function rollbackSingleSettle(
+  target: InboxItem,
+  startSeq: number,
+  owner: { connectionId: null | string; profile: string },
+  sidebarSnapshots: InboxSettledSyncSnapshot[]
+): void {
+  const entry = state.pendingSettled.get(target.session_id)
+
+  if (!entry || entry.seq !== startSeq) {
+    return
+  }
+
+  state.pendingSettled.delete(target.session_id)
+  updateItemsAndCounts(mergeInboxItems($inboxItems.get(), [target], state.knownOrder))
+
+  if (target.unread) {
+    $inboxUnreadCount.set($inboxUnreadCount.get() + 1)
+  }
+
+  if (sidebarSnapshots.length > 0) {
+    syncSidebarOnInboxUnsettled(owner, sidebarSnapshots)
+  }
+}
+
+function finalizeSettledFences(ids: Iterable<string>, startSeq: number): void {
+  const doneSeq = ++state.mutationSeq
+
+  for (const id of ids) {
+    const entry = state.pendingSettled.get(id)
+
+    if (!entry || entry.seq === startSeq) {
+      state.pendingSettled.set(id, { inFlight: false, seq: doneSeq })
+    }
+  }
+}
+
+function restoreBatchSettleCandidates(
+  toRestore: InboxItem[],
+  startSeq: number,
+  owner: { connectionId: null | string; profile: string },
+  snapshotById: Map<string, InboxSettledSyncSnapshot>
+): void {
+  const owned = toRestore.filter(item => state.pendingSettled.get(item.session_id)?.seq === startSeq)
+
+  for (const item of owned) {
+    state.pendingSettled.delete(item.session_id)
+  }
+
+  if (owned.length === 0) {
+    return
+  }
+
+  updateItemsAndCounts(mergeInboxItems($inboxItems.get(), owned, state.knownOrder))
+  const snaps = owned
+    .map(item => snapshotById.get(item.session_id))
+    .filter((snap): snap is InboxSettledSyncSnapshot => Boolean(snap))
+
+  if (snaps.length > 0) {
+    syncSidebarOnInboxUnsettled(owner, snaps)
+  }
+}
+
+/** Clear/settle a single idle, ask-free Inbox item (scheduled run or chat).
+ *  When targeting a chat, also evicts it optimistically from active sidebar lists. */
 export async function settleInboxItem(sessionId: string): Promise<InboxSettleResult> {
   const { connectionId, profile, scope } = currentScope()
-
-  if (state.scope !== scope) {
-    return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
-  }
-
   const items = $inboxItems.get()
-  const target = items.find(item => item.session_id === sessionId)
+  const target = state.scope === scope ? items.find(item => item.session_id === sessionId) : undefined
 
-  if (!target || target.running) {
-    return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+  if (!target || !isInboxItemSettleable(target)) {
+    return emptySettleResult()
   }
 
+  const owner = { connectionId, profile }
+  const isChat = isChatInboxItem(target)
   const startSeq = ++state.mutationSeq
   state.pendingWrites.delete(sessionId)
   state.pendingUnsettled.delete(sessionId)
   state.pendingSettled.set(sessionId, { inFlight: true, seq: startSeq })
 
-  $inboxItems.set(items.filter(item => item.session_id !== sessionId))
+  const sidebarSnapshots = isChat ? syncSidebarOnInboxSettled(owner, [target]) : []
+  updateItemsAndCounts(items.filter(item => item.session_id !== sessionId))
 
   if (target.unread) {
     $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() - 1))
   }
 
-  const rollback = () => {
-    const entry = state.pendingSettled.get(sessionId)
-
-    if (!entry || entry.seq !== startSeq) {
-      return
-    }
-
-    state.pendingSettled.delete(sessionId)
-    $inboxItems.set(mergeItemsChronologically($inboxItems.get(), [target]))
-
-    if (target.unread) {
-      $inboxUnreadCount.set($inboxUnreadCount.get() + 1)
-    }
-  }
-
   try {
-    const response = await requestGatewayForAgent<InboxSettleResponse>(connectionId, profile, 'inbox.settle', {
-      session_id: sessionId
-    })
+    const params = isChat ? { scope: 'chats' as InboxScopeTab, session_id: sessionId } : { session_id: sessionId }
+    const response = await requestGatewayForAgent<InboxSettleResponse>(connectionId, profile, 'inbox.settle', params)
 
     if (!isLive(scope)) {
-      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+      return emptySettleResult()
     }
 
     const settledIds = response.settled_ids ?? [sessionId]
-    const previousUnreadIds = response.previous_unread_ids ?? (target.unread ? [sessionId] : [])
 
     if (!settledIds.includes(sessionId)) {
-      // Backend skipped settling (e.g. continued chat mid-turn). Restore the row cleanly.
-      rollback()
+      rollbackSingleSettle(target, startSeq, owner, sidebarSnapshots)
 
-      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+      return { ...emptySettleResult(), skippedIds: response.skipped_ids ?? [sessionId] }
     }
 
-    const entry = state.pendingSettled.get(sessionId)
+    finalizeSettledFences([sessionId], startSeq)
+    syncTotalUnreadCount(response.unread_count, !isChat && !$inboxUnifiedAvailable.get())
 
-    if (entry && entry.seq === startSeq) {
-      state.pendingSettled.set(sessionId, { inFlight: false, seq: ++state.mutationSeq })
+    return {
+      previousPinnedIds: response.previous_pinned_ids ?? [],
+      previousUnreadIds: response.previous_unread_ids ?? (target.unread ? [sessionId] : []),
+      settledIds,
+      settledItems: [target],
+      sidebarSnapshots,
+      skippedIds: response.skipped_ids ?? [],
+      unsupported: false
     }
-
-    if (typeof response.unread_count === 'number') {
-      $inboxUnreadCount.set(Math.max(0, response.unread_count))
-    }
-
-    return { previousUnreadIds, settledIds, settledItems: [target], unsupported: false }
   } catch (error) {
     if (!isLive(scope)) {
-      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+      return emptySettleResult()
     }
 
-    rollback()
+    rollbackSingleSettle(target, startSeq, owner, sidebarSnapshots)
 
     if (isMissingRpcMethod(error)) {
       $inboxSettleAvailable.set(false)
 
-      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: true }
+      return emptySettleResult(true)
     }
 
     throw error
   }
 }
 
-/** Clear/settle all read, finished Inbox items in one atomic `inbox.settle({ mode: 'read' })`
- *  RPC. Skips running items locally and reconciles any mid-turn continued chats the
- *  backend declined to settle. */
-export async function clearReadInboxItems(): Promise<InboxSettleResult> {
+/** Clear/settle all read, idle, ask-free Inbox items in the active tab. */
+export async function clearReadInboxItems(tab?: InboxScopeTab): Promise<InboxSettleResult> {
   const { connectionId, profile, scope } = currentScope()
-
-  if (state.scope !== scope) {
-    return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
-  }
-
+  const activeTab: InboxScopeTab = $inboxUnifiedAvailable.get() ? (tab ?? $inboxTab.get()) : 'scheduled'
   const items = $inboxItems.get()
-  const candidates = items.filter(item => !item.unread && !item.running)
+  const candidates =
+    state.scope === scope
+      ? items.filter(item => itemMatchesInboxTab(item, activeTab) && isInboxItemClearableRead(item))
+      : []
 
   if (candidates.length === 0) {
-    return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+    return emptySettleResult()
   }
 
+  const owner = { connectionId, profile }
   const candidateIds = new Set(candidates.map(item => item.session_id))
+  const chatCandidates = candidates.filter(isChatInboxItem)
   const startSeq = ++state.mutationSeq
 
   for (const candidate of candidates) {
@@ -707,27 +869,19 @@ export async function clearReadInboxItems(): Promise<InboxSettleResult> {
     state.pendingSettled.set(candidate.session_id, { inFlight: true, seq: startSeq })
   }
 
-  $inboxItems.set(items.filter(item => !candidateIds.has(item.session_id)))
-
-  const restoreItems = (toRestore: InboxItem[]) => {
-    const owned = toRestore.filter(item => state.pendingSettled.get(item.session_id)?.seq === startSeq)
-
-    for (const item of owned) {
-      state.pendingSettled.delete(item.session_id)
-    }
-
-    if (owned.length > 0) {
-      $inboxItems.set(mergeItemsChronologically($inboxItems.get(), owned))
-    }
-  }
+  const sidebarSnapshots = chatCandidates.length > 0 ? syncSidebarOnInboxSettled(owner, chatCandidates) : []
+  const snapshotById = new Map(sidebarSnapshots.map(snap => [snap.sessionId, snap]))
+  updateItemsAndCounts(items.filter(item => !candidateIds.has(item.session_id)))
 
   try {
-    const response = await requestGatewayForAgent<InboxSettleResponse>(connectionId, profile, 'inbox.settle', {
-      mode: 'read'
-    })
+    const useScoped = $inboxUnifiedAvailable.get() && activeTab !== 'scheduled'
+    const params = useScoped
+      ? { mode: 'read' as const, scope: activeTab, session_ids: candidates.map(item => item.session_id) }
+      : { mode: 'read' as const }
+    const response = await requestGatewayForAgent<InboxSettleResponse>(connectionId, profile, 'inbox.settle', params)
 
     if (!isLive(scope)) {
-      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+      return emptySettleResult()
     }
 
     const settledIds = response.settled_ids ?? []
@@ -735,86 +889,56 @@ export async function clearReadInboxItems(): Promise<InboxSettleResult> {
     const skipped = candidates.filter(candidate => !settledSet.has(candidate.session_id))
     const settledItems = candidates.filter(candidate => settledSet.has(candidate.session_id))
 
-    if (skipped.length > 0) {
-      restoreItems(skipped)
-    }
+    restoreBatchSettleCandidates(skipped, startSeq, owner, snapshotById)
+    finalizeSettledFences(settledSet, startSeq)
 
-    const doneSeq = ++state.mutationSeq
-
-    for (const id of settledSet) {
-      const entry = state.pendingSettled.get(id)
-
-      if (!entry || entry.seq === startSeq) {
-        state.pendingSettled.set(id, { inFlight: false, seq: doneSeq })
-      }
-    }
-
-    // Ensure any additional read items settled server-side are also removed locally.
     if (settledSet.size > 0) {
-      $inboxItems.set($inboxItems.get().filter(item => !settledSet.has(item.session_id)))
+      updateItemsAndCounts($inboxItems.get().filter(item => !settledSet.has(item.session_id)))
     }
 
-    if (typeof response.unread_count === 'number') {
-      $inboxUnreadCount.set(Math.max(0, response.unread_count))
-    }
+    syncTotalUnreadCount(response.unread_count, activeTab === 'all' || !$inboxUnifiedAvailable.get())
 
     return {
+      previousPinnedIds: response.previous_pinned_ids ?? [],
       previousUnreadIds: response.previous_unread_ids ?? [],
       settledIds,
       settledItems,
+      sidebarSnapshots: settledItems
+        .map(item => snapshotById.get(item.session_id))
+        .filter((snap): snap is InboxSettledSyncSnapshot => Boolean(snap)),
+      skippedIds: response.skipped_ids ?? skipped.map(item => item.session_id),
       unsupported: false
     }
   } catch (error) {
     if (!isLive(scope)) {
-      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: false }
+      return emptySettleResult()
     }
 
-    restoreItems(candidates)
+    restoreBatchSettleCandidates(candidates, startSeq, owner, snapshotById)
 
     if (isMissingRpcMethod(error)) {
       $inboxSettleAvailable.set(false)
 
-      return { previousUnreadIds: [], settledIds: [], settledItems: [], unsupported: true }
+      return emptySettleResult(true)
     }
 
     throw error
   }
 }
 
-/** Undo clearing/settling one or more Inbox items (`inbox.unsettle`), restoring
- *  their prior unread state when provided. */
-export async function unsettleInboxItems(
-  sessionIds: string[],
-  restoreUnreadIds: string[] = [],
-  optimisticItems: InboxItem[] = []
-): Promise<InboxUnsettleResult> {
-  const { connectionId, profile, scope } = currentScope()
-
-  if (state.scope !== scope || sessionIds.length === 0) {
-    return { unsettledIds: [], unsupported: false }
-  }
-
-  const restoreUnreadSet = new Set(restoreUnreadIds)
-  const startSeq = ++state.mutationSeq
-
-  for (const id of sessionIds) {
-    state.pendingSettled.delete(id)
-  }
-
-  const restoredSnapshots = optimisticItems.map(item => ({
-    ...item,
-    unread: restoreUnreadSet.has(item.session_id)
-  }))
-
-  const existingIds = new Set($inboxItems.get().map(item => item.session_id))
-  const newlyRestored = restoredSnapshots.filter(item => !existingIds.has(item.session_id))
-
+function applyOptimisticUnsettle(
+  newlyRestored: InboxItem[],
+  startSeq: number,
+  owner: { connectionId: null | string; profile: string },
+  chatItems: InboxItem[],
+  sidebarSnapshots: InboxSettledSyncSnapshot[]
+): void {
   if (newlyRestored.length > 0) {
     for (const item of newlyRestored) {
       state.pendingUnsettled.set(item.session_id, { inFlight: true, item, seq: startSeq })
     }
 
-    $inboxItems.set(mergeItemsChronologically($inboxItems.get(), newlyRestored))
+    updateItemsAndCounts(mergeInboxItems($inboxItems.get(), newlyRestored, state.knownOrder))
     const addedUnread = newlyRestored.filter(item => item.unread).length
 
     if (addedUnread > 0) {
@@ -822,60 +946,110 @@ export async function unsettleInboxItems(
     }
   }
 
-  const rollback = () => {
-    const ownedIds = new Set(
-      newlyRestored.filter(item => state.pendingUnsettled.get(item.session_id)?.seq === startSeq).map(i => i.session_id)
-    )
+  if (sidebarSnapshots.length > 0) {
+    syncSidebarOnInboxUnsettled(owner, sidebarSnapshots)
+  } else if (chatItems.length > 0) {
+    syncSidebarOnInboxUnsettled(owner, chatItems)
+  }
+}
 
-    if (ownedIds.size === 0) {
-      return
-    }
+function rollbackOptimisticUnsettle(
+  newlyRestored: InboxItem[],
+  startSeq: number,
+  owner: { connectionId: null | string; profile: string },
+  chatItems: InboxItem[]
+): void {
+  const ownedIds = new Set(
+    newlyRestored.filter(item => state.pendingUnsettled.get(item.session_id)?.seq === startSeq).map(i => i.session_id)
+  )
 
-    let removedUnread = 0
-
-    for (const id of ownedIds) {
-      const entry = state.pendingUnsettled.get(id)
-
-      if (entry?.item.unread) {
-        removedUnread += 1
-      }
-
-      state.pendingUnsettled.delete(id)
-    }
-
-    $inboxItems.set($inboxItems.get().filter(item => !ownedIds.has(item.session_id)))
-
-    if (removedUnread > 0) {
-      $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() - removedUnread))
-    }
+  if (ownedIds.size === 0) {
+    return
   }
 
-  try {
-    const params: { session_ids: string[]; restore_unread_ids?: string[] } = { session_ids: sessionIds }
+  let removedUnread = 0
 
-    if (restoreUnreadIds.length > 0) {
-      params.restore_unread_ids = restoreUnreadIds
+  for (const id of ownedIds) {
+    if (state.pendingUnsettled.get(id)?.item.unread) {
+      removedUnread += 1
     }
 
+    state.pendingUnsettled.delete(id)
+  }
+
+  updateItemsAndCounts($inboxItems.get().filter(item => !ownedIds.has(item.session_id)))
+
+  if (removedUnread > 0) {
+    $inboxUnreadCount.set(Math.max(0, $inboxUnreadCount.get() - removedUnread))
+  }
+
+  if (chatItems.length > 0) {
+    syncSidebarOnInboxSettled(owner, chatItems)
+  }
+}
+
+function finalizeUnsettledFences(newlyRestored: InboxItem[], startSeq: number): void {
+  const doneSeq = ++state.mutationSeq
+
+  for (const item of newlyRestored) {
+    const entry = state.pendingUnsettled.get(item.session_id)
+
+    if (entry && entry.seq === startSeq) {
+      state.pendingUnsettled.set(item.session_id, { ...entry, inFlight: false, seq: doneSeq })
+    }
+  }
+}
+
+/** Undo clearing/settling one or more Inbox items (`inbox.unsettle`), restoring
+ *  their prior unread state, pin state, and active sidebar lists for chat items. */
+export async function unsettleInboxItems(
+  sessionIds: string[],
+  restoreUnreadIds: string[] = [],
+  optimisticItems: InboxItem[] = [],
+  sidebarSnapshots: InboxSettledSyncSnapshot[] = [],
+  restorePinnedIds: string[] = []
+): Promise<InboxUnsettleResult> {
+  const { connectionId, profile, scope } = currentScope()
+
+  if (state.scope !== scope || sessionIds.length === 0) {
+    return { unsettledIds: [], unsupported: false }
+  }
+
+  const owner = { connectionId, profile }
+  const restoreUnreadSet = new Set(restoreUnreadIds)
+  const startSeq = ++state.mutationSeq
+  sessionIds.forEach(id => state.pendingSettled.delete(id))
+
+  const existingIds = new Set($inboxItems.get().map(item => item.session_id))
+  const newlyRestored = optimisticItems
+    .map(item => ({ ...item, unread: restoreUnreadSet.has(item.session_id) }))
+    .filter(item => !existingIds.has(item.session_id))
+  const chatItems = optimisticItems.filter(isChatInboxItem)
+  const unified = $inboxUnifiedAvailable.get()
+  const useUnifiedScope = unified || chatItems.length > 0 || sidebarSnapshots.length > 0
+
+  applyOptimisticUnsettle(newlyRestored, startSeq, owner, chatItems, sidebarSnapshots)
+
+  try {
+    const params: {
+      restore_pinned_ids?: string[]
+      restore_unread_ids?: string[]
+      scope?: InboxScopeTab
+      session_ids: string[]
+    } = {
+      session_ids: sessionIds,
+      ...(restoreUnreadIds.length > 0 ? { restore_unread_ids: restoreUnreadIds } : {}),
+      ...(restorePinnedIds.length > 0 ? { restore_pinned_ids: restorePinnedIds } : {}),
+      ...(useUnifiedScope ? { scope: 'all' as InboxScopeTab } : {})
+    }
     const response = await requestGatewayForAgent<InboxUnsettleResponse>(connectionId, profile, 'inbox.unsettle', params)
 
     if (!isLive(scope)) {
       return { unsettledIds: [], unsupported: false }
     }
 
-    const doneSeq = ++state.mutationSeq
-
-    for (const item of newlyRestored) {
-      const entry = state.pendingUnsettled.get(item.session_id)
-
-      if (entry && entry.seq === startSeq) {
-        state.pendingUnsettled.set(item.session_id, { ...entry, inFlight: false, seq: doneSeq })
-      }
-    }
-
-    if (typeof response.unread_count === 'number') {
-      $inboxUnreadCount.set(Math.max(0, response.unread_count))
-    }
+    finalizeUnsettledFences(newlyRestored, startSeq)
+    syncTotalUnreadCount(response.unread_count, params.scope === 'all' || !$inboxUnifiedAvailable.get())
 
     if (newlyRestored.length === 0) {
       void refreshInbox()
@@ -887,7 +1061,7 @@ export async function unsettleInboxItems(
       return { unsettledIds: [], unsupported: false }
     }
 
-    rollback()
+    rollbackOptimisticUnsettle(newlyRestored, startSeq, owner, chatItems)
 
     if (isMissingRpcMethod(error)) {
       $inboxSettleAvailable.set(false)
@@ -899,10 +1073,52 @@ export async function unsettleInboxItems(
   }
 }
 
-/** Keep the inbox live for the window's life: refetch on gateway open and on
- *  scope change, on each (coalesced) `sessions.changed` tick, and on a slow
- *  poll only while the backend cannot push change events. Call once at boot
- *  from each full-shell window; `announce` only in the one that owns alerts. */
+function isChangeNoticeRelevant(tick: number, scope: InboxScope): boolean {
+  const notice = sessionsChangeNoticeForTick(tick)
+
+  if (!sessionsNoticeMatchesOwner(notice, scope.connectionId, scope.profile)) {
+    return false
+  }
+
+  // In Unified mode, ordinary chat updates can add/clear unread replies or pending asks.
+  if ($inboxUnifiedAvailable.get()) {
+    return true
+  }
+
+  const profile = normalizeChangeProfile(scope.profile)
+  const relevant = notice.changes?.some(change => {
+    if (change.profile !== profile) {
+      return false
+    }
+
+    if (change.fullRefresh || change.treeChanged || change.deletedIds?.length || !change.sessionIds?.length) {
+      return true
+    }
+
+    return change.sessionIds.some(
+      id =>
+        state.pendingWrites.has(id) ||
+        state.pendingSettled.has(id) ||
+        state.pendingUnsettled.has(id) ||
+        state.seenFinished?.has(id) ||
+        $inboxItems.get().some(item => item.session_id === id) ||
+        !$sessions
+          .get()
+          .some(
+            row =>
+              row.id === id &&
+              row.source &&
+              row.source !== 'cron' &&
+              normalizeChangeProfile(row.profile) === profile &&
+              changeNoticeConnectionMatches(row.connection_id, scope.connectionId)
+          )
+    )
+  })
+
+  return relevant !== false || !$inboxLoaded.get()
+}
+
+/** Keep the inbox live for the window's life. */
 export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolean } = {}): () => void {
   announces = raiseAlerts
   let tickTimer: null | ReturnType<typeof setTimeout> = null
@@ -929,34 +1145,11 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
 
   const onTick = (tick: number) => {
     const scope = currentScope()
-    const notice = sessionsChangeNoticeForTick(tick)
 
-    if (!sessionsNoticeMatchesOwner(notice, scope.connectionId, scope.profile)) {
+    if (!isChangeNoticeRelevant(tick, scope)) {
       return
     }
 
-    // Only skip a positively identified unrelated edit. New filings and
-    // compression tips can have opaque IDs, and continued runs look like chats.
-    const profile = normalizeChangeProfile(scope.profile)
-    const relevant = notice.changes?.some(change => {
-      if (change.profile !== profile) {
-        return false
-      }
-      if (change.fullRefresh || change.treeChanged || change.deletedIds?.length || !change.sessionIds?.length) {
-        return true
-      }
-      return change.sessionIds.some(id =>
-        state.pendingWrites.has(id) || state.pendingSettled.has(id) || state.pendingUnsettled.has(id) ||
-        state.seenFinished?.has(id) ||
-        $inboxItems.get().some(item => item.session_id === id) ||
-        !$sessions.get().some(row => row.id === id && row.source && row.source !== 'cron' &&
-          normalizeChangeProfile(row.profile) === profile &&
-          changeNoticeConnectionMatches(row.connection_id, scope.connectionId))
-      )
-    })
-    if (relevant === false && $inboxLoaded.get()) {
-      return
-    }
     if (tickTimer === null) {
       tickTimer = setTimeout(() => {
         tickTimer = null
@@ -970,15 +1163,31 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
       clearTimeout(tickTimer)
       tickTimer = null
     }
-    // Drop the old scope's cache now, socket open or not: an in-flight reply
-    // for it then fails the scope check instead of painting or announcing.
-    enterScope(currentScope().scope)
+
+    const scope = currentScope()
+    enterScope(scope.scope, scope.connectionKey)
     syncPoll()
     refreshIfOpen()
   }
 
+  let wasOpen = open()
+
+  const onGatewayStateChange = () => {
+    const isNowOpen = open()
+    const scope = currentScope()
+
+    // Clear the per-connection legacy latch whenever the socket drops or reconnects so
+    // an in-place backend upgrade is discovered without restarting Desktop.
+    if (!isNowOpen || !wasOpen) {
+      clearUnifiedLatch(scope.connectionKey)
+    }
+
+    wasOpen = isNowOpen
+    onScopeOrState()
+  }
+
   const unsubscribers = [
-    $gatewayState.listen(onScopeOrState),
+    $gatewayState.listen(onGatewayStateChange),
     $activeGatewayProfile.listen(onScopeOrState),
     $activeConnectionId.listen(onScopeOrState),
     $changeEventsAvailable.listen(syncPoll),
@@ -1000,15 +1209,19 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
   }
 }
 
-/** @internal Tests: forget scope, baseline and in-flight bookkeeping. */
+/** @internal Tests: forget scope, baseline, unified latch, and in-flight bookkeeping. */
 export function _resetInboxForTests(): void {
   state = emptyScopeState()
+  unifiedSupportByConnection.clear()
   inFlight = null
   rerunRequested = false
   announces = true
   $inboxItems.set([])
   $inboxUnreadCount.set(0)
+  $inboxCounts.set({ all: 0, chats: 0, scheduled: 0 })
+  $inboxTab.set('all')
   $inboxAvailable.set(false)
+  $inboxUnifiedAvailable.set(true)
   $inboxSettleAvailable.set(true)
   $inboxLoaded.set(false)
   $inboxLoadError.set(false)

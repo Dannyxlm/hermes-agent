@@ -7,28 +7,37 @@ import { useNavigate } from 'react-router'
 
 import { TitlebarIcon } from '@/app/shell/titlebar-icon'
 import { PageLoader } from '@/components/page-loader'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { EmptyState } from '@/components/ui/empty-state'
 import { ErrorState } from '@/components/ui/error-state'
-import { RowButton } from '@/components/ui/row-button'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
-import { Check, iconSize } from '@/lib/icons'
-import { MINUTE, relativeTime } from '@/lib/time'
+import type { InboxCopy } from '@/i18n/types_inbox'
+import { MINUTE } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import {
+  $inboxCounts,
   $inboxItems,
   $inboxLoaded,
   $inboxLoadError,
   $inboxSettleAvailable,
+  $inboxTab,
+  $inboxUnifiedAvailable,
   clearReadInboxItems,
+  filterInboxItemsByTab,
+  type InboxCounts,
   type InboxItem,
+  type InboxScopeTab,
+  type InboxSettleResult,
+  isChatInboxItem,
+  isInboxItemClearableRead,
+  isInboxItemSettleable,
   markAllInboxRead,
   markInboxItemRead,
   markInboxItemsUnread,
   refreshInbox,
+  setInboxTab,
   settleInboxItem,
   unsettleInboxItems
 } from '@/store/inbox'
@@ -40,10 +49,12 @@ import type { SessionInfo } from '@/types/hermes'
 
 import { openCronRun } from '../cron/open-cron-run'
 import { useRefreshHotkey } from '../hooks/use-refresh-hotkey'
-import { openSession } from '../open-session'
+import { openSession, type OpenSessionNavigate } from '../open-session'
 import { PageSearchShell } from '../page-search-shell'
-import { PageHeader } from '../redesign/page-header'
+import { PageHeader, type PageTab, PageTabs } from '../redesign/page-header'
 import { CRON_ROUTE } from '../routes'
+
+import { InboxRow } from './inbox-row'
 
 type InboxRun = Pick<SessionInfo, 'ended_at' | 'id' | 'last_active' | 'profile' | 'scheduler_owned' | 'source'>
 
@@ -76,11 +87,241 @@ function useMinuteClock(): number {
   return now
 }
 
+function openInboxRow(item: InboxItem, profile: string, navigate: OpenSessionNavigate, copy: InboxCopy): void {
+  if (isChatInboxItem(item)) {
+    forgetSessionOwnerHintsForSession(item.session_id)
+    requestSessionResume(item.session_id)
+    openSession(item.session_id, navigate)
+  } else {
+    openCronRun(inboxRun(item, profile), id => {
+      forgetSessionOwnerHintsForSession(id)
+      requestSessionResume(id)
+      openSession(id, navigate)
+    })
+  }
+
+  if (item.unread) {
+    markInboxItemRead(item.session_id).catch(error => notifyError(error, copy.markReadFailed))
+  }
+}
+
+function notifySettledUndo(result: InboxSettleResult, message: string, copy: InboxCopy): void {
+  notify({
+    action: {
+      label: copy.undo,
+      onClick: () => {
+        void unsettleInboxItems(
+          result.settledIds,
+          result.previousUnreadIds,
+          result.settledItems,
+          result.sidebarSnapshots,
+          result.previousPinnedIds
+        ).catch(error => notifyError(error, copy.undoFailed))
+      }
+    },
+    durationMs: 6_000,
+    kind: 'info',
+    message
+  })
+}
+
+function buildScopeTabs(
+  unifiedAvailable: boolean,
+  loaded: boolean,
+  counts: InboxCounts,
+  visibleLength: number,
+  copy: InboxCopy
+): PageTab[] {
+  if (!unifiedAvailable) {
+    return [{ id: 'scheduled', label: copy.title, meta: loaded ? visibleLength : null }]
+  }
+
+  return [
+    { id: 'all', label: copy.tabAll, meta: loaded ? counts.all : null },
+    { id: 'chats', label: copy.tabChats, meta: loaded ? counts.chats : null },
+    { id: 'scheduled', label: copy.tabScheduled, meta: loaded ? counts.scheduled : null }
+  ]
+}
+
+function handleScopeTabChange(id: string): void {
+  if (id === 'all' || id === 'chats' || id === 'scheduled') {
+    setInboxTab(id)
+  }
+}
+
+function InboxHeaderControls({
+  clearableReadCount,
+  clearingRead,
+  copy,
+  markingAllRead,
+  onClearRead,
+  onMarkAllRead,
+  onRefresh,
+  refreshing,
+  settleAvailable,
+  unreadCount
+}: {
+  clearableReadCount: number
+  clearingRead: boolean
+  copy: InboxCopy
+  markingAllRead: boolean
+  onClearRead: () => void
+  onMarkAllRead: () => void
+  onRefresh: () => void
+  refreshing: boolean
+  settleAvailable: boolean
+  unreadCount: number
+}) {
+  return (
+    <div className="flex shrink-0 items-center gap-1.5">
+      <Button
+        className="h-7 gap-1.5 px-2.5 text-xs text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground"
+        disabled={markingAllRead || unreadCount === 0}
+        onClick={onMarkAllRead}
+        size="sm"
+        variant="ghost"
+      >
+        <Codicon name="mail-read" size="0.875rem" />
+        <span>{copy.markAllRead}</span>
+      </Button>
+      {settleAvailable && (
+        <Button
+          className="h-7 gap-1.5 px-2.5 text-xs text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground"
+          disabled={clearingRead || clearableReadCount === 0}
+          onClick={onClearRead}
+          size="sm"
+          variant="ghost"
+        >
+          <Codicon name="clear-all" size="0.875rem" />
+          <span>{copy.clearRead}</span>
+        </Button>
+      )}
+      <Tip label={refreshing ? copy.refreshing : copy.refresh}>
+        <Button
+          aria-label={refreshing ? copy.refreshing : copy.refresh}
+          className="text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground"
+          disabled={refreshing}
+          onClick={onRefresh}
+          size="icon-titlebar"
+          variant="ghost"
+        >
+          {refreshing ? <TitlebarIcon name="loading" spinning /> : <TitlebarIcon name="refresh" />}
+        </Button>
+      </Tip>
+    </div>
+  )
+}
+
+function InboxBody({
+  activeTab,
+  copy,
+  cronNavLabel,
+  fallbackChatTitle,
+  loadError,
+  loaded,
+  locale,
+  now,
+  onOpen,
+  onOpenCron,
+  onRefresh,
+  onSettleOne,
+  onToggleRead,
+  refreshing,
+  retryLabel,
+  settleAvailable,
+  showKindBadge,
+  visibleItems
+}: {
+  activeTab: InboxScopeTab
+  copy: InboxCopy
+  cronNavLabel: string
+  fallbackChatTitle: string
+  loadError: boolean
+  loaded: boolean
+  locale: string
+  now: number
+  onOpen: (item: InboxItem) => void
+  onOpenCron: () => void
+  onRefresh: () => void
+  onSettleOne: (event: React.MouseEvent, item: InboxItem) => void
+  onToggleRead: (event: React.MouseEvent, item: InboxItem) => void
+  refreshing: boolean
+  retryLabel: string
+  settleAvailable: boolean
+  showKindBadge: boolean
+  visibleItems: InboxItem[]
+}) {
+  if (!loaded && loadError) {
+    return (
+      <div className="grid h-full place-items-center px-6">
+        <ErrorState title={copy.loadFailed}>
+          <Button disabled={refreshing} onClick={onRefresh} size="sm" variant="outline">
+            {retryLabel}
+          </Button>
+        </ErrorState>
+      </div>
+    )
+  }
+
+  if (!loaded) {
+    return <PageLoader label={copy.loading} />
+  }
+
+  if (visibleItems.length === 0) {
+    if (activeTab === 'chats') {
+      return (
+        <div className="grid h-full place-items-center px-6" data-page-surface="">
+          <EmptyState description={copy.emptyChatsDesc} title={copy.emptyChatsTitle} />
+        </div>
+      )
+    }
+
+    return (
+      <div className="grid h-full place-items-center px-6" data-page-surface="">
+        <EmptyState
+          action={
+            <Button onClick={onOpenCron} size="sm" variant="outline">
+              {cronNavLabel}
+            </Button>
+          }
+          description={copy.emptyDesc}
+          title={copy.emptyTitle}
+        />
+      </div>
+    )
+  }
+
+  return (
+    <div className="h-full overflow-y-auto [scrollbar-gutter:stable]">
+      <ul className="mx-auto flex max-w-3xl flex-col gap-2 px-3 pt-1 pb-3">
+        {visibleItems.map(item => (
+          <InboxRow
+            copy={copy}
+            fallbackChatTitle={fallbackChatTitle}
+            item={item}
+            key={item.session_id}
+            locale={locale}
+            now={now}
+            onOpen={onOpen}
+            onSettleOne={onSettleOne}
+            onToggleRead={onToggleRead}
+            settleAvailable={settleAvailable}
+            showKindBadge={showKindBadge}
+          />
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 export function InboxView(props: InboxViewProps) {
   const { locale, t } = useI18n()
   const navigate = useNavigate()
   const copy = t.inbox
   const items = useStore($inboxItems)
+  const counts = useStore($inboxCounts)
+  const tab = useStore($inboxTab)
+  const unifiedAvailable = useStore($inboxUnifiedAvailable)
   const loaded = useStore($inboxLoaded)
   const loadError = useStore($inboxLoadError)
   const settleAvailable = useStore($inboxSettleAvailable)
@@ -90,8 +331,11 @@ export function InboxView(props: InboxViewProps) {
   const [markingAllRead, setMarkingAllRead] = useState(false)
   const [clearingRead, setClearingRead] = useState(false)
 
-  const unreadCount = items.reduce((count, item) => count + (item.unread ? 1 : 0), 0)
-  const clearableReadCount = items.reduce((count, item) => count + (!item.unread && !item.running ? 1 : 0), 0)
+  const activeTab: InboxScopeTab = unifiedAvailable ? tab : 'scheduled'
+  const visibleItems = filterInboxItemsByTab(items, activeTab)
+  const unreadCount = visibleItems.filter(item => item.unread).length
+  const clearableReadCount = visibleItems.filter(isInboxItemClearableRead).length
+  const showKindBadge = unifiedAvailable && activeTab === 'all' && counts.chats > 0 && counts.scheduled > 0
 
   const refresh = async () => {
     setRefreshing(true)
@@ -109,19 +353,7 @@ export function InboxView(props: InboxViewProps) {
     void refreshInbox()
   }, [])
 
-  // The sidebar's door for an untagged (active-profile) row: an explicit
-  // resume, then focus it wherever it already is or load it into main.
-  const open = (item: InboxItem) => {
-    openCronRun(inboxRun(item, profile), id => {
-      forgetSessionOwnerHintsForSession(id)
-      requestSessionResume(id)
-      openSession(id, navigate)
-    })
-
-    if (item.unread) {
-      markInboxItemRead(item.session_id).catch(error => notifyError(error, copy.markReadFailed))
-    }
-  }
+  const open = (item: InboxItem) => openInboxRow(item, profile, navigate, copy)
 
   const handleToggleRead = (event: React.MouseEvent, item: InboxItem) => {
     event.stopPropagation()
@@ -135,29 +367,15 @@ export function InboxView(props: InboxViewProps) {
   const handleSettleOne = (event: React.MouseEvent, item: InboxItem) => {
     event.stopPropagation()
 
-    if (item.running) {
+    if (!isInboxItemSettleable(item)) {
       return
     }
 
     void settleInboxItem(item.session_id)
       .then(result => {
-        if (result.unsupported || result.settledIds.length === 0) {
-          return
+        if (!result.unsupported && result.settledIds.length > 0) {
+          notifySettledUndo(result, copy.clearedOne, copy)
         }
-
-        notify({
-          action: {
-            label: copy.undo,
-            onClick: () => {
-              void unsettleInboxItems(result.settledIds, result.previousUnreadIds, result.settledItems).catch(error =>
-                notifyError(error, copy.undoFailed)
-              )
-            }
-          },
-          durationMs: 6_000,
-          kind: 'info',
-          message: copy.clearedOne
-        })
       })
       .catch(error => notifyError(error, copy.clearOneFailed))
   }
@@ -170,7 +388,7 @@ export function InboxView(props: InboxViewProps) {
     setMarkingAllRead(true)
 
     try {
-      const result = await markAllInboxRead()
+      const result = await markAllInboxRead(activeTab)
 
       if (result.updatedIds.length > 0) {
         notify({
@@ -200,22 +418,10 @@ export function InboxView(props: InboxViewProps) {
     setClearingRead(true)
 
     try {
-      const result = await clearReadInboxItems()
+      const result = await clearReadInboxItems(activeTab)
 
       if (!result.unsupported && result.settledIds.length > 0) {
-        notify({
-          action: {
-            label: copy.undo,
-            onClick: () => {
-              void unsettleInboxItems(result.settledIds, result.previousUnreadIds, result.settledItems).catch(error =>
-                notifyError(error, copy.undoFailed)
-              )
-            }
-          },
-          durationMs: 6_000,
-          kind: 'info',
-          message: copy.clearedRead(result.settledIds.length)
-        })
+        notifySettledUndo(result, copy.clearedRead(result.settledIds.length), copy)
       }
     } catch (error) {
       notifyError(error, copy.clearReadFailed)
@@ -224,168 +430,63 @@ export function InboxView(props: InboxViewProps) {
     }
   }
 
-  const stopActionKey = (event: React.KeyboardEvent) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.stopPropagation()
-    }
-  }
-
   const portal = usePortalShell()
-
+  const scopeTabs = buildScopeTabs(unifiedAvailable, loaded, counts, visibleItems.length, copy)
   const headerControls = (
-    <div className="flex shrink-0 items-center gap-1.5">
-      <Button
-        className="h-7 gap-1.5 px-2.5 text-xs text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground"
-        disabled={markingAllRead || unreadCount === 0}
-        onClick={() => void handleMarkAllRead()}
-        size="sm"
-        variant="ghost"
-      >
-        <Codicon name="mail-read" size="0.875rem" />
-        <span>{copy.markAllRead}</span>
-      </Button>
-      {settleAvailable && (
-        <Button
-          className="h-7 gap-1.5 px-2.5 text-xs text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground"
-          disabled={clearingRead || clearableReadCount === 0}
-          onClick={() => void handleClearRead()}
-          size="sm"
-          variant="ghost"
-        >
-          <Codicon name="clear-all" size="0.875rem" />
-          <span>{copy.clearRead}</span>
-        </Button>
-      )}
-      <Tip label={refreshing ? copy.refreshing : copy.refresh}>
-        <Button
-          aria-label={refreshing ? copy.refreshing : copy.refresh}
-          className="text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground"
-          disabled={refreshing}
-          onClick={() => void refresh()}
-          size="icon-titlebar"
-          variant="ghost"
-        >
-          {refreshing ? <TitlebarIcon name="loading" spinning /> : <TitlebarIcon name="refresh" />}
-        </Button>
-      </Tip>
-    </div>
+    <InboxHeaderControls
+      clearableReadCount={clearableReadCount}
+      clearingRead={clearingRead}
+      copy={copy}
+      markingAllRead={markingAllRead}
+      onClearRead={() => void handleClearRead()}
+      onMarkAllRead={() => void handleMarkAllRead()}
+      onRefresh={() => void refresh()}
+      refreshing={refreshing}
+      settleAvailable={settleAvailable}
+      unreadCount={unreadCount}
+    />
+  )
+  const body = (
+    <InboxBody
+      activeTab={activeTab}
+      copy={copy}
+      cronNavLabel={t.sidebar.nav.cron}
+      fallbackChatTitle={t.sidebar.row.untitledPlaceholder}
+      loaded={loaded}
+      loadError={loadError}
+      locale={locale}
+      now={now}
+      onOpen={open}
+      onOpenCron={() => navigate(CRON_ROUTE)}
+      onRefresh={() => void refresh()}
+      onSettleOne={handleSettleOne}
+      onToggleRead={handleToggleRead}
+      refreshing={refreshing}
+      retryLabel={t.common.retry}
+      settleAvailable={settleAvailable}
+      showKindBadge={showKindBadge}
+      visibleItems={visibleItems}
+    />
   )
 
-  const body =
-    !loaded && loadError ? (
-      <div className="grid h-full place-items-center px-6">
-        <ErrorState title={copy.loadFailed}>
-          <Button disabled={refreshing} onClick={() => void refresh()} size="sm" variant="outline">
-            {t.common.retry}
-          </Button>
-        </ErrorState>
-      </div>
-    ) : !loaded ? (
-      <PageLoader label={copy.loading} />
-    ) : items.length === 0 ? (
-      // A page surface, like the sibling pages' empty states: the redesign caps the line width there.
-      <div className="grid h-full place-items-center px-6" data-page-surface="">
-        <EmptyState
-          action={
-            <Button onClick={() => navigate(CRON_ROUTE)} size="sm" variant="outline">
-              {t.sidebar.nav.cron}
-            </Button>
-          }
-          description={copy.emptyDesc}
-          title={copy.emptyTitle}
-        />
-      </div>
-    ) : (
-      <div className="h-full overflow-y-auto [scrollbar-gutter:stable]">
-        <ul className="mx-auto flex max-w-3xl flex-col gap-2 px-3 pt-1 pb-3">
-          {items.map(item => (
-            <li className="group relative" key={item.session_id}>
-              <RowButton
-                className="flex w-full items-start gap-2.5 rounded-(--portal-radius-settings-card,var(--radius-xl)) bg-(--ui-bg-card) px-4 py-3 text-left group-hover:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] hover:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] focus-visible:bg-[image:linear-gradient(var(--portal-surface-row-hover,var(--chrome-action-hover)),var(--portal-surface-row-hover,var(--chrome-action-hover)))] focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/40"
-                onClick={() => open(item)}
-              >
-                <span
-                  aria-label={item.unread ? copy.unread : undefined}
-                  className={cn(
-                    'mt-1.5 size-1.5 shrink-0 rounded-full',
-                    item.unread ? 'bg-(--ui-success)' : 'bg-transparent'
-                  )}
-                  role={item.unread ? 'status' : undefined}
-                />
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="flex min-w-0 items-center gap-2">
-                    <span
-                      className={cn(
-                        'min-w-0 truncate text-[0.8125rem]',
-                        item.unread ? 'font-semibold text-foreground' : 'font-medium text-(--ui-text-secondary)'
-                      )}
-                    >
-                      {item.job_name}
-                    </span>
-                    {item.running && (
-                      <Badge size="xs" variant="warn">
-                        {copy.running}
-                      </Badge>
-                    )}
-                    <span className="ml-auto min-w-14 shrink-0 text-right text-[0.6875rem] text-(--ui-text-tertiary) tabular-nums transition-opacity group-hover:opacity-0 group-focus-within:opacity-0">
-                      {relativeTime(item.delivered_at * 1000, now, locale)}
-                    </span>
-                  </span>
-                  <span className="line-clamp-2 text-xs leading-relaxed text-(--ui-text-tertiary)">
-                    {item.preview || copy.noPreview}
-                  </span>
-                </span>
-              </RowButton>
-              <div
-                className="pointer-events-none absolute top-2 right-3 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
-                data-inbox-row-actions=""
-                onClick={event => event.stopPropagation()}
-                onKeyDown={stopActionKey}
-                onPointerDown={event => event.stopPropagation()}
-              >
-                <Tip label={item.unread ? copy.markRead : copy.markUnread}>
-                  <Button
-                    aria-label={item.unread ? copy.markRead : copy.markUnread}
-                    className="size-6 rounded-md text-(--ui-text-tertiary) hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:bg-(--ui-control-active-background) focus-visible:text-foreground"
-                    onClick={event => handleToggleRead(event, item)}
-                    size="icon"
-                    variant="ghost"
-                  >
-                    <Codicon name={item.unread ? 'mail-read' : 'mail'} size="0.875rem" />
-                  </Button>
-                </Tip>
-                {settleAvailable && (
-                  <Tip label={item.running ? copy.stillRunning : copy.doneTooltip}>
-                    <span className="inline-flex">
-                      <Button
-                        aria-label={item.running ? copy.stillRunning : copy.done}
-                        className="size-6 rounded-md text-(--ui-text-tertiary) hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:bg-(--ui-control-active-background) focus-visible:text-foreground"
-                        disabled={item.running}
-                        onClick={event => handleSettleOne(event, item)}
-                        size="icon"
-                        variant="ghost"
-                      >
-                        <Check className={iconSize.sm} />
-                      </Button>
-                    </span>
-                  </Tip>
-                )}
-              </div>
-            </li>
-          ))}
-        </ul>
-      </div>
-    )
-
-  // The redesign's routed page: the same H1, description and rows as Library and Routines. Classic
-  // keeps the shared search shell (and its compact top strip) exactly as it was.
   if (portal) {
     return (
       <section {...props} aria-label={copy.title} className={cn('inbox-page', props.className)} data-page-surface="">
         <div className="inbox-stage page-stage">
           <PageHeader
             actions={headerControls}
-            description={items.length === 0 ? undefined : copy.emptyDesc}
+            description={visibleItems.length === 0 ? undefined : copy.emptyDesc}
+            tabs={
+              unifiedAvailable ? (
+                <PageTabs
+                  label={copy.title}
+                  onChange={handleScopeTabChange}
+                  tabs={scopeTabs}
+                  value={activeTab}
+                  variant="segmented"
+                />
+              ) : undefined
+            }
             title={copy.title}
           />
           <div className="inbox-body">{body}</div>
@@ -397,9 +498,11 @@ export function InboxView(props: InboxViewProps) {
   return (
     <PageSearchShell
       {...props}
-      searchHidden={items.length === 0}
+      activeTab={activeTab}
+      onTabChange={handleScopeTabChange}
+      searchHidden={visibleItems.length === 0}
       searchTrailingAction={headerControls}
-      tabs={[{ id: 'all', label: copy.title, meta: loaded ? items.length : null }]}
+      tabs={scopeTabs}
     >
       {body}
     </PageSearchShell>

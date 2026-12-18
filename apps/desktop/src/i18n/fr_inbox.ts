@@ -31,5 +31,16 @@ export const frInbox: InboxCopy = {
   undo: 'Annuler',
   undoFailed: 'Impossible d’annuler',
   newResultsTitle: (count: number) => `${count} nouveaux résultats de tâches planifiées`,
-  newResultsBody: 'Ouvrez la boîte de réception pour les lire.'
+  newResultsBody: 'Ouvrez la boîte de réception pour les lire.',
+  tabAll: 'Tout',
+  tabChats: 'Discussions',
+  tabScheduled: 'Planifiées',
+  emptyChatsTitle: 'Aucune discussion en attente',
+  emptyChatsDesc: 'Les réponses non lues et les discussions attendant votre réponse apparaissent ici.',
+  attentionApproval: 'Approbation',
+  attentionClarify: 'Question',
+  attentionInput: 'Saisie',
+  pendingAskTooltip: 'Répondez d’abord à la demande en attente',
+  kindChat: 'Discussion',
+  kindScheduled: 'Planifiée'
 }

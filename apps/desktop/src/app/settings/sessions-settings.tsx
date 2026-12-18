@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Tip } from '@/components/ui/tooltip'
 import { deleteSession, setSessionArchived } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { settledCopy } from '@/i18n/settled'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { selectDesktopPaths } from '@/lib/desktop-fs'
 import { pathLeaf } from '@/lib/display-path'
@@ -27,7 +28,15 @@ import { usePortalShell } from '@/store/shell-variant'
 import { listEveryArchivedSession } from '@/store/sidebar-archive'
 import type { SessionInfo } from '@/types/hermes'
 
-import { AUTO_ARCHIVE_PERIODS, useAutoArchiveConfig } from './auto-archive'
+import {
+  AUTO_ARCHIVE_PERIODS,
+  AUTO_ARCHIVE_SETTLED_PERIODS,
+  AUTO_SETTLE_PERIODS,
+  DEFAULT_AUTO_ARCHIVE_SETTLED_DAYS,
+  DEFAULT_AUTO_SETTLE_DAYS,
+  useAutoArchiveConfig,
+  useAutoSettleConfig
+} from './auto-archive'
 import { EmptyState, ListRow, SectionHeading, SettingsContent, SettingsSkeleton, ToggleRow } from './primitives'
 import {
   SettingsCard,
@@ -239,6 +248,7 @@ function ArchivedSessionsSettings({ includeDefaultDirectory }: { includeDefaultD
             <>
               <SettingsCard>
                 <AutoArchivePeriodRow />
+                <AutoSettlePeriodRows />
                 <ListRow
                   action={
                     <Button
@@ -260,6 +270,7 @@ function ArchivedSessionsSettings({ includeDefaultDirectory }: { includeDefaultD
             <>
               <SettingsCard classicClassName="">
                 <AutoArchiveSetting />
+                <AutoSettleSettings />
               </SettingsCard>
 
               <SettingsDisclosure
@@ -376,6 +387,178 @@ function AutoArchivePeriodRow() {
       id={settingElementId(SETTING_IDS.sessions.autoArchive)}
       title={s.autoArchiveTitle}
     />
+  )
+}
+
+interface PeriodSelectRowProps {
+  ariaLabel: string
+  days: number | null
+  description: string
+  id: string
+  onSave: (days: number | null) => void
+  periods: readonly number[]
+  title: string
+}
+
+function PeriodSelectRow({ ariaLabel, days, description, id, onSave, periods, title }: PeriodSelectRowProps) {
+  const { locale } = useI18n()
+  const copy = settingsPagesCopy(locale).archiveChats
+  const options = [...new Set([...periods, ...(days !== null ? [days] : [])])].sort((a, b) => a - b)
+
+  return (
+    <ListRow
+      action={
+        <Select
+          onValueChange={value => onSave(value === 'off' ? null : Number(value))}
+          value={days !== null ? String(days) : 'off'}
+        >
+          <SelectTrigger aria-label={ariaLabel} className="min-w-40">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="off">{copy.off}</SelectItem>
+            {options.map(option => (
+              <SelectItem key={option} value={String(option)}>
+                {copy.afterDays(option)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      }
+      description={description}
+      id={id}
+      title={title}
+    />
+  )
+}
+
+function AutoSettlePeriodRows() {
+  const { t } = useI18n()
+  const sc = settledCopy(t)
+  const settle = useAutoSettleConfig(sc.autoSettleFailed)
+
+  if (!settle) {
+    return null
+  }
+
+  return (
+    <>
+      <PeriodSelectRow
+        ariaLabel={sc.autoSettleDaysLabel}
+        days={settle.settleAfterDays}
+        description={sc.autoSettleDesc}
+        id={settingElementId(SETTING_IDS.sessions.autoSettle)}
+        onSave={settle.saveSettleAfterDays}
+        periods={AUTO_SETTLE_PERIODS}
+        title={sc.autoSettleTitle}
+      />
+      <PeriodSelectRow
+        ariaLabel={sc.autoArchiveSettledDaysLabel}
+        days={settle.archiveSettledAfterDays}
+        description={sc.autoArchiveSettledDesc}
+        id={settingElementId(SETTING_IDS.sessions.autoArchiveSettled)}
+        onSave={settle.saveArchiveSettledAfterDays}
+        periods={AUTO_ARCHIVE_SETTLED_PERIODS}
+        title={sc.autoArchiveSettledTitle}
+      />
+    </>
+  )
+}
+
+interface DaysToggleSettingProps {
+  days: number | null
+  daysLabel: string
+  daysUnit: string
+  defaultDays: number
+  description: string
+  id: string
+  label: string
+  onDraftChange: (days: number | null) => void
+  onSave: (days: number | null) => void
+}
+
+function DaysToggleSetting({
+  days,
+  daysLabel,
+  daysUnit,
+  defaultDays,
+  description,
+  id,
+  label,
+  onDraftChange,
+  onSave
+}: DaysToggleSettingProps) {
+  const enabled = days !== null
+
+  return (
+    <div className="mb-6">
+      <ToggleRow
+        checked={enabled}
+        description={description}
+        id={id}
+        label={label}
+        onChange={on => onSave(on ? (days ?? defaultDays) : null)}
+      />
+      {enabled && (
+        <ListRow
+          action={
+            <div className="flex items-center gap-2">
+              <Input
+                aria-label={daysLabel}
+                className="w-20"
+                min={1}
+                onBlur={() => onSave(days)}
+                onChange={e => onDraftChange(Math.max(1, Math.round(Number(e.target.value) || 1)))}
+                type="number"
+                value={days}
+              />
+              <span className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
+                {daysUnit}
+              </span>
+            </div>
+          }
+          title={daysLabel}
+        />
+      )}
+    </div>
+  )
+}
+
+function AutoSettleSettings() {
+  const { t } = useI18n()
+  const sc = settledCopy(t)
+  const unit = t.settings.sessions.autoArchiveDaysUnit
+  const settle = useAutoSettleConfig(sc.autoSettleFailed)
+
+  if (!settle) {
+    return null
+  }
+
+  return (
+    <>
+      <DaysToggleSetting
+        days={settle.settleAfterDays}
+        daysLabel={sc.autoSettleDaysLabel}
+        daysUnit={unit}
+        defaultDays={DEFAULT_AUTO_SETTLE_DAYS}
+        description={sc.autoSettleDesc}
+        id={settingElementId(SETTING_IDS.sessions.autoSettle)}
+        label={sc.autoSettleTitle}
+        onDraftChange={settle.setSettleAfterDays}
+        onSave={settle.saveSettleAfterDays}
+      />
+      <DaysToggleSetting
+        days={settle.archiveSettledAfterDays}
+        daysLabel={sc.autoArchiveSettledDaysLabel}
+        daysUnit={unit}
+        defaultDays={DEFAULT_AUTO_ARCHIVE_SETTLED_DAYS}
+        description={sc.autoArchiveSettledDesc}
+        id={settingElementId(SETTING_IDS.sessions.autoArchiveSettled)}
+        label={sc.autoArchiveSettledTitle}
+        onDraftChange={settle.setArchiveSettledAfterDays}
+        onSave={settle.saveArchiveSettledAfterDays}
+      />
+    </>
   )
 }
 

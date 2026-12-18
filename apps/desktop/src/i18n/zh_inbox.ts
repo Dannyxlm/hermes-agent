@@ -30,5 +30,16 @@ export const zhInbox: InboxCopy = {
   undo: '撤销',
   undoFailed: '无法撤销',
   newResultsTitle: (count: number) => `${count} 条新的定时任务结果`,
-  newResultsBody: '打开收件箱查看。'
+  newResultsBody: '打开收件箱查看。',
+  tabAll: '全部',
+  tabChats: '对话',
+  tabScheduled: '定时',
+  emptyChatsTitle: '没有需要关注的对话',
+  emptyChatsDesc: '未读回复和等待你输入的对话会显示在这里。',
+  attentionApproval: '待批准',
+  attentionClarify: '提问',
+  attentionInput: '待输入',
+  pendingAskTooltip: '请先回复待处理请求',
+  kindChat: '对话',
+  kindScheduled: '定时'
 }

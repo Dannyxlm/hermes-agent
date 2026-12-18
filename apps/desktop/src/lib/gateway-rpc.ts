@@ -20,6 +20,65 @@ export function isOutOfSyncRpcParams(error: Error | string): boolean {
   return /out of sync \(different versions\)/i.test(error.toString())
 }
 
+interface RpcParamErrorData {
+  field?: unknown
+  fields?: unknown
+  reason?: unknown
+}
+
+function fieldMatchesParam(data: RpcParamErrorData | undefined, paramName?: string): boolean {
+  if (!paramName) {
+    return true
+  }
+
+  if (typeof data?.field === 'string' && data.field.length > 0) {
+    return data.field === paramName
+  }
+
+  if (Array.isArray(data?.fields) && data.fields.length > 0) {
+    return data.fields.includes(paramName)
+  }
+
+  return true
+}
+
+function messageMentionsUnsupportedParam(message: string, paramName?: string): boolean {
+  if (/extra_forbidden|extra inputs are not permitted|unexpected keyword/i.test(message)) {
+    return !paramName || message.toLowerCase().includes(paramName.toLowerCase()) || !/\b\w+\s*:/i.test(message)
+  }
+
+  if (paramName && new RegExp(`\\b${paramName}\\b`, 'i').test(message)) {
+    return /invalid|extra|unexpected|forbidden|unknown|not permitted/i.test(message)
+  }
+
+  return false
+}
+
+/** True when a gateway RPC rejected an added parameter (such as `scope` on `inbox.list`)
+ *  because the backend predates that schema extension: legacy `tui_gateway` returns `4000`
+ *  (`extra_forbidden`) and canonical `AuthorityConnection` returns `4001` with
+ *  `data.reason === 'invalid_params'`. Strictly allow-listed so domain refusals
+ *  (`permission_denied`, `session_busy`, `not_found`, `runtime_draining`, etc.) never match. */
+export function isUnsupportedRpcParamError(error: unknown, paramName?: string): boolean {
+  const obj = error && typeof error === 'object' ? (error as { code?: unknown; data?: RpcParamErrorData }) : null
+  const code = obj?.code
+  const data = obj?.data
+  const reason = typeof data?.reason === 'string' ? data.reason : ''
+  const message = error instanceof Error ? error.message : String(error ?? '')
+
+  if (code === 4001) {
+    return reason === 'invalid_params' && fieldMatchesParam(data, paramName)
+  }
+
+  if (code === 4000) {
+    const allowedReason = reason === '' || reason === 'invalid_params' || reason === 'extra_forbidden'
+
+    return allowedReason && fieldMatchesParam(data, paramName) && (reason !== '' || messageMentionsUnsupportedParam(message, paramName))
+  }
+
+  return messageMentionsUnsupportedParam(message, paramName)
+}
+
 /** REST twin of isMissingRpcMethod: the route does not exist on this backend.
  *  Matches the backend catch-all ('404: {"detail":"No such API endpoint: …}'),
  *  FastAPI's bare 404 on headless serve — directly, or wrapped as "Error

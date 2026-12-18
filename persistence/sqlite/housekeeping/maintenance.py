@@ -17,8 +17,8 @@ import os
 import time
 from dataclasses import asdict
 from pathlib import Path
-from collections.abc import Mapping
-from typing import Optional
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Optional
 
 from persistence.conversation.sessions import CANONICAL_BOT_CHAT_TITLE
 from persistence.core.errors import ExportTooLarge
@@ -43,6 +43,11 @@ from ..conversation._store.sessions import _cwd_prefix_clause, _set_lineage_colu
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
+from ._auto_settle import (
+    AUTO_SETTLE_BATCH_CAP,
+    auto_archive_settled_sessions as _auto_archive_settled_sessions,
+    auto_settle_inactive_sessions as _auto_settle_inactive_sessions,
+)
 from ._portability import SessionPortability
 from ._retirement import (
     apply_state_meta_prune_batch,
@@ -741,6 +746,42 @@ class SQLiteSessionMaintenance(SessionPortability):
                         "settled = 0, settled_at = NULL, settle_after_run = NULL"
                     ))
             ))
+
+    def auto_settle_inactive_sessions(
+        self,
+        *,
+        default_days: Optional[float] = None,
+        by_project: Optional[Mapping[str, Any]] = None,
+        limit: int = AUTO_SETTLE_BATCH_CAP,
+        now: Optional[float] = None,
+        has_open_ask: Optional[Callable[[Sequence[str]], bool]] = None,
+    ) -> tuple[SessionId, ...]:
+        with translated():
+            return _auto_settle_inactive_sessions(
+                self._store.holder(),
+                default_days=default_days,
+                by_project=by_project,
+                limit=limit,
+                now=now,
+                has_open_ask=has_open_ask,
+            )
+
+    def auto_archive_settled_sessions(
+        self,
+        *,
+        settled_days: Optional[float] = None,
+        limit: int = AUTO_SETTLE_BATCH_CAP,
+        now: Optional[float] = None,
+        has_open_ask: Optional[Callable[[Sequence[str]], bool]] = None,
+    ) -> tuple[SessionId, ...]:
+        with translated():
+            return _auto_archive_settled_sessions(
+                self._store.holder(),
+                settled_days=settled_days,
+                limit=limit,
+                now=now,
+                has_open_ask=has_open_ask,
+            )
 
     # ── backend heartbeats ────────────────────────────────────────────────
 

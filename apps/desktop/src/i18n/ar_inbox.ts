@@ -31,5 +31,16 @@ export const arInbox: InboxCopy = {
   undo: 'تراجع',
   undoFailed: 'تعذّر التراجع',
   newResultsTitle: (count: number) => `${count} نتائج جديدة للمهام المجدولة`,
-  newResultsBody: 'افتح صندوق الوارد لقراءتها.'
+  newResultsBody: 'افتح صندوق الوارد لقراءتها.',
+  tabAll: 'الكل',
+  tabChats: 'المحادثات',
+  tabScheduled: 'المجدولة',
+  emptyChatsTitle: 'لا توجد محادثات تحتاج إلى انتباهك',
+  emptyChatsDesc: 'تظهر هنا الردود غير المقروءة والمحادثات التي تنتظر ردك.',
+  attentionApproval: 'موافقة',
+  attentionClarify: 'سؤال',
+  attentionInput: 'إدخال',
+  pendingAskTooltip: 'أجب عن الطلب المعلّق أولًا',
+  kindChat: 'محادثة',
+  kindScheduled: 'مجدولة'
 }

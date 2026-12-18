@@ -1251,6 +1251,93 @@ export async function settleReadProjectSessions(
   }
 }
 
+export interface InboxSettledSyncSnapshot {
+  previousPinnedList: string[]
+  projectId: null | string
+  row: SessionInfo | null
+  rowIds: string[]
+  sessionId: string
+  wasPinned: boolean
+}
+
+/** Optimistically evict chats settled from `/inbox` out of active sidebar lists and update settled counts/slices. */
+export function syncSidebarOnInboxSettled(
+  owner: { connectionId: null | string; profile: string },
+  items: ReadonlyArray<{ project_id?: null | string; session_id: string }>
+): InboxSettledSyncSnapshot[] {
+  const snapshots: InboxSettledSyncSnapshot[] = []
+  const nowSec = Date.now() / 1000
+
+  for (const item of items) {
+    const existing =
+      $sessions.get().find(row => sessionMatchesStoredId(row, item.session_id) && rowMatchesOwner(row, owner)) ?? null
+    const rowIds = existing ? tombstoneRowIds(existing).filter((id): id is string => Boolean(id)) : [item.session_id]
+    const previousPinnedList = $pinnedSessionIds.get()
+    const pinId = existing ? sessionPinId(existing) : item.session_id
+    const wasPinned =
+      Boolean(existing?.pinned) || previousPinnedList.includes(pinId) || previousPinnedList.includes(item.session_id)
+    const targetProjectId =
+      (item.project_id && item.project_id.trim() ? item.project_id.trim() : null) ??
+      (existing?.project_id && existing.project_id.trim() ? existing.project_id.trim() : null)
+
+    markOptimisticSettled(rowIds)
+    dropRowFromActiveSlices(item.session_id, owner)
+
+    if (wasPinned) {
+      $pinnedSessionIds.set(previousPinnedList.filter(id => id !== pinId && id !== item.session_id))
+    }
+
+    markSessionRead(item.session_id)
+    ackStoredSessionId(item.session_id)
+    adjustOwnerSettledCount(owner, 1)
+    adjustProjectSettledCount(owner, targetProjectId, 1)
+
+    if (existing) {
+      upsertInLoadedSettledSlices(
+        { ...existing, pinned: false, settle_after_run: false, settled: true, settled_at: nowSec, unread: false },
+        targetProjectId
+      )
+    }
+
+    snapshots.push({
+      previousPinnedList,
+      projectId: targetProjectId,
+      row: existing,
+      rowIds,
+      sessionId: item.session_id,
+      wasPinned
+    })
+  }
+
+  return snapshots
+}
+
+/** Roll back or Undo `/inbox` chat settlements against active sidebar lists and settled counts/slices. */
+export function syncSidebarOnInboxUnsettled(
+  owner: { connectionId: null | string; profile: string },
+  entries: ReadonlyArray<InboxSettledSyncSnapshot | { project_id?: null | string; session_id: string }>
+): void {
+  for (const entry of entries) {
+    const isSnap = 'sessionId' in entry
+    const sessionId = isSnap ? entry.sessionId : entry.session_id
+    const rowIds = isSnap ? entry.rowIds : [sessionId]
+    const projectId = isSnap ? entry.projectId : (entry.project_id ?? null)
+
+    clearOptimisticSettled(rowIds)
+    removeSessionFromSettledSlices(owner, sessionId)
+    adjustOwnerSettledCount(owner, -1)
+    adjustProjectSettledCount(owner, projectId, -1)
+
+    if (isSnap && entry.row) {
+      restoreRowToActiveSlice({ ...entry.row, settled: false, settled_at: null })
+
+      if (entry.wasPinned) {
+        $pinnedSessionIds.set(entry.previousPinnedList)
+      }
+    }
+  }
+}
+
 // Clear per-scope settled caches on connection/profile change; reload ONLY if
 // the flat shelf or Show Settled filter is currently open (0 eager fetches).
 let observedScope = settledScopeKey()

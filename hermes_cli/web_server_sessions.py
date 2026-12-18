@@ -557,7 +557,10 @@ def _maybe_auto_archive_for_profile(profile: Optional[str]) -> None:
             cfg = (_load_full_config().get("sessions") or {})
         finally:
             reset_hermes_home_override(_home_token)
-        if not cfg.get("auto_archive", False):
+        from session_retention import auto_archive_kwargs_from_config, run_auto_archive
+
+        archive_kwargs = auto_archive_kwargs_from_config(cfg)
+        if archive_kwargs is None:
             return
         from hermes_cli.profiles import _check_gateway_running
 
@@ -572,13 +575,10 @@ def _maybe_auto_archive_for_profile(profile: Optional[str]) -> None:
         if _check_gateway_running(profile_home):
             return
         from persistence_assembly import open_persistence, profile_scope
-        from session_retention import run_auto_archive
 
         store = open_persistence(profile_scope(home=profile_home))
         try:
-            run_auto_archive(
-                store, idle_days=float(cfg.get("auto_archive_days", 3)),
-                min_interval_hours=int(cfg.get("min_interval_hours", 24)))
+            run_auto_archive(store, **archive_kwargs)
         finally:
             store.close()
     except Exception as exc:

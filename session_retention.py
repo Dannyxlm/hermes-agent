@@ -6,8 +6,10 @@ A delete or prune verb returns the ids it removed; its caller runs ``after_sessi
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -120,8 +122,129 @@ def archive_sessions(store, store_home, older_than_days: Optional[float] = None,
     return len(rows)
 
 
-def run_auto_archive(store, idle_days: float = 3, min_interval_hours: int = 24, exclude_pinned: bool = True) -> dict[str, Any]:
-    """Idempotent, non-destructive auto-archive of sessions idle for ``idle_days``; the ``last_auto_archive`` state key gates runs within ``min_interval_hours``. Never raises."""
+def _parse_positive_days(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        days = float(value)
+    except (TypeError, ValueError):
+        return None
+    return days if math.isfinite(days) and days > 0 else None
+
+
+def _has_auto_settle_config(
+    auto_settle_after_days: Optional[float],
+    auto_settle_by_project: Optional[Mapping[str, Any]],
+) -> bool:
+    if _parse_positive_days(auto_settle_after_days) is not None:
+        return True
+    if not isinstance(auto_settle_by_project, Mapping):
+        return False
+    return any(_parse_positive_days(v) is not None for v in auto_settle_by_project.values())
+
+
+def auto_archive_kwargs_from_config(sessions_cfg: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """Build ``run_auto_archive`` kwargs from ``config['sessions']``, or ``None`` when all sweeps are off."""
+    cfg = sessions_cfg if isinstance(sessions_cfg, Mapping) else {}
+    auto_archive = bool(cfg.get("auto_archive", False))
+    settle_days = _parse_positive_days(cfg.get("auto_settle_after_days"))
+    archive_settled_days = _parse_positive_days(cfg.get("auto_archive_settled_after_days"))
+    raw_by_project = cfg.get("auto_settle_by_project")
+    by_project = dict(raw_by_project) if isinstance(raw_by_project, Mapping) else None
+    has_settle = _has_auto_settle_config(settle_days, by_project)
+    if not (auto_archive or has_settle or archive_settled_days is not None):
+        return None
+    kwargs: dict[str, Any] = {
+        "idle_days": float(cfg.get("auto_archive_days", 3)) if auto_archive else None,
+        "min_interval_hours": int(cfg.get("min_interval_hours", 24)),
+    }
+    if settle_days is not None:
+        kwargs["auto_settle_after_days"] = settle_days
+    if by_project:
+        kwargs["auto_settle_by_project"] = by_project
+    if archive_settled_days is not None:
+        kwargs["auto_archive_settled_after_days"] = archive_settled_days
+    return kwargs
+
+
+def gateway_open_ask_probe(runner, profile_dir: Path) -> Optional[Callable[[Sequence[str]], bool]]:
+    """Build a callback reporting live gateway human asks for *profile_dir*."""
+    authorities = getattr(runner, "session_authorities", None)
+    authority = authorities.for_home(profile_dir) if authorities is not None else getattr(runner, "session_authority", None)
+    if authority is None:
+        return None
+
+    def _has_open_ask(session_ids: Sequence[str]) -> bool:
+        sessions_map = getattr(authority, "sessions", None)
+        if not sessions_map:
+            return False
+        from gateway.session_prompt_hooks import PERSON_METHODS
+        from gateway.session_server_requests import open_requests as gateway_open_requests
+
+        for sid in session_ids:
+            live = sessions_map.get(sid)
+            if live is None:
+                continue
+            controls = getattr(live, "controls", None)
+            if controls is not None and controls.waiting_kinds():
+                return True
+            stream = getattr(live, "event_stream", None)
+            if stream is not None and any(req.get("method") in PERSON_METHODS for req in gateway_open_requests(stream, sid)):
+                return True
+        return False
+
+    return _has_open_ask
+
+
+def _run_settle_and_settled_aging(
+    store,
+    *,
+    now: float,
+    result: dict[str, Any],
+    auto_settle_after_days: Optional[float],
+    auto_archive_settled_after_days: Optional[float],
+    auto_settle_by_project: Optional[Mapping[str, Any]],
+    batch_limit: int,
+    has_open_ask: Optional[Callable[[Sequence[str]], bool]],
+) -> None:
+    settled_archive_days = _parse_positive_days(auto_archive_settled_after_days)
+    if settled_archive_days is not None:
+        archived_settled = store.maintenance.auto_archive_settled_sessions(
+            settled_days=settled_archive_days, limit=batch_limit, now=now, has_open_ask=has_open_ask,
+        )
+        result["archived_settled"] = len(archived_settled)
+        result["archived"] += len(archived_settled)
+        if archived_settled:
+            logger.info(
+                "state.db auto-archive: archived %d settled session(s) settled >= %s days",
+                len(archived_settled), auto_archive_settled_after_days,
+            )
+    if _has_auto_settle_config(auto_settle_after_days, auto_settle_by_project):
+        settled = store.maintenance.auto_settle_inactive_sessions(
+            default_days=auto_settle_after_days,
+            by_project=auto_settle_by_project,
+            limit=batch_limit,
+            now=now,
+            has_open_ask=has_open_ask,
+        )
+        result["settled"] = len(settled)
+        if settled:
+            logger.info("state.db auto-settle: settled %d inactive session(s)", len(settled))
+
+
+def run_auto_archive(
+    store,
+    idle_days: Optional[float] = 3,
+    min_interval_hours: int = 24,
+    exclude_pinned: bool = True,
+    *,
+    auto_settle_after_days: Optional[float] = None,
+    auto_archive_settled_after_days: Optional[float] = None,
+    auto_settle_by_project: Optional[Mapping[str, Any]] = None,
+    batch_limit: int = 50,
+    has_open_ask: Optional[Callable[[Sequence[str]], bool]] = None,
+) -> dict[str, Any]:
+    """Idempotent, non-destructive auto-archive (plus optional opt-in auto-settle and settled-to-archived aging); the ``last_auto_archive`` state key gates runs within ``min_interval_hours``. Never raises."""
     result: dict[str, Any] = {"skipped": False, "archived": 0}
     try:
         now = time.time()
@@ -141,12 +264,23 @@ def run_auto_archive(store, idle_days: float = 3, min_interval_hours: int = 24, 
             # Sweep provenance: a later compression/resume of this lineage un-hides it.
             store.maintenance.auto_archive_lineage(session_id)
         archived = result["archived"] = len(ids)
-        # Record even a zero-archive run so we don't re-sweep every call.
-        store.state_meta.set("last_auto_archive", str(now))
         if archived > 0:
             logger.info(
                 "state.db auto-archive: archived %d session(s) idle >= %s days", archived, idle_days,
             )
+        # Record the sweep stamp before optional settle/aging passes so an error in an optional
+        # pass never defeats the 24h throttle (a primary idle-archive failure above still skips it).
+        store.state_meta.set("last_auto_archive", str(now))
+        _run_settle_and_settled_aging(
+            store,
+            now=now,
+            result=result,
+            auto_settle_after_days=auto_settle_after_days,
+            auto_archive_settled_after_days=auto_archive_settled_after_days,
+            auto_settle_by_project=auto_settle_by_project,
+            batch_limit=batch_limit,
+            has_open_ask=has_open_ask,
+        )
     except Exception as exc:  # health: allow BLE001 -- the automatic archive never raises; the error rides in the result
         logger.warning("state.db auto-archive failed: %s", exc)
         result["error"] = str(exc)

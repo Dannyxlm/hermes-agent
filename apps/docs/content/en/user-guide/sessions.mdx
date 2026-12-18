@@ -1240,6 +1240,21 @@ sessions:
 Installs that set any of these keys explicitly keep their values; only unset
 keys follow the defaults.
 
+#### Opt-In Auto-Settle and Settled Aging
+
+You can optionally let the existing auto-archive maintenance sweep settle inactive user chats or archive chats that have stayed settled for a while. Both settings are **off by default** (`null`):
+
+```yaml
+sessions:
+  auto_settle_after_days: null          # e.g. 14 — move idle unpinned user chats to Settled
+  auto_archive_settled_after_days: null # e.g. 30 — soft-archive chats settled longer than N days
+  auto_settle_by_project: {}            # optional per-project overrides by project_id or folder path
+```
+
+- `sessions.auto_settle_after_days`: when set to a positive number of days, each maintenance pass settles up to 50 idle, unpinned, non-archived user chats whose last activity is older than the cutoff. Pinned chats, canonical Bot Chat, internal sources (`cron`, `kanban`, `tool`, `oneshot`, `subagent`), chats with active turns or open human asks, chats armed with `settle_after_run`, and chats manually reopened (`unsettled_at`) more recently than the cutoff are never auto-settled.
+- `sessions.auto_settle_by_project`: maps a `project_id` or normalized directory path to a positive day count (overriding the global default) or `null` / `false` / `0` (disabling auto-settle for that project).
+- `sessions.auto_archive_settled_after_days`: when set to a positive number of days, soft-archives up to 50 idle, ask-free settled chats per pass whose `settled_at` timestamp is older than the cutoff. Archiving clears settled state so unarchiving restores the chat to Active.
+
 Only **ended** sessions are ever deleted. Active sessions are never auto-pruned,
 regardless of age. Ended sessions are aged from their last activity — the
 freshest of live activity, latest message, or session start — so a long-lived
