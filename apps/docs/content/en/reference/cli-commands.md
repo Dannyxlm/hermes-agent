@@ -1197,6 +1197,7 @@ Inspect and manage the shadow git store at `~/.hermes/checkpoints/` — the stor
 | `status` (default) | Show total size, project count, and per-project breakdown. Bare `hermes checkpoints` is equivalent. |
 | `list` | Alias for `status`. |
 | `prune` | Force a cleanup sweep — delete orphan and stale projects, GC the store, enforce the size cap. Ignores the 24h idempotency marker. |
+| `compact` | Drop the paths the current excludes cover (images, audio, video, archives, caches) from every retained checkpoint, then GC the store. Keeps every restore point's position, reason and time; checkpoint hashes change. Asks for confirmation unless `-f`; exits `2` when compaction stopped on an error. |
 | `clear` | Delete the entire checkpoint base. Irreversible; asks for confirmation unless `-f`. |
 | `clear-legacy` | Delete only the `legacy-<timestamp>/` archives produced by the v1→v2 migration. Exits `2` (after printing `Could not delete N archive(s)`) when any archive could not be removed, e.g. read-only git objects on Windows. |
 
@@ -1208,7 +1209,7 @@ Inspect and manage the shadow git store at `~/.hermes/checkpoints/` — the stor
 | `--retention-days N` | `prune` | Drop projects whose `last_touch` is older than N days (default 7). |
 | `--max-size-mb N` | `prune` | After the orphan/stale pass, drop the oldest commit per project until total store size ≤ N MB (default 500). |
 | `--keep-orphans` | `prune` | Skip deleting projects whose working directory no longer exists. |
-| `-f`, `--force` | `clear`, `clear-legacy` | Skip the confirmation prompt. |
+| `-f`, `--force` | `compact`, `clear`, `clear-legacy` | Skip the confirmation prompt. |
 
 ### Examples
 
@@ -1216,6 +1217,7 @@ Inspect and manage the shadow git store at `~/.hermes/checkpoints/` — the stor
 hermes checkpoints                                  # status overview
 hermes checkpoints prune --retention-days 3         # aggressive cleanup
 hermes checkpoints prune --max-size-mb 200          # tighten size cap once
+hermes checkpoints compact -f                       # drop now-excluded media from old checkpoints
 hermes checkpoints clear-legacy -f                  # drop v1 archive dirs
 hermes checkpoints clear -f                         # wipe everything
 ```

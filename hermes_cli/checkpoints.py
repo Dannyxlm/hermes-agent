@@ -117,6 +117,28 @@ def cmd_prune(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compact(args: argparse.Namespace) -> int:
+    from agent.checkpoints.compaction import compact_checkpoints
+    from agent.checkpoints.maintenance import store_status
+
+    info = store_status()
+    if not info["project_count"]:
+        print("Nothing to compact — no checkpoint projects.")
+        return 0
+    print(f"Compacting {info['project_count']} checkpoint project(s), store {_fmt_bytes(info['store_size_bytes'])}.")
+    print("Every checkpoint keeps its place, reason and time but drops the paths checkpoints now")
+    print("exclude (images, audio, video, archives, caches); checkpoint hashes change. Rolling back")
+    print("leaves those files on disk as they are. Nothing outside the checkpoint store is touched.")
+    if not _confirmed(args, "Compact?"):
+        return 1
+    result = compact_checkpoints()
+    print(f"Projects:        {result['projects']}")
+    print(f"Rewritten:       {result['rewritten']}")
+    print(f"Errors:          {result['errors']}")
+    print(f"Bytes reclaimed: {_fmt_bytes(result['bytes_freed'])}")
+    return 2 if result["errors"] else 0
+
+
 def _confirm(prompt: str) -> bool:
     try:
         return input(f"{prompt} [y/N]: ").strip().lower() in {"y", "yes"}
@@ -212,6 +234,8 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
     p_prune.set_defaults(func=cmd_prune)
 
     for name, help_text, func in (
+        ("compact", "Drop now-excluded files (images, audio, ...) from every checkpoint and GC the store",
+         cmd_compact),
         ("clear", "Delete the entire checkpoint base (all /rollback history)", cmd_clear),
         ("clear-legacy", "Delete only the legacy-<ts>/ archives from v1 migration", cmd_clear_legacy),
     ):

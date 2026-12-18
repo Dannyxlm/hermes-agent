@@ -53,6 +53,7 @@ CLI for inspecting and managing the store outside a session:
 | `hermes checkpoints status` | Same as bare `checkpoints` |
 | `hermes checkpoints list` | Alias for `status` |
 | `hermes checkpoints prune` | Force a sweep: delete orphans/stale, GC, enforce size cap |
+| `hermes checkpoints compact` | Drop now-excluded files (images, audio, ...) from every checkpoint and GC (asks first) |
 | `hermes checkpoints clear` | Nuke the entire checkpoint base (asks first) |
 | `hermes checkpoints clear-legacy` | Delete only the `legacy-*` archives from v1 migration |
 
@@ -175,6 +176,18 @@ Force a full sweep (ignores the 24h idempotency marker):
 ```bash
 hermes checkpoints prune --retention-days 3 --max-size-mb 200
 ```
+
+After an update that widens the default excludes (for example images and audio), new
+checkpoints stop capturing those files at once, but checkpoints taken earlier keep pinning them
+until they age out. Reclaim that space now, keeping every restore point:
+
+```bash
+hermes checkpoints compact
+```
+
+Each checkpoint keeps its place in the list, its reason and its time, but loses the paths the
+current excludes cover, so checkpoint hashes change. Rolling back to a compacted checkpoint
+leaves those files on disk as they are.
 
 ## Previewing Changes with `/rollback diff`
 
@@ -300,6 +313,7 @@ With a container terminal backend (`docker`, `modal`, `daytona`, `vercel_sandbox
 - **Git availability** — if `git` is not found on `PATH`, checkpoints are transparently disabled.
 - **Directory scope** — Hermes skips overly broad directories: root `/`, your home `$HOME`, and every directory that contains your home (such as `/home` or `/Users`). It also never snapshots its own checkpoint store, even when the project is `~/.hermes` itself.
 - **Repository size** — directories with more than 50,000 files are skipped. Excluded directories do not count. The default excludes cover `node_modules/`, `.pnpm-store/`, `.venv/`, `build/`, the `.turbo/` and `.parcel-cache/` caches, and Hermes' own browser profiles. A small project with a large dependency tree can still be checkpointed.
+- **Images, audio, video and archives** — `png`, `jpg`/`jpeg`, `webp`, `gif`, `heic`/`heif`, `bmp`, `tif`/`tiff`, `avif`, `ico`, `psd`, `wav`, `mp3`, `m4a`, `flac`, `aac`, `ogg`, `opus`, `aiff`, `pcm`, `mp4`, `mov`, `mkv`, `webm` and the common archive formats are never captured, in any letter case (`IMG_0001.PNG` too). SVG is text and stays captured. `/rollback`, `/rollback diff` and `/diff session` also leave these files alone when a checkpoint taken by an older Hermes still holds them: the pre-rollback snapshot cannot capture the current copy, so writing the old one back would lose it. Naming the file restores it from such a checkpoint: `/rollback 2 assets/hero.png`.
 - **Per-file size cap** — files larger than `max_file_size_mb` (default 10 MB) are excluded from the snapshot. Prevents accidentally swallowing datasets, model weights, or generated media.
 - **Total store size target** — maintenance reclaims unreachable Git objects first, then drops the oldest checkpoints round-robin, remeasuring after each drop. It keeps at least one snapshot per project and leaves older checkpoints alone if the newest snapshots already exceed `max_total_size_mb` at their current packed sizes. A failed Git operation or an exhausted repack budget stops the pass without discarding more history.
 - **Git garbage collection runs during maintenance** — taking a checkpoint enforces `max_snapshots`, not the size target. The `.gc-pending` marker tells a later prune to run `git gc --prune=now`. If reclamation fails, the marker remains so a later prune can retry even when no more snapshots need removing. Gateway maintenance runs off the housekeeping tick so a long Git repack cannot delay the heartbeat.

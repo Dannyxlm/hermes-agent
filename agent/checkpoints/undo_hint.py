@@ -24,6 +24,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from agent.checkpoints import assets
+
 logger = logging.getLogger(__name__)
 
 _MAX_NAMED_FILES = 8
@@ -87,7 +89,7 @@ def _changed_files(abs_dir: str, tree: str) -> Optional[list[str]]:
         if not ok:
             return None
         uncaptured = cm.unborn.unborn_paths(store, abs_dir, index)
-        excludes = ["--", *excludes[1:], *cm.unborn.exclusion_args(uncaptured)]
+        excludes = ["--", *excludes[1:], *cm.unborn.exclusion_args(uncaptured), *assets.PATHSPEC_EXCLUDES]
         ok, changed, _ = cm._run_git(["diff", "--name-only", "-z", *excludes], store, abs_dir, index_file=index)
         ok_new, new, _ = cm._run_git(["ls-files", "--others", "--exclude-standard", "-z", *excludes],
                                      store, abs_dir, index_file=index)

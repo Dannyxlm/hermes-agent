@@ -58,6 +58,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path, PurePosixPath
+from agent.checkpoints import assets
 from agent.checkpoints.pruning import (
     DEFAULT_BACKGROUND_SEED_THRESHOLD_BYTES,
     DEFAULT_BACKGROUND_SEED_THRESHOLD_FILES,
@@ -163,18 +164,8 @@ DEFAULT_EXCLUDES = [
     "*.class",
     "*.exe",
     "*.obj",
-    # Media / large binaries
-    "*.mp4",
-    "*.mov",
-    "*.mkv",
-    "*.webm",
-    "*.zip",
-    "*.tar",
-    "*.tar.gz",
-    "*.tgz",
-    "*.7z",
-    "*.rar",
-    "*.iso",
+    # Images, audio, video and archives, in any letter case (``assets``)
+    *assets.EXCLUDE_GLOBS,
     # Secrets
     ".env",
     ".env.*",
@@ -302,6 +293,11 @@ def _exclude_store_args(base: Path, working_dir) -> list[str]:
     return ["--", *unborn.exclusion_args(paths)] if paths else []
 
 
+def _compare_args(base: Path, working_dir) -> list[str]:
+    """Pathspecs for comparing a checkpoint with the working tree: never the store, never an asset."""
+    return ["--", *_exclude_store_args(base, working_dir)[1:], *assets.PATHSPEC_EXCLUDES]
+
+
 def _unstage_store(store: Path, working_dir, index_file: Path) -> bool:
     """Drop the base from an index re-seeded from a checkpoint taken before it was excluded.
 
@@ -335,15 +331,14 @@ def _unstage_excluded(store: Path, working_dir, index_file: Path) -> bool:
     if not ok:
         return False
     paths = [p for p in out.split("\x00") if p]
-    for i in range(0, len(paths), 200):
-        ok, _, _ = _run_git(
-            ["rm", "--cached", "-f", "-q", "--ignore-unmatch", "--", *paths[i:i + 200]],
-            store, working_dir, index_file=index_file,
-            extra_env={"GIT_LITERAL_PATHSPECS": "1"},
-        )
-        if not ok:
-            return False
-    return True
+    if not paths:
+        return True
+    # One index rewrite however many paths a widened exclude list just covered; index-only.
+    ok, _, _ = _run_git(
+        ["update-index", "--force-remove", "-z", "--stdin"],
+        store, working_dir, index_file=index_file, input_text="\x00".join(paths) + "\x00",
+    )
+    return ok
 
 
 def _ref_name(dir_hash: str) -> str:
@@ -981,8 +976,7 @@ class CheckpointManager:
         if not staged:
             return {"success": False, "error": f"Could not stage current files: {stage_error}"}
         ok, names_out, err = _run_git(
-            ["diff", "--name-only", "-z", commit_hash, "--cached",
-             *_exclude_store_args(store.parent, abs_dir)],
+            ["diff", "--name-only", "-z", commit_hash, "--cached", *_compare_args(store.parent, abs_dir)],
             store, abs_dir, index_file=index_file,
         )
         # Reset to the project ref, keeping stat data for matching entries.
@@ -1093,7 +1087,7 @@ class CheckpointManager:
                     "deletions": 0,
                 }
                 stat_ok, stat_out, _ = _run_git(
-                    ["diff", "--shortstat", f"{parts[0]}~1", parts[0]],
+                    ["diff", "--shortstat", f"{parts[0]}~1", parts[0], "--", *assets.PATHSPEC_EXCLUDES],
                     store, abs_dir,
                     allowed_returncodes={128, 129},
                 )
@@ -1172,9 +1166,9 @@ class CheckpointManager:
         if not staged:
             return {"success": False, "error": f"Could not stage current files: {stage_error}"}
 
-        # A checkpoint taken before the store was excluded may still contain it; never
-        # report the store as a change against such a checkpoint.
-        store_excludes = _exclude_store_args(store.parent, abs_dir)
+        # A checkpoint taken before the store or an asset was excluded may still contain it;
+        # never report either as a change against such a checkpoint.
+        store_excludes = _compare_args(store.parent, abs_dir)
         ok_stat, stat_out, _ = _run_git(
             ["diff", "--stat", commit_hash, "--cached", *store_excludes],
             store, abs_dir, index_file=index_file,
@@ -1246,7 +1240,8 @@ class CheckpointManager:
         The result gains ``skipped_user_edits`` listing the preserved paths,
         ``skipped_oversize`` listing paths kept because the size cap excluded
         them from every checkpoint, and — only when a delete failed —
-        ``failed_deletes`` listing paths that could not be removed.
+        ``failed_deletes`` listing paths that could not be removed. Images, audio, video and
+        archives (``assets``) are never written or deleted unless ``file_path`` names one.
         """
         from tools.context import host_feature_refusal
         if refusal := host_feature_refusal("checkpoints", "Checkpoint restore"):
@@ -1394,7 +1389,8 @@ class CheckpointManager:
                         "skipped_oversize": [],
                     }
 
-        selected_paths = unborn.filter_selection(selected_paths, excluded)
+        selected_paths = assets.filter_selection(unborn.filter_selection(selected_paths, excluded), file_path)
+        assets.require_restorable(tree_out, file_path)
 
         # Take a pre-rollback snapshot so you can undo the undo.
         self._take(abs_dir, f"pre-rollback snapshot (restoring to {commit_hash[:8]})", prune=False)
@@ -1465,11 +1461,12 @@ class CheckpointManager:
                 )
         else:
             # A checkpoint taken before the store was excluded holds a copy of it: never check
-            # that out over the live store (it would rewind refs to the captured ones).
+            # that out over the live store (it would rewind refs to the captured ones). Nor an
+            # asset the pre-rollback snapshot above could not capture (``assets``).
             store_excludes = _exclude_store_args(store.parent, abs_dir)[1:]
             ok, _stdout, err = _run_git(
                 ["checkout", commit_hash, "--", file_path if file_path else ".", *store_excludes,
-                 *unborn.exclusion_args(excluded)],
+                 *unborn.exclusion_args(excluded), *assets.restore_excludes(file_path)],
                 store, abs_dir, timeout=_GIT_TIMEOUT * 2,
                 index_file=index_file,
             )
