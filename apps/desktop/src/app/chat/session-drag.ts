@@ -58,6 +58,8 @@ import { requestFreshSession } from '@/store/profile'
 import { moveSessionToProject, projectIdForCwd } from '@/store/projects'
 import { $selectedStoredSessionId, $sessions, sessionMatchesStoredId, sessionPinId } from '@/store/session'
 import { $sessionTiles, nextSessionTileForWorkspace, openSessionTile, type TileDock } from '@/store/session-states'
+import { $projectSettledSlices, $settledSessions, settleSession, unsettleSession } from '@/store/sidebar-settled'
+import type { SessionInfo } from '@/types/hermes'
 
 import { requestComposerInsertRefs } from './composer/focus'
 import { type SessionDragPayload, sessionInlineRef, sessionLabel } from './composer/inline-refs'
@@ -67,6 +69,61 @@ import { tileZoneHost } from './tile-zone-host'
 export const PROJECT_ROW_DROP_ATTR = 'data-session-drop-hover'
 export const PIN_DROP_SELECTOR = '[data-session-pin-drop]'
 export const UNPIN_DROP_SELECTOR = '[data-session-unpin-drop]'
+export const SETTLE_DROP_SELECTOR = '[data-session-settle-drop]'
+export const UNSETTLE_DROP_SELECTOR = '[data-session-unsettle-drop]'
+
+interface SettleDropSnapshot {
+  el: HTMLElement
+  rect: ZoneRect
+  target: string
+}
+
+function findDraggedSessionRow(id: string): SessionInfo | undefined {
+  const active = $sessions.get().find(s => sessionMatchesStoredId(s, id))
+
+  if (active) {
+    return active
+  }
+
+  const flatSettled = $settledSessions.get().find(s => sessionMatchesStoredId(s, id))
+
+  if (flatSettled) {
+    return flatSettled
+  }
+
+  for (const slice of Object.values($projectSettledSlices.get())) {
+    const match = slice.sessions.find(s => sessionMatchesStoredId(s, id))
+
+    if (match) {
+      return match
+    }
+  }
+
+  return undefined
+}
+
+function fallbackSessionFromPayload(payload: SessionDragPayload): SessionInfo {
+  return {
+    archived: false,
+    connection_id: payload.ownerRoute?.connectionId,
+    ended_at: null,
+    id: payload.id,
+    input_tokens: 0,
+    is_active: false,
+    last_active: 0,
+    message_count: 0,
+    model: '',
+    output_tokens: 0,
+    pinned: false,
+    preview: '',
+    profile: payload.ownerRoute?.profile ?? payload.profile ?? 'default',
+    settled: Boolean(payload.settled),
+    source: 'desktop',
+    started_at: 0,
+    title: payload.title ?? null,
+    tool_call_count: 0
+  }
+}
 
 /** A sidebar project row's drop geometry — tagged by `ProjectOverviewRow` via
  *  `data-sessions-project`. */
@@ -150,6 +207,10 @@ export function startSessionDrag(
   let projectRows: ProjectRowSnapshot[] = []
   let pinTarget: { el: HTMLElement; rect: ZoneRect } | null = null
   let unpinTargets: { el: HTMLElement; rect: ZoneRect }[] = []
+  let settleTargets: SettleDropSnapshot[] = []
+  let unsettleTargets: { el: HTMLElement; rect: ZoneRect }[] = []
+  let draggedRow: SessionInfo | undefined
+  let isSettledDrag = Boolean(payload.settled)
 
   // Commit intent, updated per resolved move (the machinery flushes the final
   // move before commit, so these always match the released-at position).
@@ -158,7 +219,11 @@ export function startSessionDrag(
   let moveToProject: null | string = null
   let pin = false
   let unpin = false
+  let settleDropTarget: null | string = null
+  let unsettleDrop = false
   let hoveredUnpin: HTMLElement | null = null
+  let hoveredSettle: HTMLElement | null = null
+  let hoveredUnsettle: HTMLElement | null = null
   // The project row currently painted as the drop target, so a move to a
   // different row (or off any row) clears the one it left — imperative like
   // the source's own opacity, not React state (a repaint here shouldn't
@@ -168,6 +233,26 @@ export function startSessionDrag(
   const clearProjectHover = () => {
     hoveredProjectRow?.removeAttribute(PROJECT_ROW_DROP_ATTR)
     hoveredProjectRow = null
+  }
+
+  const setSettleHover = (target: SettleDropSnapshot | null) => {
+    settleDropTarget = target?.target ?? null
+
+    if (hoveredSettle !== (target?.el ?? null)) {
+      hoveredSettle?.removeAttribute(PROJECT_ROW_DROP_ATTR)
+      target?.el.setAttribute(PROJECT_ROW_DROP_ATTR, 'true')
+      hoveredSettle = target?.el ?? null
+    }
+  }
+
+  const setUnsettleHover = (el: HTMLElement | null) => {
+    unsettleDrop = el !== null
+
+    if (hoveredUnsettle !== el) {
+      hoveredUnsettle?.removeAttribute(PROJECT_ROW_DROP_ATTR)
+      el?.setAttribute(PROJECT_ROW_DROP_ATTR, 'true')
+      hoveredUnsettle = el
+    }
   }
 
   const setUnpinHover = (el: HTMLElement | null) => {
@@ -209,27 +294,39 @@ export function startSessionDrag(
       zoneHost = new Map(zones.map(zone => [zone.id, tileZoneHost(zone.id)]))
       // Resolved fresh per drag (not passed in as payload): a stale value would
       // survive the row's own reorder/rename churn while a drag is armed.
-      const draggedSession = $sessions.get().find(s => sessionMatchesStoredId(s, payload.id))
-      const cwd = draggedSession?.cwd?.trim() || ''
-      projectRows = snapshotProjectRows(cwd ? projectIdForCwd(cwd) : null)
+      draggedRow = findDraggedSessionRow(payload.id)
+      isSettledDrag = Boolean(payload.settled || draggedRow?.settled)
+      const cwd = draggedRow?.cwd?.trim() || ''
+      projectRows = snapshotProjectRows(!isSettledDrag && cwd ? projectIdForCwd(cwd) : null)
       // A row dragged out of Pinned has nothing to pin (it reorders there) —
       // instead the session lists become unpin targets. Any other row gets
       // Pinned as its pin target. A drag whose own list lands those drops
       // (`opts.pins`) resolves neither.
-      const fromPinned = pins && Boolean(source?.closest(PIN_DROP_SELECTOR))
+      const fromPinned = !isSettledDrag && pins && Boolean(source?.closest(PIN_DROP_SELECTOR))
 
       // A session that's already pinned (e.g. dragged from its tile tab) has
       // nothing to pin either: pinSession would re-append it to the bottom.
       const alreadyPinned =
         pins &&
-        (draggedSession
-          ? $pinnedSessionIds.get().includes(sessionPinId(draggedSession))
+        (draggedRow
+          ? $pinnedSessionIds.get().includes(sessionPinId(draggedRow))
           : $pinnedSessionIds.get().includes(payload.id))
 
-      const pinEl = fromPinned || alreadyPinned ? null : queryAllVisible<HTMLElement>(PIN_DROP_SELECTOR)[0]
+      const pinEl =
+        isSettledDrag || fromPinned || alreadyPinned ? null : queryAllVisible<HTMLElement>(PIN_DROP_SELECTOR)[0]
       pinTarget = pins && pinEl ? { el: pinEl, rect: snapRect(pinEl) } : null
       unpinTargets = fromPinned
         ? queryAllVisible<HTMLElement>(UNPIN_DROP_SELECTOR).map(el => ({ el, rect: snapRect(el) }))
+        : []
+      settleTargets = !isSettledDrag
+        ? queryAllVisible<HTMLElement>(SETTLE_DROP_SELECTOR).map(el => ({
+            el,
+            rect: snapRect(el),
+            target: el.dataset.sessionSettleDrop || 'global'
+          }))
+        : []
+      unsettleTargets = isSettledDrag
+        ? queryAllVisible<HTMLElement>(UNSETTLE_DROP_SELECTOR).map(el => ({ el, rect: snapRect(el) }))
         : []
       source?.style.setProperty('opacity', '0.45')
       // The same sentinel the zone overlay + chat surfaces key off — the
@@ -245,14 +342,34 @@ export function startSessionDrag(
       clearProjectHover()
       setPinHover(false)
       setUnpinHover(null)
+      setSettleHover(null)
+      setUnsettleHover(null)
     },
 
     resolveMove(x, y): DropHint | null {
+      const settleTarget = settleTargets.find(t => rectContains(t.rect, x, y))
+
+      if (settleTarget) {
+        split = null
+        link = null
+        moveToProject = null
+        clearProjectHover()
+        setPinHover(false)
+        setUnpinHover(null)
+        setUnsettleHover(null)
+        setSettleHover(settleTarget)
+
+        return null
+      }
+
+      setSettleHover(null)
+
       if (pinTarget && rectContains(pinTarget.rect, x, y)) {
         split = null
         link = null
         moveToProject = null
         clearProjectHover()
+        setUnsettleHover(null)
         setPinHover(true)
 
         return null
@@ -270,6 +387,7 @@ export function startSessionDrag(
         split = null
         link = null
         moveToProject = projectRow.id
+        setUnsettleHover(null)
 
         if (hoveredProjectRow !== projectRow.el) {
           clearProjectHover()
@@ -282,6 +400,17 @@ export function startSessionDrag(
 
       moveToProject = null
       clearProjectHover()
+
+      const unsettleTarget = unsettleTargets.find(t => rectContains(t.rect, x, y))
+      setUnsettleHover(unsettleTarget?.el ?? null)
+
+      if (unsettleTarget) {
+        split = null
+        link = null
+        setUnpinHover(null)
+
+        return null
+      }
 
       const unpinTarget = unpinTargets.find(t => rectContains(t.rect, x, y))
       setUnpinHover(unpinTarget?.el ?? null)
@@ -375,6 +504,15 @@ export function startSessionDrag(
       } else if (link) {
         // The "link to chat" drop: an @session chip in that surface's composer.
         requestComposerInsertRefs([sessionInlineRef(payload)], { target: link })
+      } else if (settleDropTarget) {
+        const row = draggedRow ?? fallbackSessionFromPayload(payload)
+        const projectId = settleDropTarget.startsWith('project:')
+          ? settleDropTarget.slice('project:'.length) || undefined
+          : undefined
+        void settleSession(row, { advanceIfOpen: true, projectId })
+      } else if (unsettleDrop) {
+        const row = draggedRow ?? fallbackSessionFromPayload(payload)
+        void unsettleSession(row)
       } else if (pin || unpin) {
         // Same store calls as the row's own "Pin" / "Unpin" menu items.
         const session = $sessions.get().find(s => sessionMatchesStoredId(s, payload.id))
@@ -386,6 +524,11 @@ export function startSessionDrag(
           unpinSession(pinId)
         }
       } else if (moveToProject) {
+        // Dragging a settled chat onto a project row unsettles it AND moves it into that project.
+        if (isSettledDrag) {
+          const row = draggedRow ?? fallbackSessionFromPayload(payload)
+          void unsettleSession(row)
+        }
         // Same RPC the row's own "Move to project" menu item calls — the drop
         // is a shortcut onto that existing path, not a parallel one.
         void moveSessionToProject(payload.id, moveToProject, payload.profile).catch(err =>

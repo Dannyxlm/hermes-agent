@@ -873,7 +873,7 @@ function StoredSessionRow({
                 id: row.id,
                 ownerRoute: sessionOwnerRouteFromRow(row),
                 profile: row.profile || 'default',
-                settled: isSettled,
+                ...(isSettled ? { settled: true } : {}),
                 title
               },
               event,

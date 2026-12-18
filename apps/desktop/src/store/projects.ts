@@ -46,6 +46,7 @@ import {
   setSessions,
   workspaceCwdForNewSession
 } from '@/store/session'
+import { isOptimisticallySettled } from '@/store/session-removal'
 import {
   $removedSessionIds,
   $sessionMutationsInFlight,
@@ -54,6 +55,7 @@ import {
   type SessionTombstoneGenerationSnapshot,
   tombstoneRowIds
 } from '@/store/session-removal'
+import { recordProjectSettledCount } from '@/store/settled-counts'
 import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
 import { recordFeatureUse } from './desktop-metrics'
@@ -484,12 +486,24 @@ function applyProjectTreePayload(
   // The tree refreshes on every sessions.changed and window focus, and most of
   // those answers are unchanged. Keep unchanged nodes by reference so the
   // entered project doesn't refetch and rebuild on a no-op (#77591).
-  $projectTree.set(
-    replaceEqualDeep(
-      $projectTree.get(),
-      (res.projects ?? []).map(project => tagProjectSessionConnection(project, owner))
-    )
-  )
+  const projects = (res.projects ?? []).map(project => {
+    const tagged = tagProjectSessionConnection(project, owner)
+    const settledCount = tagged.settledCount ?? tagged.settled_count
+
+    if (tagged.id && typeof settledCount === 'number' && Number.isFinite(settledCount)) {
+      recordProjectSettledCount(
+        {
+          connectionId: tagged.connectionId ?? owner.connectionId,
+          profile: tagged.profile ?? (scopeProfile && scopeProfile !== 'all' ? scopeProfile : $activeGatewayProfile.get() || 'default')
+        },
+        tagged.id,
+        settledCount
+      )
+    }
+
+    return tagged
+  })
+  $projectTree.set(replaceEqualDeep($projectTree.get(), projects))
 
   if (refreshStartedAt !== undefined) {
     recordDeltaRefreshCommit({
@@ -537,11 +551,12 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
       ? projectParams(
           {
             per_project_limit: PROJECT_SESSIONS_PAGE_SIZE,
+            settled: 'exclude',
             ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
           },
           profile
         )
-      : projectParams({ preview_limit: projectTreePreviewLimit() }, profile)
+      : projectParams({ preview_limit: projectTreePreviewLimit(), settled: 'exclude' }, profile)
     let res: ProjectTreePayload
     let fetchStartedAt = nextDeltaFenceTick()
 
@@ -609,7 +624,7 @@ async function refreshProjectTreeAcrossProfiles(): Promise<void> {
     const fetchStartedAt = nextDeltaFenceTick()
     const res = await hermesApi<ProjectTreePayload>({
       ...(owner.connectionId ? { connectionId: owner.connectionId } : {}),
-      path: `/api/profiles/projects/tree?preview_limit=${projectTreePreviewLimit()}`,
+      path: `/api/profiles/projects/tree?preview_limit=${projectTreePreviewLimit()}&settled=exclude`,
       timeoutMs: PROJECT_TREE_REQUEST_TIMEOUT_MS
     })
 
@@ -659,8 +674,12 @@ function dropRemovedProjectSessions(
 
   const tombstones = $removedSessionIds.get()
 
-  return excludeProjectSessions(project, session =>
-    tombstoneRowIds(session).some(id => tombstones.has(id) || sessionRemovalIntersected(removalSnapshot, id))
+  return excludeProjectSessions(
+    project,
+    session =>
+      Boolean(session.settled) ||
+      isOptimisticallySettled(session) ||
+      tombstoneRowIds(session).some(id => tombstones.has(id) || sessionRemovalIntersected(removalSnapshot, id))
   )
 }
 
@@ -697,12 +716,13 @@ export async function fetchProjectSessions(
           {
             limit: limit ?? PROJECT_SESSIONS_PAGE_SIZE,
             project_id: projectId,
+            settled: 'exclude',
             ...(cursor ? { cursor } : {}),
             ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
           },
           context.profile
         )
-      : projectParams({ project_id: projectId }, context.profile)
+      : projectParams({ project_id: projectId, settled: 'exclude' }, context.profile)
 
     const res = await gatewayRequestOn<{ project: SidebarProjectTree | null }>(
       context.gateway,
@@ -712,6 +732,18 @@ export async function fetchProjectSessions(
 
     if ((generation !== null && generation !== projectSessionsRefreshGeneration) || !stillOnProjectsContext(context)) {
       return null
+    }
+
+    if (res.project?.id) {
+      const settledCount = res.project.settledCount ?? res.project.settled_count
+
+      if (typeof settledCount === 'number' && Number.isFinite(settledCount)) {
+        recordProjectSettledCount(
+          { connectionId: context.connectionId, profile: context.profile },
+          res.project.id,
+          settledCount
+        )
+      }
     }
 
     return dropRemovedProjectSessions(

@@ -170,13 +170,13 @@ describe('store/projects S4 capability gate and workspace paging', () => {
     await refreshProjectTree()
     expect(calls[0]).toEqual({
       method: 'projects.tree',
-      params: { per_project_limit: 25, pinned_ids: ['pin-old'], profile: 'default' }
+      params: { per_project_limit: 25, pinned_ids: ['pin-old'], profile: 'default', settled: 'exclude' }
     })
 
     await fetchProjectSessions('p_big')
     expect(calls[1]).toEqual({
       method: 'projects.project_sessions',
-      params: { limit: 25, pinned_ids: ['pin-old'], profile: 'default', project_id: 'p_big' }
+      params: { limit: 25, pinned_ids: ['pin-old'], profile: 'default', project_id: 'p_big', settled: 'exclude' }
     })
   })
 
@@ -196,10 +196,16 @@ describe('store/projects S4 capability gate and workspace paging', () => {
     gatewayMock.ensureActiveGatewayOpen.mockResolvedValue(legacyGateway)
 
     await refreshProjectTree()
-    expect(calls[0]).toEqual({ method: 'projects.tree', params: { preview_limit: 3, profile: 'default' } })
+    expect(calls[0]).toEqual({
+      method: 'projects.tree',
+      params: { preview_limit: 3, profile: 'default', settled: 'exclude' }
+    })
 
     await fetchProjectSessions('p_big')
-    expect(calls[1]).toEqual({ method: 'projects.project_sessions', params: { profile: 'default', project_id: 'p_big' } })
+    expect(calls[1]).toEqual({
+      method: 'projects.project_sessions',
+      params: { profile: 'default', project_id: 'p_big', settled: 'exclude' }
+    })
   })
 
   it('omits pinned_ids on workspace requests when $connection is null or disagrees with active socket', async () => {

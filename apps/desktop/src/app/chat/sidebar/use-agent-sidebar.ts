@@ -14,6 +14,7 @@ import {
   $sessionsLimit,
   $sidebarOrdering,
   $sidebarShowArchived,
+  $sidebarShowSettled,
   $sidebarStatusFilter
 } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
@@ -43,11 +44,12 @@ import {
 import { $sessionDotStateById } from '@/store/session-dot-state'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { $unconfirmedPinWrites } from '@/store/session-pin-sync'
-import { $removedSessionIds } from '@/store/session-removal'
+import { $removedSessionIds, isOptimisticallySettled } from '@/store/session-removal'
 import { $sessionTiles, sessionOwnerOpenable } from '@/store/session-states'
 import { $sessionWindows } from '@/store/session-windows'
 import { $archivedSessions, $archivedSessionsLoading, loadArchivedSessions } from '@/store/sidebar-archive'
 import { $sidebarEffectiveHideMessaging, $sidebarMessagingEligible } from '@/store/sidebar-messaging'
+import { $settledSessions, $settledSliceState, loadSettledSessions } from '@/store/sidebar-settled'
 
 import { fullWindowConnections, messagingPageOwners } from './portal/agent-paging'
 import { isDelegatedSubagent } from './portal/portal-branch-groups'
@@ -102,12 +104,15 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
   const ordering = useStore($sidebarOrdering)
   const statusFilter = useStore($sidebarStatusFilter)
   const showArchived = useStore($sidebarShowArchived)
+  const showSettled = useStore($sidebarShowSettled)
   const messagingEligible = useStore($sidebarMessagingEligible)
   const hideMessaging = useStore($sidebarEffectiveHideMessaging)
   const archivedSessions = useStore($archivedSessions)
+  const settledSessions = useStore($settledSessions)
+  const settledSlice = useStore($settledSliceState)
   const dotStates = useStore($sessionDotStateById)
-  const statusOrArchivedFiltering = hasPortalSessionFilter(statusFilter, showArchived)
-  const filtering = hasPortalSessionFilter(statusFilter, showArchived, hideMessaging)
+  const statusOrArchivedFiltering = hasPortalSessionFilter(statusFilter, showArchived, false, showSettled)
+  const filtering = hasPortalSessionFilter(statusFilter, showArchived, hideMessaging, showSettled)
   // Unsent new chats are never in `$sessions`; they ride one provisional row each
   // until a send turns the same identity into a listed chat (HADESK-587).
   const provisionalChats = useProvisionalChats()
@@ -117,6 +122,12 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
       void loadArchivedSessions()
     }
   }, [showArchived])
+
+  useEffect(() => {
+    if (showSettled) {
+      void loadSettledSessions({ reset: true })
+    }
+  }, [showSettled])
   const pageableMessaging = useMemo(
     () =>
       allMessagingSessionSourceIds().filter(platform => {
@@ -218,7 +229,10 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
     pinWrites.rows
   ])
 
-  const all = useMemo(() => allCandidates.filter(row => !row.archived), [allCandidates])
+  const all = useMemo(
+    () => allCandidates.filter(row => !row.archived && !row.settled && !isOptimisticallySettled(row)),
+    [allCandidates]
+  )
 
   const archivedCandidates = useMemo(
     () =>
@@ -226,6 +240,17 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
         .filter(row => !row.hidden && row.archived && !removed.has(row.id) && !removed.has(sessionRowKey(row)))
         .sort((a, b) => (b.last_active ?? b.started_at) - (a.last_active ?? a.started_at)),
     [archivedSessions, removed]
+  )
+
+  const settledCandidates = useMemo(
+    () =>
+      settledSessions
+        .filter(
+          row =>
+            !row.hidden && !row.archived && row.settled === true && !removed.has(row.id) && !removed.has(sessionRowKey(row))
+        )
+        .sort((a, b) => (b.settled_at ?? b.last_active ?? b.started_at) - (a.settled_at ?? a.last_active ?? a.started_at)),
+    [settledSessions, removed]
   )
 
   const trimmedQuery = query.trim()
@@ -240,7 +265,7 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
   )
 
   const search = useSimplifiedSessionSearch(trimmedQuery)
-  const restingPool = showArchived ? archivedCandidates : all
+  const restingPool = showArchived ? archivedCandidates : showSettled ? settledCandidates : all
   const searchRows = useMemo(
     () =>
       isSearching
@@ -248,7 +273,7 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
             ...new Map(
               [
                 ...search.rows,
-                ...(showArchived ? archivedCandidates : allCandidates)
+                ...(showArchived ? archivedCandidates : showSettled ? settledCandidates : allCandidates)
                   .filter(matches)
                   .map(row => withReportedActivity(row, search.reportedActivity))
               ].map(row => [sessionOwnerKey(row, row.id, ambientOwner), row])
@@ -264,7 +289,9 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
       restingPool,
       search.reportedActivity,
       search.rows,
-      showArchived
+      settledCandidates,
+      showArchived,
+      showSettled
     ]
   )
 
@@ -279,7 +306,9 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
         !isDelegatedSubagent(row) &&
         (showArchived
           ? Boolean(row.archived)
-          : isSearching || (!row.archived && normalizeSessionSource(row.source) !== 'cron')) &&
+          : showSettled
+            ? Boolean(row.settled) && !row.archived
+            : isSearching || (!row.archived && !row.settled && normalizeSessionSource(row.source) !== 'cron')) &&
         !removed.has(row.id) &&
         !removed.has(sessionRowKey(row))
     )
@@ -291,7 +320,7 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
     // messaging chats still keeps local unsent drafts visible. In a search they
     // compete by their own title like any other row.
     const provisional =
-      showArchived || statusOrArchivedFiltering
+      showArchived || showSettled || statusOrArchivedFiltering
         ? []
         : isSearching
           ? provisionalChats.filter(row => matches(row))
@@ -307,6 +336,7 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
     removed,
     searchRows,
     showArchived,
+    showSettled,
     statusFilter,
     statusOrArchivedFiltering
   ])
@@ -518,7 +548,7 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
     expanded,
     setExpanded,
     revealSession,
-    loading: loading || (showArchived && archivedLoading),
+    loading: loading || (showArchived && archivedLoading) || (showSettled && settledSlice.loading),
     error,
     loadingMore,
     loadMore,
@@ -526,6 +556,8 @@ export function useAgentSidebar(props: ComponentProps<typeof ChatSidebar>) {
     ordering,
     statusFilter,
     showArchived,
+    showSettled,
+    settledSlice,
     hideMessaging,
     messagingEligible,
     dotStates,

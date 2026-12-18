@@ -67,7 +67,9 @@ import {
   syncPortalAgentProjects
 } from '@/store/portal-projects-sync'
 import { $sessions } from '@/store/session'
+import { clearOptimisticSettled, markOptimisticSettled } from '@/store/session-removal'
 import { dropTilesForProfile, migrateTilesForProfile } from '@/store/session-states'
+import { $projectSettledCounts, _resetSidebarSettledForTests, projectSettledKey } from '@/store/sidebar-settled'
 import { makeSessionInfo } from '@/test/session-info'
 const owner = { connectionId: null, profile: 'default' }
 
@@ -380,7 +382,7 @@ describe('portal-projects store', () => {
       'ham',
       'default',
       'projects.tree',
-      { preview_limit: 3, profile: 'default' },
+      { preview_limit: 3, profile: 'default', settled: 'exclude' },
       15_000
     )
 
@@ -458,7 +460,7 @@ describe('portal-projects store', () => {
       'ham',
       'ops',
       'projects.project_sessions',
-      { profile: 'ops', project_id: 'p_mercury' },
+      { profile: 'ops', project_id: 'p_mercury', settled: 'exclude' },
       15_000
     )
 
@@ -934,5 +936,69 @@ describe('portal-projects store', () => {
     const afterGap = $portalProjectSessions.get()[portalProjectCacheKey(owner, 'proj-paged')]
     expect(afterGap?.nextCursor).toBe('cur-fresh-gap')
     expect((afterGap?.sessions ?? []).map(row => row.id)).toEqual(['s-burst-new', 's-tail-tip-v3'])
+  })
+
+  it('excludes settled and optimistically-settled rows from active portal project views and records settledCount', async () => {
+    _resetSidebarSettledForTests()
+    const remote = { connectionId: 'ham', profile: 'default' }
+    mergeBackendPortalProjects(remote, [{ created_at: 100, id: 'p_done', name: 'Done Proj', primary_path: '/srv/done' }])
+
+    requestGatewayForAgent.mockImplementation(async (_conn: unknown, _prof: unknown, method: string) => {
+      if (method === 'projects.list') {
+        return { projects: [{ created_at: 100, id: 'p_done', name: 'Done Proj', primary_path: '/srv/done' }] }
+      }
+
+      if (method === 'projects.tree') {
+        return {
+          projects: [
+            {
+              id: 'p_done',
+              isAuto: false,
+              isNoProject: false,
+              label: 'Done Proj',
+              path: '/srv/done',
+              repos: [],
+              sessionCount: 1,
+              sessionIds: ['s-active', 's-settled', 's-opt'],
+              settledCount: 4
+            }
+          ]
+        }
+      }
+
+      return {}
+    })
+
+    await syncPortalAgentProjects(remote)
+
+    expect($projectSettledCounts.get()[projectSettledKey('ham', 'default', 'p_done')]).toBe(4)
+
+    const active = makeSessionInfo({ id: 's-active', project_id: 'p_done', settled: false })
+    const settled = makeSessionInfo({ id: 's-settled', project_id: 'p_done', settled: true, settled_at: 2000 })
+    const optimistic = makeSessionInfo({ id: 's-opt', project_id: 'p_done', settled: false })
+    markOptimisticSettled(['s-opt'])
+
+    try {
+      const entry = agentPortalProjectsFor($portalAgentProjects.get(), remote)
+      const view = mergePortalProjectView({
+        agentProjects: entry,
+        allAgentSessionsById: new Map([
+          [active.id, active],
+          [settled.id, settled],
+          [optimistic.id, optimistic]
+        ]),
+        archivedIds: new Set(),
+        backendEntry: $portalProjectSessions.get()[portalProjectCacheKey(remote, 'p_done')],
+        isPinned: () => false,
+        loadedProjectSessions: [active, settled, optimistic],
+        project: entry.projects[0],
+        removedIds: new Set(),
+        searching: false
+      })
+
+      expect(view.sessions.map(r => r.id)).toEqual(['s-active'])
+    } finally {
+      clearOptimisticSettled(['s-opt'])
+    }
   })
 })

@@ -9,6 +9,7 @@ import { requestFreshSession } from '@/store/profile'
 import { moveSessionToProject, projectIdForCwd } from '@/store/projects'
 import { $selectedStoredSessionId, $sessions } from '@/store/session'
 import { $sessionTiles, nextSessionTileForWorkspace, openSessionTile } from '@/store/session-states'
+import { $settledSessions, settleSession, unsettleSession } from '@/store/sidebar-settled'
 
 import { requestComposerInsertRefs } from './composer/focus'
 import { startSessionDrag } from './session-drag'
@@ -20,6 +21,17 @@ import { NO_PROJECT_ID } from './sidebar/projects/workspace-groups'
  * intact, so a background tab's rect is identical to the foreground tab's —
  * the drop has to land on the tab the user can actually see.
  */
+
+vi.mock('@/store/sidebar-settled', async () => {
+  const { atom } = await import('nanostores')
+
+  return {
+    $projectSettledSlices: atom({}),
+    $settledSessions: atom([]),
+    settleSession: vi.fn().mockResolvedValue({ ok: true }),
+    unsettleSession: vi.fn().mockResolvedValue(true)
+  }
+})
 
 vi.mock('@/store/session-states', async () => {
   const { atom } = await import('nanostores')
@@ -107,6 +119,7 @@ afterEach(() => {
   $selectedStoredSessionId.set(null)
   $sessionTiles.set([])
   $sessions.set([])
+  $settledSessions.set([])
   $pinnedSessionIds.set([])
 })
 
@@ -345,5 +358,103 @@ describe('session drop targeting from Pinned back onto a session list', () => {
     dragTo(outside, 100, 300)
 
     expect($pinnedSessionIds.get()).toEqual(['root-1'])
+  })
+})
+
+describe('drag-to-settle and drag-to-unsettle (U8)', () => {
+  beforeEach(() => {
+    mountStackedTabs()
+    $layoutTree.set(group(['sessions'], { id: 'g1' }))
+  })
+
+  function mountSettleTarget(target: string, box = { left: 0, top: 400, right: 200, bottom: 440 }) {
+    const el = document.createElement('button')
+    el.dataset.sessionSettleDrop = target
+    document.body.appendChild(el)
+    stubRect(el, box)
+
+    return el
+  }
+
+  function mountUnsettleTarget(box = { left: 0, top: 100, right: 200, bottom: 380 }) {
+    const el = document.createElement('div')
+    el.dataset.sessionUnsettleDrop = 'active'
+    document.body.appendChild(el)
+    stubRect(el, box)
+
+    return el
+  }
+
+  it('settles an active chat dropped onto the global Settled shelf header and clears hover state', async () => {
+    const activeRow = { id: 'dragged', profile: 'default', settled: false, title: 'Dragged chat' } as never
+    $sessions.set([activeRow])
+    const target = mountSettleTarget('global')
+    const row = document.getElementById('row')!
+
+    startSessionDrag({ id: 'dragged', profile: 'default', title: 'Dragged chat' }, {
+      button: 0,
+      clientX: 0,
+      clientY: 0,
+      currentTarget: row,
+      pointerId: 1
+    } as unknown as ReactPointerEvent<HTMLElement>)
+
+    window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 100, clientY: 420 }))
+    await new Promise(resolve => requestAnimationFrame(resolve))
+    expect(target.getAttribute('data-session-drop-hover')).toBe('true')
+
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 100, clientY: 420 }))
+    expect(target.hasAttribute('data-session-drop-hover')).toBe(false)
+    expect(settleSession).toHaveBeenCalledWith(activeRow, { advanceIfOpen: true, projectId: undefined })
+  })
+
+  it('passes projectId when dropping an active chat onto a per-project Settled disclosure', () => {
+    const activeRow = { id: 'dragged', profile: 'default', settled: false, title: 'Dragged chat' } as never
+    $sessions.set([activeRow])
+    mountSettleTarget('project:proj-alpha')
+
+    dragTo(document.getElementById('row')!, 100, 420)
+
+    expect(settleSession).toHaveBeenCalledWith(activeRow, { advanceIfOpen: true, projectId: 'proj-alpha' })
+  })
+
+  it('unsettles a settled chat dragged back onto the active chats section', () => {
+    const settledRow = { id: 'dragged', profile: 'default', settled: true, title: 'Settled chat' } as never
+    $settledSessions.set([settledRow])
+    mountUnsettleTarget()
+    const row = document.getElementById('row')!
+
+    startSessionDrag({ id: 'dragged', profile: 'default', settled: true, title: 'Settled chat' }, {
+      button: 0,
+      clientX: 0,
+      clientY: 0,
+      currentTarget: row,
+      pointerId: 1
+    } as unknown as ReactPointerEvent<HTMLElement>)
+    window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 100, clientY: 200 }))
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 100, clientY: 200 }))
+
+    expect(unsettleSession).toHaveBeenCalledWith(settledRow)
+    expect(settleSession).not.toHaveBeenCalled()
+  })
+
+  it('unsettles AND moves a settled chat dropped onto a sidebar project row', () => {
+    const settledRow = { id: 'dragged', profile: 'default', settled: true, title: 'Settled chat' } as never
+    $settledSessions.set([settledRow])
+    mountProjectRow('proj-dest', { left: 0, top: 0, right: 200, bottom: 40 })
+    const row = document.getElementById('row')!
+
+    startSessionDrag({ id: 'dragged', profile: 'default', settled: true, title: 'Settled chat' }, {
+      button: 0,
+      clientX: 0,
+      clientY: 0,
+      currentTarget: row,
+      pointerId: 1
+    } as unknown as ReactPointerEvent<HTMLElement>)
+    window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 100, clientY: 20 }))
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 100, clientY: 20 }))
+
+    expect(unsettleSession).toHaveBeenCalledWith(settledRow)
+    expect(moveSessionToProject).toHaveBeenCalledWith('dragged', 'proj-dest', 'default')
   })
 })

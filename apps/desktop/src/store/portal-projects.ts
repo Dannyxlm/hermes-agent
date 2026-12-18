@@ -19,6 +19,7 @@ import {
 import {
   $removedSessionIds,
   captureSessionTombstoneGenerations,
+  isOptimisticallySettled,
   sessionRemovalIntersected,
   type SessionTombstoneGenerationSnapshot,
   tombstoneRowIds
@@ -1352,16 +1353,32 @@ export function mergePortalProjectView(params: {
 
   const excludedByState = (
     id: string,
-    row?: Pick<SessionInfo, 'archived' | 'connection_id' | 'cwd' | 'id' | 'profile' | 'project_id'>
+    row?: Pick<SessionInfo, 'archived' | 'connection_id' | 'cwd' | 'id' | 'profile' | 'project_id' | 'settled'>
   ) => {
-    if (!id || removedIds.has(id) || archivedIds.has(id) || row?.archived || isPinned(id, row)) {
+    if (
+      !id ||
+      removedIds.has(id) ||
+      archivedIds.has(id) ||
+      row?.archived ||
+      row?.settled ||
+      isOptimisticallySettled(row ?? { id }) ||
+      isPinned(id, row)
+    ) {
       return true
     }
 
     const optimistic = optimisticFor(id)
     const live = findLiveSessionByIdentity(allAgentSessionsById, id)
 
-    if (live && (removedIds.has(live.id) || archivedIds.has(live.id) || live.archived || isPinned(live.id, live))) {
+    if (
+      live &&
+      (removedIds.has(live.id) ||
+        archivedIds.has(live.id) ||
+        live.archived ||
+        live.settled ||
+        isOptimisticallySettled(live) ||
+        isPinned(live.id, live))
+    ) {
       return true
     }
 

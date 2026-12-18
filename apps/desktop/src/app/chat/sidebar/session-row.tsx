@@ -543,7 +543,7 @@ function SidebarSessionRowImpl({
               id: session.id,
               ownerRoute: sessionOwnerRouteFromRow(session),
               profile: session.profile || 'default',
-              settled: isSettled,
+              ...(isSettled ? { settled: true } : {}),
               title
             },
             event

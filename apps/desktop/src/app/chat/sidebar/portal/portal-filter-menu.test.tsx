@@ -7,9 +7,11 @@ import { en } from '@/i18n/en'
 import {
   $sidebarOrdering,
   $sidebarShowArchived,
+  $sidebarShowSettled,
   $sidebarStatusFilter,
   setSidebarOrdering,
-  setSidebarShowArchived
+  setSidebarShowArchived,
+  setSidebarShowSettled
 } from '@/store/layout'
 import { $sessions } from '@/store/session'
 import type { SessionDotState } from '@/store/session-dot-state'
@@ -167,5 +169,29 @@ describe('PortalFilterMenu & PortalActiveFilterBar (HADESK-247)', () => {
     expect(screen.queryByRole('status')).toBeNull()
     resetPortalSidebarFilters()
     expect($sidebarOrdering.get()).toBe('manual')
+  })
+
+  it('toggles Show settled mutually exclusively with Archived and resets cleanly', async () => {
+    setSidebarShowSettled(false)
+    setSidebarShowArchived(true)
+    const { container } = render(
+      <RootTooltipProvider>
+        <PortalFilterMenu />
+        <PortalActiveFilterBar />
+      </RootTooltipProvider>
+    )
+
+    openMenu()
+    fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: en.settled.showSettled }))
+    const doc = container.ownerDocument
+    fireEvent.keyDown(doc.activeElement ?? doc.body, { key: 'Escape' })
+
+    expect($sidebarShowSettled.get()).toBe(true)
+    expect($sidebarShowArchived.get()).toBe(false)
+    expect(screen.getByRole('status').textContent).toContain(en.settled.settled)
+
+    fireEvent.click(screen.getByRole('button', { name: en.sidebar.filter.resetToDefaults }))
+    expect($sidebarShowSettled.get()).toBe(false)
+    expect(screen.queryByRole('status')).toBeNull()
   })
 })
