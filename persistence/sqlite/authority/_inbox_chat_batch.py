@@ -16,10 +16,9 @@ from persistence.sqlite._state.errors import (
 from persistence.sqlite.conversation._store.compression import _compression_family_on
 from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
 from persistence.sqlite.conversation._store.sql_common import _placeholders
-from process_identity import holder_process_is_dead
 
 from ._runtime_guards import require_idle
-from ._settle import _idle_check_ids, _is_canonical_bot_chat_rows
+from ._settle import _has_live_turn_lease, _idle_check_ids, _is_canonical_bot_chat_rows
 
 _BUSY_GUARD_ERRORS = (
     *MUTATION_GUARD_REFUSALS,
@@ -90,7 +89,7 @@ def _lineage_max_activity(rows: list[dict[str, Any]], reply_ts: float | None) ->
     return best
 
 
-def _session_is_running_on_conn(holder, conn, sid: str, now: float) -> bool:
+def _session_is_running_on_conn(holder, conn, sid: str) -> bool:
     family = _compression_family_on(holder, conn, sid) or [sid]
     check_ids = _idle_check_ids(conn, sid, family)
     marks = _placeholders(check_ids)
@@ -108,14 +107,7 @@ def _session_is_running_on_conn(holder, conn, sid: str, now: float) -> bool:
     ).fetchone()
     if has_worker is not None:
         return True
-    leases = conn.execute(
-        f"SELECT holder, expires_at FROM session_turn_leases WHERE conversation_id IN ({marks})",
-        check_ids,
-    ).fetchall()
-    return any(
-        float(lease["expires_at"]) > now and not holder_process_is_dead(str(lease["holder"]))
-        for lease in leases
-    )
+    return _has_live_turn_lease(holder, conn, check_ids)
 
 
 def inbox_running_chat_ids(holder, session_ids: Iterable[str]) -> set[str]:
@@ -125,8 +117,7 @@ def inbox_running_chat_ids(holder, session_ids: Iterable[str]) -> set[str]:
         return set()
 
     def _read(conn) -> set[str]:
-        now = time.time()
-        return {sid for sid in ids if _session_is_running_on_conn(holder, conn, sid, now)}
+        return {sid for sid in ids if _session_is_running_on_conn(holder, conn, sid)}
 
     return holder._read_retrying_ioerr(_read)
 
@@ -167,7 +158,7 @@ def _settle_single_chat_on_conn(
     now: float,
     *,
     live_busy_check: Callable[[list[str]], bool] | None,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str]]:
     family, rows = _load_family_rows(holder, conn, sid)
     if not rows:
         raise AuthorityRefusal("not_found")
@@ -176,7 +167,7 @@ def _settle_single_chat_on_conn(
     if any(bool(r.get("archived")) for r in rows):
         raise AuthorityRefusal("invalid_params", field="session_id", detail="cannot settle an archived session")
     if any(bool(r.get("settled")) for r in rows):
-        return [], [], []
+        return [], [], [], []
     check_ids = _idle_check_ids(conn, sid, family)
     if live_busy_check is not None and live_busy_check(check_ids):
         raise AuthorityRefusal(
@@ -190,6 +181,7 @@ def _settle_single_chat_on_conn(
         raise AuthorityRefusal("session_busy") from exc
     reply_ts = _latest_reply_ts(conn, family)
     was_unread = _chat_is_unread(_effective_read_watermark(rows), reply_ts)
+    was_pinned = any(bool(r.get("pinned")) for r in rows)
     stamp = max(now, _lineage_max_activity(rows, reply_ts))
     marks = _placeholders(family)
     conn.execute(
@@ -198,7 +190,7 @@ def _settle_single_chat_on_conn(
         f" WHERE id IN ({marks})",
         (now, stamp, *family),
     )
-    return [sid], [], ([sid] if was_unread else [])
+    return [sid], [], ([sid] if was_unread else []), ([sid] if was_pinned else [])
 
 
 def _try_settle_batch_chat_on_conn(
@@ -250,16 +242,16 @@ def inbox_settle_chats(
     skip_pinned: bool = False,
     single: bool = False,
     live_busy_check: Callable[[list[str]], bool] | None = None,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str]]:
     """Atomically settle authorized user chats for Unified Inbox.
 
-    Returns ``(settled_ids, skipped_ids, previous_unread_ids)``.
+    Returns ``(settled_ids, skipped_ids, previous_unread_ids, previous_pinned_ids)``.
     """
     deduped = list(dict.fromkeys(sid for sid in session_ids if sid))
     if not deduped:
-        return [], [], []
+        return [], [], [], []
 
-    def _do(conn) -> tuple[list[str], list[str], list[str]]:
+    def _do(conn) -> tuple[list[str], list[str], list[str], list[str]]:
         now = time.time()
         if single:
             return _settle_single_chat_on_conn(holder, conn, deduped[0], now, live_busy_check=live_busy_check)
@@ -282,7 +274,7 @@ def inbox_settle_chats(
                     prev_unread_ids.append(settled)
             elif skipped is not None:
                 skipped_ids.append(skipped)
-        return settled_ids, skipped_ids, prev_unread_ids
+        return settled_ids, skipped_ids, prev_unread_ids, []
 
     return holder._execute_write(_do)
 
@@ -292,12 +284,14 @@ def inbox_unsettle_chats(
     session_ids: list[str],
     *,
     restore_unread_ids: set[str] | None = None,
+    restore_pinned_ids: set[str] | None = None,
 ) -> list[str]:
-    """Atomically restore ``settled=0`` (and optional unread watermarks) on authorized chats."""
+    """Atomically restore ``settled=0`` (and optional unread watermarks / pins) on authorized chats."""
     deduped = list(dict.fromkeys(sid for sid in session_ids if sid))
     if not deduped:
         return []
-    restore_set = set(restore_unread_ids or ())
+    restore_unread_set = set(restore_unread_ids or ())
+    restore_pinned_set = set(restore_pinned_ids or ())
 
     def _do(conn) -> list[str]:
         now = time.time()
@@ -311,17 +305,24 @@ def inbox_unsettle_chats(
         unsettled: list[str] = []
         for sid, family, was_settled in validated:
             marks = _placeholders(family)
-            restore_unread = sid in restore_set
+            restore_unread = sid in restore_unread_set
+            restore_pinned = sid in restore_pinned_set
             if was_settled:
+                pin_clause = ", pinned = 1" if restore_pinned else ""
                 conn.execute(
-                    "UPDATE sessions SET settled = 0, settled_at = NULL, unsettled_at = ?, "
-                    "settle_after_run = NULL, runtime_revision = runtime_revision + 1 "
+                    f"UPDATE sessions SET settled = 0, settled_at = NULL, unsettled_at = ?, "
+                    f"settle_after_run = NULL{pin_clause}, runtime_revision = runtime_revision + 1 "
                     f"WHERE id IN ({marks})",
                     (now, *family),
                 )
+            elif restore_pinned:
+                conn.execute(
+                    f"UPDATE sessions SET pinned = 1, runtime_revision = runtime_revision + 1 WHERE id IN ({marks})",
+                    family,
+                )
             if restore_unread:
                 conn.execute(f"UPDATE sessions SET last_read_at = 0.0 WHERE id IN ({marks})", family)
-            if was_settled or restore_unread:
+            if was_settled or restore_unread or restore_pinned:
                 unsettled.append(sid)
         return unsettled
 

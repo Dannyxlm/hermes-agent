@@ -349,3 +349,97 @@ def test_serve_sweep_runs_when_only_auto_settle_enabled(tmp_path, monkeypatch):
         row = session_row(store, "stale-chat")
         assert row["settled"] == 1
         assert row["archived"] == 0
+
+
+def test_gateway_open_ask_probe_real_module_and_throttle_on_optional_error(tmp_path, monkeypatch):
+    """P1-1: gateway_open_ask_probe imports gateway.session_server_requests cleanly, detects live asks
+    (both controls and event_stream requests), and optional-pass errors do not break the 24h throttle."""
+    from types import SimpleNamespace
+    from gateway import session_server_requests
+    from gateway.session_events import SessionEvents
+
+    now = time.time()
+    home = tmp_path / "gw-probe"
+    home.mkdir(parents=True)
+
+    ask_stream = SessionEvents()
+    idle_stream = SessionEvents()
+    pending_req = session_server_requests._Pending(
+        "ask-req-live", events=ask_stream, method="clarify", params={}, replay=True,
+    )
+    with session_server_requests._lock:
+        session_server_requests._open["req-clarify-probe-test"] = pending_req
+
+    live_sessions = {
+        "ask-free-live": SimpleNamespace(controls=SimpleNamespace(waiting_kinds=lambda: ()), event_stream=idle_stream),
+        "ask-ctrl-live": SimpleNamespace(controls=SimpleNamespace(waiting_kinds=lambda: ("approval",)), event_stream=idle_stream),
+        "ask-req-live": SimpleNamespace(controls=SimpleNamespace(waiting_kinds=lambda: ()), event_stream=ask_stream),
+    }
+    authority = SimpleNamespace(sessions=live_sessions)
+    runner = SimpleNamespace(session_authorities=SimpleNamespace(for_home=lambda _dir: authority))
+    probe = session_retention.gateway_open_ask_probe(runner, home)
+    assert probe is not None
+
+    try:
+        with open_persistence(profile_scope(home=home)) as store:
+            _seed_aged(store, "ask-free-live", age_days=14, now=now)
+            _seed_aged(store, "ask-ctrl-live", age_days=14, now=now)
+            _seed_aged(store, "ask-req-live", age_days=14, now=now)
+
+            res = session_retention.run_auto_archive(
+                store, idle_days=None, min_interval_hours=0, auto_settle_after_days=7, has_open_ask=probe,
+            )
+            assert "error" not in res
+            assert res["settled"] == 1
+            assert session_row(store, "ask-free-live")["settled"] == 1
+            assert session_row(store, "ask-ctrl-live")["settled"] == 0
+            assert session_row(store, "ask-req-live")["settled"] == 0
+
+            # If an optional settle pass raises, last_auto_archive is still stamped so the 24h throttle holds.
+            store.state_meta.set("last_auto_archive", "")
+            monkeypatch.setattr(
+                store.maintenance, "auto_settle_inactive_sessions", lambda **_k: (_ for _ in ()).throw(RuntimeError("opt boom"))
+            )
+            err_res = session_retention.run_auto_archive(
+                store, idle_days=None, min_interval_hours=24, auto_settle_after_days=7,
+            )
+            assert err_res["error"] == "opt boom"
+            assert store.state_meta.get("last_auto_archive")
+            throttled = session_retention.run_auto_archive(
+                store, idle_days=None, min_interval_hours=24, auto_settle_after_days=7,
+            )
+            assert throttled["skipped"] is True
+    finally:
+        session_server_requests.withdraw(ask_stream, "ask-req-live", "clarify")
+
+
+def test_auto_archive_settled_skips_cron_inbox_and_internal_sources(tmp_path):
+    """P1-2: Done cron_inbox / internal sessions must never be archived by settled aging (avoiding resurrection)."""
+    now = time.time()
+    with _open_store(tmp_path) as store:
+        _seed_aged(store, "user-settled", age_days=50, now=now, settled=1, settled_at=now - 40 * DAY)
+        _seed_aged(
+            store, "cron-inbox-done", age_days=50, source="cron", now=now,
+            settled=1, settled_at=now - 40 * DAY,
+            model_config=json.dumps({"cron_inbox": {"job_id": "j1", "delivered_at": now - 50 * DAY}}),
+        )
+        _seed_aged(
+            store, "continued-cron-inbox", age_days=50, source="desktop", now=now,
+            settled=1, settled_at=now - 40 * DAY,
+            model_config=json.dumps({"cron_inbox": {"job_id": "j2", "delivered_at": now - 50 * DAY}}),
+        )
+        _seed_aged(
+            store, "delegate-settled", age_days=50, source="desktop", now=now,
+            settled=1, settled_at=now - 40 * DAY,
+            model_config=json.dumps({"_delegate_from": "parent"}),
+        )
+
+        res = session_retention.run_auto_archive(
+            store, idle_days=None, min_interval_hours=0, auto_archive_settled_after_days=30,
+        )
+        assert res == {"skipped": False, "archived": 1, "archived_settled": 1}
+        assert session_row(store, "user-settled")["archived"] == 1
+        assert session_row(store, "user-settled")["settled"] == 0
+        for protected in ("cron-inbox-done", "continued-cron-inbox", "delegate-settled"):
+            row = session_row(store, protected)
+            assert row["archived"] == 0 and row["settled"] == 1, protected

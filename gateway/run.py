@@ -4204,7 +4204,7 @@ def _start_gateway_housekeeping(
             runner,
             # Default-bound now, i.e. OUTSIDE any profile scope: this is the launch home's override.
             lambda _launch=_launch_sessions_dir(getattr(runner, "config", None)), _runner=runner:
-                _housekeeping_state_db_maintenance(_launch, runner=_runner))),
+                _housekeeping_state_db_maintenance(_launch, _runner))),
         # Due-gated inside: the first tick after startup runs an overdue check, not tick 60.
         # Per served profile: plugins dir, last-run marker and plugins.auto_apply are all the
         # profile's own (get_hermes_home()/load_config_readonly() bind to the scope).

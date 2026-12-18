@@ -30872,6 +30872,21 @@
             "title": "Previous Unread Ids",
             "type": "array"
           },
+          "previous_pinned_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Previous Pinned Ids"
+          },
           "skipped_ids": {
             "anyOf": [
               {
@@ -30990,6 +31005,21 @@
             ],
             "default": null,
             "title": "Restore Unread Ids"
+          },
+          "restore_pinned_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Restore Pinned Ids"
           },
           "scope": {
             "default": "scheduled",

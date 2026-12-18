@@ -20,47 +20,63 @@ export function isOutOfSyncRpcParams(error: Error | string): boolean {
   return /out of sync \(different versions\)/i.test(error.toString())
 }
 
-const NON_PARAM_GATEWAY_REASONS = new Set([
-  'bot_chat_protected',
-  'not_found',
-  'pending_human_input',
-  'permission_denied',
-  'profile_mismatch',
-  'runtime_draining',
-  'runtime_retired',
-  'session_busy',
-  'storage_unavailable'
-])
+interface RpcParamErrorData {
+  field?: unknown
+  fields?: unknown
+  reason?: unknown
+}
 
-/** True when a gateway RPC rejected an added parameter (such as `scope` on `inbox.list`)
- *  because the backend predates that schema extension: legacy `tui_gateway` returns `4000`
- *  (`extra_forbidden`) and canonical `AuthorityConnection` returns `4001` (`invalid_params`).
- *  Never matches domain refusals like `permission_denied`, `session_busy`, or `not_found`. */
-export function isUnsupportedRpcParamError(error: unknown): boolean {
-  const obj = error && typeof error === 'object' ? (error as { code?: unknown; data?: { reason?: unknown } }) : null
-  const code = obj?.code
-  const reason = typeof obj?.data?.reason === 'string' ? obj.data.reason : ''
-  const message = error instanceof Error ? error.message : String(error ?? '')
-
-  if (reason && NON_PARAM_GATEWAY_REASONS.has(reason)) {
-    return false
-  }
-
-  if (code === 4000) {
+function fieldMatchesParam(data: RpcParamErrorData | undefined, paramName?: string): boolean {
+  if (!paramName) {
     return true
   }
 
-  if (code === 4001) {
-    if (reason === 'invalid_params' || /invalid_params|extra_forbidden|extra inputs|unexpected.*field/i.test(message)) {
-      return true
-    }
-
-    return !/permission_denied|not_found|session_busy|runtime_retired|runtime_draining|storage_unavailable|profile_mismatch/i.test(
-      message
-    )
+  if (typeof data?.field === 'string' && data.field.length > 0) {
+    return data.field === paramName
   }
 
-  return /invalid_params|extra_forbidden/i.test(message)
+  if (Array.isArray(data?.fields) && data.fields.length > 0) {
+    return data.fields.includes(paramName)
+  }
+
+  return true
+}
+
+function messageMentionsUnsupportedParam(message: string, paramName?: string): boolean {
+  if (/extra_forbidden|extra inputs are not permitted|unexpected keyword/i.test(message)) {
+    return !paramName || message.toLowerCase().includes(paramName.toLowerCase()) || !/\b\w+\s*:/i.test(message)
+  }
+
+  if (paramName && new RegExp(`\\b${paramName}\\b`, 'i').test(message)) {
+    return /invalid|extra|unexpected|forbidden|unknown|not permitted/i.test(message)
+  }
+
+  return false
+}
+
+/** True when a gateway RPC rejected an added parameter (such as `scope` on `inbox.list`)
+ *  because the backend predates that schema extension: legacy `tui_gateway` returns `4000`
+ *  (`extra_forbidden`) and canonical `AuthorityConnection` returns `4001` with
+ *  `data.reason === 'invalid_params'`. Strictly allow-listed so domain refusals
+ *  (`permission_denied`, `session_busy`, `not_found`, `runtime_draining`, etc.) never match. */
+export function isUnsupportedRpcParamError(error: unknown, paramName?: string): boolean {
+  const obj = error && typeof error === 'object' ? (error as { code?: unknown; data?: RpcParamErrorData }) : null
+  const code = obj?.code
+  const data = obj?.data
+  const reason = typeof data?.reason === 'string' ? data.reason : ''
+  const message = error instanceof Error ? error.message : String(error ?? '')
+
+  if (code === 4001) {
+    return reason === 'invalid_params' && fieldMatchesParam(data, paramName)
+  }
+
+  if (code === 4000) {
+    const allowedReason = reason === '' || reason === 'invalid_params' || reason === 'extra_forbidden'
+
+    return allowedReason && fieldMatchesParam(data, paramName) && (reason !== '' || messageMentionsUnsupportedParam(message, paramName))
+  }
+
+  return messageMentionsUnsupportedParam(message, paramName)
 }
 
 /** REST twin of isMissingRpcMethod: the route does not exist on this backend.

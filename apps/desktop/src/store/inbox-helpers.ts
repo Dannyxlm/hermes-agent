@@ -149,5 +149,5 @@ export function mergeInboxItems(
 }
 
 export function isUnsupportedInboxScopeError(error: unknown): boolean {
-  return isUnsupportedRpcParamError(error)
+  return isUnsupportedRpcParamError(error, 'scope')
 }

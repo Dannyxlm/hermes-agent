@@ -234,7 +234,7 @@ class SQLiteSessionRuntimeRepository:
         skip_pinned: bool = False,
         single: bool = False,
         live_busy_check=None,
-    ) -> tuple[list[str], list[str], list[str]]:
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
         """Atomically settle authorized user chats for Unified Inbox."""
         from ._inbox_chat_batch import inbox_settle_chats
         with refused():
@@ -248,12 +248,16 @@ class SQLiteSessionRuntimeRepository:
         session_ids: list[str],
         *,
         restore_unread_ids: set[str] | None = None,
+        restore_pinned_ids: set[str] | None = None,
     ) -> list[str]:
-        """Atomically restore settled=0 (and optional unread watermarks) on authorized chats."""
+        """Atomically restore settled=0 (and optional unread watermarks / pins) on authorized chats."""
         from ._inbox_chat_batch import inbox_unsettle_chats
         with refused():
             return inbox_unsettle_chats(
-                self._store.holder(), session_ids, restore_unread_ids=restore_unread_ids,
+                self._store.holder(),
+                session_ids,
+                restore_unread_ids=restore_unread_ids,
+                restore_pinned_ids=restore_pinned_ids,
             )
 
     def forget_finished_viewer_closes(self, epoch: int) -> int:

@@ -114,7 +114,8 @@ function notifySettledUndo(result: InboxSettleResult, message: string, copy: Inb
           result.settledIds,
           result.previousUnreadIds,
           result.settledItems,
-          result.sidebarSnapshots
+          result.sidebarSnapshots,
+          result.previousPinnedIds
         ).catch(error => notifyError(error, copy.undoFailed))
       }
     },

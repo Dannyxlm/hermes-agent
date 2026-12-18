@@ -179,7 +179,7 @@ def gateway_open_ask_probe(runner, profile_dir: Path) -> Optional[Callable[[Sequ
         if not sessions_map:
             return False
         from gateway.session_prompt_hooks import PERSON_METHODS
-        from gateway.session_requests import open_requests as gateway_open_requests
+        from gateway.session_server_requests import open_requests as gateway_open_requests
 
         for sid in session_ids:
             live = sessions_map.get(sid)
@@ -268,6 +268,9 @@ def run_auto_archive(
             logger.info(
                 "state.db auto-archive: archived %d session(s) idle >= %s days", archived, idle_days,
             )
+        # Record the sweep stamp before optional settle/aging passes so an error in an optional
+        # pass never defeats the 24h throttle (a primary idle-archive failure above still skips it).
+        store.state_meta.set("last_auto_archive", str(now))
         _run_settle_and_settled_aging(
             store,
             now=now,
@@ -278,8 +281,6 @@ def run_auto_archive(
             batch_limit=batch_limit,
             has_open_ask=has_open_ask,
         )
-        # Record even a zero-archive run so we don't re-sweep every call.
-        store.state_meta.set("last_auto_archive", str(now))
     except Exception as exc:  # health: allow BLE001 -- the automatic archive never raises; the error rides in the result
         logger.warning("state.db auto-archive failed: %s", exc)
         result["error"] = str(exc)

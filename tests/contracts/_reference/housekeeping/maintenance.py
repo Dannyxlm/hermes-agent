@@ -594,6 +594,7 @@ class InMemoryMaintenance:
             return ()
         ts = time.time() if now is None else float(now)
         cutoff = ts - float(settled_days) * _DAY
+        excluded_sources = {"cron", "kanban", "tool", "oneshot", "subagent"}
         table = self._rows()
         archived: list[SessionId] = []
         visited: set[str] = set()
@@ -602,6 +603,8 @@ class InMemoryMaintenance:
             if not row.get("archived") and row.get("settled") and row.get("settled_at") is not None
             and float(row["settled_at"]) < cutoff and row.get("end_reason") != END_REASON_COMPRESSION
             and (row.get("title") or "") != CANONICAL_BOT_CHAT_TITLE
+            and row.get("source") not in excluded_sources
+            and not ((row.get("model_config") or {}).get("cron_inbox") or (row.get("model_config") or {}).get("_delegate_from"))
         ]
         candidates.sort(key=lambda r: (float(r["settled_at"]), r["started_at"]))
         for row in candidates:
@@ -612,7 +615,12 @@ class InMemoryMaintenance:
                 continue
             lineage = [str(member) for member in self._backend.sessions._lineage_ids(table, sid) if member in table]
             visited.update(lineage)
-            if any(table[m].get("archived") or table[m].get("pinned") or self._guarded(m) for m in lineage):
+            if any(
+                table[m].get("archived") or table[m].get("pinned") or self._guarded(m)
+                or table[m].get("source") in excluded_sources
+                or bool((table[m].get("model_config") or {}).get("cron_inbox") or (table[m].get("model_config") or {}).get("_delegate_from"))
+                for m in lineage
+            ):
                 continue
             if has_open_ask is not None and has_open_ask(lineage):
                 continue

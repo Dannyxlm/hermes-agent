@@ -85,6 +85,7 @@ interface InboxReadAllResponse {
 interface InboxSettleResponse {
   settled_ids: string[]
   previous_unread_ids?: string[]
+  previous_pinned_ids?: string[]
   skipped_ids?: string[]
   unread_count: number
 }
@@ -98,6 +99,7 @@ export interface InboxSettleResult {
   settledIds: string[]
   skippedIds: string[]
   previousUnreadIds: string[]
+  previousPinnedIds: string[]
   settledItems: InboxItem[]
   sidebarSnapshots: InboxSettledSyncSnapshot[]
   unsupported: boolean
@@ -215,6 +217,17 @@ function latchUnifiedUnavailable(connectionKey: string): void {
 
   if ($inboxTab.get() !== 'scheduled') {
     $inboxTab.set('scheduled')
+  }
+}
+
+function clearUnifiedLatch(connectionKey: string): void {
+  if (!unifiedSupportByConnection.delete(connectionKey)) {
+    return
+  }
+
+  if (currentScope().connectionKey === connectionKey) {
+    $inboxUnifiedAvailable.set(true)
+    $inboxTab.set('all')
   }
 }
 
@@ -689,6 +702,7 @@ export async function markInboxItemsUnread(sessionIds: string[]): Promise<void> 
 
 function emptySettleResult(unsupported = false): InboxSettleResult {
   return {
+    previousPinnedIds: [],
     previousUnreadIds: [],
     settledIds: [],
     settledItems: [],
@@ -805,6 +819,7 @@ export async function settleInboxItem(sessionId: string): Promise<InboxSettleRes
     syncTotalUnreadCount(response.unread_count, !isChat && !$inboxUnifiedAvailable.get())
 
     return {
+      previousPinnedIds: response.previous_pinned_ids ?? [],
       previousUnreadIds: response.previous_unread_ids ?? (target.unread ? [sessionId] : []),
       settledIds,
       settledItems: [target],
@@ -884,6 +899,7 @@ export async function clearReadInboxItems(tab?: InboxScopeTab): Promise<InboxSet
     syncTotalUnreadCount(response.unread_count, activeTab === 'all' || !$inboxUnifiedAvailable.get())
 
     return {
+      previousPinnedIds: response.previous_pinned_ids ?? [],
       previousUnreadIds: response.previous_unread_ids ?? [],
       settledIds,
       settledItems,
@@ -985,12 +1001,13 @@ function finalizeUnsettledFences(newlyRestored: InboxItem[], startSeq: number): 
 }
 
 /** Undo clearing/settling one or more Inbox items (`inbox.unsettle`), restoring
- *  their prior unread state and syncing active sidebar lists for chat items. */
+ *  their prior unread state, pin state, and active sidebar lists for chat items. */
 export async function unsettleInboxItems(
   sessionIds: string[],
   restoreUnreadIds: string[] = [],
   optimisticItems: InboxItem[] = [],
-  sidebarSnapshots: InboxSettledSyncSnapshot[] = []
+  sidebarSnapshots: InboxSettledSyncSnapshot[] = [],
+  restorePinnedIds: string[] = []
 ): Promise<InboxUnsettleResult> {
   const { connectionId, profile, scope } = currentScope()
 
@@ -1008,15 +1025,22 @@ export async function unsettleInboxItems(
     .map(item => ({ ...item, unread: restoreUnreadSet.has(item.session_id) }))
     .filter(item => !existingIds.has(item.session_id))
   const chatItems = optimisticItems.filter(isChatInboxItem)
-  const hasChat = chatItems.length > 0 || sidebarSnapshots.length > 0
+  const unified = $inboxUnifiedAvailable.get()
+  const useUnifiedScope = unified || chatItems.length > 0 || sidebarSnapshots.length > 0
 
   applyOptimisticUnsettle(newlyRestored, startSeq, owner, chatItems, sidebarSnapshots)
 
   try {
-    const params: { restore_unread_ids?: string[]; scope?: InboxScopeTab; session_ids: string[] } = {
+    const params: {
+      restore_pinned_ids?: string[]
+      restore_unread_ids?: string[]
+      scope?: InboxScopeTab
+      session_ids: string[]
+    } = {
       session_ids: sessionIds,
       ...(restoreUnreadIds.length > 0 ? { restore_unread_ids: restoreUnreadIds } : {}),
-      ...(hasChat ? { scope: 'all' as InboxScopeTab } : {})
+      ...(restorePinnedIds.length > 0 ? { restore_pinned_ids: restorePinnedIds } : {}),
+      ...(useUnifiedScope ? { scope: 'all' as InboxScopeTab } : {})
     }
     const response = await requestGatewayForAgent<InboxUnsettleResponse>(connectionId, profile, 'inbox.unsettle', params)
 
@@ -1025,7 +1049,7 @@ export async function unsettleInboxItems(
     }
 
     finalizeUnsettledFences(newlyRestored, startSeq)
-    syncTotalUnreadCount(response.unread_count, !hasChat || params.scope === 'all')
+    syncTotalUnreadCount(response.unread_count, params.scope === 'all' || !$inboxUnifiedAvailable.get())
 
     if (newlyRestored.length === 0) {
       void refreshInbox()
@@ -1146,8 +1170,24 @@ export function watchInbox({ announce: raiseAlerts = true }: { announce?: boolea
     refreshIfOpen()
   }
 
+  let wasOpen = open()
+
+  const onGatewayStateChange = () => {
+    const isNowOpen = open()
+    const scope = currentScope()
+
+    // Clear the per-connection legacy latch whenever the socket drops or reconnects so
+    // an in-place backend upgrade is discovered without restarting Desktop.
+    if (!isNowOpen || !wasOpen) {
+      clearUnifiedLatch(scope.connectionKey)
+    }
+
+    wasOpen = isNowOpen
+    onScopeOrState()
+  }
+
   const unsubscribers = [
-    $gatewayState.listen(onScopeOrState),
+    $gatewayState.listen(onGatewayStateChange),
     $activeGatewayProfile.listen(onScopeOrState),
     $activeConnectionId.listen(onScopeOrState),
     $changeEventsAvailable.listen(syncPoll),

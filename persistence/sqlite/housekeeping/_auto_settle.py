@@ -301,6 +301,8 @@ def _lineage_eligible_for_settled_archive(conn, sid: str, lineage: list[str], cu
     for row in rows:
         if row["archived"] or row["pinned"]:
             return False
+        if (row["source"] or "") in AUTO_SETTLE_EXCLUDED_SOURCES or _is_internal_model_config(row["model_config"]):
+            return False
         if row["settled"] and row["settled_at"] is not None:
             settled_times.append(float(row["settled_at"]))
     return bool(settled_times) and max(settled_times) < cutoff
@@ -321,9 +323,10 @@ def auto_archive_settled_sessions(
 
     ts = time.time() if now is None else float(now)
     cutoff = ts - parsed_days * _DAY_S
+    excluded_ph = ",".join("?" for _ in AUTO_SETTLE_EXCLUDED_SOURCES)
     rows = holder._read_all(
-        """
-        SELECT s.id
+        f"""
+        SELECT s.id, s.model_config
         FROM sessions s
         WHERE s.archived = 0
           AND s.settled = 1
@@ -331,11 +334,12 @@ def auto_archive_settled_sessions(
           AND s.settled_at < ?
           AND COALESCE(s.end_reason, '') <> 'compression'
           AND COALESCE(s.title, '') <> ?
+          AND s.source NOT IN ({excluded_ph})
         ORDER BY s.settled_at ASC, s.started_at ASC
         """,
-        (cutoff, CANONICAL_BOT_CHAT_TITLE),
+        (cutoff, CANONICAL_BOT_CHAT_TITLE, *AUTO_SETTLE_EXCLUDED_SOURCES),
     )
-    candidate_ids = [str(row["id"]) for row in rows]
+    candidate_ids = [str(row["id"]) for row in rows if not _is_internal_model_config(row["model_config"])]
     if not candidate_ids:
         return ()
 

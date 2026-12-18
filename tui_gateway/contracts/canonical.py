@@ -629,6 +629,7 @@ class InboxSettleParams(ProfileParams):
 class InboxSettleResult(Result):
     settled_ids: list[str] = Field(default_factory=list)
     previous_unread_ids: list[str] = Field(default_factory=list)
+    previous_pinned_ids: list[str] | None = None
     skipped_ids: list[str] | None = None
     unread_count: int
 
@@ -640,6 +641,7 @@ canonical_method("inbox.settle", params=InboxSettleParams, result=InboxSettleRes
 class InboxUnsettleParams(ProfileParams):
     session_ids: list[str]
     restore_unread_ids: list[str] | None = None
+    restore_pinned_ids: list[str] | None = None
     scope: InboxScope = "scheduled"
 
 

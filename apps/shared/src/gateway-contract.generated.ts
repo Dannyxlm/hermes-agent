@@ -7091,6 +7091,7 @@ export interface InboxSettleParams {
 export interface InboxSettleResult {
   settled_ids?: string[]
   previous_unread_ids?: string[]
+  previous_pinned_ids?: string[] | null
   skipped_ids?: string[] | null
   unread_count: number
 }
@@ -7098,6 +7099,7 @@ export interface InboxUnsettleParams {
   profile?: string | null
   session_ids: string[]
   restore_unread_ids?: string[] | null
+  restore_pinned_ids?: string[] | null
   scope?: 'scheduled' | 'chats' | 'all'
 }
 export interface InboxUnsettleResult {

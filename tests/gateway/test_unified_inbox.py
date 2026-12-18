@@ -346,8 +346,34 @@ async def test_read_all_never_settles_and_clear_read_respects_pending_ask_busy_a
         await session_inbox.settle_items(conn, None, {"session_id": bot_hidden, "scope": "chats"})
     assert bot_exc.value.reason == "not_found"
 
-    # inbox.settle(mode="read", scope="chats") settles ONLY c_read_idle, skips pinned/busy/ask, leaves c_unread active!
-    cleared = await session_inbox.settle_items(conn, None, {"mode": "read", "scope": "chats"})
+    # inbox.settle(mode="read", scope="chats") without session_ids is refused (never settles arbitrary sidebar chats)
+    with pytest.raises(AuthorityRefusal) as no_ids_exc:
+        await session_inbox.settle_items(conn, None, {"mode": "read", "scope": "chats"})
+    assert no_ids_exc.value.reason == "invalid_params"
+
+    # Non-inbox read sidebar chat (never passed in session_ids) MUST stay untouched by both scope="all" and scope="chats"!
+    c_sidebar_only = _seed_user_chat(
+        owner, tmp_path, "c-sidebar-only", title="Sidebar Read Chat", reply_at=base + 35, last_read_at=base + 50,
+    )
+    _seed_scheduled(owner, "s-read", started_at=base + 5, delivered_at=base + 5, unread=False)
+
+    # inbox.settle(mode="read", scope="all") without session_ids settles ONLY read scheduled items, never sidebar chats
+    cleared_sched_only = await session_inbox.settle_items(conn, None, {"mode": "read", "scope": "all"})
+    assert cleared_sched_only["settled_ids"] == ["s-read"]
+    assert owner.persistence.sessions.get(c_sidebar_only).settled is False
+    assert owner.persistence.sessions.get(c_read_idle).settled is False
+
+    # inbox.settle(mode="read", scope="chats", session_ids=[...]) settles ONLY c_read_idle,
+    # skips pinned/busy/ask, leaves c_unread and non-requested c_sidebar_only active!
+    cleared = await session_inbox.settle_items(
+        conn,
+        None,
+        {
+            "mode": "read",
+            "scope": "chats",
+            "session_ids": [c_read_idle, c_read_pinned, c_read_busy, c_read_ask, c_unread],
+        },
+    )
     assert cleared["settled_ids"] == [c_read_idle]
     assert set(cleared["skipped_ids"]) == {c_read_pinned, c_read_busy, c_read_ask}
     assert owner.persistence.sessions.get(c_read_idle).settled is True
@@ -355,6 +381,7 @@ async def test_read_all_never_settles_and_clear_read_respects_pending_ask_busy_a
     assert owner.persistence.sessions.get(c_read_busy).settled is False
     assert owner.persistence.sessions.get(c_read_ask).settled is False
     assert owner.persistence.sessions.get(c_unread).settled is False
+    assert owner.persistence.sessions.get(c_sidebar_only).settled is False
     assert owner.persistence.sessions.get(bot_hidden).settled is False
 
     # inbox.read_all(scope="chats") strictly marks c_unread read, NEVER settles, leaves scheduled item unread!
@@ -415,3 +442,129 @@ async def test_unified_inbox_rpcs_validate_through_authority_connection(owner, t
     })
     assert set(r_undo["result"]["unsettled_ids"]) == {rpc_chat, "rpc-sched"}
     assert r_undo["result"]["unread_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_inbox_list_gates_chats_per_actor_in_multi_login_profile(owner, tmp_path):
+    """P1-3: bob must never see alice's cold or live local chats in inbox.list(scope='chats'|'all') or counts."""
+    session_inbox.invalidate_inbox_cache()
+    base = 1_710_400_000.0
+    alice_cold = _seed_user_chat(
+        owner, tmp_path, "alice-cold", user_id="alice", title="Alice Cold", reply_at=base + 10, last_read_at=0.0,
+    )
+    alice_live = _seed_user_chat(
+        owner, tmp_path, "alice-live", user_id="alice", title="Alice Live", reply_at=base + 20, last_read_at=base + 50,
+    )
+    live_ask = LiveSession(SimpleNamespace(platform=Platform.LOCAL, user_id="alice", chat_id=alice_live), "alice-r")
+    live_ask.controls = SimpleNamespace(waiting_kinds=lambda: ("approval",))
+    owner.sessions[alice_live] = live_ask
+    bob_cold = _seed_user_chat(
+        owner, tmp_path, "bob-cold", user_id="bob", title="Bob Cold", reply_at=base + 30, last_read_at=0.0,
+    )
+
+    alice_conn = _connection(owner, user_id="alice")
+    bob_conn = _connection(owner, user_id="bob")
+
+    bob_chats = await session_inbox.list_items(bob_conn, None, {"scope": "chats"})
+    assert [it["session_id"] for it in bob_chats["items"]] == [bob_cold]
+    assert bob_chats["unread_count"] == 1
+    assert bob_chats["counts"] == {"all": 1, "chats": 1, "scheduled": 0}
+
+    bob_all = await session_inbox.list_items(bob_conn, None, {"scope": "all"})
+    assert [it["session_id"] for it in bob_all["items"]] == [bob_cold]
+    assert bob_all["unread_count"] == 1
+
+    alice_chats = await session_inbox.list_items(alice_conn, None, {"scope": "chats"})
+    assert [it["session_id"] for it in alice_chats["items"]] == [alice_live, alice_cold]
+    assert alice_chats["unread_count"] == 1
+    assert alice_chats["counts"] == {"all": 2, "chats": 2, "scheduled": 0}
+
+
+@pytest.mark.asyncio
+async def test_batch_inbox_ops_never_hydrate_cold_sessions_or_publish_off_loop(owner, tmp_path, monkeypatch):
+    """P1-5: inbox.list / read_all / settle / unsettle must authorize cold chats without restoring or publishing."""
+    from gateway import session_local_recovery
+
+    session_inbox.invalidate_inbox_cache()
+    base = 1_710_500_000.0
+    c1 = _seed_user_chat(owner, tmp_path, "cold-1", title="Cold 1", reply_at=base + 10, last_read_at=0.0)
+    c2 = _seed_user_chat(owner, tmp_path, "cold-2", title="Cold 2", reply_at=base + 20, last_read_at=base + 50)
+    assert owner.sessions == {}
+
+    restore_calls: list[str] = []
+    publish_calls: list[str] = []
+    monkeypatch.setattr(
+        session_local_recovery,
+        "restore_local_session",
+        lambda *_a, **_k: restore_calls.append("restore"),
+    )
+    monkeypatch.setattr(
+        session_local_recovery,
+        "publish_local_session",
+        lambda *_a, **_k: publish_calls.append("publish"),
+    )
+
+    conn = _connection(owner)
+    listed = await session_inbox.list_items(conn, None, {"scope": "all"})
+    assert [it["session_id"] for it in listed["items"]] == [c1]
+    await session_inbox.read_all_items(conn, None, {"scope": "all"})
+    settled = await session_inbox.settle_items(conn, None, {"mode": "read", "scope": "chats", "session_ids": [c1, c2]})
+    assert set(settled["settled_ids"]) == {c1, c2}
+    unsettled = await session_inbox.unsettle_items(conn, None, {"session_ids": [c1, c2], "scope": "all"})
+    assert set(unsettled["unsettled_ids"]) == {c1, c2}
+
+    assert restore_calls == []
+    assert publish_calls == []
+    assert owner.sessions == {}
+
+
+@pytest.mark.asyncio
+async def test_single_done_on_pinned_chat_restores_pin_on_undo_and_excludes_delegates(owner, tmp_path):
+    """Fixes 7 & 8: Undo restores pinned=1 after single Done on a pinned chat, and _delegate_from rows are excluded."""
+    session_inbox.invalidate_inbox_cache()
+    base = 1_710_600_000.0
+    pinned_chat = _seed_user_chat(
+        owner, tmp_path, "pinned-unread", title="Pinned Chat", reply_at=base + 10, last_read_at=0.0, pinned=True,
+    )
+    delegate_chat = _seed_user_chat(
+        owner, tmp_path, "delegate-desktop", source="desktop", title="Delegated Child",
+        reply_at=base + 20, last_read_at=0.0,
+    )
+    raw_holder(owner.persistence)._execute_write(
+        lambda conn: conn.execute(
+            "UPDATE sessions SET model_config = ? WHERE id = ?",
+            (json.dumps({"_delegate_from": "parent-1"}), delegate_chat),
+        )
+    )
+
+    conn = _connection(owner)
+
+    # Delegated child is excluded from list and refused on settle
+    chats = await session_inbox.list_items(conn, None, {"scope": "chats"})
+    assert [it["session_id"] for it in chats["items"]] == [pinned_chat]
+    with pytest.raises(AuthorityRefusal) as del_exc:
+        await session_inbox.settle_items(conn, None, {"session_id": delegate_chat, "scope": "chats"})
+    assert del_exc.value.reason == "not_found"
+
+    # Single Done on pinned chat clears pin and returns previous_pinned_ids
+    settled = await session_inbox.settle_items(conn, None, {"session_id": pinned_chat, "scope": "chats"})
+    assert settled["settled_ids"] == [pinned_chat]
+    assert settled["previous_unread_ids"] == [pinned_chat]
+    assert settled["previous_pinned_ids"] == [pinned_chat]
+    after_done = owner.persistence.sessions.get(pinned_chat)
+    assert after_done.settled is True and after_done.pinned is False
+
+    # Undo restores settled=0, pinned=1, and unread watermark
+    undone = await session_inbox.unsettle_items(
+        conn,
+        None,
+        {
+            "session_ids": [pinned_chat],
+            "restore_unread_ids": settled["previous_unread_ids"],
+            "restore_pinned_ids": settled["previous_pinned_ids"],
+            "scope": "chats",
+        },
+    )
+    assert undone["unsettled_ids"] == [pinned_chat]
+    after_undo = owner.persistence.sessions.get(pinned_chat)
+    assert after_undo.settled is False and after_undo.pinned is True and after_undo.last_read_at == 0.0

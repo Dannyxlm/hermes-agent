@@ -1,6 +1,8 @@
 import { atom, type WritableAtom } from 'nanostores'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { isUnsupportedRpcParamError } from '@/lib/gateway-rpc'
+
 const {
   dispatchNativeNotification,
   notify,
@@ -532,5 +534,104 @@ describe('inbox store', () => {
       scope: 'all',
       session_ids: ['chat-unread', 'chat-read']
     })
+  })
+
+  it('restores pinned state on Undo and keeps unified unread count when undoing a scheduled item', async () => {
+    serveList([
+      item('chat-pinned', { kind: 'chat', title: 'Pinned Chat', delivered_at: 300, unread: true }),
+      item('sched-1', { kind: 'scheduled', delivered_at: 200, unread: false })
+    ])
+    await refreshInbox()
+    expect($inboxUnreadCount.get()).toBe(1)
+
+    // 1. Single Done on pinned chat returns previousPinnedIds and Undo forwards restore_pinned_ids.
+    requestGatewayForAgent.mockResolvedValueOnce({
+      previous_pinned_ids: ['chat-pinned'],
+      previous_unread_ids: ['chat-pinned'],
+      settled_ids: ['chat-pinned'],
+      skipped_ids: [],
+      unread_count: 0
+    })
+    const settledPin = await settleInboxItem('chat-pinned')
+    expect(settledPin.previousPinnedIds).toEqual(['chat-pinned'])
+
+    requestGatewayForAgent.mockResolvedValueOnce({ unread_count: 1, unsettled_ids: ['chat-pinned'] })
+    await unsettleInboxItems(
+      settledPin.settledIds,
+      settledPin.previousUnreadIds,
+      settledPin.settledItems,
+      settledPin.sidebarSnapshots,
+      settledPin.previousPinnedIds
+    )
+    expect(requestGatewayForAgent).toHaveBeenLastCalledWith('local', 'default', 'inbox.unsettle', {
+      restore_pinned_ids: ['chat-pinned'],
+      restore_unread_ids: ['chat-pinned'],
+      scope: 'all',
+      session_ids: ['chat-pinned']
+    })
+    expect($inboxUnreadCount.get()).toBe(1)
+
+    // 2. Settling and undoing a scheduled-only item on a unified host passes scope='all' and preserves unread chat count.
+    requestGatewayForAgent.mockResolvedValueOnce({
+      previous_unread_ids: [],
+      settled_ids: ['sched-1'],
+      unread_count: 0
+    })
+    const settledSched = await settleInboxItem('sched-1')
+    expect($inboxUnreadCount.get()).toBe(1)
+
+    requestGatewayForAgent.mockResolvedValueOnce({ unread_count: 1, unsettled_ids: ['sched-1'] })
+    await unsettleInboxItems(settledSched.settledIds, settledSched.previousUnreadIds, settledSched.settledItems)
+    expect(requestGatewayForAgent).toHaveBeenLastCalledWith('local', 'default', 'inbox.unsettle', {
+      scope: 'all',
+      session_ids: ['sched-1']
+    })
+    expect($inboxUnreadCount.get()).toBe(1)
+  })
+
+  it('strictly allow-lists unsupported param errors and clears the legacy latch on gateway reconnect', async () => {
+    expect(
+      isUnsupportedRpcParamError(
+        Object.assign(new Error('invalid_params'), { code: 4001, data: { field: 'scope', reason: 'invalid_params' } }),
+        'scope'
+      )
+    ).toBe(true)
+    expect(
+      isUnsupportedRpcParamError(
+        Object.assign(new Error('invalid_params'), { code: 4001, data: { field: 'limit', reason: 'invalid_params' } }),
+        'scope'
+      )
+    ).toBe(false)
+    expect(
+      isUnsupportedRpcParamError(
+        Object.assign(new Error('permission_denied'), { code: 4001, data: { reason: 'permission_denied' } }),
+        'scope'
+      )
+    ).toBe(false)
+    expect(
+      isUnsupportedRpcParamError(Object.assign(new Error('unexpected failure'), { code: 4001 }), 'scope')
+    ).toBe(false)
+    expect(
+      isUnsupportedRpcParamError(Object.assign(new Error('extra_forbidden: scope'), { code: 4000 }), 'scope')
+    ).toBe(true)
+
+    // Reconnect clears the legacy latch so an upgraded host is discovered without restarting Desktop.
+    requestGatewayForAgent.mockRejectedValueOnce(
+      Object.assign(new Error('invalid_params'), { code: 4001, data: { fields: ['scope'], reason: 'invalid_params' } })
+    )
+    serveList([item('legacy-run')])
+    const stop = watchInbox({ announce: false })
+    await vi.waitFor(() => expect($inboxUnifiedAvailable.get()).toBe(false))
+
+    // Drop and reopen the socket -> latch clears and next list re-probes scope='all'.
+    $gatewayState.set('closed')
+    serveList([item('chat-upgraded', { kind: 'chat', title: 'Upgraded' })])
+    $gatewayState.set('open')
+    await vi.waitFor(() => expect($inboxUnifiedAvailable.get()).toBe(true))
+    expect(requestGatewayForAgent).toHaveBeenLastCalledWith('local', 'default', 'inbox.list', {
+      limit: 200,
+      scope: 'all'
+    })
+    stop()
   })
 })

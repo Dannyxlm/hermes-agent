@@ -30,11 +30,12 @@ from persistence_assembly import store_location
 
 from cron.inbox import INBOX_MARKER
 from gateway.session_inbox_chats import (
-    authorize_chat_inbox_control,
-    can_control_chat_inbox,
-    discover_read_chat_candidates,
+    LiveInboxSnapshot,
+    authorize_chat_inbox_access,
+    can_access_chat_inbox,
     is_eligible_chat_session,
     project_chat_inbox_items,
+    snapshot_live_inbox_state,
     sort_unified_inbox_items,
 )
 from gateway.session_persistence import authority_persistence
@@ -254,12 +255,21 @@ def _list(store, limit, known_revision: str | None = None):
     return {'items': page, 'unread_count': unread_count, 'revision': revision}
 
 
-def _list_scoped(authority, store, *, limit: int, known_revision: str | None, scope: str, scope_explicit: bool) -> dict:
+def _list_scoped(
+    store,
+    actor,
+    live_snap: LiveInboxSnapshot,
+    *,
+    limit: int,
+    known_revision: str | None,
+    scope: str,
+    scope_explicit: bool,
+) -> dict:
     if not scope_explicit:
         return _list(store, limit, known_revision)
     sched_seq, _ = _list_scheduled_cached(store)
     scheduled_items = [{**item, 'kind': 'scheduled'} for item in sched_seq]
-    chat_items = project_chat_inbox_items(authority, store, limit=LIST_MAX)
+    chat_items = project_chat_inbox_items(store, actor, live_snap, limit=LIST_MAX)
     all_items = sort_unified_inbox_items([*chat_items, *scheduled_items])
     counts = {'all': len(all_items), 'chats': len(chat_items), 'scheduled': len(scheduled_items)}
     scoped = {'scheduled': scheduled_items, 'chats': chat_items, 'all': all_items}[scope]
@@ -271,11 +281,11 @@ def _list_scoped(authority, store, *, limit: int, known_revision: str | None, sc
     return {'items': page, 'unread_count': unread_count, 'revision': revision, 'counts': counts}
 
 
-def _scoped_unread_count(authority, store, scope: str, scope_explicit: bool) -> int:
+def _scoped_unread_count(store, actor, live_snap: LiveInboxSnapshot, scope: str, scope_explicit: bool) -> int:
     if not scope_explicit and scope == 'scheduled':
         return _list(store, LIST_MAX)['unread_count']
     return _list_scoped(
-        authority, store, limit=LIST_MAX, known_revision=None, scope=scope, scope_explicit=True,
+        store, actor, live_snap, limit=LIST_MAX, known_revision=None, scope=scope, scope_explicit=True,
     )['unread_count']
 
 
@@ -289,10 +299,12 @@ async def list_items(connection, ref, params):
     if known_revision is not None and not isinstance(known_revision, str):
         raise AuthorityRefusal('invalid_params', field='known_revision', detail='must be a string')
     scope, scope_explicit = _parse_scope(params)
+    live_snap = snapshot_live_inbox_state(connection.authority, connection.actor)
     return await asyncio.to_thread(
         _list_scoped,
-        connection.authority,
         authority_persistence(connection.authority),
+        connection.actor,
+        live_snap,
         limit=limit,
         known_revision=known_revision,
         scope=scope,
@@ -308,12 +320,12 @@ def _mark(store, session_id, read):
     return {'session_id': session_id, 'unread': not read}
 
 
-def _mark_scoped(connection, store, session_id: str, read: bool, scope: str) -> dict:
+def _mark_scoped(store, actor, live_snap: LiveInboxSnapshot, session_id: str, read: bool, scope: str) -> dict:
     if scope == 'scheduled' or (scope == 'all' and _item(store, session_id) is not None):
         return _mark(store, session_id, read)
     if not is_eligible_chat_session(store, session_id):
         raise AuthorityRefusal('not_found')
-    authorize_chat_inbox_control(connection, session_id)
+    authorize_chat_inbox_access(store, actor, live_snap, session_id, capability='control')
     updated = store.runtime.inbox_mark_chats_read([session_id], read=read)
     if not updated:
         raise AuthorityRefusal('not_found')
@@ -328,28 +340,22 @@ async def mark_read(connection, ref, params):
     if not isinstance(params.get('session_id'), str) or type(read) is not bool:
         raise AuthorityRefusal('invalid_params')
     scope, _ = _parse_scope(params)
+    live_snap = snapshot_live_inbox_state(connection.authority, connection.actor)
     return await asyncio.to_thread(
-        _mark_scoped, connection, authority_persistence(connection.authority), params['session_id'], read, scope,
+        _mark_scoped,
+        authority_persistence(connection.authority),
+        connection.actor,
+        live_snap,
+        params['session_id'],
+        read,
+        scope,
     )
 
 
-def _has_open_inbox_ask(authority, session_ids: list[str]) -> bool:
-    """True when any session in ``session_ids`` has an open human ask in gateway or sidecar registries."""
-    from gateway.session_prompt_hooks import PERSON_METHODS
-    from gateway.session_server_requests import open_requests as gateway_open_requests
-    sessions_map = getattr(authority, 'sessions', None) or {}
-    for sid in session_ids:
-        live = sessions_map.get(sid)
-        if live is None:
-            continue
-        controls = getattr(live, 'controls', None)
-        if controls is not None and controls.waiting_kinds():
-            return True
-        stream = getattr(live, 'event_stream', None)
-        if stream is not None:
-            for req in gateway_open_requests(stream, sid):
-                if req.get('method') in PERSON_METHODS:
-                    return True
+def _has_open_inbox_ask(live_snap: LiveInboxSnapshot, session_ids: list[str]) -> bool:
+    """True when any session in ``session_ids`` has an open human ask in gateway snapshot or sidecar registries."""
+    if any(sid in live_snap.live_open_asks for sid in session_ids):
+        return True
     try:
         from tui_gateway import server_requests as sidecar_requests
         if sidecar_requests.has_pending_human_for_stored(session_ids):
@@ -359,22 +365,21 @@ def _has_open_inbox_ask(authority, session_ids: list[str]) -> bool:
     return False
 
 
-def _read_all(connection, store, *, scope: str, scope_explicit: bool) -> dict:
-    authority = connection.authority
+def _read_all(store, actor, live_snap: LiveInboxSnapshot, *, scope: str, scope_explicit: bool) -> dict:
     updated_ids: list[str] = []
     if scope in ('scheduled', 'all'):
         updated_ids.extend(store.runtime.inbox_read_all(INBOX_MARKER, limit=LIST_MAX))
     if scope in ('chats', 'all'):
-        chat_items = project_chat_inbox_items(authority, store, limit=LIST_MAX)
+        chat_items = project_chat_inbox_items(store, actor, live_snap, limit=LIST_MAX)
         unread_chat_ids = [
             item['session_id']
             for item in chat_items
-            if item['unread'] and can_control_chat_inbox(connection, item['session_id'])
+            if item['unread'] and can_access_chat_inbox(store, actor, live_snap, item['session_id'], capability='control')
         ]
         if unread_chat_ids:
             updated_ids.extend(store.runtime.inbox_mark_chats_read(unread_chat_ids, read=True))
     _bump_inbox_mutation_epoch(store)
-    unread_count = _scoped_unread_count(authority, store, scope, scope_explicit)
+    unread_count = _scoped_unread_count(store, actor, live_snap, scope, scope_explicit)
     return {'updated_ids': updated_ids, 'unread_count': unread_count}
 
 
@@ -382,15 +387,28 @@ async def read_all_items(connection, ref, params):
     if 'session:control' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
     scope, scope_explicit = _parse_scope(params)
+    live_snap = snapshot_live_inbox_state(connection.authority, connection.actor)
     return await asyncio.to_thread(
-        _read_all, connection, authority_persistence(connection.authority), scope=scope, scope_explicit=scope_explicit,
+        _read_all,
+        authority_persistence(connection.authority),
+        connection.actor,
+        live_snap,
+        scope=scope,
+        scope_explicit=scope_explicit,
     )
 
 
 def _settle_single(
-    connection, store, session_id: str, *, scope: str, scope_explicit: bool, live_busy,
+    store,
+    actor,
+    live_snap: LiveInboxSnapshot,
+    session_id: str,
+    *,
+    scope: str,
+    scope_explicit: bool,
+    live_busy,
 ) -> dict:
-    authority = connection.authority
+    prev_pinned_ids: list[str] = []
     if scope == 'scheduled' or (scope == 'all' and _item(store, session_id) is not None):
         settled_ids, prev_unread_ids, skipped_ids = store.runtime.inbox_settle(
             INBOX_MARKER, session_id=session_id, limit=LIST_MAX, live_busy_check=live_busy,
@@ -398,12 +416,12 @@ def _settle_single(
     else:
         if not is_eligible_chat_session(store, session_id, allow_settled=True):
             raise AuthorityRefusal('not_found')
-        authorize_chat_inbox_control(connection, session_id)
-        settled_ids, skipped_ids, prev_unread_ids = store.runtime.inbox_settle_chats(
+        authorize_chat_inbox_access(store, actor, live_snap, session_id, capability='control')
+        settled_ids, skipped_ids, prev_unread_ids, prev_pinned_ids = store.runtime.inbox_settle_chats(
             [session_id], single=True, live_busy_check=live_busy,
         )
     _bump_inbox_mutation_epoch(store)
-    unread_count = _scoped_unread_count(authority, store, scope, scope_explicit)
+    unread_count = _scoped_unread_count(store, actor, live_snap, scope, scope_explicit)
     result = {
         'settled_ids': settled_ids,
         'previous_unread_ids': prev_unread_ids,
@@ -411,17 +429,25 @@ def _settle_single(
     }
     if scope_explicit:
         result['skipped_ids'] = skipped_ids
+        result['previous_pinned_ids'] = prev_pinned_ids
     return result
 
 
 def _settle_read_batch(
-    connection, store, *, scope: str, scope_explicit: bool, requested_ids: list[str] | None, live_busy,
+    store,
+    actor,
+    live_snap: LiveInboxSnapshot,
+    *,
+    scope: str,
+    scope_explicit: bool,
+    requested_ids: list[str] | None,
+    live_busy,
 ) -> dict:
-    authority = connection.authority
     requested_set = set(requested_ids) if requested_ids is not None else None
     settled_ids: list[str] = []
     skipped_ids: list[str] = []
     prev_unread_ids: list[str] = []
+    prev_pinned_ids: list[str] = []
     scheduled_handled: set[str] = set()
     if scope in ('scheduled', 'all'):
         s_settled, s_prev, s_skipped = store.runtime.inbox_settle(
@@ -432,21 +458,22 @@ def _settle_read_batch(
         skipped_ids.extend(s_skipped)
         scheduled_handled.update(s_settled)
         scheduled_handled.update(s_skipped)
-    if scope in ('chats', 'all'):
-        raw_chat_ids = (
-            [sid for sid in requested_ids if sid not in scheduled_handled and is_eligible_chat_session(store, sid)]
-            if requested_ids is not None
-            else discover_read_chat_candidates(authority, store, limit=LIST_MAX)
-        )
-        auth_chat_ids = [sid for sid in raw_chat_ids if can_control_chat_inbox(connection, sid)]
-        c_settled, c_skipped, c_prev = store.runtime.inbox_settle_chats(
+    if scope in ('chats', 'all') and requested_ids is not None:
+        raw_chat_ids = [
+            sid for sid in requested_ids if sid not in scheduled_handled and is_eligible_chat_session(store, sid)
+        ]
+        auth_chat_ids = [
+            sid for sid in raw_chat_ids if can_access_chat_inbox(store, actor, live_snap, sid, capability='control')
+        ]
+        c_settled, c_skipped, c_prev, c_pinned = store.runtime.inbox_settle_chats(
             auth_chat_ids, require_read=True, skip_pinned=True, single=False, live_busy_check=live_busy,
         )
         settled_ids.extend(c_settled)
         skipped_ids.extend(c_skipped)
         prev_unread_ids.extend(c_prev)
+        prev_pinned_ids.extend(c_pinned)
     _bump_inbox_mutation_epoch(store)
-    unread_count = _scoped_unread_count(authority, store, scope, scope_explicit)
+    unread_count = _scoped_unread_count(store, actor, live_snap, scope, scope_explicit)
     result = {
         'settled_ids': settled_ids,
         'previous_unread_ids': prev_unread_ids,
@@ -454,12 +481,14 @@ def _settle_read_batch(
     }
     if scope_explicit:
         result['skipped_ids'] = skipped_ids
+        result['previous_pinned_ids'] = prev_pinned_ids
     return result
 
 
 def _settle(
-    connection,
     store,
+    actor,
+    live_snap: LiveInboxSnapshot,
     *,
     session_id: str | None = None,
     mode: str | None = None,
@@ -467,11 +496,14 @@ def _settle(
     scope_explicit: bool = False,
     requested_ids: list[str] | None = None,
 ) -> dict:
-    live_busy = lambda ids: _has_open_inbox_ask(connection.authority, ids)
+    live_busy = lambda ids: _has_open_inbox_ask(live_snap, ids)
     if session_id is not None:
-        return _settle_single(connection, store, session_id, scope=scope, scope_explicit=scope_explicit, live_busy=live_busy)
+        return _settle_single(
+            store, actor, live_snap, session_id, scope=scope, scope_explicit=scope_explicit, live_busy=live_busy,
+        )
     return _settle_read_batch(
-        connection, store, scope=scope, scope_explicit=scope_explicit, requested_ids=requested_ids, live_busy=live_busy,
+        store, actor, live_snap, scope=scope, scope_explicit=scope_explicit,
+        requested_ids=requested_ids, live_busy=live_busy,
     )
 
 
@@ -492,10 +524,16 @@ async def settle_items(connection, ref, params):
     if requested_ids is not None and not has_mode:
         raise AuthorityRefusal('invalid_params', field='session_ids', detail="only allowed with mode='read'")
     scope, scope_explicit = _parse_scope(params)
+    if has_mode and scope == 'chats' and requested_ids is None:
+        raise AuthorityRefusal(
+            'invalid_params', field='session_ids', detail="required with mode='read' and scope='chats'",
+        )
+    live_snap = snapshot_live_inbox_state(connection.authority, connection.actor)
     return await asyncio.to_thread(
         _settle,
-        connection,
         authority_persistence(connection.authority),
+        connection.actor,
+        live_snap,
         session_id=session_id.strip() if isinstance(session_id, str) else None,
         mode=mode,
         scope=scope,
@@ -505,18 +543,20 @@ async def settle_items(connection, ref, params):
 
 
 def _unsettle(
-    connection,
     store,
+    actor,
+    live_snap: LiveInboxSnapshot,
     session_ids: list[str],
     restore_unread_ids: list[str] | None = None,
+    restore_pinned_ids: list[str] | None = None,
     *,
     scope: str = 'scheduled',
     scope_explicit: bool = False,
 ) -> dict:
-    authority = connection.authority
-    restore_set = set(restore_unread_ids or ())
+    restore_unread_set = set(restore_unread_ids or ())
+    restore_pinned_set = set(restore_pinned_ids or ())
     if scope == 'scheduled':
-        unsettled_ids = store.runtime.inbox_unsettle(INBOX_MARKER, session_ids, restore_unread_ids=restore_set)
+        unsettled_ids = store.runtime.inbox_unsettle(INBOX_MARKER, session_ids, restore_unread_ids=restore_unread_set)
     else:
         scheduled_ids: list[str] = []
         chat_ids: list[str] = []
@@ -526,15 +566,21 @@ def _unsettle(
             else:
                 if not is_eligible_chat_session(store, sid, allow_settled=True):
                     raise AuthorityRefusal('not_found')
-                authorize_chat_inbox_control(connection, sid)
+                authorize_chat_inbox_access(store, actor, live_snap, sid, capability='control')
                 chat_ids.append(sid)
         unsettled_ids = []
         if scheduled_ids:
-            unsettled_ids.extend(store.runtime.inbox_unsettle(INBOX_MARKER, scheduled_ids, restore_unread_ids=restore_set))
+            unsettled_ids.extend(
+                store.runtime.inbox_unsettle(INBOX_MARKER, scheduled_ids, restore_unread_ids=restore_unread_set)
+            )
         if chat_ids:
-            unsettled_ids.extend(store.runtime.inbox_unsettle_chats(chat_ids, restore_unread_ids=restore_set))
+            unsettled_ids.extend(
+                store.runtime.inbox_unsettle_chats(
+                    chat_ids, restore_unread_ids=restore_unread_set, restore_pinned_ids=restore_pinned_set,
+                )
+            )
     _bump_inbox_mutation_epoch(store)
-    unread_count = _scoped_unread_count(authority, store, scope, scope_explicit)
+    unread_count = _scoped_unread_count(store, actor, live_snap, scope, scope_explicit)
     return {'unsettled_ids': unsettled_ids, 'unread_count': unread_count}
 
 
@@ -545,13 +591,17 @@ async def unsettle_items(connection, ref, params):
     if clean_ids is None:
         raise AuthorityRefusal('invalid_params', field='session_ids', detail=f'must be 1..{LIST_MAX} session ids')
     clean_restore = _parse_id_list(params.get('restore_unread_ids'), 'restore_unread_ids', required=False)
+    clean_restore_pinned = _parse_id_list(params.get('restore_pinned_ids'), 'restore_pinned_ids', required=False)
     scope, scope_explicit = _parse_scope(params)
+    live_snap = snapshot_live_inbox_state(connection.authority, connection.actor)
     return await asyncio.to_thread(
         _unsettle,
-        connection,
         authority_persistence(connection.authority),
+        connection.actor,
+        live_snap,
         clean_ids,
         clean_restore,
+        clean_restore_pinned,
         scope=scope,
         scope_explicit=scope_explicit,
     )
