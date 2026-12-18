@@ -30,5 +30,16 @@ export const zhHantInbox: InboxCopy = {
   undo: '復原',
   undoFailed: '無法復原',
   newResultsTitle: (count: number) => `${count} 則新的排程工作結果`,
-  newResultsBody: '開啟收件匣查看。'
+  newResultsBody: '開啟收件匣查看。',
+  tabAll: '全部',
+  tabChats: '對話',
+  tabScheduled: '排程',
+  emptyChatsTitle: '沒有需要關注的對話',
+  emptyChatsDesc: '未讀回覆與等待你輸入的對話會顯示在這裡。',
+  attentionApproval: '待核准',
+  attentionClarify: '提問',
+  attentionInput: '待輸入',
+  pendingAskTooltip: '請先回覆待處理請求',
+  kindChat: '對話',
+  kindScheduled: '排程'
 }

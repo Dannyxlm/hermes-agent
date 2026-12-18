@@ -31,5 +31,16 @@ export const deInbox: InboxCopy = {
   undo: 'Rückgängig',
   undoFailed: 'Konnte nicht rückgängig gemacht werden',
   newResultsTitle: (count: number) => `${count} neue Ergebnisse geplanter Jobs`,
-  newResultsBody: 'Öffne den Posteingang, um sie zu lesen.'
+  newResultsBody: 'Öffne den Posteingang, um sie zu lesen.',
+  tabAll: 'Alle',
+  tabChats: 'Chats',
+  tabScheduled: 'Geplant',
+  emptyChatsTitle: 'Keine Chats warten auf dich',
+  emptyChatsDesc: 'Ungelesene Antworten und Chats, die auf deine Eingabe warten, erscheinen hier.',
+  attentionApproval: 'Freigabe',
+  attentionClarify: 'Frage',
+  attentionInput: 'Eingabe',
+  pendingAskTooltip: 'Beantworte zuerst die offene Anfrage',
+  kindChat: 'Chat',
+  kindScheduled: 'Geplant'
 }

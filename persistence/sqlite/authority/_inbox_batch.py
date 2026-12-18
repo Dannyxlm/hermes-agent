@@ -126,24 +126,25 @@ def inbox_settle(
     mode: str | None = None,
     limit: int = 200,
     live_busy_check: Callable[[list[str]], bool] | None = None,
-) -> tuple[list[str], list[str]]:
+    session_ids: set[str] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
     """Atomically settle one marked inbox item or all read idle ask-free inbox items (``mode='read'``).
 
-    Returns ``(settled_ids, previous_unread_ids)``.
+    Returns ``(settled_ids, previous_unread_ids, skipped_ids)``.
     """
     if session_id is not None and mode is not None:
         raise AuthorityRefusal("invalid_params", detail="specify either session_id or mode, not both")
     if session_id is None and mode != "read":
         raise AuthorityRefusal("invalid_params", detail="session_id or mode='read' is required")
 
-    def _do(conn) -> tuple[list[str], list[str]]:
+    def _do(conn) -> tuple[list[str], list[str], list[str]]:
         now = time.time()
         if session_id is not None:
             row = _load_marked_row(conn, session_id, marker_key)
             if row is None:
                 raise AuthorityRefusal("not_found")
             if bool(row.get("settled")):
-                return [], []
+                return [], [], []
             state = _inbox_row_state(row, marker_key)
             if state is None:
                 raise AuthorityRefusal("not_found")
@@ -160,29 +161,37 @@ def inbox_settle(
                 raise AuthorityRefusal("session_busy")
             read_stamp = max(now, float(row.get("last_active") or row.get("started_at") or 0.0))
             _settle_family(conn, family, now, read_stamp)
-            return [session_id], ([session_id] if unread else [])
+            return [session_id], ([session_id] if unread else []), []
 
         settled_ids: list[str] = []
+        skipped_ids: list[str] = []
         for row in _select_live_inbox_rows(conn, marker_key, limit):
+            sid = str(row["id"])
+            if session_ids is not None and sid not in session_ids:
+                continue
             state = _inbox_row_state(row, marker_key)
             if state is None:
                 continue
             _continued, unread, running = state
-            if running or unread:
+            if unread:
                 continue
-            sid = str(row["id"])
+            if running:
+                skipped_ids.append(sid)
+                continue
             family = _compression_family_on(holder, conn, sid) or [sid]
             check_ids = _idle_check_ids(conn, sid, family)
             try:
                 require_idle(holder, conn, check_ids)
             except (AuthorityRefusal, *_BUSY_GUARD_ERRORS):
+                skipped_ids.append(sid)
                 continue
             if live_busy_check is not None and live_busy_check(check_ids):
+                skipped_ids.append(sid)
                 continue
             read_stamp = max(now, float(row.get("last_active") or row.get("started_at") or 0.0))
             _settle_family(conn, family, now, read_stamp)
             settled_ids.append(sid)
-        return settled_ids, []
+        return settled_ids, [], skipped_ids
 
     return holder._execute_write(_do)
 

@@ -31,5 +31,16 @@ export const esInbox: InboxCopy = {
   undo: 'Deshacer',
   undoFailed: 'No se pudo deshacer',
   newResultsTitle: (count: number) => `${count} resultados nuevos de tareas programadas`,
-  newResultsBody: 'Abre la bandeja de entrada para leerlos.'
+  newResultsBody: 'Abre la bandeja de entrada para leerlos.',
+  tabAll: 'Todo',
+  tabChats: 'Chats',
+  tabScheduled: 'Programado',
+  emptyChatsTitle: 'No hay chats pendientes',
+  emptyChatsDesc: 'Las respuestas sin leer y los chats que esperan tu respuesta aparecen aquí.',
+  attentionApproval: 'Aprobación',
+  attentionClarify: 'Pregunta',
+  attentionInput: 'Entrada',
+  pendingAskTooltip: 'Responde primero la solicitud pendiente',
+  kindChat: 'Chat',
+  kindScheduled: 'Programado'
 }

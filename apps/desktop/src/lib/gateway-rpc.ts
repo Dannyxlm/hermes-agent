@@ -20,6 +20,49 @@ export function isOutOfSyncRpcParams(error: Error | string): boolean {
   return /out of sync \(different versions\)/i.test(error.toString())
 }
 
+const NON_PARAM_GATEWAY_REASONS = new Set([
+  'bot_chat_protected',
+  'not_found',
+  'pending_human_input',
+  'permission_denied',
+  'profile_mismatch',
+  'runtime_draining',
+  'runtime_retired',
+  'session_busy',
+  'storage_unavailable'
+])
+
+/** True when a gateway RPC rejected an added parameter (such as `scope` on `inbox.list`)
+ *  because the backend predates that schema extension: legacy `tui_gateway` returns `4000`
+ *  (`extra_forbidden`) and canonical `AuthorityConnection` returns `4001` (`invalid_params`).
+ *  Never matches domain refusals like `permission_denied`, `session_busy`, or `not_found`. */
+export function isUnsupportedRpcParamError(error: unknown): boolean {
+  const obj = error && typeof error === 'object' ? (error as { code?: unknown; data?: { reason?: unknown } }) : null
+  const code = obj?.code
+  const reason = typeof obj?.data?.reason === 'string' ? obj.data.reason : ''
+  const message = error instanceof Error ? error.message : String(error ?? '')
+
+  if (reason && NON_PARAM_GATEWAY_REASONS.has(reason)) {
+    return false
+  }
+
+  if (code === 4000) {
+    return true
+  }
+
+  if (code === 4001) {
+    if (reason === 'invalid_params' || /invalid_params|extra_forbidden|extra inputs|unexpected.*field/i.test(message)) {
+      return true
+    }
+
+    return !/permission_denied|not_found|session_busy|runtime_retired|runtime_draining|storage_unavailable|profile_mismatch/i.test(
+      message
+    )
+  }
+
+  return /invalid_params|extra_forbidden/i.test(message)
+}
+
 /** REST twin of isMissingRpcMethod: the route does not exist on this backend.
  *  Matches the backend catch-all ('404: {"detail":"No such API endpoint: …}'),
  *  FastAPI's bare 404 on headless serve — directly, or wrapped as "Error

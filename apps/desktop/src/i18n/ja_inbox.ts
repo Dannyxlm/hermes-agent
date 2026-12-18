@@ -30,5 +30,16 @@ export const jaInbox: InboxCopy = {
   undo: '元に戻す',
   undoFailed: '元に戻せませんでした',
   newResultsTitle: (count: number) => `スケジュール済みジョブの新しい結果が ${count} 件あります`,
-  newResultsBody: '受信トレイを開いて確認してください。'
+  newResultsBody: '受信トレイを開いて確認してください。',
+  tabAll: 'すべて',
+  tabChats: 'チャット',
+  tabScheduled: 'スケジュール',
+  emptyChatsTitle: '対応が必要なチャットはありません',
+  emptyChatsDesc: '未読の返信や入力待ちのチャットがここに表示されます。',
+  attentionApproval: '承認待ち',
+  attentionClarify: '質問',
+  attentionInput: '入力待ち',
+  pendingAskTooltip: '先に保留中のリクエストに回答してください',
+  kindChat: 'チャット',
+  kindScheduled: 'スケジュール'
 }

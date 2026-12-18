@@ -190,13 +190,14 @@ class SQLiteSessionRuntimeRepository:
         mode: str | None = None,
         limit: int = 200,
         live_busy_check=None,
-    ) -> tuple[list[str], list[str]]:
+        session_ids: set[str] | None = None,
+    ) -> tuple[list[str], list[str], list[str]]:
         """Atomically settle one marked inbox item or all read idle ask-free inbox items (``mode='read'``)."""
         from ._inbox_batch import inbox_settle
         with refused():
             return inbox_settle(
                 self._store.holder(), marker_key, session_id=session_id, mode=mode,
-                limit=limit, live_busy_check=live_busy_check,
+                limit=limit, live_busy_check=live_busy_check, session_ids=session_ids,
             )
 
     def inbox_unsettle(
@@ -211,6 +212,48 @@ class SQLiteSessionRuntimeRepository:
         with refused():
             return inbox_unsettle(
                 self._store.holder(), marker_key, session_ids, restore_unread_ids=restore_unread_ids,
+            )
+
+    def inbox_running_chat_ids(self, session_ids: list[str]) -> set[str]:
+        """Return the subset of *session_ids* with an active admission, worker execution, or live turn lease."""
+        from ._inbox_chat_batch import inbox_running_chat_ids
+        with refused():
+            return inbox_running_chat_ids(self._store.holder(), session_ids)
+
+    def inbox_mark_chats_read(self, session_ids: list[str], *, read: bool = True) -> list[str]:
+        """Atomically update ``last_read_at`` watermarks across every requested chat's compression lineage."""
+        from ._inbox_chat_batch import inbox_mark_chats_read
+        with refused():
+            return inbox_mark_chats_read(self._store.holder(), session_ids, read=read)
+
+    def inbox_settle_chats(
+        self,
+        session_ids: list[str],
+        *,
+        require_read: bool = False,
+        skip_pinned: bool = False,
+        single: bool = False,
+        live_busy_check=None,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Atomically settle authorized user chats for Unified Inbox."""
+        from ._inbox_chat_batch import inbox_settle_chats
+        with refused():
+            return inbox_settle_chats(
+                self._store.holder(), session_ids, require_read=require_read,
+                skip_pinned=skip_pinned, single=single, live_busy_check=live_busy_check,
+            )
+
+    def inbox_unsettle_chats(
+        self,
+        session_ids: list[str],
+        *,
+        restore_unread_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Atomically restore settled=0 (and optional unread watermarks) on authorized chats."""
+        from ._inbox_chat_batch import inbox_unsettle_chats
+        with refused():
+            return inbox_unsettle_chats(
+                self._store.holder(), session_ids, restore_unread_ids=restore_unread_ids,
             )
 
     def forget_finished_viewer_closes(self, epoch: int) -> int:

@@ -30357,9 +30357,71 @@
         "title": "InboxAssistantReply",
         "type": "object"
       },
+      "InboxAttention": {
+        "additionalProperties": false,
+        "description": "Pending human-input ask summary pinned on an Inbox chat row.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "approval",
+              "clarify",
+              "input"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision"
+          }
+        },
+        "required": [
+          "kind",
+          "count"
+        ],
+        "title": "InboxAttention",
+        "type": "object"
+      },
+      "InboxCounts": {
+        "additionalProperties": false,
+        "description": "Per-tab Inbox item counts across unified scopes.",
+        "properties": {
+          "all": {
+            "title": "All",
+            "type": "integer"
+          },
+          "chats": {
+            "title": "Chats",
+            "type": "integer"
+          },
+          "scheduled": {
+            "title": "Scheduled",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "all",
+          "chats",
+          "scheduled"
+        ],
+        "title": "InboxCounts",
+        "type": "object"
+      },
       "InboxItem": {
         "additionalProperties": false,
-        "description": "A scheduled job's finished (or still running) run session filed into the profile's Inbox.",
+        "description": "A scheduled job's run session or an unread/attention-bearing chat filed in the profile's Inbox.",
         "properties": {
           "session_id": {
             "title": "Session Id",
@@ -30388,6 +30450,81 @@
           "running": {
             "title": "Running",
             "type": "boolean"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "scheduled",
+                  "chat"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Kind"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Project Id"
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cwd"
+          },
+          "attention": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InboxAttention"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -30468,6 +30605,16 @@
             ],
             "default": null,
             "title": "Known Revision"
+          },
+          "scope": {
+            "default": "scheduled",
+            "enum": [
+              "scheduled",
+              "chats",
+              "all"
+            ],
+            "title": "Scope",
+            "type": "string"
           }
         },
         "title": "InboxListParams",
@@ -30510,6 +30657,17 @@
             ],
             "default": null,
             "title": "Unchanged"
+          },
+          "counts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InboxCounts"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -30532,6 +30690,16 @@
             ],
             "default": null,
             "title": "Profile"
+          },
+          "scope": {
+            "default": "scheduled",
+            "enum": [
+              "scheduled",
+              "chats",
+              "all"
+            ],
+            "title": "Scope",
+            "type": "string"
           }
         },
         "title": "InboxReadAllParams",
@@ -30581,6 +30749,16 @@
             "default": true,
             "title": "Read",
             "type": "boolean"
+          },
+          "scope": {
+            "default": "scheduled",
+            "enum": [
+              "scheduled",
+              "chats",
+              "all"
+            ],
+            "title": "Scope",
+            "type": "string"
           }
         },
         "required": [
@@ -30647,6 +30825,31 @@
             ],
             "default": null,
             "title": "Mode"
+          },
+          "scope": {
+            "default": "scheduled",
+            "enum": [
+              "scheduled",
+              "chats",
+              "all"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Ids"
           }
         },
         "title": "InboxSettleParams",
@@ -30668,6 +30871,21 @@
             },
             "title": "Previous Unread Ids",
             "type": "array"
+          },
+          "skipped_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Skipped Ids"
           },
           "unread_count": {
             "title": "Unread Count",
@@ -30772,6 +30990,16 @@
             ],
             "default": null,
             "title": "Restore Unread Ids"
+          },
+          "scope": {
+            "default": "scheduled",
+            "enum": [
+              "scheduled",
+              "chats",
+              "all"
+            ],
+            "title": "Scope",
+            "type": "string"
           }
         },
         "required": [
@@ -69915,7 +70143,7 @@
     },
     {
       "name": "inbox.list",
-      "summary": "The owning profile's Inbox: cron run sessions filed by deliver=inbox, newest first.",
+      "summary": "The owning profile's Inbox: scheduled runs and (when scope='chats'|'all') unread/pending-ask chats.",
       "params": [
         {
           "name": "params",
@@ -69951,7 +70179,7 @@
     },
     {
       "name": "inbox.read_all",
-      "summary": "Mark every currently unread non-settled Inbox item read across its full lineage in one transaction.",
+      "summary": "Mark every currently unread non-settled Inbox item in scope read across its full lineage (never settles).",
       "params": [
         {
           "name": "params",
@@ -69969,7 +70197,7 @@
     },
     {
       "name": "inbox.settle",
-      "summary": "Atomically settle one idle marked Inbox item (session_id) or all read idle ask-free Inbox items (mode='read').",
+      "summary": "Atomically settle one idle Inbox item (session_id) or all read idle unpinned ask-free items (mode='read').",
       "params": [
         {
           "name": "params",
@@ -69987,7 +70215,7 @@
     },
     {
       "name": "inbox.unsettle",
-      "summary": "Restore settled=0 (and optional unread watermarks) on a batch of marked Inbox items for one-click Undo.",
+      "summary": "Restore settled=0 (and optional unread watermarks) on a batch of Inbox items for one-click Undo.",
       "params": [
         {
           "name": "params",

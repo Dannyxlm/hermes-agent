@@ -536,14 +536,33 @@ canonical_method("cron.cancel", params=CronAdmissionParams, result=CronCancelRes
 
 # ── inbox (gateway/session_inbox.py) ──────────────────────────────────────────────────────────
 
+InboxScope = Literal["scheduled", "chats", "all"]
+
+
+class InboxAttention(Result):
+    """Pending human-input ask summary pinned on an Inbox chat row."""
+
+    kind: Literal["approval", "clarify", "input"]
+    count: int
+    revision: str | None = None
+
+
+class InboxCounts(Result):
+    """Per-tab Inbox item counts across unified scopes."""
+
+    all: int
+    chats: int
+    scheduled: int
+
 
 class InboxListParams(ProfileParams):
     limit: int = 50
     known_revision: str | None = None
+    scope: InboxScope = "scheduled"
 
 
 class InboxItem(Result):
-    """A scheduled job's finished (or still running) run session filed into the profile's Inbox."""
+    """A scheduled job's run session or an unread/attention-bearing chat filed in the profile's Inbox."""
 
     session_id: str
     job_id: str
@@ -552,6 +571,12 @@ class InboxItem(Result):
     preview: str
     unread: bool
     running: bool
+    kind: Literal["scheduled", "chat"] | None = None
+    title: str | None = None
+    source: str | None = None
+    project_id: str | None = None
+    cwd: str | None = None
+    attention: InboxAttention | None = None
 
 
 class InboxListResult(Result):
@@ -559,15 +584,17 @@ class InboxListResult(Result):
     unread_count: int
     revision: str | None = None
     unchanged: bool | None = None
+    counts: InboxCounts | None = None
 
 
 canonical_method("inbox.list", params=InboxListParams, result=InboxListResult,
-                 doc="The owning profile's Inbox: cron run sessions filed by deliver=inbox, newest first.")
+                 doc="The owning profile's Inbox: scheduled runs and (when scope='chats'|'all') unread/pending-ask chats.")
 
 
 class InboxReadParams(ProfileParams):
     session_id: str
     read: bool = True
+    scope: InboxScope = "scheduled"
 
 
 class InboxReadResult(Result):
@@ -580,7 +607,7 @@ canonical_method("inbox.read", params=InboxReadParams, result=InboxReadResult,
 
 
 class InboxReadAllParams(ProfileParams):
-    pass
+    scope: InboxScope = "scheduled"
 
 
 class InboxReadAllResult(Result):
@@ -589,27 +616,31 @@ class InboxReadAllResult(Result):
 
 
 canonical_method("inbox.read_all", params=InboxReadAllParams, result=InboxReadAllResult,
-                 doc="Mark every currently unread non-settled Inbox item read across its full lineage in one transaction.")
+                 doc="Mark every currently unread non-settled Inbox item in scope read across its full lineage (never settles).")
 
 
 class InboxSettleParams(ProfileParams):
     session_id: str | None = None
     mode: Literal["read"] | None = None
+    scope: InboxScope = "scheduled"
+    session_ids: list[str] | None = None
 
 
 class InboxSettleResult(Result):
     settled_ids: list[str] = Field(default_factory=list)
     previous_unread_ids: list[str] = Field(default_factory=list)
+    skipped_ids: list[str] | None = None
     unread_count: int
 
 
 canonical_method("inbox.settle", params=InboxSettleParams, result=InboxSettleResult,
-                 doc="Atomically settle one idle marked Inbox item (session_id) or all read idle ask-free Inbox items (mode='read').")
+                 doc="Atomically settle one idle Inbox item (session_id) or all read idle unpinned ask-free items (mode='read').")
 
 
 class InboxUnsettleParams(ProfileParams):
     session_ids: list[str]
     restore_unread_ids: list[str] | None = None
+    scope: InboxScope = "scheduled"
 
 
 class InboxUnsettleResult(Result):
@@ -618,7 +649,7 @@ class InboxUnsettleResult(Result):
 
 
 canonical_method("inbox.unsettle", params=InboxUnsettleParams, result=InboxUnsettleResult,
-                 doc="Restore settled=0 (and optional unread watermarks) on a batch of marked Inbox items for one-click Undo.")
+                 doc="Restore settled=0 (and optional unread watermarks) on a batch of Inbox items for one-click Undo.")
 
 
 class KanbanRunParams(Params):

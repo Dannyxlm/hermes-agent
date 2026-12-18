@@ -7026,14 +7026,16 @@ export interface InboxListParams {
   profile?: string | null
   limit?: number
   known_revision?: string | null
+  scope?: 'scheduled' | 'chats' | 'all'
 }
 export interface InboxListResult {
   items?: InboxItem[]
   unread_count: number
   revision?: string | null
   unchanged?: boolean | null
+  counts?: InboxCounts | null
 }
-/** A scheduled job's finished (or still running) run session filed into the profile's Inbox. */
+/** A scheduled job's run session or an unread/attention-bearing chat filed in the profile's Inbox. */
 export interface InboxItem {
   session_id: string
   job_id: string
@@ -7042,11 +7044,30 @@ export interface InboxItem {
   preview: string
   unread: boolean
   running: boolean
+  kind?: 'scheduled' | 'chat' | null
+  title?: string | null
+  source?: string | null
+  project_id?: string | null
+  cwd?: string | null
+  attention?: InboxAttention | null
+}
+/** Pending human-input ask summary pinned on an Inbox chat row. */
+export interface InboxAttention {
+  kind: 'approval' | 'clarify' | 'input'
+  count: number
+  revision?: string | null
+}
+/** Per-tab Inbox item counts across unified scopes. */
+export interface InboxCounts {
+  all: number
+  chats: number
+  scheduled: number
 }
 export interface InboxReadParams {
   profile?: string | null
   session_id: string
   read?: boolean
+  scope?: 'scheduled' | 'chats' | 'all'
 }
 export interface InboxReadResult {
   session_id: string
@@ -7054,6 +7075,7 @@ export interface InboxReadResult {
 }
 export interface InboxReadAllParams {
   profile?: string | null
+  scope?: 'scheduled' | 'chats' | 'all'
 }
 export interface InboxReadAllResult {
   updated_ids?: string[]
@@ -7063,16 +7085,20 @@ export interface InboxSettleParams {
   profile?: string | null
   session_id?: string | null
   mode?: 'read' | null
+  scope?: 'scheduled' | 'chats' | 'all'
+  session_ids?: string[] | null
 }
 export interface InboxSettleResult {
   settled_ids?: string[]
   previous_unread_ids?: string[]
+  skipped_ids?: string[] | null
   unread_count: number
 }
 export interface InboxUnsettleParams {
   profile?: string | null
   session_ids: string[]
   restore_unread_ids?: string[] | null
+  scope?: 'scheduled' | 'chats' | 'all'
 }
 export interface InboxUnsettleResult {
   unsettled_ids?: string[]
@@ -9753,15 +9779,15 @@ export interface CanonicalRpcMethods {
   'groups.peer.revoke': { params: CanonicalGroupsPeerRevokeParams; result: GroupsPeerRevokeResult }
   'groups.retry': { params: CanonicalRoomAttemptParams; result: GroupsRetryResult }
   'image.attach_bytes': { params: ImageAttachBytesParams; result: CanonicalAttachedImageResult }
-  /** The owning profile's Inbox: cron run sessions filed by deliver=inbox, newest first. */
+  /** The owning profile's Inbox: scheduled runs and (when scope='chats'|'all') unread/pending-ask chats. */
   'inbox.list': { params: InboxListParams; result: InboxListResult }
   /** Mark one Inbox item read (or unread): the session's shared last_read_at watermark. */
   'inbox.read': { params: InboxReadParams; result: InboxReadResult }
-  /** Mark every currently unread non-settled Inbox item read across its full lineage in one transaction. */
+  /** Mark every currently unread non-settled Inbox item in scope read across its full lineage (never settles). */
   'inbox.read_all': { params: InboxReadAllParams; result: InboxReadAllResult }
-  /** Atomically settle one idle marked Inbox item (session_id) or all read idle ask-free Inbox items (mode='read'). */
+  /** Atomically settle one idle Inbox item (session_id) or all read idle unpinned ask-free items (mode='read'). */
   'inbox.settle': { params: InboxSettleParams; result: InboxSettleResult }
-  /** Restore settled=0 (and optional unread watermarks) on a batch of marked Inbox items for one-click Undo. */
+  /** Restore settled=0 (and optional unread watermarks) on a batch of Inbox items for one-click Undo. */
   'inbox.unsettle': { params: InboxUnsettleParams; result: InboxUnsettleResult }
   /** Native-owner only: admit the dispatcher's current claim on a kanban task. */
   'kanban.run': { params: KanbanRunParams; result: KanbanRunResult }

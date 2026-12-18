@@ -1,10 +1,27 @@
 import { atom, type WritableAtom } from 'nanostores'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { dispatchNativeNotification, notify, requestGatewayForAgent } = vi.hoisted(() => ({
+const {
+  dispatchNativeNotification,
+  notify,
+  requestGatewayForAgent,
+  syncSidebarOnInboxSettled,
+  syncSidebarOnInboxUnsettled
+} = vi.hoisted(() => ({
   dispatchNativeNotification: vi.fn(),
   notify: vi.fn(),
-  requestGatewayForAgent: vi.fn()
+  requestGatewayForAgent: vi.fn(),
+  syncSidebarOnInboxSettled: vi.fn((_owner: unknown, items: Array<{ session_id: string }>) =>
+    items.map(entry => ({
+      previousPinnedList: [],
+      projectId: null,
+      row: null,
+      rowIds: [entry.session_id],
+      sessionId: entry.session_id,
+      wasPinned: false
+    }))
+  ),
+  syncSidebarOnInboxUnsettled: vi.fn()
 }))
 
 vi.mock('@/app/routes', () => ({ INBOX_ROUTE: '/inbox' }))
@@ -12,6 +29,7 @@ vi.mock('@/store/connections', () => ({ $activeConnectionId: atom<null | string>
 vi.mock('@/store/gateway', () => ({ requestGatewayForAgent }))
 vi.mock('@/store/profile', () => ({ $activeGatewayProfile: atom('default') }))
 vi.mock('@/store/session', () => ({ $gatewayState: atom('open'), $sessions: atom([]) }))
+vi.mock('@/store/sidebar-settled', () => ({ syncSidebarOnInboxSettled, syncSidebarOnInboxUnsettled }))
 vi.mock('@/store/native-notifications', () => ({ dispatchNativeNotification }))
 vi.mock('@/store/notifications', () => ({ notify }))
 
@@ -22,10 +40,13 @@ import { $gatewayState, $sessions } from '@/store/session'
 
 import {
   $inboxAvailable,
+  $inboxCounts,
   $inboxItems,
   $inboxLoaded,
   $inboxLoadError,
   $inboxSettleAvailable,
+  $inboxTab,
+  $inboxUnifiedAvailable,
   $inboxUnreadCount,
   _resetInboxForTests,
   clearReadInboxItems,
@@ -34,6 +55,7 @@ import {
   markInboxItemRead,
   markInboxItemsUnread,
   refreshInbox,
+  setInboxTab,
   settleInboxItem,
   unsettleInboxItems,
   watchInbox
@@ -68,22 +90,30 @@ beforeEach(() => {
   dispatchNativeNotification.mockReset()
   notify.mockReset()
   requestGatewayForAgent.mockReset()
+  syncSidebarOnInboxSettled.mockClear()
+  syncSidebarOnInboxUnsettled.mockClear()
 })
 
 describe('inbox store', () => {
-  it('skips unrelated edits but catches a continued run, compression and a trailing deletion', async () => {
+  it('skips unrelated edits in legacy scheduled mode but catches continued runs, compression and deletions', async () => {
     vi.useFakeTimers()
     resetLiveSync()
     $sessions.set([{ id: 'ordinary', source: 'desktop' }, { id: 'continued', source: 'desktop' }] as never)
+    // Simulate legacy server answering 4001 on `scope` so scheduled-only mode latches.
+    requestGatewayForAgent.mockRejectedValueOnce(
+      Object.assign(new Error('invalid_params'), { code: 4001, data: { reason: 'invalid_params' } })
+    )
     serveList([item('continued')])
     const stop = watchInbox()
     try {
       await vi.advanceTimersByTimeAsync(0)
+      expect($inboxUnifiedAvailable.get()).toBe(false)
+      const callsAfterBoot = requestGatewayForAgent.mock.calls.length
       const change = (seq: number, id: string) =>
         notifySessionsChanged({ changes: [{ profile: 'default', seq, session_ids: [id] }] })
       change(1, 'ordinary')
       await vi.advanceTimersByTimeAsync(1600)
-      expect(requestGatewayForAgent).toHaveBeenCalledTimes(1)
+      expect(requestGatewayForAgent).toHaveBeenCalledTimes(callsAfterBoot)
       serveList([item('continued', { unread: false })])
       change(2, 'continued')
       await vi.advanceTimersByTimeAsync(1500)
@@ -97,7 +127,7 @@ describe('inbox store', () => {
       notifySessionsChanged({ changes: [{ deleted_ids: ['new-tip'], profile: 'default', seq: 5 }] })
       await vi.advanceTimersByTimeAsync(1500)
       expect($inboxItems.get()).toEqual([])
-      expect(requestGatewayForAgent).toHaveBeenCalledTimes(4)
+      expect(requestGatewayForAgent).toHaveBeenCalledTimes(callsAfterBoot + 3)
       expect(notify).toHaveBeenCalledOnce()
     } finally {
       stop()
@@ -201,7 +231,10 @@ describe('inbox store', () => {
     requestGatewayForAgent.mockResolvedValueOnce({})
     await markInboxItemRead('a')
 
-    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(1, 'homelab', 'marina', 'inbox.list', { limit: 200 })
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(1, 'homelab', 'marina', 'inbox.list', {
+      limit: 200,
+      scope: 'all'
+    })
     expect(requestGatewayForAgent).toHaveBeenNthCalledWith(2, 'homelab', 'marina', 'inbox.read', {
       read: true,
       session_id: 'a'
@@ -234,11 +267,14 @@ describe('inbox store', () => {
     stop()
   })
 
-  it('asks for the whole server window so every counted unread run is listed', async () => {
+  it('asks for the whole server window with scope=all so every counted unread item is listed', async () => {
     serveList([item('a')])
     await refreshInbox()
 
-    expect(requestGatewayForAgent).toHaveBeenCalledWith('local', 'default', 'inbox.list', { limit: 200 })
+    expect(requestGatewayForAgent).toHaveBeenCalledWith('local', 'default', 'inbox.list', {
+      limit: 200,
+      scope: 'all'
+    })
   })
 
   it('flags a failed first load (not a missing method) and clears it once a list lands', async () => {
@@ -377,5 +413,124 @@ describe('inbox store', () => {
     requestGatewayForAgent.mockResolvedValueOnce({ session_id: 'b', unread: false })
     await markInboxItemRead('b', true)
     expect($inboxUnreadCount.get()).toBe(0)
+  })
+
+  it('falls back cleanly to scheduled-only on 4000 / 4001 invalid_params and latches per connection', async () => {
+    // 4001 invalid_params on `local` connection latches fallback and retries without `scope`.
+    requestGatewayForAgent.mockRejectedValueOnce(
+      Object.assign(new Error('invalid_params'), { code: 4001, data: { fields: ['scope'], reason: 'invalid_params' } })
+    )
+    serveList([item('legacy-run')])
+    await refreshInbox()
+
+    expect($inboxUnifiedAvailable.get()).toBe(false)
+    expect($inboxTab.get()).toBe('scheduled')
+    expect($inboxItems.get().map(e => e.session_id)).toEqual(['legacy-run'])
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(1, 'local', 'default', 'inbox.list', {
+      limit: 200,
+      scope: 'all'
+    })
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(2, 'local', 'default', 'inbox.list', { limit: 200 })
+
+    // Next refresh on same connection goes straight to scheduled-only without re-probing `scope`.
+    serveList([item('legacy-run')])
+    await refreshInbox()
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(3, 'local', 'default', 'inbox.list', { limit: 200 })
+
+    // Switching to another connection probes `scope: 'all'` fresh; 4000 extra_forbidden also falls back cleanly.
+    $activeConnectionId.set('older-tui')
+    requestGatewayForAgent.mockRejectedValueOnce(Object.assign(new Error('extra_forbidden: scope'), { code: 4000 }))
+    serveList([item('tui-run')])
+    await refreshInbox()
+    expect($inboxUnifiedAvailable.get()).toBe(false)
+    expect($inboxItems.get().map(e => e.session_id)).toEqual(['tui-run'])
+
+    // Switching to a modern connection keeps unified mode enabled.
+    $activeConnectionId.set('modern-cloud')
+    serveList([item('c1', { kind: 'chat', title: 'Deploy chat' }), item('s1', { kind: 'scheduled' })])
+    await refreshInbox()
+    expect($inboxUnifiedAvailable.get()).toBe(true)
+    expect($inboxTab.get()).toBe('all')
+    expect($inboxCounts.get()).toEqual({ all: 2, chats: 1, scheduled: 1 })
+  })
+
+  it('does not latch legacy fallback on a non-param 4001 refusal such as permission_denied', async () => {
+    requestGatewayForAgent.mockRejectedValueOnce(
+      Object.assign(new Error('permission_denied'), { code: 4001, data: { reason: 'permission_denied' } })
+    )
+    await refreshInbox()
+
+    expect($inboxUnifiedAvailable.get()).toBe(true)
+    expect($inboxLoadError.get()).toBe(true)
+  })
+
+  it('scopes markAllInboxRead and clearReadInboxItems to active tab, protects pending asks, and syncs sidebar eviction', async () => {
+    const chatAsk = item('chat-ask', {
+      attention: { count: 1, kind: 'approval' },
+      delivered_at: 400,
+      kind: 'chat',
+      title: 'Approve deploy',
+      unread: false
+    })
+    const chatUnread = item('chat-unread', {
+      delivered_at: 300,
+      kind: 'chat',
+      project_id: 'proj-1',
+      title: 'Fix bug',
+      unread: true
+    })
+    const chatRead = item('chat-read', {
+      delivered_at: 250,
+      kind: 'chat',
+      project_id: 'proj-1',
+      title: 'Reviewed PR',
+      unread: false
+    })
+    const schedUnread = item('sched-1', { delivered_at: 200, kind: 'scheduled', unread: true })
+
+    serveList([chatAsk, chatUnread, chatRead, schedUnread])
+    await refreshInbox()
+    expect($inboxCounts.get()).toEqual({ all: 4, chats: 3, scheduled: 1 })
+
+    // Pending-ask chat refuses single-row settle locally without sending an RPC.
+    const askRes = await settleInboxItem('chat-ask')
+    expect(askRes.settledIds).toEqual([])
+    expect(requestGatewayForAgent).toHaveBeenCalledTimes(1)
+
+    // Scoped Mark all read on Chats tab marks only chat-unread and preserves sched-1 unread!
+    setInboxTab('chats')
+    requestGatewayForAgent.mockResolvedValueOnce({ unread_count: 0, updated_ids: ['chat-unread'] })
+    const readRes = await markAllInboxRead()
+    expect(readRes.updatedIds).toEqual(['chat-unread'])
+    expect(requestGatewayForAgent).toHaveBeenLastCalledWith('local', 'default', 'inbox.read_all', { scope: 'chats' })
+    expect($inboxUnreadCount.get()).toBe(1)
+
+    // Scoped Clear read on Chats tab settles read idle chats (skipping chat-ask), syncs sidebar eviction, and supports Undo!
+    requestGatewayForAgent.mockResolvedValueOnce({
+      previous_unread_ids: [],
+      settled_ids: ['chat-unread', 'chat-read'],
+      skipped_ids: [],
+      unread_count: 0
+    })
+    const clearRes = await clearReadInboxItems()
+    expect(clearRes.settledIds).toEqual(['chat-unread', 'chat-read'])
+    expect(requestGatewayForAgent).toHaveBeenLastCalledWith('local', 'default', 'inbox.settle', {
+      mode: 'read',
+      scope: 'chats',
+      session_ids: ['chat-unread', 'chat-read']
+    })
+    expect(syncSidebarOnInboxSettled).toHaveBeenCalledTimes(1)
+    expect($inboxItems.get().map(e => e.session_id)).toEqual(['chat-ask', 'sched-1'])
+    expect($inboxCounts.get()).toEqual({ all: 2, chats: 1, scheduled: 1 })
+
+    // Undo restores both chats in /inbox AND rolls back sidebar eviction via syncSidebarOnInboxUnsettled.
+    requestGatewayForAgent.mockResolvedValueOnce({ unread_count: 1, unsettled_ids: ['chat-unread', 'chat-read'] })
+    await unsettleInboxItems(clearRes.settledIds, [], clearRes.settledItems, clearRes.sidebarSnapshots)
+    expect(syncSidebarOnInboxUnsettled).toHaveBeenCalledTimes(1)
+    expect($inboxCounts.get()).toEqual({ all: 4, chats: 3, scheduled: 1 })
+    expect(requestGatewayForAgent).toHaveBeenLastCalledWith('local', 'default', 'inbox.unsettle', {
+      scope: 'all',
+      session_ids: ['chat-unread', 'chat-read']
+    })
   })
 })

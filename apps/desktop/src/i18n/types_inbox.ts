@@ -35,4 +35,15 @@ export interface InboxCopy {
   /** Alert title when several results landed at once. */
   newResultsTitle: (count: number) => string
   newResultsBody: string
+  tabAll: string
+  tabChats: string
+  tabScheduled: string
+  emptyChatsTitle: string
+  emptyChatsDesc: string
+  attentionApproval: string
+  attentionClarify: string
+  attentionInput: string
+  pendingAskTooltip: string
+  kindChat: string
+  kindScheduled: string
 }

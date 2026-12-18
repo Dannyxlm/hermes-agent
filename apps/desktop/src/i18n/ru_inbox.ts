@@ -31,5 +31,16 @@ export const ruInbox: InboxCopy = {
   undo: 'Отменить',
   undoFailed: 'Не удалось отменить',
   newResultsTitle: (count: number) => `Новых результатов запланированных задач: ${count}`,
-  newResultsBody: 'Откройте «Входящие», чтобы прочитать их.'
+  newResultsBody: 'Откройте «Входящие», чтобы прочитать их.',
+  tabAll: 'Все',
+  tabChats: 'Чаты',
+  tabScheduled: 'Запланированные',
+  emptyChatsTitle: 'Нет чатов, требующих внимания',
+  emptyChatsDesc: 'Здесь появляются непрочитанные ответы и чаты, ожидающие вашего ответа.',
+  attentionApproval: 'Подтверждение',
+  attentionClarify: 'Вопрос',
+  attentionInput: 'Ввод',
+  pendingAskTooltip: 'Сначала ответьте на ожидающий запрос',
+  kindChat: 'Чат',
+  kindScheduled: 'По расписанию'
 }
