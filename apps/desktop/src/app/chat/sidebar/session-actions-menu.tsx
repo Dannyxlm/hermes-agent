@@ -538,6 +538,60 @@ function openInNewTabMenuItem({
   }
 }
 
+function buildSettleDangerItems(options: {
+  archived: boolean
+  idleWorkerCount: number
+  onSettle?: () => void
+  onSettleWithWorkers?: () => void
+  running: boolean
+  settleAfterRun: boolean
+  settled: boolean
+  t: ReturnType<typeof useI18n>['t']
+}): ActionItemSpec[] {
+  if (options.archived) {
+    return []
+  }
+
+  const sc = settledCopy(options.t)
+  const items: ActionItemSpec[] = []
+
+  if (options.onSettle) {
+    const label = options.settled
+      ? sc.unsettle
+      : options.settleAfterRun
+        ? sc.cancelSettleWhenDone
+        : options.running
+          ? sc.settleWhenDone
+          : sc.settle
+    const icon = options.settled ? 'history' : options.running || options.settleAfterRun ? 'clock' : 'check'
+    const onSettle = options.onSettle
+
+    items.push({
+      icon,
+      label,
+      onSelect: () => {
+        triggerHaptic('selection')
+        onSettle()
+      }
+    })
+  }
+
+  if (!options.settled && options.onSettleWithWorkers && options.idleWorkerCount > 0) {
+    const onSettleWithWorkers = options.onSettleWithWorkers
+
+    items.push({
+      icon: 'check-all',
+      label: sc.settleWithWorkers(options.idleWorkerCount),
+      onSelect: () => {
+        triggerHaptic('selection')
+        onSettleWithWorkers()
+      }
+    })
+  }
+
+  return items
+}
+
 function useSessionActions({
   sessionId,
   title,
@@ -817,41 +871,17 @@ function useSessionActions({
       : []
 
   // DANGER — put it away / destroy it (delete stays last, destructive-red).
-  const sc = settledCopy(t)
-  const settleLabel = settled
-    ? sc.unsettle
-    : settleAfterRun
-      ? sc.cancelSettleWhenDone
-      : running
-        ? sc.settleWhenDone
-        : sc.settle
-  const settleIcon = settled ? 'history' : running || settleAfterRun ? 'clock' : 'check'
-
   const dangerItems: ActionItemSpec[] = [
-    ...(!archived && onSettle
-      ? [
-          spec({
-            icon: settleIcon,
-            label: settleLabel,
-            onSelect: () => {
-              triggerHaptic('selection')
-              onSettle()
-            }
-          })
-        ]
-      : []),
-    ...(!archived && !settled && onSettleWithWorkers && idleWorkerCount > 0
-      ? [
-          spec({
-            icon: 'check-all',
-            label: sc.settleWithWorkers(idleWorkerCount),
-            onSelect: () => {
-              triggerHaptic('selection')
-              onSettleWithWorkers()
-            }
-          })
-        ]
-      : []),
+    ...buildSettleDangerItems({
+      archived,
+      idleWorkerCount,
+      onSettle,
+      onSettleWithWorkers,
+      running,
+      settleAfterRun,
+      settled,
+      t
+    }),
     spec({
       disabled: !onArchive,
       // Already archived (the Archived view): the same verb restores the row

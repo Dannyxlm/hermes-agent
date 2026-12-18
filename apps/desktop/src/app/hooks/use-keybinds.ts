@@ -718,24 +718,7 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
 
       // Unbound printable → type-to-focus. Bound chords (shift+n, …) win above.
       if (!actionIds) {
-        if (
-          combo === 'mod+z' &&
-          !isEditableTarget(event.target) &&
-          !isFocusWithin('[data-interactive-terminal], [role="dialog"], [role="alertdialog"], [role="menu"]') &&
-          undoLastSettle()
-        ) {
-          event.preventDefault()
-          markKeybindHandled(event)
-
-          return
-        }
-
-        const typeChar = typeToFocusChar(event)
-
-        if (typeChar && composerFocusKeysAllowed(event, 'type')) {
-          event.preventDefault()
-          requestComposerFocus('active', { typeChar })
-        }
+        handleUnboundKey(event, combo)
 
         return
       }
@@ -856,4 +839,25 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
       window.removeEventListener('keydown', handleComposerFocusChord)
     }
   }, [])
+}
+
+function handleUnboundKey(event: KeyboardEvent, combo: string): void {
+  if (
+    combo === 'mod+z' &&
+    !isEditableTarget(event.target) &&
+    !isFocusWithin('[data-interactive-terminal], [role="dialog"], [role="alertdialog"], [role="menu"]') &&
+    undoLastSettle()
+  ) {
+    event.preventDefault()
+    markKeybindHandled(event)
+
+    return
+  }
+
+  const typeChar = typeToFocusChar(event)
+
+  if (typeChar && composerFocusKeysAllowed(event, 'type')) {
+    event.preventDefault()
+    requestComposerFocus('active', { typeChar })
+  }
 }

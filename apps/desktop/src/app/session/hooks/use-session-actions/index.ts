@@ -112,7 +112,6 @@ import {
 import { closeSessionTile, dropSessionState, holdSessionOwnerUntilForeground, isSessionInForeground, knownOwnerForSession, openSessionTile, patchSessionTile, publishSessionState, releaseSessionOwnerHold } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
 import { forgetSessionUnread } from '@/store/session-unread'
-import { $archivedSessions } from '@/store/sidebar-archive'
 import { removeSessionFromSettledSlices } from '@/store/sidebar-settled'
 import { restoreSessionTodosFromSnapshot } from '@/store/todos'
 import { paintHoverOrIdbTranscriptPreview } from '@/store/transcript-hover-prefetch'
@@ -180,6 +179,7 @@ import {
   hasPersistedDisplayTranscriptProvenance,
   withoutTranscriptProvenance
 } from './transcript-provenance'
+import { runUnarchiveSession } from './unarchive-session'
 import { useNewSessionTile } from './use-new-session-tile'
 import { appendLiveSessionProjection, applyRuntimeInfo, applyStoredSessionPreviewRuntimeInfo, type BranchMessage, busyChangedDuringResume, cachedSessionRow, chatMessageArraysEquivalent, dedupeInflightUserAgainstTranscript, dropListedSession, findListedSession, goneSessionVerdict, isSessionGoneError, overlayConcurrentMessageChanges, patchSessionWorkspace, preserveEquivalentTranscript, preserveLocalPendingTurnMessages, removeRepresentedLocalLiveProjection, resolveResumedBusy, resolveSessionProfile, resolveStoredSession, restoreListedSession, selectBranchMessages, sessionMatchesStoredId, sessionShouldHaveTranscript, toBranchMessages, upsertOptimisticSession } from './utils'
 
@@ -2950,35 +2950,7 @@ export function useSessionActions({
   // Like Settings → Archived Chats: flip the flag off, drop the archived-view
   // row, and resurface the session in the sidebar without a full refresh.
   const unarchiveSession = useCallback(
-    async (storedSessionId: string, ownerRow?: SessionInfo) => {
-      clearNotifications()
-
-      const archived = ownerRow ?? $archivedSessions.get().find(s => sessionMatchesStoredId(s, storedSessionId))
-      const profile = archived?.profile?.trim() || (await resolveSessionProfile(storedSessionId))
-
-      try {
-        await setSessionArchived(storedSessionId, false, sessionOwnerRouteFromRow(archived) ?? profile)
-
-        // Drop the archived-view row first so the view reflects the restore
-        // even when the session cannot be re-listed below (e.g. it belongs to
-        // a profile the current query does not cover).
-        $archivedSessions.set(
-          $archivedSessions.get().filter(session => !sessionMatchesStoredId(session, storedSessionId))
-        )
-
-        if (archived) {
-          // Lift any optimistic eviction so the grouped tree shows it again,
-          // and re-list through the slice router so a messaging/cron row lands
-          // back in its own list, not the sessions one.
-          untombstoneSessions([storedSessionId, archived._lineage_root_id])
-          restoreListedSession({ ...archived, archived: false, ...(profile ? { profile } : {}) })
-        }
-
-        notify({ durationMs: 2_000, kind: 'success', message: copy.restored })
-      } catch (err) {
-        notifyError(err, copy.unarchiveFailed)
-      }
-    },
+    (storedSessionId: string, ownerRow?: SessionInfo) => runUnarchiveSession(storedSessionId, ownerRow, copy),
     [copy]
   )
 

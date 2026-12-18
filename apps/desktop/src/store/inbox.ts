@@ -251,15 +251,11 @@ function announce(fresh: InboxItem[]): void {
   })
 }
 
-function commit(response: InboxListResponse, fetchSeq: number): void {
-  if (response.unchanged && $inboxLoaded.get()) {
-    return
-  }
-
-  const rawItems = response.items ?? []
-  const rawById = new Map(rawItems.map(item => [item.session_id, item]))
-  rawItems.forEach((item, index) => state.knownOrder.set(item.session_id, index))
-
+function applySettledFences(
+  rawItems: InboxItem[],
+  rawById: Map<string, InboxItem>,
+  fetchSeq: number
+): { filtered: InboxItem[]; unreadDelta: number } {
   // Retire settled fences once a list fetched AFTER the settle completed lands.
   for (const [id, entry] of state.pendingSettled) {
     if (!entry.inFlight && (fetchSeq >= entry.seq || !rawById.has(id))) {
@@ -267,7 +263,6 @@ function commit(response: InboxListResponse, fetchSeq: number): void {
     }
   }
 
-  // Filter out items still fenced as optimistically settled.
   let unreadDelta = 0
   const filtered: InboxItem[] = []
 
@@ -285,7 +280,14 @@ function commit(response: InboxListResponse, fetchSeq: number): void {
     filtered.push(item)
   }
 
-  // Keep optimistically unsettled items visible until a post-unsettle list confirms them.
+  return { filtered, unreadDelta }
+}
+
+function collectInjectedUnsettled(
+  rawById: Map<string, InboxItem>,
+  fetchSeq: number
+): { injected: InboxItem[]; unreadDelta: number } {
+  let unreadDelta = 0
   const injected: InboxItem[] = []
 
   for (const [id, entry] of state.pendingUnsettled) {
@@ -301,31 +303,27 @@ function commit(response: InboxListResponse, fetchSeq: number): void {
     }
   }
 
-  const combined = injected.length > 0 ? mergeItemsChronologically(filtered, injected) : filtered
+  return { injected, unreadDelta }
+}
 
-  const items = combined.map(item => {
-    const writeEntry = state.pendingWrites.get(item.session_id)
+function applyPendingWriteOverlay(item: InboxItem, fetchSeq: number): InboxItem {
+  const writeEntry = state.pendingWrites.get(item.session_id)
 
-    if (!writeEntry) {
-      return item
-    }
+  if (!writeEntry) {
+    return item
+  }
 
-    if (!writeEntry.inFlight && fetchSeq >= writeEntry.seq) {
-      state.pendingWrites.delete(item.session_id)
+  if ((!writeEntry.inFlight && fetchSeq >= writeEntry.seq) || writeEntry.unread === item.unread) {
+    state.pendingWrites.delete(item.session_id)
 
-      return item
-    }
+    return item
+  }
 
-    if (writeEntry.unread === item.unread) {
-      state.pendingWrites.delete(item.session_id)
+  return { ...item, unread: writeEntry.unread }
+}
 
-      return item
-    }
-
-    return { ...item, unread: writeEntry.unread }
-  })
-
-  let unreadCount = (response.unread_count ?? rawItems.filter(item => item.unread).length) + unreadDelta
+function computePendingUnreadDelta(rawById: Map<string, InboxItem>): number {
+  let delta = 0
 
   for (const [id, writeEntry] of state.pendingWrites) {
     if (state.pendingSettled.has(id)) {
@@ -335,9 +333,29 @@ function commit(response: InboxListResponse, fetchSeq: number): void {
     const listed = rawById.get(id)
 
     if (listed && listed.unread !== writeEntry.unread) {
-      unreadCount += writeEntry.unread ? 1 : -1
+      delta += writeEntry.unread ? 1 : -1
     }
   }
+
+  return delta
+}
+
+function commit(response: InboxListResponse, fetchSeq: number): void {
+  if (response.unchanged && $inboxLoaded.get()) {
+    return
+  }
+
+  const rawItems = response.items ?? []
+  const rawById = new Map(rawItems.map(item => [item.session_id, item]))
+  rawItems.forEach((item, index) => state.knownOrder.set(item.session_id, index))
+
+  const { filtered, unreadDelta: settledDelta } = applySettledFences(rawItems, rawById, fetchSeq)
+  const { injected, unreadDelta: unsettledDelta } = collectInjectedUnsettled(rawById, fetchSeq)
+  const combined = injected.length > 0 ? mergeItemsChronologically(filtered, injected) : filtered
+  const items = combined.map(item => applyPendingWriteOverlay(item, fetchSeq))
+
+  const baseUnread = response.unread_count ?? rawItems.filter(item => item.unread).length
+  const unreadCount = baseUnread + settledDelta + unsettledDelta + computePendingUnreadDelta(rawById)
 
   const finished = items.filter(item => !item.running)
 

@@ -504,15 +504,8 @@ export function startSessionDrag(
       } else if (link) {
         // The "link to chat" drop: an @session chip in that surface's composer.
         requestComposerInsertRefs([sessionInlineRef(payload)], { target: link })
-      } else if (settleDropTarget) {
-        const row = draggedRow ?? fallbackSessionFromPayload(payload)
-        const projectId = settleDropTarget.startsWith('project:')
-          ? settleDropTarget.slice('project:'.length) || undefined
-          : undefined
-        void settleSession(row, { advanceIfOpen: true, projectId })
-      } else if (unsettleDrop) {
-        const row = draggedRow ?? fallbackSessionFromPayload(payload)
-        void unsettleSession(row)
+      } else if (commitSettleOrUnsettleDrop(payload, draggedRow, settleDropTarget, unsettleDrop)) {
+        // Handled by settle/unsettle shelf drop.
       } else if (pin || unpin) {
         // Same store calls as the row's own "Pin" / "Unpin" menu items.
         const session = $sessions.get().find(s => sessionMatchesStoredId(s, payload.id))
@@ -524,17 +517,52 @@ export function startSessionDrag(
           unpinSession(pinId)
         }
       } else if (moveToProject) {
-        // Dragging a settled chat onto a project row unsettles it AND moves it into that project.
-        if (isSettledDrag) {
-          const row = draggedRow ?? fallbackSessionFromPayload(payload)
-          void unsettleSession(row)
-        }
-        // Same RPC the row's own "Move to project" menu item calls — the drop
-        // is a shortcut onto that existing path, not a parallel one.
-        void moveSessionToProject(payload.id, moveToProject, payload.profile).catch(err =>
-          notifyError(err, translateNow('sidebar.projects.moveFailed'))
-        )
+        commitProjectRowDrop(payload, draggedRow, moveToProject, isSettledDrag)
       }
     }
   })
+}
+
+function commitSettleOrUnsettleDrop(
+  payload: SessionDragPayload,
+  draggedRow: SessionInfo | undefined,
+  settleDropTarget: string | null,
+  unsettleDrop: boolean
+): boolean {
+  if (settleDropTarget) {
+    const row = draggedRow ?? fallbackSessionFromPayload(payload)
+    const projectId = settleDropTarget.startsWith('project:')
+      ? settleDropTarget.slice('project:'.length) || undefined
+      : undefined
+    void settleSession(row, { advanceIfOpen: true, projectId })
+
+    return true
+  }
+
+  if (unsettleDrop) {
+    const row = draggedRow ?? fallbackSessionFromPayload(payload)
+    void unsettleSession(row)
+
+    return true
+  }
+
+  return false
+}
+
+function commitProjectRowDrop(
+  payload: SessionDragPayload,
+  draggedRow: SessionInfo | undefined,
+  moveToProject: string,
+  isSettledDrag: boolean
+): void {
+  // Dragging a settled chat onto a project row unsettles it AND moves it into that project.
+  if (isSettledDrag) {
+    const row = draggedRow ?? fallbackSessionFromPayload(payload)
+    void unsettleSession(row)
+  }
+  // Same RPC the row's own "Move to project" menu item calls — the drop
+  // is a shortcut onto that existing path, not a parallel one.
+  void moveSessionToProject(payload.id, moveToProject, payload.profile).catch(err =>
+    notifyError(err, translateNow('sidebar.projects.moveFailed'))
+  )
 }

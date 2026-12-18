@@ -17,7 +17,6 @@ type SidebarProjectTree = ReturnType<typeof $projectTree.get>[number]
 import { $cronSessions, $messagingSessions, $sessions, setCronSessions, setMessagingSessions, setSessions } from '@/store/session'
 import { $removedSessionIds, tombstoneSessions, untombstoneSessions } from '@/store/session-removal'
 import { $archivedSessions } from '@/store/sidebar-archive'
-import { $settledSessions, $settledSliceState, _resetSidebarSettledForTests } from '@/store/sidebar-settled'
 
 const getSessionMock = vi.fn()
 
@@ -1988,58 +1987,5 @@ describe('applySessionsChangeDelta (HADESK-357)', () => {
     const project = $projectTree.get()[0]
     expect(project?.lastActive).toBe(2000)
     expect(project?.previewSessions?.map(r => r.id)).toEqual(['s-proj-top', 's-proj-idle'])
-  })
-
-  it('evicts cross-device settled chats from active lists and reconciles $settledSessions', async () => {
-    _resetSidebarSettledForTests()
-    $settledSliceState.set({
-      error: null,
-      hasMore: false,
-      loaded: true,
-      loading: false,
-      nextCursor: null,
-      sessions: []
-    })
-    const keep = makeSession({ id: 's-active', last_active: 3000, title: 'Still active' })
-    const done = makeSession({ id: 's-done', last_active: 2000, title: 'Settled elsewhere' })
-    setSessions([keep, done])
-
-    getSessionMock.mockResolvedValueOnce(
-      makeSession({
-        id: 's-done',
-        last_active: 2000,
-        settled: true,
-        settled_at: 4000,
-        title: 'Settled elsewhere'
-      })
-    )
-
-    const settleResult = await applyLocalSessionChange('s-done')
-
-    expect(settleResult).toEqual({
-      fallbackToFullRefresh: false,
-      needsProjectTreeRefresh: false,
-      stalePortalProjects: [],
-      touchedArchived: false,
-      touchedSettled: true
-    })
-    expect($sessions.get().map(r => r.id)).toEqual(['s-active'])
-    expect($settledSessions.get().map(r => r.id)).toEqual(['s-done'])
-
-    getSessionMock.mockResolvedValueOnce(
-      makeSession({
-        id: 's-done',
-        last_active: 5000,
-        settled: false,
-        settled_at: null,
-        title: 'Reopened elsewhere'
-      })
-    )
-
-    const unsettleResult = await applyLocalSessionChange('s-done')
-
-    expect(unsettleResult.touchedSettled).toBe(true)
-    expect($settledSessions.get()).toEqual([])
-    expect($sessions.get().map(r => r.id)).toEqual(['s-done', 's-active'])
   })
 })

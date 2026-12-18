@@ -56,6 +56,7 @@ import { $archivedSessions } from '@/store/sidebar-archive'
 import {
   $settledCountsByOwner,
   $settledSessions,
+  $settledSliceState,
   loadSettledSessions,
   ownerSettledKey
 } from '@/store/sidebar-settled'
@@ -199,6 +200,152 @@ function PortalPinnedShelf() {
       )}
     </section>
   )
+}
+
+function settledRowMatchesOwner(row: SessionInfo, owner: AgentSidebarOwner): boolean {
+  if ((row.profile || 'default') !== (owner.profile || 'default')) {
+    return false
+  }
+
+  return (
+    (row.connection_id ?? null) === (owner.connectionId ?? null) ||
+    (!row.connection_id && owner.connectionId === 'local') ||
+    (row.connection_id === 'local' && !owner.connectionId)
+  )
+}
+
+function PortalFlatSettledShelf({
+  agentKeyId,
+  open,
+  onToggle,
+  owner,
+  searching,
+  shared,
+  showArchived,
+  showSettled
+}: {
+  agentKeyId: string
+  onToggle: (key: string, next: boolean) => void
+  open: boolean
+  owner: AgentSidebarOwner
+  searching: boolean
+  shared: Omit<React.ComponentProps<typeof SimplifiedSessionList>, 'sessions'>
+  showArchived: boolean
+  showSettled: boolean
+}) {
+  const { t } = useI18n()
+  const sc = settledCopy(t)
+  const settledCountsByOwner = useStore($settledCountsByOwner)
+  const settledSessions = useStore($settledSessions)
+  const settledSlice = useStore($settledSliceState)
+  const draggingSession = useStore($sessionTileDragging)
+
+  if (showArchived || showSettled || searching) {
+    return null
+  }
+
+  const ownerSettledCount = settledCountsByOwner[ownerSettledKey(owner.connectionId, owner.profile)] ?? 0
+  const ownerSettledRows = settledSessions.filter(row => settledRowMatchesOwner(row, owner))
+  const visibleCount = Math.max(ownerSettledCount, ownerSettledRows.length)
+
+  if (visibleCount === 0 && !open && !draggingSession) {
+    return null
+  }
+
+  return (
+    <div className="portal-settled-shelf" data-slot="portal-flat-settled-shelf">
+      <button
+        aria-expanded={open}
+        className="portal-settled-disclosure"
+        data-session-settle-drop="global"
+        data-slot="portal-flat-settled-toggle"
+        onClick={() => {
+          const next = !open
+          onToggle(agentKeyId, next)
+
+          if (next && !settledSlice.loaded && !settledSlice.loading) {
+            void loadSettledSessions({ reset: true })
+          }
+        }}
+        type="button"
+      >
+        {open ? (
+          <ChevronDown aria-hidden className="portal-settled-disclosure-chevron" />
+        ) : (
+          <ChevronRight aria-hidden className="portal-settled-disclosure-chevron" />
+        )}
+        <Check aria-hidden className="portal-settled-disclosure-check" />
+        <span className="truncate">{sc.settledCount(visibleCount)}</span>
+      </button>
+      {open && (
+        <div className="portal-settled-body" data-slot="portal-flat-settled-body">
+          {settledSlice.loading && ownerSettledRows.length === 0 ? (
+            <div className="portal-settled-empty">{t.common.loading}</div>
+          ) : ownerSettledRows.length > 0 ? (
+            <>
+              <SimplifiedSessionList {...shared} sessions={ownerSettledRows} />
+              {settledSlice.hasMore && (
+                <button
+                  className="portal-session-more w-full justify-start"
+                  data-slot="portal-flat-settled-more"
+                  disabled={settledSlice.loading}
+                  onClick={() => void loadSettledSessions()}
+                  type="button"
+                >
+                  {settledSlice.loading ? t.common.loading : sc.showMore}
+                </button>
+              )}
+            </>
+          ) : (
+            <div className="portal-settled-empty">{sc.empty}</div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function partitionOrderedAgentSessions(params: {
+  agentProjects: ReturnType<typeof agentPortalProjectsFor>
+  backendOwnerMap?: ReadonlyMap<string, string>
+  backendSupportsProjectId: boolean
+  optimisticMap: Readonly<Record<string, string | null | undefined>>
+  ordered: SessionInfo[]
+  owner: AgentSidebarOwner
+  resolvedMap?: ReadonlyMap<string, string | null>
+  skipProjects: boolean
+}): { loadedByProject: Map<string, SessionInfo[]>; looseSessions: SessionInfo[] } {
+  const loadedByProject = new Map<string, SessionInfo[]>()
+  const looseSessions: SessionInfo[] = []
+
+  if (params.skipProjects) {
+    looseSessions.push(...params.ordered)
+
+    return { loadedByProject, looseSessions }
+  }
+
+  // A draft tab's provisional row is never filed into a project:
+  // it has no stored session and must not move a project count.
+  looseSessions.push(...params.ordered.filter(row => row.provisional))
+
+  for (const row of params.ordered.filter(candidate => !candidate.provisional)) {
+    const projectId = params.resolvedMap?.has(row.id)
+      ? (params.resolvedMap.get(row.id) ?? null)
+      : resolvePortalProjectForSession(params.agentProjects, row, params.backendOwnerMap, {
+          backendSupportsProjectId: params.backendSupportsProjectId,
+          optimistic: params.optimisticMap[portalOptimisticKey(params.owner, row.id)]
+        })
+
+    if (projectId) {
+      const list = loadedByProject.get(projectId) ?? []
+      list.push(row)
+      loadedByProject.set(projectId, list)
+    } else {
+      looseSessions.push(row)
+    }
+  }
+
+  return { loadedByProject, looseSessions }
 }
 
 function isOwnerSessionPinned(
@@ -499,9 +646,6 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
   const localProjectSessions = useStore($portalLocalProjectSessions)
   const removedSessionIds = useStore($removedSessionIds)
   const archivedSessions = useStore($archivedSessions)
-  const settledCountsByOwner = useStore($settledCountsByOwner)
-  const settledSessions = useStore($settledSessions)
-  const draggingSession = useStore($sessionTileDragging)
   const [flatSettledOpenByAgent, setFlatSettledOpenByAgent] = useState<Record<string, boolean>>({})
   const archivedSessionIds = new Set(archivedSessions.map(row => row.id))
   const sc = settledCopy(t)
@@ -747,33 +891,16 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
               const allAgentSessionsById = new Map(
                 sessions.filter(row => !row.provisional).map(row => [row.id, row])
               )
-              const loadedByProject = new Map<string, typeof ordered>()
-              const looseSessions: typeof ordered = []
-
-              if (showArchived || showSettled) {
-                looseSessions.push(...ordered)
-              } else {
-                // A draft tab's provisional row is never filed into a project:
-                // it has no stored session and must not move a project count.
-                looseSessions.push(...ordered.filter(row => row.provisional))
-
-                for (const row of ordered.filter(candidate => !candidate.provisional)) {
-                  const projectId = resolvedMap?.has(row.id)
-                    ? (resolvedMap.get(row.id) ?? null)
-                    : resolvePortalProjectForSession(agentProjects, row, backendOwnerMap, {
-                        backendSupportsProjectId,
-                        optimistic: optimisticMap[portalOptimisticKey(owner, row.id)]
-                      })
-
-                  if (projectId) {
-                    const list = loadedByProject.get(projectId) ?? []
-                    list.push(row)
-                    loadedByProject.set(projectId, list)
-                  } else {
-                    looseSessions.push(row)
-                  }
-                }
-              }
+              const { loadedByProject, looseSessions } = partitionOrderedAgentSessions({
+                agentProjects,
+                backendOwnerMap,
+                backendSupportsProjectId,
+                optimisticMap,
+                ordered,
+                owner,
+                resolvedMap,
+                skipProjects: showArchived || showSettled
+              })
 
               const sessionsByProject = new Map<string, typeof ordered>()
               const projectCounts = new Map<string, number>()
@@ -824,23 +951,6 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
               // Provisional rows sit outside the stored-chat cap, so Show more / Load more steps
               // measure stored top-level clusters only.
               const looseClusterCount = countPortalTopLevelClusters(looseSessions.filter(row => !row.provisional))
-
-              const ownerSettledCount =
-                settledCountsByOwner[ownerSettledKey(owner.connectionId, owner.profile)] ?? 0
-              const ownerSettledRows = settledSessions.filter(
-                row =>
-                  (row.profile || 'default') === (owner.profile || 'default') &&
-                  ((row.connection_id ?? null) === (owner.connectionId ?? null) ||
-                    (!row.connection_id && owner.connectionId === 'local') ||
-                    (row.connection_id === 'local' && !owner.connectionId))
-              )
-              const flatSettledVisibleCount = Math.max(ownerSettledCount, ownerSettledRows.length)
-              const flatSettledOpen = Boolean(flatSettledOpenByAgent[key])
-              const showFlatSettledShelf =
-                !showArchived &&
-                !showSettled &&
-                !searching &&
-                (flatSettledVisibleCount > 0 || flatSettledOpen || draggingSession)
 
               return (
                 <div className="portal-agent-sessions">
@@ -929,57 +1039,18 @@ export function PortalSidebar(props: ComponentProps<typeof ChatSidebar>) {
                       {settledSlice.loading ? t.common.loading : sc.showMore}
                     </button>
                   )}
-                  {showFlatSettledShelf && (
-                    <div className="portal-settled-shelf" data-slot="portal-flat-settled-shelf">
-                      <button
-                        aria-expanded={flatSettledOpen}
-                        className="portal-settled-disclosure"
-                        data-session-settle-drop="global"
-                        data-slot="portal-flat-settled-toggle"
-                        onClick={() => {
-                          const next = !flatSettledOpen
-                          setFlatSettledOpenByAgent(current => ({ ...current, [key]: next }))
-
-                          if (next && !settledSlice.loaded && !settledSlice.loading) {
-                            void loadSettledSessions({ reset: true })
-                          }
-                        }}
-                        type="button"
-                      >
-                        {flatSettledOpen ? (
-                          <ChevronDown aria-hidden className="portal-settled-disclosure-chevron" />
-                        ) : (
-                          <ChevronRight aria-hidden className="portal-settled-disclosure-chevron" />
-                        )}
-                        <Check aria-hidden className="portal-settled-disclosure-check" />
-                        <span className="truncate">{sc.settledCount(flatSettledVisibleCount)}</span>
-                      </button>
-                      {flatSettledOpen && (
-                        <div className="portal-settled-body" data-slot="portal-flat-settled-body">
-                          {settledSlice.loading && ownerSettledRows.length === 0 ? (
-                            <div className="portal-settled-empty">{t.common.loading}</div>
-                          ) : ownerSettledRows.length > 0 ? (
-                            <>
-                              <SimplifiedSessionList {...shared} sessions={ownerSettledRows} />
-                              {settledSlice.hasMore && (
-                                <button
-                                  className="portal-session-more w-full justify-start"
-                                  data-slot="portal-flat-settled-more"
-                                  disabled={settledSlice.loading}
-                                  onClick={() => void loadSettledSessions()}
-                                  type="button"
-                                >
-                                  {settledSlice.loading ? t.common.loading : sc.showMore}
-                                </button>
-                              )}
-                            </>
-                          ) : (
-                            <div className="portal-settled-empty">{sc.empty}</div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <PortalFlatSettledShelf
+                    agentKeyId={key}
+                    onToggle={(agentKeyStr, next) =>
+                      setFlatSettledOpenByAgent(current => ({ ...current, [agentKeyStr]: next }))
+                    }
+                    open={Boolean(flatSettledOpenByAgent[key])}
+                    owner={owner}
+                    searching={searching}
+                    shared={shared}
+                    showArchived={showArchived}
+                    showSettled={showSettled}
+                  />
                 </div>
               )
             }}

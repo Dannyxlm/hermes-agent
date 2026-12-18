@@ -114,6 +114,21 @@ export function adjustProjectSettledCount(
   $projectSettledCounts.set({ ...current, [key]: nextCount })
 }
 
+export function recordProjectNodeSettledCount(
+  owner: { connectionId?: null | string; profile?: null | string },
+  node: { id?: null | string; settled_count?: number; settledCount?: number } | null | undefined
+): void {
+  if (!node?.id) {
+    return
+  }
+
+  const settledCount = node.settledCount ?? node.settled_count
+
+  if (typeof settledCount === 'number' && Number.isFinite(settledCount)) {
+    recordProjectSettledCount(owner, node.id, settledCount)
+  }
+}
+
 export function settledCountForOwner(
   connectionId: null | string | undefined,
   profile: null | string | undefined

@@ -29,6 +29,20 @@ export const canonicalProfile = (profile: unknown): string =>
 export const canonicalSessionKey = (sessionId: unknown, profile?: unknown): string =>
   JSON.stringify([canonicalProfile(profile), sessionId])
 
+const SETTLE_MUTATION_BOOL_KEYS = ['settled', 'when_done', 'settle_after_run', 'cascade_children', 'pinned', 'unread'] as const
+
+function settleMutationPayload(params: Record<string, unknown>): Record<string, unknown> {
+  const payload: Record<string, unknown> = {}
+
+  for (const key of SETTLE_MUTATION_BOOL_KEYS) {
+    if (typeof params[key] === 'boolean') {
+      payload[key] = params[key]
+    }
+  }
+
+  return payload
+}
+
 const admissionObservers = new Set<(admissionId: string, status: string) => void>()
 
 /** Every `prompt.submit` this Desktop's canonical clients send (composer, edit and regenerate,
@@ -462,15 +476,7 @@ export class CanonicalDesktopProtocol {
     if (field) { return this.retainedMutation(params.session_id, params.profile, field === 'title' ? 'rename' : 'archive', { [field]: params[field] }, false) }
 
     if (method === 'session.settle') {
-      const payload: Record<string, unknown> = {}
-
-      for (const key of ['settled', 'when_done', 'settle_after_run', 'cascade_children', 'pinned', 'unread'] as const) {
-        if (typeof params[key] === 'boolean') {
-          payload[key] = params[key]
-        }
-      }
-
-      return this.retainedMutation(params.session_id, params.profile, 'sidebar', payload, false)
+      return this.retainedMutation(params.session_id, params.profile, 'sidebar', settleMutationPayload(params), false)
     }
 
     // Branch and compress fence the execution generation like the slash directives.

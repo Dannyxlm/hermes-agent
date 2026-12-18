@@ -258,3 +258,9 @@ export function isOptimisticallySettled(session: {
 
   return fenced.size > 0 && tombstoneRowIds(session).some(id => fenced.has(id))
 }
+
+export function isSettledOrFenced(
+  session: Parameters<typeof isOptimisticallySettled>[0] & { settled?: boolean }
+): boolean {
+  return Boolean(session.settled) || isOptimisticallySettled(session)
+}

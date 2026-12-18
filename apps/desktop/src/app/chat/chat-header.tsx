@@ -68,6 +68,107 @@ function selectedSessionIsPinned(
   return Boolean(selectedSessionId && pinnedSessionIds.includes(selectedSessionId))
 }
 
+interface HeaderSettleState {
+  canSettle: boolean
+  handleSettleAction: () => void
+  isArmed: boolean
+  isSettled: boolean
+  needsInput: boolean
+  running: boolean
+}
+
+function findHeaderSession(
+  lookupId: string,
+  sessions: readonly SessionInfo[],
+  settledSessions: readonly SessionInfo[]
+): SessionInfo | null {
+  if (!lookupId) {
+    return null
+  }
+
+  return (
+    sessions.find(session => sessionMatchesStoredId(session, lookupId)) ??
+    settledSessions.find(session => sessionMatchesStoredId(session, lookupId)) ??
+    null
+  )
+}
+
+function resolveHeaderSettleState(
+  session: SessionInfo | null,
+  dotState: string
+): HeaderSettleState {
+  const canSettle = Boolean(session && !session.archived && !session.provisional)
+  const isSettled = Boolean(session?.settled)
+  const isArmed = Boolean(session?.settle_after_run && !isSettled)
+  const running = showsRunningArc(dotState as Parameters<typeof showsRunningArc>[0])
+  const needsInput = dotState === 'needs-input'
+
+  const handleSettleAction = () => {
+    if (!session || !canSettle) {
+      return
+    }
+
+    if (isSettled) {
+      void unsettleSession(session)
+    } else if (isArmed) {
+      void cancelSettleWhenDone(session)
+    } else {
+      void settleSession(session, { advanceIfOpen: true })
+    }
+  }
+
+  return { canSettle, handleSettleAction, isArmed, isSettled, needsInput, running }
+}
+
+function ChatHeaderSettleButton({
+  handleSettleAction,
+  isArmed,
+  isSettled,
+  needsInput,
+  running
+}: Omit<HeaderSettleState, 'canSettle'>) {
+  const { t } = useI18n()
+  const sc = settledCopy(t)
+  const settleLabel = isSettled
+    ? sc.unsettle
+    : isArmed
+      ? sc.cancelSettleWhenDone
+      : needsInput
+        ? sc.pendingAskBlocked
+        : running
+          ? sc.settleWhenDone
+          : sc.settle
+  const shortLabel = isSettled ? sc.unsettle : running || isArmed ? sc.settleWhenDone : sc.settle
+
+  return (
+    <Tip label={settleLabel}>
+      <span className="pointer-events-auto inline-flex">
+        <Button
+          aria-label={settleLabel}
+          className={cn(
+            'h-6 gap-1 px-2 text-xs text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
+            (isSettled || isArmed) && 'text-foreground'
+          )}
+          data-slot="chat-header-settle"
+          disabled={needsInput && !isSettled}
+          onClick={handleSettleAction}
+          size="sm"
+          variant="ghost"
+        >
+          {isSettled ? (
+            <CheckCircle2 className={iconSize.sm} />
+          ) : isArmed || running ? (
+            <Clock className={iconSize.sm} />
+          ) : (
+            <Check className={iconSize.sm} />
+          )}
+          <span className="hidden sm:inline">{shortLabel}</span>
+        </Button>
+      </span>
+    </Tip>
+  )
+}
+
 export function ChatHeader({
   activeSessionId,
   isRoutedSessionView,
@@ -75,8 +176,6 @@ export function ChatHeader({
   onToggleSelectedPin,
   selectedSessionId
 }: ChatHeaderProps) {
-  const { t } = useI18n()
-  const sc = settledCopy(t)
   const sessions = useStore($sessions)
   const settledSessions = useStore($settledSessions)
   const botChatScopes = useStore($botChatScopes)
@@ -84,17 +183,11 @@ export function ChatHeader({
   const profiles = useStore($profiles)
 
   const lookupId = selectedSessionId || activeSessionId || ''
-  const activeStoredSession =
-    (lookupId &&
-      (sessions.find(session => sessionMatchesStoredId(session, lookupId)) ??
-        settledSessions.find(session => sessionMatchesStoredId(session, lookupId)))) ||
-    null
+  const activeStoredSession = findHeaderSession(lookupId, sessions, settledSessions)
 
   const dotState = useStoreSelector($sessionDotStateById, states =>
     activeStoredSession ? (states[activeStoredSession.id] ?? 'idle') : 'idle'
   )
-  const running = showsRunningArc(dotState)
-  const needsInput = dotState === 'needs-input'
 
   const title = chatHeaderTitle(activeStoredSession, botChatScopes, selectedSessionId)
 
@@ -118,34 +211,8 @@ export function ChatHeader({
   // The loaded row's live id first, then whatever id the caller selected while
   // the row is still loading — both are stored ids, the space a canonical
   // bot chat's registry entry is keyed by (never the runtime id).
-  const identitySessionId = activeStoredSession?.id || selectedSessionId || activeSessionId || ''
-  const canSettle = Boolean(activeStoredSession && !activeStoredSession.archived && !activeStoredSession.provisional)
-  const isSettled = Boolean(activeStoredSession?.settled)
-  const isArmed = Boolean(activeStoredSession?.settle_after_run && !isSettled)
-
-  const handleSettleAction = () => {
-    if (!activeStoredSession || !canSettle) {
-      return
-    }
-
-    if (isSettled) {
-      void unsettleSession(activeStoredSession)
-    } else if (isArmed) {
-      void cancelSettleWhenDone(activeStoredSession)
-    } else {
-      void settleSession(activeStoredSession, { advanceIfOpen: true })
-    }
-  }
-
-  const settleLabel = isSettled
-    ? sc.unsettle
-    : isArmed
-      ? sc.cancelSettleWhenDone
-      : needsInput
-        ? sc.pendingAskBlocked
-        : running
-          ? sc.settleWhenDone
-          : sc.settle
+  const identitySessionId = activeStoredSession?.id || lookupId
+  const settle = resolveHeaderSettleState(activeStoredSession, dotState)
 
   return (
     <header className={cn(titlebarHeaderBaseClass, isRoutedSessionView && titlebarHeaderShadowClass)}>
@@ -162,13 +229,13 @@ export function ChatHeader({
           archived={Boolean(activeStoredSession?.archived)}
           onDelete={selectedSessionId ? onDeleteSelectedSession : undefined}
           onPin={selectedSessionId ? onToggleSelectedPin : undefined}
-          onSettle={canSettle ? handleSettleAction : undefined}
+          onSettle={settle.canSettle ? settle.handleSettleAction : undefined}
           pinned={selectedIsPinned}
           profile={activeStoredSession?.profile}
-          running={running}
-          sessionId={selectedSessionId || activeSessionId || ''}
-          settleAfterRun={isArmed}
-          settled={isSettled}
+          running={settle.running}
+          sessionId={lookupId}
+          settleAfterRun={settle.isArmed}
+          settled={settle.isSettled}
           sideOffset={8}
           surface="tab"
           title={title}
@@ -176,34 +243,16 @@ export function ChatHeader({
           <ChatHeaderIdentitySlot sessionId={identitySessionId} title={title} />
         </SessionActionsMenu>
       </div>
-      {canSettle && (
-        <Tip label={settleLabel}>
-          <span className="pointer-events-auto inline-flex">
-            <Button
-              aria-label={settleLabel}
-              className={cn(
-                'h-6 gap-1 px-2 text-xs text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground',
-                (isSettled || isArmed) && 'text-foreground'
-              )}
-              data-slot="chat-header-settle"
-              disabled={needsInput && !isSettled}
-              onClick={handleSettleAction}
-              size="sm"
-              variant="ghost"
-            >
-              {isSettled ? (
-                <CheckCircle2 className={iconSize.sm} />
-              ) : isArmed || running ? (
-                <Clock className={iconSize.sm} />
-              ) : (
-                <Check className={iconSize.sm} />
-              )}
-              <span className="hidden sm:inline">{isSettled ? sc.unsettle : running || isArmed ? sc.settleWhenDone : sc.settle}</span>
-            </Button>
-          </span>
-        </Tip>
+      {settle.canSettle && (
+        <ChatHeaderSettleButton
+          handleSettleAction={settle.handleSettleAction}
+          isArmed={settle.isArmed}
+          isSettled={settle.isSettled}
+          needsInput={settle.needsInput}
+          running={settle.running}
+        />
       )}
-      <FamilyButton sessionId={selectedSessionId || activeSessionId || ''} />
+      <FamilyButton sessionId={lookupId} />
     </header>
   )
 }

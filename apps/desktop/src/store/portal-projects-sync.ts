@@ -1029,6 +1029,16 @@ async function readPortalTree(
   )
 }
 
+function recordPortalTreeSettledCounts(owner: AgentSidebarOwner, nodes: readonly SidebarProjectTree[]): void {
+  for (const node of nodes) {
+    const settledCount = node.settledCount ?? node.settled_count
+
+    if (node.id && typeof settledCount === 'number' && Number.isFinite(settledCount)) {
+      recordProjectSettledCount(owner, node.id, settledCount)
+    }
+  }
+}
+
 /** Pull backend `projects.db` projects AND authoritative `projects.tree` counts/membership for an agent.
  *  Deduplicates concurrent requests per agent and degrades quietly when offline or on older backends. */
 export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void> {
@@ -1120,13 +1130,7 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
       const allNodes = keepProjects(treeResult.value?.projects ?? [])
       const explicit = allNodes.filter(node => !node.isAuto && !node.isNoProject)
 
-      for (const node of explicit) {
-        const settledCount = node.settledCount ?? node.settled_count
-
-        if (node.id && typeof settledCount === 'number' && Number.isFinite(settledCount)) {
-          recordProjectSettledCount(owner, node.id, settledCount)
-        }
-      }
+      recordPortalTreeSettledCounts(owner, explicit)
       // A click on a newly visible project may have committed a newer direct
       // read. Preserve that page and its lanes only for IDs still in this tree.
       const newer = new Set(explicit

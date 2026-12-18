@@ -99,6 +99,23 @@ export function stripSettledParam<T extends Record<string, unknown>>(params: T):
   return rest
 }
 
+export function buildProjectSessionsQueryParams(
+  projectId: string,
+  options: { cursor?: null | string; limit: number; paged: boolean; pinnedIds: string[] }
+): Record<string, unknown> {
+  if (!options.paged) {
+    return { project_id: projectId, settled: 'exclude' }
+  }
+
+  return {
+    limit: options.limit,
+    project_id: projectId,
+    settled: 'exclude',
+    ...(options.cursor ? { cursor: options.cursor } : {}),
+    ...(options.pinnedIds.length ? { pinned_ids: options.pinnedIds } : {})
+  }
+}
+
 /** Send a `projects.tree` / `projects.project_sessions` RPC, retrying once without `settled`
  *  (and latching this gateway/epoch) when talking to a pre-PR backend whose Pydantic model uses
  *  `extra="forbid"`. */

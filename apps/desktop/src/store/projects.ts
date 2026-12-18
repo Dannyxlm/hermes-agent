@@ -46,16 +46,16 @@ import {
   setSessions,
   workspaceCwdForNewSession
 } from '@/store/session'
-import { isOptimisticallySettled } from '@/store/session-removal'
 import {
   $removedSessionIds,
   $sessionMutationsInFlight,
   captureSessionTombstoneGenerations,
+  isOptimisticallySettled,
   sessionRemovalIntersected,
   type SessionTombstoneGenerationSnapshot,
   tombstoneRowIds
 } from '@/store/session-removal'
-import { recordProjectSettledCount } from '@/store/settled-counts'
+import { recordProjectNodeSettledCount, recordProjectSettledCount } from '@/store/settled-counts'
 import type { ProjectInfo, ProjectsPayload } from '@/types/hermes'
 
 import { recordFeatureUse } from './desktop-metrics'
@@ -74,7 +74,7 @@ import {
   viewingAllProfiles,
   writableProjectProfile
 } from './project-gateway'
-import { requestWithSettledCompatibility } from './project-settled-compat'
+import { buildProjectSessionsQueryParams, requestWithSettledCompatibility } from './project-settled-compat'
 
 export { projectProfile }
 
@@ -718,18 +718,15 @@ export async function fetchProjectSessions(
     context = await activeProjectsContext()
     const paged = await gatewaySupportsProjectSessionsPaging(context.gateway)
     const pinnedIds = paged && !cursor ? scopedPinnedIdsForConnection(context.connectionId) : []
-    const rpcParams = paged
-      ? projectParams(
-          {
-            limit: limit ?? PROJECT_SESSIONS_PAGE_SIZE,
-            project_id: projectId,
-            settled: 'exclude',
-            ...(cursor ? { cursor } : {}),
-            ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
-          },
-          context.profile
-        )
-      : projectParams({ project_id: projectId, settled: 'exclude' }, context.profile)
+    const rpcParams = projectParams(
+      buildProjectSessionsQueryParams(projectId, {
+        cursor,
+        limit: limit ?? PROJECT_SESSIONS_PAGE_SIZE,
+        paged,
+        pinnedIds
+      }),
+      context.profile
+    )
 
     const activeGatewayHandle = context.gateway
     const res = await requestWithSettledCompatibility(
@@ -747,17 +744,7 @@ export async function fetchProjectSessions(
       return null
     }
 
-    if (res.project?.id) {
-      const settledCount = res.project.settledCount ?? res.project.settled_count
-
-      if (typeof settledCount === 'number' && Number.isFinite(settledCount)) {
-        recordProjectSettledCount(
-          { connectionId: context.connectionId, profile: context.profile },
-          res.project.id,
-          settledCount
-        )
-      }
-    }
+    recordProjectNodeSettledCount({ connectionId: context.connectionId, profile: context.profile }, res.project)
 
     return dropRemovedProjectSessions(
       res.project ? tagProjectSessionConnection(res.project, context) : null,

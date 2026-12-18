@@ -453,6 +453,113 @@ function openStoredSessionFromWiring(
   )
 }
 
+function settleSelectedSessionFromWiring(): void {
+  const sessionId = $selectedStoredSessionId.get()
+
+  if (!sessionId) {
+    return
+  }
+
+  const row =
+    ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId)) ??
+    $settledSessions.get().find(s => sessionMatchesStoredId(s, sessionId))
+
+  if (!row || row.archived) {
+    return
+  }
+
+  if (row.settled) {
+    void unsettleSession(row)
+  } else {
+    void settleSession(row, { advanceIfOpen: true })
+  }
+}
+
+function useSettleAdvanceHandlers(
+  navigate: ReturnType<typeof useStableNavigateSource>,
+  runtimeIdByStoredSessionIdRef: { current: Map<string, string> },
+  startFreshSessionDraft: (userInitiated?: boolean) => void
+): void {
+  useEffect(
+    () =>
+      registerSettleAdvanceHandlers({
+        openSession: (id, row) => openStoredSessionFromWiring(id, row, navigate, runtimeIdByStoredSessionIdRef.current),
+        startFreshDraft: () => startFreshSessionDraft(true)
+      }),
+    [navigate, runtimeIdByStoredSessionIdRef, startFreshSessionDraft]
+  )
+}
+
+function isSessionArchivedForAction(sessionId: string, row?: SessionInfo): boolean {
+  if (row) {
+    return row.archived === true
+  }
+
+  return (
+    ownerLookupSessionRows().some(r => r.archived === true && sessionMatchesStoredId(r, sessionId)) ||
+    $archivedSessions.get().some(r => sessionMatchesStoredId(r, sessionId))
+  )
+}
+
+function toggleSelectedPinFromWiring(): void {
+  const sessionId = $selectedStoredSessionId.get()
+
+  if (!sessionId) {
+    return
+  }
+
+  const session = ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId))
+  const pinId = session ? sessionPinId(session) : sessionId
+
+  if ($pinnedSessionIds.get().includes(pinId)) {
+    unpinSession(pinId)
+  } else {
+    pinSession(pinId)
+  }
+}
+
+function useWiringKeybinds(params: {
+  archiveSession: (sessionId: string) => Promise<void> | void
+  navigate: ReturnType<typeof useStableNavigateSource>
+  openNewSessionTile: Parameters<typeof openNewSessionTabAction>[0]
+  requestGateway: Parameters<typeof useKeybinds>[0]['requestGateway']
+  runtimeIdByStoredSessionIdRef: { current: Map<string, string> }
+  startFreshSessionDraft: (userInitiated?: boolean) => void
+  toggleCommandCenter: () => void
+}) {
+  const { archiveSession, navigate, openNewSessionTile, requestGateway, runtimeIdByStoredSessionIdRef, startFreshSessionDraft, toggleCommandCenter } = params
+  const toggleSelectedPin = useCallback(() => toggleSelectedPinFromWiring(), [])
+  const openNewSessionTab = useCallback(() => openNewSessionTabAction(openNewSessionTile), [openNewSessionTile])
+  const archiveSelectedSession = useCallback(() => {
+    const sessionId = $selectedStoredSessionId.get()
+
+    if (sessionId) {
+      void archiveSession(sessionId)
+    }
+  }, [archiveSession])
+  const settleSelectedSession = useCallback(() => settleSelectedSessionFromWiring(), [])
+
+  useKeybinds({
+    archiveSelectedSession,
+    openNewSessionTab,
+    requestGateway,
+    settleSelectedSession,
+    startFreshSession: startFreshSessionDraft,
+    toggleCommandCenter,
+    toggleSelectedPin
+  })
+
+  useEffect(() => {
+    $newSessionTabAction.set(openNewSessionTab)
+
+    return () => $newSessionTabAction.set(null)
+  }, [openNewSessionTab])
+
+  useSettleAdvanceHandlers(navigate, runtimeIdByStoredSessionIdRef, startFreshSessionDraft)
+
+  return { toggleSelectedPin }
+}
+
 export function ContribWiring({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
   const location = useLocation()
@@ -1094,81 +1201,15 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     sessions
   })
 
-  // Pin/unpin the selected session (statusbar keybind + chat header) — pinned
-  // on the durable lineage-root id so it survives auto-compression.
-  const toggleSelectedPin = useCallback(() => {
-    const sessionId = $selectedStoredSessionId.get()
-
-    if (!sessionId) {
-      return
-    }
-
-    const session = ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId))
-    const pinId = session ? sessionPinId(session) : sessionId
-
-    if ($pinnedSessionIds.get().includes(pinId)) {
-      unpinSession(pinId)
-    } else {
-      pinSession(pinId)
-    }
-  }, [])
-
-  // The tab-strip "+" and ⌘T share one action (see `openNewSessionTab`).
-  const openNewSessionTab = useCallback(() => openNewSessionTabAction(openNewSessionTile), [openNewSessionTile])
-
-  // Archive the selected session (rebindable `session.archive` hotkey).
-  const archiveSelectedSession = useCallback(() => {
-    const sessionId = $selectedStoredSessionId.get()
-
-    if (!sessionId) {
-      return
-    }
-
-    void archiveSession(sessionId)
-  }, [archiveSession])
-
-  // Settle (or arm Settle when done for) the selected session (`session.settle`, Mod+Shift+E).
-  const settleSelectedSession = useCallback(() => {
-    const sessionId = $selectedStoredSessionId.get()
-
-    if (!sessionId) {
-      return
-    }
-
-    const row =
-      ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId)) ??
-      $settledSessions.get().find(s => sessionMatchesStoredId(s, sessionId))
-
-    if (!row || row.archived) {
-      return
-    }
-
-    if (row.settled) {
-      void unsettleSession(row)
-    } else {
-      void settleSession(row, { advanceIfOpen: true })
-    }
-  }, [])
-
-  // Single global listener for every rebindable hotkey plus the on-screen
-  // keybind editor's capture mode (same as DesktopController).
-  useKeybinds({
-    archiveSelectedSession,
-    openNewSessionTab,
+  const { toggleSelectedPin } = useWiringKeybinds({
+    archiveSession,
+    navigate,
+    openNewSessionTile,
     requestGateway,
-    settleSelectedSession,
-    startFreshSession: startFreshSessionDraft,
-    toggleCommandCenter,
-    toggleSelectedPin
+    runtimeIdByStoredSessionIdRef,
+    startFreshSessionDraft,
+    toggleCommandCenter
   })
-
-  // Register the tab-strip "+" action (the generic renderer stays
-  // session-agnostic; null until wired hides the glyph).
-  useEffect(() => {
-    $newSessionTabAction.set(openNewSessionTab)
-
-    return () => $newSessionTabAction.set(null)
-  }, [openNewSessionTab])
 
   // The MAIN tab's Close. The workspace pane can't leave the tree, so its
   // closer empties it instead: the next stacked session shifts in, else main
@@ -1184,15 +1225,6 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   const openStoredSession = (sessionId: string, session?: SessionInfo) =>
     openStoredSessionFromWiring(sessionId, session, navigate, runtimeIdByStoredSessionIdRef.current)
 
-  useEffect(
-    () =>
-      registerSettleAdvanceHandlers({
-        openSession: (id, row) => openStoredSessionFromWiring(id, row, navigate, runtimeIdByStoredSessionIdRef.current),
-        startFreshDraft: () => startFreshSessionDraft(true)
-      }),
-    [navigate, runtimeIdByStoredSessionIdRef, startFreshSessionDraft]
-  )
-
   // The controller's entire callback surface, gathered into the stable
   // `actions` bag. `nextActions` is TS-checked against WiringActions each
   // render; its fields are copied into the ref object so `actions` keeps one
@@ -1205,14 +1237,8 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     // (#98813). The clicked row's flag is what the menu showed, so it decides;
     // the caches are only a fallback for callers that pass no row. The row
     // also carries the owner, so either verb reaches the machine that owns it.
-    onArchiveSession: (sessionId, row) => {
-      const isArchived = row
-        ? row.archived === true
-        : ownerLookupSessionRows().some(r => r.archived === true && sessionMatchesStoredId(r, sessionId)) ||
-          $archivedSessions.get().some(r => sessionMatchesStoredId(r, sessionId))
-
-      void (isArchived ? unarchiveSession(sessionId, row) : archiveSession(sessionId, row))
-    },
+    onArchiveSession: (sessionId, row) =>
+      void (isSessionArchivedForAction(sessionId, row) ? unarchiveSession(sessionId, row) : archiveSession(sessionId, row)),
     onAttachDroppedItems: composer.attachDroppedItems,
     onAttachImageBlob: composer.attachImageBlob,
     onAttachPastedText: composer.attachPastedText,

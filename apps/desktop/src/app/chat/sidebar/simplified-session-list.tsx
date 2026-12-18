@@ -709,6 +709,107 @@ function StoredRowTitleContent({
   return popoverEligible ? titleSpan : <OverflowTip label={title}>{titleSpan}</OverflowTip>
 }
 
+function createStoredRowSettleHandler(
+  row: SessionInfo,
+  isSettled: boolean,
+  isSettleArmed: boolean,
+  onSettleSession?: (row: SessionInfo) => void
+): (() => void) | undefined {
+  if (row.archived || row.provisional) {
+    return undefined
+  }
+
+  return () => {
+    if (onSettleSession) {
+      onSettleSession(row)
+
+      return
+    }
+
+    if (isSettled) {
+      void unsettleSession(row)
+    } else if (isSettleArmed) {
+      void cancelSettleWhenDone(row)
+    } else {
+      void settleSession(row, { advanceIfOpen: true })
+    }
+  }
+}
+
+function StoredRowSettledMarks({ isSettleArmed, isSettled }: { isSettleArmed: boolean; isSettled: boolean }) {
+  const { t } = useI18n()
+  const sc = settledCopy(t)
+
+  return (
+    <>
+      {isSettled && (
+        <span aria-label={sc.settled} className="portal-session-settled-mark" data-slot="settled-indicator">
+          <Check aria-hidden />
+        </span>
+      )}
+      {isSettleArmed && (
+        <span aria-label={sc.settleWhenDone} className="portal-session-settled-mark" data-settle-armed="true">
+          <Clock aria-hidden />
+        </span>
+      )}
+    </>
+  )
+}
+
+function StoredRowSettleAction({
+  handleSettle,
+  isSettleArmed,
+  isSettled,
+  runningTurn,
+  title
+}: {
+  handleSettle?: () => void
+  isSettleArmed: boolean
+  isSettled: boolean
+  runningTurn: boolean
+  title: string
+}) {
+  const { t } = useI18n()
+
+  if (!handleSettle) {
+    return null
+  }
+
+  const sc = settledCopy(t)
+  const settleLabel = isSettled
+    ? sc.unsettle
+    : isSettleArmed
+      ? sc.cancelSettleWhenDone
+      : runningTurn
+        ? sc.settleWhenDone
+        : sc.settle
+
+  return (
+    <Tip label={settleLabel}>
+      <Button
+        aria-label={`${settleLabel}: ${title}`}
+        className="portal-row-settle-action"
+        data-session-settle-action=""
+        onClick={event => {
+          event.stopPropagation()
+          handleSettle()
+        }}
+        onPointerDown={event => event.stopPropagation()}
+        size="icon-xs"
+        variant="ghost"
+      >
+        {isSettled ? (
+          <CornerDownLeft aria-hidden />
+        ) : runningTurn || isSettleArmed ? (
+          <Clock aria-hidden />
+        ) : (
+          <Check aria-hidden />
+        )}
+      </Button>
+    </Tip>
+  )
+}
+
 function StoredSessionRow({
   row,
   selected,
@@ -721,7 +822,6 @@ function StoredSessionRow({
   ...props
 }: SessionRowProps) {
   const { t } = useI18n()
-  const sc = settledCopy(t)
   const branchCopy = usePortalBranchCopy()
   const navigate = useStableNavigate()
   const rowRef = useRef<HTMLDivElement | null>(null)
@@ -768,31 +868,7 @@ function StoredSessionRow({
   const carryable = !ambiguous && Boolean(row.id)
   const menu = useRowMenuPlacement()
 
-  const handleSettle =
-    !row.archived && !row.provisional
-      ? () => {
-          if (props.onSettleSession) {
-            props.onSettleSession(row)
-
-            return
-          }
-
-          if (isSettled) {
-            void unsettleSession(row)
-          } else if (isSettleArmed) {
-            void cancelSettleWhenDone(row)
-          } else {
-            void settleSession(row, { advanceIfOpen: true })
-          }
-        }
-      : undefined
-  const settleLabel = isSettled
-    ? sc.unsettle
-    : isSettleArmed
-      ? sc.cancelSettleWhenDone
-      : runningTurn
-        ? sc.settleWhenDone
-        : sc.settle
+  const handleSettle = createStoredRowSettleHandler(row, isSettled, isSettleArmed, props.onSettleSession)
 
   const actions = {
     archived: Boolean(row.archived),
@@ -949,16 +1025,7 @@ function StoredSessionRow({
       <span className="contents" data-slot="session-row-trailing">
         <SessionRowSlot area={SESSION_ROW_AREAS.trailing} sessionId={sessionPinId(row)} />
       </span>
-      {isSettled && (
-        <span aria-label={sc.settled} className="portal-session-settled-mark" data-slot="settled-indicator">
-          <Check aria-hidden />
-        </span>
-      )}
-      {isSettleArmed && (
-        <span aria-label={sc.settleWhenDone} className="portal-session-settled-mark" data-settle-armed="true">
-          <Clock aria-hidden />
-        </span>
-      )}
+      <StoredRowSettledMarks isSettleArmed={isSettleArmed} isSettled={isSettled} />
       <SessionRowTrailingMeta
         activeSubagents={activeSubagents}
         agentLabel={props.agentLabel}
@@ -985,29 +1052,14 @@ function StoredSessionRow({
       style={sortable?.style}
     >
       {button}
-      {!ambiguous && handleSettle && (
-        <Tip label={settleLabel}>
-          <Button
-            aria-label={`${settleLabel}: ${title}`}
-            className="portal-row-settle-action"
-            data-session-settle-action=""
-            onClick={event => {
-              event.stopPropagation()
-              handleSettle()
-            }}
-            onPointerDown={event => event.stopPropagation()}
-            size="icon-xs"
-            variant="ghost"
-          >
-            {isSettled ? (
-              <CornerDownLeft aria-hidden />
-            ) : runningTurn || isSettleArmed ? (
-              <Clock aria-hidden />
-            ) : (
-              <Check aria-hidden />
-            )}
-          </Button>
-        </Tip>
+      {!ambiguous && (
+        <StoredRowSettleAction
+          handleSettle={handleSettle}
+          isSettleArmed={isSettleArmed}
+          isSettled={isSettled}
+          runningTurn={runningTurn}
+          title={title}
+        />
       )}
       {!ambiguous && (
         <Tooltip>
@@ -1183,7 +1235,6 @@ export function SimplifiedSessionList({
   ...props
 }: SimplifiedSessionListProps) {
   const { t } = useI18n()
-  const sc = settledCopy(t)
   const branchCopy = usePortalBranchCopy()
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }))
   const isSelected = useFocusedOwner(activeSessionId)

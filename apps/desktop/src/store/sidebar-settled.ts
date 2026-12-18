@@ -229,6 +229,68 @@ export function totalSettledCount(): number {
   return Math.max(sum, $settledSessions.get().length)
 }
 
+function applyLoadedSettledPage(
+  page: Awaited<ReturnType<typeof listSettledSessions>>,
+  ctx: {
+    ambientProfile: null | string
+    connectionId: null | string
+    fetchStartedAt: number
+    reset: boolean
+    targetProfile: string
+  }
+): void {
+  // Safety net: an older backend ignoring `settled=only` would echo active rows.
+  const incoming = (page.sessions ?? []).filter(row => row.settled === true && !row.archived)
+  const merged = ctx.reset ? sortSettledRows(incoming) : dedupeSettledRows($settledSessions.get(), incoming)
+  const serverCursor = page.next_settled_cursor ?? page.next_cursor ?? page.settled_cursor ?? null
+  const hasMore = computeSettledHasMore(serverCursor, page.total, merged.length, incoming.length)
+  const nextCursor = hasMore ? (serverCursor ?? deriveSettledCursor(merged)) : null
+
+  $settledSessions.set(merged)
+  $settledSliceState.set({
+    error: null,
+    hasMore,
+    loaded: true,
+    loading: false,
+    nextCursor,
+    sessions: merged,
+    total: typeof page.total === 'number' ? page.total : undefined
+  })
+
+  recordSettledCountsFromList({
+    connectionId: ctx.connectionId,
+    profile: ctx.targetProfile === 'all' ? ctx.ambientProfile : ctx.targetProfile,
+    settledCount: typeof page.total === 'number' ? page.total : page.settled_count,
+    settledCountsByProfile: page.settled_counts_by_profile
+  })
+
+  recordDeltaRefreshCommit({
+    connectionId: ctx.connectionId,
+    excludedConnections: page.uncovered_connections ?? [],
+    excludedProfiles: (page.errors ?? []).map(err => err.profile).filter(Boolean),
+    kind: 'all',
+    startedAt: ctx.fetchStartedAt,
+    target: 'settled'
+  })
+}
+
+function computeSettledHasMore(
+  serverCursor: null | string,
+  total: number | undefined,
+  mergedLength: number,
+  incomingLength: number
+): boolean {
+  if (serverCursor !== null) {
+    return incomingLength > 0
+  }
+
+  if (typeof total === 'number') {
+    return mergedLength < total && incomingLength > 0
+  }
+
+  return incomingLength >= SETTLED_PAGE_SIZE
+}
+
 /** Lazy keyset-paginated load for the flat/global Settled shelf (`settled=only&order=settled`). */
 export async function loadSettledSessions(options: { profile?: 'all' | (string & {}); reset?: boolean } = {}): Promise<void> {
   const scope = settledScopeKey()
@@ -264,44 +326,7 @@ export async function loadSettledSessions(options: { profile?: 'all' | (string &
       return
     }
 
-    // Safety net: an older backend ignoring `settled=only` would echo active rows.
-    const incoming = (page.sessions ?? []).filter(row => row.settled === true && !row.archived)
-    const merged = reset ? sortSettledRows(incoming) : dedupeSettledRows($settledSessions.get(), incoming)
-    const serverCursor = page.next_settled_cursor ?? page.next_cursor ?? page.settled_cursor ?? null
-    const hasMore =
-      serverCursor !== null
-        ? incoming.length > 0
-        : typeof page.total === 'number'
-          ? merged.length < page.total && incoming.length > 0
-          : incoming.length >= SETTLED_PAGE_SIZE
-    const nextCursor = hasMore ? (serverCursor ?? deriveSettledCursor(merged)) : null
-
-    $settledSessions.set(merged)
-    $settledSliceState.set({
-      error: null,
-      hasMore,
-      loaded: true,
-      loading: false,
-      nextCursor,
-      sessions: merged,
-      total: typeof page.total === 'number' ? page.total : undefined
-    })
-
-    recordSettledCountsFromList({
-      connectionId,
-      profile: targetProfile === 'all' ? ambientProfile : targetProfile,
-      settledCount: typeof page.total === 'number' ? page.total : page.settled_count,
-      settledCountsByProfile: page.settled_counts_by_profile
-    })
-
-    recordDeltaRefreshCommit({
-      connectionId,
-      excludedConnections: page.uncovered_connections ?? [],
-      excludedProfiles: (page.errors ?? []).map(err => err.profile).filter(Boolean),
-      kind: 'all',
-      startedAt: fetchStartedAt,
-      target: 'settled'
-    })
+    applyLoadedSettledPage(page, { ambientProfile, connectionId, fetchStartedAt, reset, targetProfile })
   } catch (error) {
     if (generation === settledGeneration && settledScopeKey() === scope) {
       $settledSliceState.set({
@@ -716,83 +741,84 @@ export async function cancelSettleWhenDone(row: SessionInfo): Promise<boolean> {
   }
 }
 
-/** Settle an idle chat (or arm "Settle when done" on an actively running chat).
- *  Supports `settleAndAdvance`, same-profile + cross-profile `thread:*` cascade,
- *  and Undo toast + `Mod+Z` Undo. */
-export async function settleSession(row: SessionInfo, options: SettleSessionOptions = {}): Promise<SettleSessionResult> {
-  if (row.settled) {
-    return { ok: true, reason: 'already_settled' }
+interface OptimisticSettleContext {
+  previousPinnedList: string[]
+  rowIds: Array<null | string | undefined>
+  settledRow: SessionInfo
+  targetProjectId: null | string
+  wasPinned: boolean
+  wasSelected: boolean
+  wasUnread: boolean
+}
+
+function notifySettleError(error: unknown): SettleSessionResult['reason'] {
+  const reason = classifySettleRefusal(error)
+
+  if (reason === 'pending_human_input') {
+    notify({ durationMs: 4_500, kind: 'warning', message: translateNow('settled.pendingAskBlocked') })
+  } else {
+    notifyError(error, translateNow('settled.settleFailed'))
   }
 
-  const dotState = $sessionDotStateById.get()[row.id] ?? 'idle'
+  return reason
+}
 
-  if (dotState === 'needs-input') {
-    notify({
-      durationMs: 4_500,
-      kind: 'warning',
-      message: translateNow('settled.pendingAskBlocked')
+async function armSettleWhenDone(
+  row: SessionInfo,
+  owner: { connectionId: null | string; profile: string },
+  ownerRoute: SessionOwnerRoute | string,
+  options: SettleSessionOptions
+): Promise<SettleSessionResult> {
+  if (row.settle_after_run && !options.whenDone) {
+    const canceled = await cancelSettleWhenDone(row)
+
+    return { armed: false, ok: canceled }
+  }
+
+  patchRowFlagInActiveSlices(row.id, owner, { settle_after_run: true })
+
+  try {
+    const response = await setSessionSettled(row.id, true, ownerRoute, {
+      cascadeChildren: options.cascadeChildren,
+      whenDone: true
     })
 
-    return { ok: false, reason: 'pending_human_input' }
-  }
-
-  const owner = rowOwner(row)
-  const ownerRoute: SessionOwnerRoute | string = sessionOwnerRouteFromRow(row) ?? owner.profile
-  const isRunning = showsRunningArc(dotState)
-
-  // Queued settle ("Settle when done") when actively running or explicitly requested.
-  if (isRunning || options.whenDone) {
-    if (row.settle_after_run && !options.whenDone) {
-      const canceled = await cancelSettleWhenDone(row)
-
-      return { armed: false, ok: canceled }
+    // If the turn finished just before the request landed, the backend settles immediately.
+    if (response?.settled === true) {
+      return finalizeImmediateSettleLocal(row, owner, ownerRoute, options, response, false, false)
     }
 
-    patchRowFlagInActiveSlices(row.id, owner, { settle_after_run: true })
-
-    try {
-      const response = await setSessionSettled(row.id, true, ownerRoute, {
-        cascadeChildren: options.cascadeChildren,
-        whenDone: true
-      })
-
-      // If the turn finished just before the request landed, the backend settles immediately.
-      if (response?.settled === true) {
-        return finalizeImmediateSettleLocal(row, owner, ownerRoute, options, response, false, false)
-      }
-
-      const undoAction = async () => {
-        await cancelSettleWhenDone(row)
-      }
-      const toastId = notify({
-        action: {
-          label: translateNow('settled.undo'),
-          onClick: () => {
-            clearPendingSettleUndo()
-            void undoAction()
-          }
-        },
-        durationMs: SETTLED_UNDO_TOAST_MS,
-        kind: 'info',
-        message: translateNow('settled.willSettleWhenDone')
-      })
-      setPendingUndo(undoAction, toastId)
-
-      return { armed: true, ok: true }
-    } catch (error) {
-      patchRowFlagInActiveSlices(row.id, owner, { settle_after_run: false })
-      const reason = classifySettleRefusal(error)
-
-      if (reason === 'pending_human_input') {
-        notify({ durationMs: 4_500, kind: 'warning', message: translateNow('settled.pendingAskBlocked') })
-      } else {
-        notifyError(error, translateNow('settled.settleFailed'))
-      }
-
-      return { ok: false, reason }
+    const undoAction = async () => {
+      await cancelSettleWhenDone(row)
     }
-  }
+    const toastId = notify({
+      action: {
+        label: translateNow('settled.undo'),
+        onClick: () => {
+          clearPendingSettleUndo()
+          void undoAction()
+        }
+      },
+      durationMs: SETTLED_UNDO_TOAST_MS,
+      kind: 'info',
+      message: translateNow('settled.willSettleWhenDone')
+    })
+    setPendingUndo(undoAction, toastId)
 
+    return { armed: true, ok: true }
+  } catch (error) {
+    patchRowFlagInActiveSlices(row.id, owner, { settle_after_run: false })
+
+    return { ok: false, reason: notifySettleError(error) }
+  }
+}
+
+function applyOptimisticSettle(
+  row: SessionInfo,
+  owner: { connectionId: null | string; profile: string },
+  dotState: string,
+  options: SettleSessionOptions
+): OptimisticSettleContext {
   const selectedId = $selectedStoredSessionId.get()
   const wasSelected = Boolean(selectedId && sessionMatchesStoredId(row, selectedId))
   const nextSibling =
@@ -803,18 +829,16 @@ export async function settleSession(row: SessionInfo, options: SettleSessionOpti
   const wasPinned = Boolean(row.pinned) || previousPinnedList.includes(pinId) || previousPinnedList.includes(row.id)
   const wasUnread = Boolean(row.unread) || dotState === 'unread'
   const rowIds = tombstoneRowIds(row)
-  const nowSec = Date.now() / 1000
   const settledRow: SessionInfo = {
     ...row,
     pinned: false,
     settle_after_run: false,
     settled: true,
-    settled_at: nowSec,
+    settled_at: Date.now() / 1000,
     unread: false
   }
   const targetProjectId = options.projectId ?? (row.project_id && row.project_id.trim() ? row.project_id : null)
 
-  // Optimistic eviction from active lists & update of settled counts/shelves.
   markOptimisticSettled(rowIds)
   dropRowFromActiveSlices(row.id, owner)
 
@@ -842,79 +866,111 @@ export async function settleSession(row: SessionInfo, options: SettleSessionOpti
     }
   }
 
+  return { previousPinnedList, rowIds, settledRow, targetProjectId, wasPinned, wasSelected, wasUnread }
+}
+
+function rollbackOptimisticSettle(
+  row: SessionInfo,
+  owner: { connectionId: null | string; profile: string },
+  ctx: OptimisticSettleContext,
+  error: unknown
+): SettleSessionResult {
+  clearOptimisticSettled(ctx.rowIds)
+  removeSessionFromSettledSlices(owner, row.id)
+  adjustOwnerSettledCount(owner, -1)
+  adjustProjectSettledCount(owner, ctx.targetProjectId, -1)
+  restoreRowToActiveSlice(row)
+
+  if (ctx.wasPinned) {
+    $pinnedSessionIds.set(ctx.previousPinnedList)
+  }
+
+  return { ok: false, reason: notifySettleError(error) }
+}
+
+function registerSettledUndoToast(
+  ctx: OptimisticSettleContext,
+  cascadedTargets: string[],
+  crossProfileTargets: Array<{ profile: string; session_id: string }>,
+  restorePinned: boolean
+): void {
+  const undoAction = async () => {
+    await unsettleSession(ctx.settledRow, {
+      cascadedTargets,
+      crossProfileTargets,
+      projectId: ctx.targetProjectId,
+      restorePinned,
+      restoreUnread: ctx.wasUnread,
+      selectAfter: ctx.wasSelected
+    })
+  }
+  const totalCascaded = cascadedTargets.length + crossProfileTargets.length
+  const message =
+    totalCascaded > 0
+      ? translateNow('settled.settledWithWorkersToast', totalCascaded)
+      : translateNow('settled.settledToast')
+  const toastId = notify({
+    action: {
+      label: translateNow('settled.undo'),
+      onClick: () => {
+        clearPendingSettleUndo()
+        void undoAction().catch(err => notifyError(err, translateNow('settled.undoFailed')))
+      }
+    },
+    durationMs: SETTLED_UNDO_TOAST_MS,
+    kind: 'info',
+    message
+  })
+  setPendingUndo(undoAction, toastId)
+}
+
+/** Settle an idle chat (or arm "Settle when done" on an actively running chat).
+ *  Supports `settleAndAdvance`, same-profile + cross-profile `thread:*` cascade,
+ *  and Undo toast + `Mod+Z` Undo. */
+export async function settleSession(row: SessionInfo, options: SettleSessionOptions = {}): Promise<SettleSessionResult> {
+  if (row.settled) {
+    return { ok: true, reason: 'already_settled' }
+  }
+
+  const dotState = $sessionDotStateById.get()[row.id] ?? 'idle'
+
+  if (dotState === 'needs-input') {
+    notify({ durationMs: 4_500, kind: 'warning', message: translateNow('settled.pendingAskBlocked') })
+
+    return { ok: false, reason: 'pending_human_input' }
+  }
+
+  const owner = rowOwner(row)
+  const ownerRoute: SessionOwnerRoute | string = sessionOwnerRouteFromRow(row) ?? owner.profile
+
+  if (showsRunningArc(dotState) || options.whenDone) {
+    return armSettleWhenDone(row, owner, ownerRoute, options)
+  }
+
+  const ctx = applyOptimisticSettle(row, owner, dotState, options)
+
   try {
     const response = await setSessionSettled(row.id, true, ownerRoute, {
       cascadeChildren: options.cascadeChildren
     })
-
-    // Best-effort cross-profile `thread:*` child cascade (R5 / KTD7).
     const crossProfileTargets = await dispatchCrossProfileCascade(
       response?.pending_cross_profile_children,
       owner.connectionId
     )
     const cascadedTargets = response?.cascaded_targets ?? []
-    const restorePinned = response?.previous_pinned ?? wasPinned
-    const restoreUnread = wasUnread
+    const restorePinned = response?.previous_pinned ?? ctx.wasPinned
 
-    const undoAction = async () => {
-      await unsettleSession(settledRow, {
-        cascadedTargets,
-        crossProfileTargets,
-        projectId: targetProjectId,
-        restorePinned,
-        restoreUnread,
-        selectAfter: wasSelected
-      })
-    }
-
-    const totalCascaded = cascadedTargets.length + crossProfileTargets.length
-    const message =
-      totalCascaded > 0
-        ? translateNow('settled.settledWithWorkersToast', totalCascaded)
-        : translateNow('settled.settledToast')
-
-    const toastId = notify({
-      action: {
-        label: translateNow('settled.undo'),
-        onClick: () => {
-          clearPendingSettleUndo()
-          void undoAction().catch(err => notifyError(err, translateNow('settled.undoFailed')))
-        }
-      },
-      durationMs: SETTLED_UNDO_TOAST_MS,
-      kind: 'info',
-      message
-    })
-    setPendingUndo(undoAction, toastId)
+    registerSettledUndoToast(ctx, cascadedTargets, crossProfileTargets, restorePinned)
 
     return {
       cascadedTargets,
       crossProfileTargets,
       ok: true,
       previousPinned: restorePinned,
-      previousUnread: restoreUnread
+      previousUnread: ctx.wasUnread
     }
   } catch (error) {
-    // Roll back optimistic settle cleanly.
-    clearOptimisticSettled(rowIds)
-    removeSessionFromSettledSlices(owner, row.id)
-    adjustOwnerSettledCount(owner, -1)
-    adjustProjectSettledCount(owner, targetProjectId, -1)
-    restoreRowToActiveSlice(row)
-
-    if (wasPinned) {
-      $pinnedSessionIds.set(previousPinnedList)
-    }
-
-    const reason = classifySettleRefusal(error)
-
-    if (reason === 'pending_human_input') {
-      notify({ durationMs: 4_500, kind: 'warning', message: translateNow('settled.pendingAskBlocked') })
-    } else {
-      notifyError(error, translateNow('settled.settleFailed'))
-    }
-
-    return { ok: false, reason }
+    return rollbackOptimisticSettle(row, owner, ctx, error)
   }
 }
 

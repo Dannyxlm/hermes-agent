@@ -7,7 +7,6 @@ import { useLocation } from 'react-router'
 
 import { PlatformAvatar } from '@/app/messaging/platform-icon'
 import { useSidebarDisplayScope } from '@/app/session/hooks/bot-mode-fetch-scope'
-import { $sessionTileDragging } from '@/components/pane-shell/tree/store'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from '@/components/ui/context-menu'
@@ -27,8 +26,6 @@ import { Tip, TipKeybindLabel } from '@/components/ui/tooltip'
 import { useContributions } from '@/contrib/react/use-contributions'
 import { type SessionInfo, type SessionSearchResult } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { settledCopy } from '@/i18n/settled'
-import { Check, ChevronDown, ChevronRight } from '@/lib/icons'
 import { comboTokens } from '@/lib/keybinds/combo'
 import { sessionMatchesSearch } from '@/lib/session-search'
 import { normalizeSessionSource, sessionSourceLabel } from '@/lib/session-source'
@@ -139,20 +136,7 @@ import { $removedSessionIds } from '@/store/session-removal'
 import { $workingSessionIds } from '@/store/session-states'
 import { ackAllSessionsRead } from '@/store/session-unread'
 import { markSessionUnread, sessionUnread } from '@/store/session-unread-remote'
-import { $archivedSessions, loadArchivedSessions } from '@/store/sidebar-archive'
 import { SIDEBAR_NAV_PREFS_AREA } from '@/store/sidebar-nav'
-import {
-  $flatSettledExpanded,
-  $projectSettledCounts,
-  $projectSettledSlices,
-  $settledCountsByOwner,
-  $settledSessions,
-  $settledSliceState,
-  loadProjectSettledSessions,
-  loadSettledSessions,
-  projectSettledKey,
-  totalSettledCount
-} from '@/store/sidebar-settled'
 import { $sidebarSessionRankIds } from '@/store/sidebar-sort'
 
 import { type AppView, SIDEBAR_NAV_AREA, type SidebarNavContribution } from '../../routes'
@@ -201,8 +185,8 @@ import {
   SidebarStorageCorruptNotice
 } from './section-states'
 import { buildSessionByAnyId, resolvePinnedSessions } from './session-index'
-import { SidebarSessionRow } from './session-row'
 import { SidebarSessionsSection, VIRTUALIZE_THRESHOLD } from './sessions-section'
+import { ClassicSidebarFooter, useClassicArchiveAndSettledPool } from './sidebar-settled-shelf'
 import { CONTEXT_SPLIT_KIT, SplitSubmenu } from './split-submenu'
 import { useEnteredProjectSessions } from './use-entered-project-sessions'
 import { useServerSessionSearch } from './use-server-session-search'
@@ -407,16 +391,6 @@ export function ChatSidebar({
   const showArchived = useStore($sidebarShowArchived)
   const showSettled = useStore($sidebarShowSettled)
   const cardRows = useStore($sidebarCardRows)
-  const archivedSessions = useStore($archivedSessions)
-  const settledSessions = useStore($settledSessions)
-  const settledSlice = useStore($settledSliceState)
-  const settledCountsByOwner = useStore($settledCountsByOwner)
-  const projectSettledCounts = useStore($projectSettledCounts)
-  const projectSettledSlices = useStore($projectSettledSlices)
-  const flatSettledExpanded = useStore($flatSettledExpanded)
-  const draggingSession = useStore($sessionTileDragging)
-  const [enteredProjectSettledOpen, setEnteredProjectSettledOpen] = useState(false)
-  const sc = settledCopy(t)
   const dotStates = useStore($sessionDotStateById)
   // The active sort key as an id order. The flat list applies it within its
   // dividers; groups apply it to their own lanes.
@@ -547,11 +521,11 @@ export function ChatSidebar({
   // rows, no project tree, no date or status dividers.
   const { filterRows, hideMessaging, isHiddenRow, visibleMessagingSessions } = useClassicMessagingFilter(messagingSessions, displayScope)
 
-  const scopedSessions = useMemo(() => {
-    const pool = showArchived ? archivedSessions : showSettled ? settledSessions : sessions
-
-    return filterRows(filterSessionsByProfileScope(pool, displayScope))
-  }, [sessions, archivedSessions, settledSessions, showArchived, showSettled, displayScope, filterRows])
+  const visiblePool = useClassicArchiveAndSettledPool(sessions, showArchived, showSettled)
+  const scopedSessions = useMemo(
+    () => filterRows(filterSessionsByProfileScope(visiblePool, displayScope)),
+    [visiblePool, displayScope, filterRows]
+  )
 
   // One predicate for the status/project filters, so the flat list and the
   // project lanes narrow by the same rule. A project lane holds rows the loaded
@@ -1373,20 +1347,6 @@ export function ChatSidebar({
     }
   }, [onLoadMoreSessions, recentsLoadMorePending])
 
-  // Archived & Settled rows are excluded from the active sessions query, so each
-  // filter view fetches its own slice on demand.
-  useEffect(() => {
-    if (showArchived) {
-      void loadArchivedSessions()
-    }
-  }, [showArchived])
-
-  useEffect(() => {
-    if (showSettled) {
-      void loadSettledSessions({ reset: true })
-    }
-  }, [showSettled])
-
   // Ranking by size is a question about the whole list ("what did I burn money
   // on"), so it drops the calendar dividers and ranks globally — "Today" above
   // the priciest session you have ever had would be a lie. Time- and
@@ -1760,185 +1720,9 @@ export function ChatSidebar({
                   )
                 }
                 footer={
-                  showSettled ? (
-                    settledSlice.hasMore ? (
-                      <button
-                        className="mt-0.5 flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs text-(--ui-text-tertiary) hover:bg-(--ui-control-hover-background) hover:text-foreground"
-                        data-slot="classic-settled-filter-more"
-                        disabled={settledSlice.loading}
-                        onClick={() => void loadSettledSessions()}
-                        type="button"
-                      >
-                        {settledSlice.loading ? s.loading : sc.showMore}
-                      </button>
-                    ) : null
-                  ) : (
-                    <>
-                      {!agentsGrouped && !showSessionSkeletons && hasMoreSessions ? (
-                        <SidebarLoadMoreRow
-                          loading={sessionsLoading || recentsLoadMorePending}
-                          onClick={() => void onLoadMoreRecents()}
-                          step={0}
-                        />
-                      ) : null}
-                      {!showArchived && !trimmedQuery && !inProject && (totalSettledCount() > 0 || flatSettledExpanded || draggingSession) ? (
-                        <div className="mt-1 px-1" data-slot="classic-flat-settled-shelf">
-                          <button
-                            aria-expanded={flatSettledExpanded}
-                            className="flex h-6 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-[0.75rem] text-(--ui-text-tertiary) hover:bg-(--ui-control-hover-background) hover:text-foreground data-[session-drop-hover=true]:outline-2 data-[session-drop-hover=true]:-outline-offset-2 data-[session-drop-hover=true]:outline-sidebar-ring"
-                            data-session-settle-drop="global"
-                            data-slot="classic-flat-settled-toggle"
-                            onClick={() => {
-                              const next = !flatSettledExpanded
-                              $flatSettledExpanded.set(next)
-
-                              if (next && !settledSlice.loaded && !settledSlice.loading) {
-                                void loadSettledSessions({ reset: true })
-                              }
-                            }}
-                            type="button"
-                          >
-                            {flatSettledExpanded ? (
-                              <ChevronDown aria-hidden className="size-3 shrink-0" />
-                            ) : (
-                              <ChevronRight aria-hidden className="size-3 shrink-0" />
-                            )}
-                            <Check aria-hidden className="size-3 shrink-0" />
-                            <span className="truncate">
-                              {sc.settledCount(
-                                Math.max(
-                                  Object.values(settledCountsByOwner).reduce((sum, n) => sum + n, 0),
-                                  settledSessions.length
-                                )
-                              )}
-                            </span>
-                          </button>
-                          {flatSettledExpanded && (
-                            <div className="mt-0.5 flex flex-col gap-px" data-slot="classic-flat-settled-body">
-                              {settledSlice.loading && settledSessions.length === 0 ? (
-                                <div className="px-2 py-1 text-xs text-(--ui-text-tertiary)">{s.loading}</div>
-                              ) : settledSessions.length > 0 ? (
-                                <>
-                                  {settledSessions.map(row => (
-                                    <SidebarSessionRow
-                                      card={cardRows}
-                                      isPinned={false}
-                                      isSelected={row.id === activeSidebarSessionId}
-                                      key={row.id}
-                                      onArchive={() => onArchiveSession(row.id, row)}
-                                      onBranch={onBranchSession ? () => onBranchSession(row.id, row.profile, row) : undefined}
-                                      onDelete={() => onDeleteSession(row.id, row)}
-                                      onPin={() => pinSession(sessionPinId(row))}
-                                      onResume={() => onResumeSession(row.id, row)}
-                                      onToggleUnread={() => toggleUnread(row.id, row)}
-                                      session={row}
-                                      unread={false}
-                                    />
-                                  ))}
-                                  {settledSlice.hasMore && (
-                                    <button
-                                      className="mt-0.5 flex h-6 w-full items-center px-2 text-left text-xs text-(--ui-text-tertiary) hover:text-foreground"
-                                      data-slot="classic-flat-settled-more"
-                                      disabled={settledSlice.loading}
-                                      onClick={() => void loadSettledSessions()}
-                                      type="button"
-                                    >
-                                      {settledSlice.loading ? s.loading : sc.showMore}
-                                    </button>
-                                  )}
-                                </>
-                              ) : (
-                                <div className="px-2 py-1 text-xs text-(--ui-text-tertiary)">{sc.empty}</div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      ) : null}
-                      {!showArchived && inProject && enteredProject && (() => {
-                        const projOwner = {
-                          connectionId: enteredProject.connectionId ?? activeConnectionId ?? null,
-                          profile: enteredProject.profile ?? (displayScope === ALL_PROFILES ? 'default' : displayScope)
-                        }
-                        const projKey = projectSettledKey(projOwner.connectionId, projOwner.profile, enteredProject.id)
-                        const projSlice = projectSettledSlices[projKey]
-                        const projCount = Math.max(
-                          projectSettledCounts[projKey] ?? enteredProject.settledCount ?? enteredProject.settled_count ?? 0,
-                          projSlice?.sessions.length ?? 0
-                        )
-
-                        if (projCount === 0 && !enteredProjectSettledOpen && !draggingSession) {
-                          return null
-                        }
-
-                        return (
-                          <div className="mt-1 px-1" data-slot="classic-project-settled-shelf">
-                            <button
-                              aria-expanded={enteredProjectSettledOpen}
-                              className="flex h-6 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-[0.75rem] text-(--ui-text-tertiary) hover:bg-(--ui-control-hover-background) hover:text-foreground data-[session-drop-hover=true]:outline-2 data-[session-drop-hover=true]:-outline-offset-2 data-[session-drop-hover=true]:outline-sidebar-ring"
-                              data-session-settle-drop={`project:${enteredProject.id}`}
-                              data-slot="classic-project-settled-toggle"
-                              onClick={() => {
-                                const next = !enteredProjectSettledOpen
-                                setEnteredProjectSettledOpen(next)
-
-                                if (next && !projSlice?.loaded && !projSlice?.loading) {
-                                  void loadProjectSettledSessions(projOwner, enteredProject.id)
-                                }
-                              }}
-                              type="button"
-                            >
-                              {enteredProjectSettledOpen ? (
-                                <ChevronDown aria-hidden className="size-3 shrink-0" />
-                              ) : (
-                                <ChevronRight aria-hidden className="size-3 shrink-0" />
-                              )}
-                              <Check aria-hidden className="size-3 shrink-0" />
-                              <span className="truncate">{sc.settledCount(projCount)}</span>
-                            </button>
-                            {enteredProjectSettledOpen && (
-                              <div className="mt-0.5 flex flex-col gap-px" data-slot="classic-project-settled-body">
-                                {projSlice?.loading && projSlice.sessions.length === 0 ? (
-                                  <div className="px-2 py-1 text-xs text-(--ui-text-tertiary)">{s.loading}</div>
-                                ) : projSlice && projSlice.sessions.length > 0 ? (
-                                  <>
-                                    {projSlice.sessions.map(row => (
-                                      <SidebarSessionRow
-                                        card={cardRows}
-                                        isPinned={false}
-                                        isSelected={row.id === activeSidebarSessionId}
-                                        key={row.id}
-                                        onArchive={() => onArchiveSession(row.id, row)}
-                                        onBranch={onBranchSession ? () => onBranchSession(row.id, row.profile, row) : undefined}
-                                        onDelete={() => onDeleteSession(row.id, row)}
-                                        onPin={() => pinSession(sessionPinId(row))}
-                                        onResume={() => onResumeSession(row.id, row)}
-                                        onToggleUnread={() => toggleUnread(row.id, row)}
-                                        session={row}
-                                        unread={false}
-                                      />
-                                    ))}
-                                    {projSlice.hasMore && (
-                                      <button
-                                        className="mt-0.5 flex h-6 w-full items-center px-2 text-left text-xs text-(--ui-text-tertiary) hover:text-foreground"
-                                        data-slot="classic-project-settled-more"
-                                        disabled={projSlice.loading}
-                                        onClick={() => void loadProjectSettledSessions(projOwner, enteredProject.id)}
-                                        type="button"
-                                      >
-                                        {projSlice.loading ? s.loading : sc.showMore}
-                                      </button>
-                                    )}
-                                  </>
-                                ) : (
-                                  <div className="px-2 py-1 text-xs text-(--ui-text-tertiary)">{sc.empty}</div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        )
-                      })()}
-                    </>
-                  )
+                  <ClassicSidebarFooter
+                    {...{ activeConnectionId, activeSidebarSessionId, agentsGrouped, cardRows, displayScope, enteredProject, hasMoreSessions, inProject, onArchiveSession, onBranchSession, onDeleteSession, onLoadMoreRecents, onResumeSession, recentsLoadMorePending, sessionsLoading, showArchived, showSessionSkeletons, showSettled, toggleUnread, trimmedQuery }}
+                  />
                 }
                 forceEmptyState={showSessionSkeletons}
                 // Archived and Settled are plain lists, and so is a magnitude-ranked one.
