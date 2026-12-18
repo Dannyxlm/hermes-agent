@@ -155,7 +155,9 @@ def test_naming_one_image_still_restores_it_from_a_checkpoint_that_captured_it(t
     assert (photo.read_bytes(), doc.read_bytes()) == (b"png-v1", b"v2")
 
 
-def test_rolling_back_an_images_only_checkpoint_explains_there_is_nothing_to_restore(tmp_path, monkeypatch):
+def _images_only_history(tmp_path, monkeypatch, *, empty: bool):
+    """A project holding only an image, captured by an older build; with ``empty``, this build's
+    first take then commits the empty tree that drops it. Returns the newest checkpoint."""
     project = tmp_path / "creatives"
     project.mkdir()
     banner = project / "banner.png"
@@ -165,17 +167,92 @@ def test_rolling_back_an_images_only_checkpoint_explains_there_is_nothing_to_res
         old_build.setattr(cm, "DEFAULT_EXCLUDES", OLD_BUILD_EXCLUDES)
         assert mgr.ensure_checkpoint(str(project), "old build")
     banner.write_bytes(b"png-v2")
+    if empty:
+        mgr.new_turn()
+        assert mgr.ensure_checkpoint(str(project), "this build")
+    target = _hashes(mgr, project)[-1]
+    assert _tree(target) == ([] if empty else ["banner.png"])
+    return project, mgr, banner, target
 
-    result = mgr.restore(str(project), _hashes(mgr, project)[0])
 
-    assert result["success"] is False
-    assert "Nothing to restore" in result["error"]
+@pytest.mark.parametrize("empty", [True, False], ids=["empty", "images-only"])
+def test_safe_rollback_to_a_checkpoint_without_restorable_files_still_removes_agent_created_files(
+    tmp_path, monkeypatch, empty,
+):
+    project, mgr, banner, target = _images_only_history(tmp_path, monkeypatch, empty=empty)
+    notes = project / "notes.md"
+    notes.write_text("agent", encoding="utf-8")
+    mgr.record_agent_write(str(notes))
+
+    result = mgr.restore(str(project), target, safe=True)
+
+    assert result["success"], result
+    assert result["restored_files"] == ["notes.md"]
+    assert not notes.exists()
     assert banner.read_bytes() == b"png-v2"
-    # Compacted, the checkpoint is empty: the same answer, not Git's pathspec error.
-    assert compact_checkpoints(get_hermes_home() / "checkpoints")["rewritten"] == 1
-    result = mgr.restore(str(project), _hashes(mgr, project)[0])
-    assert "Nothing to restore" in result["error"]
+
+
+@pytest.mark.parametrize(("empty", "message"), [
+    (True, "Nothing to restore: the checkpoint is empty"),
+    (False, "Nothing to restore: the checkpoint holds only images, audio, video or archives"),
+])
+def test_full_rollback_to_a_checkpoint_without_restorable_files_says_why(tmp_path, monkeypatch, empty, message):
+    project, mgr, banner, target = _images_only_history(tmp_path, monkeypatch, empty=empty)
+    before = mgr.list_checkpoints(str(project))
+
+    result = mgr.restore(str(project), target)
+
+    assert (result["success"], result["error"]) == (False, message)
     assert banner.read_bytes() == b"png-v2"
+    assert mgr.list_checkpoints(str(project)) == before  # refused before the pre-rollback snapshot
+    if not empty:  # compacted, it is empty, and says so rather than surfacing Git's pathspec error
+        assert compact_checkpoints(get_hermes_home() / "checkpoints")["rewritten"] == 1
+        result = mgr.restore(str(project), _hashes(mgr, project)[-1])
+        assert result["error"] == "Nothing to restore: the checkpoint is empty"
+
+
+@pytest.mark.parametrize(("kind", "safe"), [
+    ("file", False), ("file", True), ("symlink", False), ("symlink", True),
+])
+def test_rollback_keeps_a_directory_of_assets_now_where_the_checkpoint_has_a_file(tmp_path, kind, safe):
+    project = tmp_path / "project"
+    project.mkdir()
+    doc, shots = project / "doc.md", project / "shots"
+    doc.write_text("v0", encoding="utf-8")
+    if kind == "file":
+        shots.write_text("list of shots", encoding="utf-8")
+    else:
+        shots.symlink_to("doc.md")
+    mgr = cm.CheckpointManager(enabled=True)
+    assert mgr.ensure_checkpoint(str(project), "s0")
+    mgr.record_agent_write(str(shots))
+    shots.unlink()
+    (shots / "takes").mkdir(parents=True)
+    media = {"a.png": b"png", "B.PNG": b"PNG", "takes/voice.wav": b"wav"}
+    for name, content in media.items():
+        (shots / name).write_bytes(content)
+    doc.write_text("v1", encoding="utf-8")
+    mgr.record_agent_write(str(doc))
+
+    result = mgr.restore(str(project), _hashes(mgr, project)[0], safe=safe)
+
+    assert result["success"], result
+    assert doc.read_text(encoding="utf-8") == "v0"
+    assert {name: (shots / name).read_bytes() for name in media} == media
+    assert 'kept directories holding images or audio: ["shots"]' in result["reason"]
+
+
+def test_a_mistyped_named_restore_fails_in_one_line(tmp_path, monkeypatch):
+    project, mgr, _doc, photo = _upgrade_history(tmp_path, monkeypatch, take_after_upgrade=True)
+    s1 = _hashes(mgr, project)[1]
+
+    missing = mgr.restore(str(project), s1, file_path="no-such-file.py")
+    images_only = mgr.restore(str(project), s1, file_path="outputs")
+
+    assert missing["error"] == "Restore selection matched no files in checkpoint: no-such-file.py"
+    assert images_only["error"].startswith("Nothing to restore: the selection holds only images")
+    assert "\n" not in images_only["error"] and len(images_only["error"]) < 300
+    assert photo.read_bytes() == b"png-v2"
 
 
 def test_compaction_reclaims_captured_images_and_keeps_every_restore_point(tmp_path, monkeypatch):
@@ -218,3 +295,32 @@ def test_compaction_reclaims_captured_images_and_keeps_every_restore_point(tmp_p
     assert (project / "main.py").read_text(encoding="utf-8") == "v = 0\n"
     assert render.read_bytes() == current_render
     assert compact_checkpoints(base)["rewritten"] == 0
+
+
+def test_compaction_continues_past_a_project_whose_index_is_locked(tmp_path, monkeypatch):
+    base = get_hermes_home() / "checkpoints"
+    projects = [tmp_path / name for name in ("one", "two", "three")]
+    mgr = cm.CheckpointManager(enabled=True)
+    with monkeypatch.context() as old_build:
+        old_build.setattr(cm, "DEFAULT_EXCLUDES", OLD_BUILD_EXCLUDES)
+        for project in projects:
+            project.mkdir()
+            (project / "main.py").write_text("x = 1\n", encoding="utf-8")
+            (project / "shot.png").write_bytes(os.urandom(100_000))
+            assert mgr.ensure_checkpoint(str(project), "old build")
+    first = min(projects, key=lambda project: cm._project_hash(str(project)))  # refs compact in hash order
+    lock = cm._index_path(cm._store_path(), cm._project_hash(str(first))).with_suffix(".lock")
+    lock.write_bytes(b"held")
+
+    result = compact_checkpoints(base)
+
+    assert (result["projects"], result["errors"]) == (3, 1)
+    assert all(_tree(_hashes(mgr, project)[0]) == ["main.py"] for project in projects)
+    assert lock.exists()  # held by a writer for all compaction can tell: not removed
+
+    os.utime(lock, (1, 1))  # abandoned long ago, and no Git process is running
+    monkeypatch.setattr("hermes_cli.gitlock._git_proc_running", lambda: False)
+    assert compact_checkpoints(base)["errors"] == 0
+    assert not lock.exists()
+    index = cm._index_path(cm._store_path(), cm._project_hash(str(first)))
+    assert _git("ls-files", index=index).split() == ["main.py"]

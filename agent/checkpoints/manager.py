@@ -355,6 +355,50 @@ def _gitlink_paths(ls_tree_z: str) -> list[str]:
     ]
 
 
+def _named_selection(
+    store: Path, abs_dir: str, commit_hash: str, file_path: str, nested_repos: list[str],
+) -> tuple[list[str], list[str]]:
+    """The checkpoint entries ``file_path`` selects and the uncaptured nested repositories it reaches.
+
+    Resolved once, before anything is written: re-evaluating ``file_path`` after the pre-rollback
+    take could select something else (attribute pathspecs read ``.gitattributes`` from the restaged
+    index). Git resolves the pathspec exactly as checkout would (glob, icase, top, exclude, literal)
+    through a disposable index, so the project's index, refs and files stay untouched. An unmatched
+    selection is one line, never Git's list of every pathspec on the command.
+    """
+    # Select by the path as recorded in the checkpoint, not by where it points now: a captured file
+    # later replaced by a symlink into a nested repo is still recoverable. Resolved confinement is
+    # enforced separately by _validate_file_path.
+    root_path = Path(abs_dir)
+    requested_path = Path(os.path.normpath(root_path / file_path))
+    try:
+        requested_parts = tuple(requested_path.relative_to(root_path).parts)
+    except ValueError:
+        requested_parts = tuple(Path(file_path).parts)
+    # Literal paths below a gitlink have no tree entry to match: refuse them before resolving.
+    blocked = [repo for repo in nested_repos
+               if requested_parts[:len(PurePosixPath(repo).parts)] == PurePosixPath(repo).parts
+               or PurePosixPath(repo).parts[:len(requested_parts)] == requested_parts]
+    if blocked:
+        return [], blocked
+    with tempfile.TemporaryDirectory(prefix="restore-inspect-", dir=store) as scratch:
+        inspect_index = Path(scratch) / "index"
+        ok, _, err = _run_git(["read-tree", commit_hash], store, abs_dir, index_file=inspect_index)
+        if not ok:
+            raise OSError(f"Could not inspect restore selection: {err}")
+        ok, selected, _ = _run_git(["ls-files", "--stage", "--error-unmatch", "-z", "--", file_path],
+                                   store, abs_dir, index_file=inspect_index)
+    records = [record for record in selected.split("\x00") if "\t" in record] if ok else []
+    store_paths = _store_pathspecs(store.parent, abs_dir)
+    paths = [path for record in records for path in [record.split("\t", 1)[1]]
+             if not any(path == sp or path.startswith(sp + "/") for sp in store_paths)]
+    if not paths:
+        # An exclusion-only spec can match nothing. Checkout with no paths would switch the
+        # store's HEAD instead of restoring files, so refuse before the snapshot.
+        raise OSError(f"Restore selection matched no files in checkpoint: {file_path}")
+    return paths, [record.split("\t", 1)[1] for record in records if record.startswith("160000 ")]
+
+
 def _uncaptured_note(nested_repos: list[str]) -> str:
     """Checkpoint-message suffix naming nested repositories whose files were
     not captured, so every /rollback listing discloses it."""
@@ -1285,83 +1329,24 @@ class CheckpointManager:
         excluded = unborn.restore_exclusions(store, abs_dir, commit_hash, tree_out)
         nested_repos = _gitlink_paths(tree_out)
         selected_paths: Optional[list[str]] = None
-        if nested_repos:
+        if file_path:
+            selected_paths, blocked_repos = _named_selection(store, abs_dir, commit_hash, file_path, nested_repos)
+        else:
             blocked_repos = nested_repos
-            if file_path:
-                # Select by the path as recorded in the checkpoint, not by
-                # where it points now: a captured file later replaced by a
-                # symlink into a nested repo is still recoverable. Resolved
-                # confinement is enforced separately by _validate_file_path.
-                root_path = Path(abs_dir)
-                requested_path = Path(os.path.normpath(root_path / file_path))
-                try:
-                    requested_rel = requested_path.relative_to(root_path)
-                except ValueError:
-                    requested_rel = Path(file_path)
-                requested_parts = tuple(requested_rel.parts)
-
-                def _scope_intersects_nested_repo(repo_path: str) -> bool:
-                    repo_parts = tuple(PurePosixPath(repo_path).parts)
-                    return (
-                        requested_parts[:len(repo_parts)] == repo_parts
-                        or repo_parts[:len(requested_parts)] == requested_parts
-                    )
-
-                blocked_repos = [
-                    repo for repo in nested_repos
-                    if _scope_intersects_nested_repo(repo)
-                ]
-
-                # Literal paths below a gitlink have no tree entry to match.
-                # Keep the explicit refusal above, but let Git resolve all
-                # other selections exactly as checkout does (glob, icase,
-                # top, exclude, literal, etc.). ls-tree lacks that pathspec
-                # support. A disposable index avoids touching the project's
-                # index, refs or files before we know rollback is possible.
-                if not blocked_repos:
-                    with tempfile.TemporaryDirectory(prefix="restore-inspect-", dir=store) as scratch:
-                        inspect_index = Path(scratch) / "index"
-                        ok, _, err = _run_git(
-                            ["read-tree", commit_hash], store, abs_dir,
-                            index_file=inspect_index,
-                        )
-                        if ok:
-                            ok, selected, err = _run_git(
-                                ["ls-files", "--stage", "--error-unmatch", "-z", "--", file_path],
-                                store, abs_dir, index_file=inspect_index,
-                            )
-                        if not ok:
-                            return {"success": False, "error": f"Could not inspect restore selection: {err}"}
-                    blocked_repos = [
-                        record.split("\t", 1)[1]
-                        for record in selected.split("\x00")
-                        if record.startswith("160000 ") and "\t" in record
-                    ]
-                    store_paths = _store_pathspecs(store.parent, abs_dir)
-                    selected_paths = [
-                        path for record in selected.split("\x00") if "\t" in record
-                        for path in [record.split("\t", 1)[1]]
-                        if not any(path == sp or path.startswith(sp + "/") for sp in store_paths)
-                    ]
-                    if not selected_paths:
-                        # An exclusion-only spec can match nothing. Checkout
-                        # with no paths would switch the store's HEAD instead
-                        # of restoring files, so refuse before the snapshot.
-                        return {
-                            "success": False,
-                            "error": f"Restore selection matched no files in checkpoint: {file_path}",
-                        }
-
-            if blocked_repos:
-                paths = ", ".join(blocked_repos)
-                return {
-                    "success": False,
-                    "error": (
-                        "Checkpoint contains nested git repositories that were not captured "
-                        f"({paths}); rollback was not performed"
-                    ),
-                    "nested_repositories": blocked_repos,
-                }
+        if blocked_repos:
+            paths = ", ".join(blocked_repos)
+            return {
+                "success": False,
+                "error": (
+                    "Checkpoint contains nested git repositories that were not captured "
+                    f"({paths}); rollback was not performed"
+                ),
+                "nested_repositories": blocked_repos,
+            }
+        # Writing one of these entries back would remove the directory now at its path, and the
+        # pre-rollback snapshot cannot hold the images or audio inside it.
+        asset_dirs = assets.dirs_holding_assets(tree_out, abs_dir)
+        kept = sorted({*excluded, *asset_dirs})
 
         skipped_user_edits: list[str] = []
         kept_oversize: list[str] = []
@@ -1376,21 +1361,24 @@ class CheckpointManager:
                 # the classic full restore rather than restoring nothing.
                 restore_paths = None
             else:
-                restore_paths = [p for p in plan["restore"] if not unborn.contains_path(excluded, p)]
+                restore_paths = [p for p in plan["restore"] if not unborn.contains_path(kept, p)]
                 skipped_user_edits = plan["skipped"]
                 if not restore_paths:
                     return {
                         "success": True,
                         "restored_to": commit_hash[:8],
-                        "reason": unborn.disclose("nothing to restore among captured files", excluded),
+                        "reason": assets.disclose(
+                            unborn.disclose("nothing to restore among captured files", excluded), asset_dirs),
                         "directory": abs_dir,
                         "restored_files": [],
                         "skipped_user_edits": skipped_user_edits,
                         "skipped_oversize": [],
                     }
 
-        selected_paths = assets.filter_selection(unborn.filter_selection(selected_paths, excluded), file_path)
-        assets.require_restorable(tree_out, file_path)
+        selected_paths = assets.filter_selection(
+            unborn.filter_selection(selected_paths, excluded), file_path, asset_dirs)
+        if restore_paths is None and selected_paths is None:
+            assets.require_restorable(tree_out, kept)
 
         # Take a pre-rollback snapshot so you can undo the undo.
         self._take(abs_dir, f"pre-rollback snapshot (restoring to {commit_hash[:8]})", prune=False)
@@ -1465,8 +1453,8 @@ class CheckpointManager:
             # asset the pre-rollback snapshot above could not capture (``assets``).
             store_excludes = _exclude_store_args(store.parent, abs_dir)[1:]
             ok, _stdout, err = _run_git(
-                ["checkout", commit_hash, "--", file_path if file_path else ".", *store_excludes,
-                 *unborn.exclusion_args(excluded), *assets.restore_excludes(file_path)],
+                ["checkout", commit_hash, "--", ".", *store_excludes,
+                 *unborn.exclusion_args(kept), *assets.PATHSPEC_EXCLUDES],
                 store, abs_dir, timeout=_GIT_TIMEOUT * 2,
                 index_file=index_file,
             )
@@ -1483,7 +1471,7 @@ class CheckpointManager:
         result = {
             "success": True,
             "restored_to": commit_hash[:8],
-            "reason": unborn.disclose(reason, excluded),
+            "reason": assets.disclose(unborn.disclose(reason, excluded), asset_dirs),
             "directory": abs_dir,
         }
         if file_path:

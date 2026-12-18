@@ -136,6 +136,8 @@ def cmd_compact(args: argparse.Namespace) -> int:
     print(f"Rewritten:       {result['rewritten']}")
     print(f"Errors:          {result['errors']}")
     print(f"Bytes reclaimed: {_fmt_bytes(result['bytes_freed'])}")
+    if result["errors"]:
+        print("Projects that failed kept their checkpoints as they were; `hermes logs` has the reasons.")
     return 2 if result["errors"] else 0
 
 

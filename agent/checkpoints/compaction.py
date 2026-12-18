@@ -25,6 +25,7 @@ from agent.checkpoints.manager import (
     _store_path, _unstage_excluded, _write_default_excludes,
 )
 from agent.checkpoints.pruning import _GC_TIMEOUT_SECONDS, Pruner, PruneError, store_lock
+from hermes_cli.gitlock import clear_stale_index_lock
 
 logger = logging.getLogger(__name__)
 
@@ -61,16 +62,30 @@ def _compact(store: Path, cwd: str, result: dict[str, int]) -> None:
         scratch_index = Path(scratch) / "index"
         for ref in refs.split():
             result["projects"] += 1
-            changed = pruner.rewrite_trees(ref, lambda tree: _filtered_tree(store, cwd, scratch_index, tree))
-            if changed:
-                result["rewritten"] += 1
-                result["trees_changed"] += changed
-            index = _index_path(store, ref.rsplit("/", 1)[-1])
-            # The next take would drop them too, but a diff or safe restore stages on this index first.
-            if index.exists() and not _unstage_excluded(store, cwd, index):
-                raise PruneError(f"could not drop excluded paths from {index.name}'s index")
+            try:
+                _compact_project(pruner, store, cwd, scratch_index, ref, result)
+            except (PruneError, OSError) as exc:
+                # One broken project (a held index lock, unreadable history) must not keep every
+                # project after it pinning its blobs on every run.
+                result["errors"] += 1
+                logger.warning("Checkpoint compaction skipped %s: %s", ref, exc)
     if result["rewritten"] or pruner.gc_pending():
         pruner.reclaim(monotonic() + _GC_TIMEOUT_SECONDS)
+
+
+def _compact_project(pruner: Pruner, store: Path, cwd: str, scratch_index: Path, ref: str,
+                     result: dict[str, int]) -> None:
+    changed = pruner.rewrite_trees(ref, lambda tree: _filtered_tree(store, cwd, scratch_index, tree))
+    if changed:
+        result["rewritten"] += 1
+        result["trees_changed"] += changed
+    index = _index_path(store, ref.rsplit("/", 1)[-1])
+    if not index.exists():
+        return
+    # The next take would drop them too, but a diff or safe restore stages on this index first.
+    clear_stale_index_lock(index)
+    if not _unstage_excluded(store, cwd, index):
+        raise PruneError(f"could not drop excluded paths from {index.name}'s index")
 
 
 def _filtered_tree(store: Path, cwd: str, index: Path, tree: str) -> str:
