@@ -208,7 +208,7 @@ async def _mutate_session(authority, actor, ref, params, *, commit_lock=None, ow
                               'session:create' in actor.capabilities)
         history = ImportControl(writer, imported_ids) if operation == 'import' else ClaimHistory(writer)
     return await write_mutation(authority, ref, params, editor_servers, principal_id=actor.subject, history=history,
-                                commit_lock=commit_lock)
+                                commit_lock=commit_lock, owner=owner)
 
 
 def _runtime_owns_authority(authority) -> bool:
@@ -225,7 +225,37 @@ def _runtime_owns_authority(authority) -> bool:
     return getattr(runner, 'session_authority', None) is authority
 
 
-async def write_mutation(authority, ref, params, editor_servers, *, principal_id, history=None, commit_lock=None):
+def _has_open_human_ask(authority, ref, owner) -> bool:
+    """True when the session (or its logical owner) has an unanswered human ask across gateway or sidecar registries."""
+    from gateway.session_prompt_hooks import PERSON_METHODS
+    from gateway.session_server_requests import open_requests as gateway_open_requests
+
+    ids = {ref.session_id}
+    if owner is not None:
+        ids.add(owner.session_id)
+    for sid in ids:
+        live = authority.sessions.get(sid)
+        if live is None:
+            continue
+        controls = getattr(live, 'controls', None)
+        if controls is not None and controls.waiting_kinds():
+            return True
+        stream = getattr(live, 'event_stream', None)
+        if stream is not None:
+            for req in gateway_open_requests(stream, sid):
+                if req.get('method') in PERSON_METHODS:
+                    return True
+    try:
+        from tui_gateway import server_requests as sidecar_requests
+        if any(sidecar_requests.has_pending_human(sid) for sid in ids):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def write_mutation(authority, ref, params, editor_servers, *, principal_id, history=None, commit_lock=None,
+                         owner=None):
     """The writer phase of ``session.mutate``, and of the admission-start editor MCP re-freeze
     (``refreeze_editor_mcp``): fenced prepare, the receipt commit, then its runtime projections.
     The caller authorized the change and holds the session's locks; this takes neither. *history* is the
@@ -237,6 +267,17 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
     store = authority_persistence(authority)
 
     def live_guard():
+        if operation == 'sidebar':
+            p = params['payload']
+            if (p.get('settled') is True or p.get('when_done') is True or p.get('settle_after_run') is True) and (
+                _has_open_human_ask(authority, ref, owner)
+            ):
+                return GateRefusal(
+                    'pending_human_input',
+                    field='session_id',
+                    detail='Answer the pending request before marking this chat done.',
+                )
+            return None
         if operation in _METADATA or operation == 'import':
             return None
         # Idleness is the ledger's call (require_idle, same transaction). The drain

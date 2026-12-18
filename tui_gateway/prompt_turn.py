@@ -540,6 +540,9 @@ class _TurnRun:
     prompt_text: str = ""
     marker_key: str = ""
     receipt_attempted: bool = False
+    sidecar_lease: Any = None
+    sidecar_lease_acquired_at: float | None = None
+    sidecar_settle_finalized: bool = False
 
 
 def _commit_terminal_callback(st: _TurnRun, result: dict) -> None:
@@ -796,6 +799,118 @@ def _prepare_turn_input(sid: str, session: dict, st: _TurnRun, text: Any, images
     return prompt, _prepend_note(run_message, _hud_surface_note(session)), cols, streamer
 
 
+def _acquire_sidecar_turn_lease(session: dict, st: _TurnRun, run_params: Any) -> str | None:
+    """Acquire and start a sidecar ``DurableTurnLease`` so ``prompt_turn`` can commit ``settle_after_run``
+    atomically while the ``session_turn_leases`` row is still held (R4 / KTD5)."""
+    agent = st.agent
+    if "session_turn_lease_holder" not in run_params:
+        return None
+    if getattr(agent, "_persist_disabled", False) or getattr(agent, "_active_session_turn_lease_holder", None):
+        return None
+    db = getattr(agent, "_session_db", None)
+    session_id = str(getattr(agent, "session_id", None) or session.get("session_key") or "")
+    if db is None or not session_id:
+        return None
+    from agent.agent_init_session import agent_interface
+    from agent.turn_facade_lease import LEASE_TTL_SECONDS, DurableTurnLease
+    from persistence.core.identity import SessionId
+    from process_identity import holder_namespace_token
+
+    store = agent_interface(agent)
+    if store is None or not hasattr(store, "coordination") or not hasattr(store.coordination, "turn_lease_info"):
+        return None
+    holder = f"pid={os.getpid()}{holder_namespace_token()}:sidecar={session_id}:{uuid.uuid4().hex[:8]}"
+    try:
+        if not store.coordination.try_acquire_turn_lease(
+            session_id=SessionId(session_id), holder=holder, ttl_seconds=LEASE_TTL_SECONDS,
+        ):
+            return None
+        info = store.coordination.turn_lease_info(session_id=SessionId(session_id), holder=holder)
+        if info is None:
+            store.coordination.release_turn_lease(session_id=SessionId(session_id), holder=holder)
+            return None
+        acquired_at, expires_at = info
+        lease = DurableTurnLease(
+            agent, db, session_id, holder, borrowed=False, expires_at=expires_at, persistence=store,
+        )
+        lease.build_threads()
+        lease.start()
+        st.sidecar_lease = lease
+        st.sidecar_lease_acquired_at = acquired_at
+        return holder
+    except Exception:
+        logger.debug("sidecar turn lease pre-acquire skipped for %s", session_id, exc_info=True)
+        with contextlib.suppress(Exception):
+            store.coordination.release_turn_lease(session_id=SessionId(session_id), holder=holder)
+        return None
+
+
+def _finalize_sidecar_settle_after_run(
+    sid: str, session: dict, st: _TurnRun, *, status: str, goal_followup: str | None,
+) -> bool:
+    """Commit or clear sidecar ``settle_after_run`` BEFORE releasing the held ``session_turn_leases`` row (R4 / KTD5)."""
+    if st.sidecar_settle_finalized:
+        return False
+    st.sidecar_settle_finalized = True
+    lease = st.sidecar_lease
+    current_sid = str(
+        getattr(st.agent, "session_id", None)
+        or session.get("session_key")
+        or (lease.session_id if lease is not None else "")
+        or sid
+    )
+    unsettle_on_failure = status in ("error", "interrupted")
+    if lease is not None and st.sidecar_lease_acquired_at is not None and lease.persistence is not None:
+        from persistence.core.identity import SessionId
+        from tui_gateway import server_requests
+        with session["history_lock"]:
+            has_queued = bool(session.get("queued_prompts") or session.get("_turn_cancel_requested"))
+        has_steer = bool(
+            isinstance(st.result, dict)
+            and isinstance(st.result.get("pending_steer"), str)
+            and st.result["pending_steer"].strip()
+        )
+        has_ask = server_requests.has_pending_human(sid) or (
+            current_sid != sid and server_requests.has_pending_human(current_sid)
+        )
+        clean = status == "complete" and not goal_followup and not has_queued and not has_steer and not has_ask
+        try:
+            return bool(lease.persistence.coordination.finalize_sidecar_settle_after_run(
+                session_id=SessionId(current_sid),
+                holder=lease.holder,
+                acquired_at=st.sidecar_lease_acquired_at,
+                clean=clean,
+                unsettle_on_failure=unsettle_on_failure,
+            ))
+        except Exception:
+            logger.debug("sidecar settle_after_run finalizer failed for %s", current_sid, exc_info=True)
+            return False
+    if unsettle_on_failure and current_sid:
+        try:
+            with _session_db(session) as db, _persistence_for(db) as persistence:
+                if persistence is not None and hasattr(persistence, "runtime") and hasattr(
+                    persistence.runtime, "disarm_settled_for_ask"
+                ):
+                    persistence.runtime.disarm_settled_for_ask(current_sid)
+        except Exception:
+            logger.debug("sidecar fallback failure unsettle failed for %s", current_sid, exc_info=True)
+    return False
+
+
+def _release_sidecar_turn_lease(st: _TurnRun) -> None:
+    """Release the sidecar ``DurableTurnLease`` after ``_finalize_sidecar_settle_after_run`` has committed."""
+    lease = st.sidecar_lease
+    if lease is None:
+        return
+    st.sidecar_lease = None
+    try:
+        lease.stop_refresher()
+        lease.join_threads()
+        lease.clear_interrupt()
+    finally:
+        lease.release()
+
+
 def _invoke_agent(
     sid: str, session: dict, st: _TurnRun, prompt: Any, run_message: Any, streamer,
     images: list[str], display_kind: str | None, display_metadata: dict | None,
@@ -862,6 +977,8 @@ def _invoke_agent(
         prelude = onboarding_prelude(agent, st.history)
         if prelude is not None:
             run_kwargs["prelude"] = prelude
+    if (sidecar_holder := _acquire_sidecar_turn_lease(session, st, run_params)) is not None:
+        run_kwargs["session_turn_lease_holder"] = sidecar_holder
     _adopt_submit_user_row(session, agent, run_kwargs["persist_user_message"], text)
     # Live-rename hook: auto-titling fires inside the turn prologue.
     _title_key = session.get("session_key") or sid
@@ -1271,12 +1388,17 @@ def _run_prompt_submit(
             goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
             if status == "complete":
                 _after_complete_turn(sid, session, st, raw)
+            # Commit or disarm sidecar settle_after_run BEFORE releasing session_turn_leases (R4 / KTD5).
+            _finalize_sidecar_settle_after_run(sid, session, st, status=status, goal_followup=goal_followup)
             # Goal judge + loop tick evaluation mutate persisted state AFTER message.complete: publish the
             # structured control snapshot now so the Desktop card never paints the pre-judge turn count.
             _publish_session_control_snapshot(sid, session, only_if_present=True)
         except Exception as e:
             _recover_turn_exception(sid, session, st, e)
         finally:
+            if not st.sidecar_settle_finalized:
+                _finalize_sidecar_settle_after_run(sid, session, st, status="error", goal_followup=None)
+            _release_sidecar_turn_lease(st)
             _release_turn_scopes(sid, session, st)
             try:  # a raising settle step must not skip the trim / HERMES_HOME reset
                 _current_runtime_session_record.reset(runtime_session_token)

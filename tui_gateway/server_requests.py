@@ -312,6 +312,40 @@ def _emit_cancel(req: ServerRequest, reason: str) -> None:
         _emit("request.cancel", req.sid, payload)
 
 
+def _disarm_settled_for_human_request(req: ServerRequest) -> None:
+    """Clear ``settled`` and ``settle_after_run`` when a human-answered sidecar request opens (off ``_lock``)."""
+    from .human_input import HUMAN_METHODS
+
+    if req.method not in HUMAN_METHODS or not req.sid or not req.profile_home:
+        return
+    try:
+        import sys
+        from pathlib import Path
+        db_path = Path(req.profile_home) / "state.db"
+        if not db_path.exists():
+            return
+        target_ids = {req.sid}
+        server_mod = sys.modules.get("tui_gateway.server")
+        if server_mod is not None:
+            sessions_map = getattr(server_mod, "_sessions", None)
+            if isinstance(sessions_map, dict):
+                sess = sessions_map.get(req.sid)
+                if isinstance(sess, dict):
+                    if sk := sess.get("session_key"):
+                        target_ids.add(str(sk))
+                    if agent_sid := getattr(sess.get("agent"), "session_id", None):
+                        target_ids.add(str(agent_sid))
+        from persistence_assembly import open_persistence, profile_scope
+        store = open_persistence(profile_scope(home=Path(req.profile_home)))
+        try:
+            for sid in target_ids:
+                store.runtime.disarm_settled_for_ask(sid)
+        finally:
+            store.close()
+    except Exception:  # health: allow BLE001 -- best-effort disarm never breaks a request
+        logger.debug("sidecar settled disarm on %s failed for %s", req.method, req.sid, exc_info=True)
+
+
 def _register(req: ServerRequest) -> None:
     from tui_gateway.contracts import registry as contracts
 
@@ -335,6 +369,7 @@ def _register(req: ServerRequest) -> None:
         req.writing = True
         _open[req.id] = req
     _attention_changed(req)
+    _disarm_settled_for_human_request(req)
     try:
         (req.transport.write if req.transport is not None else _write)(frame)
     finally:

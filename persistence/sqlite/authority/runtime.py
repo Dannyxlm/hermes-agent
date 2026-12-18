@@ -119,7 +119,8 @@ class SQLiteSessionRuntimeRepository:
                 holder, epoch=epoch, principal_id=principal_id, session_id=session_id, request_id=request_id,
                 expected_revision=expected_revision, expected_generation=expected_generation, live_guard=live_guard,
                 history=history, prepared=_legacy_prepared(prepared), media_root=media_root, owner=owner,
-                profile_dir=self._store.scope.profile_dir, **_mutation_call(command))
+                profile_dir=self._store.scope.profile_dir, profile_id=self._store.scope.name,
+                **_mutation_call(command))
         return MutationOutcome(result=result, replayed=replayed, gone=gone)
 
     def defer_model_pick(self, epoch: int, *, key: str, digest: str, session_id: str, pick: DeferredPick) -> dict[str, Any]:
@@ -158,6 +159,12 @@ class SQLiteSessionRuntimeRepository:
     def forget_viewer_close(self, epoch: int, *, session_id: str, record: str) -> bool:
         with refused():
             return _runtime_ends.forget_persisted_close(self._store.holder(), epoch=epoch, session_id=session_id, record=record)
+
+    def disarm_settled_for_ask(self, session_id: str) -> list[str]:
+        """Clear ``settled`` and ``settle_after_run`` across ``session_id``'s lineage when a human ask opens."""
+        from ._settle import disarm_settled_on_ask_holder
+        with refused():
+            return disarm_settled_on_ask_holder(self._store.holder(), session_id)
 
     def forget_finished_viewer_closes(self, epoch: int) -> int:
         with refused():

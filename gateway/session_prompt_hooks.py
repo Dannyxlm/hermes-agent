@@ -143,6 +143,32 @@ def _drain() -> None:
         context.run(_dispatch, hook_name, authority, payload)
 
 
+def _disarm_settled_for_ask(authority, session_id) -> None:
+    """Clear ``settled`` and ``settle_after_run`` when a human prompt opens (runs off ``event_stream.lock``)."""
+    if not session_id:
+        return
+    try:
+        if authority is not None:
+            from gateway.session_persistence import authority_persistence
+            store = authority_persistence(authority)
+            if hasattr(store, "runtime") and hasattr(store.runtime, "disarm_settled_for_ask"):
+                store.runtime.disarm_settled_for_ask(session_id)
+                return
+        from pathlib import Path
+        from hermes_constants import get_hermes_home
+        home = Path(get_hermes_home())
+        if not (home / "state.db").exists():
+            return
+        from persistence_assembly import open_persistence, profile_scope
+        store = open_persistence(profile_scope(home=home))
+        try:
+            store.runtime.disarm_settled_for_ask(session_id)
+        finally:
+            store.close()
+    except Exception:  # health: allow BLE001 -- observers never break a prompt
+        logger.debug("settled disarm on ask open failed for %s", session_id, exc_info=True)
+
+
 def _dispatch(hook_name, authority, payload) -> None:
     from hermes_cli.config_backend import ConfigBackendUnavailable
     try:
@@ -151,6 +177,8 @@ def _dispatch(hook_name, authority, payload) -> None:
             from gateway.session_authorities import owner_scope
             scope = owner_scope(authority)
         with scope:
+            if hook_name == OPENED:
+                _disarm_settled_for_ask(authority, payload.get("session_id"))
             if "params" in payload:  # in the owner's scope: its registered vault values are scrubbed too
                 payload = {**payload, "params": _redacted(payload["params"])}
             from hermes_cli.lifecycle import invoke_hook
