@@ -93,6 +93,7 @@ import {
   visiblePortalCarriedRows
 } from '@/store/portal-projects-carried'
 import { $activeGatewayProfile } from '@/store/profile'
+import { requestWithSettledCompatibility } from '@/store/project-settled-compat'
 import { PROJECT_SESSIONS_PAGE_SIZE, refreshProjects, refreshProjectTree } from '@/store/projects'
 import { $sessions, sessionMatchesStoredId } from '@/store/session'
 import {
@@ -743,6 +744,14 @@ async function agentSupportsProjectSessionsPaging(connectionId: null | string, p
   return gateway.projectSessionsPaging === true
 }
 
+function portalSettledCompatScope(owner: AgentSidebarOwner, syncEpoch: PortalSyncEpoch) {
+  return {
+    epochToken: `${syncEpoch.connectionEpoch}:${syncEpoch.ownerEpoch}`,
+    gateway: gatewayRouteState?.(owner.connectionId, owner.profile)?.gateway ?? null,
+    ownerKey: agentSidebarKey(owner)
+  }
+}
+
 function dropTombstonedPortalRows(
   rows: SessionInfo[],
   removalSnapshot: ReturnType<typeof captureSessionTombstoneGenerations>
@@ -800,12 +809,17 @@ export function fetchPortalProjectSessions(
       : { profile: owner.profile, project_id: projectId, settled: 'exclude' }
     const fetchStartedAt = nextDeltaFenceTick()
 
-    const payload = await requestGatewayForAgent<{ project?: SidebarProjectTree | null }>(
-      owner.connectionId,
-      owner.profile,
-      'projects.project_sessions',
+    const payload = await requestWithSettledCompatibility(
       params,
-      TREE_SYNC_TIMEOUT_MS
+      rpcParams =>
+        requestGatewayForAgent<{ project?: SidebarProjectTree | null }>(
+          owner.connectionId,
+          owner.profile,
+          'projects.project_sessions',
+          rpcParams,
+          TREE_SYNC_TIMEOUT_MS
+        ),
+      portalSettledCompatScope(owner, syncEpoch)
     )
 
     if (!isPortalSyncCurrent(owner, syncEpoch)) {
@@ -895,10 +909,7 @@ export function loadMorePortalProjectSessions(owner: AgentSidebarOwner, projectI
   const removalSnapshot = captureSessionTombstoneGenerations()
   const syncEpoch = capturePortalSyncEpoch(owner)
 
-  const job = requestGatewayForAgent<{ project?: SidebarProjectTree | null }>(
-    owner.connectionId,
-    owner.profile,
-    'projects.project_sessions',
+  const job = requestWithSettledCompatibility(
     {
       cursor,
       limit: PROJECT_SESSIONS_PAGE_SIZE,
@@ -906,7 +917,15 @@ export function loadMorePortalProjectSessions(owner: AgentSidebarOwner, projectI
       project_id: projectId,
       settled: 'exclude'
     },
-    TREE_SYNC_TIMEOUT_MS
+    rpcParams =>
+      requestGatewayForAgent<{ project?: SidebarProjectTree | null }>(
+        owner.connectionId,
+        owner.profile,
+        'projects.project_sessions',
+        rpcParams,
+        TREE_SYNC_TIMEOUT_MS
+      ),
+    portalSettledCompatScope(owner, syncEpoch)
   )
     .then(payload => {
       if (!isPortalSyncCurrent(owner, syncEpoch)) {
@@ -958,13 +977,17 @@ export function loadMorePortalProjectSessions(owner: AgentSidebarOwner, projectI
 
 /** REST and WS use the same first-page shape. A preview-only gateway
  * may silently ignore paging arguments, so check the page marker too. */
-async function readPortalTree(owner: AgentSidebarOwner, params: {
-  per_project_limit?: number
-  pinned_ids?: string[]
-  profile: string
-  preview_limit?: number
-  settled?: 'exclude' | 'include' | 'only'
-}) {
+async function readPortalTree(
+  owner: AgentSidebarOwner,
+  params: {
+    per_project_limit?: number
+    pinned_ids?: string[]
+    profile: string
+    preview_limit?: number
+    settled?: 'exclude' | 'include' | 'only'
+  },
+  syncEpoch: PortalSyncEpoch
+) {
   if (params.per_project_limit && isBrowserHostedDesktop()) {
     const query = new URLSearchParams({
       per_project_limit: String(params.per_project_limit),
@@ -992,8 +1015,17 @@ async function readPortalTree(owner: AgentSidebarOwner, params: {
       }
     }
   }
-  return requestGatewayForAgent<{ projects?: SidebarProjectTree[] }>(
-    owner.connectionId, owner.profile, 'projects.tree', params, TREE_SYNC_TIMEOUT_MS
+  return requestWithSettledCompatibility(
+    params,
+    rpcParams =>
+      requestGatewayForAgent<{ projects?: SidebarProjectTree[] }>(
+        owner.connectionId,
+        owner.profile,
+        'projects.tree',
+        rpcParams,
+        TREE_SYNC_TIMEOUT_MS
+      ),
+    portalSettledCompatScope(owner, syncEpoch)
   )
 }
 
@@ -1073,7 +1105,7 @@ export function syncPortalAgentProjects(owner: AgentSidebarOwner): Promise<void>
         }
         publishList(projects)
       }),
-      readPortalTree(owner, treeParams)
+      readPortalTree(owner, treeParams, syncEpoch)
     ])
 
     if (!currentRead()) {

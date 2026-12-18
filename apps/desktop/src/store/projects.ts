@@ -74,6 +74,7 @@ import {
   viewingAllProfiles,
   writableProjectProfile
 } from './project-gateway'
+import { requestWithSettledCompatibility } from './project-settled-compat'
 
 export { projectProfile }
 
@@ -559,9 +560,15 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
       : projectParams({ preview_limit: projectTreePreviewLimit(), settled: 'exclude' }, profile)
     let res: ProjectTreePayload
     let fetchStartedAt = nextDeltaFenceTick()
+    const sendTree = () =>
+      requestWithSettledCompatibility(
+        requestParams,
+        payload => gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', payload),
+        { gateway }
+      )
 
     try {
-      res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
+      res = await sendTree()
     } catch (error) {
       // A remote source switch can leave the first read RPC on a newly-opened
       // socket without a response even though the gateway remains healthy.
@@ -572,7 +579,7 @@ async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<voi
       }
 
       fetchStartedAt = nextDeltaFenceTick()
-      res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
+      res = await sendTree()
     }
 
     if (generation !== projectTreeRefreshGeneration || !source.current() || !stillOnProjectsContext(context)) {
@@ -724,10 +731,16 @@ export async function fetchProjectSessions(
         )
       : projectParams({ project_id: projectId, settled: 'exclude' }, context.profile)
 
-    const res = await gatewayRequestOn<{ project: SidebarProjectTree | null }>(
-      context.gateway,
-      'projects.project_sessions',
-      rpcParams
+    const activeGatewayHandle = context.gateway
+    const res = await requestWithSettledCompatibility(
+      rpcParams,
+      payload =>
+        gatewayRequestOn<{ project: SidebarProjectTree | null }>(
+          activeGatewayHandle,
+          'projects.project_sessions',
+          payload
+        ),
+      { gateway: activeGatewayHandle }
     )
 
     if ((generation !== null && generation !== projectSessionsRefreshGeneration) || !stillOnProjectsContext(context)) {

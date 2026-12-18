@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { JsonRpcGatewayError } from '@hermes/shared'
 import { JsonRpcRequestChannel, type JsonRpcTransport } from '@hermes/shared/json-rpc-channel'
 import { atom } from 'nanostores'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -205,6 +206,44 @@ describe('store/projects S4 capability gate and workspace paging', () => {
     expect(calls[1]).toEqual({
       method: 'projects.project_sessions',
       params: { profile: 'default', project_id: 'p_big', settled: 'exclude' }
+    })
+  })
+
+  it('retries without settled and latches gateway when a pre-PR backend rejects settled with 4000', async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = []
+    const preSettledGateway = {
+      projectSessionsPaging: true,
+      request: vi.fn(async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params })
+        if ('settled' in params) {
+          throw new JsonRpcGatewayError(
+            `invalid params for ${method}: settled: Extra inputs are not permitted — out of sync`,
+            { code: 4000 }
+          )
+        }
+        if (method === 'projects.tree') {
+          return { active_id: null, projects: [makePagedTreeNode(25, 80)], scoped_session_ids: [] }
+        }
+        return { project: makePagedTreeNode(25, 80) }
+      }),
+      waitForCapabilities: vi.fn(async () => {})
+    }
+    gatewayMock.activeGateway.mockReturnValue(preSettledGateway)
+    gatewayMock.ensureActiveGatewayOpen.mockResolvedValue(preSettledGateway)
+
+    await refreshProjectTree()
+    expect(calls).toEqual([
+      { method: 'projects.tree', params: { per_project_limit: 25, profile: 'default', settled: 'exclude' } },
+      { method: 'projects.tree', params: { per_project_limit: 25, profile: 'default' } }
+    ])
+    expect($projectTree.get().map(project => project.id)).toEqual(['p_big'])
+
+    // Subsequent projects.project_sessions on the latched gateway omits settled immediately.
+    const project = await fetchProjectSessions('p_big')
+    expect(project?.id).toBe('p_big')
+    expect(calls[2]).toEqual({
+      method: 'projects.project_sessions',
+      params: { limit: 25, profile: 'default', project_id: 'p_big' }
     })
   })
 
