@@ -210,6 +210,12 @@ class SessionListingMixin:
         if query.min_message_count > 0 and not any(  # the floor counts the compression lineage, not one segment
                 self._counter(scope, sid) >= query.min_message_count for sid in self._chain_members(table, row["session_id"])):
             return False
+        settled_mode = getattr(query, "settled", "include")
+        if settled_mode == "only":
+            if row["archived"] or not row.get("settled"):
+                return False
+        elif settled_mode == "exclude" and row.get("settled"):
+            return False
         return self._archive_admits(row, query)
 
     def _local_lineage_index(self, scope: ProfileScope, table: Mapping[str, Mapping[str, Any]]) -> tuple[set[str], dict[str, list[str]]]:
@@ -269,6 +275,8 @@ class SessionListingMixin:
             session_id=tip.session_id, ended_at=tip.ended_at, end_reason=tip.end_reason, message_count=tip.message_count,
             tool_call_count=tip.tool_call_count, title=tip.title if tip.title is not None else root.title, model=tip.model,
             system_prompt=tip.system_prompt, cwd=tip.cwd, git_branch=tip.git_branch, git_repo_root=tip.git_repo_root,
+            settled=tip.settled, settled_at=tip.settled_at, unsettled_at=tip.unsettled_at,
+            settle_after_run=tip.settle_after_run,
         )
 
     def _entry(
@@ -345,7 +353,8 @@ class SessionListingMixin:
         rows = [entry.as_list_row() for entry in entries]
         if not selection_only:
             return rows
-        keys = {"id", "started_at", "ended_at", "end_reason", "archived", "pinned", "last_active", "preview", "unread",
+        keys = {"id", "started_at", "ended_at", "end_reason", "archived", "pinned", "settled", "settled_at",
+                "last_active", "preview", "unread",
                 "_lineage_root_id", "_lineage_ids", "continuation_kind"}
         return [{key: value for key, value in row.items() if key in keys} for row in rows]
 
@@ -403,13 +412,21 @@ class SessionListingMixin:
             ]
 
         rows = admitted(query)
-        if query.order is SessionOrder.LAST_ACTIVE:
+        if query.order is SessionOrder.SETTLED:
+            if query.settled_cursor is not None:
+                c_ts, c_id = query.settled_cursor
+                rows = [
+                    row for row in rows
+                    if row.get("settled_at") is not None and (float(row["settled_at"]), row["session_id"]) < (float(c_ts), str(c_id))
+                ]
+            rows.sort(key=lambda row: (row.get("settled_at") is not None, float(row.get("settled_at") or 0.0), row["session_id"]), reverse=True)
+        elif query.order is SessionOrder.LAST_ACTIVE:
             rows = [row for row in rows if self._chain_matches(table, row, query)]
             rows.sort(key=lambda row: (*recency_key(self._effective_last_active(scope, table, row)), row["started_at"], row["session_id"]), reverse=True)
         else:
             rows.sort(key=lambda row: (row["started_at"], row["session_id"]), reverse=True)
         rows = _window(rows, window)
-        if query.include_pinned:
+        if query.include_pinned and query.settled != "only":
             # A pin is an explicit keep: the back-fill ignores the archived filter.
             seen = {row["session_id"] for row in rows}
             pins = [row for row in admitted(dataclasses.replace(query, include_archived=True, archived_only=False)) if row["pinned"] and row["session_id"] not in seen]

@@ -183,7 +183,7 @@ def _export_row(record: SessionRecord, *, last_active: Optional[float] = None) -
         title_source=getattr(record.title_source, "value", record.title_source),
         tool_names=None if record.tool_pin is None else json.dumps(record.tool_pin),
         last_active=last_active,
-        **{flag: int(getattr(record, flag)) for flag in ("expiry_finalized", "archived", "auto_archived", "pinned", "hidden")},
+        **{flag: int(getattr(record, flag)) for flag in ("expiry_finalized", "archived", "auto_archived", "pinned", "hidden", "settled")},
     )
     return SessionExportRow(**columns)
 

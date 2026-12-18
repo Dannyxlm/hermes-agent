@@ -11,7 +11,7 @@ import json
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Mapping, Optional, Protocol, Sequence, TypeAlias, runtime_checkable
+from typing import Any, Literal, Mapping, Optional, Protocol, Sequence, TypeAlias, runtime_checkable
 
 from ..authority.vocabulary import OwnerRule
 from ..core.errors import Conflict, TransientStoreError
@@ -162,6 +162,7 @@ SESSION_ROW_COLUMNS: tuple[str, ...] = (
     "compression_ineffective_count", "compression_recovery_deadline", "compression_overload_streak", "profile_name",
     "transport_profile", "rewind_count", "archived", "auto_archived", "pinned", "hidden", "last_read_at",
     "tool_names", "transcript_revision", "prompt_cache_clock", "project_id",
+    "settled", "settled_at", "unsettled_at", "settle_after_run",
 )
 
 #: The columns a ``compact_rows`` listing does not read.
@@ -337,10 +338,11 @@ class TitleSource(Enum):
 
 
 class SessionOrder(Enum):
-    """Listing order: ``started_at`` or the lineage's last activity, newest first."""
+    """Listing order: ``started_at``, the lineage's last activity, or ``settled_at``, newest first."""
 
     STARTED_AT = "started_at"
     LAST_ACTIVE = "last_active"
+    SETTLED = "settled"
 
 
 class SessionLifecycleStatus(Enum):
@@ -484,6 +486,14 @@ class SessionRecord:
     last_activity_tool: Optional[str] = None
     #: Explicit tri-state project membership: ``None`` (folder-infer), ``""`` (explicitly detached), or a project id.
     project_id: Optional[str] = None
+    #: Whether this conversation is settled (finished out of active lists, distinct from archived).
+    settled: bool = False
+    #: Epoch timestamp when the conversation was settled (``None`` when active or archived).
+    settled_at: Optional[float] = None
+    #: Epoch timestamp when the conversation was last manually unsettled (``None`` if never unsettled).
+    unsettled_at: Optional[float] = None
+    #: Turn-fenced queued settle token (``adm:...`` or ``lease:...``); internal fence, exposed as bool on wire rows.
+    settle_after_run: Optional[str] = None
     #: Durable message row id of the last inherited message copied when this branch was created (0 if empty).
     fork_after_row_id: Optional[int] = None
 
@@ -503,6 +513,7 @@ class SessionRecord:
             "pinned": int(self.pinned),
             "hidden": int(self.hidden),
             "tool_names": self.tool_names,
+            "settled": int(self.settled),
         }
         return {
             column: cells[column] if column in cells else getattr(self, column)
@@ -541,6 +552,10 @@ class SessionQuery:
     local_created_sources: Optional[tuple[str, ...]] = None
     #: Only rows in this workspace (``hermes -c``'s rule): the git repo root equals it, or a row without one has its cwd at or under it.
     workspace_key: Optional[str] = None
+    #: Settled-row filter: ``"include"`` (default for legacy callers), ``"exclude"`` (active only), or ``"only"`` (settled shelf).
+    settled: Literal["include", "exclude", "only"] = "include"
+    #: Keyset cursor ``(settled_at, id)`` for shift-free ``order=SessionOrder.SETTLED`` pagination.
+    settled_cursor: Optional[tuple[float, str]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,6 +571,7 @@ class SessionCountQuery:
     exclude_children: bool = False
     include_subagents: bool = False
     local_created_sources: Optional[tuple[str, ...]] = None
+    settled: Literal["include", "exclude", "only"] = "include"
 
 
 @dataclass(frozen=True, slots=True)
@@ -622,6 +638,7 @@ class SessionListRow:
     model: Optional[str]
     hidden: bool
     archived: bool
+    settled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -836,6 +853,7 @@ class LiveListingRow:
     runtime_revision: int
     runtime_generation: int
     target_ended_at: Optional[float]
+    settled: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -223,6 +223,13 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
         ('34 2026-11-15T12:00Z feat/prompt-cache-clock', (('+', 'prompt_cache_clock', 'transcript_revision'),)),
         # Explicit tri-state project membership (NULL=infer, ""=detached, "<id>"=assigned).
         ('35 2026-12-02T22:00Z fix/project-membership-sync', (('+', 'project_id', 'prompt_cache_clock'),)),
+        # Settled threads lifecycle and turn-fenced queued settle.
+        ('36 2026-12-18T17:00Z feat/settled-threads-core', (
+            ('+', 'settled', 'project_id'),
+            ('+', 'settled_at', 'settled'),
+            ('+', 'unsettled_at', 'settled_at'),
+            ('+', 'settle_after_run', 'unsettled_at'),
+        )),
         ),
     ),
     "messages": _TableHistory(

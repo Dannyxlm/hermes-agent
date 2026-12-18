@@ -56,7 +56,7 @@ INBOX_SOURCES = frozenset({"cli", "codex", "desktop", "gateway", "local", "tui",
 # Row fields whose change alters the Inbox projection without a new reply: title, read marker,
 # archive (Done), pin, visibility and lineage. message/tool counts are activity, not projection.
 _INBOX_FIELDS = ("title", "display_name", "archived", "pinned", "hidden", "last_read_at",
-                 "parent_session_id", "end_reason")
+                 "parent_session_id", "end_reason", "settled")
 
 #: Cursor subscribers hear about a change within this window; everyone else keeps the 2 s floor.
 CURSOR_COALESCE_S = 0.25

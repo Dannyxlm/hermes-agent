@@ -91,7 +91,7 @@ IMPORT_MAX_TOTAL_BYTES = 25 * 1024 * 1024
 SESSION_PROJECTION_FIELDS: tuple[str, ...] = (
     "id", "source", "session_key", "display_name", "model", "parent_session_id", "started_at", "ended_at", "end_reason", "message_count",
     "tool_call_count", "cwd", "git_branch", "git_repo_root", "title", "title_source", "profile_name", "archived", "pinned", "hidden",
-    "last_read_at", "handoff_state", "project_id",
+    "last_read_at", "handoff_state", "settled", "settle_after_run", "project_id",
 )
 
 #: ``state_meta`` keys and trigger names tracking session list and structural placement revisions.
@@ -247,6 +247,10 @@ class SessionExportRow:
     transcript_revision: int
     prompt_cache_clock: Optional[str]
     project_id: Optional[str]
+    settled: int
+    settled_at: Optional[float]
+    unsettled_at: Optional[float]
+    settle_after_run: Optional[str]
     last_active: Optional[float] = None
     reset_from: Optional[SessionId] = None
     branched_from: Optional[SessionId] = None

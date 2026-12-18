@@ -136,11 +136,14 @@ def _session_filter_where(
     include_subagents: bool = False, local_created_sources: Sequence[str] | None = None,
     thread_profile: str | None = None,
     workspace_key: str | None = None,
+    settled: str = "include",
 ) -> tuple[list[str], list[Any]]:
     """Shared ``sessions s`` WHERE builder so counts line up with listed rows. ``exclude_children``
     hides sub-agent runs and compression continuations but keeps branch/reset children
     (``_LISTABLE_CHILD_SQL``); ``include_subagents`` re-admits the sub-agent runs only
     (``sessions.show_subagents``). Cheap filters precede JSON checks to avoid parsing discarded rows."""
+    if settled not in ("include", "exclude", "only"):
+        raise ValueError(f"Invalid settled filter: {settled!r} (expected 'include', 'exclude', or 'only')")
     where: list[str] = []
     params: list[Any] = []
     include_sources = [source] if source else list(sources or [])
@@ -158,8 +161,14 @@ def _session_filter_where(
             params.extend(values)
     if archived_only:
         where.append("s.archived = 1")
-    elif not include_archived:
+    elif not include_archived or settled == "only":
+        # Emit literal ``s.archived = 0 AND s.settled = 1`` for settled="only" so SQLite selects
+        # ``idx_sessions_settled_live`` even when a caller sets include_archived=True.
         where.append("s.archived = 0")
+    if settled == "only":
+        where.append("s.settled = 1")
+    elif settled == "exclude":
+        where.append("s.settled = 0")
     # Show roots and user-visible branch/reset sessions, while still hiding sub-agent runs and compression
     # continuations. All four carry parent_session_id, so the shared predicate classifies the edge from
     # stable markers plus legacy-compatible parent metadata. Branch sessions are identified two ways, OR'd
@@ -843,7 +852,7 @@ def get_session(holder: ReadHolder, session_id: str) -> Optional[dict[str, Any]]
 def get_session_list_row(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:
     """Picker columns only: the live listing skips ``get_session``'s prompt/tool JOIN and flush."""
     row = holder._read_one(
-        "SELECT id, source, title, started_at, ended_at, message_count, model, hidden, archived "
+        "SELECT id, source, title, started_at, ended_at, message_count, model, hidden, archived, settled "
         "FROM sessions WHERE id = ?",
         (session_id,),
     )
@@ -940,9 +949,10 @@ def _set_lineage_column_in_transaction(holder: StoreHolder, conn, column: str, s
                                        extra_set_sql: str = ""):
     """Return affected IDs so authority revisions share this exact lineage selector. A plain
     ``archived`` write (canonical mutation, user/CLI/API) is the DELIBERATE archive and clears
-    the idle sweep's ``auto_archived`` provenance, same as :meth:`set_session_archived`."""
+    the idle sweep's ``auto_archived`` provenance plus settled/queued-settle state so unarchiving
+    always restores to Active, same as :meth:`set_session_archived`."""
     if column == "archived" and not extra_set_sql:
-        extra_set_sql = ", auto_archived = 0"
+        extra_set_sql = ", auto_archived = 0, settled = 0, settled_at = NULL, settle_after_run = NULL"
     return [row[0] for row in conn.execute(
         _LINEAGE_CTE_SQL + f"""
             UPDATE sessions
@@ -957,8 +967,8 @@ def _set_lineage_column_in_transaction(holder: StoreHolder, conn, column: str, s
 def set_session_archived(holder: StoreHolder, session_id: str, archived: bool, *, notify: bool = True) -> tuple[bool, tuple[str, ...]]:
     """Soft-hide (or unhide) a session and its compression lineage; messages are kept.
     This is the DELIBERATE archive (user, CLI, API): it clears the ``auto_archived``
-    provenance, so re-activation never un-hides it on the user's behalf. A real
-    unarchived -> archived flip fires ``on_session_delete`` (``reason="archive"``) after commit;
+    provenance and any settled / queued-settle state so unarchiving always restores to Active.
+    A real unarchived -> archived flip fires ``on_session_delete`` (``reason="archive"``) after commit;
     ``notify=False`` is for housekeeping that hides a row whose session lives on elsewhere.
     Archiving the canonical Bot Chat retires its name in the same write
     (:func:`_retire_canonical_bot_chat_in_transaction`)."""
@@ -966,8 +976,10 @@ def set_session_archived(holder: StoreHolder, session_id: str, archived: bool, *
 
     def _do(conn):
         row = conn.execute("SELECT archived FROM sessions WHERE id = ?", (session_id,)).fetchone()
-        ids = _set_lineage_column_in_transaction(holder,
-            conn, "archived", session_id, int(archived), extra_set_sql=", auto_archived = 0")
+        ids = _set_lineage_column_in_transaction(
+            holder, conn, "archived", session_id, int(archived),
+            extra_set_sql=", auto_archived = 0, settled = 0, settled_at = NULL, settle_after_run = NULL",
+        )
         if archived and ids:
             _retire_canonical_bot_chat_in_transaction(holder, conn, session_id)
         return ids, bool(archived and ids and row is not None and not row[0])
@@ -977,12 +989,16 @@ def set_session_archived(holder: StoreHolder, session_id: str, archived: bool, *
 
 def _auto_archive_lineage(holder: StoreHolder, session_id: str) -> bool:
     """The idle sweep's archive: like :meth:`set_session_archived` but stamps
-    ``auto_archived`` on the rows IT hides. A row already archived keeps its provenance, so a
-    deliberately archived ancestor is never relabelled as sweep-owned (SQLite evaluates every
-    SET expression against the pre-update row)."""
-    return _set_lineage_column(holder,
-        "archived", session_id, 1,
-        extra_set_sql=", auto_archived = CASE WHEN archived = 0 THEN 1 ELSE auto_archived END")
+    ``auto_archived`` on the rows IT hides and clears settled / queued-settle state. A row already
+    archived keeps its provenance, so a deliberately archived ancestor is never relabelled as
+    sweep-owned (SQLite evaluates every SET expression against the pre-update row)."""
+    return _set_lineage_column(
+        holder, "archived", session_id, 1,
+        extra_set_sql=(
+            ", auto_archived = CASE WHEN archived = 0 THEN 1 ELSE auto_archived END, "
+            "settled = 0, settled_at = NULL, settle_after_run = NULL"
+        ),
+    )
 
 
 def _unarchive_auto_archived_lineage(conn, session_id: str) -> bool:
@@ -1334,12 +1350,17 @@ def list_sessions_rich(
     include_subagents: bool = False, root_ids: Sequence[str] | None = None,
     local_created_sources: Sequence[str] | None = None, exclude_threads: bool = False,
     selection_only: bool = False, workspace_key: str | None = None, include_preview: bool = True,
+    settled: str = "include", order_by_settled: bool = False,
+    settled_cursor: tuple[float, str] | None = None,
 ) -> list[dict[str, Any]]:
     """List sessions with preview and ``last_active`` in one query. ``order_by_last_active`` sorts
     by the chain TIP via a recursive CTE (the only path honouring ``id_query`` / ``search_query``);
+    ``order_by_settled`` sorts newest-settled first (``settled_at DESC, id DESC``) with optional
+    keyset cursor ``(settled_at, id)`` backed by ``idx_sessions_settled_live``.
     ``include_pinned`` back-fills pins the page missed, still obeying the other
     filters except archived: a pin is an explicit keep, so a pinned row stamped
-    archived must still return. ``root_ids`` admits only those listing rows (exact ids, the
+    archived must still return (always disabled when ``settled == 'only'``).
+    ``root_ids`` admits only those listing rows (exact ids, the
     sessions change-cursor delta read); every other filter still applies.
     ``local_created_sources`` restricts ``source='local'``
     rows to those surfaces before LIMIT/OFFSET. ``workspace_key``: the ``hermes -c`` folder rule.
@@ -1347,12 +1368,14 @@ def list_sessions_rich(
     Storage interface: port as ``list_sessions_rich`` (``workspace_key`` is ``session.list``'s
     ``workspace`` filter)."""
     holder.flush_for_read()  # rows carry token/cost totals
+    if settled == "only":
+        include_pinned = False
     where_clauses, params = _session_filter_where(
         exclude_children=not include_children, source=source, sources=sources, session_key=session_key,
         exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
         archived_only=archived_only, include_archived=include_archived, include_subagents=include_subagents,
         local_created_sources=local_created_sources, thread_profile=(_own_profile_name(holder) or "default") if exclude_threads else None,
-        workspace_key=workspace_key,
+        workspace_key=workspace_key, settled=settled,
     )
     # The archived-only view is the recovery surface for rows that dropped out of every
     # default list: a session that is archived AND hidden (Bot Mode marks its sessions
@@ -1387,7 +1410,21 @@ def list_sessions_rich(
         select_head = f"SELECT {SELECTION_COLUMNS}, '' AS _preview_raw, "
         prompt_join = ''
         from_sessions = 'FROM sessions s'
-    if order_by_last_active:
+    if order_by_settled:
+        if settled_cursor is not None:
+            cursor_ts, cursor_id = settled_cursor
+            where_clauses.append("(s.settled_at, s.id) < (?, ?)")
+            params.extend([float(cursor_ts), str(cursor_id)])
+            where_sql = _where_sql(where_clauses)
+        query = f"""
+            {select_head}{_sql_session_last_active("s")} AS last_active
+            {from_sessions}
+            {where_sql}
+            ORDER BY s.settled_at DESC, s.id DESC
+            LIMIT ? OFFSET ?
+        """
+        params.extend([limit, offset])
+    elif order_by_last_active:
         # The CTE walks compression-continuation edges forward from the admitted
         # rows; MAX over the chain gives effective_last_active in SQL. Do NOT
         # require child.started_at >= parent.ended_at: races insert the
@@ -1475,7 +1512,7 @@ def list_sessions_rich(
             min_message_count=min_message_count, archived_only=False, include_archived=True,
             include_subagents=include_subagents, local_created_sources=local_created_sources,
             thread_profile=(_own_profile_name(holder) or "default") if exclude_threads else None,
-            workspace_key=workspace_key,
+            workspace_key=workspace_key, settled=settled,
         )
         if not include_hidden and not archived_only:
             pinned_clauses.append("s.hidden = 0")
@@ -1651,6 +1688,7 @@ def session_count(
     min_message_count: int = 0, include_archived: bool = False, archived_only: bool = False,
     exclude_children: bool = False, exclude_sources: list[str] | None = None, include_subagents: bool = False,
     local_created_sources: Sequence[str] | None = None, exclude_threads: bool = False,
+    settled: str = "include",
 ) -> int:
     """Count sessions with list_sessions_rich's filters so a paired "load more" total matches."""
     where_clauses, params = _session_filter_where(
@@ -1658,6 +1696,7 @@ def session_count(
         exclude_sources=exclude_sources, cwd_prefix=cwd_prefix, min_message_count=min_message_count,
         archived_only=archived_only, include_archived=include_archived, include_subagents=include_subagents,
         local_created_sources=local_created_sources, thread_profile=(_own_profile_name(holder) or "default") if exclude_threads else None,
+        settled=settled,
     )
     if exclude_children:
         from .local import exclude_superseded_segments
