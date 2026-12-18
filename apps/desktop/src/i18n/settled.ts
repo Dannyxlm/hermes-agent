@@ -24,6 +24,13 @@ export interface SettledTranslations {
   undoFailed: string
   dropToSettle: string
   dropToUnsettle: string
+  autoSettleTitle: string
+  autoSettleDesc: string
+  autoSettleDaysLabel: string
+  autoArchiveSettledTitle: string
+  autoArchiveSettledDesc: string
+  autoArchiveSettledDaysLabel: string
+  autoSettleFailed: string
 }
 
 export const settledTranslations: Record<
@@ -55,7 +62,14 @@ export const settledTranslations: Record<
     undo: 'Undo',
     undoFailed: 'Could not undo',
     dropToSettle: 'Drop to settle',
-    dropToUnsettle: 'Drop to unsettle'
+    dropToUnsettle: 'Drop to unsettle',
+    autoSettleTitle: 'Auto-settle inactive chats',
+    autoSettleDesc: 'Move idle, unpinned chats to Settled after this many days.',
+    autoSettleDaysLabel: 'Settle after',
+    autoArchiveSettledTitle: 'Auto-archive settled chats',
+    autoArchiveSettledDesc: 'Soft-archive settled chats after this many days.',
+    autoArchiveSettledDaysLabel: 'Archive settled after',
+    autoSettleFailed: 'Could not save auto-settle setting'
   },
   fr: {
     settle: 'Clore',
@@ -84,7 +98,14 @@ export const settledTranslations: Record<
     undo: 'Annuler',
     undoFailed: 'Impossible d’annuler',
     dropToSettle: 'Déposer pour clore',
-    dropToUnsettle: 'Déposer pour rouvrir'
+    dropToUnsettle: 'Déposer pour rouvrir',
+    autoSettleTitle: 'Clore automatiquement les discussions inactives',
+    autoSettleDesc: 'Déplacer les discussions inactives non épinglées dans Clos après ce nombre de jours.',
+    autoSettleDaysLabel: 'Clore après',
+    autoArchiveSettledTitle: 'Archiver automatiquement les discussions closes',
+    autoArchiveSettledDesc: 'Archiver les discussions closes après ce nombre de jours.',
+    autoArchiveSettledDaysLabel: 'Archiver les closes après',
+    autoSettleFailed: 'Impossible d’enregistrer le réglage de clôture automatique'
   },
   de: {
     settle: 'Abschließen',
@@ -114,7 +135,14 @@ export const settledTranslations: Record<
     undo: 'Rückgängig',
     undoFailed: 'Konnte nicht rückgängig gemacht werden',
     dropToSettle: 'Zum Abschließen ablegen',
-    dropToUnsettle: 'Zum Wiederöffnen ablegen'
+    dropToUnsettle: 'Zum Wiederöffnen ablegen',
+    autoSettleTitle: 'Inaktive Chats automatisch abschließen',
+    autoSettleDesc: 'Unangeheftete, inaktive Chats nach dieser Anzahl Tage in „Abgeschlossen“ verschieben.',
+    autoSettleDaysLabel: 'Abschließen nach',
+    autoArchiveSettledTitle: 'Abgeschlossene Chats automatisch archivieren',
+    autoArchiveSettledDesc: 'Abgeschlossene Chats nach dieser Anzahl Tage archivieren.',
+    autoArchiveSettledDaysLabel: 'Abgeschlossene archivieren nach',
+    autoSettleFailed: 'Einstellung für automatisches Abschließen konnte nicht gespeichert werden'
   },
   es: {
     settle: 'Cerrar',
@@ -143,7 +171,14 @@ export const settledTranslations: Record<
     undo: 'Deshacer',
     undoFailed: 'No se pudo deshacer',
     dropToSettle: 'Soltar para cerrar',
-    dropToUnsettle: 'Soltar para reabrir'
+    dropToUnsettle: 'Soltar para reabrir',
+    autoSettleTitle: 'Cerrar chats inactivos automáticamente',
+    autoSettleDesc: 'Mover los chats inactivos sin fijar a Cerrados tras estos días.',
+    autoSettleDaysLabel: 'Cerrar tras',
+    autoArchiveSettledTitle: 'Archivar chats cerrados automáticamente',
+    autoArchiveSettledDesc: 'Archivar los chats cerrados tras estos días.',
+    autoArchiveSettledDaysLabel: 'Archivar cerrados tras',
+    autoSettleFailed: 'No se pudo guardar el ajuste de cierre automático'
   },
   ja: {
     settle: '完了にする',
@@ -170,7 +205,14 @@ export const settledTranslations: Record<
     undo: '元に戻す',
     undoFailed: '元に戻せませんでした',
     dropToSettle: 'ドロップして完了にする',
-    dropToUnsettle: 'ドロップして戻す'
+    dropToUnsettle: 'ドロップして戻す',
+    autoSettleTitle: '非アクティブなチャットを自動で完了にする',
+    autoSettleDesc: 'ピン留めされていない未使用チャットを指定日数後に完了済みに移動します。',
+    autoSettleDaysLabel: '完了にするまでの日数',
+    autoArchiveSettledTitle: '完了済みチャットを自動でアーカイブ',
+    autoArchiveSettledDesc: '完了済みチャットを指定日数後にアーカイブします。',
+    autoArchiveSettledDaysLabel: 'アーカイブまでの日数',
+    autoSettleFailed: '自動完了の設定を保存できませんでした'
   },
   zh: {
     settle: '归拢',
@@ -197,7 +239,14 @@ export const settledTranslations: Record<
     undo: '撤销',
     undoFailed: '无法撤销',
     dropToSettle: '拖放以归拢',
-    dropToUnsettle: '拖放以恢复'
+    dropToUnsettle: '拖放以恢复',
+    autoSettleTitle: '自动归拢不活跃聊天',
+    autoSettleDesc: '在指定天数后将未置顶的闲置聊天移至“已归拢”。',
+    autoSettleDaysLabel: '归拢等待天数',
+    autoArchiveSettledTitle: '自动归档已归拢聊天',
+    autoArchiveSettledDesc: '在指定天数后将已归拢的聊天归档。',
+    autoArchiveSettledDaysLabel: '归档等待天数',
+    autoSettleFailed: '无法保存自动归拢设置'
   },
   zhHant: {
     settle: '收攏',
@@ -224,7 +273,14 @@ export const settledTranslations: Record<
     undo: '復原',
     undoFailed: '無法復原',
     dropToSettle: '拖放以收攏',
-    dropToUnsettle: '拖放以恢復'
+    dropToUnsettle: '拖放以恢復',
+    autoSettleTitle: '自動收攏不活躍聊天',
+    autoSettleDesc: '在指定天數後將未置頂的閒置聊天移至「已收攏」。',
+    autoSettleDaysLabel: '收攏等待天數',
+    autoArchiveSettledTitle: '自動封存已收攏聊天',
+    autoArchiveSettledDesc: '在指定天數後將已收攏的聊天封存。',
+    autoArchiveSettledDaysLabel: '封存等待天數',
+    autoSettleFailed: '無法儲存自動收攏設定'
   },
   ar: {
     settle: 'إنهاء',
@@ -251,7 +307,14 @@ export const settledTranslations: Record<
     undo: 'تراجع',
     undoFailed: 'تعذّر التراجع',
     dropToSettle: 'أفلت للإنهاء',
-    dropToUnsettle: 'أفلت لإعادة الفتح'
+    dropToUnsettle: 'أفلت لإعادة الفتح',
+    autoSettleTitle: 'إنهاء المحادثات غير النشطة تلقائيًا',
+    autoSettleDesc: 'انقل المحادثات الخاملة غير المثبّتة إلى المنتهية بعد هذا العدد من الأيام.',
+    autoSettleDaysLabel: 'الإنهاء بعد',
+    autoArchiveSettledTitle: 'أرشفة المحادثات المنتهية تلقائيًا',
+    autoArchiveSettledDesc: 'أرشف المحادثات المنتهية بعد هذا العدد من الأيام.',
+    autoArchiveSettledDaysLabel: 'أرشفة المنتهية بعد',
+    autoSettleFailed: 'تعذّر حفظ إعداد الإنهاء التلقائي'
   },
   ru: {
     settle: 'Завершить',
@@ -278,7 +341,14 @@ export const settledTranslations: Record<
     undo: 'Отменить',
     undoFailed: 'Не удалось отменить',
     dropToSettle: 'Перетащите для завершения',
-    dropToUnsettle: 'Перетащите, чтобы вернуть'
+    dropToUnsettle: 'Перетащите, чтобы вернуть',
+    autoSettleTitle: 'Автозавершение неактивных чатов',
+    autoSettleDesc: 'Переносить неактивные незакреплённые чаты в «Завершённые» спустя указанное число дней.',
+    autoSettleDaysLabel: 'Завершать через',
+    autoArchiveSettledTitle: 'Автоархивация завершённых чатов',
+    autoArchiveSettledDesc: 'Архивировать завершённые чаты спустя указанное число дней.',
+    autoArchiveSettledDaysLabel: 'Архивировать завершённые через',
+    autoSettleFailed: 'Не удалось сохранить настройку автозавершения'
   }
 }
 

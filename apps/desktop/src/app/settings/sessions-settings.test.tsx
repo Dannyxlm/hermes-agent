@@ -3,22 +3,26 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { setSessionArchived } from '@/hermes'
+import { getHermesConfigRecord, saveHermesConfig, setSessionArchived } from '@/hermes'
 import { en } from '@/i18n/en'
+import { settledTranslations } from '@/i18n/settled'
 import { $messagingSessions, $sessions, setMessagingSessions, setSessions } from '@/store/session'
+import { $shellChoice } from '@/store/shell-variant'
 import type { SessionInfo } from '@/types/hermes'
 
 import { SessionsSettings } from './sessions-settings'
 import { settingsPagesCopy } from './settings-pages-copy'
 
-vi.mock('@/i18n', () => ({
+vi.mock('@/i18n', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   isBundledLocale: (locale: string) => locale === 'en',
   useI18n: () => ({ locale: 'en', t: en })
 }))
 
 vi.mock('@/hermes', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  getHermesConfigRecord: vi.fn().mockResolvedValue({ config: {} }),
+  getHermesConfigRecord: vi.fn().mockResolvedValue({ sessions: {} }),
+  saveHermesConfig: vi.fn().mockResolvedValue({ ok: true }),
   setSessionArchived: vi.fn().mockResolvedValue(undefined)
 }))
 
@@ -185,5 +189,64 @@ describe('SessionsSettings default directory in a browser tab', () => {
     await waitFor(() => expect(settings.setDefaultProjectDir).toHaveBeenCalledWith('/srv/work'))
     expect(selectDesktopPaths).toHaveBeenCalledWith(expect.objectContaining({ directories: true }))
     expect(settings.pickDefaultProjectDir).not.toHaveBeenCalled()
+  })
+})
+
+describe('SessionsSettings auto-settle controls', () => {
+  afterEach(() => {
+    $shellChoice.set(null)
+    Reflect.deleteProperty(window, 'hermesDesktop')
+    vi.mocked(getHermesConfigRecord).mockReset().mockResolvedValue({ sessions: {} })
+    vi.mocked(saveHermesConfig).mockReset().mockResolvedValue({ ok: true })
+  })
+
+  it('renders both opt-in auto-settle controls off by default in portal shell', async () => {
+    $shellChoice.set(true)
+    Object.assign(window, { hermesDesktop: {} })
+    vi.mocked(getHermesConfigRecord).mockResolvedValue({
+      sessions: { auto_settle_after_days: null, auto_archive_settled_after_days: null }
+    })
+
+    render(<SessionsSettings />)
+
+    expect(await screen.findByText(settledTranslations.en.autoSettleTitle)).toBeTruthy()
+    expect(screen.getByText(settledTranslations.en.autoArchiveSettledTitle)).toBeTruthy()
+    expect(screen.getByRole('combobox', { name: settledTranslations.en.autoSettleDaysLabel }).textContent).toContain(
+      settingsPagesCopy('en').archiveChats.off
+    )
+    expect(
+      screen.getByRole('combobox', { name: settledTranslations.en.autoArchiveSettledDaysLabel }).textContent
+    ).toContain(settingsPagesCopy('en').archiveChats.off)
+  })
+
+  it('saves sparse config patches when toggling auto-settle and auto-archive-settled in classic shell', async () => {
+    $shellChoice.set(false)
+    Object.assign(window, { hermesDesktop: {} })
+    vi.mocked(getHermesConfigRecord).mockResolvedValue({
+      sessions: { auto_settle_after_days: null, auto_archive_settled_after_days: null }
+    })
+
+    render(<SessionsSettings />)
+
+    const settleSwitch = await screen.findByRole('switch', { name: settledTranslations.en.autoSettleTitle })
+    const archiveSettledSwitch = screen.getByRole('switch', {
+      name: settledTranslations.en.autoArchiveSettledTitle
+    })
+
+    await act(async () => fireEvent.click(settleSwitch))
+    await waitFor(() =>
+      expect(saveHermesConfig).toHaveBeenCalledWith({ sessions: { auto_settle_after_days: 14 } }, undefined)
+    )
+
+    await act(async () => fireEvent.click(archiveSettledSwitch))
+    await waitFor(() =>
+      expect(saveHermesConfig).toHaveBeenCalledWith({ sessions: { auto_archive_settled_after_days: 30 } }, undefined)
+    )
+
+    // Turning auto-settle back off writes null cleanly.
+    await act(async () => fireEvent.click(settleSwitch))
+    await waitFor(() =>
+      expect(saveHermesConfig).toHaveBeenCalledWith({ sessions: { auto_settle_after_days: null } }, undefined)
+    )
   })
 })

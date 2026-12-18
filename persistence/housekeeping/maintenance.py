@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from datetime import timedelta
-from typing import Mapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from ..conversation.messages import TranscriptRow
 from ..core.identity import JsonValue, SessionId
@@ -408,6 +408,29 @@ class SessionMaintenance(Protocol):
 
     def auto_archive_lineage(self, session_id: SessionId) -> bool:
         """The idle sweep's archive of one match: archive the session's compression lineage in one write, stamping ``auto_archived`` only on rows this call archives. True when the lineage exists."""
+        ...
+
+    def auto_settle_inactive_sessions(
+        self,
+        *,
+        default_days: Optional[float] = None,
+        by_project: Optional[Mapping[str, Any]] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+        has_open_ask: Optional[Callable[[Sequence[str]], bool]] = None,
+    ) -> tuple[SessionId, ...]:
+        """Settle up to ``limit`` eligible inactive, unpinned, non-archived user lineages under global/per-project day windows; skips pinned, busy, ask-bearing, armed, or recently unsettled lineages."""
+        ...
+
+    def auto_archive_settled_sessions(
+        self,
+        *,
+        settled_days: Optional[float] = None,
+        limit: int = 50,
+        now: Optional[float] = None,
+        has_open_ask: Optional[Callable[[Sequence[str]], bool]] = None,
+    ) -> tuple[SessionId, ...]:
+        """Soft-archive up to ``limit`` idle, ask-free settled lineages whose ``settled_at`` is older than ``settled_days``, clearing settled state so unarchiving restores to Active."""
         ...
 
     def import_foreign_history(self, origin: ForeignOrigin, messages: Sequence[ForeignTurn], *, title: str, cwd: Optional[str], profile: str) -> ForeignImportResult:

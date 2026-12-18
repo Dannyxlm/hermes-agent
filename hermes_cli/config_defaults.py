@@ -2181,39 +2181,30 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_prune": False,
         # Inactive days of ended-session history to keep (= `hermes sessions prune`).
         "retention_days": 90,
-        # Auto-archive (soft-hide, never delete) sessions with no activity for auto_archive_days,
-        # once per min_interval_hours. Pinned sessions are exempt.
+        # Auto-archive (soft-hide, never delete) idle sessions once per min_interval_hours; pins exempt.
         "auto_archive": False,
-        # Idle days before auto-archive hides a session (only when auto_archive is true).
         "auto_archive_days": 3,
+        # Opt-in inactivity auto-settle & settled-to-archived aging (null/<=0 disables; off by default).
+        "auto_settle_after_days": None,
+        "auto_archive_settled_after_days": None,
+        "auto_settle_by_project": {},  # project_id or normalized path -> days (null/false/0 disables)
         # List delegate_task subagent runs in session lists (desktop sidebar, dashboard, session.list),
         # nested under their parent. Off by default: they are machinery, not conversations.
         "show_subagents": False,
-        # VACUUM after a prune that deleted rows (SQLite never reclaims disk on DELETE, #54189). It blocks
-        # writes (~seconds per 100MB): only at startup, only when ≥1 session went AND freelist/page_count > 25%.
+        # VACUUM after a prune that deleted rows (SQLite never reclaims disk on DELETE, #54189);
+        # startup-only, when >=1 session went AND freelist/page_count > 25%.
         "vacuum_after_prune": True,
-        # Minimum days between VACUUM rewrites; pruning keeps its normal cadence.
-        "min_vacuum_interval_days": 30,
-        # Minimum hours between auto-maintenance runs (tracked in state.db state_meta, shared across
-        # processes).
-        "min_interval_hours": 24,
+        "min_vacuum_interval_days": 30,  # minimum days between VACUUM rewrites
+        "min_interval_hours": 24,  # minimum hours between auto-maintenance runs (state.db state_meta)
 
         # Notice about the compact FTS layout (reclaims ~60%+ of state.db). OPT-IN: legacy indexes
-        # stay until `hermes sessions optimize-storage` runs, since the rebuild is disk-heavy on
-        # large DBs. advise = `hermes update` prints a one-line notice with reclaimable size when a
-        # legacy index is detected (a later layout change gets a rebuild notice without a size estimate);
-        # require = the same notices worded as REQUIRED (tooling may gate on it); off = none.
+        # stay until `hermes sessions optimize-storage` runs (disk-heavy on large DBs).
+        # advise = print notice on `hermes update`; require = worded as REQUIRED; off = none.
         "fts_optimize_notice": "advise",
-        # Slow session-search threshold (ms): searches at/above it log one INFO line with the
-        # routing path (fts5 / trigram / like_scan). 0 logs every search. Bridged to
-        # HERMES_SEARCH_SLOW_MS.
+        # Slow session-search threshold (ms; 0 logs every search; bridged to HERMES_SEARCH_SLOW_MS).
         "search_slow_ms": 1000,
-        # Transcript guards (a runaway 100k+ row session can exhaust memory when materialized at
-        # once; 0 disables). Max active messages (across the compression lineage) for interactive
-        # resume.
+        # Transcript guards (0 disables): max active messages for interactive resume / single-session export.
         "max_resume_messages": 20000,
-        # Max active messages per session for in-memory export (`hermes sessions export`); checked
-        # per session, so full-DB backups of small sessions work.
         "max_export_messages": 20000,
         # Seconds before a local session with no viewer is ended (resumable) once its turn settles; 0 = never; after a
         # restart also >= 6h idle. Unset: dashboard.ws_orphan_reap_grace_s: 0 / startup_orphan_sweep: false opt out.

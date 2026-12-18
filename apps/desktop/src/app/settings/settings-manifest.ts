@@ -1,5 +1,6 @@
 import type { Translations } from '@/i18n'
 import { getRuntimeI18nLocale } from '@/i18n/runtime'
+import { settledCopy } from '@/i18n/settled'
 import { isLocalGatewayTarget } from '@/lib/gateway-autostart'
 import { servedByHermesCloud } from '@/lib/hermes-cloud-host'
 import { hostHas } from '@/lib/host-capabilities'
@@ -456,6 +457,24 @@ export const SETTINGS_MANIFEST = {
       subpage: 'archived',
       keywords: ['archive', 'stale', 'cleanup', 'old chats', 'days', 'after'],
       copy: t => ({ label: t.settings.sessions.autoArchiveTitle, description: t.settings.sessions.autoArchiveDesc })
+    },
+    autoSettle: {
+      subpage: 'archived',
+      keywords: ['settle', 'auto settle', 'inactive', 'idle', 'cleanup', 'days', 'after'],
+      copy: t => {
+        const sc = settledCopy(t)
+
+        return { label: sc.autoSettleTitle, description: sc.autoSettleDesc }
+      }
+    },
+    autoArchiveSettled: {
+      subpage: 'archived',
+      keywords: ['archive', 'settled', 'aging', 'cleanup', 'days', 'after'],
+      copy: t => {
+        const sc = settledCopy(t)
+
+        return { label: sc.autoArchiveSettledTitle, description: sc.autoArchiveSettledDesc }
+      }
     }
   },
   gateway: {
