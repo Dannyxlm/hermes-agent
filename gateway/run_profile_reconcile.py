@@ -358,12 +358,12 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         sigs = self._served_profile_signatures or {}
         if not (added or removed or changed):
             return {**result, "served_profiles": self.served_profile_names()}, {}
-        before = self._open_profile_receipts(added, changed)
         from gateway.run_common import startup_should_abort
         def aborted():
             return {**result, "served_profiles": self.served_profile_names()}, {}
         if startup_should_abort(self):
             return aborted()
+        before = self._open_profile_receipts(added, changed)
         for name in removed:
             if startup_should_abort(self):
                 return aborted()
@@ -388,12 +388,25 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         transient_failed, config_parked = await self._reconcile_changed_profiles(
             added, changed, current, claimed, sigs, result, reason,
         )
+        if startup_should_abort(self):
+            return aborted()
+        return await self._finalize_profile_diff(
+            active, current, added, sigs, transient_failed, config_parked, before, result,
+        )
+
+    async def _finalize_profile_diff(
+        self, active, current, added, sigs, transient_failed, config_parked, before, result,
+    ) -> tuple:
+        """Commit served profiles, close receipts, and run post-add hooks unless shutdown started."""
+        from gateway.run_common import startup_should_abort
         if config_parked:
             added = [name for name in added if name not in config_parked]
         self._served_profile_signatures = sigs
         # A profile deleted while an adapter above was still connecting must not be recorded back
         # (the deleter's signal timed out against this lock and rmtree already ran).
         live_now = {str(name) for name, _home in await _profiles_to_serve_off_loop()}
+        if startup_should_abort(self):
+            return {**result, "served_profiles": self.served_profile_names()}, {}
         for name in [n for n in current if n not in live_now and n != active]:
             await self._unserve_profile(name, current.pop(name))
             result["removed"].append(name)
@@ -410,10 +423,11 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             if isinstance(configs, dict):
                 configs.pop(name, None)
         receipts = self._close_profile_receipts(before, result.get("unreadable") or {})
-        if added:
+        if added and not startup_should_abort(self):
             from gateway.run_runtime import recover_served_native_rows
             await recover_served_native_rows(self)
-            await self._after_profiles_added([(n, current[n]) for n in added])
+            if not startup_should_abort(self):
+                await self._after_profiles_added([(n, current[n]) for n in added])
         result["served_profiles"] = self.served_profile_names()
         return result, receipts
 

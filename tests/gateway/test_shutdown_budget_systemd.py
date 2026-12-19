@@ -277,3 +277,242 @@ async def test_profile_rescan_aborts_quietly_after_await_when_shutdown_begins_wi
     # 2. _create_adapter_off_loop_deps: already draining before await -> never touches executor.
     assert await runner._create_adapter_off_loop_deps(Platform.TELEGRAM, SimpleNamespace(enabled=True)) is None
     assert executor_touched == []
+
+
+@pytest.mark.asyncio
+async def test_systemd_signal_stop_with_infinite_drain_config_completes_without_overflow_error(monkeypatch):
+    """P1-1: Signal stop under systemd with non-finite drain/cron config must never raise OverflowError
+    before arming the watchdog or running teardown, and unexpected budget errors fall back cleanly."""
+    import gateway.run as gw_mod
+    import gateway.shutdown_budget as sb_mod
+    import gateway.status as status_mod
+
+    monkeypatch.setenv("INVOCATION_ID", "unit-inf-drain")
+
+    # Non-finite drain or cron returns None (or finite live limit if set), never OverflowError.
+    inf_drain_runner = SimpleNamespace(_restart_drain_timeout=float("inf"), _cron_drain_timeout=120.0)
+    assert systemd_stop_timeout_s(inf_drain_runner) is None
+    inf_cron_runner = SimpleNamespace(_restart_drain_timeout=30.0, _cron_drain_timeout=float("inf"))
+    assert systemd_stop_timeout_s(inf_cron_runner) is None
+    live_override_runner = SimpleNamespace(
+        _restart_drain_timeout=float("inf"), _cron_drain_timeout=120.0, _systemd_timeout_stop_s=150.0,
+    )
+    assert systemd_stop_timeout_s(live_override_runner) == pytest.approx(150.0)
+
+    # End-to-end GatewayRunner.stop() with INVOCATION_ID + _stop_requested_by_signal + inf drain.
+    events: list[str] = []
+    gw: Any = cast(Any, _FakeGateway(events))
+    gw._restart_drain_timeout = float("inf")
+    gw._cron_drain_timeout = 120.0
+    gw._launchd_exit_timeout_s = None
+    gw._stop_requested_by_signal = True
+    gw._running_agents = {}
+    gw._active_cron_job_count = lambda: 0
+
+    async def _noop_drain(_timeout, _cron_timeout=0.0):
+        return {}, False
+
+    gw._drain_active_agents = _noop_drain
+    monkeypatch.setattr(
+        gw_mod.GatewayRunner,
+        "_stop_kill_tool_subprocesses_off_loop",
+        staticmethod(lambda _phase: asyncio.sleep(0, result=[])),
+    )
+    monkeypatch.setattr(gw_mod.GatewayRunner, "_shutdown_executor", lambda _self, *, drain_timeout=0.0: 0)
+
+    async def _ok_flush(timeout=2.0):
+        return True
+
+    monkeypatch.setattr(status_mod, "flush_runtime_status_async", _ok_flush)
+    monkeypatch.setattr(gw_mod, "_shutdown_gateway_health_export", lambda _self: None)
+
+    await gw_mod.GatewayRunner.stop(gw)
+    assert gw._shutdown_watchdog_done.is_set()
+
+    # Even if build_shutdown_budget raises unexpectedly, _stop_impl falls back cleanly and completes.
+    gw2: Any = cast(Any, _FakeGateway([]))
+    gw2._restart_drain_timeout = 30.0
+    gw2._cron_drain_timeout = 60.0
+    gw2._launchd_exit_timeout_s = None
+    gw2._stop_requested_by_signal = True
+    gw2._running_agents = {}
+    gw2._active_cron_job_count = lambda: 0
+    gw2._drain_active_agents = _noop_drain
+
+    def _boom_budget(*_a, **_kw):
+        raise RuntimeError("unexpected budget failure")
+
+    monkeypatch.setattr(sb_mod, "build_shutdown_budget", _boom_budget)
+    await gw_mod.GatewayRunner.stop(gw2)
+    assert gw2._shutdown_watchdog_done.is_set()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_secondary_locked_aborts_quietly_without_keyerror_or_ledger_mutation(tmp_path):
+    """P1-2: _reconcile_secondary_locked with abort already set must return an aborted receipt
+    without KeyError and without calling _open_profile_receipts or mutating the ledger."""
+    class _Runner(GatewayProfileReconcileMixin):
+        pass
+
+    runner: Any = cast(Any, object.__new__(_Runner))
+    runner._stop_task = None
+    runner._restart_requested = False
+    runner._draining = True  # shutdown already in progress!
+    runner._stop_requested_by_signal = True
+    runner._planned_takeover_shutdown = False
+    runner._shutdown_event = asyncio.Event()
+    runner._primary_profile_name = "default"
+    runner._served_profile_homes = {"default": tmp_path / "default", "beta": tmp_path / "beta"}
+    runner._served_profile_signatures = {}
+    runner.served_profile_names = lambda: ["default", "beta"]
+
+    ledger_mutations: list[str] = []
+    runner._platform_change_ledger = SimpleNamespace(
+        forget=lambda name: ledger_mutations.append(f"forget:{name}"),
+        record=lambda receipt: ledger_mutations.append(f"record:{receipt}"),
+    )
+    open_called: list[bool] = []
+    orig_open = runner._open_profile_receipts
+
+    def _spy_open(added, changed):
+        open_called.append(True)
+        return orig_open(added, changed)
+
+    runner._open_profile_receipts = _spy_open
+
+    receipt = await runner._reconcile_secondary_locked("beta", "watch")
+    assert receipt["applied"] is False
+    assert receipt["profile"] == "beta"
+    assert open_called == []
+    assert ledger_mutations == []
+
+
+@pytest.mark.asyncio
+async def test_profile_diff_abort_during_start_one_profile_adapters_skips_mcp_and_rolls_back_batch(
+    tmp_path, monkeypatch,
+):
+    """P1-3: When shutdown begins mid-await inside _start_one_profile_adapters for an added profile,
+    _apply_profile_diff must skip record_served_profiles_off_loop, _close_profile_receipts, and
+    discover_mcp_tools (_after_profiles_added), AND _prepare_one_profile_adapters must roll back
+    previously staged batch claims cleanly."""
+    import gateway.run_profile_reconcile as pr_mod
+    import gateway.run_runtime as rr_mod
+    from gateway.run_adapters_recovery import _SecondaryConnectBatch
+
+    # Part A: _apply_profile_diff aborts cleanly after _start_one_profile_adapters flips shutdown.
+    class _DiffRunner(GatewayProfileReconcileMixin):
+        pass
+
+    runner: Any = cast(Any, object.__new__(_DiffRunner))
+    runner._stop_task = None
+    runner._restart_requested = False
+    runner._draining = False
+    runner._stop_requested_by_signal = False
+    runner._planned_takeover_shutdown = False
+    runner._shutdown_event = asyncio.Event()
+    runner._primary_profile_name = "default"
+    runner._served_profile_homes = {"default": tmp_path / "default"}
+    runner._served_profile_signatures = {}
+    runner.served_profile_names = lambda: ["default"]
+    runner._open_profile_receipts = lambda added, changed: {n: set() for n in (*added, *changed)}
+    runner._live_resource_claims = lambda _active: {}
+
+    forbidden: list[str] = []
+
+    async def _serve_runtime(_name, _home):
+        return None
+
+    async def _start_adapters_flip_shutdown(_name, _home, _claimed):
+        runner._draining = True  # shutdown starts mid-await!
+        return 1
+
+    async def _forbidden_profiles_to_serve():
+        forbidden.append("profiles_to_serve")
+        raise AssertionError("_profiles_to_serve_off_loop must not run after shutdown")
+
+    async def _forbidden_record_served(*_a, **_kw):
+        forbidden.append("record_served_profiles_off_loop")
+        raise AssertionError("record_served_profiles_off_loop must not run after shutdown")
+
+    async def _forbidden_recover(*_a, **_kw):
+        forbidden.append("recover_served_native_rows")
+        raise AssertionError("recover_served_native_rows must not run after shutdown")
+
+    async def _forbidden_after_added(*_a, **_kw):
+        forbidden.append("discover_mcp_tools")
+        raise AssertionError("_after_profiles_added / discover_mcp_tools must not run after shutdown")
+
+    def _forbidden_close_receipts(*_a, **_kw):
+        forbidden.append("close_profile_receipts")
+        raise AssertionError("_close_profile_receipts must not run after shutdown")
+
+    runner._serve_profile_runtime = _serve_runtime
+    runner._start_one_profile_adapters = _start_adapters_flip_shutdown
+    runner._after_profiles_added = _forbidden_after_added
+    runner._close_profile_receipts = _forbidden_close_receipts
+
+    monkeypatch.setattr(pr_mod, "_profiles_to_serve_off_loop", _forbidden_profiles_to_serve)
+    monkeypatch.setattr(pr_mod, "record_served_profiles_off_loop", _forbidden_record_served)
+    monkeypatch.setattr(pr_mod, "profile_serve_signature", lambda _home: ("sig",))
+    monkeypatch.setattr(rr_mod, "unpark_profile", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rr_mod, "recover_served_native_rows", _forbidden_recover)
+
+    beta_home = tmp_path / "beta"
+    beta_home.mkdir()
+    result, receipts = await runner._apply_profile_diff(
+        {"default": tmp_path / "default"},
+        ["beta"],
+        [],
+        [],
+        reason="watch",
+        live={"default": tmp_path / "default", "beta": beta_home},
+    )
+    assert receipts == {}
+    assert forbidden == []
+    assert result["served_profiles"] == ["default"]
+
+    # Part B: _prepare_one_profile_adapters rolls back staged claims when abort flips between platforms.
+    class _PrepRunner(GatewayAdapterLifecycleMixin):
+        pass
+
+    prep: Any = cast(Any, object.__new__(_PrepRunner))
+    prep._stop_task = None
+    prep._restart_requested = False
+    prep._draining = False
+    prep._stop_requested_by_signal = False
+    prep._planned_takeover_shutdown = False
+    prep._shutdown_event = asyncio.Event()
+    prep._profile_adapters = {}
+    prep._profile_configs = {}
+    prep._multiplex_on = lambda: True
+    prep._renew_systemd_boot_during_prep = lambda _batch, _plat: None
+
+    released: list[tuple[str, Platform, object]] = []
+    prep._release_secondary_claims = lambda name, plat, adapter: released.append((name, plat, adapter))
+    prep._claim_keys_for_adapter = lambda _adapter: ()
+    prep._configure_profile_adapter = lambda *_a, **_kw: None
+
+    async def _load_two_platforms(_name, _home):
+        return SimpleNamespace(
+            platforms={
+                Platform.TELEGRAM: SimpleNamespace(enabled=True),
+                Platform.DISCORD: SimpleNamespace(enabled=True),
+            }
+        )
+
+    staged_tg = SimpleNamespace(name="tg-adapter")
+
+    async def _prep_platform(_name, _home, platform, _cfg, _mx, _pmap):
+        if platform == Platform.TELEGRAM:
+            return staged_tg
+        prep._draining = True  # shutdown flips mid-await on second platform!
+        return SimpleNamespace(name="discord-adapter")
+
+    prep._load_secondary_profile_config = _load_two_platforms
+    prep._prepare_one_profile_platform = _prep_platform
+
+    batch = _SecondaryConnectBatch()
+    await prep._prepare_one_profile_adapters("beta", beta_home, {}, batch)
+    assert batch.staged == []
+    assert batch.deferred == []
+    assert released == [("beta", Platform.TELEGRAM, staged_tg)]

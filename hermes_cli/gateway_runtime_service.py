@@ -149,7 +149,13 @@ def _active_systemd_unit_matches_home(
     if explicit_home:
         verify_home(home, explicit_home)
     elif not merged.get("EnvironmentFiles"):
-        default_home = str(_absolute(env.get("HOME") or pwd.getpwuid(uid).pw_dir) / ".hermes")
+        home_dir = env.get("HOME")
+        if not home_dir:
+            try:
+                home_dir = pwd.getpwuid(uid).pw_dir
+            except (KeyError, OSError, ValueError):
+                return False
+        default_home = str(_absolute(home_dir) / ".hermes")
         verify_home(home, default_home)
 
     exec_start = merged.get("ExecStart", "")

@@ -40,11 +40,28 @@ def _defer_key(evt: dict[str, Any], raw_sid: str) -> tuple[str, str]:
     return (str(evt.get("delegation_id") or ""), str(raw_sid or ""))
 
 
-def clear_lease_deferral(runner: Any, evt: dict[str, Any], raw_sid: str) -> None:
-    """Clear wall-clock deferral tracking once the delegation delivers or terminates."""
+def is_lease_deferred(runner: Any, evt: dict[str, Any], raw_sid: str) -> bool:
+    """True when this delegation already deferred on an earlier poll (checks runner state, not just evt)."""
+    if evt.get("_lease_defer_started_at"):
+        return True
+    state = runner.__dict__.get("_lease_defer_state")
+    if not isinstance(state, dict):
+        return False
+    if _defer_key(evt, raw_sid) in state:
+        return True
+    delegation_id = str(evt.get("delegation_id") or "")
+    return bool(delegation_id and any(k[0] == delegation_id for k in state))
+
+
+def clear_lease_deferral(runner: Any, evt: dict[str, Any], raw_sid: str = "") -> None:
+    """Clear wall-clock deferral tracking once the delegation delivers or terminates via any route."""
     state = runner.__dict__.get("_lease_defer_state")
     if isinstance(state, dict):
         state.pop(_defer_key(evt, raw_sid), None)
+        delegation_id = str(evt.get("delegation_id") or "")
+        if delegation_id:
+            for key in [k for k in state if isinstance(k, tuple) and k and k[0] == delegation_id]:
+                state.pop(key, None)
     evt.pop("_lease_defer_started_at", None)
 
 

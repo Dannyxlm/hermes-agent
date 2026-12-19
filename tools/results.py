@@ -793,6 +793,15 @@ def _pageable_tool_json(content: str, payload: dict) -> _Pageable:
                      command_output="exit_code" in payload)
 
 
+def _utf8_safe(text: str) -> str:
+    """Replace lone UTF-16 surrogates so ensure_ascii=False spills encode cleanly everywhere."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _wrap_overlong_lines(text: str, width: int = DEFAULT_MAX_LINE_LENGTH) -> str:
     """Split lines wider than *width* into consecutive chunks so ``read_file`` pages 100% losslessly."""
     limit = max(1, width)
@@ -825,15 +834,15 @@ def _pageable_single_line_json(text: str) -> _Pageable | None:
         inner_page = _pageable_tool_json(text, inner)
         if inner_page.text != text:
             return _Pageable(
-                _wrap_overlong_lines(inner_page.text),
-                lead=inner_page.lead,
-                trail=inner_page.trail,
+                _wrap_overlong_lines(_utf8_safe(inner_page.text)),
+                lead=_utf8_safe(inner_page.lead),
+                trail=_utf8_safe(inner_page.trail),
                 command_output=inner_page.command_output,
             )
-        pretty = json.dumps(inner, ensure_ascii=False, indent=2)
+        pretty = _utf8_safe(json.dumps(inner, ensure_ascii=False, indent=2))
         return _Pageable(_wrap_overlong_lines(pretty))
     if isinstance(inner, list) and inner:
-        pretty = json.dumps(inner, ensure_ascii=False, indent=2)
+        pretty = _utf8_safe(json.dumps(inner, ensure_ascii=False, indent=2))
         return _Pageable(_wrap_overlong_lines(pretty))
     return None
 

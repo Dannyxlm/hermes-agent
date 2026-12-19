@@ -123,6 +123,27 @@ def build_shutdown_budget(
     )
 
 
+def fallback_shutdown_budget(
+    runner: object,
+    *,
+    resolve_watchdog_delay: Callable[[float], float],
+    now: Optional[float] = None,
+) -> ShutdownBudget:
+    """Supervisor-less monotonic budget used if full budget computation raises unexpectedly."""
+    ts = time.monotonic() if now is None else float(now)
+    raw = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
+    try:
+        configured = max(float(raw), 0.0) if raw is not None else float(DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
+    except (TypeError, ValueError):
+        configured = float(DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
+    return ShutdownBudget(
+        started_at=ts,
+        configured_drain=configured,
+        effective_drain=configured,
+        watchdog_leash=float(resolve_watchdog_delay(configured)),
+    )
+
+
 def cron_drain_timeout_for_budget(
     runner: object, budget: ShutdownBudget, *, drain_timeout: Optional[float] = None, now: Optional[float] = None,
 ) -> float:

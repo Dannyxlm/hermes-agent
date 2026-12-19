@@ -1429,7 +1429,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 return
         multiplex = self._multiplex_on()
         profile_map = self._profile_adapters.setdefault(profile_name, {})
-        checkpoint = batch.checkpoint()
+        checkpoint, completed = batch.checkpoint(), False
         try:
             for platform, platform_config in profile_cfg.platforms.items():
                 if startup_should_abort(self):
@@ -1441,9 +1441,10 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     return
                 if adapter is not None:
                     self._stage_or_defer_adapter(_StagedProfileAdapter(profile_name, profile_home, platform, adapter), claimed, batch)
-        except BaseException:
-            batch.rollback(self._release_secondary_claims, checkpoint)
-            raise
+            completed = True
+        finally:
+            if not completed:
+                batch.rollback(self._release_secondary_claims, checkpoint)
 
     async def _connect_prepared_profile_adapter(
         self, item: _StagedProfileAdapter, claimed: dict[tuple, str],
@@ -1496,7 +1497,10 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             return 0
         batch = _SecondaryConnectBatch()
         await self._prepare_one_profile_adapters(profile_name, profile_home, claimed, batch)
-        return 0 if startup_should_abort(self) else await self._connect_staged_profile_adapters(batch, claimed)
+        if startup_should_abort(self):
+            batch.rollback(self._release_secondary_claims)
+            return 0
+        return await self._connect_staged_profile_adapters(batch, claimed)
 
     def _wire_adapter_handlers(
         self, adapter: BasePlatformAdapter, *, message_handler=None, fatal_error_handler=None,

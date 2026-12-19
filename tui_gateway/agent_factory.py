@@ -643,9 +643,7 @@ def _fell_through_to_terminal_openrouter(requested_provider: str | None, runtime
         return False
     if str(runtime.get("provider") or "").strip().lower() != "openrouter":
         return False
-    if runtime.get("_terminal_openrouter_fallback") is True:
-        return True
-    return str(runtime.get("source") or "").strip().lower() in {"env/config", "openrouter", ""}
+    return runtime.get("_terminal_openrouter_fallback") is True
 
 
 def _rederive_per_model_route(model: str, runtime: dict) -> None:

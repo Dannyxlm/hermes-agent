@@ -775,9 +775,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 scope = _async_profile_runtime_scope(self._resolve_profile_home_for_source(SessionSource(platform=Platform.API_SERVER, chat_id=raw_sid, profile=served)))
             deliver = lambda: deliver_wake(adapter, text=_mark_internal_notification(synth_text), session_id=raw_sid, profile=served,
                 notification_category="diagnostic" if diagnostic_process_event(evt) else "result")
-        from gateway.notification_lease_defer import clear_lease_deferral, handle_append_lease_refusal
+        from gateway.notification_lease_defer import clear_lease_deferral, handle_append_lease_refusal, is_lease_deferred
         try:
-            logger.log(logging.DEBUG if evt.get("_lease_defer_started_at") else logging.INFO, info, raw_sid)
+            logger.log(logging.DEBUG if is_lease_deferred(self, evt, raw_sid) else logging.INFO, info, raw_sid)
             async with scope:
                 await deliver()
             clear_lease_deferral(self, evt, raw_sid)
@@ -1315,6 +1315,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             for sibling, claim_id in sibling_claims:
                 if claim_id:
                     self._settle_durable_claim(operation, sibling["delegation_id"], claim_id)
+            if accepted or dropped or (not claim.proceed and claim.early_result is None):
+                from gateway.notification_lease_defer import clear_lease_deferral
+                clear_lease_deferral(self, evt)
             if accepted and sibling_claims:
                 self._record_coalesced_completion_siblings([event for event, _claim_id in sibling_claims])
 

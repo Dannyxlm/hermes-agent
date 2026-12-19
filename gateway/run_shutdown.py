@@ -2096,10 +2096,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
     async def _stop_impl(self) -> None:
         """Run every ``_stop_*`` phase under one monotonic budget and the thread shutdown watchdog."""
         from gateway.run import GatewayRunner
-        from gateway.shutdown_budget import build_shutdown_budget, drain_cap_warning
+        from gateway.shutdown_budget import build_shutdown_budget, drain_cap_warning, fallback_shutdown_budget
         _watchdog_done = threading.Event()
         self._shutdown_watchdog_done = _watchdog_done
-        budget = build_shutdown_budget(self, resolve_watchdog_delay=resolve_shutdown_watchdog_delay)
+        try:
+            budget = build_shutdown_budget(self, resolve_watchdog_delay=resolve_shutdown_watchdog_delay)
+        except Exception:
+            logger.warning("Failed to compute supervisor shutdown budget; falling back to default leash", exc_info=True)
+            budget = fallback_shutdown_budget(self, resolve_watchdog_delay=resolve_shutdown_watchdog_delay)
         ctx = GatewayShutdownMixin._StopContext(
             deferred_count=getattr(self, "_active_deferred_agent_worker_count", lambda: 0),
             started_at=budget.started_at, budget=budget,

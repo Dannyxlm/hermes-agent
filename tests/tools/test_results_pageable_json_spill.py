@@ -146,3 +146,24 @@ def test_default_inline_budgets_preserved_and_spill_failure_returns_incomplete_s
     assert extract_persisted_path(out) is None
     assert "Truncated:" in out
     assert "could not be saved" in out
+
+
+def test_single_line_json_with_lone_surrogate_spills_safely(tmp_path, monkeypatch):
+    """P2-4: Single-line MCP JSON containing lone UTF-16 surrogates spills cleanly under ensure_ascii=False."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    raw_items = [f"item-{i}-\ud800-tail" for i in range(4_000)]
+    envelope = json.dumps({"result": json.dumps({"items": raw_items}, ensure_ascii=True)})
+    assert len(envelope) > DEFAULT_RESULT_SIZE_CHARS
+
+    out = maybe_persist_tool_result(
+        content=envelope,
+        tool_name="mcp_surrogate_fetch",
+        tool_use_id="tc_lone_surrogate",
+        env=None,
+    )
+    assert PERSISTED_OUTPUT_TAG in out
+    spilled_path = get_spillover_dir() / "tc_lone_surrogate.txt"
+    text = spilled_path.read_text(encoding="utf-8")
+    text.encode("utf-8")  # strictly valid UTF-8, zero lone surrogates
+    assert "item-0-" in text
+    assert "item-3999-" in text

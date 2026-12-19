@@ -275,8 +275,12 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             # Supervisor/operator SIGNAL stop (bootout, kickstart -k, systemd, s6, bare kill) — the
             # only kind launchd/systemd times. In-band SIGUSR1 restarts and --replace takeovers never
             # enter here and keep the configured drain. Capture one monotonic clock at signal entry.
-            from gateway.shutdown_budget import record_signal_stop_entry
-            record_signal_stop_entry(runner)
+            try:
+                from gateway.shutdown_budget import record_signal_stop_entry
+                record_signal_stop_entry(runner)
+            except Exception:  # health: allow BLE001 -- signal handler must never swallow SIGTERM before runner.stop()
+                logger.warning("record_signal_stop_entry failed; keeping bare signal flag", exc_info=True)
+                runner._stop_requested_by_signal = True
         asyncio.create_task(runner.stop())
     return shutdown_signal_handler
 

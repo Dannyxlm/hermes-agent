@@ -205,11 +205,17 @@ def systemd_stop_timeout_s(
     """
     env = os.environ if environ is None else environ
     live_raw = getattr(runner, "_systemd_timeout_stop_s", None)
-    live = _seconds(live_raw) if isinstance(live_raw, (int, float)) and not isinstance(live_raw, bool) else 0.0
+    live = (
+        _seconds(live_raw)
+        if isinstance(live_raw, (int, float)) and not isinstance(live_raw, bool) and math.isfinite(float(live_raw))
+        else 0.0
+    )
     if live <= 0.0 and not env.get("INVOCATION_ID"):
         return None
-    drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
-    cron = getattr(runner, "_cron_drain_timeout", DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT)
+    drain = _seconds(getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT))
+    cron = _seconds(getattr(runner, "_cron_drain_timeout", DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT))
+    if not (math.isfinite(drain) and math.isfinite(cron)):
+        return live if live > 0.0 else None
     formula = float(resolve_systemd_timeout_stop_sec(drain, cron))
     return min(live, formula) if live > 0.0 else formula
 

@@ -259,3 +259,67 @@ async def test_non_lease_storage_error_and_lost_holder_still_exhaust_bounded_ret
         assert final_row.delivery_attempts > 0
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_polls_with_fresh_evt_downgrade_to_debug_and_prune_on_terminal(
+    tmp_path, monkeypatch, caplog,
+):
+    """P2-3: Repeated polls with freshly constructed evt dicts must downgrade the entry log from
+    INFO on poll #1 to DEBUG on poll #2+, and clear _lease_defer_state on terminal completion."""
+    import gateway.wake as wake_mod
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    db = open_persistence(profile_scope(home=home))
+    try:
+        seed_session(db, "parent-log", "api_server")
+        adapter = SimpleNamespace(
+            supports_async_delivery=False,
+            _ensure_store=lambda: db,
+            _store_beside=lambda _db: db,
+        )
+        runner = _make_runner(adapter, db)
+        base_evt = {
+            "type": "async_delegation",
+            "delegation_id": "del_debug_downgrade",
+            "origin_session_id": "parent-log",
+            "parent_session_id": "parent-log",
+            "results": [{"status": "completed", "goal": "work"}],
+        }
+        _record_durable_delegation(db, "del_debug_downgrade", "parent-log", base_evt)
+
+        async def _busy_lease(*_a, **_kw):
+            raise TurnLeaseLost(
+                SessionId("parent-log"),
+                "Session has an active turn lease; refusing transcript mutation for 'parent-log'",
+            )
+
+        monkeypatch.setattr(wake_mod, "persist_delegation_delivery", _busy_lease)
+
+        caplog.set_level(logging.DEBUG)
+        # Poll 1: entry log is INFO.
+        caplog.clear()
+        await runner._deliver_completion_notification_scoped("Done", dict(base_evt))
+        p1_entry = [r for r in caplog.records if "persisting delivery row" in r.getMessage()]
+        assert len(p1_entry) == 1
+        assert p1_entry[0].levelno == logging.INFO
+
+        # Poll 2 with a FRESH evt dict (no _lease_defer_started_at key on evt): entry log MUST be DEBUG!
+        caplog.clear()
+        await runner._deliver_completion_notification_scoped("Done", dict(base_evt))
+        p2_entry = [r for r in caplog.records if "persisting delivery row" in r.getMessage()]
+        assert len(p2_entry) == 1
+        assert p2_entry[0].levelno == logging.DEBUG
+        assert runner._lease_defer_state  # still tracked while retrying
+
+        # Terminal transition via another route (already-admitted completion): prunes _lease_defer_state!
+        import gateway.session_automation as sa_mod
+
+        runner.session_authority = object()
+        monkeypatch.setattr(sa_mod, "completion_admission", lambda _r, _e: {"admitted": True})
+        res = await runner._deliver_completion_notification_scoped("Done", dict(base_evt))
+        assert res is True
+        assert runner._lease_defer_state == {}
+    finally:
+        db.close()
