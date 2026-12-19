@@ -54,7 +54,11 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
 # Hooks whose calls are told apart by another payload field: one session's commands are one
 # sequence, so a still-running callback skips that session's next command, not another session's.
 _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
-    "pre_command": ("session_key",), "post_compaction": ("session_id",), "on_session_open": ("session_id",),
+    "pre_command": ("session_key",),
+    "post_compaction": ("session_id",),
+    "on_session_open": ("session_id",),
+    "on_session_start": ("tool_call_id", "turn_id", "session_id"),
+    "on_session_end": ("tool_call_id", "turn_id", "session_id"),
 }
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
@@ -423,15 +427,24 @@ class PluginDispatchMixin:
         # Suppression is a fact about the CALLBACK — a hung one must keep its back-off —
         # so that key stays coarse. The gate must instead tell CONCURRENT CALLS apart.
         suppression_key = (hook_name, id(cb))
-        gate_key = (*suppression_key, _hook_call_identity(kwargs, hook_name))
+        call_identity = _hook_call_identity(kwargs, hook_name)
+        gate_key = (*suppression_key, call_identity)
         token = object()
         with self._hook_timeout_lock:
             suppressed_until = self._hook_timeout_suppressed_until.get(suppression_key)
-            if (gate_key in self._hook_running_callbacks
-                    or (suppressed_until is not None and suppressed_until > time.monotonic())):
+            now = time.monotonic()
+            if suppressed_until is not None and suppressed_until > now:
                 logger.warning(
                     "Hook '%s' callback %s (plugin '%s') skipped after previous "
-                    "timeout or while still running", hook_name, callback_name, owner_label)
+                    "timeout (backoff %.1fs remaining)",
+                    hook_name, callback_name, owner_label, suppressed_until - now)
+                return _HOOK_SKIPPED
+            if gate_key in self._hook_running_callbacks:
+                logger.warning(
+                    "Hook '%s' callback %s (plugin '%s') skipped while still running "
+                    "for the same call%s",
+                    hook_name, callback_name, owner_label,
+                    f" ({call_identity})" if call_identity is not None else "")
                 return _HOOK_SKIPPED
             # Workers abandoned on timeout still hold threads. Once the suppression window has
             # passed, a fresh call id may start a new worker (a hung guard must not fail every

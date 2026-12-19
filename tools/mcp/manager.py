@@ -527,15 +527,31 @@ def _run_discovery_pass(new_servers: dict[str, dict]) -> None:
 def _connected_summary(names, *, lazy_tools: int = 0,
                        lazy_servers: int = 0) -> tuple[int, int, list[tuple[str, str]]]:
     """(tool count, connected count, ``[(failed name, reason)]``) for candidate names, plus lazy
-    servers. The reason is the recorded connect error; a candidate this pass never attempted (still
-    inside its retry cooldown from an earlier failure) has none."""
+    servers. Resolves adopted multi-profile servers via ``_resolve_server_key`` and only reports
+    retry cooldown when ``_connect_cooldown_active`` is actually true."""
     with _store.lock:
-        keys = {n: _server_key(n) for n in names}
-        connected = [n for n in names
-                     if keys[n] in _store.servers and keys[n] not in _store.connect_errors]
-        tool_count = sum(len(getattr(_store.servers[keys[n]], "_registered_tool_names", [])) for n in connected)
-        failed = [(n, _store.connect_errors.get(keys[n]) or "not attempted (in retry cooldown)")
-                  for n in names if n not in connected]
+        own_keys = {n: _server_key(n) for n in names}
+        resolved_keys = {n: _resolve_server_key(n) for n in names}
+        connected = [
+            n for n in names
+            if resolved_keys[n] in _store.servers
+            and own_keys[n] not in _store.connect_errors
+            and resolved_keys[n] not in _store.connect_errors
+        ]
+        tool_count = sum(
+            len(getattr(_store.servers[resolved_keys[n]], "_registered_tool_names", []))
+            for n in connected
+        )
+        failed: list[tuple[str, str]] = []
+        for n in names:
+            if n in connected:
+                continue
+            reason = (
+                _store.connect_errors.get(own_keys[n])
+                or _store.connect_errors.get(resolved_keys[n])
+                or ("not attempted (in retry cooldown)" if _connect_cooldown_active(n) else "not connected")
+            )
+            failed.append((n, reason))
     return tool_count + lazy_tools, len(connected) + lazy_servers, failed
 
 

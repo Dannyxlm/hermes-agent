@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -683,6 +685,114 @@ def describe_fetch_error(exc: BaseException) -> str:
     return name
 
 
+_auth_401_lock = threading.Lock()
+# (home_key, provider_slug, identity_id, normalized_base_url) -> non-secret token fingerprint that returned HTTP 401
+_auth_401_rejected_fingerprints: dict[tuple[str, str, str, str], str] = {}
+
+
+def _token_fingerprint(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
+
+
+def _usage_auth_slot_key(
+    slug: str, *, identity_id: Optional[str] = None, base_url: Optional[str] = None
+) -> Optional[tuple[str, str, str, str]]:
+    try:
+        from hermes_constants import hermes_home_key
+        return (
+            hermes_home_key(),
+            slug,
+            str(identity_id or "").strip(),
+            str(base_url or "").strip().rstrip("/"),
+        )
+    except Exception:
+        logger.debug("Account usage slot key lookup failed", exc_info=True)
+        return None
+
+
+def _peek_pool_token_readonly(provider: str, *, identity_id: Optional[str] = None) -> str:
+    """Inspect a credential pool strictly read-only via ``entries()``; never calls ``select()``."""
+    from agent.account_usage_cache import _identity_id_for
+    from agent.credential_pool import STATUS_DEAD, load_pool
+
+    pool = load_pool(provider)
+    entries = pool.entries()
+    wanted = str(identity_id or "").strip()
+    if wanted:
+        for entry in entries:
+            entry_id = str(getattr(entry, "id", "") or "").strip()
+            if wanted in {entry_id, f"entry:{entry_id}"} or _identity_id_for(provider, entry) == wanted:
+                return str(getattr(entry, "runtime_api_key", "") or "").strip()
+        return ""
+    current_id = getattr(pool, "_current_id", None)
+    if current_id:
+        for entry in entries:
+            if getattr(entry, "id", None) == current_id:
+                token = str(getattr(entry, "runtime_api_key", "") or "").strip()
+                if token:
+                    return token
+    for entry in entries:
+        if getattr(entry, "last_status", None) == STATUS_DEAD:
+            continue
+        token = str(getattr(entry, "runtime_api_key", "") or "").strip()
+        if token:
+            return token
+    return ""
+
+
+def _current_usage_credential_fingerprint(
+    slug: str,
+    *,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    identity_id: Optional[str] = None,
+    read_only: bool = False,
+) -> Optional[str]:
+    """Non-secret SHA-256 fingerprint of the credential that would be polled, strictly read-only."""
+    explicit = str(api_key or "").strip()
+    if explicit:
+        return _token_fingerprint(explicit)
+    try:
+        wanted = str(identity_id or "").strip()
+        if slug == "anthropic":
+            token = (
+                _peek_pool_token_readonly("anthropic", identity_id=wanted)
+                if wanted else (resolve_anthropic_token() or "").strip()
+            )
+            return _token_fingerprint(token) if token else None
+        if slug == "openai-codex":
+            if wanted:
+                token = _peek_pool_token_readonly("openai-codex", identity_id=wanted)
+                return _token_fingerprint(token) if token else None
+            token = ""
+            try:
+                token = str((_read_codex_tokens().get("tokens") or {}).get("access_token", "") or "").strip()
+            except AuthError:
+                token = ""
+            if not token:
+                token = _peek_pool_token_readonly("openai-codex")
+            return _token_fingerprint(token) if token else None
+        if slug == "openrouter":
+            runtime = resolve_runtime_provider(requested="openrouter", explicit_base_url=base_url, explicit_api_key=None)
+            token = str(runtime.get("api_key", "") or "").strip()
+            return _token_fingerprint(token) if token else None
+    except Exception:
+        logger.debug("Account usage credential fingerprint lookup failed", exc_info=True)
+        return None
+    return None
+
+
+def clear_account_usage_auth_backoff(provider: Optional[str] = None) -> None:
+    """Clear 401 poll-halt state (all slots, or slots for *provider*)."""
+    slug = str(provider or "").strip().lower()
+    with _auth_401_lock:
+        if not slug:
+            _auth_401_rejected_fingerprints.clear()
+            return
+        for key in [k for k in _auth_401_rejected_fingerprints if k[1] == slug]:
+            _auth_401_rejected_fingerprints.pop(key, None)
+
+
 def fetch_account_usage(
     provider: Optional[str], *, base_url: Optional[str] = None, api_key: Optional[str] = None,
     read_only: bool = False, identity_id: Optional[str] = None,
@@ -690,10 +800,34 @@ def fetch_account_usage(
 ) -> Optional[AccountUsageSnapshot]:
     """Snapshot for *provider*, or None: no credential, no usage endpoint, or an exception from
     the fetch (fail-open — ``/usage`` shows nothing rather than breaking a turn). ``on_error``
-    receives that exception so a CLI surface can name the cause; it never changes the return."""
-    from agent.account_usage_cache import remember_account_usage
+    receives that exception so a CLI surface can name the cause; it never changes the return.
+    Repeated HTTP 401 polls for an unchanged credential are halted until the credential refreshes,
+    retaining any previously cached usage snapshot."""
+    from agent.account_usage_cache import cached_account_usage, remember_account_usage
 
     slug = str(provider or "").strip().lower()
+    slot_key = _usage_auth_slot_key(slug, identity_id=identity_id, base_url=base_url)
+    pre_fp = _current_usage_credential_fingerprint(
+        slug, base_url=base_url, api_key=api_key, identity_id=identity_id, read_only=read_only,
+    )
+    if slot_key is not None:
+        with _auth_401_lock:
+            rejected_fp = _auth_401_rejected_fingerprints.get(slot_key)
+        if rejected_fp is not None:
+            if pre_fp and pre_fp == rejected_fp:
+                logger.debug(
+                    "Account usage polling halted for provider %r after HTTP 401 until credential refresh",
+                    slug or "<configured>",
+                )
+                try:
+                    return cached_account_usage(slug, identity_id=identity_id, base_url=base_url)
+                except Exception:
+                    logger.debug("Account usage stale cache lookup failed", exc_info=True)
+                    return None
+            with _auth_401_lock:
+                if _auth_401_rejected_fingerprints.get(slot_key) == rejected_fp:
+                    _auth_401_rejected_fingerprints.pop(slot_key, None)
+
     # The picker's per-credential path resolves variants that never rotate/refresh a credential
     # on failure (Codex 401), so a read cannot repair or bench a pool entry it does not own.
     fetcher = _READ_ONLY_USAGE_FETCHERS.get(slug) if read_only else None
@@ -711,6 +845,14 @@ def fetch_account_usage(
             profile = get_provider_profile(slug)
             snapshot = _call_plugin_usage_hook(profile, base_url, api_key) if profile else None
     except Exception as exc:  # health: allow BLE001 -- fail-open /usage boundary; no exc_info: a plugin traceback can carry an opaque credential
+        if slot_key is not None and isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
+            post_fp = _current_usage_credential_fingerprint(
+                slug, base_url=base_url, api_key=api_key, identity_id=identity_id, read_only=read_only,
+            )
+            # Record backoff ONLY for pre_fp when the credential did not already refresh during the call.
+            if pre_fp and (post_fp is None or post_fp == pre_fp):
+                with _auth_401_lock:
+                    _auth_401_rejected_fingerprints[slot_key] = pre_fp
         # No handler means logging setup failed: lastResort would add a second stderr line to the
         # CLI's one-line contract, while the caller still gets the cause through ``on_error``.
         # A pool in cooldown is an expected state, not a failure: every background refresh would
@@ -722,6 +864,9 @@ def fetch_account_usage(
         if on_error is not None:
             on_error(exc)
         return None
+    if slot_key is not None:
+        with _auth_401_lock:
+            _auth_401_rejected_fingerprints.pop(slot_key, None)
     # Every fetch (``/usage``, the per-turn ``session.usage``) keeps the picker's cache current.
     # A per-credential fetch is remembered under its account slot only; the provider-wide fetch
     # keeps both the legacy gauge slot and (when the fetcher identifies the account) that

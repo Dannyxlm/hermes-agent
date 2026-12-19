@@ -350,6 +350,10 @@ def _build_job_prompt(
                 "Script Output", "The following data was collected by a pre-run script. "
                                  "Use it as context for your analysis.", script_output)
         else:
+            # Record typed failure on the transient job dict (idempotent if wake-gate already ran it)
+            # so callers that execute the script inline also propagate last_status="error".
+            from cron.prerun_outcome import record_prerun_failure
+            failure = record_prerun_failure(job, script_output)
             # The model is told to report this and its reply is delivered to chat, so the captured
             # stderr (a traceback carrying the script's own command line, credentials included)
             # stays on this host: the full text goes to the local log, the model gets one vetted
@@ -358,7 +362,7 @@ def _build_job_prompt(
             heading, intro, body = (
                 "Script Error", "The data-collection script failed. Report this to the user; its "
                                 "full output is in the Hermes log on this machine (`hermes logs errors`).",
-                script_failure_summary(script_output))
+                failure.summary)
         prompt = _prepend_context_block(prompt, heading, intro, body)
         has_injected_data = True
 

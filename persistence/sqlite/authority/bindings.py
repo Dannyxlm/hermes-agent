@@ -183,5 +183,9 @@ class SQLiteSessionBindingRepository:
         with refused():
             return [SessionId(sid) for sid in _local.local_receipt_ids(self._store.holder())]
 
+    def is_archived_completed_cron_session(self, session_id: SessionId) -> bool:
+        with refused():
+            return _local.is_archived_completed_cron_session(self._store.holder(), session_id)
+
 
 register_repository("bindings", SQLiteSessionBindingRepository, {"receipted_writes": True})

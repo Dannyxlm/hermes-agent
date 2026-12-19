@@ -20,7 +20,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agent.conversation_compression import COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE
 from agent.credential_auth_recovery import key_was_judged, refresh_after_401
-from agent.fast_mode import fast_mode_requires_credits, fast_mode_unprovisioned, mark_fast_mode_unavailable
+from agent.fast_mode import (
+    fast_mode_requires_credits, fast_mode_unprovisioned, mark_fast_mode_credits_refused, mark_fast_mode_unavailable,
+)
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
 from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_retry_ceiling
 from agent.error_classifier import CONTEXT_PRESSURE_REASONS, FailoverReason, classify_api_error
@@ -237,7 +239,7 @@ def recover_before_classification(
     # Fast mode refused for lack of usage credits: an entitlement, not a rate limit. Without this
     # branch it classifies as a generic 429, benches the model on every pooled credential and
     # fails over to another provider — even though standard speed is covered by the plan.
-    if fast_mode_requires_credits(api_error, api_kwargs) and mark_fast_mode_unavailable(agent):
+    if fast_mode_requires_credits(api_error, api_kwargs) and mark_fast_mode_credits_refused(agent):
         notice = (f"⚠️  Fast mode for {agent.model} needs usage credits (a Claude plan's included usage "
                   "doesn't cover Fast) — continuing at standard speed for this session.")
         emit_warning = getattr(agent, "_emit_warning", None)

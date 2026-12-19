@@ -33,6 +33,9 @@ from hermes_constants import (
 )
 from hermes_cli._subprocess_compat import pid_exists_stdlib, process_start_time_stdlib
 from gateway.status_lock_dir import unusable_lock_dir, unusable_lock_dir_recovered
+from gateway.status_lock_probe import (
+    probe_gateway_lock_active, probe_gateway_lock_active_strict, probe_lock_file,
+)
 from gateway.status_taskkill import taskkill_tree
 from utils import atomic_json_write
 
@@ -988,14 +991,7 @@ def owns_gateway_runtime_lock() -> bool:
 
 def _probe_lock_file(handle) -> bool:
     """True when another process holds the lock (a won probe is released); closes ``handle``."""
-    try:
-        held = not _try_acquire_file_lock(handle)
-        if not held:
-            _release_file_lock(handle)
-        return held
-    finally:
-        with contextlib.suppress(OSError):
-            handle.close()
+    return probe_lock_file(handle, try_acquire=_try_acquire_file_lock, release=_release_file_lock)
 
 
 def is_gateway_runtime_lock_active(lock_path: Optional[Path] = None) -> bool:
@@ -1003,14 +999,7 @@ def is_gateway_runtime_lock_active(lock_path: Optional[Path] = None) -> bool:
     resolved_lock_path = lock_path or _get_gateway_lock_path()
     if owns_gateway_runtime_lock() and resolved_lock_path == _get_gateway_lock_path():
         return True
-    if not resolved_lock_path.exists():
-        return False
-    try:
-        handle = open(resolved_lock_path, "a+", encoding="utf-8")
-    except PermissionError:
-        # Unknown ownership is not permission to delete a potentially held inode.
-        return True
-    return _probe_lock_file(handle)
+    return probe_gateway_lock_active(resolved_lock_path, is_windows=_IS_WINDOWS, probe_handle=_probe_lock_file)
 
 
 def _strict_path_exists(path: Path, label: str) -> bool:
@@ -1026,16 +1015,7 @@ def _strict_path_exists(path: Path, label: str) -> bool:
 
 def _is_gateway_runtime_lock_active_strict(lock_path: Path) -> bool:
     """Probe ownership without treating access failures as absence."""
-    try:
-        handle = open(lock_path, "r+", encoding="utf-8")
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        raise RuntimeError(f"gateway runtime lock is not inspectable: {exc}") from exc
-    try:
-        return _probe_lock_file(handle)
-    except OSError as exc:
-        raise RuntimeError(f"gateway runtime lock probe failed: {exc}") from exc
+    return probe_gateway_lock_active_strict(lock_path, is_windows=_IS_WINDOWS, probe_handle=_probe_lock_file)
 
 
 def write_pid_file() -> None:

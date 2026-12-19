@@ -136,6 +136,45 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
     return holder._execute_write(write)
 
 
+def is_archived_completed_cron_session(holder, session_id):
+    """True only when *session_id* is a conclusively archived completed cron session
+    (``source='cron'``, ``ended_at IS NOT NULL``, ``end_reason='cron_complete'``, ``archived=1``)
+    with no local receipt, no stored viewer close, and zero pending work (admissions or worker
+    executions). Any live session or session with pending work returns False so missing receipts
+    stay strictly fail-closed."""
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.retirement import VIEWER_CLOSE_PREFIX as CLOSE_PREFIX
+    with holder._read_ctx() as conn:
+        row = conn.execute(
+            'SELECT source, ended_at, end_reason, archived FROM sessions WHERE id=?',
+            (session_id,),
+        ).fetchone()
+        if (row is None
+                or row['source'] != 'cron'
+                or row['ended_at'] is None
+                or row['end_reason'] != 'cron_complete'
+                or not row['archived']):
+            return False
+        if conn.execute(
+            'SELECT 1 FROM state_meta WHERE key IN (?, ?)',
+            (POLICY_PREFIX + session_id, CLOSE_PREFIX + session_id),
+        ).fetchone() is not None:
+            return False
+        if conn.execute(
+            "SELECT 1 FROM session_admissions WHERE target_session_id=? "
+            "AND status IN ('queued','started','unknown') LIMIT 1",
+            (session_id,),
+        ).fetchone() is not None:
+            return False
+        if conn.execute(
+            "SELECT 1 FROM worker_executions WHERE session_id=? "
+            "AND status IN ('registered','running','unknown') LIMIT 1",
+            (session_id,),
+        ).fetchone() is not None:
+            return False
+    return True
+
+
 def local_receipt(holder, session_id):
     from ..conversation._store.local import POLICY_PREFIX
     with holder._read_ctx() as conn:

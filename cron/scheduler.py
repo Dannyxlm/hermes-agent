@@ -2128,33 +2128,16 @@ def _prepare_job_prompt(
     if _early is not None:
         return _early, None
 
-    # Wake-gate: run the pre-check script BEFORE building the prompt; its result is passed into
-    # _build_job_prompt so the script runs only once.
-    # NOTE: the SQLite session store used to be initialized here, BEFORE the wake-gate and prompt-validation
-    # early returns below. Every gated run (``wakeAgent: false``, blocked prompt) opened state.db and
-    # returned without reaching the finally that closes it, relying on GC to release the handle. Init now
-    # happens inside the main try, right before the agent is constructed — after every early-return path
-    # (#96290).
-    prerun_script = None
-    script_path = job.get("script")
-    if script_path:
-        prerun_script = _run_job_script_with_claim_heartbeat(
-            job,
-            script_path,
-            workdir=_resolve_job_workdir(job, job_id),
-            cancel_event=cancel_event,
-        )
-        _ran_ok, _script_output = prerun_script
-        if _ran_ok and not _parse_wake_gate(_script_output):
-            logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
-            note_cron_skipped(job)
-            silent_doc = (
-                f"# Cron Job: {job_name}\n\n"
-                f"**Job ID:** {job_id}\n"
-                f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                "Script gate returned `wakeAgent=false` — agent skipped.\n"
-            )
-            return (True, silent_doc, SILENT_MARKER, None), None
+    # Wake-gate + pre-run script failure tracking (#96290: state.db opens only after early returns).
+    from cron.prerun_outcome import run_prerun_script_gate
+    _gate_early, prerun_script = run_prerun_script_gate(
+        job, job_id=job_id, job_name=job_name, cancel_event=cancel_event,
+        run_script=_run_job_script_with_claim_heartbeat, resolve_workdir=_resolve_job_workdir,
+        parse_wake_gate=_parse_wake_gate, note_skipped=note_cron_skipped,
+        now_str=lambda: _hermes_now().strftime("%Y-%m-%d %H:%M:%S"), silent_marker=SILENT_MARKER,
+    )
+    if _gate_early is not None:
+        return _gate_early, None
 
     try:
         prompt = _build_job_prompt(
@@ -2493,9 +2476,11 @@ def run_job(
                             prompt_stamp=f"{_PROMPT_FRAME}{len(framed_prompt)}\n")
             + f"{_RESPONSE_FRAME}{len(logged_response)}\n{_RESPONSE_HEADING}{logged_response}{_RESPONSE_TERMINATOR}"
         )
-        logger.info("Job '%s' completed successfully", job_name)
-        _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), None)
-        return True, output, final_response, None
+        from cron.prerun_outcome import finalize_run_outcome
+        _run_ok, output, final_response, _run_err = finalize_run_outcome(
+            job, job_name=job_name, output=output, final_response=final_response)
+        _audit.write(dict(result, response_silent=_is_cron_silence_response(final_response or "")), _run_err)
+        return _run_ok, output, final_response, _run_err
 
     except (Exception, ConfigBackendUnavailable) as e:  # the plane being down fails THIS fire only
         if scope is None:
@@ -2810,6 +2795,12 @@ def _compose_run_delivery(
         deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
     else:
+        from cron.prerun_outcome import compose_prerun_report_delivery
+        prerun_delivery = compose_prerun_report_delivery(
+            job, error=error, final_response=final_response, output_file=output_file,
+            upsert_incident=_upsert_incident_for_failure, is_silence=_is_cron_silence_response)
+        if prerun_delivery is not None:
+            return prerun_delivery[0], blocked_config, blocked_config_silent, prerun_delivery[1], prerun_delivery[2]
         from cron.unreachable_retry import suppresses_failure_incident
         if suppresses_failure_incident(job):
             logger.info("Job '%s': suppressing failure incident/notice — automatic re-run or drain deferral", job["id"])
@@ -2920,6 +2911,7 @@ class _RunDelivery:
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
+    prerun_report: bool = False
 
 
 def _save_compose_deliver(
@@ -2948,6 +2940,9 @@ def _save_compose_deliver(
             "(tool subprocess was killed mid-flight)."
         )
 
+    from cron.prerun_outcome import is_prerun_script_error
+    d.prerun_report = not d.success and is_prerun_script_error(d.error) and bool(str(final_response or "").strip())
+    deliver_for_failure = not d.success and not d.prerun_report
     (
         deliver_content, d.blocked_config, _silent_alert, d.incident_acked, d.failure_incident_id,
     ) = _compose_run_delivery(
@@ -2955,17 +2950,13 @@ def _save_compose_deliver(
         output_file=output_file, agent_declared=d.agent_declared)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
-    if d.should_deliver and not d.success:
+    if d.should_deliver and deliver_for_failure:
         from cron.unreachable_retry import suppresses_failure_incident
         if suppresses_failure_incident(job):
             d.should_deliver = False
             logger.info("Job '%s': suppressing failure notice — automatic re-run pending", job["id"])
-    # Not a substring check: bare "SILENT"/"NO_REPLY" or a report quoting "[SILENT]" must
-    # not be swallowed; bracketed-prefix / trailing-line tolerance is kept.
-    if d.should_deliver and d.success and _is_cron_silence_response(deliver_content):
-        # Cron silence suppression — see _is_cron_silence_response. Replaces the old `SILENT_MARKER in
-        # ...upper()` substring check, which both leaked bracketless near-markers ("SILENT" / "NO_REPLY")
-        # and wrongly swallowed a real report that merely quoted "[SILENT]" mid-sentence (#51438, #46917).
+    # Strict silence check (#51438, #46917): never drop reports that quote [SILENT] mid-sentence.
+    if d.should_deliver and (d.success or d.prerun_report) and _is_cron_silence_response(deliver_content):
         logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
         d.should_deliver = False
 
@@ -2975,24 +2966,20 @@ def _save_compose_deliver(
 
     if not d.should_deliver:
         return
-    d.unresolved_origin = _origin_unresolved(job, for_failure=not d.success)
+    d.unresolved_origin = _origin_unresolved(job, for_failure=deliver_for_failure)
     execution_id = job.get('execution_id')
     if execution_id and not job.get('no_agent'):
         from cron.delivery_queue import enqueue
-        # Nothing to send: an origin-less job is ``not_configured``, never a queued "delivery".
         if d.unresolved_origin or _normalize_deliver_value(
-                _delivery_lane_value(job, for_failure=not d.success)) == "local":
+                _delivery_lane_value(job, for_failure=deliver_for_failure)) == "local":
             return
         queued_job = dict(job)
         if d.failure_incident_id:
             queued_job["_failure_incident_id"] = d.failure_incident_id
-        # The queue row IS the send: publish it under the same fence as a direct send, so a claim
-        # stolen after the lost() sample above cannot leave this stale fire's notice queued.
         with fence.side_effect_fence() as owns_delivery:
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
-            queued = enqueue(execution_id, queued_job, deliver_content, for_failure=not d.success)
-            # The queue owns this send even if subsequent bookkeeping fails.
+            queued = enqueue(execution_id, queued_job, deliver_content, for_failure=deliver_for_failure)
             d.delivery_attempted = True
         job['last_delivery_queued'] = {'canonical': {'status': queued['status'], 'execution_id': execution_id}}
         return
@@ -3002,14 +2989,7 @@ def _save_compose_deliver(
                 raise _FireClaimLostDuringSideEffect
             d.delivery_attempted = True
             d.delivery_error = _deliver_result(
-                job,
-                deliver_content,
-                adapters=adapters,
-                loop=loop,
-                # Failure summaries (and drift/blocked-config alerts composed into deliver_content
-                # on the failure path) honor the job's failure_deliver override (NS-788).
-                for_failure=not d.success,
-            )
+                job, deliver_content, adapters=adapters, loop=loop, for_failure=deliver_for_failure)
     except Exception as de:
         if isinstance(de, _FireClaimLostDuringSideEffect):
             raise

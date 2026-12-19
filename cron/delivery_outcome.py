@@ -44,9 +44,13 @@ def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[
         completions = job.get("canonical_completions") or []
         if not completions or completions[-1] != execution_id:
             return False
+        from cron.prerun_outcome import is_prerun_script_error
         status = job.get("last_status")
         if status == "delivery_queued":
-            status = "delivery_failed" if delivery_error else "ok"
+            if is_prerun_script_error(job.get("last_error")):
+                status = "error"
+            else:
+                status = "delivery_failed" if delivery_error else "ok"
         if (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
             return True
         job["last_status"] = status

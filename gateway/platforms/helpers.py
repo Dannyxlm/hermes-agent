@@ -1283,8 +1283,11 @@ def reply_file_parts(text: str, limit_bytes: int) -> list[bytes]:
 def reply_document_sender(adapter: Any) -> Any:
     """The adapter's upload for a reply file: ``send_reply_document`` (an upload whose failure is a
     failed result, never a text notice reported as sent), else a native ``send_document``; None when
-    it has neither (the base ``send_document`` only posts a failure notice)."""
+    it has neither (the base ``send_document`` only posts a failure notice) or explicitly advertises
+    ``supports_native_file_transfer = False``."""
     from gateway.platforms.base import BasePlatformAdapter
+    if getattr(adapter, "supports_native_file_transfer", True) is False:
+        return None
     if callable(getattr(type(adapter), "send_reply_document", None)):
         return adapter.send_reply_document
     native = getattr(type(adapter), "send_document", None) not in (None, BasePlatformAdapter.send_document)
