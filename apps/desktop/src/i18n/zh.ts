@@ -300,7 +300,8 @@ export const zhOverrides = {
         status === null ? '服务器返回了错误。请重试。' : `服务器返回了错误 (${status})。请重试。`,
       openaiRejectedApiKey: 'OpenAI 拒绝了该 API key。',
       openaiTtsNeedsKey: 'OpenAI TTS 需要 VOICE_TOOLS_OPENAI_KEY 或 OPENAI_API_KEY。',
-      codeSkewRestartRequired: '更新后此后端仍在运行旧代码。请重启以加载新代码。'
+      codeSkewRestartRequired: '更新后此后端仍在运行旧代码。请重启以加载新代码。',
+      sessionWriterBusy: '此对话正在另一个 Hermes 会话中运行。完成前将以只读方式显示已保存的历史记录。'
     },
     voice: {
       configureSpeechToText: '配置语音转文字后即可使用语音模式。',

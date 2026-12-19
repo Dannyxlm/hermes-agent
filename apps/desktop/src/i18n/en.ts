@@ -465,7 +465,8 @@ export const en: Translations = {
       codeSkewRestartRequired:
         'Hermes was updated but is still running the old version. Restart it to finish the update.',
       rpcOutOfSync: 'The app and the backend are on different versions. Update both.',
-      restartHermesFailed: "Couldn't restart Hermes"
+      restartHermesFailed: "Couldn't restart Hermes",
+      sessionWriterBusy: 'This chat is running a turn in another Hermes window. Viewing saved history until it finishes.'
     },
     actions: {
       restartHermes: 'Restart Hermes',

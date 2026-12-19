@@ -2113,7 +2113,9 @@ export function useSessionActions({
           return
         }
 
-        if (viewMessagesForReconcile().length === 0) {
+        const hasReadableTranscript = viewMessagesForReconcile().length > 0
+
+        if (!hasReadableTranscript) {
           // Arm the self-heal ONLY when the window is still empty: the gateway
           // resume rejected AND the REST fallback failed to paint a transcript.
           // A durable cached-tail paint counts as EMPTY here — it's provisional
@@ -2132,7 +2134,7 @@ export function useSessionActions({
           setResumeReattachSessionId(storedSessionId)
         }
 
-        notifyResumeFailed(err, copy.resumeFailed, storedSessionId, options)
+        notifyResumeFailed(err, copy.resumeFailed, storedSessionId, options, hasReadableTranscript)
       } finally {
         displayRead.release()
 

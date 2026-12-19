@@ -506,7 +506,9 @@ export const esOverrides = {
       codeSkewRestartRequired:
         'Hermes se actualizó, pero sigue ejecutando la versión anterior. Reinícialo para terminar la actualización.',
       rpcOutOfSync: 'La app y el backend están en versiones distintas. Actualiza ambos.',
-      restartHermesFailed: 'No se pudo reiniciar Hermes'
+      restartHermesFailed: 'No se pudo reiniciar Hermes',
+      sessionWriterBusy:
+        'Este chat está ejecutando un turno en otra sesión de Hermes. Mostrando el historial guardado hasta que termine.'
     },
     actions: {
       restartHermes: 'Reiniciar Hermes',

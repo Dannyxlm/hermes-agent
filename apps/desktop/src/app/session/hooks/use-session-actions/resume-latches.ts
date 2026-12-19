@@ -1,4 +1,6 @@
-import { clearNotifications, notifyError } from '@/store/notifications'
+import { translateNow } from '@/i18n'
+import { isSessionWriterBusyRefusal } from '@/lib/gateway-rpc'
+import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { setResumeExhaustedSessionId, setResumeFailedSessionId, setResumeReattachSessionId } from '@/store/session'
 
 export interface ResumeAttemptOptions {
@@ -55,9 +57,23 @@ export function notifyResumeFailed(
   error: unknown,
   fallback: string,
   storedSessionId: string,
-  options: ResumeAttemptOptions | undefined
+  options: ResumeAttemptOptions | undefined,
+  hasReadableTranscript = false
 ): void {
-  if (!options?.reattach) {
-    notifyError(error, fallback, { id: resumeFailedToastId(storedSessionId) })
+  if (options?.reattach) {
+    return
   }
+
+  if (hasReadableTranscript && isSessionWriterBusyRefusal(error)) {
+    notify({
+      id: resumeFailedToastId(storedSessionId),
+      kind: 'info',
+      title: translateNow('desktop.readOnlyTranscriptTitle'),
+      message: translateNow('notifications.errors.sessionWriterBusy')
+    })
+
+    return
+  }
+
+  notifyError(error, fallback, { id: resumeFailedToastId(storedSessionId) })
 }

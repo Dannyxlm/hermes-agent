@@ -1,9 +1,11 @@
+import { JsonRpcGatewayError } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { cleanup, render, waitFor } from '@testing-library/react'
 import { useEffect, useRef } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { getLatestSessionMessages } from '@/hermes'
+import { en } from '@/i18n/en'
 import { recordFriction } from '@/store/desktop-metrics'
 import { $notifications, clearNotifications, notify } from '@/store/notifications'
 import {
@@ -50,7 +52,13 @@ vi.mock('@/store/desktop-metrics', async importOriginal => ({
 
 type Resume = ReturnType<typeof useSessionActions>['resumeSession']
 
-function Harness({ onReady }: { onReady: (resume: Resume) => void }) {
+function Harness({
+  onReady,
+  requestGatewayError
+}: {
+  onReady: (resume: Resume) => void
+  requestGatewayError?: (method: string) => Error
+}) {
   const activeSessionId = useStore($activeSessionId)
   const busyRef = useRef(false)
 
@@ -72,7 +80,7 @@ function Harness({ onReady }: { onReady: (resume: Resume) => void }) {
     getRoutedStoredSessionId: () => null,
     navigate: vi.fn() as never,
     requestGateway: async method => {
-      throw new Error(`injected transient failure: ${method}`)
+      throw requestGatewayError ? requestGatewayError(method) : new Error(`injected transient failure: ${method}`)
     },
     routedSessionId: null,
     selectedStoredSessionId: null
@@ -123,4 +131,45 @@ it('a resume that fails after painting the history arms the quiet re-attach, and
   expect($resumeReattachSessionId.get()).toBe('stored-1')
   expect($notifications.get().map(n => n.id)).toEqual(['unrelated', 'resume-failed:stored-1'])
   expect(vi.mocked(recordFriction).mock.calls.filter(([kind]) => kind === 'error_toast')).toHaveLength(1)
+})
+
+it('a session_writer runtime_coordination_required refusal opens read-only with a calm info notice instead of an error toast', async () => {
+  vi.mocked(getLatestSessionMessages).mockResolvedValue({
+    messages: [
+      { content: 'run the long job', role: 'user', timestamp: 1 },
+      { content: 'started it', role: 'assistant', timestamp: 2 }
+    ],
+    session_id: 'stored-busy'
+  } as never)
+
+  let resume: null | Resume = null
+  render(
+    <Harness
+      onReady={r => (resume = r)}
+      requestGatewayError={() =>
+        new JsonRpcGatewayError('runtime_coordination_required', {
+          code: 4001,
+          data: {
+            reason: 'runtime_coordination_required',
+            field: 'session_writer',
+            detail: 'a turn is running in another session writer'
+          }
+        })
+      }
+    />
+  )
+  await waitFor(() => expect(resume).not.toBeNull())
+
+  await resume!('stored-busy', true)
+
+  expect($resumeReattachSessionId.get()).toBe('stored-busy')
+  expect($resumeFailedSessionId.get()).toBeNull()
+  expect($notifications.get()).toHaveLength(1)
+  expect($notifications.get()[0]).toMatchObject({
+    id: 'resume-failed:stored-busy',
+    kind: 'info',
+    title: en.desktop.readOnlyTranscriptTitle,
+    message: en.notifications.errors.sessionWriterBusy
+  })
+  expect(vi.mocked(recordFriction).mock.calls.filter(([kind]) => kind === 'error_toast')).toHaveLength(0)
 })

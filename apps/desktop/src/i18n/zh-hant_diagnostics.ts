@@ -50,7 +50,8 @@ export const zhHantDiagnostics = {
         status === null ? '伺服器傳回了錯誤。請再試一次。' : `伺服器傳回了錯誤 (${status})。請再試一次。`,
       openaiRejectedApiKey: 'OpenAI 拒絕了該 API 金鑰。',
       openaiTtsNeedsKey: 'OpenAI TTS 需要 VOICE_TOOLS_OPENAI_KEY 或 OPENAI_API_KEY。',
-      codeSkewRestartRequired: '更新後此後端仍在執行舊程式碼。請重新啟動以載入新程式碼。'
+      codeSkewRestartRequired: '更新後此後端仍在執行舊程式碼。請重新啟動以載入新程式碼。',
+      sessionWriterBusy: '此對話正在另一個 Hermes 工作階段中執行。完成前將顯示已儲存的歷史紀錄。'
     },
     voice: {
       configureSpeechToText: '設定語音轉文字後即可使用語音模式。',

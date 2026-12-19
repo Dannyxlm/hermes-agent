@@ -215,7 +215,9 @@ export const jaOverrides = {
       openaiRejectedApiKey: 'OpenAI が API キーを拒否しました。',
       openaiTtsNeedsKey: 'OpenAI TTS には VOICE_TOOLS_OPENAI_KEY または OPENAI_API_KEY が必要です。',
       codeSkewRestartRequired:
-        'アップデート後、このバックエンドは古いコードのままです。再起動して新しいコードを読み込んでください。'
+        'アップデート後、このバックエンドは古いコードのままです。再起動して新しいコードを読み込んでください。',
+      sessionWriterBusy:
+        'このチャットは別の Hermes セッションで実行中です。完了するまで保存済みの履歴を表示します。'
     },
     voice: {
       configureSpeechToText: '音声モードを使用するには音声認識を設定してください。',

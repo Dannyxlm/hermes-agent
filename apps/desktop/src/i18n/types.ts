@@ -498,6 +498,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       codeSkewRestartRequired: string
       rpcOutOfSync: string
       restartHermesFailed: string
+      sessionWriterBusy: string
     }
     actions: {
       restartHermes: string

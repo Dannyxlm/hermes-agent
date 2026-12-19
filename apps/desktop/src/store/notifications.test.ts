@@ -281,3 +281,35 @@ test('a proxy’s HTML error page toasts as one sentence with no markup detail; 
   notifyError(new Error(reason), 'Could not duplicate agent')
   expect($notifications.get()[0]?.detail).toBe(reason.trim())
 })
+
+test('a session_writer runtime_coordination_required refusal renders in plain English without raw error codes', () => {
+  notifyError(
+    new JsonRpcGatewayError('runtime_coordination_required', {
+      code: 4001,
+      data: {
+        reason: 'runtime_coordination_required',
+        field: 'session_writer',
+        detail: 'a turn is running in another session writer'
+      }
+    }),
+    en.desktop.resumeFailed
+  )
+
+  const toast = $notifications.get()[0]
+  expect(toast?.title).toBe(en.desktop.resumeFailed)
+  expect(toast?.message).toBe(en.notifications.errors.sessionWriterBusy)
+  expect(toast?.message).not.toContain('runtime_coordination_required')
+  expect(toast?.detail).toBeUndefined()
+
+  // Unrelated runtime_coordination_required (not session_writer) keeps its gateway detail.
+  clearNotifications()
+  notifyError(
+    new JsonRpcGatewayError('runtime_coordination_required', {
+      code: 4001,
+      data: { reason: 'runtime_coordination_required', field: 'session_registry', detail: 'registry unreadable' }
+    }),
+    en.desktop.resumeFailed
+  )
+  expect($notifications.get()[0]?.message).toBe('runtime_coordination_required')
+  expect($notifications.get()[0]?.detail).toBe('registry unreadable')
+})

@@ -513,7 +513,7 @@ const TurnRow = memo(function TurnRow({ components, group, resetKey, settled, vi
               <ResponseMessages components={components} ids={group.ids} />
             </div>
           ) : (
-            <ThreadPrimitive.Unstable_MessageById components={components} messageId={group.id} />
+            <ThreadPrimitive.Unstable_MessageById components={components} key={group.id} messageId={group.id} />
           )}
         </SettledTurnAuiProvider>
       </MessageRenderBoundary>

@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useRuntimeMessageRepository } from '@/app/chat/runtime-repository'
+import { ErrorBoundary } from '@/components/error-boundary'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
 
@@ -173,5 +174,85 @@ describe('SettledTurnAuiProvider selector isolation', () => {
     expect(sym?.description).toBe('assistant-ui.store.useEffects')
     expect(typeof (parentClient as unknown as Record<symbol, unknown>)[sym!]).toBe('function')
     expect((settledClient as unknown as Record<symbol, unknown>)[sym!]).toBeUndefined()
+  })
+
+  it('survives sliding-window id swaps and tool-part shifts without useClientLookup or fiber unmount crashes', async () => {
+    const outerErrors: string[] = []
+    const consoleErrors: string[] = []
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation((...args) => {
+      consoleErrors.push(args.map(a => (a instanceof Error ? a.message : String(a))).join(' '))
+    })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+
+    const makeToolPart = (id: string) => ({
+      type: 'tool-call' as const,
+      toolCallId: id,
+      toolName: 'terminal',
+      args: { command: 'ls' },
+      argsText: '{"command":"ls"}',
+      result: 'ok'
+    })
+
+    const initialMessages: ChatMessage[] = [
+      {
+        id: '1797646090.1435037-26-assistant',
+        role: 'assistant',
+        rowId: 1862181,
+        parts: [makeToolPart('call_0'), makeToolPart('call_1'), makeToolPart('call_2'), { type: 'text', text: 'working...' }]
+      },
+      {
+        id: '1797646095.0-28-assistant',
+        role: 'assistant',
+        rowId: 1862185,
+        parts: [makeToolPart('call_3'), { type: 'text', text: 'step 2' }]
+      }
+    ]
+
+    const nextMessages: ChatMessage[] = [
+      {
+        id: '1797646090.1435037-24-assistant',
+        role: 'assistant',
+        rowId: 1862181,
+        parts: [makeToolPart('call_1'), makeToolPart('call_2'), { type: 'text', text: 'working updated' }]
+      },
+      {
+        id: '1797646095.0-26-assistant',
+        role: 'assistant',
+        rowId: 1862185,
+        parts: [makeToolPart('call_3'), makeToolPart('call_4'), { type: 'text', text: 'step 2 updated' }]
+      }
+    ]
+
+    function BoundaryHarness({ messages }: { messages: ChatMessage[] }) {
+      return (
+        <ErrorBoundary
+          fallback={({ error }) => <div>OUTER:{error.message}</div>}
+          label="contrib:workspace"
+          onError={err => outerErrors.push(err.message)}
+        >
+          <Harness busy={false} messages={messages} />
+        </ErrorBoundary>
+      )
+    }
+
+    try {
+      const { findByText, rerender } = render(<BoundaryHarness messages={initialMessages} />)
+      await findByText('step 2')
+
+      await act(async () => {
+        rerender(<BoundaryHarness messages={nextMessages} />)
+        await new Promise(resolve => setTimeout(resolve, 60))
+      })
+
+      await findByText('working updated')
+      await findByText('step 2 updated')
+      expect(outerErrors).toEqual([])
+      expect(
+        consoleErrors.filter(line => line.includes('Tried to unmount a fiber') || line.includes('useClientLookup'))
+      ).toEqual([])
+    } finally {
+      errorSpy.mockRestore()
+      warnSpy.mockRestore()
+    }
   })
 })

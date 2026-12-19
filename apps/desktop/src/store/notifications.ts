@@ -4,7 +4,7 @@ import { translateNow } from '@/i18n'
 import { offerCloudSignInRefusal } from '@/lib/browser-transport'
 import { cloudSignInNoticeId } from '@/lib/cloud-signin-refusal'
 import { errorPageText } from '@/lib/error-page-text'
-import { gatewayRefusalDetail, isOutOfSyncRpcParams } from '@/lib/gateway-rpc'
+import { gatewayRefusalDetail, isOutOfSyncRpcParams, isSessionWriterBusyRefusal } from '@/lib/gateway-rpc'
 import { servedByHermesCloud } from '@/lib/hermes-cloud-host'
 import { isTimeoutError } from '@/lib/with-timeout'
 import { type ErrorToastCategory, recordFriction } from '@/store/desktop-metrics'
@@ -321,6 +321,13 @@ export function readableError(
         label: translateNow('assistant.thread.errorStartNewSession'),
         onClick: () => void import('@/store/profile').then(({ requestFreshSession }) => requestFreshSession())
       },
+      category: 'other'
+    }
+  }
+
+  if (isSessionWriterBusyRefusal(error)) {
+    return {
+      message: translateNow('notifications.errors.sessionWriterBusy'),
       category: 'other'
     }
   }
