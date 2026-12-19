@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { batch } from 'nanostores'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesConnection } from '@/global'
@@ -269,5 +270,46 @@ describe('upgrade from per-profile pin keys is server-authoritative', () => {
     $sessions.set([row('ro-1', { connection_id: 'gw-a', profile: 'work' })])
     await flush()
     expect(patch).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a 403 refusal suppressed when gateway switches (A -> B -> A) run inside nanostores batch()', async () => {
+    // Regression: profile.ts calls setConnection() inside batch(), which defers
+    // $pinnedSessionIds listeners until after rescopeConnectionScopedStores() returns.
+    const gwA = { ...remote('work', 'https://gw-a-batch.example'), connectionId: 'gw-a-batch' } as HermesConnection
+    const gwB = { ...remote('work', 'https://gw-b-batch.example'), connectionId: 'gw-b-batch' } as HermesConnection
+
+    batch(() => {
+      setConnection(gwA)
+      $activeGatewayProfile.set('work')
+    })
+    patch.mockRejectedValueOnce(new Error('403: {"detail":"permission_denied"}'))
+    $sessions.set([row('ro-batch', { connection_id: 'gw-a-batch', pinned: false, profile: 'work' })])
+    pinSession('ro-batch')
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Switch to gwB inside batch(): same pin id is NOT blocked by gwA's refusal.
+    batch(() => {
+      setConnection(gwB)
+      $activeGatewayProfile.set('work')
+    })
+    $sessions.set([row('ro-batch', { connection_id: 'gw-b-batch', pinned: false, profile: 'work' })])
+    pinSession('ro-batch')
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    // Switch BACK to gwA inside batch(): deferred $pinnedSessionIds listener must NOT
+    // misread the rescoped localStorage reload as an explicit user toggle.
+    batch(() => {
+      setConnection(gwA)
+      $activeGatewayProfile.set('work')
+    })
+    expect($pinnedSessionIds.get()).toEqual(['ro-batch'])
+    $sessions.set([row('ro-batch', { connection_id: 'gw-a-batch', profile: 'work' })])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    $activeGatewayProfile.set('default')
   })
 })

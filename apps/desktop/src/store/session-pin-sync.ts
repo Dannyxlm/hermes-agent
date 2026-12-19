@@ -28,7 +28,8 @@ import { setSessionPinnedRemote } from '@/hermes'
 import {
   connectionScopeSuffix,
   isRescopingConnectionScopedStores,
-  onConnectionScopeChange
+  onConnectionScopeChange,
+  onConnectionScopeReloaded
 } from '@/lib/connection-scoped'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
@@ -550,7 +551,10 @@ function writePin(
   })
   const guard = { at: Date.now(), value: pinned, inFlight: true }
   unconfirmed.set(id, guard)
-  applyRowPinned(id, pinned, profile)
+  // Mark matching rows too: a stale pre-write row already showing `pinned`
+  // (e.g. a fenced pre-unpin row still cached when the user re-pins) is not
+  // server confirmation of this new write and must not clear `unconfirmed`.
+  applyRowPinned(id, pinned, profile, true)
 
   const scopeConnectionId = connectionId?.trim() || $connection.get()?.connectionId?.trim() || ''
   const scope = scopeConnectionId
@@ -604,6 +608,30 @@ function writePin(
       publishUnconfirmed()
     }
   )
+}
+
+/**
+ * True when an active unconfirmed write for this conversation contradicts
+ * `expectedPinned`. A non-optimistic server row with `pinned: true` is NOT
+ * authoritative confirmation while an unconfirmed unpin (`value: false`) is
+ * still fencing stale pre-unpin list pages.
+ */
+function hasUnconfirmedContradictingWrite(id: string, row: SessionInfo, expectedPinned: boolean): boolean {
+  const now = Date.now()
+
+  for (const key of new Set([id, sessionPinId(row), row.id, ...(row._lineage_ids ?? [])])) {
+    const guard = unconfirmed.get(key)
+
+    if (!guard) {
+      continue
+    }
+
+    if (guard.value !== expectedPinned && (guard.inFlight || now - guard.at < WRITE_GUARD_MS)) {
+      return true
+    }
+  }
+
+  return false
 }
 
 /** A stale page cannot override a recent toggle. Only real rows can confirm the write. */
@@ -770,8 +798,9 @@ function reconcileInner(): void {
     mirrored.add(id)
 
     // Skip redundant PATCH only when an authoritative server snapshot (never
-    // an optimistic local echo) already confirms pinned === true.
-    if (row.pinned === true && !isOptimisticRow(row)) {
+    // an optimistic local echo, and never a stale pre-unpin row fenced by an
+    // unconfirmed contradicting write) already confirms pinned === true.
+    if (row.pinned === true && !isOptimisticRow(row) && !hasUnconfirmedContradictingWrite(id, row, true)) {
       clearRefusalForRow(row, true)
       continue
     }
@@ -959,6 +988,14 @@ export function watchSessionPins(): void {
   syncObserverBaselines()
 
   onConnectionScopeChange(resetSessionPinMirror)
+  // Sync `lastSeenPinnedIds` synchronously after rescope reloads `$pinnedSessionIds`
+  // so deferred listeners flushed when an enclosing nanostores `batch()` exits
+  // (e.g. profile.ts gateway switches) never misread the reloaded pins as user toggles.
+  onConnectionScopeReloaded(reloaded => {
+    if (reloaded.has($pinnedSessionIds)) {
+      lastSeenPinnedIds = new Set($pinnedSessionIds.get())
+    }
+  })
   reconcile()
   $pinnedSessionIds.listen(handlePinnedSessionIdsChange)
   $connection.listen(handleConnectionChange)

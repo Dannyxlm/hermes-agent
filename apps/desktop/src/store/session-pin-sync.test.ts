@@ -931,6 +931,41 @@ describe('authoritative pin skip and 403 refusal caching', () => {
     expect($pinnedSessionIds.get()).toEqual(['root-confirmed'])
   })
 
+  it('does not skip re-pin PATCH when a non-optimistic pinned=true row is fenced by an unconfirmed unpin', async () => {
+    // Adopt an authoritative server pin first.
+    $sessions.set([row('flip-back', { pinned: true, profile: 'work' })])
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual(['flip-back'])
+    patch.mockClear()
+
+    // User unpins: PATCH { pinned: false } arms the unconfirmed guard with value=false.
+    $pinnedSessionIds.set([])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+    expect(patch).toHaveBeenLastCalledWith('flip-back', false, 'work')
+    expect($unconfirmedPinWrites.get().has('flip-back')).toBe(true)
+
+    // A stale pre-unpin server page arrives with non-optimistic pinned=true.
+    // The write guard fences it out of $pinnedSessionIds, leaving the stale row in $sessions.
+    $sessions.set([row('flip-back', { pinned: true, profile: 'work' })])
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual([])
+
+    // User re-pins inside the guard window: the stale non-optimistic pinned=true row
+    // must NOT suppress PATCH { pinned: true }, or the next pinned=false page drops the re-pin.
+    $pinnedSessionIds.set(['flip-back'])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+    expect(patch).toHaveBeenLastCalledWith('flip-back', true, 'work')
+
+    // A delayed page from the earlier unpin arrives with pinned=false -> fenced by the re-pin guard.
+    $sessions.set([row('flip-back', { pinned: false, profile: 'work' })])
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual(['flip-back'])
+  })
+
   it('still calls PATCH for an optimistic-only local pin (including value copies and post-reset)', async () => {
     const deferred = Promise.withResolvers<{ ok: boolean }>()
     patch.mockImplementationOnce(() => deferred.promise)

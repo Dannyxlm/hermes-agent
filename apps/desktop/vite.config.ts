@@ -36,6 +36,7 @@ import { fileURLToPath } from 'url'
 
 import tailwindcss from '@tailwindcss/vite'
 
+import { patchAssistantUiTapUnmount } from './scripts/assistant-ui-tap-unmount-patch.mjs'
 import { withCompilerCache } from './scripts/compiler-cache.mjs'
 
 // The runner loads this as ESM without the default bundler's CJS globals.
@@ -135,40 +136,9 @@ const emojibaseAssets = () => ({
   }
 })
 
-// `@assistant-ui/tap@0.9.8` inserts newly created child fibers into its `fibers`
-// Map during render (with `isMounted: false`) and commits them in an effect.
-// Its `delete` branch already guards `if (state.fiber.isMounted)` before
-// calling `unmountResourceFiber`, but its unmount cleanup and remount branches
-// omit that guard — so if an error boundary tears down a subtree whose render
-// aborted before commit (e.g. a keyed tool part or message shifting index/id),
-// passive cleanup throws "Tried to unmount a fiber that is already unmounted",
-// escalating past `MessageRenderBoundary` to crash the entire workspace pane.
-const TAP_UNMOUNT_GUARD_FILES = /[\\/]@assistant-ui[\\/]tap[\\/]dist[\\/]hooks[\\/](?:useResources|useResource|useTapHost)\.js$/
-
-const patchAssistantUiTapUnmount = () => ({
-  name: 'hermes:patch-assistant-ui-tap-unmount',
-  transform(code: string, id: string) {
-    if (!TAP_UNMOUNT_GUARD_FILES.test(id.split('?')[0])) {
-      return null
-    }
-
-    const patched = code
-      .replaceAll(
-        /(?<!isMounted\)\s|isMounted\s&&\s)unmountResourceFiber\(fiber\)/g,
-        '(fiber.isMounted && unmountResourceFiber(fiber))'
-      )
-      .replaceAll(
-        /(?<!isMounted\)\s|isMounted\s&&\s)unmountResourceFiber\(state\.fiber\)/g,
-        '(state.fiber.isMounted && unmountResourceFiber(state.fiber))'
-      )
-
-    return patched === code ? null : { code: patched, map: null }
-  }
-})
-
 export default defineConfig(({ command }) => ({
   base: './',
-  plugins: [react(), cachedCompilerPass(command), tailwindcss(), emojibaseAssets(), patchAssistantUiTapUnmount()],
+  plugins: [react(), cachedCompilerPass(command), tailwindcss(), emojibaseAssets(), patchAssistantUiTapUnmount(command)],
   css: {
     // Pin an explicit (empty) PostCSS config. Tailwind is handled entirely by
     // `@tailwindcss/vite`, so the renderer needs no PostCSS plugins — and
