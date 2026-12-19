@@ -67,6 +67,10 @@ CRON_DRAIN_CLEANUP_RESERVE_S = 10.0
 # See #94759.
 SYSTEMD_STOP_HEADROOM_S = 30.0
 SYSTEMD_TIMEOUT_STOP_SEC_FLOOR = 60.0
+# Margin before systemd's TimeoutStopSec SIGKILL so the thread watchdog's stack dump lands first,
+# and post-drain cleanup reserve mirroring SYSTEMD_STOP_HEADROOM_S.
+SYSTEMD_WATCHDOG_DUMP_MARGIN_S = 5.0
+SYSTEMD_STOP_CLEANUP_RESERVE_S = SYSTEMD_STOP_HEADROOM_S
 
 # launchd is the one supervisor whose stop budget the gateway cannot size:
 # ``ExitTimeOut`` lives in the plist, and the per-user (gui) domain CLAMPS
@@ -190,39 +194,72 @@ def resolve_launchd_capped_drain(
     return min(drain, max(budget - _seconds(cleanup_reserve_s), 0.0))
 
 
+def systemd_stop_timeout_s(
+    runner: object, *, environ: Mapping[str, str] | None = None,
+) -> float | None:
+    """Effective systemd ``TimeoutStopSec`` budget (seconds) for ``runner``, or ``None`` off systemd.
+
+    Derived from Hermes's own ``resolve_systemd_timeout_stop_sec(drain, cron)`` formula when the
+    process runs under systemd (``INVOCATION_ID`` set) or when ``runner._systemd_timeout_stop_s``
+    was recorded explicitly (if smaller than the formula, the tighter live limit wins).
+    """
+    env = os.environ if environ is None else environ
+    live_raw = getattr(runner, "_systemd_timeout_stop_s", None)
+    live = (
+        _seconds(live_raw)
+        if isinstance(live_raw, (int, float)) and not isinstance(live_raw, bool) and math.isfinite(float(live_raw))
+        else 0.0
+    )
+    if live <= 0.0 and not env.get("INVOCATION_ID"):
+        return None
+    drain = _seconds(getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT))
+    cron = _seconds(getattr(runner, "_cron_drain_timeout", DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT))
+    if not (math.isfinite(drain) and math.isfinite(cron)):
+        return live if live > 0.0 else None
+    formula = float(resolve_systemd_timeout_stop_sec(drain, cron))
+    return min(live, formula) if live > 0.0 else formula
+
+
 def effective_stop_drain_timeout(runner: object) -> float:
     """Drain budget for the stop in progress on ``runner``.
 
-    Signal-driven stops under launchd are timed by launchd's live
-    ``ExitTimeOut`` (``runner._launchd_exit_timeout_s``, set at boot);
-    everything else — in-band SIGUSR1 restart after the turn, ``--replace``
-    takeover, tests — keeps the configured drain. Duck-typed and
-    getattr-guarded on purpose: shutdown-path tests drive ``_stop_impl``
-    from bare doubles that are not ``GatewayRunner`` instances.
+    Signal-driven stops under launchd or systemd are bounded to fit inside the supervisor's
+    SIGKILL deadline (leaving post-drain teardown headroom); in-band SIGUSR1 restarts, ``--replace``
+    takeovers, and programmatic stops keep the configured drain untouched. Duck-typed and
+    getattr-guarded on purpose: shutdown-path tests drive ``_stop_impl`` from bare doubles.
     """
     drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
     if not getattr(runner, "_stop_requested_by_signal", False):
         return drain
-    return resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None))
+    capped = resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None))
+    systemd_budget = systemd_stop_timeout_s(runner)
+    if systemd_budget is not None:
+        capped = resolve_launchd_capped_drain(
+            capped, systemd_budget, cleanup_reserve_s=SYSTEMD_STOP_CLEANUP_RESERVE_S,
+        )
+    return capped
 
 
 def effective_stop_watchdog_delay(runner: object, watchdog_delay: float) -> float:
     """Thread-watchdog leash for the stop in progress on ``runner``.
 
-    ``watchdog_delay`` is the supervisor-agnostic leash (effective drain +
-    grace). Under launchd a signal-driven stop is SIGKILLed at the live
-    ``ExitTimeOut`` — with a 60s budget the default leash (50 + 60 = 110s)
-    can never fire, so the forensic stack dump and ``os._exit`` the watchdog
-    exists for are lost. Clamp the leash to ``ExitTimeOut -
-    LAUNCHD_WATCHDOG_DUMP_MARGIN_S`` so the dump lands before SIGKILL. Same
-    duck-typing / fail-open rules as :func:`effective_stop_drain_timeout`.
+    ``watchdog_delay`` is the supervisor-agnostic leash (effective drain + grace). On signal-driven
+    stops under launchd or systemd, clamp strictly below the supervisor's SIGKILL deadline minus
+    the stack-dump margin so the forensic dump lands before SIGKILL. In-band SIGUSR1 restarts and
+    programmatic stops keep ``watchdog_delay`` untouched.
     """
     leash = _seconds(watchdog_delay)
     if not getattr(runner, "_stop_requested_by_signal", False):
         return leash
-    return resolve_launchd_capped_drain(
+    capped = resolve_launchd_capped_drain(
         leash, getattr(runner, "_launchd_exit_timeout_s", None), cleanup_reserve_s=LAUNCHD_WATCHDOG_DUMP_MARGIN_S,
     )
+    systemd_budget = systemd_stop_timeout_s(runner)
+    if systemd_budget is not None:
+        capped = resolve_launchd_capped_drain(
+            capped, systemd_budget, cleanup_reserve_s=SYSTEMD_WATCHDOG_DUMP_MARGIN_S,
+        )
+    return capped
 
 
 _TRUTHY = {"1", "true", "yes", "on"}

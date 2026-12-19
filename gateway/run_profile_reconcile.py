@@ -296,50 +296,29 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             current, added, removed, changed, reason=reason, live=live, result=result)
         return result
 
-    async def _apply_profile_diff(self, current, added, removed, changed, *, reason,
-                                  live=None, result=None) -> tuple:
-        """``(result, {profile: platform receipt})``: the one apply every named-profile path goes
-        through; each served profile it applied records its receipt in the PlatformChangeLedger."""
+    async def _reconcile_changed_profiles(
+        self, added, changed, current, claimed, sigs, result, reason: str,
+    ) -> tuple[set[str], set[str]]:
+        """Connect/rescan added and changed profiles, aborting quietly if shutdown starts mid-await."""
         from gateway.run import MultiplexConfigError
+        from gateway.run_common import startup_should_abort
         from gateway.run_platform_reconcile import PlatformConfigUnreadable
-        from gateway.run_runtime import park_profile, unpark_profile
-        active = getattr(self, "_primary_profile_name", None) or "default"
-        result = dict(result or {"added": [], "removed": [], "rescanned": [], "parked": [], "reason": reason})
-        result.setdefault("parked", [])
-        live = live if live is not None else dict(current)
-        known = dict(self._served_profile_homes or {})
-        sigs = self._served_profile_signatures or {}
-        if not (added or removed or changed):
-            return {**result, "served_profiles": self.served_profile_names()}, {}
-        before = self._open_profile_receipts(added, changed)
-        for name in removed:
-            await self._unserve_profile(name, known[name])
-            result["removed"].append(name)
-        for name in list(added):
-            reason_ = await self._serve_profile_runtime(name, live[name])
-            if reason_ is not None:
-                added.remove(name)
-                park_profile(self, name, reason_)
-                result["parked"].append(name)
-                continue
-            unpark_profile(self, name)
-            current[name] = live[name]
-        claimed = self._live_resource_claims(active)
-        transient_failed = set()
-        config_parked = set()
+        from gateway.run_runtime import park_profile
+        transient_failed: set[str] = set()
+        config_parked: set[str] = set()
         for name in added + changed:
-            # Only acknowledge the configuration observed before connecting;
-            # a setup save during an awaited handshake needs another scan.
-            # Off the loop for the same reason as the watcher's signatures above.
+            if startup_should_abort(self):
+                break
             scan_signature = await asyncio.to_thread(profile_serve_signature, current[name])
+            if startup_should_abort(self):
+                break
             if name in changed:
                 self._drop_stale_platform_verdicts(name)
             try:
                 connected = await self._start_one_profile_adapters(name, current[name], claimed)
+                if startup_should_abort(self):
+                    break
             except MultiplexConfigError as exc:
-                # Runtime config refusal is a real park, not an adapter-less served profile:
-                # withdraw the authority/tickets, release the reservation and publish the
-                # terminal parked verdict.  A control-socket rescan can explicitly retry it.
                 logger.error("[MULTIPLEX] Profile '%s' not served: %s", name, exc)
                 home = current.pop(name)
                 await self._unserve_profile(name, home)
@@ -348,15 +327,12 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
                 config_parked.add(name)
                 continue
             except PlatformConfigUnreadable as exc:
-                # Its adapters and cached config stay as they are; the signature stays unacknowledged.
                 self._note_unreadable_platform_config(name, scan_signature, exc)
                 result.setdefault("unreadable", {})[name] = str(exc)
                 continue
             except Exception:
                 logger.error("[MULTIPLEX] Failed to start adapters for profile '%s'", name, exc_info=True)
                 connected = 0
-                # A transient failure is not the deliberate park above: leave the signature
-                # unacknowledged so the next reconcile retries the connect.
                 transient_failed.add(name)
             else:
                 sigs[name] = scan_signature
@@ -367,12 +343,70 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             else:
                 logger.info("[MULTIPLEX] Re-scanned profile '%s' after config/.env change (%s adapter(s) connected)", name, connected)
                 result["rescanned"].append(name)
+        return transient_failed, config_parked
+
+    async def _apply_profile_diff(self, current, added, removed, changed, *, reason,
+                                  live=None, result=None) -> tuple:
+        """``(result, {profile: platform receipt})``: the one apply every named-profile path goes
+        through; each served profile it applied records its receipt in the PlatformChangeLedger."""
+        from gateway.run_runtime import park_profile, unpark_profile
+        active = getattr(self, "_primary_profile_name", None) or "default"
+        result = dict(result or {"added": [], "removed": [], "rescanned": [], "parked": [], "reason": reason})
+        result.setdefault("parked", [])
+        live = live if live is not None else dict(current)
+        known = dict(self._served_profile_homes or {})
+        sigs = self._served_profile_signatures or {}
+        if not (added or removed or changed):
+            return {**result, "served_profiles": self.served_profile_names()}, {}
+        from gateway.run_common import startup_should_abort
+        def aborted():
+            return {**result, "served_profiles": self.served_profile_names()}, {}
+        if startup_should_abort(self):
+            return aborted()
+        before = self._open_profile_receipts(added, changed)
+        for name in removed:
+            if startup_should_abort(self):
+                return aborted()
+            await self._unserve_profile(name, known[name])
+            result["removed"].append(name)
+        for name in list(added):
+            if startup_should_abort(self):
+                return aborted()
+            reason_ = await self._serve_profile_runtime(name, live[name])
+            if startup_should_abort(self):
+                return aborted()
+            if reason_ is not None:
+                added.remove(name)
+                park_profile(self, name, reason_)
+                result["parked"].append(name)
+                continue
+            unpark_profile(self, name)
+            current[name] = live[name]
+        if startup_should_abort(self):
+            return aborted()
+        claimed = self._live_resource_claims(active)
+        transient_failed, config_parked = await self._reconcile_changed_profiles(
+            added, changed, current, claimed, sigs, result, reason,
+        )
+        if startup_should_abort(self):
+            return aborted()
+        return await self._finalize_profile_diff(
+            active, current, added, sigs, transient_failed, config_parked, before, result,
+        )
+
+    async def _finalize_profile_diff(
+        self, active, current, added, sigs, transient_failed, config_parked, before, result,
+    ) -> tuple:
+        """Commit served profiles, close receipts, and run post-add hooks unless shutdown started."""
+        from gateway.run_common import startup_should_abort
         if config_parked:
             added = [name for name in added if name not in config_parked]
         self._served_profile_signatures = sigs
         # A profile deleted while an adapter above was still connecting must not be recorded back
         # (the deleter's signal timed out against this lock and rmtree already ran).
         live_now = {str(name) for name, _home in await _profiles_to_serve_off_loop()}
+        if startup_should_abort(self):
+            return {**result, "served_profiles": self.served_profile_names()}, {}
         for name in [n for n in current if n not in live_now and n != active]:
             await self._unserve_profile(name, current.pop(name))
             result["removed"].append(name)
@@ -389,10 +423,11 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             if isinstance(configs, dict):
                 configs.pop(name, None)
         receipts = self._close_profile_receipts(before, result.get("unreadable") or {})
-        if added:
+        if added and not startup_should_abort(self):
             from gateway.run_runtime import recover_served_native_rows
             await recover_served_native_rows(self)
-            await self._after_profiles_added([(n, current[n]) for n in added])
+            if not startup_should_abort(self):
+                await self._after_profiles_added([(n, current[n]) for n in added])
         result["served_profiles"] = self.served_profile_names()
         return result, receipts
 

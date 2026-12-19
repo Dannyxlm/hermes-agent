@@ -1353,7 +1353,14 @@ def _named_custom_rung(requested_provider, explicit_api_key, explicit_base_url, 
 def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url, target_model=None) -> dict[str, Any]:
     rt = _resolve_openrouter_runtime(requested_provider=requested_provider, explicit_api_key=explicit_api_key,
                                      explicit_base_url=explicit_base_url, target_model=target_model)
-    return _tag(rt, requested_provider) or rt
+    tagged = _tag(rt, requested_provider) or rt
+    requested_norm = (requested_provider or "").strip().lower()
+    if (
+        str(tagged.get("provider") or "").strip().lower() == "openrouter"
+        and requested_norm not in {"", "auto", "openrouter", "custom"}
+    ):
+        tagged["_terminal_openrouter_fallback"] = True
+    return tagged
 
 
 def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
@@ -1462,6 +1469,15 @@ def _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, targe
     pconfig = PROVIDER_REGISTRY.get(provider)
     if pconfig and pconfig.auth_type == "api_key":
         yield _api_key_provider_runtime(provider, pconfig, requested_provider, model_cfg, target_model)
+    requested_norm = (requested_provider or "").strip().lower()
+    if requested_norm not in {"", "auto", "openrouter", "custom"}:
+        profile = pconfig or get_provider(provider, allow_network=False)
+        if profile is not None and getattr(profile, "auth_type", "api_key") != "api_key":
+            raise AuthError(
+                f"No active credentials available for provider '{provider}'.",
+                provider=provider,
+                code="credentials_exhausted",
+            )
     fallback = _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url, target_model)
     if swallowed_auth_error is not None and not fallback.get("api_key"):
         fallback["auth_error"] = swallowed_auth_error

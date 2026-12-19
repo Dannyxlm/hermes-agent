@@ -497,7 +497,10 @@ class GatewayPlatformReconcileMixin:
     async def _reconcile_secondary_locked(self, profile_name: str, reason: str) -> dict:
         _result, receipts = await self._apply_profile_diff(
             dict(self._served_profile_homes or {}), [], [], [profile_name], reason=reason)
-        return receipts[profile_name]
+        receipt = receipts.get(profile_name)
+        if receipt is None:
+            return {"applied": False, "profile": profile_name, "error": "gateway shutting down"}
+        return receipt
 
     # ── named-profile receipts (``_apply_profile_diff`` brackets every named-profile apply) ──────────
 

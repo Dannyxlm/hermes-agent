@@ -594,12 +594,13 @@ class CLIModelSwitchMixin:
             logger.debug("Failed to persist model switch to session DB", exc_info=True)
 
     def _restore_session_model(self, session_meta: dict, *, quiet: bool = False) -> None:
-        """Restore model/provider from the session DB row on every resume path.
+        """Restore model/provider from the session DB row atomically on every resume path.
 
         Skips when no model is recorded or the CLI got an explicit ``-m`` (user intent wins).
-        A different stored provider gets its credentials re-resolved — the ambient ``api_key``
-        must not be sent to the session's endpoint; on failure the ambient credentials are kept
-        so the session still opens (the first turn surfaces the auth error).
+        Resolves the full ``(provider, model, base_url, api_mode, api_key, pool)`` tuple before
+        mutating ``self`` or calling ``agent.switch_model``; on failure during a live swap the
+        previous active runtime stays intact, and startup ``--resume`` clears ambient credentials
+        rather than leaking them onto a different provider.
         """
         from cli import logger
         if not (session_meta or {}).get("model") or getattr(self, "_explicit_model_override", False):
@@ -607,71 +608,35 @@ class CLIModelSwitchMixin:
         route = stored_session_route(session_meta, current_model=self.model, current_provider=self.provider)
         if route is None:
             return
-        stored_model, stored_provider, stored_base_url, stored_api_mode, provider_changed = route
-        from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
-        managed = str(stored_provider or "").strip().lower() in LLAMACPP_ALIASES
-        self.model = stored_model
-        if stored_provider:
-            self.provider = stored_provider
-            self.requested_provider = stored_provider
-            if stored_base_url and not managed:
-                self.base_url = stored_base_url
-            if stored_api_mode:
-                self.api_mode = stored_api_mode
-        if managed and not (getattr(self, "_explicit_base_url", None) and not provider_changed):
-            # The supervisor owns the live port: last boot's loopback URL (an ephemeral fallback when
-            # 18434 was busy) must not pin the resume onto a dead endpoint. A launch-time --base-url
-            # for this same provider is user intent and keeps winning.
-            self._explicit_api_key = None
-            self._explicit_base_url = None
-            try:
-                from hermes_cli.runtime_provider import resolve_runtime_provider
-                resolved = resolve_runtime_provider(requested=stored_provider, target_model=self.model or None)
-                if resolved.get("api_key"):
-                    self.api_key = resolved["api_key"]
-                    self._credential_pool = resolved.get("credential_pool")
-                if resolved.get("base_url"):
-                    self.base_url = resolved["base_url"]
-                if not stored_api_mode and resolved.get("api_mode"):
-                    self.api_mode = resolved["api_mode"]
-            except Exception:
-                if stored_base_url:
-                    self.base_url = stored_base_url
-                logger.debug(
-                    "Credential re-resolution for resumed session provider "
-                    "%s failed; keeping ambient credentials",
-                    stored_provider, exc_info=True)
-        elif provider_changed:
-            # Launch-time explicit overrides belong to the AMBIENT provider and would poison
-            # _ensure_runtime_credentials for the restored one. api_key is never persisted to
-            # the session DB — runtime provider resolution owns credentials.
-            self._explicit_api_key = None
-            self._explicit_base_url = stored_base_url
-            try:
-                from hermes_cli.runtime_provider import resolve_runtime_provider
-                resolved = resolve_runtime_provider(requested=stored_provider, target_model=self.model or None)
-                if resolved.get("api_key"):
-                    self.api_key = resolved["api_key"]
-                    self._credential_pool = resolved.get("credential_pool")
-                if not stored_base_url and resolved.get("base_url"):
-                    self.base_url = resolved["base_url"]
-                if not stored_api_mode and resolved.get("api_mode"):
-                    self.api_mode = resolved["api_mode"]
-            except Exception:
-                logger.debug(
-                    "Credential re-resolution for resumed session provider "
-                    "%s failed; keeping ambient credentials",
-                    stored_provider, exc_info=True)
-        _resolve_cli_reasoning(self)
-        # Mid-chat /resume swaps the live agent; on startup --resume _init_agent picks up
-        # self.model / self.provider / self.reasoning_config.
+        candidate = _resolve_restored_route_tuple(self, route, logger)
+        if candidate is None:
+            return
+        stored_model, stored_provider, provider_changed, managed, resolved_tuple = candidate
+        (new_model, new_provider, new_requested, new_base_url, new_api_mode,
+         new_api_key, new_pool, new_explicit_api_key, new_explicit_base_url) = resolved_tuple
         if self.agent is not None:
             try:
-                self.agent.switch_model(
-                    new_model=self.model, new_provider=self.provider, api_key=self.api_key or "",
-                    base_url=self.base_url or "", api_mode=self.api_mode or "")
+                switched = self.agent.switch_model(
+                    new_model=new_model, new_provider=new_provider, api_key=new_api_key or "",
+                    base_url=new_base_url or "", api_mode=new_api_mode or "")
             except Exception:
-                logger.debug("In-place agent model swap on resume failed", exc_info=True)
+                logger.warning("In-place agent model swap on resume failed; keeping previous runtime intact", exc_info=True)
+                return
+            if switched is False:
+                logger.debug("In-place agent model swap on resume declined; keeping previous runtime intact")
+                return
+        self.model = new_model
+        if stored_provider:
+            self.provider = new_provider
+            self.requested_provider = new_requested
+        self.base_url = new_base_url
+        self.api_mode = new_api_mode
+        self.api_key = new_api_key
+        if provider_changed or managed:
+            self._credential_pool = new_pool
+            self._explicit_api_key = new_explicit_api_key
+            self._explicit_base_url = new_explicit_base_url
+        _resolve_cli_reasoning(self)
         msg = t("cli.model.restored_from_session", model=stored_model)
         if stored_provider:
             msg += f" ({stored_provider})"
@@ -1178,3 +1143,76 @@ class CLIModelSwitchMixin:
         self._pending_moa_disable_after_turn = True
         self._pending_agent_seed = payload
         _cprint(f"  {t('cli.model.moa_one_shot_queued', preset=preset)}")
+
+
+def _restore_resolution_usable(stored_provider: str | None, resolved: dict) -> bool:
+    """True when *resolved* carries usable credentials for *stored_provider* (not a mismatched OpenRouter fallthrough)."""
+    target_norm = str(stored_provider or "").strip().lower()
+    resolved_norm = str(resolved.get("provider") or "").strip().lower()
+    if (
+        resolved_norm == "openrouter"
+        and target_norm not in {"", "auto", "openrouter", "custom"}
+        and (
+            resolved.get("_terminal_openrouter_fallback") is True
+            or str(resolved.get("source") or "").strip().lower() in {"env/config", "openrouter", ""}
+        )
+    ):
+        return False
+    if resolved.get("api_key"):
+        return True
+    return (
+        resolved_norm in {"bedrock", "vertex", "moa"}
+        or str(resolved.get("api_mode") or "").strip().lower() == "codex_app_server"
+    )
+
+
+def _resolve_restored_route_tuple(cli_obj, route, log):
+    """Resolve the complete restored runtime tuple without mutating *cli_obj*. Returns None to abort."""
+    stored_model, stored_provider, stored_base_url, stored_api_mode, provider_changed = route
+    from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
+    managed = str(stored_provider or "").strip().lower() in LLAMACPP_ALIASES
+
+    new_provider = stored_provider or cli_obj.provider
+    new_requested = stored_provider or getattr(cli_obj, "requested_provider", None)
+    new_base_url = stored_base_url if (stored_provider and stored_base_url and not managed) else cli_obj.base_url
+    new_api_mode = stored_api_mode if (stored_provider and stored_api_mode) else cli_obj.api_mode
+    new_api_key = cli_obj.api_key
+    new_pool = getattr(cli_obj, "_credential_pool", None)
+    new_explicit_api_key = getattr(cli_obj, "_explicit_api_key", None)
+    new_explicit_base_url = getattr(cli_obj, "_explicit_base_url", None)
+
+    needs_managed_resolve = managed and not (new_explicit_base_url and not provider_changed)
+    if needs_managed_resolve or provider_changed:
+        new_explicit_api_key = None
+        new_explicit_base_url = None if needs_managed_resolve else stored_base_url
+        try:
+            from hermes_cli.runtime_provider import resolve_runtime_provider
+            resolved = resolve_runtime_provider(requested=stored_provider, target_model=stored_model or None)
+            if provider_changed and not _restore_resolution_usable(stored_provider, resolved):
+                raise RuntimeError(f"Unusable credentials resolved for provider {stored_provider!r}")
+            if resolved.get("api_key") or provider_changed:
+                new_api_key = resolved.get("api_key") or ""
+                new_pool = resolved.get("credential_pool")
+            if (needs_managed_resolve or not stored_base_url) and resolved.get("base_url"):
+                new_base_url = resolved["base_url"]
+            if not stored_api_mode and resolved.get("api_mode"):
+                new_api_mode = resolved["api_mode"]
+        except Exception:
+            if provider_changed and cli_obj.agent is not None:
+                log.warning(
+                    "Credential re-resolution for resumed session provider %s failed; "
+                    "keeping previous active runtime intact",
+                    stored_provider, exc_info=True)
+                return None
+            if needs_managed_resolve and stored_base_url:
+                new_base_url = stored_base_url
+            if provider_changed:
+                new_api_key = ""
+                new_pool = None
+            log.debug("Credential re-resolution for resumed session provider %s failed", stored_provider, exc_info=True)
+
+    return (
+        stored_model, stored_provider, provider_changed, managed,
+        (stored_model, new_provider, new_requested, new_base_url, new_api_mode,
+         new_api_key, new_pool, new_explicit_api_key, new_explicit_base_url),
+    )

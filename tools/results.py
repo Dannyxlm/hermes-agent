@@ -793,6 +793,60 @@ def _pageable_tool_json(content: str, payload: dict) -> _Pageable:
                      command_output="exit_code" in payload)
 
 
+def _utf8_safe(text: str) -> str:
+    """Replace lone UTF-16 surrogates so ensure_ascii=False spills encode cleanly everywhere."""
+    try:
+        text.encode("utf-8")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _wrap_overlong_lines(text: str, width: int = DEFAULT_MAX_LINE_LENGTH) -> str:
+    """Split lines wider than *width* into consecutive chunks so ``read_file`` pages 100% losslessly."""
+    limit = max(1, width)
+    lines = text.split("\n")
+    if all(len(line) <= limit for line in lines):
+        return text
+    return "\n".join(
+        chunk for line in lines
+        for chunk in ([line[i:i + limit] for i in range(0, len(line), limit)] or [""])
+    )
+
+
+def _has_json_nul(raw: str) -> bool:
+    """True when raw JSON text encodes or contains a NUL byte (would make ``read_file`` treat it as binary)."""
+    return "\x00" in raw or "\\u0000" in raw.lower()
+
+
+def _pageable_single_line_json(text: str) -> _Pageable | None:
+    """Turn a single-line JSON string into a multi-line pageable view (unwrap dominant multi-line text or pretty-print)."""
+    if "\n" in text or _has_json_nul(text):
+        return None
+    lead_char = text.lstrip()[:1]
+    if lead_char not in ("{", "["):
+        return None
+    try:
+        inner = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(inner, dict) and inner:
+        inner_page = _pageable_tool_json(text, inner)
+        if inner_page.text != text:
+            return _Pageable(
+                _wrap_overlong_lines(_utf8_safe(inner_page.text)),
+                lead=_utf8_safe(inner_page.lead),
+                trail=_utf8_safe(inner_page.trail),
+                command_output=inner_page.command_output,
+            )
+        pretty = _utf8_safe(json.dumps(inner, ensure_ascii=False, indent=2))
+        return _Pageable(_wrap_overlong_lines(pretty))
+    if isinstance(inner, list) and inner:
+        pretty = _utf8_safe(json.dumps(inner, ensure_ascii=False, indent=2))
+        return _Pageable(_wrap_overlong_lines(pretty))
+    return None
+
+
 def _pageable_text(content: str) -> _Pageable:
     """Split a JSON tool result into the text it wraps and its metadata, else keep *content* whole.
 
@@ -805,12 +859,15 @@ def _pageable_text(content: str) -> _Pageable:
     ``_BUDGET_TOOL_NAME``, so a tool-name test would miss exactly the results it has to fix.
     The MCP envelope (keys a subset of ``{"result", "structuredContent", "_meta"}``) unwraps
     ``result`` and appends its sibling members after the text, because they are the structured
-    payloads ``_render_call_tool_result`` deliberately keeps for the model (#115430). Any other
-    JSON object unwraps its longest string only when that string is multi-line, NUL-free (a NUL
-    makes ``read_file`` treat the file as binary) and at least half the payload, so small or
-    opaque JSON stays verbatim. Its scalar keys (``status``, ``exit_code``, ``error``, notes,
-    paths) go in a metadata block BEFORE the text, so they stay in the inline preview; its lists
-    and dicts go in a second block AFTER it, so they cannot push the text out of the preview (a
+    payloads ``_render_call_tool_result`` deliberately keeps for the model (#115430). When an
+    unwrapped MCP ``result`` string (or an oversized raw JSON result) is single-line JSON, it
+    recurses through ``_pageable_tool_json`` or pretty-prints with line wrapping so ``read_file``
+    can paginate 100% of the spill file under its 2,000-char line clamp. Any other JSON object
+    unwraps its longest string only when that string is multi-line, NUL-free (a NUL makes
+    ``read_file`` treat the file as binary) and at least half the payload, so small or opaque
+    JSON stays verbatim. Its scalar keys (``status``, ``exit_code``, ``error``, notes, paths)
+    go in a metadata block BEFORE the text, so they stay in the inline preview; its lists and
+    dicts go in a second block AFTER it, so they cannot push the text out of the preview (a
     ``skill_view`` result's ``linked_files`` and ``metadata`` filled all of it). Either way
     nothing is dropped: the spill file is the only copy left once the result is replaced by the
     preview.
@@ -819,22 +876,39 @@ def _pageable_text(content: str) -> _Pageable:
         payload = json.loads(content)
     except (TypeError, ValueError):
         return _Pageable(content)
+    if isinstance(payload, list):
+        if payload and len(content) >= DEFAULT_MCP_RESULT_SIZE_CHARS:
+            formatted = _pageable_single_line_json(content)
+            if formatted is not None:
+                return formatted
+        return _Pageable(content)
     if not isinstance(payload, dict) or not payload:
         return _Pageable(content)
     if "result" not in payload or not set(payload) <= _MCP_ENVELOPE_KEYS:
-        return _pageable_tool_json(content, payload)
+        page = _pageable_tool_json(content, payload)
+        if page.text == content and len(content) >= DEFAULT_MCP_RESULT_SIZE_CHARS:
+            formatted = _pageable_single_line_json(content)
+            if formatted is not None:
+                return formatted
+        return page
     text = payload.get("result")
     if not isinstance(text, str) or not text:
         return _Pageable(content)
+    inner_page = _pageable_single_line_json(text) or _Pageable(text)
     extras = {key: value for key, value in payload.items() if key != "result"}
     if not extras:
-        return _Pageable(text)
+        return inner_page
     try:
         metadata = json.dumps(extras, ensure_ascii=False, indent=1, sort_keys=True, default=str)
     except (TypeError, ValueError):
-        return _Pageable(text)
+        return inner_page
+    meta_trail = f"\n\n{_ENVELOPE_METADATA_TAG}\n{metadata}\n{_ENVELOPE_METADATA_CLOSING_TAG}\n"
     return _Pageable(
-        text, trail=f"\n\n{_ENVELOPE_METADATA_TAG}\n{metadata}\n{_ENVELOPE_METADATA_CLOSING_TAG}\n")
+        inner_page.text,
+        lead=inner_page.lead,
+        trail=f"{inner_page.trail}{meta_trail}" if inner_page.trail else meta_trail,
+        command_output=inner_page.command_output,
+    )
 
 
 _PRUNED_ARCHIVE_RE = re.compile(r"(?:^|[/\\])cache[/\\]pruned[/\\][^/\\]+\.(?:json|txt)$")

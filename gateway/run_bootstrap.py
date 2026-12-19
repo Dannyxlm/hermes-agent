@@ -45,7 +45,7 @@ STOP_PATH_MODULES = (
     "gateway.config_loader", "gateway.drain_control", "gateway.host_rendezvous", "gateway.lifecycle_ledger",
     "gateway.restart_loop_guard", "gateway.restart_notice", "gateway.restart_watcher_env",
     "gateway.restart_when_idle", "gateway.run_api", "gateway.run_fast_boot", "gateway.session_acp_lifecycle",
-    "gateway.session_hosted_service", "gateway.session_llm_oneshot", "gateway.shutdown_flush", "gateway.status",
+    "gateway.session_hosted_service", "gateway.session_llm_oneshot", "gateway.shutdown_budget", "gateway.shutdown_flush", "gateway.status",
     "gateway.stuck_loop_counts",
     "hermes_cli._launchers", "hermes_cli.nous_auth_keepalive", "hermes_cli.observability.shared_metrics_process",
     "persistence_assembly",
@@ -273,10 +273,14 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
             _best_effort(_diagnostic, "spawn_async_diagnostic failed: %s")
         if not planned_takeover:
             # Supervisor/operator SIGNAL stop (bootout, kickstart -k, systemd, s6, bare kill) — the
-            # only kind launchd times with ExitTimeOut. In-band SIGUSR1 restarts never pass through
-            # here, and a sibling-driven --replace takeover is not launchd-timed either, so both
-            # keep the configured drain. _stop_impl uses this to cap the drain to the live budget.
-            runner._stop_requested_by_signal = True
+            # only kind launchd/systemd times. In-band SIGUSR1 restarts and --replace takeovers never
+            # enter here and keep the configured drain. Capture one monotonic clock at signal entry.
+            try:
+                from gateway.shutdown_budget import record_signal_stop_entry
+                record_signal_stop_entry(runner)
+            except Exception:  # health: allow BLE001 -- signal handler must never swallow SIGTERM before runner.stop()
+                logger.warning("record_signal_stop_entry failed; keeping bare signal flag", exc_info=True)
+                runner._stop_requested_by_signal = True
         asyncio.create_task(runner.stop())
     return shutdown_signal_handler
 
