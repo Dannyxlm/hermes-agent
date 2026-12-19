@@ -147,3 +147,41 @@ def test_execute_tool_forwards_turn_id_to_plugin_and_narrow_handlers():
     assert seen[0]["session_id"] == "s-1"
     assert seen[0]["conversation_id"] == "c-1"
     assert seen[0]["task_id"] == "t-1"
+
+
+def test_execute_tool_real_registry_dispatch_forwards_turn_id_without_breaking_narrow_handlers():
+    """End-to-end through real tools.registry.registry.dispatch (no mock): narrow handlers stay intact, wide handlers receive turn_id."""
+    from tools.registry import registry
+
+    narrow_seen: list[dict] = []
+    wide_seen: list[dict] = []
+
+    def narrow_handler(args: dict) -> str:
+        narrow_seen.append(dict(args))
+        return json.dumps({"ok": True, "kind": "narrow"})
+
+    def wide_handler(args: dict, *, turn_id: str | None = None, session_id: str | None = None) -> str:
+        wide_seen.append({"args": dict(args), "turn_id": turn_id, "session_id": session_id})
+        return json.dumps({"ok": True, "kind": "wide", "turn_id": turn_id})
+
+    schema = {"name": "_probe_narrow_turn_id", "description": "probe", "parameters": {"type": "object", "properties": {}}}
+    schema_w = {"name": "_probe_wide_turn_id", "description": "probe", "parameters": {"type": "object", "properties": {}}}
+    registry.register(name="_probe_narrow_turn_id", toolset="_probe_turn_id", schema=schema, handler=narrow_handler)
+    registry.register(name="_probe_wide_turn_id", toolset="_probe_turn_id", schema=schema_w, handler=wide_handler)
+    try:
+        ids = CallIds(task_id="t-real", session_id="s-real", conversation_id="c-real", turn_id="turn-real-99", tool_call_id="tc-real")
+        out_n = json.loads(_execute_tool(
+            "_probe_narrow_turn_id", {}, {}, ids,
+            user_task="probe", enabled_tools=None, skip_tool_execution_middleware=True,
+        ))
+        out_w = json.loads(_execute_tool(
+            "_probe_wide_turn_id", {}, {}, ids,
+            user_task="probe", enabled_tools=None, skip_tool_execution_middleware=True,
+        ))
+        assert out_n == {"ok": True, "kind": "narrow"}
+        assert out_w == {"ok": True, "kind": "wide", "turn_id": "turn-real-99"}
+        assert len(narrow_seen) == 1
+        assert wide_seen == [{"args": {}, "turn_id": "turn-real-99", "session_id": "s-real"}]
+    finally:
+        registry.deregister("_probe_narrow_turn_id")
+        registry.deregister("_probe_wide_turn_id")
