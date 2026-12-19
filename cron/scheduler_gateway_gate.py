@@ -114,63 +114,42 @@ def _record_drain_hold() -> None:
     note_held(now=_hermes_now().timestamp())
 
 
-def _release_deferred_dispatch_marks(job_ids, *, fire_error_detail: str | None = None) -> None:
-    """Drop the dispatch marks the due scan just wrote (``pending_slot``, ``run_claim``) so the
-    slot stays untouched for the next tick. Stamps ``last_fire_error`` only when *fire_error_detail*
-    is given (headless gateway-down refusals, never transient drain deferrals)."""
+def _note_fire_refused(job_ids, detail: str) -> None:
+    """Stamp ``last_fire_error`` (shown by ``hermes cron list``) and drop the dispatch marks the
+    due scan just wrote: the slot was never handed over, so nothing must "restore" or "reclaim" it."""
     from cron.jobs import _hermes_now, _jobs_lock, load_jobs, save_jobs
 
     ids = set(job_ids)
     with _jobs_lock():
         jobs = load_jobs()
-        changed = False
         for job in jobs:
             if job["id"] not in ids:
                 continue
-            if fire_error_detail is not None:
-                job["last_fire_error"] = {
-                    "at": _hermes_now().isoformat(),
-                    "detail": fire_error_detail[:500],
-                }
-                changed = True
-            if "pending_slot" in job:
-                job.pop("pending_slot", None)
-                changed = True
+            job["last_fire_error"] = {"at": _hermes_now().isoformat(), "detail": detail[:500]}
+            job.pop("pending_slot", None)
             if job.get("run_claim") is not None:
                 job["run_claim"] = None
-                changed = True
-        if changed:
-            save_jobs(jobs)
+        save_jobs(jobs)
 
 
-def _note_fire_refused(job_ids, detail: str) -> None:
-    """Stamp ``last_fire_error`` (shown by ``hermes cron list``) and drop the dispatch marks the
-    due scan just wrote: the slot was never handed over, so nothing must "restore" or "reclaim" it."""
-    _release_deferred_dispatch_marks(job_ids, fire_error_detail=detail)
+def gateway_drain_before_due_scan() -> str | None:
+    """Probe whether the active profile's gateway is draining or restarting BEFORE ``get_due_jobs``.
 
-
-def defer_agent_jobs_while_gateway_draining(due_jobs: list) -> list:
-    """Defer agent jobs BEFORE advancing schedules, claiming fires, or running pre-run scripts /
-    monitors when the gateway serving this profile is draining or restarting.
-
-    Leaves ``next_run_at`` untouched, clears transient due-scan marks, records a one-shot grace
-    hold, and files zero errors or incidents so jobs fire cleanly on the next ready tick."""
+    Running before the due scan ensures agent jobs are neither fast-forwarded past grace nor
+    retired as missed one-shots, while ``no_agent`` script jobs still scan and fire normally.
+    Stamps ``dispatch_held.json`` via ``_record_drain_hold()`` so one-shots due during the drain
+    preserve their grace window across the restart."""
     from hermes_constants import get_hermes_home
 
-    agent_jobs = [job for job in due_jobs if not job.get("no_agent")]
-    if not agent_jobs:
-        return due_jobs
     home = get_hermes_home().resolve()
     reason = gateway_draining_or_restarting(home)
     if reason is None:
-        return due_jobs
-    ids = [str(job["id"]) for job in agent_jobs]
+        return None
     _record_drain_hold()
-    _release_deferred_dispatch_marks(ids)
     logger.info(
-        "Cron tick for %s deferred %d agent job(s) (%s) while gateway is %s",
-        home, len(ids), ", ".join(ids), reason)
-    return [job for job in due_jobs if job.get("no_agent")]
+        "Cron tick for %s deferring agent jobs before due scan while gateway is %s",
+        home, reason)
+    return reason
 
 
 def refuse_agent_jobs_without_gateway(due_jobs: list) -> list:

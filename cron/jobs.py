@@ -2925,17 +2925,12 @@ def _sweep_completed_oneshots(
 
 # --- Due scan ---
 
-def get_due_jobs() -> list[dict[str, Any]]:
-    """Return all jobs due now. A recurring job more than one period stale (gateway down, or a run
-    overran the interval) has its backlog collapsed — next_run_at fast-forwards so nothing
-    burst-fires — but still fires ONCE now (via mark_job_run, consuming one ``repeat.times`` run),
-    avoiding the perpetual-defer loop for runs longer than interval + grace.
-
-    This prevents the perpetual-defer loop (#33315) where a job whose runtime exceeds ``interval + grace``
-    would be skipped forever.
-    """
+def get_due_jobs(*, skip_agent_jobs: bool = False) -> list[dict[str, Any]]:
+    """Return all jobs due now (``skip_agent_jobs=True`` leaves agent jobs completely untouched
+    during a gateway drain while still scanning ``no_agent`` scripts). A recurring job more than
+    one period stale has its backlog collapsed and still fires ONCE now (#33315)."""
     with _jobs_lock():
-        return _get_due_jobs_locked()
+        return _get_due_jobs_locked(skip_agent_jobs=skip_agent_jobs)
 
 
 @dataclass
@@ -3327,7 +3322,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     return True
 
 
-def _get_due_jobs_locked() -> list[dict[str, Any]]:
+def _get_due_jobs_locked(*, skip_agent_jobs: bool = False) -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     raw_jobs = load_jobs()
     scan = _DueScan(raw_jobs, _hermes_now())
@@ -3347,6 +3342,8 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
         # above repairs known shapes; this catches FUTURE variants so healthy siblings still
         # run/persist.
         try:
+            if skip_agent_jobs and not job.get("no_agent"):
+                continue
             if is_terminal_job(job) and not _is_recoverable_error_job(job):
                 continue
             if not job.get("enabled", True):

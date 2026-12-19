@@ -298,16 +298,25 @@ def test_oneshot_survives_drain_longer_than_grace_and_fires_once(cron_env, monke
     assert mid1.get("run_claim") is None
     assert incidents.list_incidents() == []
 
-    cron_env["clock"]["now"] = run_at + timedelta(seconds=100)
+    cron_env["clock"]["now"] = run_at + timedelta(seconds=90)
     assert sched.tick(verbose=False, sync=True) == 0
     mid2 = jobs_mod.get_job(job["id"])
     assert mid2 is not None and mid2["state"] == "scheduled"
     assert mid2["repeat"] == {"times": 1, "completed": 0}
-    assert agent_calls == []
 
-    # Gateway becomes ready at +190s (> 120s grace): dispatch_hold preserves grace -> fires once!
+    # Tick 3 while STILL draining at +150s (> 120s one-shot grace): pre-scan gate must NOT retire it!
+    cron_env["clock"]["now"] = run_at + timedelta(seconds=150)
+    assert sched.tick(verbose=False, sync=True) == 0
+    mid3 = jobs_mod.get_job(job["id"])
+    assert mid3 is not None and mid3["state"] == "scheduled"
+    assert mid3["repeat"] == {"times": 1, "completed": 0}
+    assert mid3.get("run_claim") is None
+    assert agent_calls == []
+    assert incidents.list_incidents() == []
+
+    # Gateway becomes ready at +210s (> 120s grace): dispatch_hold preserves grace -> fires once!
     cron_env["gw"]["discovery"] = GatewayDiscovery("ready")
-    cron_env["clock"]["now"] = run_at + timedelta(seconds=190)
+    cron_env["clock"]["now"] = run_at + timedelta(seconds=210)
     assert sched.tick(verbose=False, sync=True) == 1
     assert len(agent_calls) == 1
     done = jobs_mod.get_job(job["id"])
@@ -472,29 +481,168 @@ def test_owner_restarting_classification_and_post_script_guard():
     assert ur.flag_transient_retry_failure(extra_job, draining_exc, pre_script=True) is None
 
 
-def test_cron_daemon_can_dispatch_pauses_on_live_gateway_drain_and_starting(tmp_path, monkeypatch):
-    """Standalone ``hermes cron daemon`` pauses dispatch on live gateway ``draining``/``starting``
-    states even without ``.drain_request.json``, and resumes on ``ready`` or ``absent``."""
-    root = tmp_path / "hermes"
-    root.mkdir()
+@pytest.mark.parametrize("state", ["draining", "starting"])
+def test_daemon_dispatches_no_agent_scripts_while_deferring_agent_jobs(cron_env, state):
+    """Standalone ``hermes cron daemon`` keeps ticking during live gateway ``draining``/``starting``
+    (pausing whole-daemon dispatch only on ``stop`` or explicit ``.drain_request.json``), so due
+    ``no_agent`` scripts still fire while agent jobs defer cleanly per profile."""
+    home = cron_env["home"]
     stop = threading.Event()
+    cron_env["gw"]["discovery"] = GatewayDiscovery(state, reason_code=None)
+
+    assert daemon_mod._cron_daemon_can_dispatch(stop, home) is True
+
+    counter = home / f"daemon_no_agent_{state}.txt"
+    script = home / "scripts" / f"daemon_script_{state}.sh"
+    script.write_text(f"#!/bin/sh\necho ok >> {counter}\necho ok\n", encoding="utf-8")
+    script.chmod(0o755)
+
+    no_agent_job = jobs_mod.create_job(
+        prompt=None,
+        schedule="every 1h",
+        name=f"daemon-script-{state}",
+        script=script.name,
+        no_agent=True,
+        deliver="local",
+    )
+    agent_job = jobs_mod.create_job(
+        prompt="agent work", schedule="every 1h", name=f"daemon-agent-{state}", deliver="local"
+    )
+    due_at = cron_env["clock"]["now"] - timedelta(seconds=15)
+    _make_due(no_agent_job["id"], due_at)
+    agent_slot = _make_due(agent_job["id"], due_at)
+
+    ran = sched.tick(
+        verbose=False,
+        sync=True,
+        can_dispatch=lambda: daemon_mod._cron_daemon_can_dispatch(stop, home),
+    )
+    assert ran == 1
+    assert counter.read_text(encoding="utf-8").splitlines() == ["ok"]
+    assert jobs_mod.get_job(agent_job["id"])["next_run_at"] == agent_slot
+    assert jobs_mod.get_job(agent_job["id"])["last_run_at"] is None
+    assert incidents.list_incidents() == []
+
+
+def test_multiplex_independent_profile_still_dispatches_while_root_drains(tmp_path, monkeypatch):
+    """In multiplex daemon mode, a draining ``root_home`` gateway defers only ``root_home``'s
+    agent jobs while an independent profile with a ``ready`` gateway still dispatches normally."""
+    from cron.scheduler_provider import _profile_cron_scope
+
+    root = tmp_path / "hermes"
+    alpha = root / "profiles" / "alpha"
+    for home in (root, alpha):
+        (home / "cron").mkdir(parents=True)
+        (home / "scripts").mkdir(parents=True)
+        (home / "config.yaml").write_text("model:\n  default: test-model\n", encoding="utf-8")
+
+    monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
+    monkeypatch.setattr(jobs_mod, "HERMES_DIR", None)
+    monkeypatch.setattr(jobs_mod, "CRON_DIR", None)
+    monkeypatch.setattr(jobs_mod, "JOBS_FILE", None)
+    monkeypatch.setattr(jobs_mod, "OUTPUT_DIR", None)
+    monkeypatch.setattr(executions, "EXECUTIONS_FILE", None)
+    monkeypatch.setattr(incidents, "EXECUTIONS_FILE", None)
+    monkeypatch.setattr(sched, "_sweep_mcp_orphans", lambda: None)
+    monkeypatch.setattr(sched, "_maybe_run_worktree_maintenance", lambda: None)
+    monkeypatch.setattr(scheduler_authority, "reconcile_pending", lambda **_kw: None)
     monkeypatch.setattr(drain_control, "drain_requested", lambda home=None: False)
     monkeypatch.setattr(session_cron, "owner_for_home", lambda _home: None)
+    sched._running_job_ids.clear()
+    dispatch_hold._hold_since.clear()
 
-    for state, reason, expected in [
-        ("draining", None, False),
-        ("draining", "restart_wait", False),
-        ("starting", None, False),
-        ("ready", None, True),
-        ("absent", None, True),
-    ]:
-        monkeypatch.setattr(
-            gateway_runtime,
-            "discover_gateway_endpoint",
-            lambda _home, _s=state, _r=reason, **_kw: GatewayDiscovery(_s, reason_code=_r),
-        )
-        assert daemon_mod._cron_daemon_can_dispatch(stop, root) is expected, f"state={state} reason={reason}"
+    now = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(jobs_mod, "_hermes_now", lambda: now)
+    monkeypatch.setattr(ur, "_hermes_now", lambda: now)
+    monkeypatch.setattr(sched, "_hermes_now", lambda: now)
+    monkeypatch.setattr(incidents, "_hermes_now", lambda: now)
+
+    def _per_profile_discovery(target_home, **_kw):
+        if Path(target_home).resolve() == root.resolve():
+            return GatewayDiscovery("draining", reason_code=None)
+        return GatewayDiscovery("ready")
+
+    monkeypatch.setattr(gateway_runtime, "discover_gateway_endpoint", _per_profile_discovery)
+    agent_calls = _install_local_agent_bridge(monkeypatch, alpha)
+
+    with _profile_cron_scope(root):
+        root_job = jobs_mod.create_job(prompt="root task", schedule="every 1h", name="root-agent", deliver="local")
+        root_slot = _make_due(root_job["id"], now - timedelta(seconds=20))
+    with _profile_cron_scope(alpha):
+        alpha_job = jobs_mod.create_job(prompt="alpha task", schedule="every 1h", name="alpha-agent", deliver="local")
+        _make_due(alpha_job["id"], now - timedelta(seconds=20))
+
+    stop = threading.Event()
+    def can_dispatch():
+        return daemon_mod._cron_daemon_can_dispatch(stop, root)
+    assert can_dispatch() is True
+
+    with _profile_cron_scope(root):
+        assert sched.tick(verbose=False, sync=True, can_dispatch=can_dispatch) == 0
+        assert jobs_mod.get_job(root_job["id"])["next_run_at"] == root_slot
+        assert jobs_mod.get_job(root_job["id"])["last_run_at"] is None
+    with _profile_cron_scope(alpha):
+        assert sched.tick(verbose=False, sync=True, can_dispatch=can_dispatch) == 1
+        assert jobs_mod.get_job(alpha_job["id"])["last_status"] == "ok"
+        assert incidents.list_incidents() == []
+
+    assert len(agent_calls) == 1
+    assert "alpha task" in agent_calls[0]["prompt"]
+
+
+def test_recurring_job_late_past_grace_across_drain_does_not_drop_trigger(cron_env, monkeypatch):
+    """A recurring job >grace late (400s late on a 10m job with 300s grace) during a draining
+    tick must NOT have ``next_run_at`` fast-forwarded or its trigger dropped before the ready tick."""
+    home = cron_env["home"]
+    agent_calls = _install_local_agent_bridge(monkeypatch, home)
+
+    runs_log = home / "late_script.log"
+    script = home / "scripts" / "late_trigger.sh"
+    script.write_text(
+        f"#!/bin/sh\necho ran >> {runs_log}\n" + 'echo {"wakeAgent": true}\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+
+    job = jobs_mod.create_job(
+        prompt="late recurring work",
+        schedule="every 10m",
+        name="late-recurring",
+        script="late_trigger.sh",
+        deliver="local",
+    )
+    due_at = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
+    due_slot = _make_due(job["id"], due_at)
+
+    # Draining tick lands 400s late (> 300s grace for 10m interval): due scan skips agent job
+    # completely, leaving next_run_at untouched with zero missed/execution/incident rows.
+    cron_env["clock"]["now"] = due_at + timedelta(seconds=400)
+    assert sched.tick(verbose=False, sync=True) == 0
+    after_drain = jobs_mod.get_job(job["id"])
+    assert after_drain["next_run_at"] == due_slot
+    assert "pending_slot" not in after_drain
+    assert after_drain["last_run_at"] is None
+    assert not runs_log.exists()
+    assert executions.list_executions(job_id=job["id"]) == []
+    assert incidents.list_incidents() == []
+
+    # Gateway becomes ready: catch-up fires cleanly once with zero lost trigger and zero incidents.
+    cron_env["gw"]["discovery"] = GatewayDiscovery("ready")
+    cron_env["clock"]["now"] = due_at + timedelta(seconds=460)
+    assert sched.tick(verbose=False, sync=True) == 1
+    assert runs_log.read_text(encoding="utf-8").splitlines() == ["ran"]
+    assert len(agent_calls) == 1
+    after_ready = jobs_mod.get_job(job["id"])
+    assert after_ready["last_status"] == "ok"
+    assert after_ready["next_run_at"] != due_slot
+    assert incidents.list_incidents() == []
+
+    # Follow-up tick: zero double-fire.
+    cron_env["clock"]["now"] = due_at + timedelta(seconds=520)
+    assert sched.tick(verbose=False, sync=True) == 0
+    assert runs_log.read_text(encoding="utf-8").splitlines() == ["ran"]
+    assert len(agent_calls) == 1
 
 
 def test_no_agent_script_still_runs_when_tick_defers_agent_jobs_on_drain(cron_env, monkeypatch):
