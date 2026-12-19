@@ -77,3 +77,28 @@ export function notifyResumeFailed(
 
   notifyError(error, fallback, { id: resumeFailedToastId(storedSessionId) })
 }
+
+/**
+ * Arm the matching resume self-heal latch and surface the failure toast.
+ *
+ * When the window is still empty (gateway resume rejected AND REST fallback
+ * failed to paint a transcript; a durable cached-tail paint counts as empty),
+ * arm `$resumeFailedSessionId` for the stranded-state retry machinery. When a
+ * readable transcript is visible, arm quiet re-attach instead so retry
+ * exhaustion never blanks the visible history behind an error overlay.
+ */
+export function recordResumeFailureOutcome(
+  error: unknown,
+  fallback: string,
+  storedSessionId: string,
+  options: ResumeAttemptOptions | undefined,
+  hasReadableTranscript: boolean
+): void {
+  if (!hasReadableTranscript) {
+    setResumeFailedSessionId(storedSessionId)
+  } else {
+    setResumeReattachSessionId(storedSessionId)
+  }
+
+  notifyResumeFailed(error, fallback, storedSessionId, options, hasReadableTranscript)
+}
