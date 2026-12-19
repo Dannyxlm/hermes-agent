@@ -383,3 +383,54 @@ def test_history_read_during_a_room_session_delete_is_not_found(hosted_owner, mo
         return await deletes[0]
     asyncio.run_coroutine_threadsafe(deleted(), loop).result(10)
     assert sid not in authority.sessions
+
+
+def test_room_reads_survive_retention_pruned_results_of_old_turns(hosted_owner):
+    """State-meta retention deletes a settled admission's stored result past the retry horizon,
+    while the room session keeps every admission row. The driver's history/info/results polls
+    of a running turn must not fail on those old rows: refusing them made every observation of a
+    long member turn fail, so it went indeterminate after 30 s and was deferred as
+    member_unavailable although the member finished."""
+    import time
+    from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
+    from gateway.session_results import admission_result
+    from persistence.gateway.hosted_rooms import HostedTaskIdentity
+    from persistence.sqlite.housekeeping._retirement import prune_expired_state_meta
+    authority, loop, principal, _ = hosted_owner
+    store = authority.persistence
+    rpc = HostedRoomAuthorityRPC(authority, loop, room_id='room', member_id='member', profile='default',
+                                 principal=principal, authorize=lambda *args: True)
+    coords = dict(profile='default', source='bot_room')
+    coords['session_id'] = rpc.create(**coords, title='Group: room')['session_id']
+    receipts = []
+
+    def run(task_id, generation, reply):
+        submitted = rpc.submit(**coords, prompt=f'turn {task_id}', task=HostedTaskIdentity('room', task_id, 'thread', task_id),
+                               execution_generation=generation, on_terminal=receipts.append)
+        row = store.admissions.claim(epoch=authority.epoch, session_id=coords['session_id'])
+        if reply is not None:
+            store.admissions.settle(epoch=authority.epoch, admission_id=row.admission_id, generation=row.generation,
+                                    outcome='completed', result={'result': {'final_response': reply}, 'usage': {}})
+        return submitted['admission_id']
+
+    old = run('old', 1, 'an old reply')
+    assert rpc.history(**coords)[-1]['content'] == 'an old reply'  # delivered while it was fresh
+    # Retention: the first pass stamps _settled_at, a later pass past the horizon deletes the result.
+    raw_holder(store)._execute_write(lambda conn: prune_expired_state_meta(conn, older_than=0))
+    time.sleep(0.01)
+    raw_holder(store)._execute_write(lambda conn: prune_expired_state_meta(conn, older_than=0))
+    assert admission_result(store, old) is None
+
+    current = run('current', 2, None)  # a long turn, still running
+    info = rpc.info(**coords)
+    assert (info['active'], info['task_id'], info['execution_generation']) == (True, 'current', 2)
+    assert all(row.get('task_id') != 'old' for row in rpc.history(**coords) if row.get('role') == 'assistant' and 'task_id' in row)
+    assert rpc.results(**coords) == []
+
+    row = next(r for r in store.admissions.list(session_id=coords['session_id'], pending_only=False)
+               if r.admission_id == current)
+    store.admissions.settle(epoch=authority.epoch, admission_id=current, generation=row.generation,
+                            outcome='completed', result={'result': {'final_response': 'the long reply'}, 'usage': {}})
+    assert rpc.history(**coords)[-1]['content'] == 'the long reply'
+    assert receipts[-1]['text'] == 'the long reply'
+    assert [r['text'] for r in rpc.results(**coords, admission_ids=[current])] == ['the long reply']

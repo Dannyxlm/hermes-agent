@@ -134,11 +134,15 @@ class HostedRoomAuthorityRPC:
             result.append((row, identity, generation))
         return result
 
-    def _terminal(self, row, task, generation, *, notify=True):
+    def _terminal(self, row, task, generation, *, notify=True, pruned_ok=False):
+        """The receipt of one terminal admission. ``pruned_ok``: return None for a settled row whose
+        stored result is gone instead of refusing the whole read (see ``_settled_receipts``)."""
         from gateway.session_results import admission_result
         saved = admission_result(authority_persistence(self.authority), row['admission_id'])
         # Unknown discard and queued cancellation never ran: no result exists to recover.
         if saved is None and row['outcome'] not in _RESULTLESS_OUTCOMES:
+            if pruned_ok and row['admission_id'] not in self.callbacks:
+                return None
             raise AuthorityRefusal('storage_unavailable')
         value = saved['result'] if saved is not None else {}
         status = {'completed': 'settled', 'interrupted': 'cancelled', 'cancelled': 'cancelled'}.get(row['outcome'], 'failed')
@@ -201,6 +205,24 @@ class HostedRoomAuthorityRPC:
             if row['admission_id'] == admission_id and row['status'] == 'terminal':
                 self._terminal(row, task, generation)
 
+    def _settled_receipts(self, rows):
+        """``(row, receipt)`` for each terminal row whose receipt is still readable.
+
+        State-meta retention deletes a settled admission's stored result once it is past the
+        retry horizon (``RETRY_HORIZON_S``), while a room session keeps every admission row. A
+        long-lived room session therefore always holds old completed rows without a result, and
+        refusing the whole read for them failed every driver poll of a running turn (it went
+        indeterminate, then deferred as member_unavailable). Such a row is skipped: nothing can
+        recover or match it any more. A row a caller is still waiting on (a registered terminal
+        callback) keeps the strict refusal, so a lost current result is never silently dropped.
+        """
+        for row, task, generation in rows:
+            if row['status'] != 'terminal':
+                continue
+            receipt = self._terminal(row, task, generation, pruned_ok=True)
+            if receipt is not None:
+                yield row, receipt
+
     async def _history(self, params):
         from gateway.session_local_recovery import local_history, prepare_history
         # Authorize (restoring a cold room session) before the read names its live entry, and again after
@@ -210,10 +232,8 @@ class HostedRoomAuthorityRPC:
         rows = self._rows()
         history = self.authority.unless_deleted(
             self.ref, lambda: list(local_history(self.authority, self.ref, prepared)))
-        for row, task, generation in rows:
-            if row['status'] == 'terminal':
-                receipt = self._terminal(row, task, generation)
-                history.append({**receipt, 'role': 'assistant', 'content': receipt['text']})
+        for _, receipt in self._settled_receipts(rows):
+            history.append({**receipt, 'role': 'assistant', 'content': receipt['text']})
         return history
 
     async def _results(self, params):
@@ -229,10 +249,9 @@ class HostedRoomAuthorityRPC:
             raise AuthorityRefusal('invalid_params')
         from tui_gateway.hosted_room_driver import MAX_TERMINAL_TEXT_BYTES
         receipts, used = [], 0
-        for row, task, generation in reversed(self._rows()):
-            if row['status'] != 'terminal' or (wanted is not None and row['admission_id'] not in wanted):
-                continue
-            receipt = self._terminal(row, task, generation)
+        rows = [entry for entry in reversed(self._rows())
+                if wanted is None or entry[0]['admission_id'] in wanted]
+        for row, receipt in self._settled_receipts(rows):
             raw = receipt['text'].encode('utf-8')
             if len(raw) > MAX_TERMINAL_TEXT_BYTES:
                 receipt['text'] = raw[:MAX_TERMINAL_TEXT_BYTES + 4].decode('utf-8', 'ignore')
@@ -244,9 +263,8 @@ class HostedRoomAuthorityRPC:
 
     async def _info(self, params):
         rows = self._rows()
-        for row, task, generation in rows:
-            if row['status'] == 'terminal':
-                self._terminal(row, task, generation)
+        for _ in self._settled_receipts(rows):
+            pass  # delivers any terminal callback still owed
         current = next(((row, task, generation) for row, task, generation in rows if row['status'] in {'started', 'unknown', 'queued'}), None)
         result = {'active': current is not None and current[0]['status'] != 'unknown',
                   'task_id': current[1].task_id if current else None,

@@ -2055,3 +2055,54 @@ def test_stop_is_bounded_and_does_not_interrupt_active_turn(db: Path, store):
     assert time.monotonic() - started < 2.0
     assert state.get_task(store, identity, placement="profile")["status"] == "running"
     assert not [call for call in rpc.calls if call[0] == "interrupt"]
+
+
+def _deferred_attempt(store, runtime, identity):
+    """One started attempt that lost observation and was deferred as member_unavailable."""
+    lease = runtime._ensure_lease(BINDING)
+    _admit(store, identity)
+    attempt = state.start_task(
+        store, identity, lease, placement="profile", expected_cancel_generation=0, clock=runtime.clock)
+    state.mark_attempt_indeterminate(store, attempt, lease, placement="profile", clock=runtime.clock)
+    task = state.get_task(store, identity, placement="profile")
+    runtime._fenced(state.defer_indeterminate_task, None, task, lease, reason="member_unavailable")
+    assert state.get_task(store, identity, placement="profile")["status"] == "deferred"
+    return attempt, lease
+
+
+def _late_receipt(text: str) -> dict[str, Any]:
+    return {"status": "settled", "settlement_id": "reply:late", "message_id": "reply:late", "text": text}
+
+
+def test_late_reply_settles_its_own_deferred_attempt(db: Path, store):
+    """A member that finishes after the driver deferred its turn (member_unavailable) still
+    answered this exact attempt: its terminal callback settles the task with that reply instead
+    of leaving it deferred behind a Retry that would run the turn again."""
+    identity = _identity()
+    runtime = _runtime(store, FakeSessionRPC(auto_complete=False), lease_ttl_seconds=30)
+    attempt, _ = _deferred_attempt(store, runtime, identity)
+
+    runtime._on_terminal(BINDING, attempt, _late_receipt("Ready 40 s after the deferral."))
+
+    task = state.get_task(store, identity, placement="profile")
+    assert task["status"] == "settled"
+    assert task["execution_generation"] == attempt.execution_generation
+    assert task["result"]["text"] == "Ready 40 s after the deferral."
+
+
+def test_late_reply_never_settles_a_retried_deferred_turn(db: Path, store):
+    """Once Retry minted a new generation the old attempt's reply is stale: it must not settle
+    (or reopen) the retried turn."""
+    identity = _identity()
+    runtime = _runtime(store, FakeSessionRPC(auto_complete=False), lease_ttl_seconds=30)
+    attempt, lease = _deferred_attempt(store, runtime, identity)
+    state.requeue_deferred_task(
+        store, identity, lease, placement="profile",
+        expected_execution_generation=attempt.execution_generation,
+        expected_cancel_generation=attempt.cancel_generation, clock=runtime.clock)
+
+    runtime._on_terminal(BINDING, attempt, _late_receipt("Stale reply from the first attempt."))
+
+    task = state.get_task(store, identity, placement="profile")
+    assert task["status"] == "queued"
+    assert task["result"] is None

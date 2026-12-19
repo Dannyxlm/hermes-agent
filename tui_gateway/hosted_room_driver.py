@@ -1058,6 +1058,19 @@ class HostedRoomRuntime:
                         binding, current, self._ensure_lease(binding), terminal)
                     self._inspected_indeterminate_attempts.discard((
                         binding.room_id, attempt.identity.task_id, attempt.execution_generation))
+                elif (current["status"] == "deferred"
+                      and current["execution_generation"] == attempt.execution_generation
+                      and current["cancel_generation"] == attempt.cancel_generation):
+                    # The driver gave up observing this exact attempt (member_unavailable), but the
+                    # member finished it: its reply is still this attempt's. Reopen the same
+                    # generation and settle it, as a peer Retry that finds the receipt does; no new
+                    # generation is minted, so nothing runs twice. A Retry or Stop that already
+                    # moved the task changed a fence, and the fenced transitions refuse.
+                    lease = self._ensure_lease(binding)
+                    reopened = self._fenced(state.reopen_deferred_task, None, current, lease)
+                    self._resolve_indeterminate(binding, reopened, lease, terminal)
+                    logger.info("hosted room task %s settled from its late reply after deferral",
+                                attempt.identity.task_id)
             except (StaleLeaseError, StaleTaskError, RoomUnavailableError):
                 pass
             except Exception:
@@ -1149,7 +1162,15 @@ class HostedRoomRuntime:
                 self._record_task_error(attempt, f"observation failed after submit: {exc}")
                 if observation_failed_at is None:
                     observation_failed_at = self.clock()
+                    # The first failure of a run is logged (bounded fields only, never the free-form
+                    # message): an attempt that later goes indeterminate must leave its cause on disk.
+                    logger.warning(
+                        "hosted room task %s observation failed after submit: %s",
+                        attempt.identity.task_id, _bounded_reason(exc))
                 if self.clock() - observation_failed_at >= self.lease_ttl_seconds:
+                    logger.warning(
+                        "hosted room task %s indeterminate after %.0fs of failed observation: %s",
+                        attempt.identity.task_id, self.clock() - observation_failed_at, _bounded_reason(exc))
                     state.mark_attempt_indeterminate(self.store, attempt, lease, placement=self.placement, clock=self.clock)
                     return None
             else:
@@ -1273,6 +1294,8 @@ class HostedRoomRuntime:
                 # same generation first (_retry_deferred), so deferring never mints a new key.
                 self._record_error(
                     f"task {task['identity'].task_id} recovery probe failed: {exc}")
+                logger.warning("hosted room task %s recovery probe failed: %s",
+                               task["identity"].task_id, _bounded_reason(exc))
                 is_local = False
             deadline = self.indeterminate_defer_seconds + float(
                 task.get("indeterminate_at") or task.get("updated_at") or task.get("created_at")
@@ -1304,6 +1327,8 @@ class HostedRoomRuntime:
                 except Exception as exc:
                     self._record_error(
                         f"task {task['identity'].task_id} recovery probe failed: {exc}")
+                    logger.warning("hosted room task %s recovery probe failed: %s",
+                                   task["identity"].task_id, _bounded_reason(exc))
                 inspected.add(attempt_key)
                 # A probe that timed out can outlast the lease every outcome below commits under.
                 lease = self._ensure_lease(binding)
@@ -1399,6 +1424,17 @@ class HostedRoomRuntime:
     def _record_error(self, message: str) -> None:
         with self._status_lock:
             self._last_error = message
+
+
+def _bounded_reason(exc: BaseException) -> str:
+    """An exception's class and bounded refusal fields, never its free-form message (which can
+    carry prompt text or credentials)."""
+    fields = [type(exc).__name__]
+    for name in ("reason", "code", "method", "field"):
+        value = getattr(exc, name, None)
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and len(str(value)) <= 80:
+            fields.append(f"{name}={value}")
+    return " ".join(fields)
 
 
 def room_session_title(room_id: str) -> str:
