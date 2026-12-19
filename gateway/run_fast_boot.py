@@ -738,10 +738,18 @@ async def send_home_channel_notices_parallel(
         if _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id) in skipped
     }
     chat_groups: dict[tuple, list[tuple[Platform, Any, Any, tuple[str, str, Optional[str]]]]] = {}
-    for profile, platform, _cfg, home, transport in targets:
+    for profile, platform, platform_cfg, home, transport in targets:
+        if not platform_cfg.gateway_restart_notification:
+            logger.info(
+                "Home-channel startup notification suppressed: %s has gateway_restart_notification=false",
+                platform.value,
+            )
+            continue
         target = _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id)
+        if target in skipped or target in delivered:
+            continue
         chat_key = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
-        if target in skipped or chat_key in notified_chats:
+        if chat_key in notified_chats:
             delivered.add(target)
             continue
         chat_groups.setdefault(chat_key, []).append((platform, home, transport, target))

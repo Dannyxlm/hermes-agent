@@ -82,11 +82,15 @@ def _load_entries_locked(home: Path, home_key: str) -> dict[str, dict[str, Any]]
     if mtime_ns >= 0:
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
-            raw_entries = (
-                raw.get("entries")
-                if isinstance(raw, dict) and raw.get("version") == _CACHE_VERSION
-                else None
-            )
+            if isinstance(raw, dict) and raw.get("version") != _CACHE_VERSION:
+                try:
+                    path.unlink(missing_ok=True)
+                    mtime_ns = -1
+                except OSError:
+                    logger.debug("Could not unlink legacy MCP protocol hint cache at %s", path, exc_info=True)
+                raw_entries = None
+            else:
+                raw_entries = raw.get("entries") if isinstance(raw, dict) else None
             if isinstance(raw_entries, dict):
                 for key, item in raw_entries.items():
                     if (

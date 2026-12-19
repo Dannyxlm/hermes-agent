@@ -993,16 +993,18 @@ class MCPServerTask:
         self._shutdown_event.set()
         self._reconnect_event.set()
         grace = max(0.2, float(timeout))
+        timed_out_pids: set[int] = set()
         if self._task and not self._task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self._task), timeout=grace)
             except TimeoutError:
                 logger.warning("MCP server '%s' shutdown timed out after %.1fs, cancelling task", self.name, grace)
+                timed_out_pids = set(self._stdio_child_pids)
                 self._task.cancel()
                 cancel_grace = min(0.5, max(0.2, grace * 0.35))
                 with suppress(asyncio.CancelledError, TimeoutError):
                     await asyncio.wait_for(self._task, timeout=cancel_grace)
-        remaining_pids = set(self._stdio_child_pids)
+        remaining_pids = timed_out_pids | set(self._stdio_child_pids)
         if remaining_pids:
             await asyncio.to_thread(
                 _lifecycle._terminate_mcp_pids,
@@ -1010,7 +1012,7 @@ class MCPServerTask:
                 self.name,
                 grace_s=min(0.3, max(0.15, grace * 0.25)),
             )
-            self._stdio_child_pids.difference_update(remaining_pids)
+            self._stdio_child_pids.clear()
             if self._task and not self._task.done():
                 with suppress(asyncio.CancelledError, TimeoutError):
                     await asyncio.wait_for(self._task, timeout=0.3)

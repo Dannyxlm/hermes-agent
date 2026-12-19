@@ -509,3 +509,57 @@ def test_load_catalog_cached_merges_like_live_without_network(tmp_path, monkeypa
     os.utime(cache, (expired, expired))
     assert pc.load_catalog_cached() is None
     assert pc.live_cache_signature() is None
+
+
+def test_load_catalog_for_category_lossless_yaml_edge_cases(tmp_path, caplog):
+    """Category pre-filter must never miss quoted keys, mixed case, block scalars, tags, JSON, or escapes."""
+    import hermes_cli.plugin_catalog as catalog
+
+    sha = "b" * 40
+    cases = {
+        "quoted_key.yaml": f'"category": "platform"\nname: quoted_key\nrepo: https://github.com/e/1\nsha: {sha}\n',
+        "mixed_case.yaml": f"name: mixed_case\nrepo: https://github.com/e/2\nsha: {sha}\ncategory: Platform\n",
+        "block_scalar.yaml": f"name: block_scalar\nrepo: https://github.com/e/3\nsha: {sha}\ncategory: |-\n  platform\n",
+        "yaml_tag.yaml": f"name: yaml_tag\nrepo: https://github.com/e/4\nsha: {sha}\ncategory: !!str platform\n",
+        "json_style.yaml": f'{{"name": "json_style", "repo": "https://github.com/e/5", "sha": "{sha}", "category": "platform"}}\n',
+        "unicode_esc.yaml": f'name: unicode_esc\nrepo: https://github.com/e/6\nsha: {sha}\ncategory: "\\u0070latform"\n',
+        "other_platforms_field.yaml": (
+            f"name: other_platforms_field\nrepo: https://github.com/e/7\nsha: {sha}\n"
+            f"category: tools\nplatforms:\n  - linux\n  - macos\n"
+        ),
+    }
+    for fname, body in cases.items():
+        (tmp_path / fname).write_text(body, encoding="utf-8")
+
+    with catalog._CATALOG_CACHE_LOCK:
+        catalog._CATALOG_CACHE.clear()
+        catalog._CATEGORY_CATALOG_CACHE.clear()
+
+    with caplog.at_level("WARNING", logger="hermes_cli.plugin_catalog"):
+        filtered = catalog.load_catalog_for_category("platform", tmp_path)
+    # Mixed-case Platform was parsed (not skipped by pre-filter) and rejected identically by entry_from_mapping.
+    assert any("mixed_case.yaml" in r.getMessage() for r in caplog.records)
+    full = [e for e in catalog.load_catalog(tmp_path) if e.category == "platform"]
+    assert [e.name for e in filtered] == [e.name for e in full]
+    assert {e.name for e in filtered} == {
+        "quoted_key", "block_scalar", "yaml_tag", "json_style", "unicode_esc",
+    }
+
+
+def test_load_catalog_live_for_category_platform_parity_with_full_catalog(monkeypatch):
+    """Real in-tree catalog parity: load_catalog_live_for_category('platform') == filtered load_catalog_live()."""
+    import hermes_cli.plugin_catalog as catalog
+
+    monkeypatch.setattr(catalog, "fetch_live_catalog", lambda **_kw: None)
+    with catalog._CATALOG_CACHE_LOCK:
+        catalog._CATALOG_CACHE.clear()
+        catalog._CATEGORY_CATALOG_CACHE.clear()
+    with catalog._LIVE_CATALOG_CACHE_LOCK:
+        catalog._LIVE_CATALOG_CACHE.clear()
+        catalog._CATEGORY_LIVE_CACHE.clear()
+
+    # Load category-filtered FIRST so it exercises the real byte pre-filter before full cache is populated.
+    fast_platforms = catalog.load_catalog_live_for_category("platform")
+    full_platforms = [e for e in catalog.load_catalog_live() if e.category == "platform"]
+    assert len(fast_platforms) > 0
+    assert fast_platforms == full_platforms

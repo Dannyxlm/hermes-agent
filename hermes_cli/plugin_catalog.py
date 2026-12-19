@@ -439,9 +439,18 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
     return [_clone_entry(e) for e in _load_catalog_tuple(catalog_dir)]
 
 
-def _category_byte_pattern(category: str) -> re.Pattern[bytes]:
-    return re.compile(
-        rb"category\s*:\s*[\"\']?" + re.escape(category.encode("ascii")) + rb"[\"\']?(?:\s|$|#|[,}])"
+def _category_word_pattern(category: str) -> re.Pattern[bytes]:
+    return re.compile(rb"\b" + re.escape(category.strip().lower().encode("utf-8")) + rb"\b")
+
+
+def _may_contain_category(raw_lower: bytes, word_re: re.Pattern[bytes]) -> bool:
+    """Lossless pre-filter: skip only when *category* cannot appear as a YAML scalar value."""
+    return (
+        word_re.search(raw_lower) is not None
+        or b"\\u" in raw_lower
+        or b"\\x" in raw_lower
+        or b"\\\n" in raw_lower
+        or b"\\\r\n" in raw_lower
     )
 
 
@@ -474,12 +483,12 @@ def _load_catalog_category_tuple(
             if cached is not None and cached[0] == dir_sig:
                 return cached[1]
         paths = [root / name for name, _sig in dir_sig]
-    pattern = _category_byte_pattern(category) if can_cache and category != "desktop" else None
+    word_re = _category_word_pattern(category) if can_cache and category != "desktop" else None
     entries = []
     for path in paths:
-        if pattern is not None:
+        if word_re is not None:
             try:
-                if not pattern.search(path.read_bytes()):
+                if not _may_contain_category(path.read_bytes().lower(), word_re):
                     continue
             except OSError:
                 continue

@@ -425,14 +425,10 @@ def warm_gateway_dashboard(runner) -> None:
 
 
 def cancel_gateway_dashboard_warmup(runner) -> None:
-    """Cancel an unstarted or in-flight post-READY dashboard warm-up before shutdown runs."""
+    """Cancel a pending post-READY dashboard warm-up task before shutdown runs."""
     task = getattr(runner, "_gateway_dashboard_warmup", None)
     if task is not None and not task.done():
         task.cancel()
-    handle = getattr(runner, "session_api", None)
-    mount = getattr(handle, "app", None)
-    if isinstance(mount, GatewayDashboardMount):
-        mount._closed = True
 
 
 _SESSION_SOCKET_MODULE = "tui_gateway.ws"

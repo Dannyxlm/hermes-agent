@@ -272,6 +272,7 @@ def test_protocol_hint_cache_hashes_endpoints_and_never_persists_secrets(tmp_pat
     )
     protocol_hints.clear_memory_cache()
     assert protocol_hints.get_protocol_hint("remote", url_cfg, home=tmp_path) is None
+    assert not cache_file.exists(), "legacy v1 plaintext hint cache must be unlinked on version mismatch"
 
 
 def test_protocol_hint_rejects_future_clock_skew(tmp_path):
@@ -323,7 +324,11 @@ async def test_mcp_server_task_shutdown_reaps_child_pids_even_when_cancelled_tas
     never = asyncio.Event()
 
     async def exits_on_cancel_without_clearing_pids():
-        await never.wait()
+        try:
+            await never.wait()
+        finally:
+            # Mirror MCPServerTask._run finally clearing _stdio_child_pids on cancel.
+            task._stdio_child_pids = set()
 
     task._task = asyncio.create_task(exits_on_cancel_without_clearing_pids())
     await asyncio.wait_for(task.shutdown(timeout=0.2), timeout=2.0)

@@ -1143,9 +1143,11 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                 warm_gateway_dashboard(runner)
             await wait_gateway_runtime(runner)
         finally:
-            from gateway.run_api import cancel_gateway_dashboard_warmup
-            cancel_gateway_dashboard_warmup(runner)
             try:
+                from contextlib import suppress
+                with suppress(Exception):
+                    from gateway.run_api import cancel_gateway_dashboard_warmup
+                    cancel_gateway_dashboard_warmup(runner)
                 await runner.stop()
             finally:
                 verdict = await _start_gateway_shutdown_tail(

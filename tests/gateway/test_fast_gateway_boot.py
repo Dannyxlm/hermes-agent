@@ -662,3 +662,37 @@ async def test_schedule_post_ready_planned_restart_notice_enforces_bounded_timeo
     assert task is not None
     await asyncio.wait_for(task, timeout=2.0)
     assert task.done() and not task.cancelled() and task.exception() is None
+
+
+@pytest.mark.asyncio
+async def test_send_home_channel_notices_parallel_respects_restart_notification_opt_out(tmp_path, monkeypatch):
+    from gateway.run_fast_boot import send_home_channel_notices_parallel
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    tg_adapter = SimpleNamespace(send_path_degraded=False, send=AsyncMock(return_value=SendResult(success=True, message_id="m1")))
+    sl_adapter = SimpleNamespace(send_path_degraded=False, send=AsyncMock(return_value=SendResult(success=True, message_id="m2")))
+
+    runner: Any = object.__new__(gateway_run.GatewayRunner)
+    runner.config = GatewayConfig(
+        platforms={
+            Platform.TELEGRAM: PlatformConfig(
+                enabled=True,
+                gateway_restart_notification=False,
+                home_channel=HomeChannel(platform=Platform.TELEGRAM, chat_id="100", name="TG"),
+            ),
+            Platform.SLACK: PlatformConfig(
+                enabled=True,
+                gateway_restart_notification=True,
+                home_channel=HomeChannel(platform=Platform.SLACK, chat_id="C200", name="SL"),
+            ),
+        },
+        sessions_dir=tmp_path / "sessions",
+    )
+    runner.adapters = {Platform.TELEGRAM: tg_adapter, Platform.SLACK: sl_adapter}
+    runner._profile_configs = {}
+    runner._profile_adapters = {}
+
+    delivered = await send_home_channel_notices_parallel(runner)
+    tg_adapter.send.assert_not_awaited()
+    sl_adapter.send.assert_awaited_once()
+    assert delivered == {("slack", "C200", None)}
