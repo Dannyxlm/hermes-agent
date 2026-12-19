@@ -202,14 +202,28 @@ async def initialize_gateway_runtime(runner):
     runner.session_runtime_descriptor = descriptor
     registry = SessionAuthorities(homes[0][1], multiplexed=getattr(runner.config, 'multiplex_profiles', False))
     runner.session_authorities = registry
-    await _prewarm_profile_stores(runner, homes[1:])
-    for index, (name, home) in enumerate(homes):
-        try:
-            await _build_profile_authority(runner, name, home, register=index == 0)
-        except Exception as exc:
-            if index == 0:
-                raise  # the launch profile's store is the process's own; nothing to park it behind
-            _park_reserved_profile(runner, name, home, exc)
+    from hermes_constants import hermes_home_key
+    build_results = await asyncio.gather(
+        *(_build_profile_authority(runner, name, home, register=index == 0) for index, (name, home) in enumerate(homes)),
+        return_exceptions=True,
+    )
+    launch_result = build_results[0]
+    if isinstance(launch_result, BaseException):
+        for res in build_results[1:]:
+            if not isinstance(res, BaseException) and res is not None:
+                ref = getattr(res, "store_reference", None)
+                if ref is not None:
+                    with suppress(Exception):
+                        ref.close()
+        raise launch_result  # the launch profile's store is the process's own; nothing to park it behind
+    for (name, home), result in zip(homes[1:], build_results[1:]):
+        if isinstance(result, BaseException):
+            if isinstance(result, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise result
+            _park_reserved_profile(runner, name, home, result)
+    ordered_keys = [hermes_home_key(home) for _name, home in homes if hermes_home_key(home) in registry._by_key]
+    if ordered_keys:
+        registry._by_key = {k: registry._by_key[k] for k in ordered_keys}
     descriptor['authority_epoch'] = registry.launch.epoch
     descriptor['served_profiles'] = registry.served_profiles()
     # Publish this boot's verdict (an empty map clears a previous run's parked set).

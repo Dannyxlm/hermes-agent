@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
@@ -24,6 +24,7 @@ from tools.mcp import errors as _errors
 from tools.mcp import events as _events
 from tools.mcp import handlers as _registration
 from tools.mcp import models as _models
+from tools.mcp import protocol_hints as _protocol_hints
 from tools.mcp import runtime as _lifecycle
 from tools.mcp import transport as _mcp_config
 from tools.mcp import transport as _transport
@@ -987,24 +988,35 @@ class MCPServerTask:
         if self._error:
             raise self._error
 
-    async def shutdown(self):
+    async def shutdown(self, *, timeout: float = 1.5):
         self._advance_generation()
         self._shutdown_event.set()
         self._reconnect_event.set()
+        grace = max(0.2, float(timeout))
         if self._task and not self._task.done():
             try:
-                await asyncio.wait_for(self._task, timeout=10)
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=grace)
             except TimeoutError:
-                logger.warning("MCP server '%s' shutdown timed out, cancelling task", self.name)
+                logger.warning("MCP server '%s' shutdown timed out after %.1fs, cancelling task", self.name, grace)
                 self._task.cancel()
-                try:
-                    await self._task
-                except asyncio.CancelledError:
-                    pass
+                cancel_grace = min(0.5, max(0.2, grace * 0.35))
+                with suppress(asyncio.CancelledError, TimeoutError):
+                    await asyncio.wait_for(self._task, timeout=cancel_grace)
+                if not self._task.done() and self._stdio_child_pids:
+                    await asyncio.to_thread(
+                        _lifecycle._terminate_mcp_pids,
+                        set(self._stdio_child_pids),
+                        self.name,
+                        grace_s=min(0.3, cancel_grace),
+                    )
+                    with suppress(asyncio.CancelledError, TimeoutError):
+                        await asyncio.wait_for(self._task, timeout=0.3)
         if self._pending_refresh_tasks:
-            for task in list(self._pending_refresh_tasks):
+            pending = list(self._pending_refresh_tasks)
+            for task in pending:
                 task.cancel()
-            await asyncio.gather(*self._pending_refresh_tasks, return_exceptions=True)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=0.5)
             self._pending_refresh_tasks.clear()
         self._parked_tool_names.clear()
         self._adopter_tool_names.clear()
@@ -1041,19 +1053,7 @@ class MCPServerTask:
         def call(method: str):
             return asyncio.wait_for(getattr(session, method)(), timeout=connect_timeout)
 
-        mode = str((self._config or {}).get("protocol", "auto")).lower().strip()
-        if mode in ("legacy", "handshake"):
-            return await call("initialize")
-        if mode not in ("auto", "stateless", "modern", "2026-07-28"):
-            logger.warning("MCP server '%s': unknown protocol=%r — treating as 'auto'", self.name, mode)
-        if not hasattr(session, "discover"):
-            return await call("initialize")
-        try:
-            return await call("discover")
-        except Exception as exc:
-            if isinstance(exc, asyncio.TimeoutError) or self._credentials_rejection_recorded():
-                raise
-            logger.info("MCP server '%s': server/discover rejected (%s) under protocol=%s — falling back to legacy initialize", self.name, exc, mode)
+        async def call_initialize():
             try:
                 return await call("initialize")
             except Exception as fallback_exc:
@@ -1061,6 +1061,44 @@ class MCPServerTask:
                     raise
                 logger.info("MCP server '%s': completing handshake at %s", self.name, LATEST_HANDSHAKE_VERSION)
                 return await asyncio.wait_for(self._complete_handshake_at_offered_version(session), timeout=connect_timeout)
+
+        mode = str((self._config or {}).get("protocol", "auto")).lower().strip()
+        if mode in ("legacy", "handshake"):
+            return await call("initialize")
+        if mode not in ("auto", "stateless", "modern", "2026-07-28"):
+            logger.warning("MCP server '%s': unknown protocol=%r — treating as 'auto'", self.name, mode)
+        if not hasattr(session, "discover"):
+            return await call("initialize")
+        use_hint = mode == "auto"
+        cached_hint = (
+            await asyncio.to_thread(_protocol_hints.get_protocol_hint, self.name, self._config)
+            if use_hint else None
+        )
+        if cached_hint == "legacy":
+            try:
+                return await call_initialize()
+            except Exception as init_exc:
+                if isinstance(init_exc, asyncio.TimeoutError) or self._credentials_rejection_recorded():
+                    raise
+                logger.info(
+                    "MCP server '%s': cached legacy initialize failed (%s) — falling back to server/discover",
+                    self.name, init_exc,
+                )
+                await asyncio.to_thread(_protocol_hints.clear_protocol_hint, self.name, self._config)
+                return await call("discover")
+        try:
+            result = await call("discover")
+        except Exception as exc:
+            if isinstance(exc, asyncio.TimeoutError) or self._credentials_rejection_recorded():
+                raise
+            logger.info("MCP server '%s': server/discover rejected (%s) under protocol=%s — falling back to legacy initialize", self.name, exc, mode)
+            result = await call_initialize()
+            if use_hint:
+                await asyncio.to_thread(_protocol_hints.record_protocol_hint, self.name, self._config, "legacy")
+            return result
+        if use_hint and cached_hint is not None:
+            await asyncio.to_thread(_protocol_hints.clear_protocol_hint, self.name, self._config)
+        return result
 
     async def _complete_handshake_at_offered_version(self, session):
         from mcp import types  # health: allow PLC0415 -- keep mcp SDK lazy on startup

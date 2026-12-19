@@ -1722,31 +1722,12 @@ def load_gateway_config_for_runner() -> "GatewayConfig":
 
 
 async def _discover_gateway_mcp_tools(config: object) -> None:
-    """Run startup MCP discovery with interactive OAuth suppressed (unattended gateways cannot
-    complete browser OAuth). Single-profile gateways keep the unscoped call; under multiplex, run
-    once per served profile in its ``_profile_runtime_scope`` (#95518), renewing a startup-watchdog
-    progress lease and logging start/end per profile (#160479)."""
-    from hermes_startup_watchdog import report_startup_progress
-    from tools.mcp.auth import suppress_interactive_oauth
-    from tools.mcp.manager import discover_mcp_tools
-    from tools.mcp.runtime import discovery_pass_lease_seconds
-    loop = asyncio.get_running_loop()
-    with suppress_interactive_oauth():
-        if not getattr(config, "multiplex_profiles", False):
-            await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            return
-        lease_s = discovery_pass_lease_seconds()
-        for profile_name, profile_home in _multiplex_profile_homes(config):
-            report_startup_progress(lease_s, phase=f"mcp_discovery:{profile_name}")
-            started = time.monotonic()
-            logger.info("MCP tool discovery starting for profile '%s'", profile_name)
-            try:
-                with _profile_runtime_scope(Path(profile_home)):
-                    await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
-            except Exception:
-                logger.warning("MCP tool discovery failed for profile '%s' after %.2fs", profile_name, time.monotonic() - started, exc_info=True)
-            else:
-                logger.info("MCP tool discovery finished for profile '%s' in %.2fs", profile_name, time.monotonic() - started)
+    """Run startup MCP discovery concurrently across served profiles with interactive OAuth suppressed."""
+    from gateway.run_fast_boot import discover_gateway_mcp_tools_parallel
+    await discover_gateway_mcp_tools_parallel(config)
+
+
+_DEFAULT_DISCOVER_GATEWAY_MCP_TOOLS = _discover_gateway_mcp_tools
 
 
 def _platform_has_bot_credential(platform: "Platform", platform_config: "PlatformConfig") -> bool:
@@ -4287,58 +4268,9 @@ async def _await_thread_exit(
 
 
 async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0, config: Any = None) -> bool:
-    """Close MCP servers off-loop with a bounded wait; True when done within ``timeout``.
-    ``shutdown_mcp_servers()`` can block ~15s; on the loop thread short-grace supervisors (s6 3s)
-    SIGKILL us before ``mark_exited()`` runs, so every later boot reports a phantom unclean death.
-    On timeout shutdown proceeds and the daemon thread is left to finish or die.
-
-    Teardown is per served profile, under that profile's runtime scope — the mirror of startup
-    discovery (``_discover_mcp_tools_for_profiles``) and of the periodic reconcile chore. A
-    server's close path reads its own config/credentials at call time, so an unscoped shutdown on
-    a bare thread resolved every served profile's teardown against the LAUNCH home. The trailing
-    wildcard call (under the launch profile's own scope) stops the shared loop and reaps anything
-    the per-profile passes did not own.
-
-    ``timeout`` is a TOTAL budget: each pass gets ``timeout / (N + 1)``, because the default 15s
-    per-pass wait inside ``shutdown_mcp_servers`` let N profiles consume the whole caller budget and
-    the trailing wildcard pass — the only one that stops the shared loop — never ran.
-
-    The worker runs in a FRESH context, not ``copy_context()``: the caller may sit inside a served
-    profile's scope, and the trailing wildcard pass must run under the launch profile's own scope
-    (``launch_profile_scope_if_multiplexed`` binds the launch home) — inheriting the caller's made it
-    resolve the live home to that profile.
-
-    See #82874.
-    """
-    from tui_gateway.launch_profile_policy import launch_profile_scope_if_multiplexed
-
-    profile_homes = (
-        _multiplex_profile_homes(config) if getattr(config, "multiplex_profiles", False) else [])
-    pass_timeout = max(1.0, timeout / (len(profile_homes) + 1))
-
-    def _do() -> None:
-        from tools.mcp.runtime import shutdown_mcp_servers
-        from tools.mcp.models import current_registry_scope
-        for profile_name, profile_home in profile_homes:
-            try:
-                with _profile_runtime_scope(Path(profile_home), hydrate_secrets=False):
-                    shutdown_mcp_servers(scope=current_registry_scope(), timeout=pass_timeout)
-            except Exception:
-                logger.debug("MCP shutdown raised for profile '%s'", profile_name, exc_info=True)
-        try:
-            with launch_profile_scope_if_multiplexed():
-                shutdown_mcp_servers(timeout=pass_timeout)
-        except Exception:
-            logger.debug("MCP shutdown raised", exc_info=True)
-
-    thread = threading.Thread(target=Context().run, args=(_do,), name="mcp-shutdown", daemon=True)
-    thread.start()
-    done = await _await_thread_exit(thread, timeout=timeout)
-    if not done:
-        logger.warning(
-            "MCP shutdown did not finish within %.1fs; continuing gateway "
-            "teardown (background thread will be reaped at process exit)", timeout)
-    return done
+    """Close MCP servers concurrently off-loop within ``timeout`` (per served profile + wildcard)."""
+    from gateway.run_fast_boot import shutdown_mcp_servers_parallel
+    return await shutdown_mcp_servers_parallel(timeout=timeout, config=config)
 
 
 def _shutdown_gateway_health_export(runner: Any) -> None:

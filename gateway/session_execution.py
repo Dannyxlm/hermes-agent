@@ -39,6 +39,8 @@ def connect_new_mcp_servers_before_build(enabled_toolsets, user_config) -> None:
     without them: a one-shot ``hermes chat -q`` never saw the tools. Bounded by
     ``mcp_single_query_discovery_timeout``; runs on the turn's executor thread, never the loop."""
     try:
+        from gateway.run_fast_boot import wait_for_profile_mcp_discovery_sync
+        wait_for_profile_mcp_discovery_sync()
         from tools.mcp.manager import connect_new_mcp_servers_for_toolsets
         connect_new_mcp_servers_for_toolsets(enabled_toolsets, user_config or {})
     except Exception:  # health: allow BLE001 -- a failed pre-connect must never fail the turn

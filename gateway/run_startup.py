@@ -101,6 +101,8 @@ class GatewayStartupMixin:
     _startup_ownership_conflict: bool = False
     # A secondary-profile platform is queued to retry once the gateway runs: exiting 78 would strand it.
     _startup_secondary_retry_queued: bool = False
+    _defer_planned_restart_notice: bool = False
+    _post_ready_planned_restart_notice: bool = False
 
     def _serving_state(self) -> str:
         return "degraded" if self._startup_parked_platforms else "running"
@@ -323,10 +325,16 @@ class GatewayStartupMixin:
         """
         from gateway.run import _startup_restore_drain_timeout_secs
         claimed = await self._claim_pending_obligations()
+        defer_planned = bool(
+            planned_restart_notification_pending and getattr(self, "_defer_planned_restart_notice", False)
+        )
+        if defer_planned:
+            self._note_restart_notice_boot()
+            self._post_ready_planned_restart_notice = True
 
         async def _boot_sends() -> None:
             await self._send_restart_notification()
-            if planned_restart_notification_pending:
+            if planned_restart_notification_pending and not defer_planned:
                 await self._replay_pending_planned_restart_notification()
             await self._redeliver_claimed_obligations(claimed)
 
@@ -1530,12 +1538,9 @@ class GatewayStartupMixin:
         await self.hooks.emit("gateway:startup", {"platforms": [p.value for p in self.adapters]})
         if connected_count > 0:
             logger.info("Gateway running with %s platform(s)", connected_count)
-        # Initial channel directory for send_message name resolution
-        with _log_suppressed(logging.WARNING, "Channel directory build failed: %s"):
-            from gateway.channel_directory import build_channel_directory
-            directory = await build_channel_directory(self.adapters)
-            ch_count = sum(len(chs) for chs in directory.get("platforms", {}).values())
-            logger.info("Channel directory built: %d target(s)", ch_count)
+        # Build initial channel directory off the readiness path (housekeeping also refreshes every 5m).
+        from gateway.run_fast_boot import schedule_channel_directory_build
+        schedule_channel_directory_build(self)
         # Restarting after a /update still in progress: keep watching so we notify when it finishes.
         notified = await self._send_update_notification()
         if not notified and any(
@@ -1549,8 +1554,9 @@ class GatewayStartupMixin:
         from gateway.run import _planned_restart_notification_pending, _restart_notification_pending
         from gateway.shutdown_flush import recover_gateway_pending
         await self._start_post_connect_services(connected_count)
-        # Let fresh adapters settle before lifecycle sends (helps Discord thread deliveries).
-        if connected_count > 0:
+        # Let fresh Discord adapters settle before lifecycle sends (helps Discord thread deliveries).
+        from gateway.run_fast_boot import has_discord_adapter
+        if connected_count > 0 and has_discord_adapter(self):
             await asyncio.sleep(1.0)
         # Before _send_restart_notification() unlinks the marker: did we boot from a chat /restart?
         # One-shot signal for _is_stale_restart_redelivery.
@@ -1714,13 +1720,17 @@ class GatewayStartupMixin:
             return True
         if await self._abort_startup_if_shutdown_requested():
             return True
+        from gateway.run_fast_boot import cancel_secondary_prewarm, start_secondary_prewarm_task
+        start_secondary_prewarm_task(self)
         _raw = await self._start_connect_pending(_pending_connects)
         if _raw is None:
+            await cancel_secondary_prewarm(self)
             return True
         connected_count = await self._start_aggregate_connect_results(
             _raw, startup_retryable_errors, startup_nonretryable_errors
         )
         if await self._abort_startup_if_shutdown_requested():
+            await cancel_secondary_prewarm(self)
             return True
         _aborted, connected_count = await self._start_secondary_profiles(
             connected_count, _multiplex_skipped_platforms

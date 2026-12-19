@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import errno
+import inspect
 import logging
 import os
 import signal as _signal
@@ -365,8 +366,7 @@ def _ensure_mcp_loop():
         _store.thread.start()
 
 
-def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
-    
+def _stop_mcp_loop(*, only_if_idle: bool = False, timeout: Optional[float] = None) -> bool:
     with _store.lock:
         if only_if_idle and (_store.servers or _store.connecting):
             logger.debug("Leaving MCP event loop running; active servers are registered or connecting")
@@ -375,35 +375,43 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
         _store.loop = _store.thread = None
     if loop is None:
         return True
+    deadline = None if timeout is None else time.monotonic() + max(0.3, float(timeout))
+    drain_timeout = (
+        _models._MCP_LOOP_DRAIN_TIMEOUT
+        if timeout is None
+        else min(_models._MCP_LOOP_DRAIN_TIMEOUT, max(0.2, float(timeout) * 0.45))
+    )
     future = None
     if loop.is_running():
-        from agent.async_utils import safe_schedule_threadsafe
+        from agent.async_utils import safe_schedule_threadsafe  # health: allow PLC0415 -- avoid runtime<->agent startup import
 
         future = safe_schedule_threadsafe(
-            _drain_and_stop_mcp_loop(),
+            _drain_and_stop_mcp_loop(timeout=drain_timeout),
             loop,
             logger=logger,
             log_message="MCP loop drain: failed to schedule",
             log_level=logging.WARNING,
         )
         if future is not None:
+            wait_s = drain_timeout + (1.0 if timeout is None else 0.25)
             try:
-                future.result(timeout=_models._MCP_LOOP_DRAIN_TIMEOUT + 1)
+                future.result(timeout=wait_s)
             except TimeoutError:
-                logger.warning("Timed out waiting for MCP loop drain after %.1fs", _models._MCP_LOOP_DRAIN_TIMEOUT + 1)
+                logger.warning("Timed out waiting for MCP loop drain after %.1fs", wait_s)
             except BaseException as exc:
                 logger.warning("Error draining MCP loop tasks: %s", exc)
     elif not loop.is_closed():
         try:
-            loop.run_until_complete(_drain_mcp_loop_tasks(timeout=_models._MCP_LOOP_DRAIN_TIMEOUT))
+            loop.run_until_complete(_drain_mcp_loop_tasks(timeout=drain_timeout))
         except BaseException as exc:
             logger.warning("Error draining stopped MCP loop tasks: %s", exc)
     if future is None and loop.is_running():
         loop.call_soon_threadsafe(loop.stop)
     if thread is not None:
-        thread.join(timeout=5)
+        join_timeout = 5.0 if deadline is None else min(1.5, max(0.25, deadline - time.monotonic()))
+        thread.join(timeout=join_timeout)
         if thread.is_alive():
-            logger.warning("MCP event loop thread did not stop within 5.0s")
+            logger.warning("MCP event loop thread did not stop within %.1fs", join_timeout)
     try:
         loop.close()
     except Exception as exc:
@@ -413,7 +421,8 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
     with _store.lock:
         no_replacement_loop = _store.loop is None
     _get_oauth_manager().close(loop=loop, clear_entries=no_replacement_loop)
-    _kill_orphaned_mcp_children(include_active=True)
+    reap_grace = 0.5 if deadline is None else min(0.5, max(0.15, deadline - time.monotonic()))
+    _kill_orphaned_mcp_children(include_active=True, grace_s=reap_grace)
     return True
 
 
@@ -439,10 +448,10 @@ async def _drain_mcp_loop_tasks(*, timeout: Optional[float] = None) -> None:
         logger.warning("%d MCP loop task(s) still pending after %.1fs drain", len(still_pending), timeout)
 
 
-async def _drain_and_stop_mcp_loop() -> None:
+async def _drain_and_stop_mcp_loop(*, timeout: Optional[float] = None) -> None:
     loop = asyncio.get_running_loop()
     try:
-        await _drain_mcp_loop_tasks(timeout=_models._MCP_LOOP_DRAIN_TIMEOUT)
+        await _drain_mcp_loop_tasks(timeout=timeout if timeout is not None else _models._MCP_LOOP_DRAIN_TIMEOUT)
     finally:
         loop.call_soon(loop.stop)
 
@@ -575,11 +584,27 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
             _store.tool_scopes.pop(key, None)
             _store.adopted_identities.pop(key, None)
 
+    deadline = time.monotonic() + max(0.3, float(timeout))
+    server_timeout = min(1.5, max(0.25, float(timeout) * 0.55))
+
+    def _call_server_shutdown(server: Any):
+        fn = server.shutdown
+        try:
+            params = inspect.signature(fn).parameters
+            if "timeout" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                return fn(timeout=server_timeout)
+        except (TypeError, ValueError):
+            pass
+        return fn()
+
     if servers_snapshot:
         async def _shutdown():
-            results = await asyncio.gather(*(server.shutdown() for server in servers_snapshot), return_exceptions=True)
+            results = await asyncio.gather(
+                *(_call_server_shutdown(server) for server in servers_snapshot),
+                return_exceptions=True,
+            )
             for server, result in zip(servers_snapshot, results):
-                if isinstance(result, Exception):
+                if isinstance(result, BaseException):
                     logger.debug("Error closing MCP server '%s': %s", server.name, result)
             with _store.lock:
                 for key in selected:
@@ -591,22 +616,29 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
         with _store.lock:
             loop = _store.loop
         if loop is not None and loop.is_running():
-            from agent.async_utils import safe_schedule_threadsafe
+            from agent.async_utils import safe_schedule_threadsafe  # health: allow PLC0415 -- avoid runtime<->agent startup import
 
             future = safe_schedule_threadsafe(_shutdown(), loop, logger=logger, log_message="MCP shutdown: failed to schedule")
             if future is not None:
+                shutdown_wait = max(0.25, min(float(timeout), max(server_timeout + 0.75, float(timeout) * 0.7)))
                 try:
-                    future.result(timeout=timeout)
+                    future.result(timeout=shutdown_wait)
                 except BaseException as exc:
                     logger.debug("Error during MCP shutdown: %s", exc)
+                    with _store.lock:
+                        for key in selected:
+                            _store.servers.pop(key, None)
+                            _store.scope_keys.pop(key, None)
+                        clear_selected_status()
 
     with _store.lock:
         if not servers_snapshot:
             clear_selected_status()
         _clear_connect_cooldowns(None if wildcard else selected_status)
-    _stop_mcp_loop(only_if_idle=not wildcard)
+    remaining = max(0.3, deadline - time.monotonic())
+    _stop_mcp_loop(only_if_idle=not wildcard, timeout=remaining if timeout < 15.0 else None)
     if names is None:
-        from tools.mcp.transport import _close_mcp_stderr_logs
+        from tools.mcp.transport import _close_mcp_stderr_logs  # health: allow PLC0415 -- avoid runtime<->transport cycle
 
         _close_mcp_stderr_logs(scope=scope)
 
@@ -699,7 +731,46 @@ def _group_alive(pgid: Optional[int], my_pgid: Optional[int]) -> bool:
         return False
 
 
-def _kill_orphaned_mcp_children(include_active: bool = False, server_name: Optional[str] = None) -> None:
+def _wait_mcp_pids_exit(
+    pids: dict[int, str], pgids: dict[int, int], my_pgid: Optional[int], grace_s: float,
+) -> list[tuple[int, str]]:
+    from gateway.status import _pid_exists  # health: allow PLC0415 -- avoid runtime<->gateway cycle
+
+    deadline = time.monotonic() + max(0.0, float(grace_s))
+    while True:
+        alive = [
+            (pid, owner)
+            for pid, owner in pids.items()
+            if _pid_exists(pid) or _group_alive(pgids.get(pid), my_pgid)
+        ]
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+
+
+def _terminate_mcp_pids(pids: Iterable[int], server_name: str, *, grace_s: float = 0.5) -> None:
+    pid_set = {int(p) for p in pids if isinstance(p, int) and p > 0}
+    if not pid_set:
+        return
+    with _store.lock:
+        pgids = {pid: _stdio_pgids[pid] for pid in pid_set if pid in _stdio_pgids}
+        starts = {pid: _stdio_starttimes[pid] for pid in pid_set if pid in _stdio_starttimes}
+    owners = {pid: server_name for pid in pid_set}
+    try:
+        my_pgid = os.getpgrp()
+    except (AttributeError, OSError):
+        my_pgid = None
+    for pid in pid_set:
+        _signal_mcp_process(pid, _signal.SIGTERM, server_name, pgids.get(pid), my_pgid, starts.get(pid))
+    survivors = _wait_mcp_pids_exit(owners, pgids, my_pgid, grace_s)
+    sigkill = getattr(_signal, "SIGKILL", _signal.SIGTERM)
+    for pid, owner in survivors:
+        _signal_mcp_process(pid, sigkill, owner, pgids.get(pid), my_pgid, starts.get(pid))
+
+
+def _kill_orphaned_mcp_children(
+    include_active: bool = False, server_name: Optional[str] = None, *, grace_s: float = 0.5,
+) -> None:
     pids, pgids, starts = _take_reapable_pids(include_active, server_name)
     if not pids:
         return
@@ -710,14 +781,11 @@ def _kill_orphaned_mcp_children(include_active: bool = False, server_name: Optio
     for pid, owner in pids.items():
         _signal_mcp_process(pid, _signal.SIGTERM, owner, pgids.get(pid), my_pgid, starts.get(pid))
         logger.debug("Sent SIGTERM to orphaned MCP process %d (%s)", pid, owner)
-    time.sleep(2)
+    survivors = _wait_mcp_pids_exit(pids, pgids, my_pgid, grace_s)
     sigkill = getattr(_signal, "SIGKILL", _signal.SIGTERM)
-    from gateway.status import _pid_exists
-
-    for pid, owner in pids.items():
-        if _pid_exists(pid) or _group_alive(pgids.get(pid), my_pgid):
-            _signal_mcp_process(pid, sigkill, owner, pgids.get(pid), my_pgid, starts.get(pid))
-            logger.warning("Force-killed MCP process %d (%s) after SIGTERM timeout", pid, owner)
+    for pid, owner in survivors:
+        _signal_mcp_process(pid, sigkill, owner, pgids.get(pid), my_pgid, starts.get(pid))
+        logger.warning("Force-killed MCP process %d (%s) after SIGTERM timeout", pid, owner)
     release_process_groups(pgids.values())
 
 

@@ -1022,15 +1022,21 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         transient_failed: set[str], profile_serve_signature, config_error_cls,
     ) -> int:
         """Prepare all secondary profiles sequentially, then connect staged adapters in conflict-free waves."""
+        from gateway.run_fast_boot import ensure_secondary_prewarm
+        prewarmed = await ensure_secondary_prewarm(self, active, profile_homes, profile_serve_signature)
         batch = _SecondaryConnectBatch()
         try:
             for profile_name, profile_home in profile_homes:
                 if profile_name == active:
                     continue  # handled by the primary startup loop
                 self._renew_systemd_boot_during_prep(batch)
-                # Preserve changes made while the initial connection is awaiting I/O. The digest
-                # reads config.yaml/.env, so it runs off the loop like the watcher's.
-                scan_signature = await asyncio.to_thread(profile_serve_signature, profile_home)
+                item = prewarmed.get(profile_name)
+                if item is not None and item.profile_home == Path(profile_home):
+                    if item.signature_error is not None:
+                        raise item.signature_error
+                    scan_signature = item.scan_signature
+                else:
+                    scan_signature = await asyncio.to_thread(profile_serve_signature, profile_home)
                 try:
                     await self._prepare_one_profile_adapters(profile_name, profile_home, claimed, batch)
                 except config_error_cls:
@@ -1146,13 +1152,19 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         from gateway.config import load_gateway_config
         from gateway.run_platform_reconcile import load_platform_config_strict
         from hermes_cli.env_loader import hydrate_profile_secret_sources
-        # Hydrate external secret sources off-loop ONCE: sync hydration would stall every heartbeat.
-        await asyncio.to_thread(hydrate_profile_secret_sources, profile_home)
-        # A platform that left core for a catalog plugin is installed before discovery below.
-        from gateway.run_startup import recover_left_core_in
-        from gateway.run_sessions_only import runner_sessions_only  # it connects no platform: install none
-        installed = None if runner_sessions_only(self) else await asyncio.to_thread(
-            recover_left_core_in, profile_home, hydrate_secrets=False)
+        from gateway.run_fast_boot import pop_secondary_prewarm, recover_secondary_plugins_bounded
+        prewarm = pop_secondary_prewarm(self, profile_name, profile_home)
+        if prewarm is not None:
+            if prewarm.hydrate_error is not None:
+                raise prewarm.hydrate_error
+            if not prewarm.hydrated:
+                await asyncio.to_thread(hydrate_profile_secret_sources, profile_home)
+            if prewarm.recover_error is not None:
+                raise prewarm.recover_error
+            installed = prewarm.installed
+        else:
+            await asyncio.to_thread(hydrate_profile_secret_sources, profile_home)
+            installed = await recover_secondary_plugins_bounded(self, profile_name, profile_home)
         if installed:
             self._note_profile_installs(profile_name, installed)
         with _profile_runtime_scope(profile_home, hydrate_secrets=False):

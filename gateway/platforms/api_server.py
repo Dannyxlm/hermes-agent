@@ -2238,15 +2238,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "reasoning_callback": reasoning_callback,
             "status_callback": status_callback,
             "session_db": self._ensure_store(), "persistence": adapter_persistence(self),
-            # Same fallback provider chain as Telegram/Discord/Slack.
-            "fallback_model": None if confirmed_runtime_lock else GatewayRunner._load_fallback_model(),
+            "fallback_model": None if confirmed_runtime_lock else GatewayRunner._load_fallback_model(),  # match messaging fallback chain
             "reasoning_config": request_reasoning_config,
             "gateway_session_key": gateway_session_key,
-            # The session's provider from the previous request, so its queued recall reaches this turn
-            # (#120116); checked back in by the turn's finally.
-            "memory_manager": self._memory_sessions.checkout(session_id)}
+            "memory_manager": self._memory_sessions.checkout(session_id)}  # reuse session provider for queued recall (#120116)
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
+        from gateway.run_fast_boot import wait_for_profile_mcp_discovery_sync
+        wait_for_profile_mcp_discovery_sync()
         agent = AIAgent(**agent_kwargs)
         attach_primary_auth_failure(agent, failure_for_route(_primary_auth_failure, resolved_route, runtime_kwargs))
         route_source = (

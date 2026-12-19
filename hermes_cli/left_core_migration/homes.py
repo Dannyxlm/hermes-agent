@@ -147,7 +147,8 @@ def _plugin_lists(home: Path, plugin: str, *, also: tuple[str, ...] = ()) -> tup
 def _tree_lists(home: Path, plugin: str) -> tuple[bool, bool]:
     """:func:`_plugins_listed` for the tree *home* has for *plugin*, by the names the loader gives that tree."""
     from hermes_cli.plugin_identity import tree_identity
-    return _plugins_listed(home, tree_identity(home / "plugins", home / "plugins" / plugin, default=plugin))
+    tree = plugin_tree_dir(plugin, home) or (home / "plugins" / plugin)
+    return _plugins_listed(home, tree_identity(home / "plugins", tree, default=plugin))
 
 
 def _bundled_plugin_selected(home: Path, plugin: str) -> bool:
@@ -173,9 +174,80 @@ def _home_env(home: Path, name: str, *, process_env: bool) -> str:
     return value
 
 
+_KNOWN_PLUGIN_CATEGORIES = frozenset({
+    "model-providers", "platforms", "observability", "dashboard-auth",
+    "memory", "context_engine", "cron_providers", "computer_use", "config_backends",
+})
+_PLUGIN_MANIFEST_FILES = ("plugin.yaml", "plugin.yml", "plugin.json")
+_PLUGIN_ENTRY_MARKERS = _PLUGIN_MANIFEST_FILES + ("__init__.py",)
+
+
+def _has_any_file(directory: Path, names: tuple[str, ...]) -> bool:
+    for name in names:
+        try:
+            if (directory / name).is_file():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def plugin_tree_dir(plugin: str, home: Path) -> Optional[Path]:
+    """Directory holding installed *plugin* in *home*, or ``None`` when absent.
+
+    Recognizes flat ``plugins/<plugin>`` trees, canonical nested keys declared by ``LEFT_CORE``
+    (such as ``plugins/model-providers/google``), known category subdirectories, and one-level
+    category subdirectories containing a manifest (``plugin.yaml`` / ``plugin.yml`` / ``plugin.json``)
+    or ``__init__.py``. Read-only.
+    """
+    plugins_dir = home / "plugins"
+    direct = plugins_dir / plugin
+    try:
+        if direct.is_dir():
+            return direct
+    except OSError:
+        return None
+    if "/" in plugin or "\\" in plugin:
+        return None
+    try:
+        if not plugins_dir.is_dir():
+            return None
+    except OSError:
+        return None
+    from hermes_cli.left_core_migration import legacy_plugin_keys
+    from hermes_cli.plugin_identity import is_skipped_plugin_dir
+    for key in legacy_plugin_keys(plugin):
+        if "/" not in key:
+            continue
+        candidate = plugins_dir / key
+        try:
+            if candidate.is_dir():
+                return candidate
+        except OSError:
+            continue
+    try:
+        children = sorted(plugins_dir.iterdir())
+    except OSError:
+        return None
+    for category in children:
+        if is_skipped_plugin_dir(category.name):
+            continue
+        try:
+            if not category.is_dir() or _has_any_file(category, _PLUGIN_MANIFEST_FILES):
+                continue
+            candidate = category / plugin
+            if not candidate.is_dir():
+                continue
+        except OSError:
+            continue
+        if category.name in _KNOWN_PLUGIN_CATEGORIES or _has_any_file(candidate, _PLUGIN_ENTRY_MARKERS):
+            return candidate
+    return None
+
+
 def plugin_present(plugin: str, home: Path) -> bool:
     """Installed in *home* (enabled or not: a user who disabled it chose to). Read-only."""
-    return (home / "plugins" / plugin).is_dir()
+    return plugin_tree_dir(plugin, home) is not None
 
 
 def _placed(home: Path, plugin: str) -> Path:
