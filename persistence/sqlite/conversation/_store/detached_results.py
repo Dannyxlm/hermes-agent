@@ -9,10 +9,11 @@ from persistence.sqlite.conversation._store.messages import _bump_session_counte
 from persistence.sqlite.conversation._store.rules import stamp_message_uid
 
 
+# CROSS JOIN keeps lineage outer so ANALYZE stats never flip to a full messages scan.
 _LINEAGE_MATCH_SQL = """WITH RECURSIVE lineage(id) AS (SELECT ? UNION
     SELECT s.parent_session_id FROM sessions s JOIN lineage l ON s.id = l.id
     JOIN sessions p ON p.id = s.parent_session_id WHERE p.end_reason = 'compression'
-) SELECT m.id FROM messages m JOIN lineage l ON m.session_id = l.id WHERE """
+) SELECT m.id FROM lineage l CROSS JOIN messages m ON m.session_id = l.id WHERE """
 
 
 _DELEGATION_DELIVERY_MATCH = ("m.display_kind IN ('async_delegation_complete', 'hidden') AND json_extract(m.display_metadata, "
