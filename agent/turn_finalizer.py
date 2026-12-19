@@ -504,6 +504,17 @@ def _apply_output_hooks(
         review_signals = build_review_signals(
             agent, memory_review_due=memory_review_due, skill_review_due=skill_review_due,
         ) if has_hook("post_llm_call") else None
+        _delegate_depth = int(getattr(agent, "_delegate_depth", 0) or 0)
+        _parent_session_id = getattr(agent, "_parent_session_id", None) or ""
+        _is_subagent = bool(
+            getattr(agent, "is_subagent", False)
+            or _parent_session_id
+            or _delegate_depth > 0
+            or getattr(agent, "platform", None) == "subagent"
+        )
+        _chat_type = getattr(agent, "_chat_type", None)
+        if _chat_type is None:
+            _chat_type = getattr(agent, "chat_type", None)
         _invoke_hook_safely(
             "post_llm_call", logger,
             session_id=agent.session_id,
@@ -514,6 +525,11 @@ def _apply_output_hooks(
             conversation_history=list(messages),
             model=agent.model,
             platform=platform,
+            parent_session_id=_parent_session_id,
+            sender_id=getattr(agent, "_user_id", None) or "",
+            chat_type=_chat_type,
+            is_subagent=_is_subagent,
+            delegation_depth=_delegate_depth,
             side_question_token=side_question_token,
             review_signals=review_signals,
         )

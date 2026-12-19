@@ -944,6 +944,17 @@ def _collect_pre_llm_call_context(
         return ""
     try:
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
+        _delegate_depth = int(getattr(agent, "_delegate_depth", 0) or 0)
+        _parent_session_id = getattr(agent, "_parent_session_id", None) or ""
+        _is_subagent = bool(
+            getattr(agent, "is_subagent", False)
+            or _parent_session_id
+            or _delegate_depth > 0
+            or getattr(agent, "platform", None) == "subagent"
+        )
+        _chat_type = getattr(agent, "_chat_type", None)
+        if _chat_type is None:
+            _chat_type = getattr(agent, "chat_type", None)
         _pre_results = _invoke_hook(
             "pre_llm_call",
             session_id=agent.session_id,
@@ -954,8 +965,11 @@ def _collect_pre_llm_call_context(
             is_first_turn=(not bool(conversation_history)),
             model=agent.model,
             platform=getattr(agent, "platform", None) or "",
-            parent_session_id=getattr(agent, "_parent_session_id", None) or "",
+            parent_session_id=_parent_session_id,
             sender_id=getattr(agent, "_user_id", None) or "",
+            chat_type=_chat_type,
+            is_subagent=_is_subagent,
+            delegation_depth=_delegate_depth,
         )
         try:
             # Spill oversized per-hook context to disk so a runaway plugin can't inflate every subsequent
