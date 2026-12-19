@@ -90,14 +90,14 @@ def _trace_lineage_queries(path: Path, monkeypatch: pytest.MonkeyPatch, action):
         conn.set_trace_callback(statements.append)
         return conn
 
-    monkeypatch.setattr(sqlite3, "connect", traced_connect)
-    holder = StoreHolder(path)
-    try:
-        statements.clear()
-        result = action(holder)
-    finally:
-        holder.close()
-        monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(sqlite3, "connect", traced_connect)
+        holder = StoreHolder(path)
+        try:
+            statements.clear()
+            result = action(holder)
+        finally:
+            holder.close()
     lineage_queries = [
         sql
         for sql in statements
