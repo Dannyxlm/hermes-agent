@@ -2549,8 +2549,7 @@ def mark_job_run(
     *,
     expected_fire_owner: Optional[str] = None,
     execution_id: Optional[str] = None,
-    model_unreachable: bool = False,
-    storage_busy: bool = False,
+    model_unreachable: bool = False, storage_busy: bool = False, owner_restarting: bool = False,
     ladder_rung: bool = False,
     quota_hold_seconds: Optional[float] = None,
     recover_consumed_fire: bool = False,
@@ -2601,12 +2600,12 @@ def mark_job_run(
         else:
             _advance_after_run(job, now, ladder_rung=ladder_rung)
         from cron import quota_hold
-        from cron.unreachable_retry import clear_state, plan_retry
-
-        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
-            plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
+        from cron.unreachable_retry import clear_state, plan_retry, retry_cause_for_flags
+        retry_cause = (None if success or is_terminal_job(job) else retry_cause_for_flags(
+            model_unreachable=model_unreachable, storage_busy=storage_busy, owner_restarting=owner_restarting))
+        if retry_cause is not None:
+            plan_retry(job, cause=retry_cause)
         else:
-            # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)
         if not success and quota_hold_seconds and not is_terminal_job(job):
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)

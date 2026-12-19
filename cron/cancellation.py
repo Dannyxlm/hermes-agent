@@ -179,11 +179,13 @@ def finish_cancelled_run(job: dict[str, Any], execution_id: str, fire_owner: Opt
 
     reason = CancelRequest(execution_id).reason
     if not scheduler.self_removal_delivery_allowed(job["id"]):
-        owner = {"expected_fire_owner": fire_owner} if fire_owner is not None else {}
-        # A stopped ladder re-run re-ran an occurrence that already counted: no second repeat slot.
-        rung = {"ladder_rung": True} if is_retry_run(job) else {}
-        scheduler.mark_job_run(
-            job["id"], False, f"Cancelled: {reason}", status="cancelled", **owner, **rung)
+        mark_kwargs: dict[str, Any] = {"status": "cancelled"}
+        if fire_owner is not None:
+            mark_kwargs["expected_fire_owner"] = fire_owner
+        if is_retry_run(job):
+            # A stopped ladder re-run re-ran an occurrence that already counted: no second repeat slot.
+            mark_kwargs["ladder_rung"] = True
+        scheduler.mark_job_run(job["id"], False, f"Cancelled: {reason}", **mark_kwargs)
     scheduler.finish_execution(execution_id, success=False, error=reason, cancelled=True)
 
 

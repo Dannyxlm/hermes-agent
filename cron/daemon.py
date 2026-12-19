@@ -178,14 +178,14 @@ def _cron_daemon_profile_gate(name: str, home: Path, *, root_home: Path) -> bool
 
 
 def _cron_daemon_can_dispatch(stop: threading.Event, root_home: Path) -> bool:
-    """Pause cron dispatch while shutdown or an external gateway drain is active."""
+    """Pause cron dispatch while shutdown, external drain, or live gateway drain/restart is active."""
     if stop.is_set():
         return False
     try:
-        from gateway.drain_control import drain_requested
+        from cron.scheduler_gateway_gate import gateway_draining_or_restarting
 
-        return not drain_requested(home=root_home)
-    except Exception:  # health: allow BLE001 -- unreadable drain marker must not wedge cron
+        return gateway_draining_or_restarting(root_home) is None
+    except Exception:  # health: allow BLE001 -- unreadable drain state must not wedge cron
         return True
 
 

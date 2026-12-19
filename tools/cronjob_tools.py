@@ -66,6 +66,7 @@ from cron.job_args import (
 from cron.inbox import default_deliver as _inbox_default_deliver
 from cron.inbox import script_job_error as _inbox_script_job_error
 from cron import scheduler_preflight, scheduler_provider
+from cron.scheduler_gateway_gate import gateway_draining_or_restarting
 from agent.subagents.config import _get_max_async_children
 from tools.registry import registry, tool_error
 
@@ -248,6 +249,15 @@ def _claim_for_manual_run(job_id: str, log_label: str):
     """At-most-once claim shared by the sync and background run paths: ``(claimed_job, None)`` or
     ``(None, error_dict)`` in the ``_execute_job_now`` shape. A lost claim is labelled precisely —
     claim_job_for_fire also returns False for paused/disabled/missing jobs, not just in-flight ones."""
+    existing = get_job(job_id)
+    if existing is not None and is_job_runnable(existing) and not existing.get("no_agent"):
+        drain_reason = gateway_draining_or_restarting(hermes_constants.get_hermes_home().resolve())
+        if drain_reason is not None:
+            return None, {
+                "claimed": False,
+                "success": False,
+                "error": f"Gateway is {drain_reason}; retry `hermes cron run {job_id}` once it is ready.",
+            }
     try:
         claimed_job = claim_job_for_fire(job_id, manual=True, return_job=True)
         if isinstance(claimed_job, dict):

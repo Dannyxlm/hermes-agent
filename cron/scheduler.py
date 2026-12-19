@@ -2711,15 +2711,12 @@ def run_one_job(
                         delivery_error, delivery_outcome = _deliver_crash_failure(
                             job, error, adapters=adapters, loop=loop)
                 from cron.unreachable_retry import is_retry_run
-                mark_job_run(
-                    job["id"],
-                    False,
-                    error,
-                    delivery_error=delivery_error,
-                    **({"expected_fire_owner": owner} if owner else {}),
-                    # A ladder re-run's occurrence already counted toward repeat.
-                    **({"ladder_rung": True} if is_retry_run(job) else {}),
-                )
+                mark_kwargs: dict[str, Any] = {"delivery_error": delivery_error}
+                if owner:
+                    mark_kwargs["expected_fire_owner"] = owner
+                if is_retry_run(job):  # A ladder re-run's occurrence already counted toward repeat.
+                    mark_kwargs["ladder_rung"] = True
+                mark_job_run(job["id"], False, error, **mark_kwargs)
             finally:
                 finish_execution(
                     execution_id, success=False, error=error,
@@ -2813,8 +2810,10 @@ def _compose_run_delivery(
         deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
     else:
-        # Record the job+error signature once; withhold the per-run ping while the operator
-        # already acked it (closed) or was already told (alerted, inside the reminder cooldown).
+        from cron.unreachable_retry import suppresses_failure_incident
+        if suppresses_failure_incident(job):
+            logger.info("Job '%s': suppressing failure incident/notice — automatic re-run or drain deferral", job["id"])
+            return "", blocked_config, blocked_config_silent, False, None
         incident_acked, failure_incident_id = _upsert_incident_for_failure(
             job, error or "", output_file=output_file, failure_type="agent" if agent_declared else None
         )
@@ -2956,16 +2955,11 @@ def _save_compose_deliver(
         output_file=output_file, agent_declared=d.agent_declared)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
-    if d.should_deliver and not d.success and (job.get("_model_unreachable") or job.get("_session_storage_busy")):
-        # No tool ran and a bounded automatic re-run will be scheduled
-        # (cron/unreachable_retry.py): hold the failure notice — the re-run either
-        # delivers the real result or, once the ladder is exhausted, the next failure
-        # alerts normally. Mirrors Cowork's silent re-runs.
-        from cron.unreachable_retry import will_retry
-        if will_retry(job):
+    if d.should_deliver and not d.success:
+        from cron.unreachable_retry import suppresses_failure_incident
+        if suppresses_failure_incident(job):
             d.should_deliver = False
-            logger.info(
-                "Job '%s': suppressing failure notice — automatic re-run pending", job["id"])
+            logger.info("Job '%s': suppressing failure notice — automatic re-run pending", job["id"])
     # Not a substring check: bare "SILENT"/"NO_REPLY" or a report quoting "[SILENT]" must
     # not be swallowed; bracketed-prefix / trailing-line tolerance is kept.
     if d.should_deliver and d.success and _is_cron_silence_response(deliver_content):
@@ -3319,7 +3313,7 @@ def _run_one_job_body(
                 not _consume_interrupted_flag(job["id"], execution_token)
                 and not self_removal_delivery_allowed(job["id"])  # no record left to mark
             ):
-                mark_kwargs = {}
+                mark_kwargs: dict[str, Any] = {}
                 if fire_owner is not None:
                     mark_kwargs["expected_fire_owner"] = fire_owner
                 if contained:

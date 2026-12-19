@@ -142,6 +142,9 @@ def _tick_admitted(
         if headless:
             from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway
             due_jobs = refuse_agent_jobs_without_gateway(due_jobs)
+        else:
+            from cron.scheduler_gateway_gate import defer_agent_jobs_while_gateway_draining
+            due_jobs = defer_agent_jobs_while_gateway_draining(due_jobs)
 
         if not due_jobs:
             # Idle tick: skip config load + pool setup, but still reap crashed jobs' MCP orphans.
