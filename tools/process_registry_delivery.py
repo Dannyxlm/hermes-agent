@@ -15,6 +15,7 @@ from utils import atomic_json_write
 
 
 UNSETTLED = frozenset({'pending', 'unknown'})
+PARKED_CROSS_HOME_REASON = 'cross_home_mismatch_parked'
 logger = logging.getLogger(__name__)
 
 
@@ -22,6 +23,11 @@ def uncertain_legacy_notification(state):
     """No durable FIFO was involved, so there is nothing a later scan can reconcile."""
     return state.get('status') == 'unknown' and state.get('reason') in {
         'legacy_consumer_handoff', 'volatile_delivery_after_persistence_failure'}
+
+
+def parked_cross_home_notification(state):
+    """An unresolved cross-home copy parked visibly so it does not hot-replay or cross profiles."""
+    return state.get('status') == 'unknown' and state.get('reason') == PARKED_CROSS_HOME_REASON
 
 
 def result_path(session_id):
@@ -214,7 +220,9 @@ def restore_process_completions(target_queue):
         except FileNotFoundError:
             continue  # A now-settled history receipt was pruned by another writer.
         notification = record.get('notification') or {}
-        if notification.get('status') not in UNSETTLED or uncertain_legacy_notification(notification):
+        if (notification.get('status') not in UNSETTLED
+                or uncertain_legacy_notification(notification)
+                or parked_cross_home_notification(notification)):
             continue
         event = notification['event']
         identity = (str(get_hermes_home().resolve()), *notification['identity'])

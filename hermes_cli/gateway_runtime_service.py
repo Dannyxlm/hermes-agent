@@ -108,6 +108,73 @@ def _exists(path: Path) -> bool:
         return False
 
 
+def _active_systemd_unit_matches_home(
+    props: dict[str, str], manager_env: str, home: Path, *, system: bool,
+) -> bool:
+    """Confirm an already-running systemd unit matches this account and target home so the client
+    may poll for its verified control endpoint without invoking ``systemctl start``."""
+    import pwd
+    import re
+    import shlex
+    from hermes_cli.gateway_runtime_service_identity import (
+        SYSTEMD_OMITTED_WHEN_EMPTY,
+        _absolute,
+        apply_unset_environment,
+        environment_pairs,
+        verify_home,
+    )
+
+    merged = {**{key: "" for key in SYSTEMD_OMITTED_WHEN_EMPTY}, **props}
+    uid = os.getuid()  # windows-footgun: ok — native systemd only
+    user = merged.get("User", "")
+    if user:
+        try:
+            service_uid = int(user) if user.isdecimal() else pwd.getpwnam(user).pw_uid
+        except KeyError:
+            return False
+    else:
+        service_uid = 0 if system else uid
+    if service_uid != uid:
+        raise ValueError("service_account_mismatch")
+
+    inherited = environment_pairs(manager_env)
+    pass_env = merged.get("PassEnvironment", "").split()
+    env = inherited if not system else {k: v for k, v in inherited.items() if k in pass_env}
+    if merged.get("Environment"):
+        env.update(environment_pairs(merged["Environment"]))
+    if merged.get("UnsetEnvironment"):
+        apply_unset_environment(env, merged["UnsetEnvironment"])
+
+    explicit_home = env.get("HERMES_HOME", "").strip()
+    if explicit_home:
+        verify_home(home, explicit_home)
+    elif not merged.get("EnvironmentFiles"):
+        default_home = str(_absolute(env.get("HOME") or pwd.getpwuid(uid).pw_dir) / ".hermes")
+        verify_home(home, default_home)
+
+    exec_start = merged.get("ExecStart", "")
+    match = re.fullmatch(r"\{ path=(.*?) ; argv\[\]=(.*?) ; ignore_errors=(?:yes|no) ;(?:.*?)\}", exec_start)
+    if match:
+        argv = shlex.split(match[2])
+        profiles: list[str] = []
+        idx = 0
+        while idx < len(argv):
+            tok = argv[idx]
+            if tok in {"--profile", "-p"} and idx + 1 < len(argv):
+                profiles.append(argv[idx + 1])
+                idx += 2
+                continue
+            if tok.startswith("--profile="):
+                profiles.append(tok.split("=", 1)[1])
+            idx += 1
+        if len(profiles) == 1:
+            from hermes_constants import profile_name_for_home
+            expected = profile_name_for_home(home) or (home.name if home.parent.name == "profiles" else "default")
+            if profiles[0] != expected:
+                raise ValueError("profile_mismatch")
+    return True
+
+
 def _systemd(home: Path, deadline: float) -> ExistingService | None:
     from hermes_cli import gateway as gw
     from hermes_cli.service_manager import _s6_running
@@ -161,6 +228,20 @@ def _systemd(home: Path, deadline: float) -> ExistingService | None:
             reason = str(exc)
             if reason in {"profile_mismatch", "service_account_mismatch"}:
                 raise RuntimeStartError(reason) from None
+            # An already active/activating/reloading unit will NOT be started by this client: we
+            # only poll up to the startup deadline for its live endpoint to publish and prove its
+            # own identity. Inactive units keep strict verify_systemd before any systemctl start.
+            if state in {"active", "activating", "reloading"}:
+                try:
+                    if _active_systemd_unit_matches_home(props, environment.stdout, home, system=system):
+                        found.append(ExistingService("systemd", (), running=True))
+                        continue
+                except ForeignRoot:
+                    continue
+                except ValueError as active_exc:
+                    active_reason = str(active_exc)
+                    if active_reason in {"profile_mismatch", "service_account_mismatch"}:
+                        raise RuntimeStartError(active_reason) from None
             raise RuntimeStartError("service_identity_unverified", detail=_unverified_detail(exc)) from None
         found.append(ExistingService("systemd", tuple([*command, "--no-ask-password", "start", unit]),
                                      state != "inactive"))

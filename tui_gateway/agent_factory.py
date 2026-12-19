@@ -611,20 +611,41 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
         return resolution.selected_model, resolution.runtime
-    from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
-    alias = str(requested_provider or "").strip().lower() in LLAMACPP_ALIASES
-    if alias or resolution.runtime.get("source") == "local-runtime":
-        # The alias names the server that serves it now: the live supervisor's, or a configured
-        # ``providers.llamacpp`` entry's. A row's loopback URL from an earlier boot never replaces it.
-        overrides.pop("base_url", None)
-    if alias:
-        # A pick's key belongs to the address the pick resolved; the server that serves the alias
-        # now is called with the key resolved for it.
-        overrides.pop("api_key", None)
+    if _fell_through_to_terminal_openrouter(requested_provider, resolution.runtime):
+        # Terminal OpenRouter fallback for a different explicitly-requested provider must never
+        # inherit the requested provider's stored endpoint, wire mode, or key.
+        overrides.clear()
+    else:
+        from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
+        alias = str(requested_provider or "").strip().lower() in LLAMACPP_ALIASES
+        if alias or resolution.runtime.get("source") == "local-runtime":
+            # The alias names the server that serves it now: the live supervisor's, or a configured
+            # ``providers.llamacpp`` entry's. A row's loopback URL from an earlier boot never replaces it.
+            overrides.pop("base_url", None)
+        if alias:
+            # A pick's key belongs to the address the pick resolved; the server that serves the alias
+            # now is called with the key resolved for it.
+            overrides.pop("api_key", None)
     resolution.runtime.update({k: v for k, v in overrides.items() if v})
     if any(overrides.values()):
         _rederive_per_model_route(model, resolution.runtime)
     return model, resolution.runtime
+
+
+def _fell_through_to_terminal_openrouter(requested_provider: str | None, runtime: dict) -> bool:
+    """True only when resolution fell through to terminal OpenRouter for a DIFFERENT requested provider.
+
+    Preserves named ``custom`` entries (resolved provider ``"custom"``), direct aliases (resolved
+    provider ``"custom"``), explicit ``"openrouter"`` resumes, and ``"auto"`` discovery.
+    """
+    requested = str(requested_provider or "").strip().lower()
+    if not requested or requested in {"auto", "openrouter", "custom"}:
+        return False
+    if str(runtime.get("provider") or "").strip().lower() != "openrouter":
+        return False
+    if runtime.get("_terminal_openrouter_fallback") is True:
+        return True
+    return str(runtime.get("source") or "").strip().lower() in {"env/config", "openrouter", ""}
 
 
 def _rederive_per_model_route(model: str, runtime: dict) -> None:

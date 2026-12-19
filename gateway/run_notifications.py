@@ -775,15 +775,22 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 scope = _async_profile_runtime_scope(self._resolve_profile_home_for_source(SessionSource(platform=Platform.API_SERVER, chat_id=raw_sid, profile=served)))
             deliver = lambda: deliver_wake(adapter, text=_mark_internal_notification(synth_text), session_id=raw_sid, profile=served,
                 notification_category="diagnostic" if diagnostic_process_event(evt) else "result")
+        from gateway.notification_lease_defer import clear_lease_deferral, handle_append_lease_refusal
         try:
-            logger.info(info, raw_sid)
+            logger.log(logging.DEBUG if evt.get("_lease_defer_started_at") else logging.INFO, info, raw_sid)
             async with scope:
                 await deliver()
+            clear_lease_deferral(self, evt, raw_sid)
             return True
         except WakeNotAccepted as e:
             logger.warning(fail, raw_sid, e)
             return handle_self_post_refusal(e, raw_sid, queued=queued, raise_not_accepted=raise_not_accepted)
         except Exception as e:
+            handled, lease_result = handle_append_lease_refusal(
+                self, e, raw_sid, evt, queued=queued, raise_not_accepted=raise_not_accepted, log=logger,
+            )
+            if handled:
+                return lease_result
             logger.warning(fail, raw_sid, e)
             return False
 
@@ -1268,7 +1275,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     self._mark_completions_delivered_locked((identity,))
             return True
         except WakeNotAccepted as exc:
-            if exc.permanent and exc.reason in {"permission_denied", "session_deleted"}:
+            if exc.permanent and exc.reason in {"permission_denied", "session_deleted", "lease_defer_ceiling_exceeded"}:
                 # Permanent authorization/deletion refusals will never succeed on retry: log once,
                 # drop any durable claim, and return None (terminal) so watchers do not retry 6x.
                 logger.warning(

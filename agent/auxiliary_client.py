@@ -3773,20 +3773,37 @@ def _replan_synchronous_cache_sections(
     )
 
 
+def _project_aux_extra_body(
+    extra_body: dict[str, Any], *, primary_provider: Optional[str], destination_provider: Optional[str],
+    destination_extra_body: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    from agent.auxiliary_extra_body import project_extra_body_for_destination
+    return project_extra_body_for_destination(
+        extra_body, primary_provider=primary_provider, destination_provider=destination_provider,
+        destination_extra_body=destination_extra_body,
+        normalize_provider=lambda p: _normalize_aux_provider(_fallback_provider_from_label(str(p or ""))),
+    )
+
+
 def _fallback_request_kwargs(
     destination: _FallbackDestination, *, task: Optional[str], messages: list,
     tools: Optional[list], temperature: Optional[float], max_tokens: Optional[int],
     effective_timeout: float, effective_extra_body: dict, reasoning_config: Optional[dict],
-    fallback_entry: dict, task_config: dict, apply_fast_lane: bool,
+    fallback_entry: dict, task_config: dict, apply_fast_lane: bool, primary_provider: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Build request kwargs for one fallback destination (cache-section replan + fast-lane cap)."""
-    fallback_max_tokens, fallback_extra_body = max_tokens, effective_extra_body
+    """Build request kwargs for one fallback destination (route extra_body projection + cache replan + fast-lane)."""
+    source_provider = primary_provider or str(task_config.get("provider") or "") or None
+    fallback_max_tokens = max_tokens
+    fallback_extra_body = _project_aux_extra_body(
+        effective_extra_body, primary_provider=source_provider, destination_provider=destination.provider,
+        destination_extra_body=fallback_entry.get("extra_body") if isinstance(fallback_entry, dict) else None,
+    )
     if apply_fast_lane:
         fallback_max_tokens, fallback_extra_body = _compression_fast_lane_controls(
             task, actual_provider=destination.provider, actual_model=destination.model,
             requested_provider=fallback_entry.get("provider"),
             requested_model=fallback_entry.get("model"), route_config=fallback_entry,
-            leak_guard_config=task_config, max_tokens=max_tokens, extra_body=effective_extra_body,
+            leak_guard_config=task_config, max_tokens=max_tokens, extra_body=fallback_extra_body,
         )
     fallback_messages, fallback_tools = _replan_synchronous_cache_sections(messages, tools, destination=destination)
     fb_kwargs = _build_call_kwargs(
@@ -3908,18 +3925,14 @@ def _call_fallback_candidate_sync(
     fb_client: Any, fb_model: Optional[str], fb_label: str, *, task: Optional[str], messages: list,
     temperature: Optional[float], max_tokens: Optional[int], tools: Optional[list],
     effective_timeout: float, effective_extra_body: dict, reasoning_config: Optional[dict],
+    primary_provider: Optional[str] = None,
 ) -> Optional[Any]:
-    """Call one fallback candidate with stale-credential recovery (``_fallback_candidate_ladder``).
-
-    ``effective_timeout`` is the task-level deadline; a configured-chain candidate with its own ``timeout``
-    entry gets that instead, so a fallback tuned differently from the primary is allowed its own budget
-    (#62452).
-    """
+    """Call one fallback candidate with stale-credential recovery (``_fallback_candidate_ladder``)."""
     destination, fb_kwargs, rebuild = _plan_fallback_candidate(
         fb_client, fb_model, fb_label, task=task, effective_timeout=effective_timeout,
         apply_fast_lane=True, messages=messages, tools=tools, temperature=temperature,
         max_tokens=max_tokens, effective_extra_body=effective_extra_body,
-        reasoning_config=reasoning_config,
+        reasoning_config=reasoning_config, primary_provider=primary_provider,
     )
     provider = _candidate_classification_provider(fb_client, fb_model, fb_label, task)
 
@@ -3950,13 +3963,14 @@ async def _call_fallback_candidate_async(
     fb_client: Any, fb_model: Optional[str], fb_label: str, *, task: Optional[str], messages: list,
     temperature: Optional[float], max_tokens: Optional[int], tools: Optional[list],
     effective_timeout: float, effective_extra_body: dict, reasoning_config: Optional[dict], classify_as: str,
+    primary_provider: Optional[str] = None,
 ) -> Optional[Any]:
     """Async mirror of :func:`_call_fallback_candidate_sync` (no fast-lane cap on this wire)."""
     destination, fb_kwargs, rebuild = _plan_fallback_candidate(
         fb_client, fb_model, fb_label, task=task, effective_timeout=effective_timeout,
         apply_fast_lane=False, messages=messages, tools=tools, temperature=temperature,
         max_tokens=max_tokens, effective_extra_body=effective_extra_body,
-        reasoning_config=reasoning_config,
+        reasoning_config=reasoning_config, primary_provider=primary_provider,
     )
     provider = classify_as
 
@@ -6127,34 +6141,9 @@ def _with_custom_endpoint_extra_body(
 
 
 def _get_task_extra_body(task: str) -> dict[str, Any]:
-    """Shallow copy of ``auxiliary.<task>.extra_body`` with ``reasoning_effort`` folded into
-    ``reasoning`` unless one is configured (more specific wins). MoA tasks are excluded: their
-    reasoning depth is per-slot in the preset."""
-    task_config = _get_auxiliary_task_config(task)
-    raw = task_config.get("extra_body")
-    result = dict(raw) if isinstance(raw, dict) else {}
-    if "reasoning" in result:
-        return result
-    effort = task_config.get("reasoning_effort")
-    if effort is None or effort == "":
-        return result
-    if task in ("moa_reference", "moa_aggregator"):
-        logger.warning(
-            "auxiliary.%s.reasoning_effort is not supported — MoA reasoning depth is per-slot: set reasoning_effort "
-            "on the preset's reference_models entries / aggregator instead (moa.presets.<name>...). Ignoring.",
-            task,
-        )
-        return result
-    from hermes_constants import parse_reasoning_effort
-    parsed = parse_reasoning_effort(effort)
-    if parsed is not None:
-        result["reasoning"] = parsed
-    else:
-        logger.warning(
-            "auxiliary.%s.reasoning_effort %r is not a valid level (none, minimal, low, medium, high, xhigh, max, ultra) — ignoring",
-            task, effort,
-        )
-    return result
+    """Shallow copy of ``auxiliary.<task>.extra_body`` with ``reasoning_effort`` folded in."""
+    from agent.auxiliary_extra_body import build_task_extra_body
+    return build_task_extra_body(task, _get_auxiliary_task_config(task), log=logger)
 
 
 # Per-task concurrency limiting: many sessions can spawn background aux calls, and during provider incidents
@@ -7203,6 +7192,7 @@ def _prepare_aux_request(
         task, provider, model, base_url, api_key)
     if api_mode:
         resolved_api_mode = api_mode
+    primary_provider = resolved_provider
     effective_extra_body = _get_task_extra_body(task)
     effective_extra_body.update(extra_body or {})
     client, final_model, resolved_provider, effective_provider = _resolve_call_client(
@@ -7213,13 +7203,16 @@ def _prepare_aux_request(
         fallback=fallback,
     )
     effective_timeout = _effective_aux_timeout(task, timeout)
-    # Codex-Responses-only: real SDK clients reject an unrecognized ``no_progress_timeout``
-    # kwarg, so only resolve/forward it when the route is actually a Codex stream (#108104).
     no_progress_timeout = (
         _get_task_no_progress_timeout(task)
         if isinstance(client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) else None
     )
     request_provider = effective_provider or resolved_provider
+    fb_entry = _fallback_chain_entry(task, request_provider) if request_provider != primary_provider else None
+    effective_extra_body = _project_aux_extra_body(
+        effective_extra_body, primary_provider=primary_provider, destination_provider=request_provider,
+        destination_extra_body=fb_entry.get("extra_body") if isinstance(fb_entry, dict) else None,
+    )
     if not async_mode:
         compression_config = _get_auxiliary_task_config(task) if task == "compression" else {}  # authoritative: no aux route
         _, effective_extra_body = _compression_fast_lane_controls(
@@ -7908,13 +7901,14 @@ def _plan_aux_call(
         reasoning_config=reasoning_config, extra_headers=extra_headers,
         api_mode=api_mode, route_info=route_info, async_mode=async_mode, fallback=fallback,
     )
-    candidate_kwargs = dict(
+    base_recovery_kwargs = dict(
         task=task, messages=messages, temperature=temperature, max_tokens=max_tokens,
         tools=tools, effective_timeout=req.effective_timeout,
         effective_extra_body=req.effective_extra_body, reasoning_config=reasoning_config,
     )
+    candidate_kwargs = dict(base_recovery_kwargs, primary_provider=req.request_provider)
     retry_kwargs = dict(
-        candidate_kwargs, resolved_base_url=req.resolved_base_url,
+        base_recovery_kwargs, resolved_base_url=req.resolved_base_url,
         resolved_api_key=req.resolved_api_key, resolved_api_mode=req.resolved_api_mode,
         main_runtime=main_runtime, final_model=req.final_model, extra_headers=extra_headers,
     )

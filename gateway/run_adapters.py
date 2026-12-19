@@ -34,6 +34,7 @@ from gateway.run_adapters_recovery import (
     _adapter_unavailable_message,
     discount_suspended_wait,
 )
+from gateway.run_common import startup_should_abort
 from gateway.run_shutdown import _log_suppressed
 from gateway.session import SessionSource
 from hermes_cli.env_loader import resolve_home_dotenv
@@ -107,14 +108,11 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 )
 
     async def _bounded_adapter_teardown(self, adapter, platform, *, profile: Optional[str] = None) -> None:
-        """Tear down one adapter on the shutdown path with bounded awaits (never raises). Unbounded,
-        a half-dead transport stalls past systemd's ``TimeoutStopSec``; the SIGKILL skips ``atexit``
-        PID-file cleanup and the next start dies with "PID file race lost".
-
-        Both ``cancel_background_tasks()`` and ``disconnect()`` can block indefinitely when a platform's
-        network state is half-dead (e.g. a wedged Feishu/Lark WebSocket thread waiting on I/O). See #14128.
-        """
+        """Tear down one adapter on the shutdown path with bounded awaits (never raises; #14128)."""
         timeout = self._adapter_disconnect_timeout_secs()
+        _sd_budget = getattr(self, "_active_shutdown_budget", None)
+        if _sd_budget is not None and _sd_budget.supervisor_limit is not None:
+            timeout = _sd_budget.bounded(timeout, reserve_s=3.0)
         suffix = f" (profile: {profile})" if profile else ""
         started_at = time.monotonic()
         try:
@@ -1388,14 +1386,19 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 "not starting a second listener", profile_name, platform.value, profile_name,
             )
             return None
+        if startup_should_abort(self):
+            return None
         with _profile_runtime_scope(profile_home, hydrate_secrets=False):
             build_print = await self._run_in_executor_with_context(
                 self._secondary_build_print, profile_home, platform, platform_config)
+            if startup_should_abort(self):
+                return None
             try:
                 adapter = await self._create_adapter_off_loop_deps(platform, platform_config)
             except Exception:
-                logger.error("[MULTIPLEX] Profile '%s': _create_adapter('%s') raised", profile_name,
-                             platform.value, exc_info=True)
+                logger.error("[MULTIPLEX] Profile '%s': _create_adapter('%s') raised", profile_name, platform.value, exc_info=True)
+                return None
+            if startup_should_abort(self):
                 return None
             heals = False if adapter else self._adapter_may_heal(platform, platform_config)
         if not adapter:
@@ -1411,29 +1414,33 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     async def _prepare_one_profile_adapters(
         self, profile_name: str, profile_home: Path, claimed: dict[tuple, str], batch: _SecondaryConnectBatch,
     ) -> None:
-        """Load config and stage/defer all eligible adapters for one profile without awaiting connect()."""
+        """Load config and stage/defer eligible adapters for one profile without awaiting connect()."""
+        if startup_should_abort(self):
+            return
         profile_cfg = await self._load_secondary_profile_config(profile_name, profile_home)
-        configs = getattr(self, "_profile_configs", None)
-        if configs is None:
-            configs = self._profile_configs = {}
+        if startup_should_abort(self):
+            return
+        configs = self.__dict__.setdefault("_profile_configs", {})
         rescan = profile_name in configs
         configs[profile_name] = profile_cfg
-        if rescan:  # retire what is no longer wanted or was built from inputs that changed since
+        if rescan:
             await self._retire_stale_profile_platforms(profile_name, profile_home, profile_cfg, claimed)
+            if startup_should_abort(self):
+                return
         multiplex = self._multiplex_on()
         profile_map = self._profile_adapters.setdefault(profile_name, {})
         checkpoint = batch.checkpoint()
         try:
             for platform, platform_config in profile_cfg.platforms.items():
+                if startup_should_abort(self):
+                    return
                 if platform_config.enabled:
                     self._renew_systemd_boot_during_prep(batch, platform)
-                adapter = await self._prepare_one_profile_platform(
-                    profile_name, profile_home, platform, platform_config, multiplex, profile_map,
-                )
+                adapter = await self._prepare_one_profile_platform(profile_name, profile_home, platform, platform_config, multiplex, profile_map)
+                if startup_should_abort(self):
+                    return
                 if adapter is not None:
-                    self._stage_or_defer_adapter(
-                        _StagedProfileAdapter(profile_name, profile_home, platform, adapter), claimed, batch,
-                    )
+                    self._stage_or_defer_adapter(_StagedProfileAdapter(profile_name, profile_home, platform, adapter), claimed, batch)
         except BaseException:
             batch.rollback(self._release_secondary_claims, checkpoint)
             raise
@@ -1483,13 +1490,13 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         logger.info("✓ %s connected (profile: %s)", platform.value, profile_name)
         return 1
 
-    async def _start_one_profile_adapters(
-        self, profile_name: str, profile_home: Path, claimed: dict[tuple, str]
-    ) -> int:
+    async def _start_one_profile_adapters(self, profile_name: str, profile_home: Path, claimed: dict[tuple, str]) -> int:
         """Create+connect one profile's adapters under its runtime scope."""
+        if startup_should_abort(self):
+            return 0
         batch = _SecondaryConnectBatch()
         await self._prepare_one_profile_adapters(profile_name, profile_home, claimed, batch)
-        return await self._connect_staged_profile_adapters(batch, claimed)
+        return 0 if startup_should_abort(self) else await self._connect_staged_profile_adapters(batch, claimed)
 
     def _wire_adapter_handlers(
         self, adapter: BasePlatformAdapter, *, message_handler=None, fatal_error_handler=None,
@@ -1912,13 +1919,13 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         return adapter
 
     async def _create_adapter_off_loop_deps(self, platform: Platform, config: Any) -> Optional[BasePlatformAdapter]:
-        """``_create_adapter`` for async callers: a registered platform's dependency probe + lazy
-        install runs in the executor first, and the create that follows never re-runs the installer
-        on the loop (#125607). Inline, a minutes-long pm install froze the event loop until the
-        liveness watchdog killed the gateway (exit 75)."""
+        """Run registered platform dep probe/install off-loop (#125607), aborting if shutdown started."""
+        if startup_should_abort(self):
+            return None
         from gateway.platform_registry import platform_registry
-        # None (no registered entry) leaves create_adapter / the built-in path to decide as before.
         deps_ok = await self._run_in_executor_with_context(platform_registry.ensure_deps, platform.value)
+        if startup_should_abort(self):
+            return None
         with platform_registry.deps_resolved_off_loop(deps_ok):
             return self._create_adapter(platform, config)
 
@@ -1945,18 +1952,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     def _make_adapter_auth_check(
         self, platform: Platform, profile_name: Optional[str] = None
     ) -> Callable[[str, Optional[str], Optional[str]], bool]:
-        """Platform-bound auth callback for adapters (prompt-injection mitigation for fetched
-        context); delegates to :meth:`_is_user_authorized`. ``profile_name`` binds a secondary to
-        its scope; for the shared primary (None) the routed profile is stamped so its pairing store
-        is consulted while allowlist reads stay under the transport home.
-
-        Without this an inline-button caller approved only in the routed profile's pairing store was denied
-        (#86296), because the adapter's callback source was never route-stamped. A secondary-owned bot's
-        callback fires outside the profile runtime scope (straight off the adapter's event loop), so the
-        check re-enters the owning profile's scope per call — the gate's scoped env read otherwise falls
-        back to os.environ (the default profile's env) and denies the secondary's own allowlisted
-        callers (#120639).
-        """
+        """Platform-bound auth callback delegating to :meth:`_is_user_authorized` (#86296, #120639).
+        Binds a secondary to its scope; for the shared primary, stamps the routed profile."""
         from gateway.run import get_hermes_home
         transport_home = Path(get_hermes_home()) if self._multiplex_on() and profile_name is None else None
         # Resolved once; the scope is entered per call so an ``.env`` allowlist edit reaches the next

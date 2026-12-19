@@ -795,8 +795,8 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
     for authority in authorities:
         stop_oneshots(authority)  # an answer is no durable settlement: never waited for
     tasks = [task for authority in authorities for task in _authority_tasks(authority)]
-    wait = TURN_SETTLE_SECONDS if budget is None else max(0.0, min(TURN_SETTLE_SECONDS,
-                                                                   budget - STOP_TAIL_RESERVE_SECONDS))
+    rem = budget.remaining() if hasattr(budget, 'remaining') and callable(budget.remaining) else budget
+    wait = TURN_SETTLE_SECONDS if rem is None else max(0.0, min(TURN_SETTLE_SECONDS, rem - STOP_TAIL_RESERVE_SECONDS))
     deadline = asyncio.get_running_loop().time() + wait
     if tasks:
         done, pending = await asyncio.wait(tasks, timeout=wait) if wait > 0 else (set(), set(tasks))

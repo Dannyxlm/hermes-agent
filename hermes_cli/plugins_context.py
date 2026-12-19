@@ -347,12 +347,14 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     def call_mcp(
         self, server: str, tool: str, arguments: Optional[dict[str, Any]] = None,
         timeout: float = 30, *, skip_if_busy: bool = False,
+        max_result_chars: int | None = None,
     ) -> dict[str, Any]:
         """Call ``tool`` on MCP ``server`` synchronously through :mod:`tools.mcp.client`'s native client
         (same trust gates, breaker, reconnect — never a parallel connection). Servers not in
         ``plugins.entries.<plugin_id>.mcp_allowlist`` raise ``PermissionError`` (default-deny). ``timeout``
-        clamps to 1–600s; results over ~64KB are truncated with a marker. A failure's ``error`` text and
-        ``_meta`` keep only generic typed fields; its ``structuredContent`` is passed through as sent.
+        clamps to 1–600s; results default to a 65,536-char cap unless the caller passes an explicit
+        ``max_result_chars`` (validated positive int, clamped to ``[1, 2_000_000]``). A failure's ``error``
+        text and ``_meta`` keep only generic typed fields; its ``structuredContent`` is passed through as sent.
 
         This is a per-server grant, deliberately not ambient authority over every configured server.
         TODO(#64228): swap the per-server allowlist for the declared capability model once it lands
@@ -365,6 +367,12 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
                 f"plugins.entries.{self.plugin_id}.mcp_allowlist in config.yaml "
                 f"to grant access (default is no MCP access)."
             )
+        if max_result_chars is None:
+            char_cap = self._MCP_RESULT_CHAR_CAP
+        elif isinstance(max_result_chars, bool) or not isinstance(max_result_chars, int) or max_result_chars <= 0:
+            raise ValueError(f"max_result_chars must be a positive integer, got {max_result_chars!r}")
+        else:
+            char_cap = min(max_result_chars, self._MCP_MAX_RESULT_CHAR_CAP)
         try:
             timeout = float(timeout)
         except (TypeError, ValueError):
@@ -374,15 +382,16 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         raw = _make_tool_handler(server, tool, timeout, skip_if_busy=skip_if_busy, typed_errors=True)(dict(arguments or {}))
         _facade().logger.debug("Plugin %s called MCP %s/%s (timeout=%ss, %d chars returned)",
                                self.manifest.name, server, tool, timeout, len(raw or ""))
-        return self._mcp_envelope(raw)
+        return self._mcp_envelope(raw, cap=char_cap)
 
-    _MCP_RESULT_CHAR_CAP = 65536
+    _MCP_RESULT_CHAR_CAP = 65_536
+    _MCP_MAX_RESULT_CHAR_CAP = 2_000_000
 
     @classmethod
-    def _mcp_envelope(cls, raw: Any) -> dict[str, Any]:
+    def _mcp_envelope(cls, raw: Any, cap: int | None = None) -> dict[str, Any]:
         """Normalize native results without losing typed failures or metadata."""
         from hermes_cli.plugins_mcp import mcp_envelope
-        return mcp_envelope(raw, cls._MCP_RESULT_CHAR_CAP)
+        return mcp_envelope(raw, cls._MCP_RESULT_CHAR_CAP if cap is None else cap)
 
     @staticmethod
     def _mcp_allowlist(plugin_id: str) -> list[str]:

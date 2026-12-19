@@ -44,20 +44,109 @@ def reconcile_process_admission(runner, event):
     return row
 
 
+_PROVEN_ADMITTED_REASONS = frozenset({'fifo_accepted', 'fifo_receipt'})
+
+
+def _owning_profile_duplicate_admission_id(runner, event) -> Optional[str]:
+    """Return the owning profile's durable FIFO admission id ONLY when producer identity, route,
+    and an admitted owning FIFO receipt (``admitted`` + ``fifo_accepted``/``fifo_receipt``) prove
+    an exact duplicate of *event*. Runs inside the owning profile's scope."""
+    import json
+    from tools.process_registry_delivery import _matches, result_path
+
+    session_id = str(event.get('session_id') or '')
+    if not session_id or event.get('started_at') is None:
+        return None
+    try:
+        record = json.loads(result_path(session_id).read_text(encoding='utf-8-sig'))
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    owner_notification = record.get('notification')
+    if not isinstance(owner_notification, dict) or not _matches(owner_notification, event):
+        return None
+    if (
+        owner_notification.get('status') == 'admitted'
+        and owner_notification.get('reason') in _PROVEN_ADMITTED_REASONS
+        and owner_notification.get('admission_id')
+    ):
+        return str(owner_notification['admission_id'])
+    from gateway.session_automation import completion_admission
+    row = completion_admission(runner, event)
+    if row is not None and row.get('admission_id'):
+        admission_id = str(row['admission_id'])
+        owner_event = dict(owner_notification.get('event') or {})
+        if owner_event:
+            settle_notification(owner_event, 'admitted', admission_id=admission_id, reason='fifo_receipt')
+        return admission_id
+    return None
+
+
+def _reconcile_or_park_cross_home_copy(runner, event, *, copy_home: Path, owner_home: Path) -> None:
+    """Handle a process-completion receipt whose ``_process_result_home`` is another served profile
+    home on this gateway than the routed owning profile.
+
+    Reconciles the conflicting copy ONLY when the owning profile proves an exact duplicate via
+    producer identity, route, and durable FIFO acceptance; otherwise visibly parks the copy in its
+    home as ``unknown`` (``cross_home_mismatch_parked``) without hot replay, deletion, or
+    cross-profile delivery.
+    """
+    from gateway.run import _profile_runtime_scope
+    from tools.process_registry_delivery import PARKED_CROSS_HOME_REASON, parked_cross_home_notification
+
+    admission_id = _owning_profile_duplicate_admission_id(runner, event)
+    with _profile_runtime_scope(copy_home, hydrate_secrets=False):
+        try:
+            copy_state = notification_state(event)
+        except ValueError:
+            logger.warning(
+                'Cross-home process completion %s in %s has unavailable/mismatched receipt; skipping replay',
+                event.get('session_id'), copy_home,
+            )
+            return
+        if copy_state is None or copy_state['status'] in {'admitted', 'terminal'}:
+            return
+        if admission_id is not None:
+            settle_notification(
+                event, 'admitted', admission_id=admission_id, reason='cross_home_duplicate_reconciled',
+            )
+            logger.info(
+                'Reconciled cross-home duplicate process completion %s in %s against admitted owning '
+                'receipt in %s (admission_id=%s)',
+                event.get('session_id'), copy_home, owner_home, admission_id,
+            )
+            return
+        if parked_cross_home_notification(copy_state):
+            return
+        settle_notification(event, 'unknown', reason=PARKED_CROSS_HOME_REASON)
+        logger.warning(
+            'Parked ambiguous cross-home process completion %s in %s (routed to %s without matching '
+            'admitted owning FIFO receipt; preserved on disk without cross-profile delivery)',
+            event.get('session_id'), copy_home, owner_home,
+        )
+
+
 async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
     """Reconcile before target classification: even /new cannot undo an accepted FIFO input.
 
     An unknown request with no receipt stays unknown. No timeout, empty lookup, retry
     budget or in-memory dedup marker authorizes repeating its side effects.
     """
+    if event.get('type') == 'completion' and event.get('_process_result_home'):
+        from hermes_constants import get_hermes_home
+        copy_home = validated_process_result_home(runner, event)
+        owner_home = get_hermes_home().resolve()
+        if copy_home is not None and copy_home.resolve() != owner_home:
+            return _reconcile_or_park_cross_home_copy(
+                runner, event, copy_home=copy_home.resolve(), owner_home=owner_home,
+            )
     state = notification_state(event)
     if state is None:
         return await runner._deliver_completion_notification_scoped(text, event, sibling_claims=sibling_claims)
     if state['status'] in {'admitted', 'terminal'}:
         return None
-    from tools.process_registry_delivery import uncertain_legacy_notification
-    if uncertain_legacy_notification(state):
-        return None  # No FIFO was attempted; a missing receipt cannot justify replay.
+    from tools.process_registry_delivery import parked_cross_home_notification, uncertain_legacy_notification
+    if uncertain_legacy_notification(state) or parked_cross_home_notification(state):
+        return None  # No FIFO was attempted or cross-home mismatch is visibly parked.
     from gateway.session_local_recovery import restore_completion_route
     restore_completion_route(runner, str(event.get('session_key') or ''))
     from gateway.session_detached import follow_detached_pin
