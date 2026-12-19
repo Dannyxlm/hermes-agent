@@ -503,7 +503,9 @@ export const deOverrides = {
       codeSkewRestartRequired:
         'Dieses Backend läuft nach einem Update mit altem Code. Starten Sie es neu, um den neuen Code zu laden.',
       rpcOutOfSync: 'App und Backend laufen in unterschiedlichen Versionen. Aktualisieren Sie beide.',
-      restartHermesFailed: 'Hermes konnte nicht neu gestartet werden'
+      restartHermesFailed: 'Hermes konnte nicht neu gestartet werden',
+      sessionWriterBusy:
+        'Dieser Chat führt gerade einen Schritt in einer anderen Hermes-Sitzung aus. Bis zum Abschluss wird der gespeicherte Verlauf angezeigt.'
     },
     actions: {
       restartHermes: 'Hermes neu starten',

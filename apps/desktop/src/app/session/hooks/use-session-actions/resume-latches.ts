@@ -1,4 +1,6 @@
-import { clearNotifications, notifyError } from '@/store/notifications'
+import { translateNow } from '@/i18n'
+import { isSessionWriterBusyRefusal } from '@/lib/gateway-rpc'
+import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { setResumeExhaustedSessionId, setResumeFailedSessionId, setResumeReattachSessionId } from '@/store/session'
 
 export interface ResumeAttemptOptions {
@@ -55,9 +57,48 @@ export function notifyResumeFailed(
   error: unknown,
   fallback: string,
   storedSessionId: string,
-  options: ResumeAttemptOptions | undefined
+  options: ResumeAttemptOptions | undefined,
+  hasReadableTranscript = false
 ): void {
-  if (!options?.reattach) {
-    notifyError(error, fallback, { id: resumeFailedToastId(storedSessionId) })
+  if (options?.reattach) {
+    return
   }
+
+  if (hasReadableTranscript && isSessionWriterBusyRefusal(error)) {
+    notify({
+      id: resumeFailedToastId(storedSessionId),
+      kind: 'info',
+      title: translateNow('desktop.readOnlyTranscriptTitle'),
+      message: translateNow('notifications.errors.sessionWriterBusy')
+    })
+
+    return
+  }
+
+  notifyError(error, fallback, { id: resumeFailedToastId(storedSessionId) })
+}
+
+/**
+ * Arm the matching resume self-heal latch and surface the failure toast.
+ *
+ * When the window is still empty (gateway resume rejected AND REST fallback
+ * failed to paint a transcript; a durable cached-tail paint counts as empty),
+ * arm `$resumeFailedSessionId` for the stranded-state retry machinery. When a
+ * readable transcript is visible, arm quiet re-attach instead so retry
+ * exhaustion never blanks the visible history behind an error overlay.
+ */
+export function recordResumeFailureOutcome(
+  error: unknown,
+  fallback: string,
+  storedSessionId: string,
+  options: ResumeAttemptOptions | undefined,
+  hasReadableTranscript: boolean
+): void {
+  if (!hasReadableTranscript) {
+    setResumeFailedSessionId(storedSessionId)
+  } else {
+    setResumeReattachSessionId(storedSessionId)
+  }
+
+  notifyResumeFailed(error, fallback, storedSessionId, options, hasReadableTranscript)
 }

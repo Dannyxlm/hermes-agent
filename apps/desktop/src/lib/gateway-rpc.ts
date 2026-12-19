@@ -144,6 +144,22 @@ export function isBusySessionModelSwitch(error: unknown): boolean {
 
 interface GatewayRefusalData {
   detail?: unknown
+  field?: unknown
+  reason?: unknown
+}
+
+/** True when `session.resume` refused adoption because another session writer
+ *  (e.g. a live TUI / CLI / sidecar turn) currently holds the turn lease
+ *  (`gateway/session_local_migration.py`). */
+export function isSessionWriterBusyRefusal(error: unknown): boolean {
+  if (!(error instanceof JsonRpcGatewayError)) {
+    return false
+  }
+
+  const data = (error.data ?? {}) as GatewayRefusalData
+  const reason = typeof data.reason === 'string' ? data.reason : error.message.trim()
+
+  return reason === 'runtime_coordination_required' && data.field === 'session_writer'
 }
 
 /** The human reason of a gateway refusal (`gateway/session_controls.py::_refusal_data`), or ''.

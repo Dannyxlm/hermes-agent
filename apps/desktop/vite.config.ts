@@ -36,6 +36,7 @@ import { fileURLToPath } from 'url'
 
 import tailwindcss from '@tailwindcss/vite'
 
+import { patchAssistantUiTapUnmount } from './scripts/assistant-ui-tap-unmount-patch.mjs'
 import { withCompilerCache } from './scripts/compiler-cache.mjs'
 
 // The runner loads this as ESM without the default bundler's CJS globals.
@@ -137,7 +138,7 @@ const emojibaseAssets = () => ({
 
 export default defineConfig(({ command }) => ({
   base: './',
-  plugins: [react(), cachedCompilerPass(command), tailwindcss(), emojibaseAssets()],
+  plugins: [react(), cachedCompilerPass(command), tailwindcss(), emojibaseAssets(), patchAssistantUiTapUnmount(command)],
   css: {
     // Pin an explicit (empty) PostCSS config. Tailwind is handled entirely by
     // `@tailwindcss/vite`, so the renderer needs no PostCSS plugins — and

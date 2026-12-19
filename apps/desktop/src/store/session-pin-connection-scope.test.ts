@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { batch } from 'nanostores'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesConnection } from '@/global'
@@ -20,7 +21,7 @@ import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $sessions, setConnection } from '@/store/session'
 
-import { resetSessionPinMirror, watchSessionPins } from './session-pin-sync'
+import { _resetSessionPinRefusalsForTests, resetSessionPinMirror, watchSessionPins } from './session-pin-sync'
 
 const PIN_KEY = 'hermes.desktop.pinnedSessions'
 
@@ -51,6 +52,7 @@ beforeEach(() => {
   $sessions.set([])
   $pinnedSessionIds.set([])
   resetSessionPinMirror()
+  _resetSessionPinRefusalsForTests()
   patch.mockClear()
 })
 
@@ -58,6 +60,7 @@ afterEach(() => {
   $sessions.set([])
   $pinnedSessionIds.set([])
   resetSessionPinMirror()
+  _resetSessionPinRefusalsForTests()
 })
 
 describe('desktop pin list is connection-scoped, not profile-scoped', () => {
@@ -239,5 +242,74 @@ describe('upgrade from per-profile pin keys is server-authoritative', () => {
     expect(patch).not.toHaveBeenCalledWith('s1', true, expect.anything())
     expect(readKey(legacyKey('default'))).toBe(JSON.stringify(['s1']))
     expect(readKey(legacyKey('k9'))).toBe(JSON.stringify(['s1']))
+  })
+
+  it('keeps a 403 refusal suppressed across a real localStorage gateway switch (A -> B -> A) without blocking B', async () => {
+    const gwA = { ...remote('work', 'https://gw-a.example'), connectionId: 'gw-a' } as HermesConnection
+    const gwB = { ...remote('work', 'https://gw-b.example'), connectionId: 'gw-b' } as HermesConnection
+
+    setConnection(gwA)
+    patch.mockRejectedValueOnce(new Error('403: {"detail":"permission_denied"}'))
+    $sessions.set([row('ro-1', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    pinSession('ro-1')
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Switch to gateway B: same pin id is NOT blocked by gwA's 403 refusal.
+    setConnection(gwB)
+    $sessions.set([row('ro-1', { connection_id: 'gw-b', pinned: false, profile: 'work' })])
+    pinSession('ro-1')
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    // Switch BACK to gateway A: localStorage reloads ['ro-1'] under rescope (NOT a user toggle),
+    // so gwA's cached 403 refusal suppresses any repeat PATCH when gwA's row loads.
+    setConnection(gwA)
+    expect($pinnedSessionIds.get()).toEqual(['ro-1'])
+    $sessions.set([row('ro-1', { connection_id: 'gw-a', profile: 'work' })])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps a 403 refusal suppressed when gateway switches (A -> B -> A) run inside nanostores batch()', async () => {
+    // Regression: profile.ts calls setConnection() inside batch(), which defers
+    // $pinnedSessionIds listeners until after rescopeConnectionScopedStores() returns.
+    const gwA = { ...remote('work', 'https://gw-a-batch.example'), connectionId: 'gw-a-batch' } as HermesConnection
+    const gwB = { ...remote('work', 'https://gw-b-batch.example'), connectionId: 'gw-b-batch' } as HermesConnection
+
+    batch(() => {
+      setConnection(gwA)
+      $activeGatewayProfile.set('work')
+    })
+    patch.mockRejectedValueOnce(new Error('403: {"detail":"permission_denied"}'))
+    $sessions.set([row('ro-batch', { connection_id: 'gw-a-batch', pinned: false, profile: 'work' })])
+    pinSession('ro-batch')
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Switch to gwB inside batch(): same pin id is NOT blocked by gwA's refusal.
+    batch(() => {
+      setConnection(gwB)
+      $activeGatewayProfile.set('work')
+    })
+    $sessions.set([row('ro-batch', { connection_id: 'gw-b-batch', pinned: false, profile: 'work' })])
+    pinSession('ro-batch')
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    // Switch BACK to gwA inside batch(): deferred $pinnedSessionIds listener must NOT
+    // misread the rescoped localStorage reload as an explicit user toggle.
+    batch(() => {
+      setConnection(gwA)
+      $activeGatewayProfile.set('work')
+    })
+    expect($pinnedSessionIds.get()).toEqual(['ro-batch'])
+    $sessions.set([row('ro-batch', { connection_id: 'gw-a-batch', profile: 'work' })])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    $activeGatewayProfile.set('default')
   })
 })

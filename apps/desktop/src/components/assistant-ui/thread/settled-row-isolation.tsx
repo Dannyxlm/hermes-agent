@@ -104,6 +104,16 @@ function sameSnapshot(a: SettledSnapshot, b: SettledSnapshot, ids: readonly stri
   return sameSnapshotFlags(a, b) && sameSnapshotMeta(a, b, ids) && sameSnapshotRefs(a, b)
 }
 
+function allIdsPresent(messages: ThreadMessagesLike, currentIds: readonly string[]): boolean {
+  for (let i = 0; i < currentIds.length; i += 1) {
+    if (threadMessageById(messages, currentIds[i]!) === undefined) {
+      return false
+    }
+  }
+
+  return true
+}
+
 export function findUseEffectsSymbol(client: AssistantClient): symbol | undefined {
   return Object.getOwnPropertySymbols(client).find(sym => sym.description === 'assistant-ui.store.useEffects')
 }
@@ -198,6 +208,21 @@ function createSettledController(
         return
       }
 
+      const messages = parentAui.thread().getState().messages as ThreadMessagesLike
+
+      // A sliding-window refresh or stream-to-stored swap can replace this row's
+      // message ids before TurnRow re-renders with the new `ids`. Notifying
+      // descendants now forces mounted MessageByIdProvider / MessagePart children
+      // to look up a vanished id (`useClientLookup: Key "..." not found`), tearing
+      // down the row mid-render. Hold the notification until `sync()` delivers
+      // the updated ids (or React unmounts the row).
+      if (!allIdsPresent(messages, ids)) {
+        dirty = true
+        snapshot = null
+
+        return
+      }
+
       if (!settled) {
         dirty = false
         snapshot = null
@@ -226,10 +251,12 @@ function createSettledController(
       ids = nextIds
       settled = nextSettled
 
+      const messages = parentAui.thread().getState().messages as ThreadMessagesLike
+
       if (!nextSettled) {
         snapshot = null
 
-        if (wasSettled && dirty) {
+        if ((wasSettled || idsChanged) && dirty && allIdsPresent(messages, nextIds)) {
           dirty = false
           notifyLocal()
         }
@@ -238,6 +265,13 @@ function createSettledController(
       }
 
       if (!wasSettled || idsChanged) {
+        if (!allIdsPresent(messages, nextIds)) {
+          snapshot = null
+          dirty = true
+
+          return
+        }
+
         const next = readSnapshot(nextIds)
 
         if (dirty && (!snapshot || !sameSnapshot(snapshot, next, nextIds))) {

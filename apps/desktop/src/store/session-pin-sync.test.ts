@@ -1,8 +1,12 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { setSessionPinnedRemote } from '@/api/sessions'
+import type { HermesConnection } from '@/global'
 import type { SessionInfo } from '@/types/hermes'
 
-const patch = vi.fn<(id: string, pinned: boolean, profile?: null | string) => Promise<{ ok: boolean }>>(() =>
+type PinScope = Parameters<typeof setSessionPinnedRemote>[2]
+
+const patch = vi.fn<(id: string, pinned: boolean, profile?: PinScope) => Promise<{ ok: boolean }>>(() =>
   Promise.resolve({ ok: true })
 )
 
@@ -10,15 +14,26 @@ vi.mock('@/hermes', () => ({
   // The layout store reaches the profile store, which sets the request profile
   // at import time; this suite only cares about the pin call.
   setApiRequestProfile: () => {},
-  setSessionPinnedRemote: (id: string, pinned: boolean, profile?: null | string) => patch(id, pinned, profile)
+  setSessionPinnedRemote: (id: string, pinned: boolean, profile?: PinScope) => patch(id, pinned, profile)
 }))
 
-import { $pinnedSessionIds } from '@/store/layout'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $cronSessions, $messagingSessions, $sessions, applySessionTitle, touchSessionActivity } from '@/store/session'
+import { $cronRunReadOnlyVerdicts, $sessionWriteVerdicts, recordSessionWriteVerdict } from '@/store/read-only-transcript'
+import {
+  $connection,
+  $cronSessions,
+  $messagingSessions,
+  $sessions,
+  applySessionTitle,
+  setConnection,
+  touchSessionActivity
+} from '@/store/session'
 
 import {
   $unconfirmedPinWrites,
+  _resetSessionPinRefusalsForTests,
   forgetPinSyncState,
   localPinToggleCount,
   resetSessionPinMirror,
@@ -39,6 +54,11 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
+  $primaryGatewayRoute.set({ connectionId: null, mode: null })
+  $activeGatewayProfile.set('default')
+  $connection.set(null)
+  $sessionWriteVerdicts.set(new Map())
+  $cronRunReadOnlyVerdicts.set(new Map())
   $sessions.set([])
   $cronSessions.set([])
   $messagingSessions.set([])
@@ -47,14 +67,21 @@ beforeEach(() => {
   // bookkeeping would otherwise suppress the next test's PATCH (or fence out
   // its page). Same reset the gateway switch uses.
   resetSessionPinMirror()
+  _resetSessionPinRefusalsForTests()
   patch.mockClear()
 })
 
 afterEach(() => {
+  $primaryGatewayRoute.set({ connectionId: null, mode: null })
+  $activeGatewayProfile.set('default')
+  $connection.set(null)
+  $sessionWriteVerdicts.set(new Map())
+  $cronRunReadOnlyVerdicts.set(new Map())
   $sessions.set([])
   $cronSessions.set([])
   $messagingSessions.set([])
   $pinnedSessionIds.set([])
+  _resetSessionPinRefusalsForTests()
 })
 
 describe('watchSessionPins', () => {
@@ -864,5 +891,346 @@ describe('watchSessionPins remote pull', () => {
     // The active profile's row is authoritative, so the pin is dropped.
     expect($pinnedSessionIds.get()).toEqual([])
     $activeGatewayProfile.set('default')
+  })
+})
+
+describe('authoritative pin skip and 403 refusal caching', () => {
+  const remoteConn = (overrides: Partial<HermesConnection> = {}): HermesConnection =>
+    ({
+      authMode: 'token',
+      baseUrl: 'https://gw-a.example:8443',
+      connectionId: 'gw-a',
+      mode: 'remote',
+      profile: 'work',
+      remoteIdentity: 'alice@example.com',
+      token: 'tok-a',
+      wsUrl: 'wss://gw-a.example:8443/ws',
+      ...overrides
+    }) as HermesConnection
+
+  it('skips redundant PATCH when an authoritative server snapshot already confirms pinned=true', async () => {
+    // Pin is held locally before the server list loads (boot / post-rescope replay).
+    $pinnedSessionIds.set(['root-confirmed'])
+    await flush()
+    expect(patch).not.toHaveBeenCalled()
+
+    // Authoritative server row confirms pinned=true (even under a compressed tip).
+    $sessions.set([row('tip-confirmed', { _lineage_root_id: 'root-confirmed', pinned: true, profile: 'work' })])
+    await flush()
+
+    expect(patch).not.toHaveBeenCalled()
+    expect($pinnedSessionIds.get()).toEqual(['root-confirmed'])
+    expect($unconfirmedPinWrites.get().has('root-confirmed')).toBe(false)
+
+    // Even after a mirror reset, reloading the authoritative server row does not re-PATCH.
+    resetSessionPinMirror()
+    $sessions.set([row('tip-confirmed-2', { _lineage_root_id: 'root-confirmed', pinned: true, profile: 'work' })])
+    await flush()
+
+    expect(patch).not.toHaveBeenCalled()
+    expect($pinnedSessionIds.get()).toEqual(['root-confirmed'])
+  })
+
+  it('does not skip re-pin PATCH when a non-optimistic pinned=true row is fenced by an unconfirmed unpin', async () => {
+    // Adopt an authoritative server pin first.
+    $sessions.set([row('flip-back', { pinned: true, profile: 'work' })])
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual(['flip-back'])
+    patch.mockClear()
+
+    // User unpins: PATCH { pinned: false } arms the unconfirmed guard with value=false.
+    $pinnedSessionIds.set([])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+    expect(patch).toHaveBeenLastCalledWith('flip-back', false, 'work')
+    expect($unconfirmedPinWrites.get().has('flip-back')).toBe(true)
+
+    // A stale pre-unpin server page arrives with non-optimistic pinned=true.
+    // The write guard fences it out of $pinnedSessionIds, leaving the stale row in $sessions.
+    $sessions.set([row('flip-back', { pinned: true, profile: 'work' })])
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual([])
+
+    // User re-pins inside the guard window: the stale non-optimistic pinned=true row
+    // must NOT suppress PATCH { pinned: true }, or the next pinned=false page drops the re-pin.
+    $pinnedSessionIds.set(['flip-back'])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+    expect(patch).toHaveBeenLastCalledWith('flip-back', true, 'work')
+
+    // A delayed page from the earlier unpin arrives with pinned=false -> fenced by the re-pin guard.
+    $sessions.set([row('flip-back', { pinned: false, profile: 'work' })])
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual(['flip-back'])
+  })
+
+  it('still calls PATCH for an optimistic-only local pin (including value copies and post-reset)', async () => {
+    const deferred = Promise.withResolvers<{ ok: boolean }>()
+    patch.mockImplementationOnce(() => deferred.promise)
+
+    $sessions.set([row('optimistic-only', { pinned: false, profile: 'work' })])
+    $pinnedSessionIds.set(['optimistic-only'])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+    expect($sessions.get()[0].pinned).toBe(true)
+
+    // Value-copying the painted row must keep the optimistic marker so a retry still PATCHes.
+    touchSessionActivity('optimistic-only', { at: 500, preview: 'echo' })
+    deferred.reject(new Error('offline'))
+    await flush()
+    await flush()
+
+    $messagingSessions.set([row('trigger')])
+    await flush()
+
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    // Even if resetSessionPinMirror() clears bookkeeping while only the optimistic row is cached,
+    // the next reconcile still PATCHes because no authoritative server row confirmed pinned=true.
+    resetSessionPinMirror()
+    $messagingSessions.set([row('trigger-2')])
+    await flush()
+
+    expect(patch).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    ['permission_denied', '403: {"detail":"permission_denied"}'],
+    ['session_read_only', '403: {"detail":"session_read_only"}'],
+    ['ipc session_read_only', "Error invoking remote method 'hermes:api': Error: 403: session_read_only"]
+  ])(
+    'caches explicit 403 (%s) across resetSessionPinMirror scoped to (backend, profile, lineage, intent)',
+    async (_label, errorMessage) => {
+      patch.mockRejectedValueOnce(new Error(errorMessage))
+
+      $sessions.set([
+        row('tip-1', {
+          _lineage_ids: ['root-ro', 'tip-1'],
+          _lineage_root_id: 'root-ro',
+          pinned: false,
+          profile: 'work'
+        })
+      ])
+      $pinnedSessionIds.set(['root-ro'])
+      await flush()
+      await flush()
+      expect(patch).toHaveBeenCalledTimes(1)
+
+      // Rescope clears mirror bookkeeping, but the 403 refusal persists for the same
+      // (backend, profile, lineage, intent) — including across compression tip rotation.
+      resetSessionPinMirror()
+      $sessions.set([
+        row('tip-2', {
+          _lineage_ids: ['root-ro', 'tip-1', 'tip-2'],
+          _lineage_root_id: 'root-ro',
+          profile: 'work'
+        })
+      ])
+      await flush()
+
+      expect(patch).toHaveBeenCalledTimes(1)
+
+      // Different lineage in the same profile is NOT suppressed.
+      $sessions.set([
+        ...$sessions.get(),
+        row('other-chat', { pinned: false, profile: 'work' })
+      ])
+      pinSession('other-chat')
+      await flush()
+
+      expect(patch).toHaveBeenCalledTimes(2)
+      expect(patch).toHaveBeenLastCalledWith('other-chat', true, 'work')
+
+      // Same lineage in a different profile is NOT suppressed.
+      $activeGatewayProfile.set('personal')
+      resetSessionPinMirror()
+      $sessions.set([
+        row('tip-personal', {
+          _lineage_root_id: 'root-ro',
+          pinned: false,
+          profile: 'personal'
+        })
+      ])
+      await flush()
+
+      expect(patch).toHaveBeenCalledTimes(3)
+      expect(patch).toHaveBeenLastCalledWith('root-ro', true, 'personal')
+
+      // Different intent (unpin=false) on the refused (backend, work, root-ro) is NOT suppressed.
+      $activeGatewayProfile.set('work')
+      $sessions.set([
+        row('tip-2', {
+          _lineage_ids: ['root-ro', 'tip-1', 'tip-2'],
+          _lineage_root_id: 'root-ro',
+          pinned: false,
+          profile: 'work'
+        })
+      ])
+      await flush()
+      patch.mockClear()
+
+      unpinSession('root-ro')
+      await flush()
+
+      expect(patch).toHaveBeenCalledWith('root-ro', false, 'work')
+    }
+  )
+
+  it('does not suppress a second connection and clears refusal on identity change', async () => {
+    const connA = remoteConn({
+      baseUrl: 'https://gw-a.example:8443',
+      connectionId: 'gw-a',
+      remoteIdentity: 'viewer@example.com',
+      token: 'tok-a'
+    })
+    const connB = remoteConn({
+      baseUrl: 'https://gw-b.example:8443',
+      connectionId: 'gw-b',
+      remoteIdentity: 'viewer@example.com',
+      token: 'tok-b'
+    })
+
+    setConnection(connA)
+    patch.mockRejectedValueOnce(new Error('403: {"detail":"permission_denied"}'))
+    $sessions.set([row('shared-id', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    $pinnedSessionIds.set(['shared-id'])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Still suppressed on connA after rescope.
+    resetSessionPinMirror()
+    $sessions.set([row('shared-id', { connection_id: 'gw-a', profile: 'work' })])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Second connection (gw-b) with identical profile/lineage/intent is NOT blocked by gw-a's refusal.
+    setConnection(connB)
+    $sessions.set([row('shared-id', { connection_id: 'gw-b', pinned: false, profile: 'work' })])
+    $pinnedSessionIds.set(['shared-id'])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+    expect(patch).toHaveBeenLastCalledWith('shared-id', true, { connectionId: 'gw-b', profile: 'work' })
+
+    // Returning to connA with a NEW auth identity clears connA's refusal and re-attempts.
+    setConnection({ ...connA, remoteIdentity: 'owner@example.com' })
+    $sessions.set([row('shared-id', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    $pinnedSessionIds.set(['shared-id'])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(3)
+    expect(patch).toHaveBeenLastCalledWith('shared-id', true, { connectionId: 'gw-a', profile: 'work' })
+  })
+
+  it('clears cached 403 refusal and retries immediately when identity changes on the same connection', async () => {
+    const connA = remoteConn({
+      baseUrl: 'https://gw-a.example:8443',
+      connectionId: 'gw-a',
+      remoteIdentity: 'viewer@example.com',
+      token: 'tok-1'
+    })
+
+    setConnection(connA)
+    patch.mockRejectedValueOnce(new Error('403: {"detail":"permission_denied"}'))
+    $sessions.set([row('id-change', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    $pinnedSessionIds.set(['id-change'])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Rescope with same identity remains suppressed.
+    resetSessionPinMirror()
+    $messagingSessions.set([row('unrelated', { connection_id: 'gw-a' })])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Identity changes on the SAME backend -> refusal cleared and PATCH re-attempted automatically.
+    setConnection({ ...connA, remoteIdentity: 'owner@example.com' })
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+    expect(patch).toHaveBeenLastCalledWith('id-change', true, { connectionId: 'gw-a', profile: 'work' })
+  })
+
+  it('clears cached 403 refusal and retries on permission change', async () => {
+    const connA = remoteConn({ connectionId: 'gw-a' })
+    setConnection(connA)
+
+    patch.mockRejectedValueOnce(new Error('403: {"detail":"session_read_only"}'))
+    $sessions.set([row('perm-chat', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    $pinnedSessionIds.set(['perm-chat'])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    resetSessionPinMirror()
+    $messagingSessions.set([row('unrelated', { connection_id: 'gw-a' })])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    recordSessionWriteVerdict('perm-chat', true, { connectionId: 'gw-a', profile: 'work' })
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+    expect(patch).toHaveBeenLastCalledWith('perm-chat', true, { connectionId: 'gw-a', profile: 'work' })
+  })
+
+  it('clears cached 403 refusal and retries on explicit user toggle', async () => {
+    const connA = remoteConn({ connectionId: 'gw-a' })
+    setConnection(connA)
+
+    patch.mockRejectedValueOnce(new Error('403: {"detail":"permission_denied"}'))
+    $sessions.set([row('user-retry', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    $pinnedSessionIds.set(['user-retry'])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Server page drops the un-persisted pin without triggering another PATCH across rescope.
+    resetSessionPinMirror()
+    $sessions.set([row('user-retry', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+    expect($pinnedSessionIds.get()).not.toContain('user-retry')
+
+    // User explicitly clicks Pin again -> refusal cleared and PATCH re-attempted.
+    pinSession('user-retry')
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+    expect(patch).toHaveBeenLastCalledWith('user-retry', true, { connectionId: 'gw-a', profile: 'work' })
+  })
+
+  it.each([
+    ['direct 401', '401: Unauthorized'],
+    ['ipc 401', "Error invoking remote method 'hermes:api': Error: 401: Unauthorized"],
+    ['401 with permission_denied text', '401: {"detail":"permission_denied"}']
+  ])('NEVER caches %s auth errors across resetSessionPinMirror or token refresh', async (_label, authError) => {
+    const connA = remoteConn({ connectionId: 'gw-a', token: 'expired-tok' })
+    setConnection(connA)
+
+    patch.mockRejectedValueOnce(new Error(authError))
+    $sessions.set([row('auth-retry', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    $pinnedSessionIds.set(['auth-retry'])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // Unrelated sidebar refreshes still don't hammer the expired session before re-auth.
+    $messagingSessions.set([row('noise', { connection_id: 'gw-a' })])
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(1)
+
+    // After resetSessionPinMirror() (reconnect / rescope), 401 is NOT cached -> retries cleanly.
+    patch.mockRejectedValueOnce(new Error(authError))
+    resetSessionPinMirror()
+    $sessions.set([row('auth-retry', { connection_id: 'gw-a', pinned: false, profile: 'work' })])
+    await flush()
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(2)
+
+    // Token refresh on the same connection also retries immediately and succeeds.
+    setConnection({ ...connA, token: 'fresh-tok' })
+    await flush()
+    expect(patch).toHaveBeenCalledTimes(3)
+    expect(patch).toHaveBeenLastCalledWith('auth-retry', true, { connectionId: 'gw-a', profile: 'work' })
   })
 })

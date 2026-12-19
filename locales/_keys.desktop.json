@@ -2522,6 +2522,7 @@
     "notifications.errors.openaiTtsNeedsKey",
     "notifications.errors.restartHermesFailed",
     "notifications.errors.rpcOutOfSync",
+    "notifications.errors.sessionWriterBusy",
     "notifications.errors.storageFailure",
     "notifications.hide",
     "notifications.installMethodUnsupportedTitle",

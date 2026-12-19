@@ -194,7 +194,9 @@ export const ruOverrides = {
           ? 'Сервер вернул ошибку. Попробуйте ещё раз.'
           : `Сервер вернул ошибку (${status}). Попробуйте ещё раз.`,
       openaiRejectedApiKey: 'OpenAI отклонил API-ключ.',
-      openaiTtsNeedsKey: 'Для TTS OpenAI нужен VOICE_TOOLS_OPENAI_KEY или OPENAI_API_KEY.'
+      openaiTtsNeedsKey: 'Для TTS OpenAI нужен VOICE_TOOLS_OPENAI_KEY или OPENAI_API_KEY.',
+      sessionWriterBusy:
+        'Этот чат сейчас выполняется в другой сессии Hermes. Показана сохранённая история до завершения.'
     },
     voice: {
       configureSpeechToText: 'Настройте распознавание речи, чтобы использовать голосовой режим.',

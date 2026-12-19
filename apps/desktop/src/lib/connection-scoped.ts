@@ -129,9 +129,17 @@ interface ScopedEntry<T> {
 let activeConnection: ConnectionScopeDescriptor | null | undefined
 let activeSuffix = ''
 let activeGatewaySuffix = ''
+let rescopingDepth = 0
+
+/** True while `rescopeConnectionScopedStores` is reloading scoped atoms from
+ *  storage for a switched connection (as opposed to an explicit user write). */
+export function isRescopingConnectionScopedStores(): boolean {
+  return rescopingDepth > 0
+}
 
 const registry: ScopedEntry<any>[] = []
 const scopeListeners = new Set<() => void>()
+const reloadListeners = new Set<(reloaded: ReadonlySet<WritableAtom<any>>) => void>()
 
 function suffixFor(entry: Pick<ScopedEntry<unknown>, 'includeProfile'>): string {
   return connectionScopeSuffix(activeConnection, entry.includeProfile)
@@ -149,6 +157,17 @@ export function onConnectionScopeChange(listener: () => void): () => void {
   scopeListeners.add(listener)
 
   return () => void scopeListeners.delete(listener)
+}
+
+/** Observe completion of a connection-scope reload (fires AFTER scoped atoms
+ *  have loaded the new connection's stored values, BEFORE any enclosing
+ *  nanostores `batch()` drains deferred atom listeners). */
+export function onConnectionScopeReloaded(
+  listener: (reloaded: ReadonlySet<WritableAtom<any>>) => void
+): () => void {
+  reloadListeners.add(listener)
+
+  return () => void reloadListeners.delete(listener)
 }
 
 function loadEntry<T>(entry: ScopedEntry<T>): T {
@@ -247,20 +266,34 @@ export function rescopeConnectionScopedStores(connection: ConnectionScopeDescrip
     }
   }
 
-  for (const entry of registry) {
-    const entrySuffix = suffixFor(entry)
+  const reloadedAtoms = new Set<WritableAtom<any>>()
+  rescopingDepth += 1
 
-    if (entrySuffix === entry.suffix) {
-      continue
+  try {
+    for (const entry of registry) {
+      const entrySuffix = suffixFor(entry)
+
+      if (entrySuffix === entry.suffix) {
+        continue
+      }
+
+      entry.suffix = entrySuffix
+      entry.applying = true
+
+      try {
+        entry.$value.set(loadEntry(entry))
+        reloadedAtoms.add(entry.$value)
+      } finally {
+        entry.applying = false
+      }
     }
+  } finally {
+    rescopingDepth -= 1
+  }
 
-    entry.suffix = entrySuffix
-    entry.applying = true
-
-    try {
-      entry.$value.set(loadEntry(entry))
-    } finally {
-      entry.applying = false
+  if (reloadedAtoms.size > 0) {
+    for (const listener of reloadListeners) {
+      listener(reloadedAtoms)
     }
   }
 }

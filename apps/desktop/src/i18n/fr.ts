@@ -504,7 +504,9 @@ export const frOverrides = {
       codeSkewRestartRequired:
         "Ce backend exécute encore l'ancien code après une mise à jour. Redémarrez-le pour charger le nouveau code.",
       rpcOutOfSync: "L'application et le backend ne sont pas sur la même version. Mettez-les tous les deux à jour.",
-      restartHermesFailed: 'Impossible de redémarrer Hermes'
+      restartHermesFailed: 'Impossible de redémarrer Hermes',
+      sessionWriterBusy:
+        "Ce chat exécute un tour dans une autre session Hermes. Affichage de l'historique enregistré jusqu'à la fin."
     },
     actions: {
       restartHermes: 'Redémarrer Hermes',

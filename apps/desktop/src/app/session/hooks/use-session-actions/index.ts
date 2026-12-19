@@ -160,7 +160,12 @@ import {
   rereadPageAfterResumeBarrier
 } from './resume-barrier-reread'
 import { beginResumeDisplay } from './resume-display'
-import { clearResumeToasts, notifyResumeFailed, type ResumeAttemptOptions } from './resume-latches'
+import {
+  clearResumeToasts,
+  notifyResumeFailed,
+  recordResumeFailureOutcome,
+  type ResumeAttemptOptions
+} from './resume-latches'
 import { closeSettingsRoute, isSameSelectedSession, openResumeGateway, primaryResumeParams, rememberResolvedResumeOwner, resolveResumeOwner, sessionRouteOwnerForWindow } from './resume-owner'
 import { coldTranscriptPrefetch } from './resume-prefetch'
 import {
@@ -2113,26 +2118,13 @@ export function useSessionActions({
           return
         }
 
-        if (viewMessagesForReconcile().length === 0) {
-          // Arm the self-heal ONLY when the window is still empty: the gateway
-          // resume rejected AND the REST fallback failed to paint a transcript.
-          // A durable cached-tail paint counts as EMPTY here — it's provisional
-          // display, not proof of a live transcript, and must not mask the
-          // stranded state from the retry machinery.
-          // That is the exact stranded state the loader latches on
-          // (messagesEmpty && !activeSessionId), and matches $resumeFailedSessionId's
-          // documented contract. If the REST fallback DID paint history, the
-          // window is readable — arming here would needlessly auto-retry and,
-          // once retries exhaust, blank that visible transcript behind the
-          // exhausted-state error overlay (a regression vs. plain fallback success).
-          setResumeFailedSessionId(storedSessionId)
-        } else {
-          // Readable, but detached: a turn still running there never streams
-          // in. Re-attach quietly (use-resume-reattach), no error overlay.
-          setResumeReattachSessionId(storedSessionId)
-        }
-
-        notifyResumeFailed(err, copy.resumeFailed, storedSessionId, options)
+        recordResumeFailureOutcome(
+          err,
+          copy.resumeFailed,
+          storedSessionId,
+          options,
+          viewMessagesForReconcile().length > 0
+        )
       } finally {
         displayRead.release()
 

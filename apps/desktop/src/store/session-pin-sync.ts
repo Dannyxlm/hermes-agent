@@ -25,10 +25,16 @@ import { atom, batch } from 'nanostores'
 
 import { ambientOwnerConnectionId } from '@/api/client'
 import { setSessionPinnedRemote } from '@/hermes'
-import { onConnectionScopeChange } from '@/lib/connection-scoped'
+import {
+  connectionScopeSuffix,
+  isRescopingConnectionScopedStores,
+  onConnectionScopeChange,
+  onConnectionScopeReloaded
+} from '@/lib/connection-scoped'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
+import { $cronRunReadOnlyVerdicts, $sessionWriteVerdicts } from '@/store/read-only-transcript'
 import {
   $connection,
   $cronSessions,
@@ -48,6 +54,269 @@ import type { SessionInfo } from '@/types/hermes'
 // user toggles it or the connection scope resets. Never reassert it on every
 // unrelated sidebar update.
 const mirrored = new Set<string>()
+
+interface PinBackendIdentity {
+  backend: string
+  baseUrl: string
+  identity: string
+  owner: string
+}
+
+interface PinRefusalEntry {
+  backend: string
+  baseUrl: string
+  identity: string
+  intent: boolean
+  lineage: string
+  owner: string
+  pinIds: Set<string>
+  profile: string
+}
+
+// Explicit 403 permission/read-only refusals cached by (backend, profile, lineage, intent).
+// Survives `resetSessionPinMirror()` across rescopes so read-only or foreign-owned pinned
+// chats do not cause repeat 403 PATCH storms, while clearing on permission/identity change
+// or explicit user toggle/retry. 401 auth errors are NEVER cached here.
+const refusedPinWrites = new Map<string, PinRefusalEntry>()
+
+let lastSeenPinnedIds = new Set<string>()
+let lastSeenConnectionBackend: string | null = null
+let lastSeenConnectionIdentity: string | null = null
+let lastSeenWriteVerdicts: ReadonlyMap<string, boolean> = new Map()
+let lastSeenCronReadOnlyVerdicts: ReadonlyMap<string, boolean> = new Map()
+
+const IPC_ERROR_PREFIX_RE = /^Error invoking remote method '[^']+': Error: /
+const EXPLICIT_403_REASON_RE = /\b(?:permission_denied|(?:cron_)?session_read_only)\b/i
+
+function pinBackendIdentity(connectionId?: null | string): PinBackendIdentity {
+  const connection = $connection.get()
+  const primary = $primaryGatewayRoute.get()
+  const explicitOwner = connectionId?.trim() || ''
+  const activeOwner =
+    connection?.connectionId?.trim() ||
+    ambientOwnerConnectionId()?.trim() ||
+    (primary.mode === 'local' ? 'local' : primary.connectionId?.trim()) ||
+    ''
+  const owner = explicitOwner || activeOwner
+  const targetsActive = !explicitOwner || explicitOwner === activeOwner
+  const scope = targetsActive ? connectionScopeSuffix(connection, false) : ''
+  const localBaseUrl =
+    targetsActive && connection?.mode !== 'remote' ? (connection?.baseUrl?.trim() ?? '') : ''
+  const backend = JSON.stringify([owner, scope, localBaseUrl])
+  const identity =
+    targetsActive && connection
+      ? JSON.stringify([
+          connection.mode ?? '',
+          connection.authMode ?? '',
+          connection.remoteIdentity?.trim() ?? '',
+          connection.token?.trim() ?? ''
+        ])
+      : ''
+
+  return {
+    backend,
+    baseUrl: targetsActive ? (connection?.baseUrl?.trim() ?? '') : '',
+    identity,
+    owner
+  }
+}
+
+function pinRefusalKey(backend: string, profile: string, lineage: string, intent: boolean): string {
+  return JSON.stringify([backend, profile, lineage, intent])
+}
+
+function pinWriteHttpStatus(err: unknown): number | null {
+  if (typeof err === 'object' && err !== null) {
+    const record = err as { status?: unknown; statusCode?: unknown }
+
+    if (typeof record.status === 'number') {
+      return record.status
+    }
+
+    if (typeof record.statusCode === 'number') {
+      return record.statusCode
+    }
+  }
+
+  const message = (err instanceof Error ? err.message : String(err ?? '')).replace(IPC_ERROR_PREFIX_RE, '')
+  const match = /^(\d{3}):/.exec(message)
+
+  return match ? Number(match[1]) : null
+}
+
+function isExplicit403PinRefusal(err: unknown): boolean {
+  if (pinWriteHttpStatus(err) !== 403) {
+    return false
+  }
+
+  const parts: string[] = [err instanceof Error ? err.message : String(err ?? '')]
+
+  if (typeof err === 'object' && err !== null) {
+    const record = err as { detail?: unknown; reason?: unknown }
+
+    if (typeof record.detail === 'string') {
+      parts.push(record.detail)
+    }
+
+    if (typeof record.reason === 'string') {
+      parts.push(record.reason)
+    }
+  }
+
+  return EXPLICIT_403_REASON_RE.test(parts.join(' '))
+}
+
+function recordPinWriteRefusal(entry: Omit<PinRefusalEntry, 'pinIds'> & { pinId: string }): void {
+  const key = pinRefusalKey(entry.backend, entry.profile, entry.lineage, entry.intent)
+  const existing = refusedPinWrites.get(key)
+
+  if (existing && existing.identity === entry.identity) {
+    existing.pinIds.add(entry.pinId)
+    existing.pinIds.add(entry.lineage)
+
+    return
+  }
+
+  refusedPinWrites.set(key, {
+    backend: entry.backend,
+    baseUrl: entry.baseUrl,
+    identity: entry.identity,
+    intent: entry.intent,
+    lineage: entry.lineage,
+    owner: entry.owner,
+    pinIds: new Set([entry.pinId, entry.lineage]),
+    profile: entry.profile
+  })
+}
+
+function resolvePinProfile(profile?: null | string, row?: SessionInfo): string {
+  return normalizeProfileKey(profile?.trim() || row?.profile?.trim() || $activeGatewayProfile.get())
+}
+
+function isPinWriteRefused(
+  pinId: string,
+  intent: boolean,
+  row?: SessionInfo,
+  profile?: null | string,
+  connectionId?: null | string
+): boolean {
+  const resolvedProfile = resolvePinProfile(profile, row)
+  const resolvedLineage = row ? sessionPinId(row) : pinId
+  const currentBackend = pinBackendIdentity(connectionId ?? row?.connection_id)
+  const key = pinRefusalKey(currentBackend.backend, resolvedProfile, resolvedLineage, intent)
+  const entry = refusedPinWrites.get(key)
+
+  if (!entry) {
+    return false
+  }
+
+  if (entry.identity !== currentBackend.identity) {
+    refusedPinWrites.delete(key)
+
+    return false
+  }
+
+  entry.pinIds.add(pinId)
+
+  return true
+}
+
+function clearRefusalForRow(row: SessionInfo, intent?: boolean): void {
+  const lineage = sessionPinId(row)
+  const profile = resolvePinProfile(row.profile, row)
+  const { backend } = pinBackendIdentity(row.connection_id)
+
+  if (typeof intent === 'boolean') {
+    refusedPinWrites.delete(pinRefusalKey(backend, profile, lineage, intent))
+
+    return
+  }
+
+  refusedPinWrites.delete(pinRefusalKey(backend, profile, lineage, true))
+  refusedPinWrites.delete(pinRefusalKey(backend, profile, lineage, false))
+}
+
+function clearRefusalsForExplicitToggle(pinId: string, intent: boolean): void {
+  const row = loadedRowFor(pinId)
+  const resolvedLineage = row ? sessionPinId(row) : pinId
+  const resolvedProfile = row ? resolvePinProfile(row.profile, row) : null
+  const { backend } = pinBackendIdentity(row?.connection_id)
+
+  for (const [key, entry] of refusedPinWrites) {
+    if (entry.backend !== backend || entry.intent !== intent) {
+      continue
+    }
+
+    if (resolvedProfile !== null && entry.profile !== resolvedProfile) {
+      continue
+    }
+
+    if (entry.lineage === resolvedLineage || entry.lineage === pinId || entry.pinIds.has(pinId)) {
+      refusedPinWrites.delete(key)
+    }
+  }
+
+  if (intent) {
+    mirrored.delete(pinId)
+  }
+}
+
+function parseSessionControlKey(key: string): [string | null, string, string] | null {
+  try {
+    const parsed: unknown = JSON.parse(key)
+
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 3 &&
+      (parsed[0] === null || typeof parsed[0] === 'string') &&
+      typeof parsed[1] === 'string' &&
+      typeof parsed[2] === 'string'
+    ) {
+      return parsed as [string | null, string, string]
+    }
+  } catch {
+    // Ignore malformed keys.
+  }
+
+  return null
+}
+
+function syncObserverBaselines(): void {
+  lastSeenPinnedIds = new Set($pinnedSessionIds.get())
+  const connection = $connection.get()
+
+  if (connection) {
+    const current = pinBackendIdentity(connection.connectionId)
+    lastSeenConnectionBackend = current.backend
+    lastSeenConnectionIdentity = current.identity
+  } else {
+    lastSeenConnectionBackend = null
+    lastSeenConnectionIdentity = null
+  }
+
+  lastSeenWriteVerdicts = $sessionWriteVerdicts.get()
+  lastSeenCronReadOnlyVerdicts = $cronRunReadOnlyVerdicts.get()
+}
+
+function reopenActiveRefusedPins(
+  entry: PinRefusalEntry,
+  activeBackend: string,
+  pinnedNow: ReadonlySet<string>
+): boolean {
+  if (entry.backend !== activeBackend) {
+    return false
+  }
+
+  let reopened = false
+
+  for (const pinId of entry.pinIds) {
+    if (mirrored.delete(pinId) || pinnedNow.has(pinId)) {
+      reopened = true
+    }
+  }
+
+  return reopened
+}
 
 /**
  * Per pin id, how many pins and unpins made in this app have reached the pin
@@ -263,9 +532,17 @@ function applyRowPinned(pinId: string, pinned: boolean, profile?: null | string,
 }
 
 /** PATCH the flag, guarding reads against pages that predate the write. */
-function writePin(id: string, pinned: boolean, profile?: null | string, connectionId?: null | string): Promise<void> {
+function writePin(
+  id: string,
+  pinned: boolean,
+  profile?: null | string,
+  connectionId?: null | string,
+  lineage?: string
+): Promise<void> {
   const ownerConnectionId = connectionId?.trim() || $connection.get()?.connectionId?.trim() || ambientOwnerConnectionId() || null
-  const resolvedProfile = normalizeProfileKey(profile || $activeGatewayProfile.get())
+  const resolvedProfile = resolvePinProfile(profile)
+  const capturedBackend = pinBackendIdentity(connectionId)
+  const capturedLineage = lineage || id
   $sessionPinWriteIntent.set({
     id,
     connectionId: ownerConnectionId,
@@ -274,7 +551,10 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
   })
   const guard = { at: Date.now(), value: pinned, inFlight: true }
   unconfirmed.set(id, guard)
-  applyRowPinned(id, pinned, profile)
+  // Mark matching rows too: a stale pre-write row already showing `pinned`
+  // (e.g. a fenced pre-unpin row still cached when the user re-pins) is not
+  // server confirmation of this new write and must not clear `unconfirmed`.
+  applyRowPinned(id, pinned, profile, true)
 
   const scopeConnectionId = connectionId?.trim() || $connection.get()?.connectionId?.trim() || ''
   const scope = scopeConnectionId
@@ -284,6 +564,7 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
   return setSessionPinnedRemote(id, pinned, scope).then(
     () => {
       guard.inFlight = false
+      refusedPinWrites.delete(pinRefusalKey(capturedBackend.backend, resolvedProfile, capturedLineage, pinned))
       // Deliberately NOT cleared here: a list request issued before this PATCH
       // can still land after the ack carrying the pre-write value. The guard
       // is released by pullRemotePins when a page confirms the written value,
@@ -298,11 +579,26 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
       }
 
       unconfirmed.delete(id)
-      // A permission refusal is final for this attempt. A sidebar refresh
-      // cannot authorize another edit with a new revision fence. Transport
-      // failures keep the existing retry path and mutation identity.
-      const message = err instanceof Error ? err.message : String(err)
-      const refused = /^(?:Error invoking remote method '[^']+': Error: )?(?:401|403):/.test(message)
+      const status = pinWriteHttpStatus(err)
+
+      if (isExplicit403PinRefusal(err)) {
+        recordPinWriteRefusal({
+          backend: capturedBackend.backend,
+          baseUrl: capturedBackend.baseUrl,
+          identity: capturedBackend.identity,
+          intent: pinned,
+          lineage: capturedLineage,
+          owner: capturedBackend.owner,
+          pinId: id,
+          profile: resolvedProfile
+        })
+      }
+
+      // A permission/auth refusal stops automatic replay on unrelated sidebar
+      // refreshes for this attempt. Only explicit 403 permission/read-only
+      // refusals are cached across resetSessionPinMirror(); 401 auth errors
+      // are never cached so token refresh / re-login retries cleanly.
+      const refused = status === 401 || status === 403
 
       if (pinned && !refused) {
         mirrored.delete(id)
@@ -312,6 +608,30 @@ function writePin(id: string, pinned: boolean, profile?: null | string, connecti
       publishUnconfirmed()
     }
   )
+}
+
+/**
+ * True when an active unconfirmed write for this conversation contradicts
+ * `expectedPinned`. A non-optimistic server row with `pinned: true` is NOT
+ * authoritative confirmation while an unconfirmed unpin (`value: false`) is
+ * still fencing stale pre-unpin list pages.
+ */
+function hasUnconfirmedContradictingWrite(id: string, row: SessionInfo, expectedPinned: boolean): boolean {
+  const now = Date.now()
+
+  for (const key of new Set([id, sessionPinId(row), row.id, ...(row._lineage_ids ?? [])])) {
+    const guard = unconfirmed.get(key)
+
+    if (!guard) {
+      continue
+    }
+
+    if (guard.value !== expectedPinned && (guard.inFlight || now - guard.at < WRITE_GUARD_MS)) {
+      return true
+    }
+  }
+
+  return false
 }
 
 /** A stale page cannot override a recent toggle. Only real rows can confirm the write. */
@@ -376,16 +696,22 @@ function pullRemotePins(): void {
     }
 
     if (row.pinned && !heldLocally) {
-      // Mark mirrored first: pinSession fires the pin listener synchronously,
-      // and the nested reconcile must not see this as a new pin to PATCH.
+      // Mark mirrored and sync lastSeenPinnedIds first: nanostores queues
+      // nested atom listeners until the outer listener returns (after
+      // `reconciling` flips back to false), so the queued pin listener must
+      // recognize this adoption as remote rather than an explicit user toggle.
       mirrored.add(pinId)
+      lastSeenPinnedIds.add(pinId)
       pinSession(pinId)
     } else if (!row.pinned && heldLocally) {
-      // Same discipline on the way down: forget the mirror before the nested
-      // reconcile runs, or it re-PATCHes pinned=false the server already has.
+      // Same discipline on the way down: forget the mirror and update
+      // lastSeenPinnedIds before the queued pin listener runs, or it would
+      // re-PATCH pinned=false or misread the remote drop as a user toggle.
+      const droppedId = local.has(pinId) ? pinId : row.id
       mirrored.delete(pinId)
       mirrored.delete(row.id)
-      unpinSession(local.has(pinId) ? pinId : row.id)
+      lastSeenPinnedIds.delete(droppedId)
+      unpinSession(droppedId)
     }
   }
 }
@@ -441,7 +767,12 @@ function reconcileInner(): void {
       // revision snapshot. Archive clears the pin in the same PATCH.
       if (!isSessionRemovalPending(id)) {
         const row = loadedRowFor(id)
-        void writePin(id, false, row?.profile ?? profileFor(id), row?.connection_id)
+        const profile = row?.profile ?? profileFor(id)
+        const connectionId = row?.connection_id
+
+        if (!isPinWriteRefused(id, false, row, profile, connectionId)) {
+          void writePin(id, false, profile, connectionId, row ? sessionPinId(row) : id)
+        }
       }
     }
   }
@@ -465,10 +796,188 @@ function reconcileInner(): void {
 
     pending.delete(id)
     mirrored.add(id)
-    void writePin(id, true, row.profile, row.connection_id)
+
+    // Skip redundant PATCH only when an authoritative server snapshot (never
+    // an optimistic local echo, and never a stale pre-unpin row fenced by an
+    // unconfirmed contradicting write) already confirms pinned === true.
+    if (row.pinned === true && !isOptimisticRow(row) && !hasUnconfirmedContradictingWrite(id, row, true)) {
+      clearRefusalForRow(row, true)
+      continue
+    }
+
+    if (isPinWriteRefused(id, true, row, row.profile, row.connection_id)) {
+      continue
+    }
+
+    void writePin(id, true, row.profile, row.connection_id, sessionPinId(row))
   }
 
   pullRemotePins()
+}
+
+function handlePinnedSessionIdsChange(): void {
+  const nextSet = new Set($pinnedSessionIds.get())
+
+  if (reconciling) {
+    lastSeenPinnedIds = nextSet
+
+    return
+  }
+
+  if (!isRescopingConnectionScopedStores()) {
+    for (const id of nextSet) {
+      if (!lastSeenPinnedIds.has(id)) {
+        clearRefusalsForExplicitToggle(id, true)
+      }
+    }
+
+    for (const id of lastSeenPinnedIds) {
+      if (!nextSet.has(id)) {
+        clearRefusalsForExplicitToggle(id, false)
+      }
+    }
+  }
+
+  lastSeenPinnedIds = nextSet
+  reconcile()
+}
+
+function handleConnectionChange(): void {
+  const connection = $connection.get()
+
+  // A null descriptor is an ordinary disconnect/reconnect blip, not a new
+  // backend or identity — keep the current tracking and refusals intact.
+  if (!connection) {
+    return
+  }
+
+  const next = pinBackendIdentity(connection.connectionId)
+  const sameBackend = lastSeenConnectionBackend !== null && lastSeenConnectionBackend === next.backend
+  const identityChanged = sameBackend && lastSeenConnectionIdentity !== next.identity
+
+  lastSeenConnectionBackend = next.backend
+  lastSeenConnectionIdentity = next.identity
+
+  let clearedAnyForBackend = false
+
+  for (const [key, entry] of refusedPinWrites) {
+    if (entry.backend === next.backend && entry.identity !== next.identity) {
+      refusedPinWrites.delete(key)
+      clearedAnyForBackend = true
+    }
+  }
+
+  // Same backend with a new auth/user identity (re-login, token refresh, or
+  // authMode switch): rescoping does not fire on same-backend updates, so drop
+  // the previous identity's mirror state and re-reconcile now. Any row whose
+  // server snapshot already confirms pinned=true skips PATCH automatically,
+  // while previously 401-failed or 403-refused pins retry under the new identity.
+  if (identityChanged || (sameBackend && clearedAnyForBackend)) {
+    resetSessionPinMirror()
+    reconcile()
+  }
+}
+
+function handleWriteVerdictsChange(): void {
+  const next = $sessionWriteVerdicts.get()
+  const prev = lastSeenWriteVerdicts
+
+  lastSeenWriteVerdicts = next
+
+  if (!refusedPinWrites.size) {
+    return
+  }
+
+  const active = pinBackendIdentity()
+  const pinnedNow = new Set($pinnedSessionIds.get())
+  let shouldReconcile = false
+
+  for (const [verdictKey, writable] of next) {
+    if (writable !== true || prev.get(verdictKey) === true) {
+      continue
+    }
+
+    const parsed = parseSessionControlKey(verdictKey)
+
+    if (!parsed) {
+      continue
+    }
+
+    const [verdictConnId, verdictProfile, verdictLineage] = parsed
+
+    for (const [refusalKey, entry] of refusedPinWrites) {
+      if (entry.profile !== verdictProfile) {
+        continue
+      }
+
+      if (entry.lineage !== verdictLineage && !entry.pinIds.has(verdictLineage)) {
+        continue
+      }
+
+      const entryConnId = entry.owner || entry.baseUrl || null
+      const connMatches =
+        verdictConnId === entryConnId ||
+        (verdictConnId !== null && (verdictConnId === entry.owner || verdictConnId === entry.baseUrl))
+
+      if (!connMatches) {
+        continue
+      }
+
+      refusedPinWrites.delete(refusalKey)
+
+      if (reopenActiveRefusedPins(entry, active.backend, pinnedNow)) {
+        shouldReconcile = true
+      }
+    }
+  }
+
+  if (shouldReconcile) {
+    reconcile()
+  }
+}
+
+function handleCronVerdictsChange(): void {
+  const next = $cronRunReadOnlyVerdicts.get()
+  const prev = lastSeenCronReadOnlyVerdicts
+
+  lastSeenCronReadOnlyVerdicts = next
+
+  if (!refusedPinWrites.size) {
+    return
+  }
+
+  const active = pinBackendIdentity()
+  const pinnedNow = new Set($pinnedSessionIds.get())
+  let shouldReconcile = false
+
+  for (const [id, readOnly] of next) {
+    if (readOnly !== false || prev.get(id) !== true) {
+      continue
+    }
+
+    const row = loadedRowFor(id)
+    const lineage = row ? sessionPinId(row) : id
+
+    for (const [refusalKey, entry] of refusedPinWrites) {
+      if (entry.backend !== active.backend) {
+        continue
+      }
+
+      if (entry.lineage !== lineage && entry.lineage !== id && !entry.pinIds.has(id)) {
+        continue
+      }
+
+      refusedPinWrites.delete(refusalKey)
+
+      if (reopenActiveRefusedPins(entry, active.backend, pinnedNow)) {
+        shouldReconcile = true
+      }
+    }
+  }
+
+  if (shouldReconcile) {
+    reconcile()
+  }
 }
 
 // Sync once, then re-sync on pin-set and session-list changes. Call once per app.
@@ -476,9 +985,22 @@ export function watchSessionPins(): void {
   // A connection rescope repaints $pinnedSessionIds from the new backend's
   // storage scope; the mirrored/pending/unconfirmed bookkeeping describes
   // the PREVIOUS backend and must reset before that reload reconciles.
+  syncObserverBaselines()
+
   onConnectionScopeChange(resetSessionPinMirror)
+  // Sync `lastSeenPinnedIds` synchronously after rescope reloads `$pinnedSessionIds`
+  // so deferred listeners flushed when an enclosing nanostores `batch()` exits
+  // (e.g. profile.ts gateway switches) never misread the reloaded pins as user toggles.
+  onConnectionScopeReloaded(reloaded => {
+    if (reloaded.has($pinnedSessionIds)) {
+      lastSeenPinnedIds = new Set($pinnedSessionIds.get())
+    }
+  })
   reconcile()
-  $pinnedSessionIds.listen(reconcile)
+  $pinnedSessionIds.listen(handlePinnedSessionIdsChange)
+  $connection.listen(handleConnectionChange)
+  $sessionWriteVerdicts.listen(handleWriteVerdictsChange)
+  $cronRunReadOnlyVerdicts.listen(handleCronVerdictsChange)
   $sessions.listen(reconcile)
   $cronSessions.listen(reconcile)
   $messagingSessions.listen(reconcile)
@@ -502,6 +1024,12 @@ export function resetSessionPinMirror(): void {
   publishUnconfirmed()
 }
 
+/** @internal Clear module-global 403 refusal cache and observer baselines between tests. */
+export function _resetSessionPinRefusalsForTests(): void {
+  refusedPinWrites.clear()
+  syncObserverBaselines()
+}
+
 /**
  * Forget one id's sync bookkeeping. The dead-session prune calls this before
  * unpinning a pin whose session is gone, so the reconcile listener (fired
@@ -512,6 +1040,16 @@ export function forgetPinSyncState(id: string): void {
   mirrored.delete(id)
   pending.delete(id)
   unconfirmed.delete(id)
+
+  const row = loadedRowFor(id)
+  const lineage = row ? sessionPinId(row) : id
+  const { backend } = pinBackendIdentity(row?.connection_id)
+
+  for (const [key, entry] of refusedPinWrites) {
+    if (entry.backend === backend && (entry.lineage === lineage || entry.lineage === id || entry.pinIds.has(id))) {
+      refusedPinWrites.delete(key)
+    }
+  }
 }
 
 /**
@@ -553,6 +1091,8 @@ export function settleRemotePinWrite(row: SessionInfo, pinned: boolean): void {
     .filter(candidate => sessionMatchesStoredId(row, candidate) && ownedHere(candidate))
   const ids = held.length ? held : [pinId]
 
+  clearRefusalForRow(row)
+
   // One reconcile, after every change here: a pass that saw half of it (a
   // still-held id no longer pending, say) would PATCH pinned=true.
   batch(() => {
@@ -579,9 +1119,13 @@ export function settleRemotePinWrite(row: SessionInfo, pinned: boolean): void {
     }
 
     if (pinned && !held.length) {
+      lastSeenPinnedIds.add(pinId)
       pinSession(pinId)
     } else if (!pinned) {
-      held.forEach(id => unpinSession(id))
+      held.forEach(id => {
+        lastSeenPinnedIds.delete(id)
+        unpinSession(id)
+      })
     }
   })
   publishUnconfirmed()
