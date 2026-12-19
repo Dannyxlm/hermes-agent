@@ -224,10 +224,9 @@ def _fast_mode_credit_scope_key(agent: Any) -> tuple[str, str, str, str, str] | 
         cred_scope = f"cred:{cred_id}"
     else:
         raw_key = str(getattr(agent, "api_key", None) or "").strip()
-        cred_scope = (
-            f"fp:{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:16]}"
-            if raw_key else ""
-        )
+        if not raw_key:
+            return None
+        cred_scope = f"fp:{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:16]}"
     return (hermes_home_key(), provider, cred_scope, norm_url, model)
 
 

@@ -161,3 +161,44 @@ def test_session_pruning_logs_truthful_end_reason_without_crashed_gateway_suffix
     msgs = [r.getMessage() for r in caplog.records]
     assert any("end_reason='cron_complete'" in m for m in msgs)
     assert not any("crashed gateway" in m for m in msgs)
+
+
+def test_archived_cron_check_refusal_contained_and_non_bool_mock_stays_fail_closed(monkeypatch):
+    """AuthorityRefusal from is_archived_completed_cron_session never escapes restore_completion_route
+    or aborts recover_local_sessions, and non-boolean truthy mocks never bypass receipt lookup."""
+    from unittest.mock import MagicMock
+    from gateway import session_local_recovery as recovery
+
+    # 1) Non-bool truthy mock (MagicMock) must NOT be treated as archived completed cron.
+    mock_bindings = SimpleNamespace(is_archived_completed_cron_session=lambda _sid: MagicMock())
+    mock_authority = SimpleNamespace(persistence=SimpleNamespace(bindings=mock_bindings), sessions={})
+    assert recovery._is_archived_completed_cron(mock_authority, "local-any") is False
+
+    # 2) AuthorityRefusal raised by checker must be suppressed inside restore_completion_route.
+    def _refuse(_sid):
+        raise AuthorityRefusal("storage_unavailable")
+
+    refusing_bindings = SimpleNamespace(is_archived_completed_cron_session=_refuse)
+    refusing_authority = SimpleNamespace(persistence=SimpleNamespace(bindings=refusing_bindings), sessions={})
+    monkeypatch.setattr("gateway.session_authorities.active_authority", lambda _r: refusing_authority)
+    recovery.restore_completion_route(SimpleNamespace(), "agent:main:local:dm:local-err-1")
+
+    # 3) A single refusal during recover_local_sessions must not abort subsequent sessions in the boot loop.
+    restored: list[str] = []
+    monkeypatch.setattr("gateway.session_viewer_close.forget_finished_closes", lambda _a: None)
+    monkeypatch.setattr(recovery, "local_receipt_ids", lambda _a: ["local-bad", "local-good"])
+
+    def _restore(auth, sid):
+        if sid == "local-bad":
+            raise AuthorityRefusal("storage_unavailable")
+        restored.append(sid)
+        return SimpleNamespace(session_id=sid)
+
+    monkeypatch.setattr(recovery, "restore_local_session", _restore)
+    good_admissions = SimpleNamespace(list=lambda session_id: [])
+    boot_authority = SimpleNamespace(
+        persistence=SimpleNamespace(bindings=refusing_bindings, admissions=good_admissions),
+        sessions={},
+    )
+    recovery.recover_local_sessions(boot_authority, schedule=False)
+    assert restored == ["local-good"]

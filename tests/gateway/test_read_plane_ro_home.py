@@ -159,3 +159,48 @@ def test_dashboard_auth_audit_erofs_falls_back_to_stderr_when_no_handlers(tmp_pa
     assert "dashboard-auth audit:" in err
     assert "login_failure" in err
     assert "secret-cookie-value" not in err
+
+
+@pytest.mark.platforms("linux")
+def test_nonstrict_lock_probe_returns_false_on_not_a_directory_while_strict_raises(tmp_path, monkeypatch):
+    """Non-strict probe treats NotADirectoryError as absent (matching Path.exists); strict raises RuntimeError."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    not_a_dir = tmp_path / "regular-file"
+    not_a_dir.write_text("x", encoding="utf-8")
+    impossible_lock = not_a_dir / "gateway.lock"
+
+    assert status.is_gateway_runtime_lock_active(impossible_lock) is False
+    with pytest.raises(RuntimeError, match="not inspectable"):
+        status._is_gateway_runtime_lock_active_strict(impossible_lock)
+
+
+def test_dashboard_auth_audit_erofs_falls_through_to_stderr_when_logger_at_warning_and_never_raises(
+    tmp_path, monkeypatch, capsys
+):
+    """When handlers exist at WARNING level (INFO disabled), EROFS falls through to stderr;
+    and closed or None sys.stderr NEVER causes audit_log to raise."""
+    import io
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _ro_open_patch(monkeypatch, tmp_path)
+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
+
+    # Logger has a handler, but its effective level is WARNING (INFO disabled).
+    monkeypatch.setattr(auth_audit._log, "hasHandlers", lambda: True)
+    monkeypatch.setattr(auth_audit._log, "isEnabledFor", lambda level: level >= logging.WARNING)
+
+    auth_audit.audit_log(auth_audit.AuditEvent.TOKEN_AUTH_SUCCESS, user_id="danny", access_token="secret-tok")
+    err = capsys.readouterr().err
+    assert "dashboard-auth audit:" in err
+    assert "token_auth_success" in err
+    assert "secret-tok" not in err
+
+    # Closed stderr (raises ValueError on write) must NEVER raise out of audit_log.
+    closed_buf = io.StringIO()
+    closed_buf.close()
+    monkeypatch.setattr(sys, "stderr", closed_buf)
+    auth_audit.audit_log(auth_audit.AuditEvent.LOGOUT, user_id="danny")
+
+    # None stderr must NEVER raise out of audit_log.
+    monkeypatch.setattr(sys, "stderr", None)
+    auth_audit.audit_log(auth_audit.AuditEvent.LOGOUT, user_id="danny")

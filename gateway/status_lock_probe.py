@@ -70,6 +70,10 @@ def _probe_posix_lock_path(lock_path: Path, *, strict: bool) -> bool:
         handle = open(lock_path, "rb")
     except FileNotFoundError:
         return False
+    except NotADirectoryError as exc:
+        if not strict:
+            return False
+        raise RuntimeError(f"gateway runtime lock is not inspectable: {exc}") from exc
     except OSError as exc:
         if strict:
             raise RuntimeError(f"gateway runtime lock is not inspectable: {exc}") from exc

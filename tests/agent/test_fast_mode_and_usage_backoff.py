@@ -126,3 +126,107 @@ def test_account_usage_halts_repeated_401_polls_until_credential_refresh_while_r
     assert len(calls) == 3 and calls[-1] == "sk-ant-oat01-token-v2"
     assert snap5 is not None and snap5.windows[0].used_percent == 10.0
     assert account_usage_cache.cached_account_usage("anthropic") is snap5
+
+
+def test_fast_mode_skips_cross_session_cache_when_credential_identity_missing(tmp_path, monkeypatch):
+    """Without credential_id or api_key, credit refusal keeps per-agent fallback without caching across accounts."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    fast_mode.clear_fast_mode_credit_refusal_cache()
+
+    anon1 = _make_agent(api_key="", cred_id="")
+    kwargs = {"model": anon1.model, "extra_body": {"speed": "fast"}}
+    retry, _ = recover_before_classification(
+        anon1, _FastCredits429(), messages=[], api_messages=[], api_kwargs=kwargs, active_system_prompt="sys"
+    )
+    assert retry is True
+    assert fast_mode.effective_request_overrides(anon1) == {}
+
+    # A second anonymous agent instance is NOT suppressed across sessions.
+    anon2 = _make_agent(api_key="", cred_id="")
+    assert fast_mode.effective_request_overrides(anon2) == {"speed": "fast"}
+
+
+def test_account_usage_readonly_backoff_never_calls_pool_select_and_isolates_identities(tmp_path, monkeypatch):
+    """401 backoff inspects credential pools strictly via entries() (never select()) and keeps
+    distinct identity_id slots independent."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    account_usage.clear_account_usage_auth_backoff()
+
+    entry_a = SimpleNamespace(id="acct-a", runtime_api_key="sk-ant-oat01-aaa", last_status="active")
+    entry_b = SimpleNamespace(id="acct-b", runtime_api_key="sk-ant-oat01-bbb", last_status="active")
+
+    class _ReadOnlyPool:
+        _current_id = "acct-a"
+
+        def entries(self):
+            return [entry_a, entry_b]
+
+        def select(self, *args, **kwargs):
+            raise AssertionError("pool.select() must never be called by usage backoff inspection")
+
+    from agent import credential_pool
+    monkeypatch.setattr(credential_pool, "load_pool", lambda _provider: _ReadOnlyPool())
+    monkeypatch.setattr(account_usage, "_read_codex_tokens", lambda *a, **k: (_ for _ in ()).throw(
+        account_usage.AuthError("no singleton", provider="openai-codex", code="missing")
+    ))
+
+    calls: list[tuple[str, str | None]] = []
+
+    def _fake_codex_ro(base_url, api_key):
+        token = api_key or entry_a.runtime_api_key
+        calls.append(("codex", token))
+        if token == entry_a.runtime_api_key:
+            req = httpx.Request("GET", "https://chatgpt.com/backend-api/wham/usage")
+            resp = httpx.Response(401, request=req)
+            raise httpx.HTTPStatusError("401 Unauthorized", request=req, response=resp)
+        return account_usage.AccountUsageSnapshot(
+            provider="openai-codex",
+            source="usage_api",
+            fetched_at=account_usage._utc_now(),
+            windows=(account_usage.AccountUsageWindow(label="Session", used_percent=12.0),),
+        )
+
+    monkeypatch.setitem(account_usage._READ_ONLY_USAGE_FETCHERS, "openai-codex", _fake_codex_ro)
+
+    # 1) acct-a hits 401 -> halted on subsequent poll without touching pool.select().
+    assert account_usage.fetch_account_usage("openai-codex", read_only=True, identity_id="acct-a") is None
+    assert account_usage.fetch_account_usage("openai-codex", read_only=True, identity_id="acct-a") is None
+    assert len(calls) == 1
+
+    # 2) acct-b has an independent identity_id slot and fingerprint -> still polls normally!
+    snap_b = account_usage.fetch_account_usage(
+        "openai-codex", api_key=entry_b.runtime_api_key, read_only=True, identity_id="acct-b"
+    )
+    assert snap_b is not None and snap_b.windows[0].used_percent == 12.0
+    assert len(calls) == 2
+
+
+def test_account_usage_token_refreshed_during_failed_fetch_is_not_halted(tmp_path, monkeypatch):
+    """If a credential refreshes during a fetch that still returns 401, the newly refreshed token
+    is NOT falsely placed in 401 backoff."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    account_usage.clear_account_usage_auth_backoff()
+
+    current_token = ["sk-ant-oat01-old"]
+    attempts: list[str] = []
+
+    monkeypatch.setattr(account_usage, "resolve_anthropic_token", lambda: current_token[0])
+    monkeypatch.setattr(account_usage, "_refresh_anthropic_usage_token", lambda _stale: None)
+
+    def _fake_payload(token: str) -> dict:
+        attempts.append(token)
+        if len(attempts) == 1:
+            # Simulate a refresh updating the stored token while this attempt failed with 401.
+            current_token[0] = "sk-ant-oat01-fresh"
+            req = httpx.Request("GET", "https://api.anthropic.com/api/oauth/usage")
+            resp = httpx.Response(401, request=req)
+            raise httpx.HTTPStatusError("401 Unauthorized", request=req, response=resp)
+        return {"five_hour": {"utilization": 0.15, "resets_at": "2026-12-20T00:00:00Z"}}
+
+    monkeypatch.setattr(account_usage, "_get_anthropic_usage_payload", _fake_payload)
+
+    assert account_usage.fetch_account_usage("anthropic") is None
+    # Next poll with the freshly refreshed token MUST run (not halted!).
+    snap = account_usage.fetch_account_usage("anthropic")
+    assert snap is not None and snap.windows[0].used_percent == 15.0
+    assert attempts == ["sk-ant-oat01-old", "sk-ant-oat01-fresh"]

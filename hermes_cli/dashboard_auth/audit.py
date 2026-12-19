@@ -100,13 +100,15 @@ def _rotate_if_needed(path: Path, pending_bytes: int) -> None:
 def _emit_readonly_fallback(line: str) -> None:
     """Emit a redacted audit record to the journal/stderr when profile logs are read-only."""
     payload = line.rstrip("\n")
-    if _log.hasHandlers():
-        _log.info("dashboard-auth audit: %s", payload)
-        return
     try:
-        sys.stderr.write(f"dashboard-auth audit: {payload}\n")
-    except OSError:
-        _log.debug("dashboard-auth stderr fallback failed", exc_info=True)
+        if _log.hasHandlers() and _log.isEnabledFor(logging.INFO):
+            _log.info("dashboard-auth audit: %s", payload)
+            return
+        stderr = sys.stderr
+        if stderr is not None:
+            stderr.write(f"dashboard-auth audit: {payload}\n")
+    except Exception:  # health: allow BLE001 -- EROFS audit fallback must never raise (e.g. closed or None stderr)
+        return
 
 
 def audit_log(event: AuditEvent, **fields: Any) -> None:
