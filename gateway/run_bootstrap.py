@@ -44,7 +44,7 @@ STOP_PATH_MODULES = (
     "cron.jobs", "cron.scheduler",
     "gateway.config_loader", "gateway.drain_control", "gateway.host_rendezvous", "gateway.lifecycle_ledger",
     "gateway.restart_loop_guard", "gateway.restart_notice", "gateway.restart_watcher_env",
-    "gateway.restart_when_idle", "gateway.run_api", "gateway.session_acp_lifecycle",
+    "gateway.restart_when_idle", "gateway.run_api", "gateway.run_fast_boot", "gateway.session_acp_lifecycle",
     "gateway.session_hosted_service", "gateway.session_llm_oneshot", "gateway.shutdown_flush", "gateway.status",
     "gateway.stuck_loop_counts",
     "hermes_cli._launchers", "hermes_cli.nous_auth_keepalive", "hermes_cli.observability.shared_metrics_process",
@@ -630,6 +630,9 @@ async def _start_gateway_shutdown_tail(
     _planned_stop_watcher_stop.set()
     _planned_stop_watcher_thread.join(timeout=2)
 
+    from gateway.run_fast_boot import cancel_gateway_mcp_discovery
+    await cancel_gateway_mcp_discovery(runner)
+
     # Never suppressed: a raise here is a real teardown failure (it once hid a changed signature,
     # leaving every MCP connection and the shared loop up while the gateway reported a clean exit).
     try:
@@ -865,30 +868,33 @@ async def _start_gateway_listener_and_runner(
 
 
 async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list) -> Optional[bool]:
-    """MCP discovery, then ``runner.start()``. Returns the exit verdict when the process must end
-    before running mode (start failed, clean exit, aborted startup); None to continue into cron."""
-    from gateway.run import (_discover_gateway_mcp_tools, _resolve_gateway_exit_verdict,
+    """Launch parallel MCP discovery beside ``runner.start()``. Returns the exit verdict when the
+    process must end before running mode (start failed, clean exit, aborted startup); None to continue."""
+    from gateway.run import (_resolve_gateway_exit_verdict,
                              _shutdown_gateway_health_export, _shutdown_mcp_servers_nonblocking)
-    # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
+    from gateway.run_fast_boot import cancel_gateway_mcp_discovery, start_gateway_mcp_discovery
+
+    runner._defer_planned_restart_notice = True
     try:
-        # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a
-        # configured MCP server is slow or unreachable.  discover_mcp_tools() uses a blocking 120s wait
-        # internally; calling it from the loop thread would freeze platform heartbeats (Discord shard,
-        # Telegram polling) until it returned. See #16856.
-        await _discover_gateway_mcp_tools(runner.config)
-    except Exception:
-        logger.debug("MCP tool discovery failed (non-fatal)", exc_info=True)
+        # Launch per-profile MCP discovery concurrently beside runner.start() so adapters bind and
+        # publish ready immediately; any Turn #1 arriving mid-discovery awaits only its own profile.
+        start_gateway_mcp_discovery(runner)
+    except Exception:  # health: allow BLE001 -- startup MCP discovery launch is non-fatal
+        logger.debug("MCP tool discovery launch failed (non-fatal)", exc_info=True)
 
     try:
         success = await runner.start()
     except BaseException:
+        await cancel_gateway_mcp_discovery(runner)
         _shutdown_gateway_health_export(runner)
         raise
     if not success:
+        await cancel_gateway_mcp_discovery(runner)
         _shutdown_gateway_health_export(runner)
         return False
 
     if runner.should_exit_cleanly:
+        await cancel_gateway_mcp_discovery(runner)
         _shutdown_gateway_health_export(runner)
         if runner.exit_reason:
             logger.error("Gateway exiting cleanly: %s", runner.exit_reason)
@@ -900,6 +906,7 @@ async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list) ->
         # Startup aborted by restart/shutdown before running mode; preserve that path without starting cron.
         try:
             await runner.wait_for_shutdown()
+            await cancel_gateway_mcp_discovery(runner)
             try:
                 await _shutdown_mcp_servers_nonblocking(config=getattr(runner, "config", None))
             except Exception:
@@ -1122,6 +1129,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             await await_session_socket_preload(ws_preload)
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             publish_gateway_runtime_ready(runner)
+            from gateway.run_fast_boot import schedule_post_ready_planned_restart_notice
+            schedule_post_ready_planned_restart_notice(runner)
             runner._start_systemd_watchdog()
             if idle_exit:
                 from gateway.run_idle_exit import arm_unmanaged_idle_exit
@@ -1135,6 +1144,10 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             await wait_gateway_runtime(runner)
         finally:
             try:
+                from contextlib import suppress
+                with suppress(Exception):
+                    from gateway.run_api import cancel_gateway_dashboard_warmup
+                    cancel_gateway_dashboard_warmup(runner)
                 await runner.stop()
             finally:
                 verdict = await _start_gateway_shutdown_tail(

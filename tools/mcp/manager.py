@@ -466,9 +466,13 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
     semaphore = asyncio.Semaphore(cap) if cap > 0 else None
 
     async def _connect_bounded(name: str, cfg: dict):
+        if _loop.is_mcp_discovery_cancelled():
+            return None
         if semaphore is None:
             return await _discover_and_register_server(name, cfg)
         async with semaphore:
+            if _loop.is_mcp_discovery_cancelled():
+                return None
             return await _discover_and_register_server(name, cfg)
 
     results = await asyncio.gather(
@@ -497,6 +501,11 @@ def _run_discovery_pass(new_servers: dict[str, dict]) -> None:
         waves = max(1, -(-len(new_servers) // cap))
         timeout = min(120 * waves, _models._MCP_DISCOVERY_PASS_MAX_SEC)
         _loop._run_on_mcp_loop(lambda: _discover_all(new_servers), timeout=timeout)
+    except _loop.MCPDiscoveryCancelledError:
+        with _store.lock:
+            for _sn in new_servers:
+                _store.connecting.discard(_server_key(_sn))
+        raise
     except (TimeoutError, InterruptedError) as _e:
         how = "timed out" if isinstance(_e, TimeoutError) else "interrupted"
         with _store.lock:
@@ -578,8 +587,12 @@ def _register_mcp_servers(servers: dict[str, dict]) -> list[str]:
             logger.info("MCP: registered %d lazy tool(s) from schema cache (no processes spawned)",
                         lazy_registered)
         return _registration._existing_tool_names()
-    _loop._ensure_mcp_loop()
-    _run_discovery_pass(new_servers)
+    try:
+        _loop._ensure_mcp_loop()
+        _run_discovery_pass(new_servers)
+    except _loop.MCPDiscoveryCancelledError:
+        logger.debug("MCP registration aborted by gateway shutdown")
+        return []
     _log_summary("MCP: registered", new_servers, lazy_tools=lazy_registered, lazy_servers=lazy_server_count)
     return _registration._existing_tool_names()
 

@@ -84,14 +84,6 @@ def open_profile_store(runner, home):
         return getattr(runner, 'persistence', None)
 
 
-async def _prewarm_profile_stores(runner, homes):
-    """Open every secondary's store concurrently off the loop before the authorities are built in
-    order. A failed open is not reported here: the cache records it and the authority build that
-    follows parks that profile with the recorded reason."""
-    await asyncio.gather(*(asyncio.to_thread(open_profile_store, runner, home) for _name, home in homes),
-                         return_exceptions=True)
-
-
 def pin_launch_store():
     """Open the launch profile's state.db in the calling (worker) thread and hold one storage handle
     on it, so the synchronous ``SessionStore`` open inside ``GatewayRunner()`` on the loop shares the
@@ -202,14 +194,21 @@ async def initialize_gateway_runtime(runner):
     runner.session_runtime_descriptor = descriptor
     registry = SessionAuthorities(homes[0][1], multiplexed=getattr(runner.config, 'multiplex_profiles', False))
     runner.session_authorities = registry
-    await _prewarm_profile_stores(runner, homes[1:])
-    for index, (name, home) in enumerate(homes):
-        try:
-            await _build_profile_authority(runner, name, home, register=index == 0)
-        except Exception as exc:
-            if index == 0:
-                raise  # the launch profile's store is the process's own; nothing to park it behind
-            _park_reserved_profile(runner, name, home, exc)
+    # Build the launch profile's authority first so a broken launch store fails loud before
+    # opening or backfilling any secondary store, and registry.launch is bound for secondaries.
+    await _build_profile_authority(runner, homes[0][0], homes[0][1], register=True)
+    if len(homes) > 1:
+        secondary_homes = homes[1:]
+        secondary_results = await asyncio.gather(
+            *(_build_profile_authority(runner, name, home, register=False) for name, home in secondary_homes),
+            return_exceptions=True,
+        )
+        for (name, home), result in zip(secondary_homes, secondary_results):
+            if isinstance(result, BaseException):
+                if isinstance(result, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                    raise result
+                _park_reserved_profile(runner, name, home, result)
+        registry.reorder(home for _name, home in homes)
     descriptor['authority_epoch'] = registry.launch.epoch
     descriptor['served_profiles'] = registry.served_profiles()
     # Publish this boot's verdict (an empty map clears a previous run's parked set).

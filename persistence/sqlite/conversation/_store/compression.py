@@ -212,10 +212,12 @@ def reopen_if_explicitly_closed(
 def stamp_legacy_compression_chains(holder: StoreHolder) -> int:
     """Stamp the unset ancestors of chains compressed before write-time stamping from their
     stamped segments, through ``stamp_compression_ancestors`` (same edge checks; a known value
-    is never replaced). One write transaction and idempotent, so the owner runs it on every
-    start: a store with nothing to repair pays one scan of sessions under the write lock, plus
-    a one-hop walk per stamped child of an unset compression parent that the walk does not
-    follow (a non-preferred sibling). Returns the rows stamped."""
+    is never replaced). Idempotent, so the owner runs it on every start: a store with nothing
+    to repair pays only a read-only ``LIMIT 1`` probe without acquiring the write lock. Returns
+    the rows stamped."""
+    if holder._read_one(f"SELECT 1 FROM ({_UNSTAMPED_EDGE_CHILD_SQL}) LIMIT 1") is None:
+        return 0
+
     def _do(conn):
         before = conn.total_changes
         for row in conn.execute(_UNSTAMPED_EDGE_CHILD_SQL).fetchall():

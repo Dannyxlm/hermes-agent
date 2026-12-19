@@ -906,6 +906,10 @@ def backfill_null_session_profiles(holder: StoreHolder, profile_name: str) -> in
     stamp = (profile_name or "").strip()
     if not stamp:
         return 0
+    if holder._read_one(
+        "SELECT 1 FROM sessions WHERE profile_name IS NULL OR TRIM(profile_name) = '' LIMIT 1"
+    ) is None:
+        return 0
     return int(holder._write_rowcount(
         """UPDATE sessions
                SET profile_name = ?
