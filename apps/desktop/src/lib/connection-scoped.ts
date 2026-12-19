@@ -129,6 +129,13 @@ interface ScopedEntry<T> {
 let activeConnection: ConnectionScopeDescriptor | null | undefined
 let activeSuffix = ''
 let activeGatewaySuffix = ''
+let rescopingDepth = 0
+
+/** True while `rescopeConnectionScopedStores` is reloading scoped atoms from
+ *  storage for a switched connection (as opposed to an explicit user write). */
+export function isRescopingConnectionScopedStores(): boolean {
+  return rescopingDepth > 0
+}
 
 const registry: ScopedEntry<any>[] = []
 const scopeListeners = new Set<() => void>()
@@ -247,20 +254,26 @@ export function rescopeConnectionScopedStores(connection: ConnectionScopeDescrip
     }
   }
 
-  for (const entry of registry) {
-    const entrySuffix = suffixFor(entry)
+  rescopingDepth += 1
 
-    if (entrySuffix === entry.suffix) {
-      continue
+  try {
+    for (const entry of registry) {
+      const entrySuffix = suffixFor(entry)
+
+      if (entrySuffix === entry.suffix) {
+        continue
+      }
+
+      entry.suffix = entrySuffix
+      entry.applying = true
+
+      try {
+        entry.$value.set(loadEntry(entry))
+      } finally {
+        entry.applying = false
+      }
     }
-
-    entry.suffix = entrySuffix
-    entry.applying = true
-
-    try {
-      entry.$value.set(loadEntry(entry))
-    } finally {
-      entry.applying = false
-    }
+  } finally {
+    rescopingDepth -= 1
   }
 }
