@@ -391,7 +391,6 @@ def test_room_reads_survive_retention_pruned_results_of_old_turns(hosted_owner):
     of a running turn must not fail on those old rows: refusing them made every observation of a
     long member turn fail, so it went indeterminate after 30 s and was deferred as
     member_unavailable although the member finished."""
-    import time
     from gateway.session_hosted_rpc import HostedRoomAuthorityRPC
     from gateway.session_results import admission_result
     from persistence.gateway.hosted_rooms import HostedTaskIdentity
@@ -415,9 +414,7 @@ def test_room_reads_survive_retention_pruned_results_of_old_turns(hosted_owner):
 
     old = run('old', 1, 'an old reply')
     assert rpc.history(**coords)[-1]['content'] == 'an old reply'  # delivered while it was fresh
-    # Retention: the first pass stamps _settled_at, a later pass past the horizon deletes the result.
-    raw_holder(store)._execute_write(lambda conn: prune_expired_state_meta(conn, older_than=0))
-    time.sleep(0.01)
+    # Retention past the horizon (settle stamps _settled_at) deletes the stored result.
     raw_holder(store)._execute_write(lambda conn: prune_expired_state_meta(conn, older_than=0))
     assert admission_result(store, old) is None
 

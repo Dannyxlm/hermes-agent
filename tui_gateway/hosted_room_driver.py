@@ -1067,7 +1067,10 @@ class HostedRoomRuntime:
                     # generation is minted, so nothing runs twice. A Retry or Stop that already
                     # moved the task changed a fence, and the fenced transitions refuse.
                     lease = self._ensure_lease(binding)
-                    reopened = self._fenced(state.reopen_deferred_task, None, current, lease)
+                    reopened = self._fenced(
+                        state.reopen_deferred_task, None, current, lease,
+                        expected_execution_generation=attempt.execution_generation,
+                        expected_cancel_generation=attempt.cancel_generation)
                     self._resolve_indeterminate(binding, reopened, lease, terminal)
                     logger.info("hosted room task %s settled from its late reply after deferral",
                                 attempt.identity.task_id)

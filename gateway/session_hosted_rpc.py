@@ -213,8 +213,10 @@ class HostedRoomAuthorityRPC:
         long-lived room session therefore always holds old completed rows without a result, and
         refusing the whole read for them failed every driver poll of a running turn (it went
         indeterminate, then deferred as member_unavailable). Such a row is skipped: nothing can
-        recover or match it any more. A row a caller is still waiting on (a registered terminal
-        callback) keeps the strict refusal, so a lost current result is never silently dropped.
+        recover or match it any more. A row this instance still holds a terminal callback for
+        keeps the strict refusal. Callbacks are per instance, so a fresh instance (a cross-daemon
+        producer request, or after a restart) skips any resultless row; retention only removes
+        results past the retry horizon, so a fresh turn's result is not expected to be missing.
         """
         for row, task, generation in rows:
             if row['status'] != 'terminal':
