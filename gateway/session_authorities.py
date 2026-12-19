@@ -138,6 +138,18 @@ class SessionAuthorities:
     def profile_ids(self) -> frozenset[str]:
         return frozenset(a.profile_id for a in self.serving())
 
+    def reorder(self, ordered_homes) -> None:
+        """Order registered slots to match *ordered_homes*, preserving any other entries at the end."""
+        reordered = {}
+        for home in ordered_homes:
+            key = hermes_home_key(home)
+            if key in self._by_key:
+                reordered[key] = self._by_key[key]
+        for key, value in self._by_key.items():
+            if key not in reordered:
+                reordered[key] = value
+        self._by_key = reordered
+
 
 @dataclass(frozen=True)
 class LocalBot:

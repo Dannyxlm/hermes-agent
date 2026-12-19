@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+from contextvars import ContextVar
 import errno
 import inspect
 import logging
@@ -122,6 +123,37 @@ def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
     return loop if loop is not None and loop.is_running() else None
 
 
+class MCPDiscoveryCancelledError(RuntimeError):
+    """Raised inside a background startup discovery worker once gateway shutdown signals cancellation."""
+
+
+_discovery_cancel_event: ContextVar[Optional[threading.Event]] = ContextVar(
+    "_mcp_discovery_cancel_event", default=None
+)
+
+
+def is_mcp_discovery_cancelled() -> bool:
+    ev = _discovery_cancel_event.get()
+    return bool(ev is not None and ev.is_set())
+
+
+@contextlib.contextmanager
+def bind_mcp_discovery_cancel(cancel_event: threading.Event):
+    token = _discovery_cancel_event.set(cancel_event)
+    try:
+        yield
+    finally:
+        _discovery_cancel_event.reset(token)
+
+
+def signal_mcp_discovery_cancel(cancel_event: Optional[threading.Event]) -> None:
+    """Signal cancellation under ``_store.lock`` so it linearizes with ``_ensure_mcp_loop``."""
+    if cancel_event is None:
+        return
+    with _store.lock:
+        cancel_event.set()
+
+
 class _CallerBudgetTimeout(TimeoutError):
     """The caller's wait expired, not a timeout reported by the remote tool."""
 
@@ -141,6 +173,9 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
     start_time = time.monotonic()
     deadline = None if timeout is None else start_time + timeout
     while True:
+        if is_mcp_discovery_cancelled():
+            future.cancel()
+            raise MCPDiscoveryCancelledError("MCP discovery aborted by gateway shutdown")
         if is_interrupted():
             future.cancel()
             raise InterruptedError("User sent a new message")
@@ -356,8 +391,9 @@ def _signal_reconnect_and_wait(
 
 
 def _ensure_mcp_loop():
-    
     with _store.lock:
+        if is_mcp_discovery_cancelled():
+            raise MCPDiscoveryCancelledError("MCP discovery aborted by gateway shutdown")
         if _store.loop is not None and _store.loop.is_running():
             return
         loop = _store.loop = asyncio.new_event_loop()
@@ -375,11 +411,14 @@ def _stop_mcp_loop(*, only_if_idle: bool = False, timeout: Optional[float] = Non
         _store.loop = _store.thread = None
     if loop is None:
         return True
-    deadline = None if timeout is None else time.monotonic() + max(0.3, float(timeout))
+    total_budget = None if timeout is None else max(0.3, float(timeout))
+    deadline = None if total_budget is None else time.monotonic() + total_budget
+    reap_reserve = 0.0 if total_budget is None else min(0.5, max(0.15, total_budget * 0.35))
+    loop_budget = None if total_budget is None else max(0.15, total_budget - reap_reserve)
     drain_timeout = (
         _models._MCP_LOOP_DRAIN_TIMEOUT
-        if timeout is None
-        else min(_models._MCP_LOOP_DRAIN_TIMEOUT, max(0.2, float(timeout) * 0.45))
+        if loop_budget is None
+        else min(_models._MCP_LOOP_DRAIN_TIMEOUT, max(0.15, loop_budget * 0.55))
     )
     future = None
     if loop.is_running():
@@ -393,7 +432,7 @@ def _stop_mcp_loop(*, only_if_idle: bool = False, timeout: Optional[float] = Non
             log_level=logging.WARNING,
         )
         if future is not None:
-            wait_s = drain_timeout + (1.0 if timeout is None else 0.25)
+            wait_s = drain_timeout + (1.0 if timeout is None else 0.15)
             try:
                 future.result(timeout=wait_s)
             except TimeoutError:
@@ -408,7 +447,9 @@ def _stop_mcp_loop(*, only_if_idle: bool = False, timeout: Optional[float] = Non
     if future is None and loop.is_running():
         loop.call_soon_threadsafe(loop.stop)
     if thread is not None:
-        join_timeout = 5.0 if deadline is None else min(1.5, max(0.25, deadline - time.monotonic()))
+        join_timeout = (
+            5.0 if deadline is None else min(0.8, max(0.15, deadline - time.monotonic() - reap_reserve))
+        )
         thread.join(timeout=join_timeout)
         if thread.is_alive():
             logger.warning("MCP event loop thread did not stop within %.1fs", join_timeout)
@@ -421,7 +462,7 @@ def _stop_mcp_loop(*, only_if_idle: bool = False, timeout: Optional[float] = Non
     with _store.lock:
         no_replacement_loop = _store.loop is None
     _get_oauth_manager().close(loop=loop, clear_entries=no_replacement_loop)
-    reap_grace = 0.5 if deadline is None else min(0.5, max(0.15, deadline - time.monotonic()))
+    reap_grace = 0.5 if deadline is None else min(0.45, max(0.15, deadline - time.monotonic()))
     _kill_orphaned_mcp_children(include_active=True, grace_s=reap_grace)
     return True
 
@@ -584,8 +625,14 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
             _store.tool_scopes.pop(key, None)
             _store.adopted_identities.pop(key, None)
 
-    deadline = time.monotonic() + max(0.3, float(timeout))
-    server_timeout = min(1.5, max(0.25, float(timeout) * 0.55))
+    total_budget = max(0.3, float(timeout))
+    deadline = time.monotonic() + total_budget
+    loop_reap_reserve = min(1.2, total_budget * 0.45) if wildcard else 0.0
+    server_phase_budget = max(0.25, total_budget - loop_reap_reserve)
+    if total_budget <= 6.0:
+        server_timeout = min(1.5, max(0.2, server_phase_budget * 0.7))
+    else:
+        server_timeout = min(5.0, max(1.5, server_phase_budget * 0.5))
 
     def _call_server_shutdown(server: Any):
         fn = server.shutdown
@@ -620,7 +667,7 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
 
             future = safe_schedule_threadsafe(_shutdown(), loop, logger=logger, log_message="MCP shutdown: failed to schedule")
             if future is not None:
-                shutdown_wait = max(0.25, min(float(timeout), max(server_timeout + 0.75, float(timeout) * 0.7)))
+                shutdown_wait = max(0.25, min(server_phase_budget, server_timeout + 0.45))
                 try:
                     future.result(timeout=shutdown_wait)
                 except BaseException as exc:

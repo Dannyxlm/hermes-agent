@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -279,6 +280,7 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
 # --- Cache + public API -----------------------------------------------------
 
 _cached_version_info: VersionInfo | None = None
+_version_info_lock = threading.Lock()
 
 
 def _reset_version_info_cache() -> None:
@@ -337,28 +339,32 @@ def _managed_release_version_info() -> VersionInfo | None:
 def get_version_info() -> VersionInfo:
     """Return cached provenance from install stamp, git, managed release metadata, or unknown."""
     global _cached_version_info
-    if _cached_version_info is not None:
-        return _cached_version_info
+    cached = _cached_version_info
+    if cached is not None:
+        return cached
+    with _version_info_lock:
+        if _cached_version_info is not None:
+            return _cached_version_info
 
-    # 1. Install stamp (packaged builds: Docker, Nix)
-    info = _stamp_or_none()
+        # 1. Install stamp (packaged builds: Docker, Nix)
+        info = _stamp_or_none()
 
-    # 2. Live git (source/dev installs)
-    if info is None:
-        repo_dir = _resolve_repo_dir()
-        if repo_dir is not None:
-            info = _git_version_info(repo_dir)
+        # 2. Live git (source/dev installs)
+        if info is None:
+            repo_dir = _resolve_repo_dir()
+            if repo_dir is not None:
+                info = _git_version_info(repo_dir)
 
-    # 3. Managed immutable release metadata (.hermes-release.json)
-    if info is None:
-        info = _managed_release_version_info()
+        # 3. Managed immutable release metadata (.hermes-release.json)
+        if info is None:
+            info = _managed_release_version_info()
 
-    # 4. Unknown — no stamp, no git, no managed release metadata
-    if info is None:
-        info = VersionInfo("unknown", "unknown", None, None, None, "unknown")
+        # 4. Unknown — no stamp, no git, no managed release metadata
+        if info is None:
+            info = VersionInfo("unknown", "unknown", None, None, None, "unknown")
 
-    _cached_version_info = info
-    return info
+        _cached_version_info = info
+        return info
 
 
 def hermes_user_agent(product: str = "hermes-cli") -> str:

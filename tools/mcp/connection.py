@@ -988,7 +988,7 @@ class MCPServerTask:
         if self._error:
             raise self._error
 
-    async def shutdown(self, *, timeout: float = 1.5):
+    async def shutdown(self, *, timeout: float = 5.0):
         self._advance_generation()
         self._shutdown_event.set()
         self._reconnect_event.set()
@@ -1002,15 +1002,18 @@ class MCPServerTask:
                 cancel_grace = min(0.5, max(0.2, grace * 0.35))
                 with suppress(asyncio.CancelledError, TimeoutError):
                     await asyncio.wait_for(self._task, timeout=cancel_grace)
-                if not self._task.done() and self._stdio_child_pids:
-                    await asyncio.to_thread(
-                        _lifecycle._terminate_mcp_pids,
-                        set(self._stdio_child_pids),
-                        self.name,
-                        grace_s=min(0.3, cancel_grace),
-                    )
-                    with suppress(asyncio.CancelledError, TimeoutError):
-                        await asyncio.wait_for(self._task, timeout=0.3)
+        remaining_pids = set(self._stdio_child_pids)
+        if remaining_pids:
+            await asyncio.to_thread(
+                _lifecycle._terminate_mcp_pids,
+                remaining_pids,
+                self.name,
+                grace_s=min(0.3, max(0.15, grace * 0.25)),
+            )
+            self._stdio_child_pids.difference_update(remaining_pids)
+            if self._task and not self._task.done():
+                with suppress(asyncio.CancelledError, TimeoutError):
+                    await asyncio.wait_for(self._task, timeout=0.3)
         if self._pending_refresh_tasks:
             pending = list(self._pending_refresh_tasks)
             for task in pending:
@@ -1070,10 +1073,7 @@ class MCPServerTask:
         if not hasattr(session, "discover"):
             return await call("initialize")
         use_hint = mode == "auto"
-        cached_hint = (
-            await asyncio.to_thread(_protocol_hints.get_protocol_hint, self.name, self._config)
-            if use_hint else None
-        )
+        cached_hint = await self._safe_get_protocol_hint() if use_hint else None
         if cached_hint == "legacy":
             try:
                 return await call_initialize()
@@ -1084,7 +1084,7 @@ class MCPServerTask:
                     "MCP server '%s': cached legacy initialize failed (%s) — falling back to server/discover",
                     self.name, init_exc,
                 )
-                await asyncio.to_thread(_protocol_hints.clear_protocol_hint, self.name, self._config)
+                await self._safe_clear_protocol_hint()
                 return await call("discover")
         try:
             result = await call("discover")
@@ -1094,11 +1094,30 @@ class MCPServerTask:
             logger.info("MCP server '%s': server/discover rejected (%s) under protocol=%s — falling back to legacy initialize", self.name, exc, mode)
             result = await call_initialize()
             if use_hint:
-                await asyncio.to_thread(_protocol_hints.record_protocol_hint, self.name, self._config, "legacy")
+                await self._safe_record_protocol_hint("legacy")
             return result
         if use_hint and cached_hint is not None:
-            await asyncio.to_thread(_protocol_hints.clear_protocol_hint, self.name, self._config)
+            await self._safe_clear_protocol_hint()
         return result
+
+    async def _safe_get_protocol_hint(self) -> Optional[str]:
+        try:
+            return await asyncio.to_thread(_protocol_hints.get_protocol_hint, self.name, self._config)
+        except Exception:  # health: allow BLE001 -- hint cache failure must never break handshake
+            logger.debug("MCP server '%s': protocol hint read failed", self.name, exc_info=True)
+            return None
+
+    async def _safe_record_protocol_hint(self, protocol: str) -> None:
+        try:
+            await asyncio.to_thread(_protocol_hints.record_protocol_hint, self.name, self._config, protocol)
+        except Exception:  # health: allow BLE001 -- hint cache failure must never break handshake
+            logger.debug("MCP server '%s': protocol hint write failed", self.name, exc_info=True)
+
+    async def _safe_clear_protocol_hint(self) -> None:
+        try:
+            await asyncio.to_thread(_protocol_hints.clear_protocol_hint, self.name, self._config)
+        except Exception:  # health: allow BLE001 -- hint cache failure must never break handshake
+            logger.debug("MCP server '%s': protocol hint clear failed", self.name, exc_info=True)
 
     async def _complete_handshake_at_offered_version(self, session):
         from mcp import types  # health: allow PLC0415 -- keep mcp SDK lazy on startup

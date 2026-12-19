@@ -145,3 +145,132 @@ async def test_recover_secondary_plugins_bounded_does_not_stall_and_reconciles_o
         runner._schedule_platform_reconcile.assert_called_once_with("vox", "plugin-installed")
     finally:
         release.set()
+
+
+def test_plugin_present_excludes_flat_init_only_plugin_dir_from_category_recursion(tmp_path):
+    """A flat plugin dir containing only __init__.py (no manifest) must not act as a category dir."""
+    home = tmp_path / "home"
+    flat_init_only = home / "plugins" / "flat-init-plugin"
+    (flat_init_only / "google").mkdir(parents=True)
+    (flat_init_only / "__init__.py").write_text("", encoding="utf-8")
+    (flat_init_only / "google" / "__init__.py").write_text("", encoding="utf-8")
+
+    assert plugin_present("google", home) is False
+    assert plugin_tree_dir("google", home) is None
+
+
+@pytest.mark.asyncio
+async def test_late_secondary_plugin_install_before_running_flushes_on_running(tmp_path, monkeypatch):
+    """An install completing after the head-start cap but before _running flips is flushed once running."""
+    from gateway.run_fast_boot import flush_pending_late_plugin_reconciles
+
+    profile_home = tmp_path / "vox"
+    profile_home.mkdir()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_recover(_home, *, hydrate_secrets=True):
+        started.set()
+        release.wait(timeout=5.0)
+        return ["feishu"]
+
+    monkeypatch.setattr("gateway.run_startup.recover_left_core_in", slow_recover)
+    noted: list[tuple[str, list[str]]] = []
+    reconciled: list[tuple[str, str]] = []
+    runner = SimpleNamespace(
+        _running=False,
+        _note_profile_installs=lambda p, items: noted.append((p, list(items))),
+        _schedule_platform_reconcile=lambda p, reason: reconciled.append((p, reason)),
+    )
+
+    installed = await recover_secondary_plugins_bounded(runner, "vox", profile_home, timeout=0.05)
+    assert installed == []
+    await async_wait_until(started.is_set, timeout=3.0, what="slow recovery start")
+    release.set()
+
+    await async_wait_until(lambda: bool(noted), timeout=3.0, what="late recovery completion")
+    assert noted == [("vox", ["feishu"])]
+    assert reconciled == []
+    assert "vox" in getattr(runner, "_pending_late_plugin_reconciles", set())
+
+    runner._running = True
+    flush_pending_late_plugin_reconciles(runner)
+    assert reconciled == [("vox", "plugin-installed")]
+    assert not getattr(runner, "_pending_late_plugin_reconciles", set())
+
+
+@pytest.mark.asyncio
+async def test_secondary_recovery_deduplicates_in_flight_calls_per_home(tmp_path, monkeypatch):
+    """Concurrent bounded recovery calls for the same profile home share one worker thread."""
+    profile_home = tmp_path / "vox"
+    profile_home.mkdir()
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def slow_recover(_home, *, hydrate_secrets=True):
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(timeout=5.0)
+        return ["google"]
+
+    monkeypatch.setattr("gateway.run_startup.recover_left_core_in", slow_recover)
+    runner = SimpleNamespace(_running=True)
+
+    first = asyncio.create_task(recover_secondary_plugins_bounded(runner, "vox", profile_home, timeout=2.0))
+    await async_wait_until(started.is_set, timeout=3.0, what="first recovery start")
+    second = asyncio.create_task(recover_secondary_plugins_bounded(runner, "vox", profile_home, timeout=2.0))
+    release.set()
+
+    res1, res2 = await asyncio.gather(first, second)
+    assert calls == 1
+    assert res1 == ["google"]
+    assert res2 == ["google"]
+
+
+def test_load_catalog_for_category_platform_matches_full_and_skips_unrelated_yamls(tmp_path, monkeypatch):
+    """Category-filtered catalog loader matches full load_catalog() without parsing unrelated YAMLs."""
+    import hermes_cli.plugin_catalog as catalog
+
+    sha = "a" * 40
+    (tmp_path / "p_block.yaml").write_text(
+        f"name: p_block\nrepo: https://github.com/example/p1\nsha: {sha}\ncategory: platform\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "p_quoted.yaml").write_text(
+        f"name: p_quoted\nrepo: https://github.com/example/p2\nsha: {sha}\ncategory: 'platform'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "p_flow.yaml").write_text(
+        f"{{name: p_flow, repo: 'https://github.com/example/p3', sha: '{sha}', category: \"platform\"}}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "d_comment.yaml").write_text(
+        f"# category: platform\nname: d_comment\nrepo: https://github.com/example/d1\nsha: {sha}\ncategory: desktop\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "d_other.yaml").write_text(
+        f"name: d_other\nrepo: https://github.com/example/d2\nsha: {sha}\ncategory: tools\n",
+        encoding="utf-8",
+    )
+
+    parsed_files: list[str] = []
+    real_safe_load = catalog.yaml.safe_load
+
+    def spy_safe_load(text):
+        parsed_files.append(text)
+        return real_safe_load(text)
+
+    monkeypatch.setattr(catalog.yaml, "safe_load", spy_safe_load)
+    # Clear caches so fresh scan runs on tmp_path.
+    with catalog._CATALOG_CACHE_LOCK:
+        catalog._CATALOG_CACHE.clear()
+        catalog._CATEGORY_CATALOG_CACHE.clear()
+
+    platforms = catalog.load_catalog_for_category("platform", tmp_path)
+    assert [e.name for e in platforms] == ["p_block", "p_flow", "p_quoted"]
+    assert not any("d_other" in body for body in parsed_files), "unrelated YAML must not be parsed"
+
+    full_platforms = [e.name for e in catalog.load_catalog(tmp_path) if e.category == "platform"]
+    assert [e.name for e in platforms] == full_platforms

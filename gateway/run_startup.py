@@ -82,6 +82,7 @@ class GatewayStartupMixin:
 
     if TYPE_CHECKING:
         session_store: Any
+        _note_restart_notice_boot: Any
 
     @staticmethod
     def _log_agent_budget() -> None:
@@ -1720,21 +1721,24 @@ class GatewayStartupMixin:
             return True
         if await self._abort_startup_if_shutdown_requested():
             return True
-        from gateway.run_fast_boot import cancel_secondary_prewarm, start_secondary_prewarm_task
+        from gateway.run_fast_boot import (
+            cancel_secondary_prewarm, flush_pending_late_plugin_reconciles, start_secondary_prewarm_task,
+        )
         start_secondary_prewarm_task(self)
-        _raw = await self._start_connect_pending(_pending_connects)
-        if _raw is None:
+        try:
+            _raw = await self._start_connect_pending(_pending_connects)
+            if _raw is None:
+                return True
+            connected_count = await self._start_aggregate_connect_results(
+                _raw, startup_retryable_errors, startup_nonretryable_errors
+            )
+            if await self._abort_startup_if_shutdown_requested():
+                return True
+            _aborted, connected_count = await self._start_secondary_profiles(
+                connected_count, _multiplex_skipped_platforms
+            )
+        finally:
             await cancel_secondary_prewarm(self)
-            return True
-        connected_count = await self._start_aggregate_connect_results(
-            _raw, startup_retryable_errors, startup_nonretryable_errors
-        )
-        if await self._abort_startup_if_shutdown_requested():
-            await cancel_secondary_prewarm(self)
-            return True
-        _aborted, connected_count = await self._start_secondary_profiles(
-            connected_count, _multiplex_skipped_platforms
-        )
         if _aborted:
             return True
         if self._start_handle_no_connections(
@@ -1745,6 +1749,7 @@ class GatewayStartupMixin:
             return True
         self.delivery_router.adapters = self.adapters
         self._running = True
+        flush_pending_late_plugin_reconciles(self)
         self._install_plugin_message_injector()
         # A boot that could not start every configured platform is not a normal run: stamp ``degraded``
         # so ``gateway status`` / /api/status / the health snapshot surface it, instead of only a log

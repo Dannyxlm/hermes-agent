@@ -1,23 +1,26 @@
 """Fast gateway boot and bounded MCP teardown helpers.
 
 Extracted into a focused sibling module to keep ``gateway/run.py``, ``gateway/run_adapters.py``,
-``gateway/run_startup.py``, ``gateway/run_notifications.py``, and ``gateway/session_authority.py``
-under the 2,000-line file-size ratchet while removing the empirically profiled boot/stop stalls:
+``gateway/run_startup.py``, and ``gateway/run_notifications.py`` under the 2,000-line file-size
+ratchet while removing the empirically profiled boot/stop stalls:
 
-1. Bounded non-blocking secondary-profile left-core plugin recovery.
-2. Parallel multi-profile MCP discovery overlapped with ``runner.start()``, with bounded
-   per-profile Turn #1 waiting and clean shutdown cancellation.
-3. One-time durable ``state_meta`` gates for idempotent legacy session backfills.
-4. Parallel off-loop secondary profile I/O prewarm overlapped with primary adapter connects.
-5. Background channel directory build, Discord-gated settle sleep, and concurrent post-ready
-   home-channel startup notifications.
-6. Parallel per-profile scoped MCP shutdown within a shared wall-clock budget.
+1. Bounded non-blocking secondary-profile left-core plugin recovery with per-home deduplication
+   and pre-running reconcile deferral.
+2. Parallel multi-profile MCP discovery on a dedicated executor overlapped with ``runner.start()``,
+   with shutdown-latch cancellation, bounded per-profile Turn #1 waiting (no double-wait), and
+   loop-thread safety.
+3. Parallel off-loop secondary profile I/O prewarm overlapped with primary adapter connects.
+4. Background channel directory build, Discord-gated settle sleep, and bounded concurrent
+   post-ready home-channel startup notifications.
+5. Parallel per-profile scoped MCP shutdown within a shared wall-clock budget that reserves time
+   for wildcard loop teardown and child-process reaping.
 """
 
 from __future__ import annotations
 
 import asyncio
-from contextvars import Context, copy_context
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -32,12 +35,26 @@ logger = logging.getLogger("gateway.run")
 
 _SECONDARY_RECOVERY_HEAD_START_SECS = 2.0
 _DEFAULT_MCP_TURN_WAIT_SECS = 10.0
+_POST_READY_NOTICE_TIMEOUT_SECS = 30.0
+_MAX_MCP_DISCOVERY_WORKERS = 8
+
+_secondary_recovery_lock = threading.Lock()
+_in_flight_secondary_recovery: dict[tuple[int, str], asyncio.Future] = {}
 
 _mcp_discovery_lock = threading.Lock()
 _active_mcp_discovery_events: dict[str, threading.Event] = {}
+_mcp_discovery_waited_homes: ContextVar[frozenset[str]] = ContextVar(
+    "_mcp_discovery_waited_homes", default=frozenset()
+)
 
 
 # ── 1. Bounded secondary plugin recovery ─────────────────────────────────────────────────────────
+
+
+def _release_in_flight_recovery(dedupe_key: tuple[int, str], future: asyncio.Future) -> None:
+    with _secondary_recovery_lock:
+        if _in_flight_secondary_recovery.get(dedupe_key) is future:
+            _in_flight_secondary_recovery.pop(dedupe_key, None)
 
 
 def _spawn_secondary_recovery_future(profile_name: str, profile_home: Path) -> asyncio.Future:
@@ -45,9 +62,18 @@ def _spawn_secondary_recovery_future(profile_name: str, profile_home: Path) -> a
     from gateway.run_startup import recover_left_core_in
 
     loop = asyncio.get_running_loop()
-    future = loop.create_future()
+    dedupe_key = (id(loop), hermes_home_key(profile_home))
+    with _secondary_recovery_lock:
+        existing = _in_flight_secondary_recovery.get(dedupe_key)
+        if existing is not None and not existing.done():
+            return existing
+        future = loop.create_future()
+        _in_flight_secondary_recovery[dedupe_key] = future
+
+    future.add_done_callback(lambda fut: _release_in_flight_recovery(dedupe_key, fut))
 
     def _settle(outcome: Any, error: Optional[BaseException]) -> None:
+        _release_in_flight_recovery(dedupe_key, future)
         if not future.done():
             future.set_exception(error) if error is not None else future.set_result(outcome)
 
@@ -58,9 +84,25 @@ def _spawn_secondary_recovery_future(profile_name: str, profile_home: Path) -> a
             outcome, error = None, exc
         if not loop.is_closed():
             loop.call_soon_threadsafe(_settle, outcome, error)
+        else:
+            _release_in_flight_recovery(dedupe_key, future)
 
     spawn_context_thread(_run, name=f"gateway-secondary-plugin-recovery-{profile_name}").start()
     return future
+
+
+def flush_pending_late_plugin_reconciles(runner: Any) -> None:
+    """Schedule reconciles for secondary plugin installs that finished before ``_running`` flipped."""
+    pending = getattr(runner, "_pending_late_plugin_reconciles", None)
+    if not pending:
+        return
+    names = list(pending)
+    pending.clear()
+    reconcile_fn = getattr(runner, "_schedule_platform_reconcile", None)
+    if not callable(reconcile_fn):
+        return
+    for profile_name in names:
+        reconcile_fn(profile_name, "plugin-installed")
 
 
 async def recover_secondary_plugins_bounded(
@@ -74,7 +116,7 @@ async def recover_secondary_plugins_bounded(
 
     Fast local checks finish inline and return their installed list immediately. Slow or failing
     network installs continue on the daemon thread beside startup and trigger a profile platform
-    reconcile if anything installs later.
+    reconcile (immediately if already running, or once ``_running`` flips) when they land.
     """
     from gateway.run_sessions_only import runner_sessions_only
 
@@ -87,7 +129,7 @@ async def recover_secondary_plugins_bounded(
         return list(result) if result else []
 
     logger.info(
-        "Plugin install for profile \x27%s\x27 continues beside the start; "
+        "Plugin install for profile '%s' continues beside the start; "
         "the platforms it brings start when it lands",
         profile_name,
     )
@@ -97,7 +139,7 @@ async def recover_secondary_plugins_bounded(
             return
         exc = fut.exception()
         if exc is not None:
-            logger.warning("Secondary plugin recovery failed for profile \x27%s\x27: %s", profile_name, exc)
+            logger.warning("Secondary plugin recovery failed for profile '%s': %s", profile_name, exc)
             return
         installed = fut.result()
         if not installed:
@@ -106,8 +148,16 @@ async def recover_secondary_plugins_bounded(
         if callable(note_fn):
             note_fn(profile_name, installed)
         reconcile_fn = getattr(runner, "_schedule_platform_reconcile", None)
-        if callable(reconcile_fn) and getattr(runner, "_running", False):
+        if not callable(reconcile_fn):
+            return
+        if getattr(runner, "_running", False):
             reconcile_fn(profile_name, "plugin-installed")
+            return
+        pending = getattr(runner, "_pending_late_plugin_reconciles", None)
+        if not isinstance(pending, set):
+            pending = set()
+            runner._pending_late_plugin_reconciles = pending
+        pending.add(profile_name)
 
     future.add_done_callback(_on_late_done)
     return []
@@ -116,43 +166,90 @@ async def recover_secondary_plugins_bounded(
 # ── 2. Parallel MCP discovery + per-profile Turn #1 wait ─────────────────────────────────────────
 
 
+def _make_mcp_discovery_executor(worker_count: int) -> ThreadPoolExecutor:
+    max_workers = max(1, min(_MAX_MCP_DISCOVERY_WORKERS, int(worker_count)))
+    return ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="mcp-discovery")
+
+
+def _shutdown_executor_nonblocking(executor: Optional[ThreadPoolExecutor]) -> None:
+    if executor is None:
+        return
+    try:
+        executor.shutdown(wait=False, cancel_futures=True)
+    except Exception:  # health: allow BLE001 -- executor teardown is best-effort
+        logger.debug("MCP discovery executor shutdown raised", exc_info=True)
+
+
 async def _discover_one_profile_mcp(
     profile_name: str,
     profile_home: Optional[Path],
     *,
     lease_s: Optional[float] = None,
+    executor: Optional[ThreadPoolExecutor] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     from gateway.run import _profile_runtime_scope
     from hermes_startup_watchdog import report_startup_progress
     from tools.mcp.auth import suppress_interactive_oauth
     from tools.mcp.manager import discover_mcp_tools
+    from tools.mcp.runtime import MCPDiscoveryCancelledError, bind_mcp_discovery_cancel
 
+    if cancel_event is not None and cancel_event.is_set():
+        return
     loop = asyncio.get_running_loop()
-    with suppress_interactive_oauth():
+    own_executor = _make_mcp_discovery_executor(1) if executor is None else None
+    pool = executor if executor is not None else own_executor
+
+    def _run_scoped() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        # Both _profile_runtime_scope and suppress_interactive_oauth are pure ContextVars; entering
+        # them inside the worker thread keeps secret hydration off the event loop and LIFO-isolated.
+        with suppress_interactive_oauth():
+            if cancel_event is not None:
+                with bind_mcp_discovery_cancel(cancel_event):
+                    if profile_home is None:
+                        discover_mcp_tools()
+                    else:
+                        with _profile_runtime_scope(Path(profile_home)):
+                            discover_mcp_tools()
+            elif profile_home is None:
+                discover_mcp_tools()
+            else:
+                with _profile_runtime_scope(Path(profile_home)):
+                    discover_mcp_tools()
+
+    try:
         if profile_home is None:
-            await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
+            try:
+                await loop.run_in_executor(pool, copy_context().run, _run_scoped)
+            except MCPDiscoveryCancelledError:
+                logger.debug("MCP tool discovery cancelled during shutdown")
             return
         if lease_s is not None:
             report_startup_progress(lease_s, phase=f"mcp_discovery:{profile_name}")
         started = time.monotonic()
-        logger.info("MCP tool discovery starting for profile \x27%s\x27", profile_name)
+        logger.info("MCP tool discovery starting for profile '%s'", profile_name)
         try:
-            with _profile_runtime_scope(Path(profile_home)):
-                await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
+            await loop.run_in_executor(pool, copy_context().run, _run_scoped)
+        except MCPDiscoveryCancelledError:
+            logger.debug("MCP tool discovery cancelled for profile '%s' during shutdown", profile_name)
         except Exception:  # health: allow BLE001 -- one broken profile must not stall sibling MCP discovery
             logger.warning(
-                "MCP tool discovery failed for profile \x27%s\x27 after %.2fs",
+                "MCP tool discovery failed for profile '%s' after %.2fs",
                 profile_name, time.monotonic() - started, exc_info=True,
             )
         else:
             logger.info(
-                "MCP tool discovery finished for profile \x27%s\x27 in %.2fs",
+                "MCP tool discovery finished for profile '%s' in %.2fs",
                 profile_name, time.monotonic() - started,
             )
+    finally:
+        _shutdown_executor_nonblocking(own_executor)
 
 
 async def discover_gateway_mcp_tools_parallel(config: object) -> None:
-    """Discover MCP tools concurrently across all served profiles (or once for single-profile)."""
+    """Discover MCP tools concurrently across all served profiles on a dedicated executor."""
     from gateway.run import _multiplex_profile_homes
     from tools.mcp.runtime import discovery_pass_lease_seconds
 
@@ -163,14 +260,21 @@ async def discover_gateway_mcp_tools_parallel(config: object) -> None:
     homes = _multiplex_profile_homes(config)
     if not homes:
         return
-    results = await asyncio.gather(
-        *(_discover_one_profile_mcp(name, Path(home), lease_s=lease_s) for name, home in homes),
-        return_exceptions=True,
-    )
-    for result in results:
-        if isinstance(result, BaseException):
-            if isinstance(result, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
-                raise result
+    executor = _make_mcp_discovery_executor(len(homes))
+    try:
+        results = await asyncio.gather(
+            *(
+                _discover_one_profile_mcp(name, Path(home), lease_s=lease_s, executor=executor)
+                for name, home in homes
+            ),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                if isinstance(result, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                    raise result
+    finally:
+        _shutdown_executor_nonblocking(executor)
 
 
 def _resolve_turn_mcp_wait_timeout(timeout: Optional[float] = None) -> float:
@@ -198,12 +302,18 @@ def _release_mcp_discovery_event(home_key: str, event: threading.Event) -> None:
             _active_mcp_discovery_events.pop(home_key, None)
 
 
+def _record_turn_waited_home(home_key: str) -> None:
+    current = _mcp_discovery_waited_homes.get()
+    if home_key not in current:
+        _mcp_discovery_waited_homes.set(current | {home_key})
+
+
 def start_gateway_mcp_discovery(runner: Any) -> dict[str, asyncio.Task]:
     """Start per-profile MCP discovery concurrently beside ``runner.start()``.
 
-    Each served profile gets its own tracked ``asyncio.Task`` and ``threading.Event`` keyed by
-    ``hermes_home_key(profile_home)``. A turn arriving for profile X while profile X is still
-    discovering awaits ONLY profile X\x27s task/event before snapshotting tools.
+    Uses a dedicated thread pool so the default executor (used by ``runner.start()``,
+    ``_warm_turn_prerequisites()``, and turn workers) is never starved. Each served profile gets
+    its own tracked ``asyncio.Task`` and ``threading.Event`` keyed by ``hermes_home_key(home)``.
     """
     import gateway.run as gateway_run
     from tools.mcp.runtime import discovery_pass_lease_seconds
@@ -211,8 +321,11 @@ def start_gateway_mcp_discovery(runner: Any) -> dict[str, asyncio.Task]:
     config = getattr(runner, "config", None)
     tasks: dict[str, asyncio.Task] = {}
     events: dict[str, threading.Event] = {}
+    cancel_event = threading.Event()
     runner._mcp_discovery_tasks = tasks
     runner._mcp_discovery_events = events
+    runner._mcp_discovery_cancel = cancel_event
+    runner._mcp_discovery_executor = None
 
     discover_fn = getattr(gateway_run, "_discover_gateway_mcp_tools", None)
     default_fn = getattr(gateway_run, "_DEFAULT_DISCOVER_GATEWAY_MCP_TOOLS", None)
@@ -243,6 +356,19 @@ def start_gateway_mcp_discovery(runner: Any) -> dict[str, asyncio.Task]:
         lease_s = None
         targets = [("default", None)]
 
+    if not targets:
+        return tasks
+    executor = _make_mcp_discovery_executor(len(targets))
+    runner._mcp_discovery_executor = executor
+    remaining = {"count": len(targets)}
+
+    def _on_task_done(_task: asyncio.Task) -> None:
+        remaining["count"] -= 1
+        if remaining["count"] <= 0:
+            if getattr(runner, "_mcp_discovery_executor", None) is executor:
+                runner._mcp_discovery_executor = None
+            _shutdown_executor_nonblocking(executor)
+
     for profile_name, profile_home in targets:
         target_path = profile_home if profile_home is not None else get_hermes_home()
         home_key = hermes_home_key(target_path)
@@ -257,13 +383,17 @@ def start_gateway_mcp_discovery(runner: Any) -> dict[str, asyncio.Task]:
             _event: threading.Event = done_event,
         ) -> None:
             try:
-                await _discover_one_profile_mcp(_name, _home, lease_s=lease_s)
+                await _discover_one_profile_mcp(
+                    _name, _home, lease_s=lease_s, executor=executor, cancel_event=cancel_event,
+                )
             except Exception:  # health: allow BLE001 -- startup discovery is non-fatal
-                logger.debug("MCP tool discovery failed for \x27%s\x27 (non-fatal)", _name, exc_info=True)
+                logger.debug("MCP tool discovery failed for '%s' (non-fatal)", _name, exc_info=True)
             finally:
                 _release_mcp_discovery_event(_key, _event)
 
-        tasks[home_key] = asyncio.create_task(_run_tracked(), name=f"mcp-discovery-{profile_name}")
+        task = asyncio.create_task(_run_tracked(), name=f"mcp-discovery-{profile_name}")
+        task.add_done_callback(_on_task_done)
+        tasks[home_key] = task
     return tasks
 
 
@@ -295,6 +425,8 @@ async def await_profile_mcp_discovery(
     except Exception:  # health: allow BLE001 -- never fail a turn over startup discovery errors
         logger.debug("Startup MCP discovery wait failed for %s", home_key, exc_info=True)
         return True
+    finally:
+        _record_turn_waited_home(home_key)
 
 
 def wait_for_profile_mcp_discovery_sync(
@@ -309,8 +441,22 @@ def wait_for_profile_mcp_discovery_sync(
         event = _active_mcp_discovery_events.get(home_key)
     if event is None or event.is_set():
         return True
+    # Avoid double-waiting in a turn whose async pre-build already waited for this profile.
+    if home_key in _mcp_discovery_waited_homes.get():
+        return event.is_set()
+    # Never block an active asyncio event loop thread synchronously.
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        logger.debug("Skipping sync MCP discovery wait on running event loop for %s", home_key)
+        return event.is_set()
     wait_s = _resolve_turn_mcp_wait_timeout(timeout)
-    finished = event.wait(timeout=wait_s)
+    try:
+        finished = event.wait(timeout=wait_s)
+    finally:
+        _record_turn_waited_home(home_key)
     if not finished:
         logger.warning(
             "Startup MCP discovery for %s still running after %.1fs; proceeding with agent build",
@@ -320,7 +466,11 @@ def wait_for_profile_mcp_discovery_sync(
 
 
 async def cancel_gateway_mcp_discovery(runner: Any, *, drain_timeout: float = 1.0) -> None:
-    """Cancel and release any still-running background startup MCP discovery tasks cleanly."""
+    """Signal shutdown latch, cancel in-flight discovery tasks, and release the discovery pool."""
+    from tools.mcp.runtime import signal_mcp_discovery_cancel
+
+    cancel_event = getattr(runner, "_mcp_discovery_cancel", None)
+    signal_mcp_discovery_cancel(cancel_event)
     tasks = getattr(runner, "_mcp_discovery_tasks", None) or {}
     events = getattr(runner, "_mcp_discovery_events", None) or {}
     pending = [task for task in tasks.values() if not task.done()]
@@ -337,40 +487,12 @@ async def cancel_gateway_mcp_discovery(runner: Any, *, drain_timeout: float = 1.
         tasks.clear()
     if isinstance(events, dict):
         events.clear()
+    executor = getattr(runner, "_mcp_discovery_executor", None)
+    runner._mcp_discovery_executor = None
+    _shutdown_executor_nonblocking(executor)
 
 
-# ── 3. One-time durable state_meta backfill gate ─────────────────────────────────────────────────
-
-
-def backfill_once_with_meta(
-    store: Any,
-    meta_key: str,
-    expected_value: str,
-    run_backfill: Callable[[], int],
-) -> int:
-    """Run an idempotent legacy backfill once per store and stamp ``state_meta[meta_key]``.
-
-    Subsequent gateway boots check the single ``state_meta`` row and skip the full table scan.
-    Failures during ``run_backfill`` never write the stamp; read-only or mock stores without
-    ``state_meta`` degrade transparently to running ``run_backfill``.
-    """
-    state_meta = getattr(store, "state_meta", None)
-    if state_meta is not None:
-        try:
-            if state_meta.get(meta_key) == expected_value:
-                return 0
-        except Exception:  # health: allow BLE001 -- degrade cleanly to running backfill
-            logger.debug("state_meta read failed for %s; running backfill", meta_key, exc_info=True)
-    stamped = int(run_backfill() or 0)
-    if state_meta is not None:
-        try:
-            state_meta.set(meta_key, expected_value)
-        except Exception:  # health: allow BLE001 -- read-only/mock store must not lose backfill count
-            logger.debug("state_meta write failed for %s", meta_key, exc_info=True)
-    return stamped
-
-
-# ── 4. Parallel secondary profile off-loop prewarm ───────────────────────────────────────────────
+# ── 3. Parallel secondary profile off-loop prewarm ───────────────────────────────────────────────
 
 
 @dataclass
@@ -511,7 +633,7 @@ def pop_secondary_prewarm(runner: Any, profile_name: str, profile_home: Path) ->
     return item
 
 
-# ── 5. Post-adapter readiness tail helpers ───────────────────────────────────────────────────────
+# ── 4. Post-adapter readiness tail helpers ───────────────────────────────────────────────────────
 
 
 def has_discord_adapter(runner: Any) -> bool:
@@ -550,14 +672,40 @@ def schedule_channel_directory_build(runner: Any) -> asyncio.Task:
     return _retain_task(runner, task)
 
 
-def schedule_post_ready_planned_restart_notice(runner: Any) -> Optional[asyncio.Task]:
-    """Send deferred planned-restart home-channel notices immediately after ``ready`` is published."""
+def _resolve_post_ready_notice_timeout(timeout: Optional[float]) -> float:
+    if timeout is not None:
+        return max(0.1, float(timeout))
+    try:
+        from gateway.run import _startup_restore_drain_timeout_secs
+        configured = float(_startup_restore_drain_timeout_secs())
+        if configured > 0:
+            return configured
+    except Exception:  # health: allow BLE001 -- fall back to bounded default
+        logger.debug("Post-ready notice timeout fallback to default", exc_info=True)
+    return _POST_READY_NOTICE_TIMEOUT_SECS
+
+
+def schedule_post_ready_planned_restart_notice(
+    runner: Any, *, timeout: Optional[float] = None
+) -> Optional[asyncio.Task]:
+    """Send deferred planned-restart home-channel notices with an explicit bound after ``ready``."""
     if not getattr(runner, "_post_ready_planned_restart_notice", False):
         return None
     runner._post_ready_planned_restart_notice = False
+    timeout_s = _resolve_post_ready_notice_timeout(timeout)
 
     async def _deliver() -> None:
-        await runner._replay_pending_planned_restart_notification()
+        try:
+            await asyncio.wait_for(
+                runner._replay_pending_planned_restart_notification(),
+                timeout=timeout_s,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Post-ready planned-restart notification timed out after %.1fs; "
+                "remaining targets stay pending for reconnect replay",
+                timeout_s,
+            )
 
     task = _retain_task(runner, asyncio.create_task(_deliver(), name="post-ready-planned-restart-notice"))
     cb = getattr(runner, "_late_failure_callback", None)
@@ -589,30 +737,23 @@ async def send_home_channel_notices_parallel(
         for profile, platform, _cfg, home, _transport in targets
         if _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id) in skipped
     }
-    chat_groups: dict[tuple, list[tuple[Any, Any, Any, tuple]]] = {}
-    seen_targets: set[tuple] = set()
-    for profile, platform, platform_cfg, home, transport in targets:
-        if not platform_cfg.gateway_restart_notification:
-            logger.info(
-                "Home-channel startup notification suppressed: %s has gateway_restart_notification=false",
-                platform.value,
-            )
-            continue
+    chat_groups: dict[tuple, list[tuple[Platform, Any, Any, tuple[str, str, Optional[str]]]]] = {}
+    for profile, platform, _cfg, home, transport in targets:
         target = _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id)
-        if target in skipped or target in seen_targets:
-            continue
-        seen_targets.add(target)
-        chat = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
-        if chat in notified_chats:
+        chat_key = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
+        if target in skipped or chat_key in notified_chats:
             delivered.add(target)
             continue
-        chat_groups.setdefault(chat, []).append((platform, home, transport, target))
+        chat_groups.setdefault(chat_key, []).append((platform, home, transport, target))
 
-    async def _deliver_chat_group(group: list[tuple[Any, Any, Any, tuple]]) -> set[tuple]:
-        group_delivered: set[tuple] = set()
-        for idx, (platform, home, transport, target) in enumerate(group):
+    async def _deliver_chat_group(
+        group: list[tuple[Platform, Any, Any, tuple[str, str, Optional[str]]]],
+    ) -> set[tuple[str, str, Optional[str]]]:
+        group_delivered: set[tuple[str, str, Optional[str]]] = set()
+        for idx, (platform, home, transport, _target) in enumerate(group):
             ok = await runner._send_home_channel_message(
-                platform, home, transport, message, "Home-channel startup notification failed for %s:%s: %s",
+                platform, home, transport, message,
+                "Failed to send home-channel startup notification to %s:%s: %s",
             )
             if ok:
                 logger.info("Sent home-channel startup notification to %s:%s", platform.value, home.chat_id)
@@ -637,15 +778,15 @@ async def send_home_channel_notices_parallel(
     return delivered
 
 
-# ── 6. Parallel bounded MCP shutdown ─────────────────────────────────────────────────────────────
+# ── 5. Parallel bounded MCP shutdown ─────────────────────────────────────────────────────────────
 
 
 async def shutdown_mcp_servers_parallel(timeout: float = 5.0, config: Any = None) -> bool:
     """Close MCP servers concurrently across all served profiles within a shared wall-clock budget.
 
     Each served profile shuts down under its own runtime scope in parallel threads, followed by
-    one trailing wildcard pass under the launch profile\x27s scope to stop the shared MCP loop and
-    reap any remaining stdio children.
+    one trailing wildcard pass under the launch profile's scope with explicit reserved budget for
+    stopping the shared MCP loop and reaping any remaining stdio children.
     """
     from gateway.run import _await_thread_exit, _multiplex_profile_homes, _profile_runtime_scope
     from tui_gateway.launch_profile_policy import launch_profile_scope_if_multiplexed
@@ -661,14 +802,15 @@ async def shutdown_mcp_servers_parallel(timeout: float = 5.0, config: Any = None
 
         deadline = time.monotonic() + total_budget
         if profile_homes:
-            phase1_budget = max(0.4, min(2.5, total_budget * 0.6))
+            wildcard_reserve = min(1.8, total_budget * 0.4)
+            phase1_budget = max(0.3, min(2.2, total_budget - wildcard_reserve))
 
             def _close_profile(name: str, home: Path) -> None:
                 try:
                     with _profile_runtime_scope(home, hydrate_secrets=False):
                         shutdown_mcp_servers(scope=current_registry_scope(), timeout=phase1_budget)
                 except Exception:  # health: allow BLE001 -- keep teardown moving across profiles
-                    logger.debug("MCP shutdown raised for profile \x27%s\x27", name, exc_info=True)
+                    logger.debug("MCP shutdown raised for profile '%s'", name, exc_info=True)
 
             workers: list[threading.Thread] = []
             for profile_name, profile_home in profile_homes:
@@ -685,7 +827,7 @@ async def shutdown_mcp_servers_parallel(timeout: float = 5.0, config: Any = None
                 remaining = max(0.0, phase1_deadline - time.monotonic())
                 worker.join(timeout=remaining)
 
-        wildcard_budget = max(0.4, deadline - time.monotonic())
+        wildcard_budget = max(0.5, deadline - time.monotonic())
         try:
             with launch_profile_scope_if_multiplexed():
                 shutdown_mcp_servers(timeout=wildcard_budget)

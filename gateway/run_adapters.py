@@ -1050,6 +1050,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         except BaseException:
             batch.rollback(self._release_secondary_claims)
             raise
+        finally:
+            self._secondary_prewarm = {}
         return await self._connect_staged_profile_adapters(batch, claimed, transient_failed)
 
     async def _start_secondary_profile_adapters(self) -> int:

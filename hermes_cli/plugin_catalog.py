@@ -292,9 +292,11 @@ _YAML_CACHE_LOCK = threading.Lock()
 _ORIG_PATH_STAT = Path.stat
 _CATALOG_CACHE_LOCK = threading.Lock()
 _CATALOG_CACHE: dict[Path, tuple[tuple, tuple[PluginCatalogEntry, ...]]] = {}
+_CATEGORY_CATALOG_CACHE: dict[tuple[Path, str], tuple[tuple, tuple[PluginCatalogEntry, ...]]] = {}
 _CATALOG_CACHE_MAX = 16
 _LIVE_CATALOG_CACHE_LOCK = threading.Lock()
 _LIVE_CATALOG_CACHE: dict[tuple, tuple[PluginCatalogEntry, ...]] = {}
+_CATEGORY_LIVE_CACHE: dict[tuple, tuple[PluginCatalogEntry, ...]] = {}
 _LIVE_CATALOG_CACHE_MAX = 8
 _REMOVED_CACHE_LOCK = threading.Lock()
 _REMOVED_YAML_CACHE: dict[Path, tuple[tuple, tuple[RemovedEntry, ...]]] = {}
@@ -435,6 +437,70 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
     """Every valid ``*.yaml`` entry in the catalog dir (``removed.yaml`` excluded), sorted by file name.
     Malformed entries are skipped with a warning — never raises."""
     return [_clone_entry(e) for e in _load_catalog_tuple(catalog_dir)]
+
+
+def _category_byte_pattern(category: str) -> re.Pattern[bytes]:
+    return re.compile(
+        rb"category\s*:\s*[\"\']?" + re.escape(category.encode("ascii")) + rb"[\"\']?(?:\s|$|#|[,}])"
+    )
+
+
+def _load_catalog_category_tuple(
+    category: str, catalog_dir: Optional[Path] = None
+) -> tuple[PluginCatalogEntry, ...]:
+    """Fast in-tree catalog slice for one non-default *category* (e.g. ``'platform'``).
+
+    Pre-filters raw YAML bytes before invoking ``ruamel.yaml`` so gateway startup does not burn
+    20+ seconds of GIL parsing ~2,900 unrelated entries to find ~120 platform plugins.
+    """
+    if load_catalog is not _ORIG_LOAD_CATALOG:
+        return tuple(e for e in load_catalog(catalog_dir) if e.category == category)
+    root = catalog_dir or get_catalog_dir()
+    if not root.is_dir():
+        return ()
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        resolved_root = root
+    can_cache = entry_from_mapping is _ORIG_ENTRY_FROM_MAPPING and _read_yaml is _ORIG_READ_YAML
+    paths, dir_sig = _scan_catalog_dir(root, need_paths=not can_cache)
+    cache_key = (resolved_root, category)
+    if can_cache:
+        with _CATALOG_CACHE_LOCK:
+            full = _CATALOG_CACHE.get(resolved_root)
+            if full is not None and full[0] == dir_sig:
+                return tuple(e for e in full[1] if e.category == category)
+            cached = _CATEGORY_CATALOG_CACHE.get(cache_key)
+            if cached is not None and cached[0] == dir_sig:
+                return cached[1]
+        paths = [root / name for name, _sig in dir_sig]
+    pattern = _category_byte_pattern(category) if can_cache and category != "desktop" else None
+    entries = []
+    for path in paths:
+        if pattern is not None:
+            try:
+                if not pattern.search(path.read_bytes()):
+                    continue
+            except OSError:
+                continue
+        data = _read_yaml(path)
+        entry = entry_from_mapping(data, str(path)) if data is not None else None
+        if entry is not None and entry.category == category:
+            entries.append(entry)
+    frozen = tuple(entries)
+    if can_cache:
+        with _CATALOG_CACHE_LOCK:
+            if len(_CATEGORY_CATALOG_CACHE) >= _CATALOG_CACHE_MAX:
+                _CATEGORY_CATALOG_CACHE.clear()
+            _CATEGORY_CATALOG_CACHE[cache_key] = (dir_sig, frozen)
+    return frozen
+
+
+def load_catalog_for_category(
+    category: str, catalog_dir: Optional[Path] = None
+) -> list[PluginCatalogEntry]:
+    """In-tree catalog entries matching *category*, without parsing unrelated YAML files."""
+    return [_clone_entry(e) for e in _load_catalog_category_tuple(category, catalog_dir)]
 
 
 def _clone_removed(entries: tuple[RemovedEntry, ...] | list[RemovedEntry]) -> list[RemovedEntry]:
@@ -879,6 +945,116 @@ def load_catalog_live() -> list[PluginCatalogEntry]:
     return [_clone_entry(e) for e in _load_catalog_live_tuple()]
 
 
+def _entries_from_live_payload_for_category(
+    data: Any, category: str
+) -> Optional[list[PluginCatalogEntry]]:
+    if entries_from_live_payload is not _ORIG_ENTRIES_FROM_LIVE_PAYLOAD:
+        merged = entries_from_live_payload(data)
+        return None if merged is None else [e for e in merged if e.category == category]
+    if not isinstance(data, dict):
+        return None
+    raw_entries = data.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        return None
+    matched_raw = [
+        (i, raw)
+        for i, raw in enumerate(raw_entries)
+        if isinstance(raw, dict) and str(raw.get("category") or "desktop").strip().lower() == category
+    ]
+    entries = [
+        e for i, raw in matched_raw
+        if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URL}#{i}")) is not None and e.category == category
+    ]
+    if not entries:
+        valid_any = any(
+            entry_from_mapping(raw, f"{LIVE_CATALOG_URL}#{i}") is not None
+            for i, raw in enumerate(raw_entries)
+        )
+        return [] if valid_any else None
+    in_tree = {e.name: e for e in _load_catalog_category_tuple(category)}
+    live_t, tree_t = _live_generated_time(data), in_tree_catalog_time()
+    tree_is_newer = (tree_t > live_t) if (live_t is not None and tree_t is not None) else None
+    raw_by_name = {str(raw.get("name")): raw for _i, raw in matched_raw}
+    return [
+        in_tree[e.name] if e.name in in_tree and _prefer_in_tree_entry(in_tree[e.name], e, tree_is_newer)
+        else _with_curated_fields(e, in_tree.get(e.name), raw_by_name.get(e.name) or {})
+        for e in entries
+    ]
+
+
+def load_catalog_cached_for_category(
+    category: str, max_age: float = LIVE_CATALOG_TTL_SECONDS
+) -> Optional[list[PluginCatalogEntry]]:
+    """Category-filtered twin of :func:`load_catalog_cached` with zero network I/O."""
+    if load_catalog_cached is not _ORIG_LOAD_CATALOG_CACHED:
+        cached = load_catalog_cached(max_age)
+        return None if cached is None else [e for e in cached if e.category == category]
+    cache = _live_cache_path()
+    try:
+        if time.time() - cache.stat().st_mtime >= max_age:
+            return None
+        data = json.loads(cache.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return _entries_from_live_payload_for_category(data, category)
+
+
+def _load_catalog_live_category_tuple(category: str) -> tuple[PluginCatalogEntry, ...]:
+    if load_catalog_live is not _ORIG_LOAD_CATALOG_LIVE:
+        return tuple(e for e in load_catalog_live() if e.category == category)
+    unpatched = (
+        load_catalog is _ORIG_LOAD_CATALOG
+        and fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG
+        and entries_from_live_payload is _ORIG_ENTRIES_FROM_LIVE_PAYLOAD
+        and in_tree_catalog_time is _ORIG_IN_TREE_CATALOG_TIME
+        and entry_from_mapping is _ORIG_ENTRY_FROM_MAPPING
+        and _read_yaml is _ORIG_READ_YAML
+    )
+    if unpatched:
+        from utils import file_cache_version
+
+        cache = _live_cache_path()
+        cache_sig = None
+        cache_mode = None
+        now = time.time()
+        try:
+            st = cache.stat()
+            if (now - st.st_mtime) < LIVE_CATALOG_TTL_SECONDS:
+                cache_mode = "fresh"
+                cache_sig = file_cache_version(cache, st=st)
+            elif now < _live_fetch_failed_until:
+                cache_mode = "stale_failed"
+                cache_sig = file_cache_version(cache, st=st)
+        except OSError:
+            if now < _live_fetch_failed_until:
+                return _load_catalog_category_tuple(category)
+        if cache_mode is not None:
+            tree_root = get_catalog_dir()
+            tree_sig = _scan_catalog_dir(tree_root, need_paths=False)[1] if tree_root.is_dir() else ()
+            live_key = (
+                category, cache_mode, str(cache), cache_sig, str(tree_root), tree_sig,
+                LIVE_CATALOG_URL, in_tree_catalog_time(),
+            )
+            with _LIVE_CATALOG_CACHE_LOCK:
+                cached_live = _CATEGORY_LIVE_CACHE.get(live_key)
+                if cached_live is not None:
+                    return cached_live
+            merged = _entries_from_live_payload_for_category(fetch_live_catalog(), category)
+            frozen = tuple(merged) if merged is not None else _load_catalog_category_tuple(category)
+            with _LIVE_CATALOG_CACHE_LOCK:
+                if len(_CATEGORY_LIVE_CACHE) >= _LIVE_CATALOG_CACHE_MAX:
+                    _CATEGORY_LIVE_CACHE.clear()
+                _CATEGORY_LIVE_CACHE[live_key] = frozen
+            return frozen
+    merged = _entries_from_live_payload_for_category(fetch_live_catalog(), category)
+    return tuple(merged) if merged is not None else _load_catalog_category_tuple(category)
+
+
+def load_catalog_live_for_category(category: str) -> list[PluginCatalogEntry]:
+    """Category-filtered twin of :func:`load_catalog_live` avoiding full-catalog YAML parsing."""
+    return [_clone_entry(e) for e in _load_catalog_live_category_tuple(category)]
+
+
 # Curated display fields a published doc older than the field does not carry. ``generated_at`` is the
 # docs build time, not the content time, so a rebuild of an older catalog outranks a checkout that added
 # the field; a doc that has the key (even ``false``) decides.
@@ -971,6 +1147,7 @@ def entry_capability_summary(entry: PluginCatalogEntry) -> str:
 _ORIG_ENTRY_FROM_MAPPING = entry_from_mapping
 _ORIG_READ_YAML = _read_yaml
 _ORIG_LOAD_CATALOG = load_catalog
+_ORIG_LOAD_CATALOG_CACHED = load_catalog_cached
 _ORIG_LOAD_CATALOG_LIVE = load_catalog_live
 _ORIG_FETCH_LIVE_CATALOG = fetch_live_catalog
 _ORIG_ENTRIES_FROM_LIVE_PAYLOAD = entries_from_live_payload

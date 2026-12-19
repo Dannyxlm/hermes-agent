@@ -414,12 +414,25 @@ def warm_gateway_dashboard(runner) -> None:
     async def _warm():
         try:
             await mount.ensure()
+        except asyncio.CancelledError:
+            return
         except Exception:
             if not mount._closed:
                 logger.warning("Gateway dashboard API warm-up failed; it loads on first request", exc_info=True)
 
     runner._gateway_dashboard_warmup = asyncio.get_running_loop().create_task(
         _warm(), name="gateway-dashboard-warmup")
+
+
+def cancel_gateway_dashboard_warmup(runner) -> None:
+    """Cancel an unstarted or in-flight post-READY dashboard warm-up before shutdown runs."""
+    task = getattr(runner, "_gateway_dashboard_warmup", None)
+    if task is not None and not task.done():
+        task.cancel()
+    handle = getattr(runner, "session_api", None)
+    mount = getattr(handle, "app", None)
+    if isinstance(mount, GatewayDashboardMount):
+        mount._closed = True
 
 
 _SESSION_SOCKET_MODULE = "tui_gateway.ws"

@@ -233,7 +233,7 @@ def plugin_tree_dir(plugin: str, home: Path) -> Optional[Path]:
         if is_skipped_plugin_dir(category.name):
             continue
         try:
-            if not category.is_dir() or _has_any_file(category, _PLUGIN_MANIFEST_FILES):
+            if not category.is_dir() or _has_any_file(category, _PLUGIN_ENTRY_MARKERS):
                 continue
             candidate = category / plugin
             if not candidate.is_dir():

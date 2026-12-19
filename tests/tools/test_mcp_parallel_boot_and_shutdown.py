@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 import threading
@@ -243,3 +244,120 @@ async def test_shutdown_mcp_servers_nonblocking_tears_down_profiles_concurrently
     assert done is True
     assert len(scoped_calls) == 3, "all 3 profiles must run scoped MCP shutdown concurrently"
     assert len(wildcard_calls) == 1, "trailing wildcard pass must run once after per-profile passes"
+
+
+def test_protocol_hint_cache_hashes_endpoints_and_never_persists_secrets(tmp_path):
+    protocol_hints.clear_memory_cache()
+    url_cfg = {"url": "https://mcp.example.com/sse?api_key=super-secret-url-token-xyz"}
+    cmd_cfg = {"command": "npx", "args": ["-y", "pkg", "--token=super-secret-cli-arg-999"]}
+
+    protocol_hints.record_protocol_hint("remote", url_cfg, "legacy", home=tmp_path)
+    protocol_hints.record_protocol_hint("local", cmd_cfg, "legacy", home=tmp_path)
+
+    cache_file = tmp_path / "cache" / "mcp_protocol_hints.json"
+    raw_text = cache_file.read_text(encoding="utf-8")
+    assert "super-secret-url-token-xyz" not in raw_text
+    assert "mcp.example.com" not in raw_text
+    assert "super-secret-cli-arg-999" not in raw_text
+    assert "npx" not in raw_text
+
+    protocol_hints.clear_memory_cache()
+    assert protocol_hints.get_protocol_hint("remote", url_cfg, home=tmp_path) == "legacy"
+    assert protocol_hints.get_protocol_hint("local", cmd_cfg, home=tmp_path) == "legacy"
+
+    # Legacy v1 plaintext cache files are ignored on load.
+    cache_file.write_text(
+        json.dumps({"version": 1, "entries": {"remote|url:https://mcp.example.com/sse": {"protocol": "legacy", "ts": time.time()}}}),
+        encoding="utf-8",
+    )
+    protocol_hints.clear_memory_cache()
+    assert protocol_hints.get_protocol_hint("remote", url_cfg, home=tmp_path) is None
+
+
+def test_protocol_hint_rejects_future_clock_skew(tmp_path):
+    protocol_hints.clear_memory_cache()
+    cfg = {"url": "https://skew.example.com/mcp"}
+    protocol_hints.record_protocol_hint("skew", cfg, "legacy", home=tmp_path)
+
+    cache_file = tmp_path / "cache" / "mcp_protocol_hints.json"
+    payload = json.loads(cache_file.read_text(encoding="utf-8"))
+    for entry in payload["entries"].values():
+        entry["ts"] = time.time() + 3600.0
+    cache_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    protocol_hints.clear_memory_cache()
+    assert protocol_hints.get_protocol_hint("skew", cfg, home=tmp_path) is None
+
+
+@pytest.mark.asyncio
+async def test_negotiate_session_survives_protocol_hint_cache_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("tools.mcp.protocol_hints.get_protocol_hint", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("read boom")))
+    monkeypatch.setattr("tools.mcp.protocol_hints.record_protocol_hint", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("write boom")))
+    monkeypatch.setattr("tools.mcp.protocol_hints.clear_protocol_hint", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("clear boom")))
+
+    class _LegacyOnlySession:
+        async def discover(self):
+            raise RuntimeError("400 Method Not Found")
+
+        async def initialize(self):
+            return SimpleNamespace(protocolVersion="2024-11-05")
+
+    task = MCPServerTask("resilient")
+    task._config = {"url": "https://resilient.example.com/mcp"}
+    res = await task._negotiate_session(_LegacyOnlySession(), connect_timeout=2.0)
+    assert res.protocolVersion == "2024-11-05"
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_task_shutdown_reaps_child_pids_even_when_cancelled_task_exits(monkeypatch):
+    reaped: list[set[int]] = []
+    monkeypatch.setattr(
+        "tools.mcp.runtime._terminate_mcp_pids",
+        lambda pids, name, *, grace_s=0.5: reaped.append(set(pids)),
+    )
+
+    task = MCPServerTask("leaky-stdio")
+    task._config = {"command": "echo", "args": ["hi"]}
+    task._stdio_child_pids = {424242}
+    never = asyncio.Event()
+
+    async def exits_on_cancel_without_clearing_pids():
+        await never.wait()
+
+    task._task = asyncio.create_task(exits_on_cancel_without_clearing_pids())
+    await asyncio.wait_for(task.shutdown(timeout=0.2), timeout=2.0)
+
+    assert task._task.done()
+    assert reaped == [{424242}]
+    assert not task._stdio_child_pids
+
+
+def test_shutdown_mcp_servers_timeout_scaling_preserves_interactive_grace_and_tight_gateway_budget():
+    store = get_runtime_store()
+    _ensure_mcp_loop()
+
+    seen_timeouts: list[float] = []
+
+    class _RecordServer:
+        def __init__(self, name: str):
+            self.name = name
+
+        async def shutdown(self, *, timeout: float = 5.0):
+            seen_timeouts.append(timeout)
+
+    with store.lock:
+        srv_a: Any = _RecordServer("srv_a")
+        store.servers["srv_a"] = srv_a
+        store.scope_keys["srv_a"] = "scope-a"
+    shutdown_mcp_servers(scope="scope-a", timeout=15.0)
+    assert len(seen_timeouts) == 1 and seen_timeouts[0] >= 4.0
+
+    seen_timeouts.clear()
+    _ensure_mcp_loop()
+    with store.lock:
+        srv_b: Any = _RecordServer("srv_b")
+        store.servers["srv_b"] = srv_b
+        store.scope_keys["srv_b"] = None
+    shutdown_mcp_servers(timeout=5.0)
+    assert len(seen_timeouts) == 1 and seen_timeouts[0] <= 1.5

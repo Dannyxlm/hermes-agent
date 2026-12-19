@@ -225,48 +225,71 @@ async def test_initialize_gateway_runtime_builds_secondaries_concurrently_and_pa
     assert parked == [("corrupt", corrupt, "corrupt state.db")]
 
 
-def test_backfill_once_with_meta_skips_repeat_table_scans(_isolate_hermes_home, monkeypatch):
+def test_backfills_probe_read_only_when_clean_and_repair_late_legacy_rows(_isolate_hermes_home, monkeypatch):
     from hermes_constants import get_default_hermes_root
 
     store = storage_handle(get_default_hermes_root())
+    holder = raw_holder(store)
     seed_session(store, "legacy-owner-row", "cli")
-    raw_holder(store)._execute_write(
+    holder._execute_write(
         lambda conn: conn.execute("UPDATE sessions SET profile_name = NULL WHERE id = ?", ("legacy-owner-row",))
     )
 
-    owner_calls = 0
-    real_owner_backfill = store.sessions.backfill_session_owners
-
-    def counted_owner_backfill(*, stamp=None):
-        nonlocal owner_calls
-        owner_calls += 1
-        return real_owner_backfill(stamp=stamp)
-
-    monkeypatch.setattr(store.sessions, "backfill_session_owners", counted_owner_backfill)
-
     assert backfill_legacy_session_owners(store) == 1
-    assert owner_calls == 1
-    assert store.state_meta.get("backfill_legacy_session_owners_v1") == "default"
-    # Second boot skips the full table scan completely.
+
+    # On a clean store, owner backfill uses a read-only probe and avoids acquiring the write lock.
+    write_rowcount_calls = 0
+    real_write_rowcount = holder._write_rowcount
+
+    def spy_write_rowcount(*args, **kwargs):
+        nonlocal write_rowcount_calls
+        write_rowcount_calls += 1
+        return real_write_rowcount(*args, **kwargs)
+
+    monkeypatch.setattr(holder, "_write_rowcount", spy_write_rowcount)
     assert backfill_legacy_session_owners(store) == 0
-    assert owner_calls == 1
+    assert write_rowcount_calls == 0
 
-    lineage_calls = 0
-    real_lineage_backfill = store.lineage.stamp_legacy_compression_chains
+    # If a legacy NULL row arrives later (import / rollback), the next start still detects and repairs it.
+    seed_session(store, "legacy-owner-late", "cli")
+    holder._execute_write(
+        lambda conn: conn.execute("UPDATE sessions SET profile_name = NULL WHERE id = ?", ("legacy-owner-late",))
+    )
+    assert backfill_legacy_session_owners(store) == 1
+    assert write_rowcount_calls == 1
 
-    def counted_lineage_backfill():
-        nonlocal lineage_calls
-        lineage_calls += 1
-        return real_lineage_backfill()
+    # Compression backfill likewise avoids write transactions when clean and repairs late-arriving chains.
+    exec_write_calls = 0
+    real_execute_write = holder._execute_write
 
-    monkeypatch.setattr(store.lineage, "stamp_legacy_compression_chains", counted_lineage_backfill)
+    def spy_execute_write(*args, **kwargs):
+        nonlocal exec_write_calls
+        exec_write_calls += 1
+        return real_execute_write(*args, **kwargs)
 
+    monkeypatch.setattr(holder, "_execute_write", spy_execute_write)
     assert backfill_compression_created_sources(store) == 0
-    assert lineage_calls == 1
-    assert store.state_meta.get("backfill_compression_created_sources_v1") == "1"
-    # Second boot skips the full lineage scan completely.
+    assert exec_write_calls == 0
+
+    seed_session(store, "comp-parent", "local")
+    seed_session(store, "comp-child", "local")
+    real_execute_write(
+        lambda conn: (
+            conn.execute(
+                "UPDATE sessions SET end_reason = 'compression', created_source = NULL WHERE id = ?",
+                ("comp-parent",),
+            ),
+            conn.execute(
+                "UPDATE sessions SET parent_session_id = ?, created_source = 'tui' WHERE id = ?",
+                ("comp-parent", "comp-child"),
+            ),
+        )
+    )
+    exec_write_calls = 0
+    assert backfill_compression_created_sources(store) == 1
+    assert exec_write_calls == 1
     assert backfill_compression_created_sources(store) == 0
-    assert lineage_calls == 1
+    assert exec_write_calls == 1
 
 
 # ── Speedup 4: parallel secondary off-loop prewarm ───────────────────────────────────────────────
@@ -436,3 +459,206 @@ async def test_home_channel_notices_send_concurrently_and_post_ready_preserves_m
     tg_adapter.send.assert_awaited_once()
     sl_adapter.send.assert_awaited_once()
     assert not marker.exists()
+
+
+# ── B3/B4/B5/Polish regressions ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_mcp_discovery_uses_dedicated_executor_and_does_not_starve_default_to_thread(
+    tmp_path, monkeypatch
+):
+    homes = []
+    for name in ("p1", "p2", "p3", "p4"):
+        p = tmp_path / name
+        p.mkdir()
+        homes.append((name, p))
+
+    all_started = threading.Barrier(4, timeout=3.0)
+    release = threading.Event()
+    thread_names: list[str] = []
+    lock = threading.Lock()
+
+    def slow_discover():
+        with lock:
+            thread_names.append(threading.current_thread().name)
+        all_started.wait()
+        release.wait(timeout=5.0)
+        return []
+
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", slow_discover)
+    monkeypatch.setattr(gateway_run, "_multiplex_profile_homes", lambda _cfg: homes)
+
+    runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True))
+    try:
+        start_gateway_mcp_discovery(runner)
+        await async_wait_until(lambda: len(thread_names) == 4, timeout=3.0, what="4 mcp workers running")
+        assert all(name.startswith("mcp-discovery") for name in thread_names)
+        assert await asyncio.wait_for(asyncio.to_thread(lambda: "default-ok"), timeout=2.0) == "default-ok"
+    finally:
+        release.set()
+        await cancel_gateway_mcp_discovery(runner, drain_timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_mcp_discovery_shutdown_latch_blocks_late_ensure_mcp_loop():
+    from tools.mcp.models import get_runtime_store
+    from tools.mcp.runtime import (
+        MCPDiscoveryCancelledError,
+        _ensure_mcp_loop,
+        bind_mcp_discovery_cancel,
+        signal_mcp_discovery_cancel,
+    )
+
+    store = get_runtime_store()
+    cancel_ev = threading.Event()
+    signal_mcp_discovery_cancel(cancel_ev)
+
+    with store.lock:
+        saved_loop, saved_thread = store.loop, store.thread
+        store.loop = store.thread = None
+    try:
+        with bind_mcp_discovery_cancel(cancel_ev):
+            with pytest.raises(MCPDiscoveryCancelledError):
+                _ensure_mcp_loop()
+        with store.lock:
+            assert store.loop is None
+    finally:
+        with store.lock:
+            store.loop, store.thread = saved_loop, saved_thread
+
+
+@pytest.mark.asyncio
+async def test_turn_mcp_wait_never_double_waits_and_guards_running_event_loop(tmp_path, monkeypatch):
+    from contextvars import copy_context
+    import time
+
+    home = tmp_path / "alpha"
+    home.mkdir()
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked_discover():
+        started.set()
+        release.wait(timeout=5.0)
+        return []
+
+    monkeypatch.setattr("tools.mcp.manager.discover_mcp_tools", blocked_discover)
+    monkeypatch.setattr(gateway_run, "_multiplex_profile_homes", lambda _cfg: [("alpha", home)])
+
+    runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True))
+    try:
+        start_gateway_mcp_discovery(runner)
+        await async_wait_until(started.is_set, timeout=3.0, what="alpha discovery start")
+
+        # 1. Calling sync wait directly on the running event loop must never block.
+        t0 = time.monotonic()
+        assert wait_for_profile_mcp_discovery_sync(home, timeout=2.0) is False
+        assert time.monotonic() - t0 < 0.3
+
+        # 2. After async pre-build wait times out, a worker thread inheriting context skips double-wait.
+        assert await await_profile_mcp_discovery(runner, home, timeout=0.05) is False
+        ctx = copy_context()
+        t1 = time.monotonic()
+        res = await asyncio.to_thread(ctx.run, wait_for_profile_mcp_discovery_sync, home, timeout=2.0)
+        assert res is False
+        assert time.monotonic() - t1 < 0.3
+    finally:
+        release.set()
+        await cancel_gateway_mcp_discovery(runner, drain_timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_initialize_gateway_runtime_fails_launch_before_opening_secondaries(tmp_path, monkeypatch):
+    launch = tmp_path / "launch"
+    sec = tmp_path / "sec"
+    launch.mkdir()
+    sec.mkdir()
+
+    opened: list[Path] = []
+
+    def fake_open(runner, home):
+        opened.append(Path(home).resolve())
+        if Path(home).resolve() == launch.resolve():
+            return
+        raise AssertionError("secondary store must not be opened when launch fails")
+
+    monkeypatch.setattr(run_runtime, "reserved_profile_homes", lambda _r: [("default", launch), ("sec", sec)])
+    monkeypatch.setattr(run_runtime, "open_profile_store", fake_open)
+    monkeypatch.setattr(run_runtime, "_store_open_failure", lambda _r, _h: "launch store unavailable")
+    monkeypatch.setattr("gateway.runtime_ownership.process_ownership.owns", lambda _h: True)
+
+    runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=True))
+    with pytest.raises(RuntimeError, match="launch store unavailable"):
+        await run_runtime.initialize_gateway_runtime(runner)
+    assert opened == [launch.resolve()]
+
+
+def test_session_authorities_reorder_preserves_unlisted_entries(tmp_path):
+    from gateway.session_authorities import SessionAuthorities
+
+    h1 = tmp_path / "h1"
+    h2 = tmp_path / "h2"
+    h3 = tmp_path / "h3"
+    for p in (h1, h2, h3):
+        p.mkdir()
+
+    reg = SessionAuthorities(h1, multiplexed=True)
+    reg.add(h1, SimpleNamespace(profile_id=str(h1)), name="default")
+    reg.add(h3, SimpleNamespace(profile_id=str(h3)), name="third")
+    reg.add(h2, SimpleNamespace(profile_id=str(h2)), name="second")
+
+    reg.reorder([h1, h2])
+    assert [a.profile_id for a in reg] == [str(h1), str(h2), str(h3)]
+
+
+@pytest.mark.asyncio
+async def test_secondary_prewarm_cleared_on_aborted_batch(tmp_path, monkeypatch):
+    sec = tmp_path / "sec"
+    sec.mkdir()
+
+    class _CfgErr(RuntimeError):
+        pass
+
+    runner: Any = object.__new__(gateway_run.GatewayRunner)
+    runner._secondary_prewarm_task = None
+    runner._secondary_prewarm = {}
+    runner._served_profile_signatures = {}
+    runner._renew_systemd_boot_during_prep = lambda _b: None
+    runner._release_secondary_claims = lambda *_a, **_kw: None
+
+    async def fail_prepare(*_a, **_kw):
+        raise _CfgErr("duplicate token")
+
+    runner._prepare_one_profile_adapters = fail_prepare
+    monkeypatch.setattr("hermes_cli.env_loader.hydrate_profile_secret_sources", lambda _h: None)
+    monkeypatch.setattr("gateway.run_fast_boot.recover_secondary_plugins_bounded", AsyncMock(return_value=[]))
+
+    with pytest.raises(_CfgErr):
+        await runner._start_secondary_profiles_parallel(
+            "default",
+            [("sec", sec)],
+            {},
+            set(),
+            lambda _h: "sig-1",
+            _CfgErr,
+        )
+    assert runner._secondary_prewarm == {}
+
+
+@pytest.mark.asyncio
+async def test_schedule_post_ready_planned_restart_notice_enforces_bounded_timeout():
+    never = asyncio.Event()
+
+    async def stuck_replay():
+        await never.wait()
+
+    runner = SimpleNamespace(
+        _post_ready_planned_restart_notice=True,
+        _background_tasks=set(),
+        _replay_pending_planned_restart_notification=stuck_replay,
+    )
+    task = schedule_post_ready_planned_restart_notice(runner, timeout=0.1)
+    assert task is not None
+    await asyncio.wait_for(task, timeout=2.0)
+    assert task.done() and not task.cancelled() and task.exception() is None

@@ -1892,11 +1892,8 @@ def backfill_legacy_session_owners(store):
     stamp = store.sessions.store_owner()
     if not stamp:
         return 0
-    from gateway.run_fast_boot import backfill_once_with_meta
     try:
-        stamped = backfill_once_with_meta(
-            store, "backfill_legacy_session_owners_v1", stamp,
-            lambda: store.sessions.backfill_session_owners(stamp=stamp))
+        stamped = store.sessions.backfill_session_owners(stamp=stamp)
     except Exception:
         logging.getLogger(__name__).warning('Legacy session owner backfill failed for %s', store_location(store.scope),
                                             exc_info=True)
@@ -1912,11 +1909,8 @@ def backfill_compression_created_sources(store):
     overwrites a known value, so every start runs it, like the owner backfill above."""
     import logging
     from persistence_assembly import store_location
-    from gateway.run_fast_boot import backfill_once_with_meta
     try:
-        stamped = backfill_once_with_meta(
-            store, "backfill_compression_created_sources_v1", "1",
-            store.lineage.stamp_legacy_compression_chains)
+        stamped = store.lineage.stamp_legacy_compression_chains()
     except Exception:
         logging.getLogger(__name__).warning('Compression created_source repair failed for %s',
                                             store_location(store.scope), exc_info=True)
