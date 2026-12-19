@@ -8,7 +8,9 @@ The classes are deliberately narrow:
 
 * model-unreachable: a transient network/DNS failure with zero completed API calls;
 * session-storage-busy: the turn failed closed on a locked session store before any
-  tool call or tool result in the current turn (#138160).
+  tool call or tool result in the current turn (#138160);
+* owner-restarting: the gateway owner rejected admission while draining or restarting
+  (``hermes_cli.gateway_owner_restart.owner_restarting``) before any script or tool ran.
 
 Either way, re-running cannot double a tool side effect — unlike a generic failure
 retry (see PR #16512), which has to answer for one-shot dispatch accounting and mid-run
@@ -38,15 +40,27 @@ RETRY_DELAYS_SECONDS: tuple[int, ...] = (300, 900, 1800)
 
 MODEL_UNREACHABLE_CAUSE = "model_unreachable"
 STORAGE_BUSY_CAUSE = "storage_busy"
+OWNER_RESTARTING_CAUSE = "owner_restarting"
 
 # A locked session store has already outwaited the store's own write patience by
 # the time the turn fails closed, so its ladder is shorter: two re-runs, then the
 # schedule's own next occurrence.
 STORAGE_BUSY_RETRY_DELAYS_SECONDS: tuple[int, ...] = (60, 300)
 
+# A gateway drain/restart normally completes in seconds to a few minutes, so re-run
+# promptly across three rungs (~7.5m total) before handing back to the natural schedule.
+OWNER_RESTARTING_RETRY_DELAYS_SECONDS: tuple[int, ...] = (30, 120, 300)
+
 _RETRY_DELAYS_BY_CAUSE: dict[str, tuple[int, ...]] = {
     MODEL_UNREACHABLE_CAUSE: RETRY_DELAYS_SECONDS,
     STORAGE_BUSY_CAUSE: STORAGE_BUSY_RETRY_DELAYS_SECONDS,
+    OWNER_RESTARTING_CAUSE: OWNER_RESTARTING_RETRY_DELAYS_SECONDS,
+}
+
+_CAUSE_LABELS: dict[str, tuple[str, str]] = {
+    MODEL_UNREACHABLE_CAUSE: ("model unreachable", "model unreachable with zero API calls"),
+    STORAGE_BUSY_CAUSE: ("session storage still busy", "session storage busy before any tool ran"),
+    OWNER_RESTARTING_CAUSE: ("gateway still draining/restarting", "gateway draining/restarting before admission"),
 }
 
 # Persisted on the job while a retry cycle is active: {"attempt": <1-based count of
@@ -97,8 +111,53 @@ def is_session_storage_busy_failure(result: Any) -> bool:
             and not result.get("tool_calls_attempted"))
 
 
+def is_owner_restarting_failure(exc: BaseException, agent: Any = None) -> bool:
+    """True when *exc* is a draining or retiring gateway refusal with zero completed model calls."""
+    if int(getattr(agent, "session_api_calls", 0) or 0) > 0:
+        return False
+    from hermes_cli.gateway_owner_restart import OWNER_RESTART_REASONS, owner_restarting
+
+    if owner_restarting(exc):
+        return True
+    from persistence.core.errors import AuthorityRefusal
+
+    return isinstance(exc, AuthorityRefusal) and exc.reason in OWNER_RESTART_REASONS
+
+
+def has_transient_retry_flag(job: dict[str, Any]) -> bool:
+    """True when this run snapshot carries a transient pre-tool/pre-admission retry flag."""
+    return bool(
+        job.get("_owner_restarting")
+        or job.get("_model_unreachable")
+        or job.get("_session_storage_busy")
+    )
+
+
+def suppresses_failure_incident(job: dict[str, Any]) -> bool:
+    """True when a failed fire should suppress both cron-incident filing and failure alerts:
+    either a bounded automatic re-run will be scheduled, or a manual extra-fire was refused
+    before admission because the gateway was draining/restarting."""
+    if job.get("_pre_admission_owner_restarting") and extra_fire.is_extra(job):
+        return True
+    return has_transient_retry_flag(job) and will_retry(job)
+
+
+def retry_cause_for_flags(
+    *, model_unreachable: bool = False, storage_busy: bool = False, owner_restarting: bool = False,
+) -> Optional[str]:
+    """Map ``mark_job_run`` transient-failure flags to their canonical ladder cause."""
+    if owner_restarting:
+        return OWNER_RESTARTING_CAUSE
+    if storage_busy:
+        return STORAGE_BUSY_CAUSE
+    if model_unreachable:
+        return MODEL_UNREACHABLE_CAUSE
+    return None
+
+
 def flag_transient_retry_failure(
     job: dict[str, Any], exc: BaseException, agent: Any = None, result: Any = None,
+    *, pre_script: bool = False,
 ) -> Optional[str]:
     """Flag a failed run for the bounded ladder; returns its cause or ``None``.
 
@@ -111,10 +170,21 @@ def flag_transient_retry_failure(
       the agent ran (``cron/monitor.py``): the re-run sees no change and stays silent;
     * a manual run-now (``extra_fire``) or a run scoped by a one-fire ``manual_run_prompt``:
       completion consumes that prompt and keeps the pending slot, so a re-run would move
-      the slot and run the base prompt instead."""
-    if (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
-            or job.get("manual_run_prompt") or extra_fire.is_extra(job)):
+      the slot and run the base prompt instead.
+
+    When ``pre_script=True`` (gateway admission refused before ``_prepare_job_prompt`` ever
+    executed), ``owner_restarting`` is safe even for ``script``/``monitor_*`` jobs because
+    neither trigger nor monitor hash was touched."""
+    if job.get("manual_run_prompt") or extra_fire.is_extra(job):
         return None
+    if pre_script and is_owner_restarting_failure(exc, agent):
+        job["_owner_restarting"] = True
+        return OWNER_RESTARTING_CAUSE
+    if job.get("script") or job.get("monitor_script") or job.get("monitor_url"):
+        return None
+    if is_owner_restarting_failure(exc, agent):
+        job["_owner_restarting"] = True
+        return OWNER_RESTARTING_CAUSE
     if is_model_unreachable_failure(exc, agent):
         job["_model_unreachable"] = True
         return MODEL_UNREACHABLE_CAUSE
@@ -129,6 +199,8 @@ def _normalize_cause(cause: Any) -> str:
 
 
 def _retry_cause(job: dict[str, Any]) -> str:
+    if job.get("_owner_restarting"):
+        return OWNER_RESTARTING_CAUSE
     if job.get("_session_storage_busy"):
         return STORAGE_BUSY_CAUSE
     if job.get("_model_unreachable"):
@@ -221,6 +293,7 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
     delays = _retry_delays(cause)
     retry_dt = _ladder_instant(job, _parse_aware(job.get("next_run_at")), _hermes_now(), cause)
     attempt = int((job.get(STATE_KEY) or {}).get("attempt") or 0)
+    exhausted_label, retry_label = _CAUSE_LABELS[cause]
     if retry_dt is None:
         if attempt >= len(delays) and _ladder_applies(job):
             # Ladder exhausted: fall back to the natural schedule and reset so the NEXT
@@ -228,8 +301,7 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
             logger.warning(
                 "Job '%s': %s after %d automatic re-runs — waiting for the "
                 "scheduled occurrence at %s",
-                job.get("name", job.get("id", "?")),
-                "session storage still busy" if cause == STORAGE_BUSY_CAUSE else "model unreachable",
+                job.get("name", job.get("id", "?")), exhausted_label,
                 attempt, job.get("next_run_at"))
         clear_state(job)
         return False
@@ -242,14 +314,7 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
     job["next_run_at"] = retry_at
     if job.get("state") != "paused":
         job["state"] = "scheduled"
-    if cause == STORAGE_BUSY_CAUSE:
-        logger.info(
-            "Job '%s': session storage busy before any tool ran — automatic re-run %d/%d "
-            "in %ds (at %s)",
-            job.get("name", job.get("id", "?")), attempt + 1, len(delays), delay, retry_at)
-    else:
-        logger.info(
-            "Job '%s': model unreachable with zero API calls — automatic re-run %d/%d in %ds "
-            "(at %s)",
-            job.get("name", job.get("id", "?")), attempt + 1, len(delays), delay, retry_at)
+    logger.info(
+        "Job '%s': %s — automatic re-run %d/%d in %ds (at %s)",
+        job.get("name", job.get("id", "?")), retry_label, attempt + 1, len(delays), delay, retry_at)
     return True

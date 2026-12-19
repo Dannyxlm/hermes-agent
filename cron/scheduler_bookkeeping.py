@@ -77,6 +77,10 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         # Locked session store before any tool ran (#138160): same bounded
         # re-run machinery, shorter ladder, same fenced store write.
         mark_kwargs["storage_busy"] = True
+    if not d.success and job.pop("_owner_restarting", False):
+        # Gateway draining/restarting before admission: short bounded re-run ladder.
+        mark_kwargs["owner_restarting"] = True
+    job.pop("_pre_admission_owner_restarting", None)
     from cron.unreachable_retry import is_retry_run
     if is_retry_run(job):
         # A re-run of an occurrence that already counted: must not spend another repeat slot.
