@@ -107,6 +107,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
             execution_id, success=False,
             error="Fire claim ownership lost before terminal completion.")
         return True
+    delivery_for_failure = not d.success and not getattr(d, "prerun_report", False)
     delivery_outcome = _classify_delivery_outcome(
         delivery_error=d.delivery_error,
         delivery_queued=job.get("last_delivery_queued"),
@@ -115,7 +116,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         unresolved_origin=d.unresolved_origin,
         # Read the lane the notice was actually routed through (failure_deliver on failure).
         normalized_deliver=scheduler._normalize_deliver_value(
-            scheduler._delivery_lane_value(job, for_failure=not d.success)),
+            scheduler._delivery_lane_value(job, for_failure=delivery_for_failure)),
         incident_acked=d.incident_acked,
         success=d.success,
     )
@@ -126,7 +127,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         # the gateway drain: only that lane reaches relay-fronted platforms.
         external_worker = bool(os.environ.get("_HERMES_CRON_EXTERNAL_WORKER"))
         record_delivery_result(
-            job, execution_id, d.delivery_error, for_failure=not d.success,
+            job, execution_id, d.delivery_error, for_failure=delivery_for_failure,
             direct=adapters is None and not external_worker)
     if delivery_outcome == "queued":
         # A drain that already finished this send (cron/delivery_outcome.py) is the real outcome.

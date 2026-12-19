@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import datetime as _dt
 import enum
+import errno
 import json
 import logging
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -95,10 +97,24 @@ def _rotate_if_needed(path: Path, pending_bytes: int) -> None:
         pass  # a log that cannot be rotated is still a working (if overlong) log
 
 
+def _emit_readonly_fallback(line: str) -> None:
+    """Emit a redacted audit record to the journal/stderr when profile logs are read-only."""
+    payload = line.rstrip("\n")
+    if _log.hasHandlers():
+        _log.info("dashboard-auth audit: %s", payload)
+        return
+    try:
+        sys.stderr.write(f"dashboard-auth audit: {payload}\n")
+    except OSError:
+        _log.debug("dashboard-auth stderr fallback failed", exc_info=True)
+
+
 def audit_log(event: AuditEvent, **fields: Any) -> None:
     """Append one event; token-like fields dropped, log dir created, size-capped rotation
-    (``_MAX_BYTES`` with ``_BACKUP_COUNT`` backups). Write failures are logged at WARNING
-    but never raise — auth must not fail because the audit logger broke."""
+    (``_MAX_BYTES`` with ``_BACKUP_COUNT`` backups). Read-only profile homes (``EROFS``)
+    fall back cleanly to the logger/stderr journal; other write failures are logged at
+    WARNING and never raise — auth must not fail because the audit logger broke."""
+    line = ""
     try:
         entry = {
             "ts": _dt.datetime.now(_dt.UTC).isoformat(),
@@ -112,5 +128,10 @@ def audit_log(event: AuditEvent, **fields: Any) -> None:
             _rotate_if_needed(path, len(line_bytes))
             with open(path, "ab") as f:
                 f.write(line_bytes)
+    except OSError as e:
+        if e.errno == errno.EROFS and line:
+            _emit_readonly_fallback(line)
+            return
+        _log.warning("dashboard-auth audit log write failed: %s", e)
     except Exception as e:
         _log.warning("dashboard-auth audit log write failed: %s", e)

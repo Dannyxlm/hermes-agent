@@ -77,6 +77,13 @@ class _CatchUpPending(AuthorityRefusal):
     """The receipt's compression catch-up is committing in a worker; this restore is refused."""
 
 
+def _is_archived_completed_cron(authority, sid) -> bool:
+    """True when *sid* is a conclusively archived completed cron session with zero pending work
+    and no local receipt (excluded before receipt lookup so it never emits storage_unavailable)."""
+    checker = getattr(authority_persistence(authority).bindings, 'is_archived_completed_cron_session', None)
+    return bool(callable(checker) and checker(sid))
+
+
 def _stored_receipt(authority, sid):
     """*sid*'s stored creation receipt as a dict (``legacy_session_id`` only on an adopted legacy row)."""
     binding = authority_persistence(authority).bindings.receipt(sid)
@@ -213,6 +220,8 @@ def prepare_local_session(authority, sid, *, catch_up=True):
     Startup uses ``catch_up=False``: any intervening compression is handed back to the
     coordinator, never adopted as an untracked write merely because this is a worker.
     """
+    if _is_archived_completed_cron(authority, sid):
+        raise AuthorityRefusal('not_found')
     from gateway.session_policy import restore_policy
     try:
         # The catch-up writes, so the receipt as stored must already be this owner's (#140060).
@@ -533,6 +542,8 @@ def restore_completion_route(runner, session_key):
     authority, parsed = active_authority(runner), _parse_session_key(session_key) or {}
     if authority is None or parsed.get('platform') != Platform.LOCAL.value or parsed['chat_id'] in authority.sessions:
         return
+    if _is_archived_completed_cron(authority, parsed['chat_id']):
+        return
     with contextlib.suppress(AuthorityRefusal):
         restore_local_session(authority, parsed['chat_id'])
 
@@ -571,6 +582,8 @@ def recover_local_sessions(authority, *, schedule=False):
     forget_finished_closes(authority)
     orphans = []
     for sid in local_receipt_ids(authority):
+        if _is_archived_completed_cron(authority, sid):
+            continue
         try:
             ref = restore_local_session(authority, sid)
             pending = authority_persistence(authority).admissions.list(session_id=sid)

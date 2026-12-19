@@ -12,6 +12,8 @@ new speed.
 
 from __future__ import annotations
 
+import hashlib
+import threading
 import time
 from typing import Any
 
@@ -86,7 +88,10 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
         overrides.update(
             resolve_fast_mode_overrides(getattr(agent, "model", None), provider=getattr(agent, "provider", None), base_url=base_url) or {}
         )
-    if "speed" in overrides and getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
+    if "speed" in overrides and (
+        getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ())
+        or fast_mode_credits_refused_cached(agent)
+    ):
         overrides.pop("speed", None)
     from agent.codex_service_tiers import apply_daybreak, negotiate_request_tier
     negotiate_request_tier(agent, overrides)
@@ -193,3 +198,74 @@ def mark_fast_mode_unavailable(agent: Any) -> bool:
         return False
     unavailable.add(model)
     return True
+# Bounded process-level cache of Anthropic fast-mode credit refusals, scoped by
+# (profile home, provider, credential identity/hash, base_url, model) so new sessions on the same
+# uncredited account avoid repeating 429s while still re-probing after the TTL expires (e.g. after
+# topping up credits) or when switching credentials/profiles.
+FAST_MODE_CREDIT_REFUSAL_TTL_SECONDS = 30 * 60.0
+_MAX_CREDIT_REFUSAL_ENTRIES = 256
+_credit_refusal_lock = threading.Lock()
+_credit_refusal_until: dict[tuple[str, str, str, str, str], float] = {}
+
+
+def _fast_mode_credit_scope_key(agent: Any) -> tuple[str, str, str, str, str] | None:
+    """Non-secret scope key for caching Anthropic fast-mode credit refusals across sessions."""
+    model = str(getattr(agent, "model", None) or "").strip()
+    if not model:
+        return None
+    from hermes_constants import hermes_home_key
+    provider = str(getattr(agent, "provider", None) or "").strip().lower()
+    base_url = getattr(agent, "base_url", None)
+    if getattr(agent, "api_mode", None) == "anthropic_messages":
+        base_url = getattr(agent, "_anthropic_base_url", None) or base_url
+    norm_url = str(base_url or "").strip().rstrip("/")
+    cred_id = str(getattr(agent, "_active_credential_id", None) or "").strip()
+    if cred_id:
+        cred_scope = f"cred:{cred_id}"
+    else:
+        raw_key = str(getattr(agent, "api_key", None) or "").strip()
+        cred_scope = (
+            f"fp:{hashlib.sha256(raw_key.encode('utf-8')).hexdigest()[:16]}"
+            if raw_key else ""
+        )
+    return (hermes_home_key(), provider, cred_scope, norm_url, model)
+
+
+def fast_mode_credits_refused_cached(agent: Any) -> bool:
+    """True while a scoped Anthropic fast-mode credit refusal TTL is active for *agent*."""
+    key = _fast_mode_credit_scope_key(agent)
+    if key is None:
+        return False
+    now = time.monotonic()
+    with _credit_refusal_lock:
+        deadline = _credit_refusal_until.get(key)
+        if deadline is None:
+            return False
+        if now >= deadline:
+            _credit_refusal_until.pop(key, None)
+            return False
+        return True
+
+
+def mark_fast_mode_credits_refused(agent: Any, *, ttl_seconds: float | None = None) -> bool:
+    """Record a scoped TTL credit refusal AND keep the per-agent session fallback intact."""
+    ttl = FAST_MODE_CREDIT_REFUSAL_TTL_SECONDS if ttl_seconds is None else max(float(ttl_seconds), 0.0)
+    key = _fast_mode_credit_scope_key(agent)
+    if key is not None and ttl > 0:
+        now = time.monotonic()
+        with _credit_refusal_lock:
+            if len(_credit_refusal_until) >= _MAX_CREDIT_REFUSAL_ENTRIES:
+                expired = [k for k, exp in _credit_refusal_until.items() if now >= exp]
+                for k in expired:
+                    _credit_refusal_until.pop(k, None)
+                if len(_credit_refusal_until) >= _MAX_CREDIT_REFUSAL_ENTRIES:
+                    oldest = min(_credit_refusal_until, key=_credit_refusal_until.__getitem__)
+                    _credit_refusal_until.pop(oldest, None)
+            _credit_refusal_until[key] = now + ttl
+    return mark_fast_mode_unavailable(agent)
+
+
+def clear_fast_mode_credit_refusal_cache() -> None:
+    """Clear cached fast-mode credit refusals (for tests and credential resets)."""
+    with _credit_refusal_lock:
+        _credit_refusal_until.clear()

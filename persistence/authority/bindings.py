@@ -360,3 +360,7 @@ class SessionBindingRepository(Protocol):
     def boot_session_ids(self) -> list[SessionId]:
         """The receipt ids boot restores, in one read (gateway/session_local_recovery.py:366-371, :412-417): the receipt's target row is open, missing or ended by compression, or the receipt's id has a queued, started or unknown admission, or a stored viewer close. A receipt that does not decode names no target row, so it is kept. Order unspecified."""
         ...
+
+    def is_archived_completed_cron_session(self, session_id: SessionId) -> bool:
+        """True only when ``session_id`` is a conclusively archived completed cron session (``end_reason == 'cron_complete'``, ``archived=1``) with no local receipt and zero pending work."""
+        ...

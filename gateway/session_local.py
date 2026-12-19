@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 class LocalSessionAdapter(BasePlatformAdapter):
     """Delivery stays in the canonical event stream; no second local transport."""
 
+    supports_native_file_transfer: bool = False
+
     def __init__(self, authority):
         super().__init__(PlatformConfig(enabled=True), Platform.LOCAL)
         self.authority = authority
@@ -93,6 +95,42 @@ class LocalSessionAdapter(BasePlatformAdapter):
 
     async def get_chat_info(self, chat_id):
         return {'id': chat_id, 'type': 'dm'}
+
+    async def send_document(
+        self, chat_id, file_path, caption=None, file_name=None, reply_to=None, metadata=None, **kwargs
+    ) -> SendResult:
+        """Fail closed on denied paths, and return an explicit structured unsupported result for
+        permitted files instead of falling back to a silent warning message."""
+        from gateway.platforms.base import validate_media_delivery_path
+
+        session_key = str((metadata or {}).get("session_key") or "")
+        safe_path = validate_media_delivery_path(str(file_path or ""), session_key=session_key)
+        if safe_path is None:
+            error = "File path is not permitted by media delivery security policy."
+            return SendResult(
+                success=False,
+                error=error,
+                error_kind="forbidden",
+                raw_response={
+                    "success": False,
+                    "code": "path_denied",
+                    "error": error,
+                    "failure_notice_sent": True,
+                },
+            )
+        error = "Local session adapter does not support native file transfer."
+        return SendResult(
+            success=False,
+            error=error,
+            error_kind="unsupported",
+            raw_response={
+                "success": False,
+                "code": "unsupported",
+                "capability": "native_file_transfer",
+                "error": error,
+                "failure_notice_sent": True,
+            },
+        )
 
     async def send_exec_approval(self, **kwargs):
         # The existing callback owns registration in PendingControls. An ACK here
