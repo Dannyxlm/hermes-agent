@@ -201,3 +201,79 @@ def test_cursor_survives_source_change_before_refresh(indexed, monkeypatch):
     with SessionDB(db_path=home / 'state.db') as db:
         db.append_message('root', 'assistant', 'Source changed')
     assert result('links.index', snapshot_id=page['snapshot_id'])['snapshot_id'] == page['snapshot_id']
+
+
+def test_category_media_occurrence_first_matches_full_scan_and_uses_covering_index(indexed, monkeypatch):
+    from plugins.cloudseed_mobile import links_index
+
+    home, root, index, _wid = indexed
+    # Add a second image so limit=1 exercises next_cursor parity as well.
+    second = root / 'outputs' / 'second.png'
+    second.write_bytes(b'\x89PNG\r\n\x1a\nsecond')
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.append_message('root', 'assistant', 'MEDIA: ' + str(second))
+    # Also add a huge assistant message in another session to verify link/message
+    # uncertainty from non-media rows is preserved by cached full totals.
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.append_message('other', 'assistant', 'x' * (1024 * 1024 + 1))
+    for _ in range(10):
+        index.refresh(max_sessions=100)
+        if not index.snapshot()['refresh_pending']:
+            break
+
+    # Verify covering index exists and SQLite drives occurrence-first query from it.
+    with index.connection(read_only=True, allow_temp=True) as db:
+        gen = index.snapshot(db)['generation']
+        db.execute('ATTACH DATABASE ? AS source', (f'file:{home / "state.db"}?mode=ro',))
+        plan = list(db.execute('''EXPLAIN QUERY PLAN
+            SELECT e.sid,e.workspace_id,e.id FROM index_occurrences o
+            CROSS JOIN entries e ON e.sid=o.sid AND e.id=o.id
+            CROSS JOIN source.sessions s ON s.id=e.sid
+            WHERE o.category='media' AND e.generation=? AND e.private=0
+              AND coalesce(json_extract(e.data,'$.subagent'),0)=0
+              AND coalesce(s.archived,0)=0 AND coalesce(s.hidden,0)=0
+              AND o.action NOT IN ('write_failed','pending')
+              AND (e.kind='link' OR o.action IN ('delivered','created','edited') OR o.provenance='user_attachment')''',
+            (gen,)))
+    assert any('index_occurrences_cat_sort' in str(row) for row in plan), plan
+
+    # Reference full scan
+    links_index._QUERY_CACHE.clear()
+    links_index._TOTALS_CACHE.clear()
+    with monkeypatch.context() as local:
+        local.setattr(links_index, '_can_use_category_fast_path', lambda *a, **kw: False)
+        ref = result(category='media', limit=1)
+    assert ref['totals']['links'] is None and ref['totals']['messages'] is None
+    assert ref['totals']['media'] == 2 and ref['totals']['files'] == 1
+    assert ref['next_cursor'] is not None
+
+    # Occurrence-first fast path with warm totals cache
+    assert links_index.warm_totals(index) is True
+    links_index._QUERY_CACHE.clear()
+    used_cat_path = []
+    real_mat_cat = links_index._materialize_category
+
+    def spy_mat_cat(*args, **kwargs):
+        used_cat_path.append(args[3])
+        return real_mat_cat(*args, **kwargs)
+
+    with monkeypatch.context() as local:
+        local.setattr(links_index, '_materialize_category', spy_mat_cat)
+        # Pass snapshot_id so _files_page invokes query_index directly instead of returning its projection cache.
+        fast = result(category='media', limit=1, snapshot_id=ref['snapshot_id'])
+    assert used_cat_path == ['media']
+    assert fast['items'] == ref['items']
+    assert fast['totals'] == ref['totals']
+    assert fast['snapshot_id'] == ref['snapshot_id']
+    assert fast['index_revision'] == ref['index_revision']
+    assert fast['next_cursor'] == ref['next_cursor']
+    assert fast['coverage']['complete'] == ref['coverage']['complete']
+
+    # Unknown publication (missing source_signature) yields all-None totals on fast path too.
+    with sqlite3.connect(index.path) as db:
+        db.execute("DELETE FROM meta WHERE key='source_signature'")
+    links_index._QUERY_CACHE.clear()
+    links_index._TOTALS_CACHE.clear()
+    unknown = result(category='media', limit=1)
+    assert unknown['totals'] == {'media': None, 'files': None, 'links': None, 'messages': None}
+    assert unknown['coverage']['complete'] is False

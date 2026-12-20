@@ -3,6 +3,7 @@ import atexit
 import base64
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 import hashlib
 import json
 import math
@@ -35,6 +36,8 @@ _REFRESH_INFLIGHT: set[str] = set()
 # scans queue in front of a user's next foreground call on the RPC pool.
 _REFRESH_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="files-refresh")
 atexit.register(lambda: _REFRESH_POOL.shutdown(wait=False, cancel_futures=True))
+_ALL_PROFILES_QUERY_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="files-query")
+atexit.register(lambda: _ALL_PROFILES_QUERY_POOL.shutdown(wait=False, cancel_futures=True))
 
 
 def _database_token(path):
@@ -60,17 +63,37 @@ def _cached_read(path, token, read):
     return value
 
 
-def _visible_ids(index, path, token):
+def _withdrawn_ids(index, state_path, state_token):
+    """Hash only withdrawn indexed sessions that carry entries or partial flags.
+
+    A missing or legacy cache returns ``None`` so the profile stays in ``sources``
+    and enters the cold/pending query path instead of disappearing.
+    """
+    if not index.path.is_file() or index.path.is_symlink():
+        return None
+    index_token = _database_token(index.path)
+    cache_key = f'{index.path}|withdrawn|{state_path}'
+
     def read():
-        conn = connect_tracked(read_only_db_uri(path), tracking_path=path, timeout=0.25, uri=True)
+        conn = connect_tracked(read_only_db_uri(index.path), tracking_path=index.path, timeout=0.25, uri=True)
         try:
             conn.execute('BEGIN')
-            deadline = time.monotonic() + 0.75
+            deadline = time.monotonic() + 2.5
             conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 250_000)
-            return index.visible_sessions(conn)[1]
+            conn.execute('ATTACH DATABASE ? AS source', (read_only_db_uri(state_path),))
+            return index.visible_sessions(conn, attached=True)[1]
         finally:
             conn.close()
-    return _cached_read(path, token, read)
+
+    try:
+        return _cached_read(cache_key, (index_token, state_token), read)
+    except FileNotFoundError:
+        return None
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if 'no such table' in msg or 'file is not a database' in msg or 'not a database' in msg:
+            return None
+        raise
 
 
 def _publication(index):
@@ -119,7 +142,7 @@ def _all_profiles_sources(server, fingerprint):
             with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
                 index = deliverable_store(name, files_index=True)
                 token = _database_token(path)
-                visible = _visible_ids(index, path, token)
+                visible = _withdrawn_ids(index, path, token)
                 # snapshot() withdraws the generation on any grant mismatch.
                 meta = _publication(index)
                 known = bool(meta.get('source_signature') and meta.get('scan_version') == index.scan_version)
@@ -303,8 +326,7 @@ def _rpc_all_profiles(server, links, principal, params):
     latest_updated_at = None
     any_more_upstream = False
 
-    cacheable = True
-    for p_name, (home, index, meta, token) in sources.items():
+    def _query_one(p_name, home, index, meta, token):
         sub_params = {
             **params,
             'profile': p_name,
@@ -315,15 +337,36 @@ def _rpc_all_profiles(server, links, principal, params):
         try:
             with server._session_profile_runtime_scope({'profile_home': str(home)}, hydrate_secrets=False):
                 res = query_index(index, principal, sub_params, links=links)
-                if res['coverage']['refresh_pending']:
-                    _schedule_refresh(server, home, index)
                 # A writer can commit between the cache probe and the actual query.
-                if (not meta.get('generation') or res['index_revision'] != meta.get('index_revision')
-                        or token != _database_token(home / 'state.db')):
-                    cacheable = False
-        except (PermissionError, server.ProfileUnavailableError, HTTPException, OSError, sqlite3.Error, ValueError):
+                changed_during_read = (
+                    not meta.get('generation')
+                    or res['index_revision'] != meta.get('index_revision')
+                    or token != _database_token(home / 'state.db')
+                )
+            return res, changed_during_read, None
+        except (PermissionError, server.ProfileUnavailableError, HTTPException, OSError, sqlite3.Error, ValueError) as exc:
+            return None, True, exc
+
+    items = list(sources.items())
+    if len(items) > 1:
+        # Preserve deterministic sources order while fanning out across bounded readers.
+        futures = [
+            _ALL_PROFILES_QUERY_POOL.submit(contextvars.copy_context().run, _query_one, p_name, home, index, meta, token)
+            for p_name, (home, index, meta, token) in items
+        ]
+        outcomes = [fut.result() for fut in futures]
+    else:
+        outcomes = [_query_one(p_name, home, index, meta, token) for p_name, (home, index, meta, token) in items]
+
+    cacheable = True
+    for (p_name, (home, index, meta, _token)), (res, changed_during_read, exc) in zip(items, outcomes):
+        if exc is not None or res is None:
             complete = False
             continue
+        if res['coverage']['refresh_pending']:
+            _schedule_refresh(server, home, index)
+        if changed_during_read:
+            cacheable = False
         revisions.append([p_name, res['index_revision']])
         snapshots.append([p_name, res['snapshot_id']])
         merged_items.extend(res['items'])

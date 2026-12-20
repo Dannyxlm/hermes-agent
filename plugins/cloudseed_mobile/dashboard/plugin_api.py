@@ -86,20 +86,27 @@ async def payload(request: Request):
     return body
 
 
-def warm_indexes():
+def warm_targets():
+    """Return ``(profile_name, profile_home, index)`` targets with ``default`` first."""
+    from pathlib import Path
+    from hermes_constants import get_default_hermes_root, get_hermes_home
+    from tui_gateway.launch_profile_policy import profile_config_scope
     try:
-        indexes = [deliverable_store(profile_id()), deliverable_store(profile_id(), files_index=True)]
+        active_profile = profile_id()
+        active_home = get_hermes_home().resolve()
+        targets = [
+            (active_profile, active_home, deliverable_store(active_profile, files_index=True)),
+            (active_profile, active_home, deliverable_store(active_profile, files_index=False)),
+        ]
     except ValueError:  # an unverified custom home has no Files index to warm
         return []
     try:
-        from hermes_constants import get_default_hermes_root, get_hermes_home
-        from tui_gateway.launch_profile_policy import profile_config_scope
         root = get_default_hermes_root().resolve()
-        if get_hermes_home().resolve() != root:
-            return indexes
+        if active_home != root:
+            return targets
         profiles_dir = root / 'profiles'
         if not profiles_dir.is_dir():
-            return indexes
+            return targets
         for entry in sorted(profiles_dir.iterdir(), key=lambda x: x.name):
             name = entry.name
             if name.startswith('.') or not re.fullmatch(r'[A-Za-z0-9_-]+', name):
@@ -108,18 +115,57 @@ def warm_indexes():
                 continue
             try:
                 with profile_config_scope(entry):
-                    indexes.append(deliverable_store(name, files_index=True))
-            except Exception:
+                    targets.append((name, Path(entry).resolve(), deliverable_store(name, files_index=True)))
+            except (OSError, sqlite3.Error, ValueError, HTTPException):
                 continue
-    except Exception:
-        pass
-    return indexes
+    except OSError:
+        return targets
+    targets.sort(key=lambda item: (0 if item[0] == 'default' else 1, 0 if getattr(item[2], 'files_index', False) else 1))
+    return targets
+
+
+def warm_indexes():
+    return [index for _name, _home, index in warm_targets()]
+
+
+def warm_profile_media_and_totals(index, *, profile_home=None, thumb_budget=20, thumb_width=480, cancel=None):
+    """Pre-warm full totals cache and newest media thumbnails inside profile scope, outside writer locks."""
+    if not getattr(index, 'files_index', False):
+        return {'totals': False, 'thumbs_warmed': 0, 'thumbs_skipped': 0}
+    if index.lock.locked():
+        return {'totals': False, 'thumbs_warmed': 0, 'thumbs_skipped': 0}
+    from pathlib import Path
+    from tui_gateway.launch_profile_policy import profile_config_scope
+    from plugins.cloudseed_mobile.links_index import recent_previewable_media, warm_totals
+    target_home = Path(profile_home if profile_home is not None else index.home)
+    warmed = 0
+    skipped = 0
+    with profile_config_scope(target_home):
+        totals_ok = warm_totals(index)
+        items = recent_previewable_media(index, limit=thumb_budget)
+        for item in items:
+            if cancel is not None and cancel.is_set():
+                break
+            if warmed >= thumb_budget:
+                break
+            res = files.warm_thumbnail(
+                index.profile,
+                item['workspace_id'],
+                item['relative_path'],
+                width=thumb_width,
+                generation=True,
+            )
+            if res == 'warmed':
+                warmed += 1
+            elif res == 'cached':
+                skipped += 1
+    return {'totals': totals_ok, 'thumbs_warmed': warmed, 'thumbs_skipped': skipped}
 
 
 @contextlib.asynccontextmanager
 async def lifespan(_app):
     # The Files index converges in the background, bounded and bound to the dashboard.
-    warmer = DeliverablesWarmer(warm_indexes)
+    warmer = DeliverablesWarmer(warm_indexes, targets=warm_targets, post_warm=warm_profile_media_and_totals)
     warmer.start()
     try:
         yield

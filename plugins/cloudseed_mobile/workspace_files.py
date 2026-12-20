@@ -603,7 +603,7 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
                     if im.mode not in ('RGB', 'RGBA'):
                         im = im.convert('RGBA' if 'A' in im.getbands() else 'RGB')
                     avg_color = compute_avg_color(im)
-                    im.save(out, format='WEBP', quality=80, method=4)
+                    im.save(out, format='WEBP', quality=80, method=1)
                     media_type, target_path = 'image/webp', webp_path
                 except Exception:
                     out = io.BytesIO()
@@ -656,6 +656,39 @@ def thumbnail_transport(profile, wid, path, reveal=False, width=480, head=False,
                 os.close(fd)
             except OSError:
                 pass
+
+
+def warm_thumbnail(profile, wid, path, reveal=False, width=480, generation=False, media=False) -> str:
+    """Pre-populate the disk thumbnail cache; skip already-cached files without decoding."""
+    if not isinstance(width, int) or isinstance(width, bool):
+        return 'skipped'
+    clamped_w = max(THUMB_MIN_WIDTH, min(THUMB_MAX_WIDTH, width))
+    try:
+        fd = media_open(profile, path) if media else file_open(profile, wid, path, reveal, generation)
+    except HTTPException:
+        return 'skipped'
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > THUMB_MAX_SOURCE_BYTES:
+            return 'skipped'
+        key_hex = hashlib.sha256(
+            f'{profile}|{st.st_dev}|{st.st_ino}|{st.st_mtime_ns}|{st.st_size}|{clamped_w}'.encode()
+        ).hexdigest()
+        bucket = _thumb_cache_dir() / key_hex[:2]
+        if (bucket / f'{key_hex}.webp').is_file() or (bucket / f'{key_hex}.jpg').is_file():
+            return 'cached'
+    except OSError:
+        return 'skipped'
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        resp = thumbnail_transport(profile, wid, path, reveal=reveal, width=clamped_w, head=True, generation=generation, media=media)
+    except HTTPException:
+        return 'skipped'
+    return 'warmed' if resp.headers.get('X-Thumb-Cache') == 'miss' else 'cached'
 
 
 def listing(profile,wid,path='',q='',cursor=None,limit=50,reveal=False):

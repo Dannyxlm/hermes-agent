@@ -144,6 +144,8 @@ class DeliverablesIndex:
                     sid TEXT,id TEXT,ordinal INTEGER,value TEXT,author_kind TEXT,category TEXT,
                     sort_null INTEGER,sort_time REAL,oid TEXT,message_id TEXT,action TEXT,provenance TEXT,
                     truncated INTEGER,PRIMARY KEY(sid,id,ordinal));
+                CREATE INDEX IF NOT EXISTS index_occurrences_cat_sort
+                    ON index_occurrences(category,sort_null,sort_time,sid,id);
                 CREATE TABLE IF NOT EXISTS prepared_occurrences AS SELECT * FROM index_occurrences WHERE 0;
                 CREATE UNIQUE INDEX IF NOT EXISTS prepared_occurrences_key ON prepared_occurrences(sid,id,ordinal);
                 CREATE TABLE IF NOT EXISTS prepared_entries(
@@ -173,11 +175,19 @@ class DeliverablesIndex:
         filters = [f'coalesce(s.{col},0)=0' for col in ('archived', 'hidden') if col in columns]
         where = ' AND '.join(filters) or '1'
         if attached:
-            # Bind the publication to withdrawals only. A new, unpublished
-            # chat cannot change a paired snapshot or invalidate its cursor.
-            sql = f'''SELECT json_group_array(sid) FROM (SELECT c.sid FROM index_coverage c
-                      LEFT JOIN source.sessions s ON s.id=c.sid
-                      WHERE s.id IS NULL OR NOT ({where}) ORDER BY c.sid)'''
+            # Bind the publication to withdrawals of indexed sessions that carry
+            # entries or partial flags. Empty cron runs cannot churn snapshot_id
+            # or bust cross-profile caches.
+            sql = f'''SELECT json_group_array(sid) FROM (
+                          SELECT c.sid FROM (
+                              SELECT sid FROM index_coverage WHERE files_partial!=0 OR links_partial!=0
+                              UNION
+                              SELECT DISTINCT sid FROM entries
+                          ) c
+                          LEFT JOIN source.sessions s ON s.id=c.sid
+                          WHERE s.id IS NULL OR NOT ({where})
+                          ORDER BY c.sid
+                      )'''
         else:
             # The cross-profile lookup has just the source DB. A newly
             # inserted session may cost a miss but never a stale snapshot.
@@ -237,12 +247,15 @@ class DeliverablesIndex:
             # by the next source-signature scan.
             changed=self._remember_session(cache,dict(current),meta['scan_epoch'])
         else:
+            had_entries = cache.execute('SELECT 1 FROM entries WHERE sid=? LIMIT 1', (sid,)).fetchone() is not None
+            cov = cache.execute('SELECT files_partial,links_partial FROM index_coverage WHERE sid=?', (sid,)).fetchone()
+            had_partial = bool(cov and (cov[0] or cov[1]))
             cache.execute('DELETE FROM entries WHERE sid=?',(sid,))
             cache.execute('DELETE FROM segments WHERE sid=?',(sid,))
             cache.execute('DELETE FROM session_nodes WHERE sid=?',(sid,))
             cache.execute('DELETE FROM index_coverage WHERE sid=?',(sid,))
             cache.execute('DELETE FROM index_occurrences WHERE sid=?',(sid,))
-            changed=True
+            changed = had_entries or had_partial
         if changed: meta['index_revision']=digest([meta.get('index_revision'),sid,time.time_ns()])
         meta['scan_cleanup']+=1
 
@@ -294,6 +307,8 @@ class DeliverablesIndex:
         cache.execute('INSERT OR REPLACE INTO publication VALUES(?,?,?)',(sid,after,revision))
         if stopped() or cache.execute('SELECT 1 FROM staged WHERE sid=? AND (? IS NULL OR id>?) LIMIT 1',(sid,after,after)).fetchone():
             return None
+        had_entries=cache.execute('SELECT 1 FROM entries WHERE sid=? LIMIT 1',(sid,)).fetchone() is not None
+        has_prepared=cache.execute('SELECT 1 FROM prepared_entries WHERE sid=? LIMIT 1',(sid,)).fetchone() is not None
         old=cache.execute('SELECT fingerprint FROM segments WHERE sid=?',(sid,)).fetchone()
         changed=not old or old[0]!=revision
         if changed:
@@ -308,7 +323,8 @@ class DeliverablesIndex:
         cache.execute('DELETE FROM publication WHERE sid=?',(sid,))
         cache.execute('DELETE FROM prepared_entries WHERE sid=?',(sid,))
         cache.execute('DELETE FROM prepared_occurrences WHERE sid=?',(sid,))
-        return changed
+        # A newly scanned session with zero entries leaves published state unchanged.
+        return changed and (had_entries or has_prepared)
 
     def _prepare_occurrences(self,cache,sid,row):
         if not self.files_index: return
@@ -380,6 +396,9 @@ class DeliverablesIndex:
         values=(workspace,int(coverage.get('files_partial',False)),int(coverage.get('links_partial',False)))
         old=cache.execute('SELECT workspace_id,files_partial,links_partial FROM index_coverage WHERE sid=?',(session['id'],)).fetchone()
         cache.execute('INSERT OR REPLACE INTO index_coverage VALUES(?,?,?,?)',(session['id'],*values))
+        if old is None:
+            # A newly discovered session with no partial flags cannot change totals or completeness.
+            return bool(values[1] or values[2])
         return old!=values
 
     def _reset_meta(self,meta,grant_signature,generation,epoch):
@@ -391,8 +410,49 @@ class DeliverablesIndex:
 
     def _finish_scan(self,meta):
         meta['source_signature']=meta.pop('scan_signature')
+        if 'scan_start_max_msg_id' in meta:
+            meta['last_message_id']=meta.pop('scan_start_max_msg_id')
+        if 'scan_start_max_sess_rowid' in meta:
+            meta['last_session_rowid']=meta.pop('scan_start_max_sess_rowid')
         if not meta.get('index_revision'):
             meta['index_revision']=digest([meta['generation'],'published'])
+
+    @staticmethod
+    def _session_select_columns(source):
+        session_columns={r[1] for r in source.execute('PRAGMA table_info(sessions)')}
+        selected_columns=['rowid AS scan_rowid']+[c for c in ('id','cwd','source','parent_session_id','end_reason','archived','hidden','git_metadata_generation','rewind_count') if c in session_columns]
+        if 'title' in session_columns: selected_columns.append('substr(title,1,512) AS title')
+        if 'model_config' in session_columns:
+            selected_columns.append("instr(coalesce(model_config,''),'\"_delegate_from\"')>0 AS delegate_child")
+        return session_columns, ','.join(selected_columns)
+
+    @staticmethod
+    def _high_water_marks(source):
+        max_sess_rowid = source.execute('SELECT COALESCE(MAX(rowid), 0) FROM sessions').fetchone()[0]
+        try:
+            max_msg_id = source.execute('SELECT COALESCE(MAX(id), 0) FROM messages').fetchone()[0]
+        except sqlite3.OperationalError:
+            max_msg_id = 0
+        return int(max_msg_id or 0), int(max_sess_rowid or 0)
+
+    def _seed_cursors_if_current(self, cache, meta, previous):
+        """Seed delta cursors without rescanning when source_signature already matches."""
+        if not self.files_index or ('last_message_id' in meta and 'last_session_rowid' in meta):
+            return
+        from hermes_cli.sqlite_safe_read import connect_tracked
+        state_path = self.home / 'state.db'
+        if not state_path.is_file() or state_path.is_symlink():
+            return
+        source = None
+        try:
+            source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
+            meta['last_message_id'], meta['last_session_rowid'] = self._high_water_marks(source)
+            self._save(cache, meta, previous)
+        except sqlite3.Error:
+            return
+        finally:
+            if source is not None:
+                source.close()
 
     def refresh(self,max_sessions=20,cancel=None):
         if not self.lock.acquire(blocking=False): return
@@ -409,7 +469,9 @@ class DeliverablesIndex:
                 legacy=cache.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
                 if (not legacy and meta.get('scan_version')==self.scan_version and meta.get('source_signature')==signature
                     and meta.get('grant_signature')==grant_signature and 'scan_signature' not in meta
-                    and meta.get('refresh_status') in {'ready','partial'}): return
+                    and meta.get('refresh_status') in {'ready','partial'}):
+                    self._seed_cursors_if_current(cache, meta, previous)
+                    return
                 if legacy or meta.get('grant_signature')!=grant_signature or meta.get('scan_version')!=self.scan_version:
                     reconcile_legacy=legacy or meta.get('scan_version')!=self.scan_version
                     generation=meta.get('generation') if meta.get('grant_signature')==grant_signature else None
@@ -443,8 +505,10 @@ class DeliverablesIndex:
                         selected_columns.append("instr(coalesce(model_config,''),'\"_delegate_from\"')>0 AS delegate_child")
                     if 'scan_signature' not in meta:
                         total=source.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
+                        start_msg_id, start_sess_rowid = self._high_water_marks(source)
                         meta.update(scan_signature=signature,scan_before=None,indexed_sessions=0,incomplete_segments=False,
-                                    total_sessions=total,scan_epoch=meta['scan_epoch']+1,scan_cleanup=0,incomplete_links=False)
+                                    total_sessions=total,scan_epoch=meta['scan_epoch']+1,scan_cleanup=0,incomplete_links=False,
+                                    scan_start_max_msg_id=start_msg_id,scan_start_max_sess_rowid=start_sess_rowid)
                     budget=max(0,min(max_sessions,100))
                     before=meta.get('scan_before')
                     where='' if before is None else ' WHERE rowid<?'
@@ -554,6 +618,233 @@ class DeliverablesIndex:
                 self._save(cache,meta,previous)
         finally:
             if source: source.close()
+            self.lock.release()
+
+    def _clear_session_staging(self, cache, sid):
+        cache.execute('DELETE FROM staged WHERE sid=?', (sid,))
+        cache.execute('DELETE FROM publication WHERE sid=?', (sid,))
+        cache.execute('DELETE FROM prepared_entries WHERE sid=?', (sid,))
+        cache.execute('DELETE FROM prepared_occurrences WHERE sid=?', (sid,))
+
+    def _refresh_one_recent_session(self, cache, source, session_columns, msg_columns, session, meta, lineage_nodes, deadline, cancel):
+        """Rescan one session atomically for delta catch-up without touching scan_signature."""
+        sid = session['id']
+        epoch = int(meta.get('scan_epoch') or 0)
+        if session.get('archived') or session.get('hidden'):
+            has_segment = cache.execute('SELECT 1 FROM segments WHERE sid=? LIMIT 1', (sid,)).fetchone() is not None
+            if not has_segment:
+                changed = self._remember_session(cache, session, epoch)
+                meta['scan_coverage'] = {}
+                changed = self._publish_coverage(cache, session, meta) or changed
+                return True, changed
+        self._clear_session_staging(cache, sid)
+        meta['scan_coverage'] = {}
+        node_changed = self._remember_session(cache, session, epoch)
+        root = self._lineage_root(source, session_columns, session, lineage_nodes)
+        after = -1
+        incomplete = False
+        if not (session.get('archived') or session.get('hidden')):
+            while True:
+                if cancel and cancel.is_set():
+                    incomplete = True
+                    break
+                messages, last, more = self._messages(source, msg_columns, sid, after, deadline=deadline, cancel=cancel)
+                status = {}
+                try:
+                    rows = self._project_segment(session, messages, root, status)
+                except Exception as exc:  # health: allow BLE001 -- malformed segment must not abort delta catch-up
+                    LOG.warning('deliverables projection skipped one message segment: %s', type(exc).__name__)
+                    rows = []
+                    status['partial'] = True
+                self._stage(cache, sid, rows)
+                self._stage_coverage(meta, status)
+                if status.get('partial'):
+                    meta['incomplete_segments'] = True
+                if status.get('links_partial'):
+                    meta['incomplete_links'] = True
+                    meta['links_partial'] = True
+                after = last
+                if not more:
+                    break
+                if time.monotonic() > deadline:
+                    incomplete = True
+                    break
+        if incomplete:
+            self._clear_session_staging(cache, sid)
+            meta.pop('scan_coverage', None)
+            return False, False
+        published = None
+        while published is None:
+            if (cancel and cancel.is_set()) or time.monotonic() > deadline:
+                self._clear_session_staging(cache, sid)
+                meta.pop('scan_coverage', None)
+                return False, False
+            published = self._publish(cache, sid, meta['generation'], deadline, cancel)
+        cov_changed = self._publish_coverage(cache, session, meta)
+        meta.pop('scan_coverage', None)
+        return True, bool(node_changed or published or cov_changed)
+
+    def _select_recent_dirty(self, source, meta, budget):
+        """Return (msg_targets, sess_targets, msg_more, sess_more) strictly above stored cursors."""
+        last_msg_id = int(meta['last_message_id'])
+        last_sess_rowid = int(meta['last_session_rowid'])
+        msg_rows = list(source.execute(
+            'SELECT session_id, MAX(id) AS max_mid FROM messages WHERE id > ? GROUP BY session_id ORDER BY max_mid ASC LIMIT ?',
+            (last_msg_id, budget + 1),
+        ))
+        sess_rows = list(source.execute(
+            'SELECT id, rowid FROM sessions WHERE rowid > ? ORDER BY rowid ASC LIMIT ?',
+            (last_sess_rowid, budget + 1),
+        ))
+        msg_more = len(msg_rows) > budget
+        sess_more = len(sess_rows) > budget
+        msg_targets = [(r[0], int(r[1])) for r in msg_rows[:budget]]
+        sess_targets = [(r[0], int(r[1])) for r in sess_rows[:budget]]
+        return msg_targets, sess_targets, msg_more, sess_more
+
+    def _process_recent_targets(
+        self, cache, source, selection, session_columns, msg_columns, targets,
+        meta, lineage_nodes, seen_sids, *, budget, deadline, cancel,
+        cursor_key, progress,
+    ):
+        """Process one ordered batch of dirty sessions and update ``meta[cursor_key]`` per completed session."""
+        stopped_early = False
+        cursor_value = int(meta[cursor_key])
+        for sid, marker in targets:
+            if cancel and cancel.is_set():
+                stopped_early = True
+                break
+            if progress['scanned'] >= budget or (progress['scanned'] > 0 and time.monotonic() > deadline):
+                stopped_early = True
+                break
+            if sid in seen_sids:
+                cursor_value = max(cursor_value, marker)
+                meta[cursor_key] = cursor_value
+                continue
+            row = source.execute('SELECT ' + selection + ' FROM sessions WHERE id=?', (sid,)).fetchone()
+            if row is None:
+                cursor_value = max(cursor_value, marker)
+                meta[cursor_key] = cursor_value
+                continue
+            sess_deadline = max(deadline, time.monotonic() + 2.0) if progress['scanned'] == 0 else deadline
+            ok, changed = self._refresh_one_recent_session(
+                cache, source, session_columns, msg_columns, dict(row), meta, lineage_nodes, sess_deadline, cancel
+            )
+            if not ok:
+                stopped_early = True
+                break
+            seen_sids.add(sid)
+            progress['scanned'] += 1
+            if changed:
+                progress['changed'] = True
+                meta['index_revision'] = digest([meta.get('index_revision'), sid, time.time_ns()])
+            cursor_value = max(cursor_value, marker)
+            meta[cursor_key] = cursor_value
+        return stopped_early
+
+    def _recent_index_ready(self, cache, meta, grant_signature) -> bool:
+        legacy = cache.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
+        return not (
+            legacy
+            or meta.get('grant_signature') != grant_signature
+            or meta.get('scan_version') != self.scan_version
+            or 'scan_signature' in meta
+            or not meta.get('generation')
+        )
+
+    def refresh_recent(self, max_sessions=25, cancel=None):
+        """Bounded dirty-session delta pass using stored high-water cursors.
+
+        Scans only sessions with new ``messages.id`` or new ``sessions.rowid``
+        without setting ``scan_signature`` / ``warm_pending`` or overwriting
+        ``source_signature`` (update-only changes stay pending for full reconciliation).
+        When cursors are absent on an existing index, returns ``needs_full_seed=True``
+        so the warmer runs a bounded full ``refresh()`` to seed them accurately.
+        """
+        state_path = self.home / 'state.db'
+        if not state_path.is_file() or state_path.is_symlink():
+            return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
+        if self.snapshot().get('warm_pending'):
+            return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
+        if not self.lock.acquire(blocking=False):
+            return {'status': 'busy', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
+        from hermes_cli.sqlite_safe_read import connect_tracked
+        source = None
+        try:
+            grant_signature = digest(self.workspaces)
+            budget = max(1, min(int(max_sessions), 100))
+            with self.connection() as cache:
+                meta = self._meta(cache)
+                previous = meta.copy()
+                if not self._recent_index_ready(cache, meta, grant_signature):
+                    return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
+                if 'last_message_id' not in meta or 'last_session_rowid' not in meta:
+                    return {'status': 'needs_seed', 'changed': False, 'scanned': 0, 'more': True, 'needs_full_seed': True}
+                progress = {'scanned': 0, 'changed': False}
+                stopped_early = False
+                msg_more = False
+                sess_more = False
+                try:
+                    source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
+                    source.row_factory = sqlite3.Row
+                    deadline = time.monotonic() + 2.5
+                    hard_deadline = deadline + 5.0
+                    source.set_progress_handler(
+                        lambda: int(bool(cancel and cancel.is_set()) or time.monotonic() > (deadline if progress['scanned'] > 0 else hard_deadline)),
+                        1000,
+                    )
+                    source.execute('BEGIN')
+                    session_columns, selection = self._session_select_columns(source)
+                    msg_columns = {r[1] for r in source.execute('PRAGMA table_info(messages)')}
+                    msg_targets, sess_targets, msg_more, sess_more = self._select_recent_dirty(source, meta, budget)
+                    if not msg_targets and not sess_targets:
+                        return {'status': 'idle', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
+                    lineage_nodes = {}
+                    seen_sids = set()
+                    stopped_early = self._process_recent_targets(
+                        cache, source, selection, session_columns, msg_columns, msg_targets,
+                        meta, lineage_nodes, seen_sids,
+                        budget=budget, deadline=deadline, cancel=cancel,
+                        cursor_key='last_message_id', progress=progress,
+                    )
+                    if not stopped_early and not msg_more:
+                        stopped_early = self._process_recent_targets(
+                            cache, source, selection, session_columns, msg_columns, sess_targets,
+                            meta, lineage_nodes, seen_sids,
+                            budget=budget, deadline=deadline, cancel=cancel,
+                            cursor_key='last_session_rowid', progress=progress,
+                        )
+                    if progress['scanned'] > 0:
+                        meta['updated_at'] = time.time()
+                except sqlite3.Error:
+                    meta.pop('scan_coverage', None)
+                    # Keep meta coherent with any sessions already published in this transaction.
+                    if progress['changed'] or progress['scanned'] > 0 or meta != previous:
+                        if progress['scanned'] > 0:
+                            meta['updated_at'] = time.time()
+                        self._save(cache, meta, previous)
+                    else:
+                        cache.rollback()
+                    return {
+                        'status': 'error',
+                        'changed': progress['changed'],
+                        'scanned': progress['scanned'],
+                        'more': True,
+                        'needs_full_seed': False,
+                    }
+                self._save(cache, meta, previous)
+                # An oversized first target that cannot finish in one slice hands off to checkpointed refresh().
+                needs_handoff = bool(stopped_early and progress['scanned'] == 0 and not (cancel and cancel.is_set()))
+                return {
+                    'status': 'needs_seed' if needs_handoff else ('updated' if progress['changed'] else 'idle'),
+                    'changed': progress['changed'],
+                    'scanned': progress['scanned'],
+                    'more': False if needs_handoff else bool(msg_more or sess_more or stopped_early),
+                    'needs_full_seed': needs_handoff,
+                }
+        finally:
+            if source:
+                source.close()
             self.lock.release()
 
     @staticmethod
