@@ -234,8 +234,30 @@ def _session_images_dir(session: dict) -> Path:
     return _session_home_dir(session, "images")
 
 
-def _attachment_receipt_segments(persistence, key: str, subject: str | None) -> tuple[str, ...]:
-    """Only the active segment and its verified compression ancestors may share receipts."""
+def _peer_principal(transport) -> str | None:
+    """The principal the peer making this RPC acts as (``principal_subject`` of the identity its WS
+    upgrade minted); None for no peer, stdio, a bare legacy token or the server's own PTY child."""
+    from gateway.owner_identity import principal_subject
+    from gateway.session_identity import is_authenticated_identity
+    identity = getattr(transport, "auth_identity", None)
+    if isinstance(identity, dict) and is_authenticated_identity(identity):
+        return principal_subject(identity)
+    return None
+
+
+def _host_answers_cron(row, peer: str | None) -> bool:
+    """A cron run's chat carries the automation principal, never a login, so the owner replying to it
+    from a phone is a different subject by construction. Only the host owner may answer it, verified
+    on the peer submitting now rather than on the stamp of whoever opened the live record."""
+    from gateway.owner_identity import host_owner_subject
+    from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+    return (row.user_id == CRON_PRINCIPAL_ID and "cron" in (row.source, row.created_source)
+            and peer is not None and peer == host_owner_subject())
+
+
+def _attachment_receipt_segments(persistence, key: str, subject: str | None, *, peer: str | None) -> tuple[str, ...]:
+    """Only the active segment and its verified compression ancestors may share receipts. *subject* is the
+    login the live record was created under, *peer* the principal of the peer making this call."""
     from gateway.owner_identity import owners_agree, same_owner
 
     lineage = persistence.lineage.lineage(key)
@@ -254,7 +276,7 @@ def _attachment_receipt_segments(persistence, key: str, subject: str | None) -> 
             profile = row.profile_name
         if row is None or row.profile_name not in (None, profile):
             raise ValueError("attachment operation profile does not own the session lineage")
-        if subject and row.user_id and not same_owner(row.user_id, subject):
+        if subject and row.user_id and not same_owner(row.user_id, subject) and not _host_answers_cron(row, peer):
             raise ValueError("attachment operation session owner changed")
         if index == 0:
             owner = row.user_id
@@ -285,7 +307,8 @@ def _attachment_operation_store(session: dict, params: dict):
         from persistence_assembly import open_persistence_reader
 
         with open_persistence_reader(home / "state.db") as persistence:
-            segments = _attachment_receipt_segments(persistence, key, _session_auth_user_id(session))
+            segments = _attachment_receipt_segments(
+                persistence, key, _session_auth_user_id(session), peer=_peer_principal(transport))
     return AttachmentOperations(_session_images_dir(session), segments[0], legacy_segments=segments[1:])
 
 

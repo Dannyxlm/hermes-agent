@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 from tui_gateway import server
 
 
@@ -480,4 +481,151 @@ def test_launch_profile_cannot_claim_a_secondary_profile_session(session, monkey
     response = call("prompt.submit", profile="default", text="wrong owner", attachment_operation_ids=[])
     assert response["error"]["code"] == 4017
     assert "does not own this session" in response["error"]["message"]
+    assert session["running"] is False
+
+
+# A cron run's chat is stamped with the automation principal; the owner replying to it from the
+# phone is a different subject by construction. Only the host owner, as the peer submitting NOW,
+# may answer it (the iOS cron-reply 4017).
+
+_HOST_LOGIN = {"user_id": "owner", "provider": "basic"}
+_OWNER_REFUSAL = "attachment operation session owner changed"
+
+
+class Peer:
+    """A socket whose WS upgrade minted *identity* (None: stdio or a bare legacy token)."""
+
+    def __init__(self, identity):
+        self.auth_identity = identity
+
+    def write(self, frame):
+        return True
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def submitting_peer(session):
+    """The live record a host login opened; ``submit_from(peer)`` binds the peer making the next
+    RPC, as the WebSocket dispatcher does (None binds no peer at all)."""
+    from gateway.owner_identity import host_owner_subject
+    from tui_gateway.transport import bind_transport, reset_transport
+
+    host = Peer(_HOST_LOGIN)
+    session.update(transport=host, auth_user_id=host_owner_subject())
+    tokens = []
+
+    def submit_from(peer):
+        tokens.append(bind_transport(peer))
+        return peer
+
+    submit_from(host)
+    yield submit_from
+    for token in reversed(tokens):
+        reset_transport(token)
+
+
+@pytest.fixture
+def idle_dispatch(session, monkeypatch):
+    """An idle submit admits for real; only the agent thread, slot lease and row write are stubbed."""
+    started = []
+    monkeypatch.setattr("agent.memory_provider.spawn_context_thread",
+                        lambda **kwargs: started.append(kwargs) or types.SimpleNamespace(start=lambda: None))
+    for name in ("_ensure_active_session_slot", "_reattach_refusal", "_persist_session_row_for_submit"):
+        monkeypatch.setattr(server, name, lambda *_, **__: None)
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda *_: False)
+    monkeypatch.setattr(server, "_load_cfg", dict)
+    session.update(agent=types.SimpleNamespace(), history_version=0, cols=80)
+    return started
+
+
+def _lineage(session, *segments):
+    """Persist the live record's compression lineage, root first: ``(created_source, source, user_id)``
+    per segment. A ``source`` other than the creator is the local peer stamp's relabel."""
+    from persistence import SessionId
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence
+    from tests.persistence_sqlite.core._fork_store import SessionDB as RawSessionDB
+
+    ids = ["conversation", "continuation"][:len(segments)]
+    with open_persistence(_attachment_scope(session)) as store:
+        for index, (sid, (created, _source, user_id)) in enumerate(zip(ids, segments)):
+            if index:
+                store.sessions.end(SessionId(ids[index - 1]), "compression")
+            store.sessions.create(NewSession(SessionId(sid), created, user_id=user_id,
+                                             parent_session_id=SessionId(ids[index - 1]) if index else None))
+    with RawSessionDB(db_path=Path(session["profile_home"]) / "state.db") as db:
+        for sid, (created, source, _user_id) in zip(ids, segments):
+            if source != created:
+                db.connection.execute("UPDATE sessions SET source = ? WHERE id = ?", (source, sid))
+    session["session_key"] = ids[-1]
+
+
+def _enter(entry):
+    """Each RPC that admits an attachment operation for the session."""
+    if entry == "submit":
+        return call("prompt.submit", text="reply", image_paths=[], attachment_operation_ids=[])
+    return upload()
+
+
+def _refused_as_owner_change(response):
+    assert response["error"]["code"] == 4017, response
+    assert response["error"]["message"] == _OWNER_REFUSAL
+
+
+@pytest.mark.parametrize("lineage", [
+    [("cron", "cron")],
+    [("cron", "cron"), ("cron", "cron")],
+    [("cron", "local")],
+], ids=["cron-run", "compressed-cron-run", "cron-started-owner-chat"])
+@pytest.mark.parametrize("selection", ["plain", "operation"])
+def test_host_owner_answers_a_cron_owned_session(session, submitting_peer, idle_dispatch, lineage, selection):
+    _lineage(session, *[(created, source, CRON_PRINCIPAL_ID) for created, source in lineage])
+    session["attached_images"] = ["desktop-image"]
+    operations = []
+    if selection == "operation":
+        staged = upload()
+        assert "result" in staged, staged
+        operations = ["image-operation"]
+    response = call("prompt.submit", text="reply", image_paths=[], attachment_operation_ids=operations)
+    assert response["result"]["status"] == "streaming", response
+    assert len(idle_dispatch) == 1
+    assert session["attached_images"] == ["desktop-image"]
+    if operations:
+        status = call("attachment.operation.status", operation_id="image-operation")["result"]
+        assert status["state"] == "submitted"
+        assert status["image_paths"] == [staged["result"]["path"]]
+
+
+@pytest.mark.parametrize(("created", "source", "user_id"), [
+    ("cron", "cron", "uid:999999"),
+    ("desktop", "desktop", CRON_PRINCIPAL_ID),
+], ids=["cron-row-a-person-owns", "person-chat-stamped-cron-owner"])
+@pytest.mark.parametrize("entry", ["submit", "upload"])
+def test_cron_exception_needs_the_automation_owner_on_a_cron_row(session, submitting_peer, created, source,
+                                                                user_id, entry):
+    _lineage(session, (created, source, user_id))
+    _refused_as_owner_change(_enter(entry))
+    assert session["running"] is False
+
+
+@pytest.mark.parametrize("identity", [
+    "no-peer",
+    None,
+    {"user_id": "server-internal", "provider": "server-internal"},
+    {"user_id": "uid:999999", "provider": "local", "profile_id": "p", "instance_id": "i", "capabilities": []},
+    {"user_id": "owner", "provider": "not-a-login"},
+], ids=["no-peer", "no-identity", "server-internal", "other-os-user", "non-login-provider"])
+@pytest.mark.parametrize("entry", ["submit", "upload"])
+def test_only_a_host_peer_submitting_now_answers_a_cron_session(session, submitting_peer, identity, entry):
+    _lineage(session, ("cron", "cron", CRON_PRINCIPAL_ID))
+    if identity == "no-peer":
+        submitting_peer(None)
+    else:
+        # A second window on the host-created record: attached, but not the host owner.
+        second = Peer(identity)
+        assert server._attach_session_transport(session, second)
+        submitting_peer(second)
+    _refused_as_owner_change(_enter(entry))
     assert session["running"] is False
