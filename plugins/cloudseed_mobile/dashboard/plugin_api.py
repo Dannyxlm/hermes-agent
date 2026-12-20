@@ -95,8 +95,8 @@ def warm_targets():
         active_profile = profile_id()
         active_home = get_hermes_home().resolve()
         targets = [
-            (active_profile, active_home, deliverable_store(active_profile, files_index=False)),
             (active_profile, active_home, deliverable_store(active_profile, files_index=True)),
+            (active_profile, active_home, deliverable_store(active_profile, files_index=False)),
         ]
     except ValueError:  # an unverified custom home has no Files index to warm
         return []
@@ -120,7 +120,7 @@ def warm_targets():
                 continue
     except OSError:
         return targets
-    targets.sort(key=lambda item: 0 if item[0] == 'default' else 1)
+    targets.sort(key=lambda item: (0 if item[0] == 'default' else 1, 0 if getattr(item[2], 'files_index', False) else 1))
     return targets
 
 

@@ -71,8 +71,8 @@ class DeliverablesWarmer:
         else:
             raw = [(getattr(index, "profile", None), getattr(index, "home", None), index)
                    for index in self._indexes() if index is not None]
-        # Ava-first: ``default`` always precedes secondary profiles (stable sort).
-        raw.sort(key=lambda item: 0 if item[0] == "default" else 1)
+        # Ava-first: ``default`` files_index=True always precedes legacy and secondary profiles.
+        raw.sort(key=lambda item: (0 if item[0] == "default" else 1, 0 if getattr(item[2], "files_index", False) else 1))
         return raw
 
     def _run_post_warm(self, home, index) -> None:
@@ -139,7 +139,12 @@ class DeliverablesWarmer:
             if callable(refresh_recent):
                 try:
                     res = refresh_recent(max_sessions=self._recent_max_sessions, cancel=self._stop)
-                    if isinstance(res, dict) and res.get("more"):
+                    if isinstance(res, dict) and res.get("needs_full_seed"):
+                        if not index.lock.locked():
+                            index.refresh(max_sessions=self._max_sessions, cancel=self._stop)
+                        if index.snapshot().get("warm_pending"):
+                            any_more = True
+                    elif isinstance(res, dict) and res.get("more"):
                         any_more = True
                 except Exception as exc:  # health: allow BLE001 -- one failed profile must not block remaining profiles
                     LOG.debug("deliverables recent pass failed for %s: %s", getattr(index, "profile", "?"), type(exc).__name__)
@@ -187,10 +192,11 @@ class DeliverablesWarmer:
             else:
                 backoff = self._interval
                 delay = self._interval
+            recent_more = False
             if state == IDLE:
                 try:
-                    self.run_recent_once()
+                    recent_more = bool(self.run_recent_once())
                 except Exception as exc:  # health: allow BLE001 -- background delta pass retries on next idle tick
                     LOG.debug("deliverables recent warmer pass failed: %s", type(exc).__name__)
-            if (self._wait_for_grants() if state == IDLE else self._wait(delay)):
+            if (self._wait_for_grants() if (state == IDLE and not recent_more) else self._wait(delay)):
                 return

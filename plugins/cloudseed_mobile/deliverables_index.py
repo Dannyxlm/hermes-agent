@@ -435,6 +435,25 @@ class DeliverablesIndex:
             max_msg_id = 0
         return int(max_msg_id or 0), int(max_sess_rowid or 0)
 
+    def _seed_cursors_if_current(self, cache, meta, previous):
+        """Seed delta cursors without rescanning when source_signature already matches."""
+        if not self.files_index or ('last_message_id' in meta and 'last_session_rowid' in meta):
+            return
+        from hermes_cli.sqlite_safe_read import connect_tracked
+        state_path = self.home / 'state.db'
+        if not state_path.is_file() or state_path.is_symlink():
+            return
+        source = None
+        try:
+            source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
+            meta['last_message_id'], meta['last_session_rowid'] = self._high_water_marks(source)
+            self._save(cache, meta, previous)
+        except sqlite3.Error:
+            return
+        finally:
+            if source is not None:
+                source.close()
+
     def refresh(self,max_sessions=20,cancel=None):
         if not self.lock.acquire(blocking=False): return
         source=None
@@ -450,7 +469,9 @@ class DeliverablesIndex:
                 legacy=cache.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
                 if (not legacy and meta.get('scan_version')==self.scan_version and meta.get('source_signature')==signature
                     and meta.get('grant_signature')==grant_signature and 'scan_signature' not in meta
-                    and meta.get('refresh_status') in {'ready','partial'}): return
+                    and meta.get('refresh_status') in {'ready','partial'}):
+                    self._seed_cursors_if_current(cache, meta, previous)
+                    return
                 if legacy or meta.get('grant_signature')!=grant_signature or meta.get('scan_version')!=self.scan_version:
                     reconcile_legacy=legacy or meta.get('scan_version')!=self.scan_version
                     generation=meta.get('generation') if meta.get('grant_signature')==grant_signature else None
@@ -663,32 +684,10 @@ class DeliverablesIndex:
         meta.pop('scan_coverage', None)
         return True, bool(node_changed or published or cov_changed)
 
-    def _select_recent_dirty(self, source, selection, meta, budget):
-        """Return (msg_targets, sess_targets, current_max_msg_id, current_max_sess_rowid, is_backfill, more)."""
-        cur_max_msg, cur_max_sess = self._high_water_marks(source)
-        has_cursors = 'last_message_id' in meta and 'last_session_rowid' in meta
-        if not has_cursors:
-            # First run on an existing warm index: catch up the newest active sessions
-            # without triggering warm_pending or rescanning the full history.
-            msg_rows = list(source.execute(
-                'SELECT session_id, MAX(id) AS max_mid FROM messages GROUP BY session_id ORDER BY max_mid DESC LIMIT ?',
-                (budget,),
-            ))
-            seen = {r[0] for r in msg_rows}
-            msg_targets = [(r[0], int(r[1])) for r in reversed(msg_rows)]
-            extra_limit = max(0, budget - len(seen))
-            sess_targets = []
-            if extra_limit:
-                for row in source.execute('SELECT rowid, id FROM sessions ORDER BY rowid DESC LIMIT ?', (budget,)):
-                    if row[1] not in seen:
-                        sess_targets.append((row[1], int(row[0])))
-                        seen.add(row[1])
-                        if len(sess_targets) >= extra_limit:
-                            break
-                sess_targets.reverse()
-            return msg_targets, sess_targets, cur_max_msg, cur_max_sess, True, False
-        last_msg_id = int(meta.get('last_message_id') or 0)
-        last_sess_rowid = int(meta.get('last_session_rowid') or 0)
+    def _select_recent_dirty(self, source, meta, budget):
+        """Return (msg_targets, sess_targets, more) strictly above stored cursors."""
+        last_msg_id = int(meta['last_message_id'])
+        last_sess_rowid = int(meta['last_session_rowid'])
         msg_rows = list(source.execute(
             'SELECT session_id, MAX(id) AS max_mid FROM messages WHERE id > ? GROUP BY session_id ORDER BY max_mid ASC LIMIT ?',
             (last_msg_id, budget + 1),
@@ -700,48 +699,47 @@ class DeliverablesIndex:
         more = len(msg_rows) > budget or len(sess_rows) > budget
         msg_targets = [(r[0], int(r[1])) for r in msg_rows[:budget]]
         sess_targets = [(r[0], int(r[1])) for r in sess_rows[:budget]]
-        return msg_targets, sess_targets, cur_max_msg, cur_max_sess, False, more
+        return msg_targets, sess_targets, more
 
     def _process_recent_targets(
         self, cache, source, selection, session_columns, msg_columns, targets,
         meta, lineage_nodes, seen_sids, *, budget, deadline, cancel,
-        cursor_value, is_backfill, scanned,
+        cursor_key, progress,
     ):
-        """Process one ordered batch of dirty sessions and return updated progress."""
-        changed_any = False
-        incomplete = False
-        more_remaining = False
+        """Process one ordered batch of dirty sessions and update ``meta[cursor_key]`` per completed session."""
+        stopped_early = False
+        cursor_value = int(meta[cursor_key])
         for sid, marker in targets:
             if cancel and cancel.is_set():
-                incomplete = True
+                stopped_early = True
                 break
-            if scanned >= budget or (scanned > 0 and time.monotonic() > deadline):
-                more_remaining = True
+            if progress['scanned'] >= budget or (progress['scanned'] > 0 and time.monotonic() > deadline):
+                stopped_early = True
                 break
             if sid in seen_sids:
-                if not is_backfill:
-                    cursor_value = max(cursor_value, marker)
+                cursor_value = max(cursor_value, marker)
+                meta[cursor_key] = cursor_value
                 continue
             row = source.execute('SELECT ' + selection + ' FROM sessions WHERE id=?', (sid,)).fetchone()
             if row is None:
-                if not is_backfill:
-                    cursor_value = max(cursor_value, marker)
+                cursor_value = max(cursor_value, marker)
+                meta[cursor_key] = cursor_value
                 continue
-            sess_deadline = max(deadline, time.monotonic() + 2.0) if scanned == 0 else deadline
+            sess_deadline = max(deadline, time.monotonic() + 2.0) if progress['scanned'] == 0 else deadline
             ok, changed = self._refresh_one_recent_session(
                 cache, source, session_columns, msg_columns, dict(row), meta, lineage_nodes, sess_deadline, cancel
             )
             if not ok:
-                incomplete = True
+                stopped_early = True
                 break
             seen_sids.add(sid)
-            scanned += 1
+            progress['scanned'] += 1
             if changed:
-                changed_any = True
+                progress['changed'] = True
                 meta['index_revision'] = digest([meta.get('index_revision'), sid, time.time_ns()])
-            if not is_backfill:
-                cursor_value = max(cursor_value, marker)
-        return scanned, cursor_value, changed_any, incomplete, more_remaining
+            cursor_value = max(cursor_value, marker)
+            meta[cursor_key] = cursor_value
+        return stopped_early
 
     def _recent_index_ready(self, cache, meta, grant_signature) -> bool:
         legacy = cache.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
@@ -757,34 +755,32 @@ class DeliverablesIndex:
         """Bounded dirty-session delta pass using stored high-water cursors.
 
         Scans only sessions with new ``messages.id`` or new ``sessions.rowid``
-        without setting ``scan_signature`` / ``warm_pending``. Full ``refresh()``
-        stays reserved for grants, schema bumps, or interrupted full scans.
+        without setting ``scan_signature`` / ``warm_pending`` or overwriting
+        ``source_signature`` (update-only changes stay pending for full reconciliation).
+        When cursors are absent on an existing index, returns ``needs_full_seed=True``
+        so the warmer runs a bounded full ``refresh()`` to seed them accurately.
         """
         state_path = self.home / 'state.db'
         if not state_path.is_file() or state_path.is_symlink():
-            return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False}
+            return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
         if self.snapshot().get('warm_pending'):
-            return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False}
+            return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
         if not self.lock.acquire(blocking=False):
-            return {'status': 'busy', 'changed': False, 'scanned': 0, 'more': False}
+            return {'status': 'busy', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
         from hermes_cli.sqlite_safe_read import connect_tracked
         source = None
         try:
-            signature = source_signature(self.home, ignore_empty_wal=self.files_index)
             grant_signature = digest(self.workspaces)
             budget = max(1, min(int(max_sessions), 100))
             with self.connection() as cache:
                 meta = self._meta(cache)
                 previous = meta.copy()
                 if not self._recent_index_ready(cache, meta, grant_signature):
-                    return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False}
-                if (meta.get('source_signature') == signature
-                        and 'last_message_id' in meta and 'last_session_rowid' in meta
-                        and meta.get('refresh_status') in {'ready', 'partial'}):
-                    return {'status': 'idle', 'changed': False, 'scanned': 0, 'more': False}
-                scanned = 0
-                changed_any = False
-                incomplete_any = False
+                    return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
+                if 'last_message_id' not in meta or 'last_session_rowid' not in meta:
+                    return {'status': 'needs_seed', 'changed': False, 'scanned': 0, 'more': True, 'needs_full_seed': True}
+                progress = {'scanned': 0, 'changed': False}
+                stopped_early = False
                 more_remaining = False
                 try:
                     source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
@@ -792,57 +788,55 @@ class DeliverablesIndex:
                     deadline = time.monotonic() + 2.5
                     hard_deadline = deadline + 5.0
                     source.set_progress_handler(
-                        lambda: int(bool(cancel and cancel.is_set()) or time.monotonic() > (deadline if scanned > 0 else hard_deadline)),
+                        lambda: int(bool(cancel and cancel.is_set()) or time.monotonic() > (deadline if progress['scanned'] > 0 else hard_deadline)),
                         1000,
                     )
                     source.execute('BEGIN')
                     session_columns, selection = self._session_select_columns(source)
                     msg_columns = {r[1] for r in source.execute('PRAGMA table_info(messages)')}
-                    msg_targets, sess_targets, cur_max_msg, cur_max_sess, is_backfill, more_remaining = (
-                        self._select_recent_dirty(source, selection, meta, budget)
-                    )
+                    msg_targets, sess_targets, more_remaining = self._select_recent_dirty(source, meta, budget)
+                    if not msg_targets and not sess_targets:
+                        return {'status': 'idle', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
                     lineage_nodes = {}
                     seen_sids = set()
-                    scanned, new_last_msg, msg_changed, incomplete_any, msg_more = self._process_recent_targets(
+                    stopped_early = self._process_recent_targets(
                         cache, source, selection, session_columns, msg_columns, msg_targets,
                         meta, lineage_nodes, seen_sids,
                         budget=budget, deadline=deadline, cancel=cancel,
-                        cursor_value=int(meta.get('last_message_id') or 0),
-                        is_backfill=is_backfill, scanned=0,
+                        cursor_key='last_message_id', progress=progress,
                     )
-                    changed_any = changed_any or msg_changed
-                    more_remaining = more_remaining or msg_more
-                    new_last_sess = int(meta.get('last_session_rowid') or 0)
-                    if not incomplete_any and not more_remaining:
-                        scanned, new_last_sess, sess_changed, incomplete_any, sess_more = self._process_recent_targets(
+                    if not stopped_early and not more_remaining:
+                        stopped_early = self._process_recent_targets(
                             cache, source, selection, session_columns, msg_columns, sess_targets,
                             meta, lineage_nodes, seen_sids,
                             budget=budget, deadline=deadline, cancel=cancel,
-                            cursor_value=new_last_sess,
-                            is_backfill=is_backfill, scanned=scanned,
+                            cursor_key='last_session_rowid', progress=progress,
                         )
-                        changed_any = changed_any or sess_changed
-                        more_remaining = more_remaining or sess_more
-                    if not is_backfill:
-                        meta['last_message_id'] = new_last_msg
-                        meta['last_session_rowid'] = new_last_sess
-                    elif not incomplete_any:
-                        meta['last_message_id'] = cur_max_msg
-                        meta['last_session_rowid'] = cur_max_sess
-                    if not incomplete_any and not more_remaining:
-                        meta['source_signature'] = signature
-                        meta['refresh_status'] = 'partial' if meta.get('incomplete_segments') else 'ready'
-                        meta['updated_at'] = time.time()
-                    elif scanned > 0:
+                    if progress['scanned'] > 0:
                         meta['updated_at'] = time.time()
                 except sqlite3.Error:
-                    return {'status': 'error', 'changed': False, 'scanned': scanned, 'more': True}
+                    meta.pop('scan_coverage', None)
+                    # Keep meta coherent with any sessions already published in this transaction.
+                    if progress['changed'] or progress['scanned'] > 0 or meta != previous:
+                        if progress['scanned'] > 0:
+                            meta['updated_at'] = time.time()
+                        self._save(cache, meta, previous)
+                    else:
+                        cache.rollback()
+                    return {
+                        'status': 'error',
+                        'changed': progress['changed'],
+                        'scanned': progress['scanned'],
+                        'more': True,
+                        'needs_full_seed': False,
+                    }
                 self._save(cache, meta, previous)
                 return {
-                    'status': 'updated' if changed_any else 'idle',
-                    'changed': changed_any,
-                    'scanned': scanned,
-                    'more': bool(more_remaining or incomplete_any),
+                    'status': 'updated' if progress['changed'] else 'idle',
+                    'changed': progress['changed'],
+                    'scanned': progress['scanned'],
+                    'more': bool(more_remaining or stopped_early),
+                    'needs_full_seed': False,
                 }
         finally:
             if source:

@@ -292,3 +292,220 @@ def test_teammate_thumbnail_prewarm_writes_to_teammate_profile_cache(tmp_path, m
     res2 = plugin_api.warm_profile_media_and_totals(idx, profile_home=matisse, thumb_budget=20, thumb_width=480)
     assert res2['thumbs_warmed'] == 0
     assert res2['thumbs_skipped'] == 1
+
+
+def test_warmer_orders_default_files_index_before_legacy_and_teammates(tmp_path, monkeypatch):
+    from plugins.cloudseed_mobile.dashboard import plugin_api
+
+    launch = tmp_path / 'launch'
+    matisse = launch / 'profiles' / 'matisse'
+    launch.mkdir(parents=True)
+    matisse.mkdir(parents=True)
+    (launch / 'state.db').touch()
+    (matisse / 'state.db').touch()
+    monkeypatch.setenv('HERMES_HOME', str(launch))
+
+    class StubIdx:
+        def __init__(self, profile, files_index):
+            self.profile = profile
+            self.files_index = files_index
+            self.home = launch if profile == 'default' else matisse
+            self.lock = threading.Lock()
+
+    monkeypatch.setattr(plugin_api, 'deliverable_store', lambda profile, files_index=False: StubIdx(profile, files_index))
+    targets = plugin_api.warm_targets()
+    assert [(name, idx.files_index) for name, _home, idx in targets] == [
+        ('default', True),
+        ('default', False),
+        ('matisse', True),
+    ]
+
+    # DeliverablesWarmer enforces the same order even if given legacy before files_index.
+    warmer = DeliverablesWarmer(lambda: [StubIdx('matisse', True), StubIdx('default', False), StubIdx('default', True)])
+    assert [(name, idx.files_index) for name, _home, idx in warmer._collect_targets()] == [
+        ('default', True),
+        ('default', False),
+        ('matisse', True),
+    ]
+
+
+def test_cursorless_index_seeds_via_full_refresh_without_dropping_older_sessions(tmp_path, monkeypatch):
+    from hermes_state import SessionDB
+
+    home = tmp_path / 'home'
+    ws = tmp_path / 'ws'
+    (ws / 'outputs').mkdir(parents=True)
+    home.mkdir()
+    grants = [{'id': 'w1', 'root_path': str(ws), 'name': 'ws'}]
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('base', 'desktop')
+    index = ix.DeliverablesIndex(home, 'default', grants, files_index=True)
+    index.refresh(max_sessions=100)
+    assert not index.snapshot()['warm_pending']
+
+    # Simulate pre-deploy upgraded index: valid source_signature/generation, NO delta cursors.
+    with index.connection() as db:
+        db.execute("DELETE FROM meta WHERE key IN ('last_message_id', 'last_session_rowid')")
+    old_sig = index.snapshot()['source_signature']
+
+    # Insert 30 new sessions (> default budget=25), each with its own deliverable image.
+    names = []
+    with SessionDB(db_path=home / 'state.db') as db:
+        for i in range(30):
+            img = ws / 'outputs' / f'img-{i:02d}.png'
+            img.write_bytes(b'\x89PNG\r\n\x1a\n' + str(i).encode())
+            names.append(img.name)
+            sid = f'sess-{i:02d}'
+            db.create_session(sid, 'desktop')
+            db.append_message(sid, 'assistant', f'MEDIA:{img}')
+
+    res = index.refresh_recent(max_sessions=25)
+    assert res['needs_full_seed'] is True
+    assert res['scanned'] == 0
+    snap = index.snapshot()
+    assert 'last_message_id' not in snap and 'last_session_rowid' not in snap
+    assert snap['source_signature'] == old_sig
+
+    # Warmer drives bounded full refresh until every single one of the 30 sessions is indexed.
+    warmer = DeliverablesWarmer(lambda: [index], max_sessions=10, recent_max_sessions=25)
+    warmer.run_recent_once()
+    for _ in range(20):
+        if not index.snapshot()['warm_pending']:
+            break
+        warmer.run_once()
+    assert not index.snapshot()['warm_pending']
+    with index.connection(read_only=True) as db:
+        stored = {r[0] for r in db.execute("SELECT DISTINCT sid FROM entries WHERE sid LIKE 'sess-%'")}
+    assert stored == {f'sess-{i:02d}' for i in range(30)}
+    assert 'last_message_id' in index.snapshot() and 'last_session_rowid' in index.snapshot()
+
+
+def test_refresh_recent_time_budget_stop_does_not_jump_cursors(tmp_path, monkeypatch):
+    from hermes_state import SessionDB
+
+    home = tmp_path / 'home'
+    ws = tmp_path / 'ws'
+    (ws / 'outputs').mkdir(parents=True)
+    home.mkdir()
+    grants = [{'id': 'w1', 'root_path': str(ws), 'name': 'ws'}]
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('base', 'desktop')
+    index = ix.DeliverablesIndex(home, 'default', grants, files_index=True)
+    index.refresh(max_sessions=100)
+    base_sig = index.snapshot()['source_signature']
+
+    msg_ids = {}
+    with SessionDB(db_path=home / 'state.db') as db:
+        for i in range(3):
+            img = ws / 'outputs' / f'late-{i}.png'
+            img.write_bytes(b'\x89PNG\r\n\x1a\n' + str(i).encode())
+            sid = f'late-{i}'
+            db.create_session(sid, 'desktop')
+            msg_ids[sid] = db.append_message(sid, 'assistant', f'MEDIA:{img}')
+
+    # Trip time deadline right after the first session completes.
+    real_monotonic = ix.time.monotonic
+    real_one = index._refresh_one_recent_session
+    expired = {'hit': False}
+
+    def fake_monotonic():
+        base = real_monotonic()
+        return base + 10.0 if expired['hit'] else base
+
+    def one_then_expire(*args, **kwargs):
+        res = real_one(*args, **kwargs)
+        expired['hit'] = True
+        return res
+
+    with monkeypatch.context() as local:
+        local.setattr(ix.time, 'monotonic', fake_monotonic)
+        local.setattr(index, '_refresh_one_recent_session', one_then_expire)
+        res1 = index.refresh_recent(max_sessions=25)
+    assert res1['scanned'] == 1
+    assert res1['more'] is True
+    snap1 = index.snapshot()
+    assert snap1['last_message_id'] == msg_ids['late-0']
+    assert snap1['last_message_id'] < msg_ids['late-2']
+    assert snap1['source_signature'] == base_sig
+
+    # Next pass catches up the remaining sessions cleanly without losing late-1 or late-2.
+    res2 = index.refresh_recent(max_sessions=25)
+    assert res2['more'] is False
+    snap2 = index.snapshot()
+    assert snap2['last_message_id'] == msg_ids['late-2']
+    with index.connection(read_only=True) as db:
+        stored = {r[0] for r in db.execute("SELECT DISTINCT sid FROM entries WHERE sid LIKE 'late-%'")}
+    assert stored == {'late-0', 'late-1', 'late-2'}
+    # Update-only/signature invariant: refresh_recent does NOT stamp source_signature.
+    assert snap2['source_signature'] == base_sig
+    assert snap2['refresh_pending'] is True
+
+
+def test_refresh_recent_error_keeps_meta_coherent_with_committed_rows(tmp_path, monkeypatch):
+    from hermes_state import SessionDB
+
+    home = tmp_path / 'home'
+    ws = tmp_path / 'ws'
+    (ws / 'outputs').mkdir(parents=True)
+    home.mkdir()
+    grants = [{'id': 'w1', 'root_path': str(ws), 'name': 'ws'}]
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('base', 'desktop')
+    index = ix.DeliverablesIndex(home, 'default', grants, files_index=True)
+    index.refresh(max_sessions=100)
+    rev_before = index.snapshot()['index_revision']
+
+    msg_ids = {}
+    with SessionDB(db_path=home / 'state.db') as db:
+        for sid in ('ok-1', 'boom-2'):
+            img = ws / 'outputs' / f'{sid}.png'
+            img.write_bytes(b'\x89PNG\r\n\x1a\n' + sid.encode())
+            db.create_session(sid, 'desktop')
+            msg_ids[sid] = db.append_message(sid, 'assistant', f'MEDIA:{img}')
+
+    real_one = index._refresh_one_recent_session
+
+    def flaky_one(cache, source, session_columns, msg_columns, session, meta, lineage_nodes, deadline, cancel):
+        if session['id'] == 'boom-2':
+            meta['scan_coverage'] = {'files_partial': True}
+            raise sqlite3.OperationalError('disk error mid-pass')
+        return real_one(cache, source, session_columns, msg_columns, session, meta, lineage_nodes, deadline, cancel)
+
+    with monkeypatch.context() as local:
+        local.setattr(index, '_refresh_one_recent_session', flaky_one)
+        res = index.refresh_recent(max_sessions=25)
+    assert res['status'] == 'error'
+    assert res['changed'] is True
+    assert res['scanned'] == 1
+    snap = index.snapshot()
+    assert snap['index_revision'] != rev_before
+    assert snap['last_message_id'] == msg_ids['ok-1']
+    assert 'scan_coverage' not in snap
+    with index.connection(read_only=True) as db:
+        sids = {r[0] for r in db.execute('SELECT DISTINCT sid FROM entries')}
+    assert sids == {'ok-1'}
+
+
+def test_refresh_recent_does_not_stamp_source_signature_on_update_only_change(tmp_path):
+    from hermes_state import SessionDB
+
+    home = tmp_path / 'home'
+    ws = tmp_path / 'ws'
+    (ws / 'outputs').mkdir(parents=True)
+    home.mkdir()
+    grants = [{'id': 'w1', 'root_path': str(ws), 'name': 'ws'}]
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('s1', 'desktop')
+    index = ix.DeliverablesIndex(home, 'default', grants, files_index=True)
+    index.refresh(max_sessions=100)
+    sig_before = index.snapshot()['source_signature']
+
+    with sqlite3.connect(home / 'state.db', isolation_level=None) as db:
+        db.execute("UPDATE sessions SET title='renamed' WHERE id='s1'")
+    assert index.snapshot()['refresh_pending'] is True
+
+    res = index.refresh_recent(max_sessions=25)
+    assert res['status'] == 'idle'
+    assert res['scanned'] == 0
+    assert index.snapshot()['source_signature'] == sig_before
+    assert index.snapshot()['refresh_pending'] is True
