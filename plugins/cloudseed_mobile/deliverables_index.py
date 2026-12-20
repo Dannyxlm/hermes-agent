@@ -685,7 +685,7 @@ class DeliverablesIndex:
         return True, bool(node_changed or published or cov_changed)
 
     def _select_recent_dirty(self, source, meta, budget):
-        """Return (msg_targets, sess_targets, more) strictly above stored cursors."""
+        """Return (msg_targets, sess_targets, msg_more, sess_more) strictly above stored cursors."""
         last_msg_id = int(meta['last_message_id'])
         last_sess_rowid = int(meta['last_session_rowid'])
         msg_rows = list(source.execute(
@@ -696,10 +696,11 @@ class DeliverablesIndex:
             'SELECT id, rowid FROM sessions WHERE rowid > ? ORDER BY rowid ASC LIMIT ?',
             (last_sess_rowid, budget + 1),
         ))
-        more = len(msg_rows) > budget or len(sess_rows) > budget
+        msg_more = len(msg_rows) > budget
+        sess_more = len(sess_rows) > budget
         msg_targets = [(r[0], int(r[1])) for r in msg_rows[:budget]]
         sess_targets = [(r[0], int(r[1])) for r in sess_rows[:budget]]
-        return msg_targets, sess_targets, more
+        return msg_targets, sess_targets, msg_more, sess_more
 
     def _process_recent_targets(
         self, cache, source, selection, session_columns, msg_columns, targets,
@@ -781,7 +782,8 @@ class DeliverablesIndex:
                     return {'status': 'needs_seed', 'changed': False, 'scanned': 0, 'more': True, 'needs_full_seed': True}
                 progress = {'scanned': 0, 'changed': False}
                 stopped_early = False
-                more_remaining = False
+                msg_more = False
+                sess_more = False
                 try:
                     source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
                     source.row_factory = sqlite3.Row
@@ -794,7 +796,7 @@ class DeliverablesIndex:
                     source.execute('BEGIN')
                     session_columns, selection = self._session_select_columns(source)
                     msg_columns = {r[1] for r in source.execute('PRAGMA table_info(messages)')}
-                    msg_targets, sess_targets, more_remaining = self._select_recent_dirty(source, meta, budget)
+                    msg_targets, sess_targets, msg_more, sess_more = self._select_recent_dirty(source, meta, budget)
                     if not msg_targets and not sess_targets:
                         return {'status': 'idle', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
                     lineage_nodes = {}
@@ -805,7 +807,7 @@ class DeliverablesIndex:
                         budget=budget, deadline=deadline, cancel=cancel,
                         cursor_key='last_message_id', progress=progress,
                     )
-                    if not stopped_early and not more_remaining:
+                    if not stopped_early and not msg_more:
                         stopped_early = self._process_recent_targets(
                             cache, source, selection, session_columns, msg_columns, sess_targets,
                             meta, lineage_nodes, seen_sids,
@@ -831,12 +833,14 @@ class DeliverablesIndex:
                         'needs_full_seed': False,
                     }
                 self._save(cache, meta, previous)
+                # An oversized first target that cannot finish in one slice hands off to checkpointed refresh().
+                needs_handoff = bool(stopped_early and progress['scanned'] == 0 and not (cancel and cancel.is_set()))
                 return {
-                    'status': 'updated' if progress['changed'] else 'idle',
+                    'status': 'needs_seed' if needs_handoff else ('updated' if progress['changed'] else 'idle'),
                     'changed': progress['changed'],
                     'scanned': progress['scanned'],
-                    'more': bool(more_remaining or stopped_early),
-                    'needs_full_seed': False,
+                    'more': False if needs_handoff else bool(msg_more or sess_more or stopped_early),
+                    'needs_full_seed': needs_handoff,
                 }
         finally:
             if source:

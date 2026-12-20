@@ -144,7 +144,12 @@ class DeliverablesWarmer:
                             index.refresh(max_sessions=self._max_sessions, cancel=self._stop)
                         if index.snapshot().get("warm_pending"):
                             any_more = True
-                    elif isinstance(res, dict) and res.get("more"):
+                    elif (
+                        isinstance(res, dict)
+                        and res.get("more")
+                        and res.get("status") != "error"
+                        and (res.get("scanned", 0) > 0 or index.snapshot().get("warm_pending"))
+                    ):
                         any_more = True
                 except Exception as exc:  # health: allow BLE001 -- one failed profile must not block remaining profiles
                     LOG.debug("deliverables recent pass failed for %s: %s", getattr(index, "profile", "?"), type(exc).__name__)

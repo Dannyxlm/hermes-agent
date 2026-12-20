@@ -509,3 +509,117 @@ def test_refresh_recent_does_not_stamp_source_signature_on_update_only_change(tm
     assert res['scanned'] == 0
     assert index.snapshot()['source_signature'] == sig_before
     assert index.snapshot()['refresh_pending'] is True
+
+
+def test_refresh_recent_drains_more_than_budget_new_sessions(tmp_path):
+    from hermes_state import SessionDB
+
+    home = tmp_path / 'home'
+    ws = tmp_path / 'ws'
+    (ws / 'outputs').mkdir(parents=True)
+    home.mkdir()
+    grants = [{'id': 'w1', 'root_path': str(ws), 'name': 'ws'}]
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('base', 'desktop')
+    index = ix.DeliverablesIndex(home, 'default', grants, files_index=True)
+    index.refresh(max_sessions=100)
+    base_rowid = index.snapshot()['last_session_rowid']
+
+    # Insert 30 new empty sessions (> budget=25): sess_more MUST NOT block the session phase.
+    with SessionDB(db_path=home / 'state.db') as db:
+        for i in range(30):
+            db.create_session(f'empty-{i:02d}', 'cron')
+
+    res1 = index.refresh_recent(max_sessions=25)
+    assert res1['scanned'] == 25
+    assert res1['more'] is True
+    mid_rowid = index.snapshot()['last_session_rowid']
+    assert mid_rowid >= base_rowid + 25
+
+    res2 = index.refresh_recent(max_sessions=25)
+    assert res2['scanned'] == 5
+    assert res2['more'] is False
+    final_rowid = index.snapshot()['last_session_rowid']
+    assert final_rowid >= base_rowid + 30
+
+
+def test_warmer_does_not_fast_retry_on_no_progress_or_error(tmp_path, monkeypatch):
+    from hermes_state import SessionDB
+
+    class FakeIdx:
+        def __init__(self, result):
+            self.profile = 'default'
+            self.home = tmp_path
+            self.lock = threading.Lock()
+            self.files_index = True
+            self._result = result
+            self.refresh_calls = 0
+
+        def snapshot(self):
+            return {'warm_pending': False, 'refresh_status': 'ready'}
+
+        def refresh_recent(self, max_sessions, cancel):
+            return dict(self._result)
+
+        def refresh(self, max_sessions, cancel):
+            self.refresh_calls += 1
+
+    # 1. more=True with scanned=0 -> no fast retry; _run() uses idle_interval.
+    no_prog = FakeIdx({'status': 'idle', 'more': True, 'scanned': 0, 'needs_full_seed': False})
+    waits = []
+    def record_wait(seconds):
+        waits.append(seconds)
+        return len(waits) >= 2
+    warmer = DeliverablesWarmer(lambda: [no_prog], initial_delay=0, interval=10, idle_interval=120, wait=record_wait)
+    assert warmer.run_recent_once() is False
+    warmer._run()
+    assert waits == [0, 120]
+
+    # 2. status='error' with more=True, scanned=1 -> no fast retry; _run() uses idle_interval.
+    err_idx = FakeIdx({'status': 'error', 'more': True, 'scanned': 1, 'needs_full_seed': False})
+    waits.clear()
+    warmer_err = DeliverablesWarmer(lambda: [err_idx], initial_delay=0, interval=10, idle_interval=120, wait=record_wait)
+    assert warmer_err.run_recent_once() is False
+    warmer_err._run()
+    assert waits == [0, 120]
+
+    # 3. Oversized first dirty session hands off to checkpointed refresh() instead of retrying whole forever.
+    home = tmp_path / 'real'
+    ws = tmp_path / 'ws'
+    (ws / 'outputs').mkdir(parents=True)
+    home.mkdir()
+    grants = [{'id': 'w1', 'root_path': str(ws), 'name': 'ws'}]
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('base', 'desktop')
+    index = ix.DeliverablesIndex(home, 'default', grants, files_index=True)
+    index.refresh(max_sessions=100)
+
+    img = ws / 'outputs' / 'big.png'
+    img.write_bytes(b'\x89PNG\r\n\x1a\nbig')
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('oversized', 'desktop')
+        db.append_message('oversized', 'assistant', f'MEDIA:{img}')
+
+    with monkeypatch.context() as local:
+        local.setattr(index, '_refresh_one_recent_session', lambda *a, **kw: (False, False))
+        handoff = index.refresh_recent(max_sessions=25)
+        assert handoff['scanned'] == 0
+        assert handoff['more'] is False
+        assert handoff['needs_full_seed'] is True
+
+        refresh_calls = []
+        real_refresh = index.refresh
+        def spy_refresh(**kw):
+            refresh_calls.append(kw)
+            return real_refresh(**kw)
+        local.setattr(index, 'refresh', spy_refresh)
+        w = DeliverablesWarmer(lambda: [index], max_sessions=10, recent_max_sessions=25)
+        w.run_recent_once()
+    assert len(refresh_calls) == 1
+    for _ in range(10):
+        if not index.snapshot()['warm_pending']:
+            break
+        index.refresh(max_sessions=10)
+    assert not index.snapshot()['warm_pending']
+    with index.connection(read_only=True) as db:
+        assert {r[0] for r in db.execute("SELECT DISTINCT sid FROM entries WHERE sid='oversized'")} == {'oversized'}
