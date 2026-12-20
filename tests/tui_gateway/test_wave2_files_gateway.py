@@ -31,6 +31,17 @@ def test_query_and_all_profiles_cache_survive_wal_churn_and_invalidate_on_revisi
     methods_files._ALL_PROFILES_CACHE.clear()
     methods_files._INDEX_META_CACHE.clear()
 
+    # A single time-bounded refresh in the shared fixture can leave default incomplete on a busy host.
+    for pname in ('default', 'ops', 'matisse', 'iris'):
+        phome = mobile_home if pname == 'default' else mobile_home / 'profiles' / pname
+        with server._session_profile_runtime_scope({'profile_home': str(phome)}, hydrate_secrets=False):
+            idx = deliverable_store(pname, files_index=True)
+            for _ in range(8):
+                if not idx.snapshot()['refresh_pending']:
+                    break
+                idx.refresh(max_sessions=50)
+            assert not idx.snapshot()['refresh_pending'], pname
+
     # 1. Warm all_profiles cache
     res1 = rpc('files.index', profile='default', all_profiles=True, limit=10)
     assert 'result' in res1, res1
@@ -202,3 +213,83 @@ def test_mobile_snapshot_performs_zero_session_or_cursor_mutations(mobile_home, 
         'history_len': len(session.get('history') or ()),
     } == before_meta
     assert ops_db.read_bytes() == db_bytes_before
+
+
+def test_refresh_recent_empty_cron_preserves_cache_while_new_image_and_archive_update(multi_profile_indexed, monkeypatch):
+    mobile_home, root = multi_profile_indexed
+    links_index._QUERY_CACHE.clear()
+    links_index._TOTALS_CACHE.clear()
+    methods_files._ALL_PROFILES_CACHE.clear()
+    methods_files._INDEX_META_CACHE.clear()
+
+    # Establish baseline all_profiles cache and high-water marks via refresh_recent
+    ava_idx = deliverable_store('default', files_index=True)
+    ava_idx.refresh_recent(max_sessions=25)
+    before = rpc('files.index', profile='default', all_profiles=True, category='media', limit=10)['result']
+    assert before['totals']['media'] == 2
+    assert not ava_idx.snapshot()['warm_pending']
+
+    # 1. New cron session with 0 deliverables + refresh_recent MUST NOT bust cache or change snapshot_id
+    with SessionDB(db_path=mobile_home / 'state.db') as db:
+        db.create_session('cron-empty-1', 'cron')
+        db.append_message('cron-empty-1', 'assistant', 'Routine cron check: all green.')
+    rev_before = ava_idx.snapshot()['index_revision']
+    delta_empty = ava_idx.refresh_recent(max_sessions=25)
+    assert delta_empty['changed'] is False
+    assert ava_idx.snapshot()['index_revision'] == rev_before
+    assert not ava_idx.snapshot()['warm_pending']
+
+    query_calls = 0
+    real_query = methods_files.query_index
+
+    def counting_query(*args, **kwargs):
+        nonlocal query_calls
+        query_calls += 1
+        return real_query(*args, **kwargs)
+
+    with monkeypatch.context() as local:
+        local.setattr(methods_files, 'query_index', counting_query)
+        after_empty = rpc('files.index', profile='default', all_profiles=True, category='media', limit=10)['result']
+    assert query_calls == 0
+    assert after_empty['snapshot_id'] == before['snapshot_id']
+    assert after_empty['index_revision'] == before['index_revision']
+
+    # 2. New session WITH an image IS indexed by refresh_recent without setting warm_pending=True
+    new_img = root / 'outputs' / 'cron-shot.png'
+    new_img.write_bytes(b'\x89PNG\r\n\x1a\ncron')
+    with SessionDB(db_path=mobile_home / 'state.db') as db:
+        db.create_session('cron-media-1', 'cron')
+        db.append_message('cron-media-1', 'assistant', f'MEDIA:{new_img}')
+    delta_img = ava_idx.refresh_recent(max_sessions=25)
+    assert delta_img['changed'] is True
+    assert not ava_idx.snapshot()['warm_pending']
+    after_img = rpc('files.index', profile='default', all_profiles=True, category='media', limit=10)['result']
+    assert after_img['totals']['media'] == 3
+    assert any(item['display_name'] == 'cron-shot.png' for item in after_img['items'])
+    assert after_img['snapshot_id'] != before['snapshot_id']
+
+    # 3. Archiving an indexed session with entries invalidates immediately
+    with sqlite3.connect(mobile_home / 'state.db', isolation_level=None) as conn:
+        conn.execute("UPDATE sessions SET archived=1 WHERE id='cron-media-1'")
+    after_archive = rpc('files.index', profile='default', all_profiles=True, category='media', limit=10)['result']
+    assert after_archive['totals']['media'] == 2
+    assert all(item['display_name'] != 'cron-shot.png' for item in after_archive['items'])
+
+
+def test_missing_sibling_index_enters_cold_path_instead_of_disappearing(multi_profile_indexed):
+    mobile_home, _root = multi_profile_indexed
+    links_index._QUERY_CACHE.clear()
+    links_index._TOTALS_CACHE.clear()
+    methods_files._ALL_PROFILES_CACHE.clear()
+    methods_files._INDEX_META_CACHE.clear()
+
+    iris_idx = mobile_home / 'profiles' / 'iris' / 'plugin_data' / 'cloudseed_mobile' / 'files-index.sqlite3'
+    assert iris_idx.is_file()
+    iris_idx.unlink()
+
+    res = rpc('files.index', profile='default', all_profiles=True, category='media', limit=10)
+    assert 'result' in res, res
+    page = res['result']
+    assert page['coverage']['complete'] is False
+    assert page['coverage']['refresh_pending'] is True
+    assert page['totals']['media'] is None

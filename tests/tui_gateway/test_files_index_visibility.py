@@ -145,7 +145,7 @@ def test_merged_cache_is_not_poisoned_by_a_commit_during_read(multi_profile_inde
     home, _ = multi_profile_indexed
     path = home / 'profiles' / 'matisse' / 'state.db'
     original = methods_files.query_index
-    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as writer:
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None, check_same_thread=False)) as writer:
         def withdraw_during_query(index, *args, **kwargs):
             if index.profile == 'matisse':
                 writer.execute("UPDATE sessions SET archived=1 WHERE id='mat-1'")
@@ -153,7 +153,9 @@ def test_merged_cache_is_not_poisoned_by_a_commit_during_read(multi_profile_inde
 
         with monkeypatch.context() as local:
             local.setattr(methods_files, 'query_index', withdraw_during_query)
-            assert single.result(all_profiles=True)['totals']['media'] == 1
+            first = single.result(all_profiles=True)
+            assert first['totals']['media'] == 1
+            assert first['coverage']['complete']
         writer.execute("UPDATE sessions SET archived=0 WHERE id='mat-1'")
         assert single.result(all_profiles=True)['totals']['media'] == 2
 

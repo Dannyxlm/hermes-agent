@@ -14,7 +14,7 @@ import logging
 import os
 import threading
 import time
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 LOG = logging.getLogger(__name__)
 
@@ -26,15 +26,24 @@ BACKOFF = "backoff"
 class DeliverablesWarmer:
     """Single daemon thread; ``stop()`` cancels the in-flight refresh and joins."""
 
-    def __init__(self, indexes: Callable[[], Iterable], *, initial_delay: float = 30.0,
-                 interval: float = 10.0, idle_interval: float = 300.0, max_backoff: float = 300.0,
-                 max_sessions: int = 100, wait: Optional[Callable[[float], bool]] = None):
+    def __init__(self, indexes: Callable[[], Iterable], *, initial_delay: float = 5.0,
+                 interval: float = 10.0, idle_interval: float = 120.0, max_backoff: float = 300.0,
+                 max_sessions: int = 100, recent_max_sessions: int = 25,
+                 thumb_budget: int = 20, thumb_width: int = 480,
+                 wait: Optional[Callable[[float], bool]] = None,
+                 targets: Optional[Callable[[], Iterable]] = None,
+                 post_warm: Optional[Callable[..., object]] = None):
         self._indexes = indexes
+        self._targets = targets
+        self._post_warm = post_warm
         self._initial_delay = initial_delay
         self._interval = interval
         self._idle_interval = idle_interval
         self._max_backoff = max_backoff
         self._max_sessions = max_sessions
+        self._recent_max_sessions = recent_max_sessions
+        self._thumb_budget = thumb_budget
+        self._thumb_width = thumb_width
         self._stop = threading.Event()
         # ``wait(seconds) -> stop requested``; injectable so the schedule is testable.
         self._wait = wait or self._stop.wait
@@ -56,16 +65,43 @@ class DeliverablesWarmer:
         if thread is not None:
             thread.join(timeout)
 
+    def _collect_targets(self) -> list[tuple[Optional[str], Any, Any]]:
+        if self._targets is not None:
+            raw = [(name, home, index) for name, home, index in self._targets() if index is not None]
+        else:
+            raw = [(getattr(index, "profile", None), getattr(index, "home", None), index)
+                   for index in self._indexes() if index is not None]
+        # Ava-first: ``default`` always precedes secondary profiles (stable sort).
+        raw.sort(key=lambda item: 0 if item[0] == "default" else 1)
+        return raw
+
+    def _run_post_warm(self, home, index) -> None:
+        if self._post_warm is None or not getattr(index, "files_index", False) or self._stop.is_set():
+            return
+        if index.lock.locked():
+            return
+        try:
+            self._post_warm(
+                index,
+                profile_home=home,
+                thumb_budget=self._thumb_budget,
+                thumb_width=self._thumb_width,
+                cancel=self._stop,
+            )
+        except Exception as exc:  # health: allow BLE001 -- thumbnail/totals warming never blocks indexing
+            LOG.debug("deliverables post-warm failed for %s: %s", getattr(index, "profile", "?"), type(exc).__name__)
+
     def run_once(self) -> str:
         """Advance every index that still needs warming by one bounded refresh.
 
+        Ava (``default``) is always warmed before secondary profiles. Returns
         ``WORKING`` while any index is still pending, ``BACKOFF`` when one is busy
         (a Files-open refresh holds its lock) or failed, otherwise ``IDLE``.
         """
         state = IDLE
-        indexes = list(self._indexes())
-        self._homes = {index.home for index in indexes if hasattr(index, "home")}
-        for index in indexes:
+        targets = self._collect_targets()
+        self._homes = {index.home for _name, _home, index in targets if hasattr(index, "home")}
+        for name, home, index in targets:
             if self._stop.is_set():
                 break
             if not index.snapshot().get("warm_pending"):
@@ -77,9 +113,38 @@ class DeliverablesWarmer:
             after = index.snapshot()
             if after.get("refresh_status") == "source_unavailable":
                 state = BACKOFF
-            elif after.get("warm_pending") and state == IDLE:
-                state = WORKING
+            elif after.get("warm_pending"):
+                if state == IDLE:
+                    state = WORKING
+                if name == "default":
+                    # Let Ava converge first before spending startup ticks on teammates.
+                    break
+            else:
+                self._run_post_warm(home, index)
         return state
+
+    def run_recent_once(self) -> bool:
+        """Run bounded dirty-session catch-up (Ava first) plus totals/thumbnail warming."""
+        any_more = False
+        targets = self._collect_targets()
+        self._homes = {index.home for _name, _home, index in targets if hasattr(index, "home")}
+        for _name, home, index in targets:
+            if self._stop.is_set():
+                break
+            if not getattr(index, "files_index", False):
+                continue
+            if index.lock.locked():
+                continue
+            refresh_recent = getattr(index, "refresh_recent", None)
+            if callable(refresh_recent):
+                try:
+                    res = refresh_recent(max_sessions=self._recent_max_sessions, cancel=self._stop)
+                    if isinstance(res, dict) and res.get("more"):
+                        any_more = True
+                except Exception as exc:  # health: allow BLE001 -- one failed profile must not block remaining profiles
+                    LOG.debug("deliverables recent pass failed for %s: %s", getattr(index, "profile", "?"), type(exc).__name__)
+            self._run_post_warm(home, index)
+        return any_more
 
     def _wait_for_grants(self) -> bool:
         """Watch grant sources only. A slow timeout covers missed events and new profiles."""
@@ -122,5 +187,10 @@ class DeliverablesWarmer:
             else:
                 backoff = self._interval
                 delay = self._interval
+            if state == IDLE:
+                try:
+                    self.run_recent_once()
+                except Exception as exc:  # health: allow BLE001 -- background delta pass retries on next idle tick
+                    LOG.debug("deliverables recent warmer pass failed: %s", type(exc).__name__)
             if (self._wait_for_grants() if state == IDLE else self._wait(delay)):
                 return

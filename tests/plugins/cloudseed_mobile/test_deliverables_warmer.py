@@ -210,3 +210,85 @@ def test_warmer_start_respects_no_background_services_env(tmp_path, monkeypatch)
         assert len(after) == len(before)
     finally:
         warmer.stop(timeout=1.0)
+
+
+def test_warmer_defaults_and_ava_first_order():
+    order = []
+
+    class FakeIdx:
+        def __init__(self, profile, pending_steps):
+            self.profile = profile
+            self.home = f'/tmp/{profile}'
+            self.lock = threading.Lock()
+            self.files_index = True
+            self._pending = pending_steps
+
+        def snapshot(self):
+            return {'warm_pending': self._pending > 0, 'refresh_status': 'ready' if self._pending == 0 else 'partial'}
+
+        def refresh(self, max_sessions, cancel):
+            order.append(self.profile)
+            self._pending = max(0, self._pending - 1)
+
+    default_idx = FakeIdx('default', 2)
+    matisse_idx = FakeIdx('matisse', 1)
+    iris_idx = FakeIdx('iris', 1)
+    warmer = DeliverablesWarmer(lambda: [matisse_idx, iris_idx, default_idx])
+    assert warmer._initial_delay == 5.0
+    assert warmer._idle_interval == 120.0
+
+    # Tick 1: default still pending -> stops after default (Ava-first).
+    assert warmer.run_once() == WORKING
+    assert order == ['default']
+    # Tick 2: default finishes, then teammates warm.
+    assert warmer.run_once() == IDLE
+    assert order == ['default', 'default', 'matisse', 'iris']
+
+
+def test_teammate_thumbnail_prewarm_writes_to_teammate_profile_cache(tmp_path, monkeypatch):
+    from PIL import Image
+    from hermes_constants import get_hermes_home
+    from hermes_state import SessionDB
+    from plugins.cloudseed_mobile import links_index
+    from plugins.cloudseed_mobile.dashboard import plugin_api
+    from tui_gateway.launch_profile_policy import profile_config_scope
+
+    launch = tmp_path / 'launch'
+    matisse = launch / 'profiles' / 'matisse'
+    ws = tmp_path / 'ws'
+    (ws / 'outputs').mkdir(parents=True)
+    img_path = ws / 'outputs' / 'hero.png'
+    Image.new('RGB', (960, 640), (30, 120, 200)).save(img_path, format='PNG')
+
+    launch.mkdir(parents=True)
+    matisse.mkdir(parents=True)
+    (launch / 'config.yaml').write_text(f'cloudseed_mobile:\n  workspace_root: {tmp_path}\n')
+    (matisse / 'config.yaml').write_text(f'cloudseed_mobile:\n  workspace_root: {tmp_path}\n')
+    with SessionDB(db_path=matisse / 'state.db') as db:
+        db.create_session('mat-1', 'desktop')
+        db.append_message('mat-1', 'assistant', f'MEDIA:{img_path}')
+
+    monkeypatch.setenv('HERMES_HOME', str(launch))
+    with profile_config_scope(matisse):
+        idx = plugin_api.deliverable_store('matisse', files_index=True)
+        for _ in range(10):
+            idx.refresh(max_sessions=50)
+            if not idx.snapshot()['refresh_pending']:
+                break
+
+    links_index._TOTALS_CACHE.clear()
+    res1 = plugin_api.warm_profile_media_and_totals(idx, profile_home=matisse, thumb_budget=20, thumb_width=480)
+    assert res1['totals'] is True
+    assert res1['thumbs_warmed'] == 1
+    assert res1['thumbs_skipped'] == 0
+    assert get_hermes_home().resolve() == launch.resolve()
+
+    teammate_thumbs = list((matisse / 'cache' / 'mobile_thumbs').rglob('*.webp'))
+    launch_thumbs = list((launch / 'cache' / 'mobile_thumbs').rglob('*.webp')) if (launch / 'cache' / 'mobile_thumbs').exists() else []
+    assert len(teammate_thumbs) == 1
+    assert launch_thumbs == []
+
+    # Second pass skips already-cached file without re-encoding.
+    res2 = plugin_api.warm_profile_media_and_totals(idx, profile_home=matisse, thumb_budget=20, thumb_width=480)
+    assert res2['thumbs_warmed'] == 0
+    assert res2['thumbs_skipped'] == 1

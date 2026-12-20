@@ -26,6 +26,8 @@ QUERY_PROGRESS_STEPS = 250_000
 _QUERY_CACHE_MAX = 192
 _QUERY_CACHE_LOCK = threading.Lock()
 _QUERY_CACHE: OrderedDict = OrderedDict()
+_TOTALS_CACHE_MAX = 64
+_TOTALS_CACHE: OrderedDict = OrderedDict()
 _WORKSPACE_COUNTS_CACHE_MAX = 64
 _WORKSPACE_COUNTS_CACHE: OrderedDict = OrderedDict()
 _CACHE_BYTES = 16 * 1024 * 1024
@@ -325,6 +327,30 @@ def workspace_children(index, params):
     return children, digest(children), partial
 
 
+def _totals_cache_key(index, meta, withdrawn_digest):
+    known = bool(meta.get('generation') and meta.get('source_signature') and meta.get('scan_version') == index.scan_version)
+    return (
+        str(Path(index.home).resolve()),
+        digest(index.workspaces),
+        index.scan_version,
+        meta.get('generation'),
+        meta.get('index_revision'),
+        known,
+        withdrawn_digest,
+    )
+
+
+def _can_use_category_fast_path(params, links):
+    return (
+        not links
+        and params.get('category', 'all') not in ('all', None)
+        and not params.get('q')
+        and params.get('author', 'all') == 'all'
+        and params.get('workspace_id') is None
+        and params.get('session_id') is None
+    )
+
+
 def _materialize(db, clauses, args):
     db.execute('''CREATE TEMP TABLE evidence AS
         SELECT e.sid,e.workspace_id,e.id,e.rowid AS entry_rowid,o.rowid AS occurrence_rowid,
@@ -336,6 +362,89 @@ def _materialize(db, clauses, args):
         SELECT *,row_number() OVER (PARTITION BY id ORDER BY sort_null,sort_time,oid) AS rank
         FROM evidence) SELECT * FROM ranked WHERE rank=1''')
     db.execute('CREATE INDEX matched_page ON matched(category,sort_null,sort_time,id)')
+
+
+def _materialize_category(db, clauses, args, category):
+    """Drive category pages from index_occurrences_cat_sort instead of scanning entries."""
+    db.execute('''CREATE TEMP TABLE evidence AS
+        SELECT e.sid,e.workspace_id,e.id,e.rowid AS entry_rowid,o.rowid AS occurrence_rowid,
+               o.sort_null,o.sort_time,o.category,o.oid,o.message_id,o.truncated
+        FROM index_occurrences o
+        CROSS JOIN entries e ON e.sid=o.sid AND e.id=o.id
+        CROSS JOIN source.sessions s ON s.id=e.sid
+        WHERE o.category=? AND ''' + ' AND '.join(clauses), [category, *args])
+    db.execute('CREATE INDEX evidence_id ON evidence(id)')
+    db.execute('''CREATE TEMP TABLE matched AS WITH ranked AS (
+        SELECT *,row_number() OVER (PARTITION BY id ORDER BY sort_null,sort_time,oid) AS rank
+        FROM evidence) SELECT * FROM ranked WHERE rank=1''')
+    db.execute('CREATE INDEX matched_page ON matched(category,sort_null,sort_time,id)')
+
+
+def warm_totals(index) -> bool:
+    """Pre-warm full admitted totals for ``index`` on a read-only connection."""
+    params = dict(session_id=None, workspace_id=None, q='', author='all')
+    try:
+        with index.connection(read_only=True, allow_temp=True) as db:
+            db.execute('BEGIN')
+            meta = index.snapshot(db)
+            known = bool(meta.get('generation') and meta.get('source_signature') and meta.get('scan_version') == index.scan_version)
+            if not (known and meta.get('index_revision')):
+                return False
+            deadline = time.monotonic() + 2.5
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
+            clauses, values, visible_ids = _admission(db, index, params)
+            t_key = _totals_cache_key(index, meta, visible_ids)
+            if _cache_get(_TOTALS_CACHE, t_key) is not None:
+                return True
+            _materialize(db, clauses, [meta['generation'], *values])
+            totals, complete = _totals(db, index, params, meta)
+            _cache_put(_TOTALS_CACHE, t_key, {'totals': totals, 'complete': complete}, _TOTALS_CACHE_MAX)
+            return True
+    except FileNotFoundError:
+        return False
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if 'no such table' in msg or 'file is not a database' in msg or 'not a database' in msg or 'interrupt' in msg:
+            return False
+        raise
+
+
+def recent_previewable_media(index, limit: int = 20) -> list[dict]:
+    """Return newest previewable raster media targets for thumbnail pre-warming."""
+    if limit <= 0:
+        return []
+    from plugins.cloudseed_mobile.image_probe import is_raster_image_path
+    params = dict(session_id=None, workspace_id=None, q='', author='all')
+    try:
+        with index.connection(read_only=True, allow_temp=True) as db:
+            db.execute('BEGIN')
+            meta = index.snapshot(db)
+            if not (meta.get('generation') and meta.get('scan_version') == index.scan_version):
+                return []
+            deadline = time.monotonic() + 2.5
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
+            clauses, values, _visible_ids = _admission(db, index, params)
+            _materialize_category(db, clauses, [meta['generation'], *values], 'media')
+            rows = db.execute('''SELECT (SELECT data FROM entries WHERE rowid=matched.entry_rowid)
+                FROM matched WHERE category='media' ORDER BY sort_null,sort_time,id DESC LIMIT ?''', (limit * 3,))
+            targets = []
+            for (raw,) in rows:
+                row = json.loads(raw)
+                if row.get('kind') != 'file' or not row.get('workspace_id') or not row.get('relative_path'):
+                    continue
+                if not is_raster_image_path(row.get('display_name') or row.get('relative_path'), row.get('display_type')):
+                    continue
+                targets.append({'workspace_id': row['workspace_id'], 'relative_path': row['relative_path']})
+                if len(targets) >= limit:
+                    break
+            return targets
+    except FileNotFoundError:
+        return []
+    except sqlite3.DatabaseError as exc:
+        msg = str(exc).lower()
+        if 'no such table' in msg or 'file is not a database' in msg or 'not a database' in msg or 'interrupt' in msg:
+            return []
+        raise
 
 
 def mention_target(index, row):
@@ -590,7 +699,7 @@ def query_index(index, principal, params, *, links=False):
         with index.connection(read_only=True, allow_temp=True) as db:
             db.execute('BEGIN')
             meta = index.snapshot(db)
-            deadline = time.monotonic() + 0.75
+            deadline = time.monotonic() + 2.5
             db.set_progress_handler(lambda: int(time.monotonic() > deadline), QUERY_PROGRESS_STEPS)
             clauses, values, visible_ids = _admission(db, index, params)
             revision, snapshot = _snapshot(index, principal, meta, visible_ids)
@@ -617,8 +726,35 @@ def query_index(index, principal, params, *, links=False):
             if cached is not None:
                 return _live_result(index, cached, meta, links)
             args = [meta.get('generation'), *values]
-            _materialize(db, clauses, args)
-            totals, complete = _totals(db, index, params, meta)
+            known = bool(meta.get('generation') and meta.get('source_signature') and meta.get('scan_version') == index.scan_version)
+            if _can_use_category_fast_path(params, links):
+                t_key = _totals_cache_key(index, meta, visible_ids)
+                if not known:
+                    totals = {'media': None, 'files': None, 'links': None, 'messages': None}
+                    complete = False
+                    _materialize_category(db, clauses, args, params['category'])
+                else:
+                    cached_totals = _cache_get(_TOTALS_CACHE, t_key)
+                    if cached_totals is not None:
+                        totals, complete = cached_totals['totals'], bool(cached_totals['complete'])
+                        _materialize_category(db, clauses, args, params['category'])
+                    else:
+                        _materialize(db, clauses, args)
+                        totals, complete = _totals(db, index, params, meta)
+                        if meta.get('index_revision'):
+                            _cache_put(_TOTALS_CACHE, t_key, {'totals': totals, 'complete': complete}, _TOTALS_CACHE_MAX)
+            else:
+                _materialize(db, clauses, args)
+                totals, complete = _totals(db, index, params, meta)
+                if (known and meta.get('index_revision') and not params.get('q')
+                        and params.get('author', 'all') == 'all'
+                        and params.get('workspace_id') is None and params.get('session_id') is None):
+                    _cache_put(
+                        _TOTALS_CACHE,
+                        _totals_cache_key(index, meta, visible_ids),
+                        {'totals': totals, 'complete': complete},
+                        _TOTALS_CACHE_MAX,
+                    )
             candidates = _page_candidates(db, index, params, links, after)
             if not links:
                 _append_children(db, candidates, children, params, after)
