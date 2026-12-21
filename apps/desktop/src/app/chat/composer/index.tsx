@@ -964,14 +964,22 @@ export function ChatBar({
   }
 
   const handleEditorKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Escape can lose both native IME markers before compositionend, slipping
+    // past the window capture guard. Let the IME cancel its conversion without
+    // also stopping the turn here or in the window's bubble listener.
+    if (event.key === 'Escape' && composingRef.current) {
+      event.stopPropagation()
+
+      return
+    }
+
     // Self-heal a stale composition flag before the guard below reads it.
     // compositionend can be missed (focus jumps, input-source switches, or a
     // programmatic DOM swap mid-preedit abort the composition without the
     // event reaching us), and a wedged composingRef silently swallows every
     // Enter — and, via the form onSubmit guard, the Send button — until the
-    // component remounts (#44135). Chromium stamps isComposing on every
-    // keydown of a genuine composition, so when the native flag says we're
-    // not composing, trust it and recover.
+    // component remounts (#44135). For other keys trust Chromium's native
+    // flag and recover when it says we're no longer composing.
     if (composingRef.current && !event.nativeEvent.isComposing) {
       clearComposing()
     }
