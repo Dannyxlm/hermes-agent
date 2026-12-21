@@ -1920,7 +1920,7 @@ def route_classified_error(
     _should_fallback = (
         (is_rate_limited and _wrapped_output_cap_budget is None)
         or (_is_transport_failure and retry_count >= 2)
-    ) and not _err_ctx.get("usage_window") and not _err_ctx.get("hook_declines_fallback")  # never switch models on a plan limit or hook opt-out
+    ) and not _err_ctx.get("usage_window") and not _err_ctx.get("hook_declines_fallback")  # no EAGER switch on a plan limit or hook opt-out (opt-in fallback.on_plan_limit walks the chain later, in settle_unrecovered_error)
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
         # No eager fallback while credential pool rotation may recover. Exception: an
         # upstream-aggregator 429 — the pool can't help, always fall back.

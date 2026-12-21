@@ -50,6 +50,7 @@ fallback:
 |-----|---------|--------|
 | `fallback.min_switch_reset_seconds` | `0` (off) | A rate-limited primary whose declared reset is sooner than this many seconds is not swapped for a fallback; the retry backoff waits out the window instead. |
 | `fallback.retry_once_max_wait_seconds` | `0` (off) | With no usable alternate pool account, skip the first-429 retry when the provider-declared reset is further away than this many seconds. Bench the failing account until its reset so eager fallback can activate immediately. Anthropic benches remain model-scoped. A reset within the threshold (including equality), an unknown reset, or `0` keeps the existing retry-once behavior. |
+| `fallback.on_plan_limit` | `false` (off) | When a subscription plan limit ends the route and the provider opted out of fallback, walk `fallback_providers` instead of ending the turn. This covers a non-retryable rate-limit or billing verdict, such as the Google AI Ultra monthly third-party allowance, a lapsed plan's 402/403, or Nous usage-window exhaustion. Retryable throttles and a provider's deterministic rejections are unchanged. If paid API keys are in the chain, turning this on can move plan traffic onto them. |
 
 For example, `hermes config set fallback.retry_once_max_wait_seconds 120` lets a
 pooled account retry once for a reset up to two minutes away, but benches it on the
