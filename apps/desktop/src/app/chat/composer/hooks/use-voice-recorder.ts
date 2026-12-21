@@ -11,7 +11,7 @@ import { notify, notifyError } from '@/store/notifications'
 import { useComposerScope } from '../scope'
 import type { VoiceActivityState, VoiceStatus } from '../types'
 
-import { useMicRecorder } from './use-mic-recorder'
+import { type MicRecording, useMicRecorder } from './use-mic-recorder'
 
 interface VoiceRecorderOptions {
   maxRecordingSeconds: number
@@ -32,6 +32,7 @@ interface VoiceRecorderOptions {
 interface Dictation {
   owner: ResolvedOwner
   warmup: Promise<void>
+  stopping?: boolean
   /** Live STT session (stt.streaming): resolves to null when the host has no live wire. */
   live?: () => Promise<DictationStreamSession | null>
 }
@@ -90,11 +91,43 @@ export function useVoiceRecorder({
     []
   )
 
-  const stop = async (andSend = false) => {
+  // Failure can arrive before a pending stop resolves with null. Retire
+  // this take first so the empty result cannot submit a typed draft.
+  const recordingFailed = (dictation: Dictation, error: unknown) => {
+    if (dictationRef.current !== dictation) {
+      return
+    }
+
     clearTimers()
+    finish(dictation)
+    setVoiceStatus('idle')
+    notifyError(error, voiceCopy.recordingFailed)
+  }
+
+  const stop = async (andSend = false) => {
     const dictation = dictationRef.current
-    const result = await handle.stop()
-    const live = () => dictation !== null && dictationRef.current === dictation
+    // The recorder goes inactive before it delivers the clip. A second
+    // stop in that window returns null and would race the real result.
+    if (!dictation || dictation.stopping) {
+      return
+    }
+
+    dictation.stopping = true
+    clearTimers()
+    const live = () => dictationRef.current === dictation
+    let result: MicRecording | null
+
+    try {
+      result = await handle.stop()
+    } catch (error) {
+      if (live()) {
+        recordingFailed(dictation, error)
+        handle.cancel()
+      }
+
+      return
+    }
+
     // An empty take never reaches the draft: `insertText('')` appends a stray newline in BOTH
     // composers. Stop-and-send is the one path that still acts on an empty transcript (it sends
     // whatever the person already typed); plain stop just closes silently.
@@ -110,8 +143,8 @@ export function useVoiceRecorder({
       }
     }
 
-    if (!dictation || !live()) {
-      return // unmounted (or never started) while the recorder stopped
+    if (!live()) {
+      return // failed, canceled or unmounted while the recorder stopped
     }
 
     if (!result || !onTranscribeAudio) {
@@ -205,7 +238,7 @@ export function useVoiceRecorder({
 
     try {
       await handle.start({
-        onError: error => notifyError(error, voiceCopy.recordingFailed),
+        onError: error => recordingFailed(dictation, error),
         onPcm: stream.push,
         onPcmRate: stream.open
       })
@@ -229,13 +262,7 @@ export function useVoiceRecorder({
       const cap = Math.max(1, Math.min(Math.trunc(maxRecordingSeconds), 600))
       timeoutRef.current = window.setTimeout(() => void stop(), cap * 1000)
     } catch (error) {
-      if (dictationRef.current !== dictation) {
-        return
-      }
-
-      finish(dictation)
-      setVoiceStatus('idle')
-      notifyError(error, voiceCopy.recordingFailed)
+      recordingFailed(dictation, error)
     }
   }
 
