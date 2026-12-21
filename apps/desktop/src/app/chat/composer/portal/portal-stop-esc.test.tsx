@@ -6,6 +6,7 @@ import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
+import { installImeEscapeGuard } from '@/lib/ime'
 import { $shellChoice } from '@/store/shell-variant'
 
 import { ChatBar } from '../index'
@@ -42,6 +43,7 @@ const announcement = () =>
 
 beforeEach(() => {
   $shellChoice.set(true)
+  return installImeEscapeGuard()
 })
 
 afterEach(() => {
@@ -50,6 +52,26 @@ afterEach(() => {
 })
 
 describe('Escape and the running turn', () => {
+  it('leaves Escape to an active composition even when the native IME flags disappear', () => {
+    const onCancel = vi.fn()
+    render(<Harness busy onCancel={onCancel} />)
+    const input = editor()
+    const escape = { isComposing: false, key: 'Escape', keyCode: 27 }
+
+    input.focus()
+    fireEvent.compositionStart(input)
+    expect(fireEvent.keyDown(input, escape)).toBe(true)
+    expect(fireEvent.keyDown(input, { ...escape, repeat: true })).toBe(true)
+    fireEvent.compositionEnd(input)
+    expect(fireEvent.keyDown(input, { ...escape, keyCode: 229 })).toBe(true)
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(announcement()).not.toBe('Stopped')
+
+    fireEvent.keyDown(input, escape)
+    expect(onCancel).toHaveBeenCalledTimes(1)
+    expect(announcement()).toBe('Stopped')
+  })
+
   it('announces "Stopped" from the shared halt path when Escape cancels a busy turn', () => {
     const onCancel = vi.fn()
 

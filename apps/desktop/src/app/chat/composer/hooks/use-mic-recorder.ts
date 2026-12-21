@@ -11,6 +11,8 @@ export interface MicRecorderOptions {
   onLevel?: (level: number) => void
   onError?: (error: Error) => void
   onSilence?: () => void
+  /** The recorder stopped on its own without an explicit stop() call (e.g. device disconnect). */
+  onUnexpectedStop?: (recording: MicRecording | null) => void
   /** The level meter died (AudioContext device/renderer error). Recording
    *  goes on, but silence detection and `heardSpeech` are blind from here. */
   onMeterFailure?: () => void
@@ -376,19 +378,23 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
       const resolver = stopResolverRef.current
       stopResolverRef.current = null
 
-      if (!chunks.length) {
-        resolver?.(null)
+      const recording: MicRecording | null = chunks.length
+        ? {
+            audio: new Blob(chunks, { type: recordingType }),
+            durationMs,
+            heardSpeech,
+            meterFailed,
+            speechStartedAt
+          }
+        : null
+
+      if (!resolver) {
+        options.onUnexpectedStop?.(recording)
 
         return
       }
 
-      resolver?.({
-        audio: new Blob(chunks, { type: recordingType }),
-        durationMs,
-        heardSpeech,
-        meterFailed,
-        speechStartedAt
-      })
+      resolver(recording)
     }
 
     recorder.onerror = event => {

@@ -656,6 +656,40 @@ describe('list session-scroll restore', () => {
     expect(vp.dataset.following).toBe('true')
   })
 
+  it.each([550, 0])('keeps a %i px reading gap when the first batch fits before backfill', async gap => {
+    const resize = installRecordingResizeObserver()
+
+    try {
+      if (gap) {
+        saveThreadScrollPosition('returning', { fromBottom: gap, kind: 'offset' })
+      }
+
+      const { container, rerender } = render(<ScrollHarness messages={sessionMessages('other')} sessionKey="other" />)
+      act(resize.deliverContentResize)
+      await settleScroll()
+
+      // The first batch briefly fits the viewport. The following resize
+      // delivers the older turns of that same session.
+      scrollHeightValue = CLIENT_H + 1
+      rerender(<ScrollHarness messages={sessionMessages('returning')} sessionKey="returning" />)
+      act(resize.deliverContentResize)
+      await settleScroll()
+
+      scrollHeightValue = SCROLL_H
+      act(resize.deliverContentResize)
+
+      // Flush each frame separately so a queued follow cannot hide behind
+      // a later React commit that happens to correct the position again.
+      for (let frame = 0; frame < 6; frame += 1) {
+        await settleScroll(1)
+        const fromBottom = SCROLL_H - CLIENT_H - viewportEl(container).scrollTop
+        expect(Math.abs(fromBottom - gap)).toBeLessThanOrEqual(1)
+      }
+    } finally {
+      resize.restore()
+    }
+  })
+
   it('restores a reading offset on return after switching away', async () => {
     saveThreadScrollPosition('a', { fromBottom: 800, kind: 'offset' })
 

@@ -64,7 +64,7 @@ import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
 import { useScrollbackRelease } from './use-scrollback-release'
 import { useStickyPromptClip } from './use-sticky-prompt-clip'
-import { useThreadResizePin } from './use-thread-resize-pin'
+import { hasInlineEditor, useThreadResizePin } from './use-thread-resize-pin'
 import { useTimelineReveal } from './use-timeline-reveal'
 import { useNewerPagePin, useTranscriptEdgePaging } from './use-transcript-edge-paging'
 import { useWheelScrollHoverRest } from './use-wheel-scroll-hover-rest'
@@ -879,6 +879,27 @@ function useTranscriptPaneBudget() {
   return { paneBudget: transcriptPaneBudget(mountedPanes, paneHidden), paneHidden, paneVisible }
 }
 
+function applyScrollRestoreTarget(
+  node: HTMLElement,
+  target: Parameters<typeof threadScrollTargetTop>[0],
+  stickState: { isAtBottom: boolean },
+  stopScroll: () => void,
+  metrics?: { clientHeight: number; scrollHeight: number }
+): number | null {
+  if (hasInlineEditor(node)) {
+    return null
+  }
+  const box = metrics ?? { clientHeight: node.clientHeight, scrollHeight: node.scrollHeight }
+  const top = threadScrollTargetTop(target, box)
+  if (target.kind === 'offset' && stickState.isAtBottom) {
+    stopScroll()
+  }
+  if (Math.abs(node.scrollTop - top) > SCROLL_TARGET_EPSILON_PX) {
+    node.scrollTop = top
+  }
+  return top
+}
+
 const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   clampToComposer,
   components,
@@ -920,7 +941,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // chasing the latter reads as the view scrolling to random spots before
   // settling. Its refs hang off our own DOM so the sticky human bubbles survive.
   const stick = useStickToBottom({ initial: 'instant', resize: 'instant', targetScrollTop })
-  const { contentRef, isAtBottom, scrollRef, scrollToBottom, stopScroll } = stick
+  const { contentRef, isAtBottom, scrollRef, scrollToBottom, state: stickState, stopScroll } = stick
 
   // #115464: explicit snaps go through the same selection pin as the resize
   // follow above — without this a snap still flips isAtBottom and kicks an
@@ -1299,18 +1320,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     let ownScrollTop: number | null = null
 
     const applyTarget = (node: HTMLElement, metrics?: { clientHeight: number; scrollHeight: number }) => {
-      const box = metrics ?? { clientHeight: node.clientHeight, scrollHeight: node.scrollHeight }
-      const top = threadScrollTargetTop(target, box)
-
-      // One geometry read, then a write only when the viewport is actually off
-      // target. Reading scrollTop back after the write forced a second layout
-      // on every settle frame. Subpixel quantization stays inside the epsilon
-      // the scroll handler already treats as "ours".
-      if (Math.abs(node.scrollTop - top) > SCROLL_TARGET_EPSILON_PX) {
-        node.scrollTop = top
+      const top = applyScrollRestoreTarget(node, target, stickState, stopScroll, metrics)
+      if (top === null) {
+        return false
       }
-
       ownScrollTop = top
+      return true
     }
 
     applyRestoreRef.current = () => {
@@ -1357,7 +1372,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
       stableFrames = height === lastHeight && !clamped ? stableFrames + 1 : 0
       lastHeight = height
-      applyTarget(node, { clientHeight, scrollHeight: height })
+      const applied = applyTarget(node, { clientHeight, scrollHeight: height })
 
       // A running bottom target never reaches a stable height: every streamed
       // token grows scrollHeight. Waiting for stability kept the paint mask
@@ -1376,9 +1391,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         releaseSwitching()
 
         if (target.kind === 'bottom') {
-          // Hand back to use-stick-to-bottom locked, so late async growth
-          // (images, highlight) keeps following the bottom.
-          void scrollToBottomUnlessSelecting('instant')
+          // Follow late row growth only if the editor allowed the restore (NousResearch/hermes-agent 714e6ecfbd6).
+          if (applied) {
+            void scrollToBottomUnlessSelecting('instant')
+          }
           loadSettledRef.current = true
         } else if (clamped) {
           // Content hasn't finished arriving (the backfill transition is still
@@ -1611,15 +1627,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       record()
     }
   }, [
-    contentRef,
-    hasGroups,
-    paneVisible,
-    scrollRef,
-    scrollStorageKey,
-    scrollToBottomUnlessSelecting,
-    sessionKey,
-    smoothJumpRef,
-    stopScroll
+    contentRef, hasGroups, paneVisible, scrollRef, scrollStorageKey,
+    scrollToBottomUnlessSelecting, sessionKey, smoothJumpRef, stickState, stopScroll
   ])
 
   // The load phase of a switch: the route names a session whose transcript

@@ -1,5 +1,6 @@
 import { AssistantRuntimeProvider, type ThreadMessage, useExternalStoreRuntime } from '@assistant-ui/react'
-import { act, render } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { rescopeConnectionScopedStores } from '@/lib/connection-scoped'
@@ -176,6 +177,7 @@ function ScrollHarness({
   const runtime = useExternalStoreRuntime<ThreadMessage>({
     isRunning,
     messages,
+    onEdit: async () => {},
     onNew: async () => {}
   })
 
@@ -187,6 +189,57 @@ function ScrollHarness({
 }
 
 describe('list post-settle restore vs composer-only resize', () => {
+  it.for(['restore', 'draft growth', 'viewport shrink'])(
+    'holds a keyboard-opened edit on %s',
+    async (phase, { onTestFinished }) => {
+      onTestFinished(() => {
+        vi.useRealTimers()
+      })
+      vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] })
+      const frames = () =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(64)
+        })
+      const { container } = render(
+        <StrictMode>
+          <ScrollHarness messages={sessionMessages('edit')} sessionKey="edit" />
+        </StrictMode>
+      )
+      const vp = viewportEl(container)
+      const content = contentEl(container)
+      fireResizeOf(content, viewportScrollHeight)
+      if (phase !== 'restore') {
+        await frames()
+      }
+
+      // Keyboard activation clicks without the pointerdown that normally stops follow.
+      fireEvent.click(screen.getByRole('button', { name: 'Edit message' }), { detail: 0 })
+      const editor = await screen.findByRole('textbox', { name: 'Edit message' })
+      const top = vp.scrollTop
+
+      if (phase === 'viewport shrink') {
+        viewportClientHeight -= 84
+        fireResizeOf(vp, viewportClientHeight)
+      } else {
+        clearanceHeight += 56
+        viewportScrollHeight += 56
+        fireResizeOf(content, viewportScrollHeight)
+      }
+
+      await frames()
+      expect(vp.scrollTop).toBe(top)
+      expect(editor.isConnected).toBe(true)
+    }
+  )
+
+  it('restores the next session when a pointer press never opened an editor', () => {
+    const { container, rerender } = render(<ScrollHarness messages={sessionMessages('from')} sessionKey="from" />)
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Edit message' }))
+    saveThreadScrollPosition('to', { fromBottom: FROM_BOTTOM, kind: 'offset' })
+    rerender(<ScrollHarness messages={sessionMessages('to')} sessionKey="to" />)
+    expect(viewportEl(container).scrollTop).toBe(SCROLL_H - CLIENT_H - FROM_BOTTOM)
+  })
+
   it('follows pre-settle async layout before the next animation frame can paint', () => {
     const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(() => 0)
 
