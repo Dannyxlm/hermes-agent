@@ -920,7 +920,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // chasing the latter reads as the view scrolling to random spots before
   // settling. Its refs hang off our own DOM so the sticky human bubbles survive.
   const stick = useStickToBottom({ initial: 'instant', resize: 'instant', targetScrollTop })
-  const { contentRef, isAtBottom, scrollRef, scrollToBottom, stopScroll } = stick
+  const { contentRef, isAtBottom, scrollRef, scrollToBottom, state: stickState, stopScroll } = stick
 
   // #115464: explicit snaps go through the same selection pin as the resize
   // follow above — without this a snap still flips isAtBottom and kicks an
@@ -1306,6 +1306,13 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       const box = metrics ?? { clientHeight: node.clientHeight, scrollHeight: node.scrollHeight }
       const top = threadScrollTargetTop(target, box)
 
+      // A short first batch can make use-stick-to-bottom lock again on
+      // shrink. While restoring a reader, disarm its queued follow before
+      // backfill can pull the viewport to the latest message.
+      if (target.kind === 'offset' && stickState.isAtBottom) {
+        stopScroll()
+      }
+
       // One geometry read, then a write only when the viewport is actually off
       // target. Reading scrollTop back after the write forced a second layout
       // on every settle frame. Subpixel quantization stays inside the epsilon
@@ -1626,6 +1633,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     scrollToBottomUnlessSelecting,
     sessionKey,
     smoothJumpRef,
+    stickState,
     stopScroll
   ])
 
