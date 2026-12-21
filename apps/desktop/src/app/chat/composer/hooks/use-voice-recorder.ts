@@ -280,7 +280,6 @@ export function useVoiceRecorder({
               if (live()) {
                 finish(dictation)
                 setVoiceStatus('idle')
-                focusInput()
               }
             }
           })()
