@@ -2533,6 +2533,7 @@ export const jaOverrides = {
     placeholderStarting: 'Hermes を起動中...',
     placeholderReconnecting: 'Hermes に再接続中…',
     placeholderFollowUp: 'フォローアップを送信',
+    useSuggestion: '提案を使用',
     browseAllSessions: 'すべてのセッションを表示…',
     newSessionPlaceholders: [
       '何を作りますか？',

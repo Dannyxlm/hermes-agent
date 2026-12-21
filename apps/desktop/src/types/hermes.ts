@@ -939,6 +939,13 @@ export interface SessionResumeResult extends SessionWriteCapability {
   open_requests?: Array<{ id: string; method: string; params: Record<string, unknown> & { session_id?: string } }>
   // The connection operation still blocking this session; resume restores the backend-owned card projection.
   pending_connection?: ConnectionRequestPayload
+  // Verified late-attach next-prompt suggestion for an idle session.
+  prompt_suggestion?: null | {
+    final_assistant_row_id?: null | number
+    text: string
+    turn_id: string
+    user_row_id?: null | number
+  }
   info?: SessionRuntimeInfo
   message_count: number
   messages: SessionMessage[]

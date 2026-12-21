@@ -50,6 +50,7 @@ import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { $activeGatewayProfile, $gatewaySwapTarget, $newChatProfile, $profiles, ensureGatewayAgent, ensureGatewayProfile, invalidateNewChatIntent, isLegacyNewChatProfile, normalizeProfileKey, resolveNewChatOwnerRoute } from '@/store/profile'
 import { $projectScope } from '@/store/project-scope'
 import { resolveNewSessionCwd } from '@/store/projects'
+import { hydrateSessionPromptSuggestion } from '@/store/prompt-suggestion'
 import { clearAllPrompts } from '@/store/prompts'
 import { markStoredTranscriptReadOnly, recordResumedSessionWriteVerdict } from '@/store/read-only-transcript'
 import {
@@ -1793,6 +1794,10 @@ export function useSessionActions({
         )
 
         restoreSessionTodosFromSnapshot(resumed.session_id, resumed.todo_state, resumedRunning)
+
+        if (!resumedRunning && resumed.prompt_suggestion) {
+          hydrateSessionPromptSuggestion(resumed.session_id, resumed.prompt_suggestion)
+        }
 
         if (!resumedRunning && prefetchApplied && prefetchMatchesResumedSession && prefetchedTranscriptMessages) {
           restoreSessionTodosFromSnapshot(

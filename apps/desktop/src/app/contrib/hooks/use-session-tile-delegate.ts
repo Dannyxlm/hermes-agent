@@ -26,6 +26,7 @@ import { type GuardedModelSwitchResult, surfaceModelSwitchConfirm } from '@/lib/
 import { noteSentMessage } from '@/store/ia-first-result'
 import { noteDesktopChatSession } from '@/store/native-notifications'
 import { notify } from '@/store/notifications'
+import { hydrateSessionPromptSuggestion } from '@/store/prompt-suggestion'
 import {
   isReadOnlyRuntimeId,
   isStoredTranscriptReadOnly,
@@ -712,6 +713,9 @@ export function useSessionTileDelegate({
         const info = resumed?.info
         recordSessionWriteVerdict(storedSessionId, resumed.writable ?? info?.writable, verdictScope)
         applyRuntimeInfo(info, { foreground: false, owner, controlScope: verdictScope })
+        if (!(resumed.running ?? info?.running) && resumed.prompt_suggestion) {
+          hydrateSessionPromptSuggestion(runtimeId, resumed.prompt_suggestion)
+        }
 
         updateSessionState(
           runtimeId,
