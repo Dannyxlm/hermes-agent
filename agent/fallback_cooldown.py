@@ -39,6 +39,25 @@ def _provider_reset_delay(reset_at) -> float | None:
     return None
 
 
+_PLAN_LIMIT_REASONS = frozenset({FailoverReason.rate_limit, FailoverReason.billing})
+
+
+def plan_limit_fallback_opted_in(classified) -> bool:
+    """Opt-in ``fallback.on_plan_limit`` (default off): a subscription plan's spent allowance, a
+    non-retryable rate-limit/billing verdict that opted out of fallback (a provider hook's
+    ``should_fallback=False``, e.g. the Google AI Ultra monthly third-party allowance 429), walks
+    the user's own ``fallback_providers`` chain instead of ending the turn. Deterministic failures a
+    hook declined (format errors and the like) stay vetoed."""
+    if (getattr(classified, "reason", None) not in _PLAN_LIMIT_REASONS or getattr(classified, "retryable", True)
+            or getattr(classified, "should_compress", False)):
+        return False
+    try:
+        from hermes_cli.config import load_config
+        return (load_config() or {}).get("fallback", {}).get("on_plan_limit") is True
+    except Exception:
+        return False
+
+
 def switch_deferred_by_reset(agent, reason: FailoverReason | None, reset_at) -> bool:
     """Opt-in ``fallback.min_switch_reset_seconds`` (default 0 = off, #117484): when the primary's
     rate limit reopens sooner than N seconds, switching model mid-task costs more than waiting, so

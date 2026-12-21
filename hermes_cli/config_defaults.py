@@ -29,7 +29,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Both opt-in (0 = off): min_switch_reset_seconds keeps a soon-resetting primary instead
     # of switching models. retry_once_max_wait_seconds benches the last usable pool row on
     # its first 429 if the declared reset is further away, allowing eager fallback.
-    "fallback": {"min_switch_reset_seconds": 0, "retry_once_max_wait_seconds": 0},
+    # on_plan_limit (opt-in, default off): a spent subscription allowance that opted out of
+    # fallback (e.g. the Google AI Ultra monthly third-party allowance) walks fallback_providers.
+    "fallback": {"min_switch_reset_seconds": 0, "retry_once_max_wait_seconds": 0, "on_plan_limit": False},
     "credential_pool_strategies": {},
     "account_router": DEFAULT_ACCOUNT_ROUTER_CONFIG,
     "toolsets": ["hermes-cli"],
