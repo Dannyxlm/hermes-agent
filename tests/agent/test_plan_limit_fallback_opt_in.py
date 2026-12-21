@@ -1,7 +1,7 @@
 """Opt-in ``fallback.on_plan_limit``: a subscription plan's spent allowance (a non-retryable
 rate-limit/billing verdict whose provider hook declined fallback, e.g. the Google AI Ultra plan's
-monthly third-party allowance 429) walks the user's configured ``fallback_providers`` chain instead
-of ending the turn. Off by default, the hook's opt-out stays binding; deterministic failures a hook
+monthly third-party allowance 429, or its lapsed-plan 403) walks the user's configured
+``fallback_providers`` chain instead of ending the turn. Off by default, the hook's opt-out stays binding; deterministic failures a hook
 declined (format errors) stay vetoed even when the key is on."""
 
 from __future__ import annotations
@@ -30,6 +30,10 @@ def _plan_hook(error, *, status_code, error_code, message, body, model):
         return {"reason": "rate_limit", "retryable": False, "should_rotate_credential": False,
                 "should_fallback": False,
                 "error_context": {"google_error_kind": "allowance_limit", "pool": "google-ai-ultra-monthly"}}
+    if status_code == 403:
+        # The plugin's plan-not-eligible verdict (a lapsed plan): billing, opted out of fallback.
+        return {"reason": "billing", "retryable": False, "should_fallback": False,
+                "error_context": {"google_error_kind": "not_entitled"}}
     if status_code == 400:
         return {"reason": "format_error", "retryable": False, "should_fallback": False}
     return None
@@ -113,6 +117,13 @@ def test_plan_hook_opt_out_stays_binding_by_default(plan_provider, config):
     agent, _, verdict = _settle(plan_provider, 429, ULTRA_MSG, config)
     assert agent.activated == []
     assert verdict.action == "return"
+
+
+def test_lapsed_plan_billing_verdict_walks_the_chain_when_opted_in(plan_provider):
+    agent, classified, verdict = _settle(plan_provider, 403, "plan not eligible", {"fallback": {"on_plan_limit": True}})
+    assert (classified.reason, classified.should_fallback) == (FailoverReason.billing, False)
+    assert agent.activated == [FailoverReason.billing]
+    assert verdict.action == "break"
 
 
 def test_opt_in_does_not_override_a_hook_declined_deterministic_failure(plan_provider):

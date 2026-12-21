@@ -43,17 +43,18 @@ _PLAN_LIMIT_REASONS = frozenset({FailoverReason.rate_limit, FailoverReason.billi
 
 
 def plan_limit_fallback_opted_in(classified) -> bool:
-    """Opt-in ``fallback.on_plan_limit`` (default off): a subscription plan's spent allowance, a
-    non-retryable rate-limit/billing verdict that opted out of fallback (a provider hook's
-    ``should_fallback=False``, e.g. the Google AI Ultra monthly third-party allowance 429), walks
-    the user's own ``fallback_providers`` chain instead of ending the turn. Deterministic failures a
-    hook declined (format errors and the like) stay vetoed."""
+    """Opt-in ``fallback.on_plan_limit`` (default off): a plan limit that opted out of fallback walks
+    the user's own ``fallback_providers`` chain instead of ending the turn. A plan limit is any
+    non-retryable ``rate_limit``/``billing`` verdict with ``should_fallback=False``: a provider hook's
+    spent allowance (the Google AI Ultra monthly third-party allowance 429), a hook's plan-not-eligible
+    402/403 (a lapsed plan), and Nous ``usage_window`` exhaustion. Retryable throttles and deterministic
+    failures a hook declined (format errors and the like) stay as they were."""
     if (getattr(classified, "reason", None) not in _PLAN_LIMIT_REASONS or getattr(classified, "retryable", True)
             or getattr(classified, "should_compress", False)):
         return False
     try:
-        from hermes_cli.config import load_config
-        return (load_config() or {}).get("fallback", {}).get("on_plan_limit") is True
+        from hermes_cli.config import load_config_readonly
+        return (load_config_readonly() or {}).get("fallback", {}).get("on_plan_limit") is True
     except Exception:
         return False
 

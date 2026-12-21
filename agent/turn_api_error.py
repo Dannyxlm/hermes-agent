@@ -382,11 +382,11 @@ def settle_unrecovered_error(
         # A provider error-classifier hook that declined fallback vetoes every eager reason below,
         # except a spent plan allowance under the opt-in ``fallback.on_plan_limit``.
         from agent.fallback_cooldown import plan_limit_fallback_opted_in
-        _plan_limit = (not classified.should_fallback or _hook_declines_fallback) and plan_limit_fallback_opted_in(classified)
+        _plan_limit = not classified.should_fallback and plan_limit_fallback_opted_in(classified)
         _unclassified_local = is_local_validation_error and classified.reason == FailoverReason.unknown
-        if _plan_limit or not _hook_declines_fallback and (
+        if _plan_limit or (not _hook_declines_fallback and (
             classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent
-        ):
+        )):
             # Announce the fallback only when a chain exists, else "trying fallback..." lies
             # before a silent abort.
             if agent._has_pending_fallback():
