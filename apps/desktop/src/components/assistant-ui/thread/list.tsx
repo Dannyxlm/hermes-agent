@@ -879,6 +879,27 @@ function useTranscriptPaneBudget() {
   return { paneBudget: transcriptPaneBudget(mountedPanes, paneHidden), paneHidden, paneVisible }
 }
 
+function applyScrollRestoreTarget(
+  node: HTMLElement,
+  target: Parameters<typeof threadScrollTargetTop>[0],
+  stickState: { isAtBottom: boolean },
+  stopScroll: () => void,
+  metrics?: { clientHeight: number; scrollHeight: number }
+): number | null {
+  if (hasInlineEditor(node)) {
+    return null
+  }
+  const box = metrics ?? { clientHeight: node.clientHeight, scrollHeight: node.scrollHeight }
+  const top = threadScrollTargetTop(target, box)
+  if (target.kind === 'offset' && stickState.isAtBottom) {
+    stopScroll()
+  }
+  if (Math.abs(node.scrollTop - top) > SCROLL_TARGET_EPSILON_PX) {
+    node.scrollTop = top
+  }
+  return top
+}
+
 const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   clampToComposer,
   components,
@@ -1299,30 +1320,11 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     let ownScrollTop: number | null = null
 
     const applyTarget = (node: HTMLElement, metrics?: { clientHeight: number; scrollHeight: number }) => {
-      if (hasInlineEditor(node)) {
+      const top = applyScrollRestoreTarget(node, target, stickState, stopScroll, metrics)
+      if (top === null) {
         return false
       }
-
-      const box = metrics ?? { clientHeight: node.clientHeight, scrollHeight: node.scrollHeight }
-      const top = threadScrollTargetTop(target, box)
-
-      // A short first batch can make use-stick-to-bottom lock again on
-      // shrink. While restoring a reader, disarm its queued follow before
-      // backfill can pull the viewport to the latest message.
-      if (target.kind === 'offset' && stickState.isAtBottom) {
-        stopScroll()
-      }
-
-      // One geometry read, then a write only when the viewport is actually off
-      // target. Reading scrollTop back after the write forced a second layout
-      // on every settle frame. Subpixel quantization stays inside the epsilon
-      // the scroll handler already treats as "ours".
-      if (Math.abs(node.scrollTop - top) > SCROLL_TARGET_EPSILON_PX) {
-        node.scrollTop = top
-      }
-
       ownScrollTop = top
-
       return true
     }
 
@@ -1625,16 +1627,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       record()
     }
   }, [
-    contentRef,
-    hasGroups,
-    paneVisible,
-    scrollRef,
-    scrollStorageKey,
-    scrollToBottomUnlessSelecting,
-    sessionKey,
-    smoothJumpRef,
-    stickState,
-    stopScroll
+    contentRef, hasGroups, paneVisible, scrollRef, scrollStorageKey,
+    scrollToBottomUnlessSelecting, sessionKey, smoothJumpRef, stickState, stopScroll
   ])
 
   // The load phase of a switch: the route names a session whose transcript

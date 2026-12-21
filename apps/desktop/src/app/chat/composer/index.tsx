@@ -407,6 +407,22 @@ function activePausedReply(replyPaused: boolean, sessionLoading: boolean): boole
 
 // health: allow CC -- HADESK-378: the classic and portal composer bodies are extracted into own modules; the remaining count is the one redesign switch
 // health: allow FUNC_LINES -- HADESK-378: bodies extracted; what stays is the shared state engine plus the two-body branch
+// Extracted to keep handleEditorKeyDown under the repo's CC/FUNC_LINES cap.
+function shouldYieldToComposition(
+  event: KeyboardEvent<HTMLDivElement>,
+  composingRef: { current: boolean },
+  clearComposing: () => void
+): boolean {
+  if (event.key === 'Escape' && composingRef.current) {
+    event.stopPropagation()
+    return true
+  }
+  if (composingRef.current && !event.nativeEvent.isComposing) {
+    clearComposing()
+  }
+  return Boolean(composingRef.current || event.nativeEvent.isComposing)
+}
+
 export function ChatBar({
   busy,
   cwd,
@@ -964,32 +980,10 @@ export function ChatBar({
   }
 
   const handleEditorKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    // Escape can lose both native IME markers before compositionend, slipping
-    // past the window capture guard. Let the IME cancel its conversion without
-    // also stopping the turn here or in the window's bubble listener.
-    if (event.key === 'Escape' && composingRef.current) {
-      event.stopPropagation()
-
-      return
-    }
-
-    // Self-heal a stale composition flag before the guard below reads it.
-    // compositionend can be missed (focus jumps, input-source switches, or a
-    // programmatic DOM swap mid-preedit abort the composition without the
-    // event reaching us), and a wedged composingRef silently swallows every
-    // Enter — and, via the form onSubmit guard, the Send button — until the
-    // component remounts (#44135). For other keys trust Chromium's native
-    // flag and recover when it says we're no longer composing.
-    if (composingRef.current && !event.nativeEvent.isComposing) {
-      clearComposing()
-    }
-
-    // IME composition: Enter confirms composed text, not a message submission.
-    // We check both composingRef (set by compositionstart/compositionend, robust
-    // across browsers) and nativeEvent.isComposing (Chromium fallback).  Without
-    // this guard, pressing Enter to finalise a Korean/Japanese/Chinese IME
-    // preedit fires submitDraft() and splits the message mid-word.
-    if (composingRef.current || event.nativeEvent.isComposing) {
+    // Yield to active IME composition (including Escape when native flags vanish
+    // before compositionend, or Enter confirming CJK preedit); self-heal stale flags
+    // on non-Escape keys (#44135).
+    if (shouldYieldToComposition(event, composingRef, clearComposing)) {
       return
     }
 
