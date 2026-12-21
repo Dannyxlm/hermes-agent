@@ -644,6 +644,18 @@ class ComputeHost:
         sid = str(frame.get("sid") or "")
         route_name = str(frame.get("route_name") or "")
         command = str(frame.get("command") or "")
+        if route_name == "prompt.suggestion.shown":
+            from agent.prompt_suggestion import note_shown, note_shown_for_session
+            turn_id_raw = frame.get("turn_id")
+            turn_id = turn_id_raw if isinstance(turn_id_raw, str) and turn_id_raw else None
+            recorded = note_shown(session.get("agent"), turn_id)
+            if turn_id:
+                profile_id = str(session.get("profile_home") or "")
+                session_key = str(session.get("session_key") or sid)
+                recorded = note_shown_for_session(
+                    session_key, turn_id, profile_id=profile_id, require_pending=not recorded
+                ) or recorded
+            return {"recorded": bool(recorded)}
         if route_name in {"session.save", "session.compress"}:
             params = {"session_id": sid}
             if route_name == "session.compress":

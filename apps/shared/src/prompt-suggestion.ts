@@ -102,11 +102,13 @@ export function trackPromptSuggestion(
 }
 
 /** Seed a track directly from a verified idle `session.resume` / `session.stream.snapshot` payload.
- *  Refuses to overwrite an in-flight or already-settled different turn so a delayed snapshot never
- *  replaces a newer completed turn. */
+ *  Never overwrites an in-flight turn. Authoritative resume snapshots (`options.authoritative = true`)
+ *  may advance past an older completed turn (e.g. after disconnect or activity on another surface);
+ *  non-authoritative delayed snapshots will not replace a different completed turn. */
 export function hydratePromptSuggestionSnapshot(
   track: PromptSuggestionTrack,
-  snapshot: null | PromptSuggestionSnapshot | undefined
+  snapshot: null | PromptSuggestionSnapshot | undefined,
+  options?: { authoritative?: boolean }
 ): PromptSuggestionTrack {
   if (!snapshot || typeof snapshot !== 'object') {
     return track
@@ -123,8 +125,8 @@ export function hydratePromptSuggestionSnapshot(
     return track
   }
 
-  // Never let a delayed snapshot overwrite a different running OR already-completed live turn.
-  if (track.turnId !== null && track.turnId !== rawTurnId) {
+  // Never overwrite an in-flight turn; non-authoritative snapshots also cannot replace a completed turn.
+  if (track.turnId !== null && track.turnId !== rawTurnId && (!track.turnDone || !options?.authoritative)) {
     return track
   }
 

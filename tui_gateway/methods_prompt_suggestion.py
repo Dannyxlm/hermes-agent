@@ -62,6 +62,13 @@ def _(rid, params: dict) -> dict:
         recorded = note_shown_for_session(
             sid, turn_id, profile_id=profile_id, require_pending=not recorded
         ) or recorded
+    if session.get("_compute_host_active"):
+        try:
+            _send_compute_host_control(
+                sid, route_name="prompt.suggestion.shown", payload={"turn_id": turn_id}, wait=False
+            )
+        except Exception:
+            logger.debug("compute-host prompt.suggestion.shown forward failed for %s", sid, exc_info=True)
     return _ok(rid, {"recorded": bool(recorded)})
 
 

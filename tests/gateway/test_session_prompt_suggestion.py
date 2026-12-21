@@ -341,3 +341,21 @@ def test_real_wiring_canonical_handler_and_compute_host_relay():
         if orig_sessions is not None:
             compute_host_bridge._sessions = orig_sessions
 
+    # 4. ComputeHost control route handles forwarded prompt.suggestion.shown on the child agent
+    from tui_gateway.compute_host import ComputeHost
+    from tui_gateway.host_supervisor import MUTATOR_ROUTE_TABLE
+    assert MUTATOR_ROUTE_TABLE["prompt.suggestion.shown"] == "run-concurrent"
+    child_agent = _make_agent(turn_id="turn-ch-shown", session_id="stored-ch-shown", profile_id="/tmp/prof-ch")
+    cap = capture_turn(child_agent, [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}], "turn-ch-shown")
+    ps.note_published(cap, "Run build", turn_id="turn-ch-shown", shown_immediately=False)
+    host = ComputeHost.__new__(ComputeHost)
+    ack = host._control_ack(
+        types.SimpleNamespace(),
+        {"sid": "ui-ch", "route_name": "prompt.suggestion.shown", "turn_id": "turn-ch-shown"},
+        {"agent": child_agent, "session_key": "stored-ch-shown", "profile_home": "/tmp/prof-ch"},
+    )
+    assert ack == {"recorded": True}
+    ps.score_previous_offer(child_agent, [{"role": "user", "content": "Something else"}])
+    assert child_agent._last_prompt_suggestion_outcome["outcome"] == "ignored"
+    assert child_agent._last_prompt_suggestion_outcome["shown"] is True
+

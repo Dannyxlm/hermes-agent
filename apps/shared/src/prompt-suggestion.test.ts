@@ -79,6 +79,15 @@ describe('prompt-suggestion shared tracker', () => {
     })
     expect(offeredPromptSuggestion(afterStale, { hasDraft: false })).toBeNull()
     expect(afterStale.turnId).toBe('t-new')
+
+    // Authoritative resume snapshot advances past an older completed turn after disconnect
+    const afterAuth = hydratePromptSuggestionSnapshot(
+      newer,
+      { final_assistant_row_id: 22, text: 'Run smoke test', turn_id: 't-after-reconnect' },
+      { authoritative: true }
+    )
+    expect(offeredPromptSuggestion(afterAuth, { hasDraft: false })).toBe('Run smoke test')
+    expect(afterAuth.turnId).toBe('t-after-reconnect')
   })
 
   it('checks key acceptance with IME and menu guards', () => {

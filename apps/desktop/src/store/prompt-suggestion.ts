@@ -70,12 +70,13 @@ export function notePromptSuggestionFrame(
 /** Hydrate a verified late-attach suggestion from `session.resume` / `session.stream.snapshot`. */
 export function hydrateSessionPromptSuggestion(
   sessionId: null | string | undefined,
-  snapshot: null | PromptSuggestionSnapshot | undefined
+  snapshot: null | PromptSuggestionSnapshot | undefined,
+  options?: { authoritative?: boolean }
 ): void {
   if (!sessionId || !snapshot) {
     return
   }
-  updateTrack(sessionId, current => hydratePromptSuggestionSnapshot(current, snapshot))
+  updateTrack(sessionId, current => hydratePromptSuggestionSnapshot(current, snapshot, options))
 }
 
 /** Hydrate a verified late-attach suggestion only when the resumed session is idle. */
@@ -85,7 +86,7 @@ export function hydrateIfIdlePromptSuggestion(
   snapshot: null | PromptSuggestionSnapshot | undefined
 ): void {
   if (!running && snapshot) {
-    hydrateSessionPromptSuggestion(sessionId, snapshot)
+    hydrateSessionPromptSuggestion(sessionId, snapshot, { authoritative: true })
   }
 }
 
