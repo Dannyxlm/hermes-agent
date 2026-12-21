@@ -64,7 +64,7 @@ import { useMessagesBelow } from './use-messages-below'
 import { usePrependMeasurementKeys } from './use-prepend-measurement-keys'
 import { useScrollbackRelease } from './use-scrollback-release'
 import { useStickyPromptClip } from './use-sticky-prompt-clip'
-import { useThreadResizePin } from './use-thread-resize-pin'
+import { hasInlineEditor, useThreadResizePin } from './use-thread-resize-pin'
 import { useTimelineReveal } from './use-timeline-reveal'
 import { useNewerPagePin, useTranscriptEdgePaging } from './use-transcript-edge-paging'
 import { useWheelScrollHoverRest } from './use-wheel-scroll-hover-rest'
@@ -1299,6 +1299,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     let ownScrollTop: number | null = null
 
     const applyTarget = (node: HTMLElement, metrics?: { clientHeight: number; scrollHeight: number }) => {
+      if (hasInlineEditor(node)) {
+        return false
+      }
+
       const box = metrics ?? { clientHeight: node.clientHeight, scrollHeight: node.scrollHeight }
       const top = threadScrollTargetTop(target, box)
 
@@ -1311,6 +1315,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       }
 
       ownScrollTop = top
+
+      return true
     }
 
     applyRestoreRef.current = () => {
@@ -1357,7 +1363,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
 
       stableFrames = height === lastHeight && !clamped ? stableFrames + 1 : 0
       lastHeight = height
-      applyTarget(node, { clientHeight, scrollHeight: height })
+      const applied = applyTarget(node, { clientHeight, scrollHeight: height })
 
       // A running bottom target never reaches a stable height: every streamed
       // token grows scrollHeight. Waiting for stability kept the paint mask
@@ -1376,9 +1382,10 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         releaseSwitching()
 
         if (target.kind === 'bottom') {
-          // Hand back to use-stick-to-bottom locked, so late async growth
-          // (images, highlight) keeps following the bottom.
-          void scrollToBottomUnlessSelecting('instant')
+          // Follow late row growth only if the editor allowed the restore (NousResearch/hermes-agent 714e6ecfbd6).
+          if (applied) {
+            void scrollToBottomUnlessSelecting('instant')
+          }
           loadSettledRef.current = true
         } else if (clamped) {
           // Content hasn't finished arriving (the backfill transition is still

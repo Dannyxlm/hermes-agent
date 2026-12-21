@@ -1,6 +1,7 @@
 import { type RefObject, useEffect } from 'react'
 import type { StickToBottomInstance, StickToBottomState } from 'use-stick-to-bottom'
 
+import { EDIT_COMPOSER_ROOT } from '@/app/chat/composer/focus'
 import {
   readThreadScrollResizeMetrics,
   shouldReapplyFrozenThreadScrollOffset,
@@ -10,6 +11,12 @@ import {
   threadScrollStateFromMetrics,
   threadScrollTargetTop
 } from '@/store/thread-scroll'
+
+// As in NousResearch/hermes-agent 197b4c50b93, pointerdown is only intent.
+// It can be abandoned, broadcast to another pane, or absent for keyboard edits.
+export function hasInlineEditor(viewport: HTMLElement): boolean {
+  return viewport.querySelector(EDIT_COMPOSER_ROOT) !== null
+}
 
 interface ResizePinContext {
   isSelecting: (el: HTMLElement) => boolean
@@ -93,6 +100,7 @@ export function shouldAbsorbViewportGrowClamp(
     liveScrollState.kind === 'bottom' &&
     stickState.isAtBottom &&
     !el.hasAttribute('data-editing') &&
+    !hasInlineEditor(el) &&
     !isSelecting(el) &&
     threadScrollStateFromMetrics({ ...next, scrollTop: el.scrollTop }).kind === 'bottom'
   )
@@ -106,7 +114,7 @@ export interface UseThreadResizePinOptions {
   liveScrollStateRef: RefObject<ThreadScrollState>
   loadSettledRef: RefObject<boolean>
   paneVisible: boolean
-  stick: Pick<StickToBottomInstance, 'contentRef' | 'scrollRef' | 'state'>
+  stick: Pick<StickToBottomInstance, 'contentRef' | 'scrollRef' | 'state' | 'stopScroll'>
 }
 
 /**
@@ -131,7 +139,7 @@ export function useThreadResizePin({
   paneVisible,
   stick
 }: UseThreadResizePinOptions): void {
-  const { contentRef, scrollRef, state: stickState } = stick
+  const { contentRef, scrollRef, state: stickState, stopScroll } = stick
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- DOM-event cache (scroll/ResizeObserver callbacks), not an atom mirror
   useEffect(() => {
     const el = scrollRef.current
@@ -244,9 +252,11 @@ export function useThreadResizePin({
         ownPinnedScrollTop = null
       }
 
-      // Same transcript-only metric as the restore loop (resizeShouldPinBottom);
-      // use-stick-to-bottom stays the single scroll owner otherwise.
-      if (
+      // Composer clearance alone can queue the library's own follow frame.
+      // Skipping just our synchronous pin leaves that frame free to move the editor.
+      if (hasInlineEditor(el)) {
+        stopScroll()
+      } else if (
         resizeShouldPinBottom(el, previousResizeMetrics, nextResizeMetrics, {
           isSelecting,
           running: isRunningRef.current,
@@ -285,6 +295,7 @@ export function useThreadResizePin({
     loadSettledRef,
     paneVisible,
     scrollRef,
-    stickState
+    stickState,
+    stopScroll
   ])
 }
