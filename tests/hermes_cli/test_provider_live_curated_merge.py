@@ -159,3 +159,11 @@ def test_anthropic_picker_leads_with_opus_5_6_when_live_catalog_lags():
     assert result[0] == "claude-opus-5-6"
     assert result.index("claude-sonnet-5-6") < result.index("claude-sonnet-5-5")
     assert result.count("claude-opus-5-5") == 1
+
+
+def test_anthropic_without_a_model_defaults_to_opus_5_6():
+    """The first curated entry is also what "provider set, no model" resolves to, so the
+    picker order is a routing decision, not only a display one."""
+    from hermes_cli.models import get_default_model_for_provider
+
+    assert get_default_model_for_provider("anthropic") == "claude-opus-5-6"

@@ -73,7 +73,13 @@ from tui_gateway import server
     ("claude-opus-5-6", "anthropic",
      CanonicalUsage(input_tokens=100_000, output_tokens=10_000),
      Decimal("0.60")),
+    ("claude-sonnet-5-6", "anthropic",
+     CanonicalUsage(input_tokens=100_000, output_tokens=10_000),
+     Decimal("0.30")),
     # OpenRouter vendor-prefixed first-party models (including Anthropic dotted slug)
+    ("anthropic/claude-opus-5.6", "openrouter",
+     CanonicalUsage(input_tokens=100_000, output_tokens=10_000),
+     Decimal("0.60")),
     ("anthropic/claude-fable-5.2", "openrouter",
      CanonicalUsage(input_tokens=100_000, output_tokens=10_000),
      Decimal("1.20")),
