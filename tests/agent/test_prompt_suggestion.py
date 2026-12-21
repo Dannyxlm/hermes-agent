@@ -75,11 +75,14 @@ def test_clean_suggestion_structural_and_entity_gates():
     # Allows code symbols and non-English (no English-only ASCII wall!)
     assert ps.clean_suggestion("Run `pytest tests/agent` next", msgs) == "Run `pytest tests/agent` next"
     assert ps.clean_suggestion("Oui, lance le test", msgs) == "Oui, lance le test"
-    # Grounded URL passes; hallucinated URL rejected
+    # Grounded URL passes; hallucinated URL or prefix-truncated domain rejected
     assert ps.clean_suggestion("Open https://staging.example.com", msgs) == "Open https://staging.example.com"
     assert ps.clean_suggestion("Open https://evil.example.com", msgs) is None
-    # Hallucinated 2+ digit number rejected; single digit allowed
+    assert ps.clean_suggestion("Open https://staging.example.co", msgs) is None
+    # Hallucinated 2+ digit number and alphanumeric digit tokens rejected; single digit allowed
     assert ps.clean_suggestion("Ship build 99 instead", msgs) is None
+    assert ps.clean_suggestion("Approve 99USD spend", msgs) is None
+    assert ps.clean_suggestion("Switch to v2026 now", msgs) is None
     assert ps.clean_suggestion("Check step 2 first", msgs) == "Check step 2 first"
     # Leading slash command dropped
     assert ps.clean_suggestion("/clear", msgs) is None
@@ -104,13 +107,65 @@ def test_restricted_context_veto_before_capture():
     assert ps.take_capture(agent) is None
 
 
-def test_non_interactive_admission_veto():
+def test_non_interactive_admission_and_missing_stamp_veto():
+    msgs = _history(("cron tick", "Done."), ("cron tick 2", "Done again."))
+    # Explicitly False stamp rejected
     agent = _fake_agent(platform="tui")
     ps.mark_interactive_admission(agent, interactive=False, restricted=False)
-    msgs = _history(("cron tick", "Done."), ("cron tick 2", "Done again."))
     with patch.object(ps, "enabled", return_value=True):
         ps.capture_after_turn(agent, msgs, "t-1")
     assert ps.take_capture(agent) is None
+
+    # Missing admission stamp fails CLOSED on non-CLI platforms
+    unstamped = _fake_agent(platform="tui")
+    with patch.object(ps, "enabled", return_value=True):
+        ps.capture_after_turn(unstamped, msgs, "t-1")
+    assert ps.take_capture(unstamped) is None
+
+
+def test_session_data_use_and_runtime_fallback_veto_before_capture():
+    from tools.connectors.data_use import bind_session_data_use
+
+    msgs = _history(("check invoice", "Checked."), ("send update", "Ready."))
+    agent = _fake_agent()
+    ps.mark_interactive_admission(agent, interactive=True, restricted=False)
+    with bind_session_data_use({"restricted"}), patch.object(ps, "enabled", return_value=True):
+        ps.capture_after_turn(agent, msgs, "t-1")
+    assert ps.take_capture(agent) is None
+
+    for flag in ("_voice_turn_pending", "_voice_turn_unrouted", "_provider_fallback_active", "_fallback_activated"):
+        a2 = _fake_agent()
+        ps.mark_interactive_admission(a2, interactive=True, restricted=False)
+        setattr(a2, flag, True)
+        with patch.object(ps, "enabled", return_value=True):
+            ps.capture_after_turn(a2, msgs, "t-1")
+        assert ps.take_capture(a2) is None, f"expected {flag} to veto capture"
+
+
+def test_cross_profile_isolation_and_compressed_lineage():
+    store = ps.LateAttachSuggestionStore(max_sessions=8, ttl_seconds=60.0)
+    store.put("same-id", text="Profile A secret", turn_id="t1", final_assistant_row_id=5, profile_id="profile-a")
+    assert store.get_verified("same-id", latest_row_id=5, profile_id="profile-a")["text"] == "Profile A secret"
+    assert store.get_verified("same-id", latest_row_id=5, profile_id="profile-b") is None
+
+    # Compressed lineage (root -> tip2) must succeed when queried by logical root OR physical tip
+    rows = {
+        "root-1": {"source": "tui", "created_source": "tui", "user_id": "danny"},
+        "tip-2": {"source": "tui", "created_source": "tui", "user_id": "danny"},
+    }
+    fake_store = types.SimpleNamespace(
+        sessions=types.SimpleNamespace(get=lambda sid: rows.get(sid)),
+        lineage=types.SimpleNamespace(
+            lineage=lambda sid: ["root-1", "tip-2"] if sid in rows else [],
+            tip=lambda sid: "tip-2" if sid in rows else None,
+        ),
+    )
+    assert ps.is_eligible_session_lineage(fake_store, "root-1") is True
+    assert ps.is_eligible_session_lineage(fake_store, "tip-2") is True
+
+    # If root was cron, child tip must fail
+    rows["root-1"] = {"source": "cron", "created_source": "cron", "user_id": "cron-owner"}
+    assert ps.is_eligible_session_lineage(fake_store, "tip-2") is False
 
 
 def test_is_direct_interactive_session_rejects_automated_and_rooms():

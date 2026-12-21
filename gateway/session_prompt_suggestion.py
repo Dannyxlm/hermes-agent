@@ -5,7 +5,7 @@ One shared warm-cache predictor (:mod:`agent.prompt_suggestion`) with two thin p
 2. Legacy mobile/desktop sidecar in ``tui_gateway`` (:func:`offer_after_sidecar_idle`,
    :func:`publish_sidecar_suggestion`), ensuring Hermex Ava iOS receives both live ``prompt.suggestion``
    frames AND verified late-attach hydration on ``session.resume`` / ``session.stream.snapshot`` even when
-   ``ws.scope["hermes.session_authority_disabled"] = True``.
+   ``ws.scope["hermes.session_authority_disabled"] = True``, including under compute-host isolation.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import threading
 from typing import Any, Callable, Optional
 
 from agent.prompt_suggestion import (
+    has_restricted_context,
     is_direct_interactive_session,
     is_eligible_session_lineage,
     late_attach_store,
@@ -26,18 +27,56 @@ from agent.prompt_suggestion import (
 logger = logging.getLogger(__name__)
 
 
-def _receipt_rows(receipt: Any) -> tuple[Optional[int], Optional[int], bool]:
-    """Return ``(user_row_id, final_assistant_row_id, restricted_context)`` from a persisted_turn receipt."""
+def _receipt_rows(receipt: Any) -> tuple[Optional[int], Optional[int]]:
+    """Return ``(user_row_id, final_assistant_row_id)`` from a complete persisted_turn receipt."""
     if not isinstance(receipt, dict) or not receipt.get("complete"):
-        return None, None, bool(isinstance(receipt, dict) and receipt.get("restricted_context"))
+        return None, None
     uid = receipt.get("user_row_id")
     aid = receipt.get("final_assistant_row_id")
-    restricted = bool(receipt.get("restricted_context"))
     return (
         uid if type(uid) is int and uid > 0 else None,
         aid if type(aid) is int and aid > 0 else None,
-        restricted,
     )
+
+
+def _canonical_profile_id(authority: Any) -> str:
+    return str(getattr(authority, "profile_id", "") or getattr(authority, "profile_home", "") or "")
+
+
+def _sidecar_profile_id(session: dict) -> str:
+    return str(session.get("profile_home") or "")
+
+
+def _canonical_store(authority: Any) -> Any:
+    return getattr(authority, "persistence", None) or getattr(authority, "store", None)
+
+
+def _canonical_physical_tip(authority: Any, ref: Any) -> str:
+    fn = getattr(authority, "physical_target", None)
+    if callable(fn):
+        try:
+            tip = fn(ref)
+            if isinstance(tip, str) and tip:
+                return tip
+        except Exception:  # health: allow BLE001 -- fall back to ref.session_id
+            pass
+    return str(getattr(ref, "session_id", "") or "")
+
+
+def _active_watermark_row_id(store: Any, session_id: str) -> Optional[int]:
+    """Read the authoritative durable newest active row id; returns None on any unavailability."""
+    if store is None or not session_id:
+        return None
+    messages = getattr(store, "messages", None)
+    watermark_fn = getattr(messages, "active_watermark", None) if messages is not None else None
+    if not callable(watermark_fn):
+        return None
+    try:
+        wm = watermark_fn(session_id)
+        last_active = getattr(wm, "last_active", None)
+        return last_active if type(last_active) is int and last_active > 0 else None
+    except Exception:  # health: allow BLE001 -- fail closed on storage errors
+        return None
 
 
 def retire_or_offer_at_idle(authority, ref, live) -> None:
@@ -48,9 +87,9 @@ def retire_or_offer_at_idle(authority, ref, live) -> None:
 
 
 def _canonical_session_eligible(authority, ref) -> bool:
-    store = getattr(authority, "persistence", None) or getattr(authority, "store", None)
+    store = _canonical_store(authority)
     if store is None:
-        return True
+        return False
     return is_eligible_session_lineage(store, ref.session_id)
 
 
@@ -62,19 +101,19 @@ def offer_after_idle(authority, ref, live) -> None:
         logger.debug("prompt suggestion: no agent for %s", ref.session_id, exc_info=True)
         return
     try:
-        capture = take_capture(agent) if agent is not None else None
-        if capture is None:
-            return
         with live.event_stream.lock:
             anchor = live.event_stream.settled_turn
             receipt = getattr(live.event_stream, "settled_receipt", None)
-        if anchor is None:
-            return
-        user_row_id, final_assistant_row_id, restricted = _receipt_rows(receipt)
-        if restricted:
+        if anchor is None or agent is None:
             return
         if not _canonical_session_eligible(authority, ref):
             return
+        capture = take_capture(agent)
+        if capture is None:
+            return
+        if has_restricted_context(agent, capture.messages):
+            return
+        user_row_id, final_assistant_row_id = _receipt_rows(receipt)
         # Allow generation without an active transport ONLY when a complete persisted receipt exists
         # for verified late-attach delivery; otherwise require an attached viewer like upstream.
         has_live_viewer = bool(live.event_stream.fanout.has_transports())
@@ -119,6 +158,7 @@ def publish_suggestion(
     audit_info: Optional[dict[str, Any]] = None,
 ) -> bool:
     """Publish ``text`` for ``anchor`` only while the canonical session is still idle on that turn."""
+    profile_id = _canonical_profile_id(authority)
     with live.event_stream.lock:
         if authority.sessions.get(session_id) is not live or live.event_stream.settled_turn is not anchor:
             return False
@@ -130,6 +170,7 @@ def publish_suggestion(
                 turn_id=turn_id,
                 final_assistant_row_id=final_assistant_row_id,
                 user_row_id=user_row_id,
+                profile_id=profile_id,
             )
         published = bool(live.event_stream.publish(
             session_id, {"text": text, "turn_id": turn_id}, event_type="prompt.suggestion"))
@@ -147,12 +188,9 @@ def _sidecar_session_eligible(session: dict, persistence: Any = None) -> bool:
     if session.get("_hosted_room_task") is not None:
         return False
     session_key = str(session.get("session_key") or "")
-    if persistence is not None and session_key:
-        return is_eligible_session_lineage(persistence, session_key)
-    source = session.get("source")
-    if source and not is_direct_interactive_session({"source": source, "created_source": source}):
+    if persistence is None or not session_key:
         return False
-    return True
+    return is_eligible_session_lineage(persistence, session_key)
 
 
 def offer_after_sidecar_idle(
@@ -166,18 +204,18 @@ def offer_after_sidecar_idle(
 ) -> bool:
     """Legacy mobile/desktop sidecar hook (runs off-loop once a tui_gateway turn settles idle)."""
     try:
-        agent = session.get("agent")
-        capture = take_capture(agent) if agent is not None else None
-        if capture is None:
-            return False
-        user_row_id, final_assistant_row_id, restricted = _receipt_rows(persisted_turn)
-        if restricted:
-            return False
         if not _sidecar_session_eligible(session, persistence=persistence):
             return False
         with session["history_lock"]:
-            if session.get("running") or session.get("_settled_turn_id") != turn_id:
+            if session.get("running") or session.get("_closing") or session.get("_settled_turn_id") != turn_id:
                 return False
+            if session.get("_settled_restricted"):
+                return False
+            agent = session.get("agent")
+            capture = take_capture(agent) if agent is not None else None
+        if capture is None or has_restricted_context(agent, capture.messages):
+            return False
+        user_row_id, final_assistant_row_id = _receipt_rows(persisted_turn)
 
         def run():
             try:
@@ -218,11 +256,14 @@ def publish_sidecar_suggestion(
     final_assistant_row_id: Optional[int] = None,
     audit_info: Optional[dict[str, Any]] = None,
 ) -> bool:
-    """Publish ``prompt.suggestion`` on a legacy sidecar session only while still idle on ``turn_id``."""
+    """Publish ``prompt.suggestion`` on a legacy sidecar session only while still idle on ``turn_id``.
+    Transport writes run OUTSIDE ``history_lock`` so slow sockets never block turn state."""
     session_key = str(session.get("session_key") or sid)
+    profile_id = _sidecar_profile_id(session)
     with session["history_lock"]:
         if session.get("running") or session.get("_closing") or session.get("_settled_turn_id") != turn_id:
             return False
+        compute_transport = session.get("_compute_host_transport")
         if final_assistant_row_id is not None:
             late_attach_store.put(
                 session_key,
@@ -230,6 +271,7 @@ def publish_sidecar_suggestion(
                 turn_id=turn_id,
                 final_assistant_row_id=final_assistant_row_id,
                 user_row_id=user_row_id,
+                profile_id=profile_id,
             )
             if sid != session_key:
                 late_attach_store.put(
@@ -238,11 +280,39 @@ def publish_sidecar_suggestion(
                     turn_id=turn_id,
                     final_assistant_row_id=final_assistant_row_id,
                     user_row_id=user_row_id,
+                    profile_id=profile_id,
                 )
-        emit_fn("prompt.suggestion", sid, {"text": text, "turn_id": turn_id})
         if capture is not None:
             note_published(capture, text, turn_id=turn_id, shown_immediately=False, audit_info=audit_info)
-        return True
+    # Mirror verified late-attach receipt to parent gateway when executing inside a compute-host child.
+    if compute_transport is not None and final_assistant_row_id is not None:
+        try:
+            compute_transport.write({
+                "jsonrpc": "2.0",
+                "method": "compute_host.prompt_suggestion",
+                "params": {
+                    "session_id": sid,
+                    "session_key": session_key,
+                    "profile_id": profile_id,
+                    "text": text,
+                    "turn_id": turn_id,
+                    "final_assistant_row_id": final_assistant_row_id,
+                    "user_row_id": user_row_id,
+                },
+            })
+        except Exception:  # health: allow BLE001 -- best-effort parent mirror
+            logger.debug("compute_host.prompt_suggestion mirror failed for %s", sid, exc_info=True)
+    emit_fn("prompt.suggestion", sid, {"text": text, "turn_id": turn_id})
+    return True
+
+
+def has_cached_sidecar_suggestion(sid: str, session: Optional[dict]) -> bool:
+    """Fast O(1) pre-check before opening SQLite on resume/snapshot."""
+    if not session or session.get("running") or session.get("_closing"):
+        return False
+    profile_id = _sidecar_profile_id(session)
+    session_key = str(session.get("session_key") or sid)
+    return late_attach_store.has_any_entry((session_key, sid), profile_id=profile_id)
 
 
 def verified_late_attach_for_session(
@@ -252,19 +322,21 @@ def verified_late_attach_for_session(
     latest_row_id: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """Return a verified late-attach ``prompt_suggestion`` dict for an idle session, else None.
-    Fails closed when the session is running, closing, or ``latest_row_id`` does not match."""
+    Fails CLOSED when the session is running, closing, or ``latest_row_id`` is missing/mismatched."""
     if not session or session.get("running") or session.get("_closing"):
         return None
+    if latest_row_id is None or type(latest_row_id) is not int or latest_row_id <= 0:
+        return None
+    profile_id = _sidecar_profile_id(session)
     session_key = str(session.get("session_key") or sid)
-    if latest_row_id is None:
-        receipt = session.get("_settled_persisted_turn")
-        if isinstance(receipt, dict) and receipt.get("complete"):
-            rid = receipt.get("final_assistant_row_id")
-            if type(rid) is int and rid > 0:
-                latest_row_id = rid
     for key in (session_key, sid):
         if key:
-            found = late_attach_store.get_verified(key, latest_row_id=latest_row_id, require_receipt=True)
+            found = late_attach_store.get_verified(
+                key,
+                latest_row_id=latest_row_id,
+                require_receipt=True,
+                profile_id=profile_id,
+            )
             if found is not None:
                 return found
     return None
@@ -277,29 +349,21 @@ def verified_late_attach_for_canonical(
     *,
     running: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Return a verified late-attach ``prompt_suggestion`` dict for an idle canonical session, else None."""
+    """Return a verified late-attach ``prompt_suggestion`` dict for an idle canonical session, else None.
+    Zero DB I/O when nothing is cached; fails CLOSED if persistence or watermark lookup is unavailable."""
     if running or live is None or getattr(live, "closed_stamp", None) is not None:
         return None
-    latest_row_id: Optional[int] = None
-    store = getattr(authority, "persistence", None) or getattr(authority, "store", None)
-    if store is not None:
-        try:
-            getter = getattr(store, "get_latest_message_row_id", None)
-            if callable(getter):
-                rid = getter(ref.session_id)
-                if type(rid) is int and rid > 0:
-                    latest_row_id = rid
-        except Exception:  # health: allow BLE001 -- fall back to receipt row id
-            latest_row_id = None
+    profile_id = _canonical_profile_id(authority)
+    if not late_attach_store.has_entry(ref.session_id, profile_id=profile_id):
+        return None
+    store = _canonical_store(authority)
+    physical_tip = _canonical_physical_tip(authority, ref)
+    latest_row_id = _active_watermark_row_id(store, physical_tip)
     if latest_row_id is None:
-        with live.event_stream.lock:
-            receipt = getattr(live.event_stream, "settled_receipt", None)
-        _, aid, restricted = _receipt_rows(receipt)
-        if restricted:
-            return None
-        latest_row_id = aid
+        return None
     return late_attach_store.get_verified(
         ref.session_id,
         latest_row_id=latest_row_id,
         require_receipt=True,
+        profile_id=profile_id,
     )

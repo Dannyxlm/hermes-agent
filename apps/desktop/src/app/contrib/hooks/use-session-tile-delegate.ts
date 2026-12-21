@@ -713,10 +713,8 @@ export function useSessionTileDelegate({
         const info = resumed?.info
         recordSessionWriteVerdict(storedSessionId, resumed.writable ?? info?.writable, verdictScope)
         applyRuntimeInfo(info, { foreground: false, owner, controlScope: verdictScope })
-        if (!(resumed.running ?? info?.running) && resumed.prompt_suggestion) {
-          hydrateSessionPromptSuggestion(runtimeId, resumed.prompt_suggestion)
-        }
 
+        let resolvedRunning = Boolean(resumed.running ?? info?.running)
         updateSessionState(
           runtimeId,
           state => {
@@ -725,6 +723,7 @@ export function useSessionTileDelegate({
             const previousMessages = state.messages.length > 0 ? state.messages : baselineMessages
             const busyChangedWhileResuming = busyChangedDuringResume(state, baselineState)
             const running = resolveResumedBusy(resumed.running ?? info?.running, busyChangedWhileResuming)
+            resolvedRunning = running
             const messages = resolveResumedTileMessages({
               authoritativeSnapshot,
               baselineMessages,
@@ -755,6 +754,10 @@ export function useSessionTileDelegate({
           },
           storedSessionId
         )
+
+        if (!resolvedRunning && resumed.prompt_suggestion) {
+          hydrateSessionPromptSuggestion(runtimeId, resumed.prompt_suggestion)
+        }
 
         return runtimeId
       },

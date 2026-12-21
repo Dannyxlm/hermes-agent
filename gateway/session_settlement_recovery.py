@@ -323,7 +323,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
     delivery (or a failed attempt), tracked separately so it cannot delay the FIFO.
     """
     admission_id = row['admission_id']
-    settled, discarded = None, False
+    settled, discarded, captured = None, False, None
     try:
         settlement = {}
         try:
@@ -394,10 +394,16 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             # a versioned viewer fence would discard them as late frames.
             with live.event_stream.lock:
                 live.event_stream.execution = {}
-                live.event_stream.settled_turn = live.event_stream.turn_segments if settled is not None and not discarded else None
+                _completed_cleanly = (
+                    settled is not None
+                    and not discarded
+                    and (settled.get('outcome') == 'completed' if isinstance(settled, dict) else True)
+                )
+                live.event_stream.settled_turn = live.event_stream.turn_segments if _completed_cleanly else None
+                _captured_result = (captured or {}).get('result') if isinstance(captured, dict) else None
                 live.event_stream.settled_receipt = (
-                    (response.get('persisted_turn') if isinstance(response, dict) else None)
-                    if settled is not None and not discarded else None
+                    (_captured_result.get('persisted_turn') if isinstance(_captured_result, dict) else None)
+                    if _completed_cleanly else None
                 )
                 live.event_stream.turn_segments = None
             authority.pending_stops.pop(ref.session_id, None)

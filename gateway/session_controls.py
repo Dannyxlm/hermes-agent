@@ -326,6 +326,7 @@ class AuthorityConnection:
                     'setup.status': self.setup_status, 'setup.runtime_check': self.setup_runtime_check,
                     'session.resume': self.resume, 'session.detach': self.detach,
                     'prompt.submit': self.submit,
+                    'prompt.suggestion.shown': self.prompt_suggestion_shown,
                     'prompt.receipt': self.receipt, 'prompt.cancel': self.cancel,
                     'prompt.resolve_unknown': self.resolve_unknown,
                     'session.interrupt': self.interrupt, 'session.events.since': self.events_since,
@@ -504,6 +505,27 @@ class AuthorityConnection:
                                  params.get('session_id'), exc)
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
                 'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}}
+
+    async def prompt_suggestion_shown(self, ref, params):
+        """Canonical impression receipt: mark the session's active pending suggestion as visibly shown."""
+        from agent.prompt_suggestion import note_shown, note_shown_for_session
+        session_id = str(params.get('session_id') or ref.session_id or '')
+        if not session_id or (session_id not in self.subscriptions and session_id not in self.authority.sessions):
+            raise AuthorityRefusal('not_found')
+        turn_id_raw = params.get('turn_id')
+        turn_id = turn_id_raw if isinstance(turn_id_raw, str) and turn_id_raw else None
+        agent = None
+        try:
+            agent = self.authority.agent(ref)
+        except Exception:
+            agent = None
+        recorded = note_shown(agent, turn_id)
+        profile_id = str(getattr(self.authority, 'profile_id', '') or '')
+        if turn_id:
+            recorded = note_shown_for_session(
+                session_id, turn_id, profile_id=profile_id, require_pending=not recorded
+            ) or recorded
+        return {'recorded': bool(recorded)}
 
     async def a2a_forward(self, ref, params):
         from gateway.session_a2a import forward

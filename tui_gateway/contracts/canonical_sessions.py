@@ -12,6 +12,7 @@ from .connectors_operation import ConnectionRequestPayload
 from .sessions import OpenRequestEntry, TodoState
 from .canonical import (AdmissionStatus, CanonicalClientLabel, CanonicalSessionRef, PromptResponseResult,
                         SessionInventoryFields)
+from .prompt_voice import PromptSuggestionShownParams, PromptSuggestionShownResult
 from .registry import canonical_method
 
 
@@ -417,6 +418,7 @@ for _name, _params, _result in (
     ('session.redirect', CanonicalCorrectionParams, CanonicalCorrectionResult),
     ('session.events.since', CanonicalEventsParams, CanonicalEventsResult),
     ('prompt.submit', CanonicalSubmitParams, CanonicalSubmitResult),
+    ('prompt.suggestion.shown', PromptSuggestionShownParams, PromptSuggestionShownResult),
     ('approval.respond', CanonicalApprovalParams, PromptResponseResult),
 ):
     canonical_method(_name, params=_params, result=_result)

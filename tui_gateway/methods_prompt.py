@@ -718,7 +718,7 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, 
 
 def _run_after_agent_ready(
     rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author=None,
-    image_paths=None, auto_continue=True,
+    image_paths=None, auto_continue=True, interactive_submit=False,
 ):
     """Turn thread body: patient wait for a deferred build (a slow build must not eat the
     accepted in-flight message), then run."""
@@ -750,7 +750,7 @@ def _run_after_agent_ready(
     _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
         terminal_callback=hosted_terminal_callback, turn_author=turn_author, image_paths=image_paths,
-        auto_continue=auto_continue)
+        auto_continue=auto_continue, interactive_submit=interactive_submit)
 
 
 _TRUNCATION_PARAMS = (
@@ -1033,7 +1033,7 @@ def _submit_busy_prompt(
 
 def _dispatch_submit_isolated(
     rid, sid, session, params, text, display_kind, display_metadata, image_paths,
-    turn_author, survivor_fields, auto_continue=True,
+    turn_author, survivor_fields, auto_continue=True, interactive_submit=False,
 ):
     if turn_author:
         logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
@@ -1060,7 +1060,7 @@ def _dispatch_submit_isolated(
     _mobile_push_note_submission(session, params)
     isolated_response = _submit_prompt_to_compute_host(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
-        image_paths=image_paths, auto_continue=auto_continue)
+        image_paths=image_paths, auto_continue=auto_continue, interactive_submit=interactive_submit)
     if not isolated_response.get("error"):
         # The truncation already happened inline above (memory + DB).
         isolated_response["result"].update(survivor_fields)
@@ -1187,6 +1187,13 @@ def _dispatch_admitted_submit(
     rid, sid, session, params, text, display_kind, display_metadata, image_paths, operations, receipts,
     attachment_admission, turn_isolation, turn_author, survivor_fields, hosted_terminal_callback,
 ):
+    _human_interactive_submit = (
+        hosted_terminal_callback is None
+        and turn_author is None
+        and display_kind != "hidden"
+        and not params.get("voice_turn")
+        and session.get("_hosted_room_task") is None
+    )
     if turn_isolation:
         if (err := _fence_submit_attachments(rid, session, operations, receipts)) is not None:
             return err
@@ -1195,7 +1202,8 @@ def _dispatch_admitted_submit(
         with _submit_stage("isolated_dispatch"):
             isolated_response = _dispatch_submit_isolated(
                 rid, sid, session, params, text, display_kind, display_metadata, image_paths,
-                turn_author, survivor_fields, auto_continue=not bool(receipts))
+                turn_author, survivor_fields, auto_continue=not bool(receipts),
+                interactive_submit=_human_interactive_submit)
         if isolated_response is not None:
             if isolated_response.get("error", {}).get("data", {}).get("dispatch_refused"):
                 if operations is not None:
@@ -1229,7 +1237,8 @@ def _dispatch_admitted_submit(
     run_thread = spawn_context_thread(
         target=lambda: _run_after_agent_ready(
             rid, sid, session, text, display_kind, display_metadata, hosted_terminal_callback, turn_author,
-            image_paths=image_paths, auto_continue=not bool(receipts)),
+            image_paths=image_paths, auto_continue=not bool(receipts),
+            interactive_submit=_human_interactive_submit),
         name=f"prompt-{sid}", daemon=True)
     # Handle lets session.interrupt tell a live turn from a stuck `running` flag.
     session["_run_thread"] = run_thread

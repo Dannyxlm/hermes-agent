@@ -1181,6 +1181,10 @@ export function useSessionActions({
 
               const runtimeInfo = applyRuntimeInfo(activated.info, { owner: sessionOwner, controlScope: verdictScope, sessionId: cachedRuntimeId })
 
+              if (!activated.running && activated.prompt_suggestion) {
+                hydrateSessionPromptSuggestion(cachedRuntimeId, activated.prompt_suggestion)
+              }
+
               // `omit_messages` means the response carries NO transcript, not
               // an empty one — the cache is the base and the live projection is
               // a tail to graft onto it. Reconciling against the empty list

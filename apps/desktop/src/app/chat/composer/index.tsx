@@ -1494,6 +1494,7 @@ export function ChatBar({
       sessionLoading ||
       voiceConversationActive,
     busy,
+    composingRef,
     draftRef,
     editorRef,
     insertText,

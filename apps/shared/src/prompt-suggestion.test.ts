@@ -68,6 +68,17 @@ describe('prompt-suggestion shared tracker', () => {
       turn_id: 't-slash'
     })
     expect(offeredPromptSuggestion(slash, { hasDraft: false })).toBeNull()
+
+    // Delayed snapshot for an older turn never overwrites a newer completed turn
+    let newer = trackPromptSuggestion(EMPTY_PROMPT_SUGGESTION, { payload: { turn_id: 't-new' }, type: 'message.start' })
+    newer = trackPromptSuggestion(newer, { type: 'message.complete' })
+    const afterStale = hydratePromptSuggestionSnapshot(newer, {
+      final_assistant_row_id: 10,
+      text: 'Old stale prompt',
+      turn_id: 't-old'
+    })
+    expect(offeredPromptSuggestion(afterStale, { hasDraft: false })).toBeNull()
+    expect(afterStale.turnId).toBe('t-new')
   })
 
   it('checks key acceptance with IME and menu guards', () => {

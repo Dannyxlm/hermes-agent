@@ -360,16 +360,23 @@ async def execute_admission(authority, ref, row):
     author_token = admission_author.set(author if author is not None else row_turn_author(local_policy, row))
     from gateway.session_operator import is_viewer_input
     from agent.prompt_suggestion import _interactive_admission_var, _restricted_turn_var
+    _payload = row['payload'] if isinstance(row.get('payload'), dict) else {}
+    _display_kind = (_payload.get('display_v1') or {}).get('kind') or _payload.get('display_kind')
+    _voice_turn = bool((_payload.get('surface_v1') or {}).get('voice_turn') or _payload.get('voice_turn'))
+    _temp_override = bool((_payload.get('cli_turn_v1') or {}).get('model_override'))
     _is_interactive_viewer = (
         is_viewer_input(row)
         and not event.internal
         and not is_api
-        and row['payload'].get('local_automation_v1') is None
-        and row['payload'].get('api_turn_v1') is None
+        and _display_kind not in ('hidden', 'internal_notification')
+        and not _voice_turn
+        and _payload.get('local_automation_v1') is None
+        and _payload.get('api_turn_v1') is None
     )
     _is_restricted_turn = bool(
-        row['payload'].get('voice_turn')
-        or (row['payload'].get('display_v1') or {}).get('data_use')
+        _voice_turn
+        or _temp_override
+        or (_payload.get('display_v1') or {}).get('data_use')
     )
     ps_interactive_token = _interactive_admission_var.set(_is_interactive_viewer)
     ps_restricted_token = _restricted_turn_var.set(_is_restricted_turn)

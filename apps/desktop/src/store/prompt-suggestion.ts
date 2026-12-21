@@ -30,6 +30,11 @@ export function markPromptSuggestionImpressionReported(sessionId: string, turnId
   return true
 }
 
+/** Release an impression key when the RPC failed before acknowledgement so reconnects can retry. */
+export function unmarkPromptSuggestionImpressionReported(sessionId: string, turnId: string): void {
+  reportedImpressions.delete(`${sessionId}:${turnId}`)
+}
+
 function updateTrack(sessionId: null | string | undefined, fn: (current: PromptSuggestionTrack) => PromptSuggestionTrack): void {
   if (!sessionId) {
     return

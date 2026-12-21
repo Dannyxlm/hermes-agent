@@ -100,7 +100,9 @@ export function trackPromptSuggestion(
   return track
 }
 
-/** Seed a track directly from a verified idle `session.resume` / `session.stream.snapshot` payload. */
+/** Seed a track directly from a verified idle `session.resume` / `session.stream.snapshot` payload.
+ *  Refuses to overwrite an in-flight or already-settled different turn so a delayed snapshot never
+ *  replaces a newer completed turn. */
 export function hydratePromptSuggestionSnapshot(
   track: PromptSuggestionTrack,
   snapshot: null | PromptSuggestionSnapshot | undefined
@@ -120,8 +122,8 @@ export function hydratePromptSuggestionSnapshot(
     return track
   }
 
-  // If a newer turn is already running locally, ignore the snapshot.
-  if (track.turnId !== null && track.turnId !== rawTurnId && !track.turnDone) {
+  // Never let a delayed snapshot overwrite a different running OR already-completed live turn.
+  if (track.turnId !== null && track.turnId !== rawTurnId) {
     return track
   }
 

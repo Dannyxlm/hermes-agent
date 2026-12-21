@@ -367,9 +367,11 @@ class ComputeHost:
             # Handled provider failures also return through turn.end. Carry the runner's
             # actual disposition, not transcript text, back to the parent-owned queue receipt.
             terminal = {}
+            session["_compute_host_transport"] = self._transport
             accepted = server._run_prompt_submit(
                 request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
                 auto_continue=frame.get("auto_continue", True),
+                interactive_submit=bool(frame.get("interactive_submit", False)),
                 display_metadata=(frame.get("display_metadata")
                                   if isinstance(frame.get("display_metadata"), dict) else None),
                 **({"terminal_callback": terminal.update} if frame.get("queue_input_id") else {}))

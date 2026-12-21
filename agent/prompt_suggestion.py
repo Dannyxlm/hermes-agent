@@ -27,6 +27,7 @@ import re
 import threading
 import time
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from agent.prompt_caching import declared_cache_spec
 
@@ -71,7 +72,17 @@ _LABEL = re.compile(r"^(?:suggestion|prediction|next|user|me)\s*:\s*", re.IGNORE
 _ASSISTANT_VOICE = re.compile(r"^(?:i'll|i will|let me|here's|here is|you can|you could|you should)\b", re.IGNORECASE)
 _NO_ANSWER = frozenset({"none", "no suggestion", "nothing", "n/a"})
 _URL_RE = re.compile(r"https?://[^\s<>\"'()]+", re.IGNORECASE)
-_MULTI_DIGIT_RE = re.compile(r"\b\d{2,}\b")
+_ALNUM_DIGITS_RE = re.compile(r"[A-Za-z]*\d{2,}[A-Za-z]*")
+
+
+def _normalize_profile_id(profile_id: Optional[str]) -> str:
+    raw = str(profile_id or "").strip()
+    if not raw:
+        return ""
+    try:
+        return str(Path(raw).resolve()) if os.path.isabs(raw) else raw
+    except Exception:
+        return raw
 
 
 @dataclass
@@ -104,13 +115,14 @@ class LateAttachSuggestion:
 
 
 class LateAttachSuggestionStore:
-    """Bounded LRU store (max 64 sessions, 15m TTL) for late-attaching mobile/desktop clients."""
+    """Bounded LRU store (max 64 sessions, 15m TTL) for late-attaching mobile/desktop clients,
+    strictly scoped by ``(profile_id, session_id)`` so profiles never share cached offers."""
 
     def __init__(self, max_sessions: int = _LATE_ATTACH_MAX_SESSIONS, ttl_seconds: float = _LATE_ATTACH_TTL_SECONDS):
         self._max_sessions = max_sessions
         self._ttl_seconds = ttl_seconds
         self._lock = threading.Lock()
-        self._items: OrderedDict[str, LateAttachSuggestion] = OrderedDict()
+        self._items: OrderedDict[tuple[str, str], LateAttachSuggestion] = OrderedDict()
 
     def _prune_locked(self, now: float) -> None:
         expired = [k for k, v in self._items.items() if now - v.created_at > self._ttl_seconds]
@@ -125,14 +137,16 @@ class LateAttachSuggestionStore:
         turn_id: str,
         final_assistant_row_id: Optional[int] = None,
         user_row_id: Optional[int] = None,
+        profile_id: str = "",
     ) -> None:
         if not session_id or not text or not turn_id:
             return
+        key = (_normalize_profile_id(profile_id), str(session_id))
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
-            self._items.pop(session_id, None)
-            self._items[session_id] = LateAttachSuggestion(
+            self._items.pop(key, None)
+            self._items[key] = LateAttachSuggestion(
                 text=text,
                 turn_id=turn_id,
                 final_assistant_row_id=final_assistant_row_id,
@@ -142,11 +156,41 @@ class LateAttachSuggestionStore:
             while len(self._items) > self._max_sessions:
                 self._items.popitem(last=False)
 
-    def invalidate(self, session_id: str) -> None:
+    def invalidate(self, session_id: str, *, profile_id: Optional[str] = None) -> None:
         if not session_id:
             return
         with self._lock:
-            self._items.pop(session_id, None)
+            if profile_id is None:
+                for k in [k for k in self._items if k[1] == str(session_id)]:
+                    self._items.pop(k, None)
+            else:
+                self._items.pop((_normalize_profile_id(profile_id), str(session_id)), None)
+
+    def has_entry(self, session_id: str, *, profile_id: str = "") -> bool:
+        if not session_id:
+            return False
+        key = (_normalize_profile_id(profile_id), str(session_id))
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            return key in self._items
+
+    def has_any_entry(self, session_ids: tuple[str, ...], *, profile_id: str = "") -> bool:
+        norm_profile = _normalize_profile_id(profile_id)
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            return any(bool(sid) and (norm_profile, str(sid)) in self._items for sid in session_ids)
+
+    def matches_turn(self, session_id: str, turn_id: str, *, profile_id: str = "") -> bool:
+        if not session_id or not turn_id:
+            return False
+        key = (_normalize_profile_id(profile_id), str(session_id))
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            item = self._items.get(key)
+            return item is not None and item.turn_id == str(turn_id)
 
     def get_verified(
         self,
@@ -154,39 +198,50 @@ class LateAttachSuggestionStore:
         *,
         latest_row_id: Optional[int] = None,
         require_receipt: bool = True,
+        profile_id: str = "",
     ) -> Optional[dict[str, Any]]:
         """Return late-attach payload only when fresh and verified against the session's newest row.
         Fails closed when ``require_receipt`` is True and the receipt or latest row id is missing/mismatched."""
         if not session_id:
             return None
+        key = (_normalize_profile_id(profile_id), str(session_id))
         now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
-            item = self._items.get(session_id)
+            item = self._items.get(key)
             if item is None:
                 return None
             if require_receipt:
                 if item.final_assistant_row_id is None or latest_row_id is None:
                     return None
                 if item.final_assistant_row_id != latest_row_id:
-                    self._items.pop(session_id, None)
+                    self._items.pop(key, None)
                     return None
-            self._items.move_to_end(session_id)
+            self._items.move_to_end(key)
             return item.to_payload()
 
 
 late_attach_store = LateAttachSuggestionStore()
 _shown_impressions_lock = threading.Lock()
-_shown_impressions: dict[tuple[str, str], float] = {}
+_shown_impressions: dict[tuple[str, str, str], float] = {}
 _SHOWN_IMPRESSIONS_MAX = 256
 
 
-def note_shown_for_session(session_id: str, turn_id: Optional[str]) -> bool:
-    """Record a client impression receipt keyed by ``(session_id, turn_id)`` so BOTH canonical
-    session-authority and legacy sidecar sessions settle ``shown=True`` without holding an agent ref."""
+def note_shown_for_session(
+    session_id: str,
+    turn_id: Optional[str],
+    *,
+    profile_id: str = "",
+    require_pending: bool = False,
+) -> bool:
+    """Record a client impression receipt keyed by ``(profile_id, session_id, turn_id)`` so BOTH
+    canonical session-authority and legacy sidecar sessions settle ``shown=True`` safely."""
     if not session_id or not turn_id:
         return False
-    key = (str(session_id), str(turn_id))
+    norm_profile = _normalize_profile_id(profile_id)
+    if require_pending and not late_attach_store.matches_turn(session_id, turn_id, profile_id=norm_profile):
+        return False
+    key = (norm_profile, str(session_id), str(turn_id))
     with _shown_impressions_lock:
         _shown_impressions.pop(key, None)
         _shown_impressions[key] = time.time()
@@ -195,10 +250,10 @@ def note_shown_for_session(session_id: str, turn_id: Optional[str]) -> bool:
     return True
 
 
-def _consume_shown_for_session(session_id: str, turn_id: Optional[str]) -> bool:
+def _consume_shown_for_session(session_id: str, turn_id: Optional[str], *, profile_id: str = "") -> bool:
     if not session_id or not turn_id:
         return False
-    key = (str(session_id), str(turn_id))
+    key = (_normalize_profile_id(profile_id), str(session_id), str(turn_id))
     with _shown_impressions_lock:
         return _shown_impressions.pop(key, None) is not None
 
@@ -251,18 +306,27 @@ def is_direct_interactive_session(row: Any) -> bool:
 
 
 def is_eligible_session_lineage(store: Any, session_id: str) -> bool:
-    """Verify both lineage tip AND root pass ``is_direct_interactive_session``."""
+    """Verify both lineage root AND physical tip pass ``is_direct_interactive_session``.
+    Works when ``session_id`` is either the logical root (canonical authority after compression)
+    or the physical tip (sidecar)."""
     if store is None or not session_id:
         return False
     try:
-        tip = store.sessions.get(session_id)
-        if not is_direct_interactive_session(tip):
-            return False
         chain = store.lineage.lineage(session_id)
-        if not chain or chain[-1] != session_id:
+        if not chain:
             return False
-        root = tip if chain[0] == session_id else store.sessions.get(chain[0])
-        return is_direct_interactive_session(root)
+        tip_fn = getattr(store.lineage, "tip", None)
+        physical_tip_id = tip_fn(session_id) if callable(tip_fn) else chain[-1]
+        if not physical_tip_id:
+            physical_tip_id = chain[-1]
+        root_id = chain[0]
+        if session_id not in (root_id, physical_tip_id) and session_id not in chain:
+            return False
+        root = store.sessions.get(root_id)
+        if not is_direct_interactive_session(root):
+            return False
+        tip = root if physical_tip_id == root_id else store.sessions.get(physical_tip_id)
+        return is_direct_interactive_session(tip)
     except Exception:
         return False
 
@@ -272,11 +336,26 @@ def has_restricted_context(agent: Any, messages: list[dict[str, Any]]) -> bool:
     temporary model overrides, or fallback-routed turns to a suggestion fork."""
     if _restricted_turn_var.get() or getattr(agent, _RESTRICTED_TURN_ATTR, False):
         return True
-    if getattr(agent, "_voice_turn_active", False) or getattr(agent, "voice_turn", False):
+    try:
+        from tools.connectors.data_use import session_data_use
+        if session_data_use():
+            return True
+    except Exception:
+        pass
+    if (
+        getattr(agent, "_voice_turn_pending", False)
+        or getattr(agent, "_voice_turn_unrouted", False)
+        or getattr(agent, "_voice_turn_active", False)
+        or getattr(agent, "voice_turn", False)
+    ):
         return True
     if getattr(agent, "_one_turn_model_restore", None) is not None:
         return True
-    if getattr(agent, "_served_fallback_route", False):
+    if (
+        getattr(agent, "_provider_fallback_active", False)
+        or getattr(agent, "_fallback_activated", False)
+        or getattr(agent, "_served_fallback_route", False)
+    ):
         return True
     for message in messages:
         if not isinstance(message, dict):
@@ -411,7 +490,10 @@ def _score_offer(agent: Any, state: _Backoff, messages: list[dict[str, Any]]) ->
     if offered is None:
         return
     session_id = str(getattr(agent, "session_id", "") or "")
-    if _consume_shown_for_session(session_id, turn_id):
+    profile_id = str(getattr(agent, "_prompt_suggestion_profile_id", "") or getattr(agent, "hermes_home", "") or "")
+    if _consume_shown_for_session(session_id, turn_id, profile_id=profile_id) or (
+        profile_id and _consume_shown_for_session(session_id, turn_id, profile_id="")
+    ):
         shown = True
     actual = _last_user_text(messages)
     taken_kind = _taken_kind(actual, offered)
@@ -437,7 +519,7 @@ def _score_offer(agent: Any, state: _Backoff, messages: list[dict[str, Any]]) ->
     setattr(agent, _OUTCOME_ATTR, summary)
     _append_telemetry_record({
         "ts": round(time.time(), 3),
-        "session_id": str(getattr(agent, "session_id", "") or ""),
+        "session_id": session_id,
         "turn_id": turn_id or "",
         "provider": state.provider,
         "model": state.model,
@@ -447,13 +529,15 @@ def _score_offer(agent: Any, state: _Backoff, messages: list[dict[str, Any]]) ->
         "shown": shown,
         "taken": taken,
         "outcome": outcome,
+        "offered_text": offered,
         "predicted_len": len(offered),
         "actual_len": len(actual),
     })
 
 
 def _ineligible_turn(agent: Any) -> bool:
-    """True when this turn has no interactive composer waiting on it."""
+    """True when this turn has no interactive composer waiting on it. Fails CLOSED when positive
+    interactive admission evidence is absent (except classic CLI turns)."""
     from agent.side_question_lease import is_unattended_turn
     from gateway.session_finite import is_finite_turn
 
@@ -462,13 +546,14 @@ def _ineligible_turn(agent: Any) -> bool:
     platform = getattr(agent, "platform", None)
     if platform not in _COMPOSER_PLATFORMS:
         return True
-    # Positive admission flag when stamped by gateway/sidecar: False vetoes non-interactive triggers
-    # (cron replays, webhooks, automation continuations) even if platform looks local/tui.
     ctx_admitted = _interactive_admission_var.get()
     if ctx_admitted is False:
         return True
     admitted = getattr(agent, _INTERACTIVE_ADMITTED_ATTR, None)
     if admitted is False and ctx_admitted is not True:
+        return True
+    # Fail CLOSED: require explicit positive admission unless classic CLI.
+    if platform != "cli" and ctx_admitted is not True and admitted is not True:
         return True
     if getattr(agent, "_chat_type", None) not in (None, "", "dm"):
         return True
@@ -548,6 +633,11 @@ def capture_after_turn(
     setattr(agent, _ATTR, capture if capture is not None else capture_turn(agent, messages, turn_id))
 
 
+def has_pending_capture(agent: Any) -> bool:
+    """Fast O(1) check used by turn-end hooks to avoid opening SQLite when nothing was captured."""
+    return agent is not None and getattr(agent, _ATTR, None) is not None
+
+
 def take_capture(agent: Any) -> Any:
     """The capture of ``agent``'s latest turn, once; None when unqualified or superseded."""
     capture = getattr(agent, _ATTR, None)
@@ -557,19 +647,34 @@ def take_capture(agent: Any) -> Any:
     return capture if capture.turn_id == getattr(agent, "_current_turn_id", None) else None
 
 
+def _normalized_url(raw: str) -> str:
+    cleaned = raw.rstrip(".,;:!?)]}")
+    parsed = urlparse(cleaned)
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path}" + (
+        f"?{parsed.query}" if parsed.query else ""
+    )
+
+
 def _has_ungrounded_entities(candidate: str, messages: list[dict[str, Any]]) -> bool:
-    """Reject hallucinated URLs or 2+ digit numbers not present verbatim in recent turns."""
+    """Reject hallucinated URLs or 2+ digit numbers/alphanumeric tokens not present verbatim in recent turns."""
     urls = _URL_RE.findall(candidate)
-    nums = _MULTI_DIGIT_RE.findall(candidate)
-    if not urls and not nums:
+    # Strip URLs before scanning digit tokens so digits inside an already-verified URL aren't double-checked.
+    candidate_no_urls = _URL_RE.sub(" ", candidate)
+    tokens = _ALNUM_DIGITS_RE.findall(candidate_no_urls)
+    if not urls and not tokens:
         return False
     corpus = _recent_grounding_corpus(messages)
-    for url in urls:
-        if url not in corpus:
-            return True
-    for num in nums:
-        if not re.search(rf"(?<!\d){re.escape(num)}(?!\d)", corpus):
-            return True
+    if urls:
+        corpus_urls = {_normalized_url(u) for u in _URL_RE.findall(corpus)}
+        for url in urls:
+            if _normalized_url(url) not in corpus_urls:
+                return True
+    if tokens:
+        corpus_no_urls = _URL_RE.sub(" ", corpus)
+        corpus_tokens = {t.casefold() for t in _ALNUM_DIGITS_RE.findall(corpus_no_urls)}
+        for tok in tokens:
+            if tok.casefold() not in corpus_tokens:
+                return True
     return False
 
 
