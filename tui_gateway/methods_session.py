@@ -1106,6 +1106,7 @@ def _(rid, params: dict) -> dict:
                 if not _flag(params, "omit_info"):
                     from tui_gateway.session_stream_cut import stream_cut
                     result["stream_snapshot"] = stream_cut(sid, session)
+                _attach_sidecar_prompt_suggestion(sid, session, result)
                 _revalidate_resume_auto_continue(sid, session, result)
                 if params.get("have_row_id") is not None:
                     apply_rpc_resume_delta(result, params, session, default_home=_hermes_home)
@@ -2450,9 +2451,6 @@ def _(rid, params: dict) -> dict:
 def register(server) -> None:
     """Publish this module's helpers onto ``server`` (rebound to its globals) and install handlers."""
     bind_module(globals(), server, skip=("_",))
-    from . import methods_session_branch
-    methods_session_branch.register(server)
-    from . import methods_session_seed
-    methods_session_seed.register(server)
-    from . import methods_session_interrupt
-    methods_session_interrupt.register(server)
+    from . import methods_prompt_suggestion, methods_session_branch, methods_session_interrupt, methods_session_seed
+    for sub in (methods_session_branch, methods_session_seed, methods_session_interrupt, methods_prompt_suggestion):
+        sub.register(server)

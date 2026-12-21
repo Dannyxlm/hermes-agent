@@ -100,7 +100,8 @@ def emitted_event_names() -> set[str]:
     names.update(_SETUP_READY.findall(_read(REPO / current_path("hermes_cli/free_tier_bootstrap.py"))))
     names.update(_FREE_TIER_CHALLENGE.findall(_read(REPO / current_path("hermes_cli/anon_challenge.py"))))
     names.update(_LOCAL_VIEWER_PUBLISH.findall(_read(REPO / current_path("gateway/local_viewer_events.py"))))
-    names.update(_NOTE_PUBLISH.findall(_read(REPO / current_path("gateway/session_completion_notes.py"))))
+    for sender in ("gateway/session_completion_notes.py", "gateway/session_prompt_suggestion.py"):
+        names.update(_NOTE_PUBLISH.findall(_read(REPO / current_path(sender))))
     return names
 
 

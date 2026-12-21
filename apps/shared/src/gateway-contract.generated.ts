@@ -2839,6 +2839,15 @@ export interface PromptSubmitResult {
   input_id?: string | null
 }
 export type PromptSubmitStatus = 'streaming' | 'queued' | 'steered' | 'redirected'
+/** Client impression receipt confirming that ``turn_id``'s next-prompt suggestion was actually rendered to the user. Prevents unshown late-attach drafts from poisoning the miss backoff. */
+export interface PromptSuggestionShownParams {
+  session_id: string
+  profile?: string | null
+  turn_id?: string | null
+}
+export interface PromptSuggestionShownResult {
+  recorded: boolean
+}
 export interface ClipboardPasteParams {
   session_id: string
   profile?: string | null
@@ -3284,6 +3293,7 @@ export interface SessionResumeResult {
   pending_connection?: ConnectionRequestPayload | null
   todo_state?: TodoState | null
   auto_continue?: AutoContinue | null
+  prompt_suggestion?: PromptSuggestionSnapshot | null
   tip_row_id?: number | null
   reply_row_id?: number | null
   history_cursor?: string | null
@@ -3296,6 +3306,7 @@ export interface SessionStreamSnapshotResult {
   epoch: string
   baseline_seq: number
   stream: SessionStreamProjection | null
+  prompt_suggestion?: PromptSuggestionSnapshot | null
 }
 /** Event-published turn only; rich parts are additive, bounded and publication ordered. */
 export interface SessionStreamProjection {
@@ -3335,6 +3346,13 @@ export interface StreamToolPart {
   inline_diff?: string | null
   todos?: unknown[] | null
   card?: Record<string, unknown> | null
+}
+/** Verified late-attach next-prompt suggestion carried on ``session.resume`` and ``session.stream.snapshot`` for an idle session. */
+export interface PromptSuggestionSnapshot {
+  text: string
+  turn_id: string
+  final_assistant_row_id?: number | null
+  user_row_id?: number | null
 }
 /** ``session_auto_continue._inflight_snapshot``: the live (or retained failed) turn a reconnecting client rebuilds its bubbles from. */
 export interface InflightTurn {
@@ -3423,6 +3441,7 @@ export interface SessionActivateResult {
   pending_connection?: ConnectionRequestPayload | null
   todo_state?: TodoState | null
   auto_continue?: AutoContinue | null
+  prompt_suggestion?: PromptSuggestionSnapshot | null
 }
 export interface SessionListParams {
   profile?: string | null
@@ -7267,6 +7286,7 @@ export interface CanonicalSnapshot {
   pending_connection?: ConnectionRequestPayload | null
   todo_state?: TodoState | null
   open_requests?: OpenRequestEntry[] | null
+  prompt_suggestion?: PromptSuggestionSnapshot | null
 }
 export interface CanonicalPendingAdmission {
   admission_id: string
@@ -8744,6 +8764,11 @@ export interface ProjectsChangedPayload {
   broadcast_id?: string | null
   [key: string]: unknown
 }
+/** ``prompt.suggestion``: one predicted next user message anchored to ``turn_id``. */
+export interface PromptSuggestionPayload {
+  text: string
+  turn_id?: string | null
+}
 /** ``change_watcher._groups_changed_payload``: the rooms whose log, tasks or live status moved; absent when something process-wide moved (every open room re-reads). ``broadcast_id`` names one broadcast: the same frame reaches a window once per open socket, and a copy needs no second read. */
 export interface GroupsChangedPayload {
   room_ids?: string[] | null
@@ -9174,6 +9199,8 @@ export interface RpcMethods {
   'prompt.resolve_unknown': { params: ForwardedResolveParams; result: AdmissionStatus }
   /** Send a user turn to a live session; busy sessions queue / steer / redirect instead of refusing. */
   'prompt.submit': { params: PromptSubmitParams; result: PromptSubmitResult }
+  /** Record that the client visibly rendered the pending next-prompt suggestion for this session. */
+  'prompt.suggestion.shown': { params: PromptSuggestionShownParams; result: PromptSuggestionShownResult }
   /** Re-read ~/.hermes/.env (CLI /reload parity); built agents keep their pool until /new. */
   'reload.env': { params: ReloadEnvParams; result: ReloadEnvResult }
   /** Tear down and rediscover MCP servers for every live session (prompt cache is invalidated). */
@@ -9623,6 +9650,7 @@ export const RPC_METHODS = [
   'prompt.receipt',
   'prompt.resolve_unknown',
   'prompt.submit',
+  'prompt.suggestion.shown',
   'reload.env',
   'reload.mcp',
   'request.answer',
@@ -9807,6 +9835,7 @@ export interface CanonicalRpcMethods {
   /** Hand a still-queued admission's text to the running turn's agent as a steer. The admission reads 'started' with that turn (pending snapshots mark it 'steering') and never runs on its own; it settles terminal 'steered' when the turn completes with its text, else 'interrupted' (its completion frame says 'cancelled', as an interrupted turn's does); a text the turn never consumed goes back to its queue place. Refusals: admission_started, session_idle, steer_unavailable (no agent to take it: the admission stays queued), unsupported_control, not_found. */
   'prompt.steer_queued': { params: CanonicalSteerQueuedParams; result: AdmissionStatus }
   'prompt.submit': { params: CanonicalSubmitParams; result: CanonicalSubmitResult }
+  'prompt.suggestion.shown': { params: PromptSuggestionShownParams; result: PromptSuggestionShownResult }
   /** The classic CLI's /diff session: everything changed since the session's earliest retained checkpoint, as data for its terminal renderer. */
   'rollback.session_diff': { params: RollbackSessionDiffParams; result: RollbackSessionDiffResult }
   /** Owner identity and the canonical capabilities a client may rely on. */
@@ -9890,6 +9919,7 @@ export const CANONICAL_RPC_METHODS = [
   'prompt.resume_queue',
   'prompt.steer_queued',
   'prompt.submit',
+  'prompt.suggestion.shown',
   'rollback.session_diff',
   'runtime.describe',
   'session.account_usage',
@@ -10080,6 +10110,8 @@ export interface BackendGatewayEventMap {
   'preview.restart.progress': PreviewRestartProgressPayload
   /** projects.db moved; names affected profile(s) (empty {} = legacy full refresh). */
   'projects.changed': ProjectsChangedPayload
+  /** Predicted next message the user is likely to type after a finished turn; accepting only fills the draft. */
+  'prompt.suggestion': PromptSuggestionPayload
   /** Affection reaction detected in the user's message (hearts etc.). */
   reaction: ReactionPayload
   /** A completed reasoning block (non-streaming providers). */
@@ -10201,6 +10233,7 @@ export const GATEWAY_EVENT_TYPES = [
   'preview.restart.complete',
   'preview.restart.progress',
   'projects.changed',
+  'prompt.suggestion',
   'reaction',
   'reasoning.available',
   'reasoning.delta',

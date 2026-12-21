@@ -1308,6 +1308,7 @@ def _run_prompt_submit(
     display_metadata: dict | None = None, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     auto_continue: bool = True,
+    interactive_submit: bool = False,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
     turn_author: dict | None = None, report_ownership_refusal: bool = True) -> bool:
     if session.get("_between_turns_compaction") is not None:
@@ -1351,6 +1352,35 @@ def _run_prompt_submit(
     # frames are the same here and in a compute-host child; dropped in run_body's finally.
     from tui_gateway.stream_segments import SESSION_KEY, TurnSegments  # bound functions run in server's globals
     session[SESSION_KEY] = segments = TurnSegments()
+    from agent.prompt_suggestion import late_attach_store, mark_interactive_admission
+    _ps_profile_id = str(session.get("profile_home") or "")
+    with session["history_lock"]:
+        session["_settled_turn_id"] = None
+        session["_settled_persisted_turn"] = None
+        session["_settled_restricted"] = False
+    late_attach_store.invalidate(sid, profile_id=_ps_profile_id)
+    if session.get("session_key"):
+        late_attach_store.invalidate(str(session["session_key"]), profile_id=_ps_profile_id)
+    _interactive_composer_turn = (
+        bool(interactive_submit)
+        and not muted
+        and display_kind != "hidden"
+        and turn_author is None
+        and session.get("_hosted_room_task") is None
+        and not session.get("voice_turn")
+        and not bool((display_metadata or {}).get("automation"))
+        and not bool((display_metadata or {}).get("heartbeat_tick"))
+        and not bool((display_metadata or {}).get("notification_category"))
+    )
+    _restricted_composer_turn = bool(
+        session.get("voice_turn")
+        or session.get("one_turn_model_restore") is not None
+        or bool((display_metadata or {}).get("data_use"))
+    )
+    agent._prompt_suggestion_profile_id = _ps_profile_id
+    mark_interactive_admission(
+        agent, interactive=_interactive_composer_turn, restricted=_restricted_composer_turn,
+    )
     if not muted:
         from tui_gateway.notification_presentation import message_start_payload
         _emit("message.start", sid, message_start_payload(display_kind, display_metadata))
@@ -1365,6 +1395,7 @@ def _run_prompt_submit(
             receipt_committed=terminal_callback is None)
         goal_followup = None
         between_turns_ready = False
+        settled_persisted_turn = None
         try:
             st.marker_key = _record_turn_marker(
                 session, text, auto_continue=auto_continue and terminal_callback is None,
@@ -1389,6 +1420,12 @@ def _run_prompt_submit(
                 note_task_done(session, st.result, st.agent, display_kind)
             _emit("message.complete", sid, payload)
             between_turns_ready = status == "complete"
+            if status == "complete":
+                settled_persisted_turn = payload.get("persisted_turn")
+                with session["history_lock"]:
+                    session["_settled_turn_id"] = segments.turn_id
+                    session["_settled_persisted_turn"] = settled_persisted_turn
+                    session["_settled_restricted"] = _restricted_composer_turn
             goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
             if status == "complete":
                 _after_complete_turn(sid, session, st, raw)
@@ -1443,7 +1480,7 @@ def _run_prompt_submit(
                 _emit_settled_session_info(sid, session, st.agent)
             finally:
                 _post_turn_housekeeping(sid, session, st)
-        return st.result, goal_followup, between_turns_ready
+        return st.result, goal_followup, between_turns_ready, settled_persisted_turn
     def run():
         from agent.notification_presentation import notification_turn
         # _prepare_turn_input owns profile binding for the worker. The context
@@ -1452,8 +1489,20 @@ def _run_prompt_submit(
         with notification_policy_snapshot(agent, "tui", notification_config), notification_turn(agent, muted=muted, session_id=sid):
             followup = run_body()
         if followup is not None:
-            result, goal_followup, between_turns_ready = followup
+            result, goal_followup, between_turns_ready, settled_persisted_turn = followup
             _run_post_turn_followups(rid, sid, session, result, goal_followup)
+            if between_turns_ready and not session.get("running") and not goal_followup:
+                from agent.prompt_suggestion import has_pending_capture
+                if has_pending_capture(session.get("agent")):
+                    try:
+                        from gateway.session_prompt_suggestion import offer_after_sidecar_idle
+                        with _session_db(session) as _ps_db, _persistence_for(_ps_db) as _ps_persistence:
+                            offer_after_sidecar_idle(
+                                sid, session, segments.turn_id, settled_persisted_turn,
+                                emit_fn=_emit, persistence=_ps_persistence,
+                            )
+                    except Exception:
+                        logger.debug("prompt suggestion sidecar hook failed for %s", sid, exc_info=True)
             if between_turns_ready and getattr(agent, "compression_between_turns", False) is True:
                 with _session_profile_runtime_scope(session):
                     _start_between_turns_compaction(sid, session, result)

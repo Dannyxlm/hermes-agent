@@ -4021,6 +4021,24 @@
       }
     },
     {
+      "name": "prompt.suggestion.shown",
+      "summary": "Record that the client visibly rendered the pending next-prompt suggestion for this session.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/PromptSuggestionShownParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PromptSuggestionShownResult"
+        }
+      }
+    },
+    {
       "name": "reload.env",
       "summary": "Re-read ~/.hermes/.env (CLI /reload parity); built agents keep their pool until /new.",
       "params": [
@@ -14470,6 +14488,17 @@
             ],
             "default": null,
             "title": "Open Requests"
+          },
+          "prompt_suggestion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromptSuggestionSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -48782,6 +48811,130 @@
         "title": "PromptSubmitStatus",
         "type": "string"
       },
+      "PromptSuggestionPayload": {
+        "additionalProperties": false,
+        "description": "``prompt.suggestion``: one predicted next user message anchored to ``turn_id``.",
+        "properties": {
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "PromptSuggestionPayload",
+        "type": "object"
+      },
+      "PromptSuggestionShownParams": {
+        "additionalProperties": false,
+        "description": "Client impression receipt confirming that ``turn_id``'s next-prompt suggestion was actually\nrendered to the user. Prevents unshown late-attach drafts from poisoning the miss backoff.",
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "turn_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Turn Id"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "PromptSuggestionShownParams",
+        "type": "object"
+      },
+      "PromptSuggestionShownResult": {
+        "additionalProperties": false,
+        "properties": {
+          "recorded": {
+            "title": "Recorded",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "recorded"
+        ],
+        "title": "PromptSuggestionShownResult",
+        "type": "object"
+      },
+      "PromptSuggestionSnapshot": {
+        "additionalProperties": false,
+        "description": "Verified late-attach next-prompt suggestion carried on ``session.resume`` and\n``session.stream.snapshot`` for an idle session.",
+        "properties": {
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "final_assistant_row_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Final Assistant Row Id"
+          },
+          "user_row_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "User Row Id"
+          }
+        },
+        "required": [
+          "text",
+          "turn_id"
+        ],
+        "title": "PromptSuggestionSnapshot",
+        "type": "object"
+      },
       "ProviderCoverage": {
         "additionalProperties": false,
         "properties": {
@@ -52191,6 +52344,17 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/AutoContinue"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "prompt_suggestion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromptSuggestionSnapshot"
               },
               {
                 "type": "null"
@@ -56249,6 +56413,17 @@
             ],
             "default": null
           },
+          "prompt_suggestion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromptSuggestionSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "tip_row_id": {
             "anyOf": [
               {
@@ -56961,6 +57136,17 @@
                 "type": "null"
               }
             ]
+          },
+          "prompt_suggestion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromptSuggestionSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           }
         },
         "required": [
@@ -70424,6 +70610,24 @@
       }
     },
     {
+      "name": "prompt.suggestion.shown",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/PromptSuggestionShownParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PromptSuggestionShownResult"
+        }
+      }
+    },
+    {
       "name": "rollback.session_diff",
       "summary": "The classic CLI's /diff session: everything changed since the session's earliest retained checkpoint, as data for its terminal renderer.",
       "params": [
@@ -71763,6 +71967,18 @@
           "name": "payload",
           "schema": {
             "$ref": "#/components/schemas/ProjectsChangedPayload"
+          }
+        }
+      ]
+    },
+    {
+      "name": "prompt.suggestion",
+      "summary": "Predicted next message the user is likely to type after a finished turn; accepting only fills the draft.",
+      "params": [
+        {
+          "name": "payload",
+          "schema": {
+            "$ref": "#/components/schemas/PromptSuggestionPayload"
           }
         }
       ]

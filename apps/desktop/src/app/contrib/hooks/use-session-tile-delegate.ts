@@ -26,6 +26,7 @@ import { type GuardedModelSwitchResult, surfaceModelSwitchConfirm } from '@/lib/
 import { noteSentMessage } from '@/store/ia-first-result'
 import { noteDesktopChatSession } from '@/store/native-notifications'
 import { notify } from '@/store/notifications'
+import { hydrateIfIdlePromptSuggestion } from '@/store/prompt-suggestion'
 import {
   isReadOnlyRuntimeId,
   isStoredTranscriptReadOnly,
@@ -216,6 +217,10 @@ interface SessionTileDelegateParams {
   runtimeIdByStoredSessionIdRef: SessionStateCache['runtimeIdByStoredSessionIdRef']
   sessionStateByRuntimeIdRef: SessionStateCache['sessionStateByRuntimeIdRef']
   updateSessionState: SessionStateCache['updateSessionState']
+}
+
+function isResumedRunning(resumedRunning?: boolean, infoRunning?: boolean): boolean {
+  return Boolean(resumedRunning ?? infoRunning)
 }
 
 function resolveResumedTileMessages(params: {
@@ -713,6 +718,7 @@ export function useSessionTileDelegate({
         recordSessionWriteVerdict(storedSessionId, resumed.writable ?? info?.writable, verdictScope)
         applyRuntimeInfo(info, { foreground: false, owner, controlScope: verdictScope })
 
+        let resolvedRunning = isResumedRunning(resumed.running, info?.running)
         updateSessionState(
           runtimeId,
           state => {
@@ -721,6 +727,7 @@ export function useSessionTileDelegate({
             const previousMessages = state.messages.length > 0 ? state.messages : baselineMessages
             const busyChangedWhileResuming = busyChangedDuringResume(state, baselineState)
             const running = resolveResumedBusy(resumed.running ?? info?.running, busyChangedWhileResuming)
+            resolvedRunning = running
             const messages = resolveResumedTileMessages({
               authoritativeSnapshot,
               baselineMessages,
@@ -751,6 +758,8 @@ export function useSessionTileDelegate({
           },
           storedSessionId
         )
+
+        hydrateIfIdlePromptSuggestion(runtimeId, resolvedRunning, resumed.prompt_suggestion)
 
         return runtimeId
       },

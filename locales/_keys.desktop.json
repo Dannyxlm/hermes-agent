@@ -1222,6 +1222,7 @@
     "composer.url",
     "composer.urlHintPre",
     "composer.urlPlaceholder",
+    "composer.useSuggestion",
     "composer.voiceControls",
     "composer.voiceConversationEnded",
     "composer.voiceDictation",

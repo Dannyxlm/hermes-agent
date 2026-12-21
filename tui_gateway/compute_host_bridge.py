@@ -55,7 +55,8 @@ def _get_compute_host_supervisor(cfg: dict | None = None):
 def _compute_host_turn_frame(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
-    display_metadata: dict | None = None, auto_continue: bool = True) -> dict:
+    display_metadata: dict | None = None, auto_continue: bool = True,
+    interactive_submit: bool = False) -> dict:
     from tui_gateway.cards_capability import CLIENT_DRAWS_CARDS, session_draws_cards
     with session["history_lock"]:
         history = list(session.get("history", []))
@@ -70,6 +71,7 @@ def _compute_host_turn_frame(
         "cwd": _session_cwd(session),
         # Workspace provenance rides with the cwd: a sandbox backend registers an unpicked host cwd as nothing.
         "explicit_cwd": bool(session.get("explicit_cwd")),
+        "interactive_submit": bool(interactive_submit),
         "context_cwd_is_launch_artifact": _context_cwd_is_launch_artifact(session),
         "profile_home": session.get("profile_home") or "",
         "model_override": session.get("model_override"),
@@ -162,6 +164,38 @@ def _compute_host_adopt_frame_meta(
     return True
 
 
+def _mirror_compute_host_prompt_suggestion(params: object) -> None:
+    """Mirror a compute-host child's verified late-attach suggestion into the parent LRU store."""
+    if not isinstance(params, dict):
+        return
+    sid = str(params.get("session_id") or "")
+    session = _sessions.get(sid)
+    if session is None:
+        return
+    text = str(params.get("text") or "")
+    turn_id = str(params.get("turn_id") or "")
+    aid = params.get("final_assistant_row_id")
+    uid = params.get("user_row_id")
+    if not (text and turn_id and type(aid) is int and aid > 0):
+        return
+    from agent.prompt_suggestion import late_attach_store
+    user_row_id = uid if type(uid) is int and uid > 0 else None
+    with _history_lock(session):
+        if session.get("running") or session.get("_closing"):
+            return
+        profile_id = str(session.get("profile_home") or params.get("profile_id") or "")
+        skey = str(session.get("session_key") or params.get("session_key") or sid)
+        late_attach_store.put(
+            skey, text=text, turn_id=turn_id,
+            final_assistant_row_id=aid, user_row_id=user_row_id, profile_id=profile_id,
+        )
+        if sid != skey:
+            late_attach_store.put(
+                sid, text=text, turn_id=turn_id,
+                final_assistant_row_id=aid, user_row_id=user_row_id, profile_id=profile_id,
+            )
+
+
 def _relay_compute_host_rpc(message: dict) -> bool:
     """Relay host frames to the client while mirroring the server→client request the host has open, so a
     reconnecting client gets it back through ``open_requests``."""
@@ -174,6 +208,9 @@ def _relay_compute_host_rpc(message: dict) -> bool:
             if session is not None:
                 _apply_compute_host_metadata_mirror(session, params, between_turns_publication=True)
         return True  # Internal publication, never a client event or replay entry.
+    if isinstance(message, dict) and message.get("method") == "compute_host.prompt_suggestion":
+        _mirror_compute_host_prompt_suggestion(params)
+        return True  # Internal mirror, never a client event or replay entry.
     if isinstance(message, dict) and message.get("method") == "compute_host.activity":
         if isinstance(params, dict):
             session = _sessions.get(str(params.get("session_id") or ""))
@@ -423,12 +460,13 @@ def _submit_prompt_to_compute_host(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
     display_metadata: dict | None = None, auto_continue: bool = True,
-    queued_prompt: dict | None = None) -> dict:
+    queued_prompt: dict | None = None, interactive_submit: bool = False) -> dict:
     cfg = _load_dashboard_process_isolation_config()
     frame = _compute_host_turn_frame(rid, sid, session, text, image_paths=image_paths,
                                      queued_prompt_generation=queued_prompt_generation,
                                      display_kind=display_kind, display_metadata=display_metadata,
-                                     auto_continue=auto_continue)
+                                     auto_continue=auto_continue,
+                                     interactive_submit=interactive_submit)
     if receipt := (queued_prompt or {}).get("_queue_receipt"):
         frame["queue_input_id"] = receipt["input_id"]
     # Caller JSON-RPC ids may repeat across sockets and turns. Use an opaque

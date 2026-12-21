@@ -1129,7 +1129,9 @@ def _snapshot_for_transport(rid, params):
         if Path(get_profile_dir(params["profile"])).resolve() != Path(session.get("profile_home") or _hermes_home).resolve():
             return _err(rid, 4400, "runtime profile mismatch")
     from tui_gateway.response_transfers import recovery_reply
-    return recovery_reply(rid, stream_cut(sid, session), sid, params)
+    snapshot = stream_cut(sid, session)
+    _attach_sidecar_prompt_suggestion(sid, session, snapshot)
+    return recovery_reply(rid, snapshot, sid, params)
 
 
 def _revalidate_resume_auto_continue(sid: str, session: dict, result: dict) -> None:

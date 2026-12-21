@@ -99,6 +99,21 @@ method("prompt.submit", params=PromptSubmitParams, result=PromptSubmitResult,
        doc="Send a user turn to a live session; busy sessions queue / steer / redirect instead of refusing.")
 
 
+class PromptSuggestionShownParams(SessionParams):
+    """Client impression receipt confirming that ``turn_id``'s next-prompt suggestion was actually
+    rendered to the user. Prevents unshown late-attach drafts from poisoning the miss backoff."""
+
+    turn_id: str | None = None
+
+
+class PromptSuggestionShownResult(Result):
+    recorded: bool
+
+
+method("prompt.suggestion.shown", params=PromptSuggestionShownParams, result=PromptSuggestionShownResult,
+       doc="Record that the client visibly rendered the pending next-prompt suggestion for this session.")
+
+
 class ForwardedAdmissionParams(SessionParams):
     admission_id: str
 

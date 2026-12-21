@@ -1,4 +1,4 @@
-import type { ConnectionRequestPayload, FreeTierChallengePayload, ToolLabel } from '@hermes/shared'
+import type { ConnectionRequestPayload, FreeTierChallengePayload, PromptSuggestionSnapshot, ToolLabel } from '@hermes/shared'
 
 import type { ToolResultMetadata } from '@/lib/tool-result-metadata'
 import type { ApprovalKindFields } from '@/types/hermes-approval'
@@ -939,6 +939,7 @@ export interface SessionResumeResult extends SessionWriteCapability {
   open_requests?: Array<{ id: string; method: string; params: Record<string, unknown> & { session_id?: string } }>
   // The connection operation still blocking this session; resume restores the backend-owned card projection.
   pending_connection?: ConnectionRequestPayload
+  prompt_suggestion?: null | PromptSuggestionSnapshot
   info?: SessionRuntimeInfo
   message_count: number
   messages: SessionMessage[]

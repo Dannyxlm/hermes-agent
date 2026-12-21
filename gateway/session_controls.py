@@ -326,6 +326,7 @@ class AuthorityConnection:
                     'setup.status': self.setup_status, 'setup.runtime_check': self.setup_runtime_check,
                     'session.resume': self.resume, 'session.detach': self.detach,
                     'prompt.submit': self.submit,
+                    'prompt.suggestion.shown': self.prompt_suggestion_shown,
                     'prompt.receipt': self.receipt, 'prompt.cancel': self.cancel,
                     'prompt.resolve_unknown': self.resolve_unknown,
                     'session.interrupt': self.interrupt, 'session.events.since': self.events_since,
@@ -504,6 +505,30 @@ class AuthorityConnection:
                                  params.get('session_id'), exc)
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
                 'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}}
+
+    async def prompt_suggestion_shown(self, ref, params):
+        """Canonical impression receipt: mark the session's active pending suggestion as visibly shown."""
+        from agent.prompt_suggestion import note_shown, note_shown_for_session
+        session_id = str(params.get('session_id') or ref.session_id or '')
+        if not session_id or session_id not in self.subscriptions:
+            raise AuthorityRefusal('not_found')
+        turn_id_raw = params.get('turn_id')
+        turn_id = turn_id_raw if isinstance(turn_id_raw, str) and turn_id_raw else None
+        agent = None
+        try:
+            agent = self.authority.agent(ref)
+        except Exception:
+            logger.debug("prompt_suggestion_shown: no resident agent for %s", session_id, exc_info=True)
+            agent = None
+        profile_id = str(getattr(self.authority, 'profile_id', '') or '')
+        if agent is not None and profile_id:
+            agent._prompt_suggestion_profile_id = profile_id
+        recorded = note_shown(agent, turn_id)
+        if turn_id:
+            recorded = note_shown_for_session(
+                session_id, turn_id, profile_id=profile_id, require_pending=not recorded
+            ) or recorded
+        return {'recorded': bool(recorded)}
 
     async def a2a_forward(self, ref, params):
         from gateway.session_a2a import forward
@@ -1045,6 +1070,7 @@ class AuthorityConnection:
         if not omit_info:
             self._spawn_notice(ref)
         from gateway.session_connections import pending_connection
+        from gateway.session_prompt_suggestion import verified_late_attach_for_canonical
         from gateway.session_queue_hold import queue_held
         from gateway.session_server_requests import open_requests
         verdict = self._write_verdict(ref)
@@ -1054,20 +1080,25 @@ class AuthorityConnection:
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             display['display_messages'] = display_projection(
                 [row for row in history if not model_only(row)], self.authority.profile_id)
+        live_session = self.authority.sessions[snapshot.handle.ref.session_id]
+        running = snapshot.handle.execution_state == 'running'
+        prompt_suggestion = verified_late_attach_for_canonical(
+            self.authority, ref, live_session, running=running)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
                 **verdict, **transcript, **display,
-                'running': snapshot.handle.execution_state == 'running',
+                'running': running,
                 'authority_epoch': snapshot.handle.authority_epoch,
                 'replay_epoch': snapshot.replay_epoch, 'last_sequence': snapshot.last_sequence,
                 'subscription_id': snapshot.subscription_id, 'revision': snapshot.handle.revision,
                 'execution_generation': snapshot.handle.execution_generation,
                 'pending': (pending := [asdict(r) for r in snapshot.pending]),
-                'queue_held': queue_held(self.authority.sessions[snapshot.handle.ref.session_id], pending),
+                'queue_held': queue_held(live_session, pending),
                 'prompts': list(snapshot.prompts), 'info': info,
                 'pending_connection': pending_connection(self.authority, ref.session_id),
                 # Still-waiting server→client requests: the event ring cannot say "still open".
-                'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
-                                               snapshot.handle.ref.session_id)}
+                'open_requests': open_requests(live_session.event_stream,
+                                               snapshot.handle.ref.session_id),
+                **({'prompt_suggestion': prompt_suggestion} if prompt_suggestion is not None else {})}
 
     def _spawn_notice(self, ref):
         """Low-disk auto-prune question for this viewer, off the resume reply's path."""

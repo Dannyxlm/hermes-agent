@@ -715,7 +715,7 @@ def _mobile_push_live_runs():
 
 def register(server):
     bind_module(globals(), server, skip=("_",))
-    server._MOBILE_METHODS += _MOBILE_PUSH_METHODS + ("session.stream.snapshot",)
+    server._MOBILE_METHODS += _MOBILE_PUSH_METHODS + ("session.stream.snapshot", "prompt.suggestion.shown")
     # Resume a persisted outbox when this existing backend starts, before any new events.
     service = server._mobile_push_service()
     if service is not None:

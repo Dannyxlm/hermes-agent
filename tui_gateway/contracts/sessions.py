@@ -10,8 +10,8 @@ from typing import Literal
 from pydantic import Field, RootModel, model_validator
 
 from .base import JsonValue, Params, Result, WireEnum
-from .common import (OpenModel, PendingApproval, ProfileParams, SessionLiveInfo, SessionParams, TranscriptMessage,
-                     UndoRollbackHint, Usage)
+from .common import (OpenModel, PendingApproval, ProfileParams, PromptSuggestionSnapshot, SessionLiveInfo,
+                     SessionParams, TranscriptMessage, UndoRollbackHint, Usage)
 from .connectors_operation import ConnectionRequestPayload
 from .registry import method
 
@@ -122,6 +122,7 @@ class SessionStreamSnapshotResult(Result):
     epoch: str
     baseline_seq: int
     stream: SessionStreamProjection | None
+    prompt_suggestion: PromptSuggestionSnapshot | None = None
 
 
 class LiveSessionSnapshot(Result):
@@ -152,6 +153,7 @@ class LiveSessionSnapshot(Result):
     pending_connection: ConnectionRequestPayload | None = None
     todo_state: TodoState | None = None
     auto_continue: AutoContinue | None = None
+    prompt_suggestion: PromptSuggestionSnapshot | None = None
 
 
 # ── session.create ────────────────────────────────────────────────────────────────────────────

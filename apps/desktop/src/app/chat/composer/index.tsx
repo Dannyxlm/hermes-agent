@@ -90,6 +90,7 @@ import { useComposerVoice } from './hooks/use-composer-voice'
 import { useEmojiCompletions } from './hooks/use-emoji-completions'
 import { useComposerMicroActions } from './hooks/use-micro-actions'
 import { useMiddlewareSubmit } from './hooks/use-middleware-submit'
+import { usePromptSuggestion } from './hooks/use-prompt-suggestion'
 import { useSlashCompletions } from './hooks/use-slash-completions'
 import { useStatusDrawer } from './hooks/use-status-drawer'
 import { useSessionStatusPresence } from './hooks/use-status-presence'
@@ -102,6 +103,7 @@ import { usePortalAnnouncer } from './portal/portal-announcer'
 import { PortalComposerBelowCard, portalShellClass } from './portal/portal-composer-below-card'
 import { PortalComposerHost } from './portal/portal-composer-host'
 import { PreparedImageRecovery } from './prepared-image-recovery'
+import { PromptSuggestionHint } from './prompt-suggestion-hint'
 import { renderComposerQueueSlot, useComposerQueueScopeKey } from './queue-slot'
 import { RestoredDraftNotice } from './restored-draft-notice'
 import {
@@ -403,6 +405,28 @@ function activeSwitchBusy(busy: boolean, sessionLoading: boolean): boolean {
 
 function activePausedReply(replyPaused: boolean, sessionLoading: boolean): boolean {
   return replyPaused && !sessionLoading
+}
+
+function isPromptSuggestionBlocked(params: {
+  awaitingInput: boolean
+  blockingPrompt: boolean
+  compacting: boolean
+  inputDisabled: boolean
+  queueEdit: unknown
+  sessionLoading: boolean
+  voiceConversationActive: boolean
+  voiceStatus: 'idle' | 'recording' | 'transcribing'
+}): boolean {
+  return (
+    params.awaitingInput ||
+    params.blockingPrompt ||
+    params.compacting ||
+    params.voiceStatus !== 'idle' ||
+    params.inputDisabled ||
+    Boolean(params.queueEdit) ||
+    params.sessionLoading ||
+    params.voiceConversationActive
+  )
 }
 
 // health: allow CC -- HADESK-378: the classic and portal composer bodies are extracted into own modules; the remaining count is the one redesign switch
@@ -1481,6 +1505,29 @@ export function ChatBar({
     voiceConversationActive
   })
 
+  // The newest finished turn's next-prompt guess, painted as the empty editor's placeholder.
+  const promptSuggestion = usePromptSuggestion({
+    attachmentCount: attachments.length,
+    blocked: isPromptSuggestionBlocked({
+      awaitingInput,
+      blockingPrompt,
+      compacting,
+      inputDisabled,
+      queueEdit,
+      sessionLoading,
+      voiceConversationActive,
+      voiceStatus
+    }),
+    busy,
+    composingRef,
+    draftRef,
+    editorRef,
+    insertText,
+    menuOpen: Boolean(trigger),
+    recordUndoPoint,
+    sessionId
+  })
+
   const input = (
     <div className={cn('relative', inputWidthClass)}>
       <div
@@ -1501,6 +1548,7 @@ export function ChatBar({
         )}
         contentEditable={!inputDisabled}
         data-placeholder={placeholder}
+        {...promptSuggestion.editorProps}
         data-slot={RICH_INPUT_SLOT}
         dir={textDirection}
         {...blurCompositionHandlers}
@@ -1509,7 +1557,7 @@ export function ChatBar({
         onDrop={handleInputDrop}
         onFocus={() => markActiveComposer(scope.target)}
         onInput={handleEditorInput}
-        onKeyDown={handleEditorKeyDown}
+        onKeyDown={promptSuggestion.withKeys(handleEditorKeyDown)}
         onKeyUp={handleEditorKeyUp}
         onMouseUp={refreshTrigger}
         onPaste={handlePaste}
@@ -1517,6 +1565,7 @@ export function ChatBar({
         role="textbox"
         suppressContentEditableWarning
       />
+      <PromptSuggestionHint editorRef={editorRef} suggestion={promptSuggestion} />
       <ComposerDirectiveActions editorRef={editorRef} />
       <ComposerStateInput />
     </div>

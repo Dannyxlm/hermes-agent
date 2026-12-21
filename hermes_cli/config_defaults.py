@@ -829,8 +829,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 
     "display": {
-        "compact": False,
-        "personality": "",
+        "compact": False, "personality": "",
+        "prompt_suggestions": False, "prompt_suggestions_log": "",  # default OFF until live warm-cache probe passes
         "resume_display": "full",
         # Recap tuning for /resume and startup resume.
         "resume_exchanges": 10,            # max user+assistant pairs to show
