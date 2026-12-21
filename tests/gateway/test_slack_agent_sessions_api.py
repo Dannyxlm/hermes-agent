@@ -1,5 +1,6 @@
 """Slack adapter routing onto the slack-sdk Agent Sessions API (agents.sessions.*)."""
 
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,8 +15,10 @@ def _pin_legacy_assistant_threads_api():
     restore it afterwards, so tests that flip the cached flag on don't leak."""
     prev = _slack_mod._AGENT_SESSIONS_SUPPORTED
     _slack_mod._AGENT_SESSIONS_SUPPORTED = False
+    _slack_mod._STATUS_FAILURES_REPORTED.clear()
     yield
     _slack_mod._AGENT_SESSIONS_SUPPORTED = prev
+    _slack_mod._STATUS_FAILURES_REPORTED.clear()
 
 
 class TestAgentSessionsApiRouting:
@@ -43,10 +46,9 @@ class TestAgentSessionsApiRouting:
         a._app.client.agents_sessions_setStatus.assert_called_once_with(
             channel_id="C123",
             thread_ts="parent_ts",
-            status="is thinking...",
+            status="processing",
         )
         a._app.client.assistant_threads_setStatus.assert_not_called()
-
 
     @pytest.mark.asyncio
     async def test_stop_typing_clears_via_agent_sessions(self):
@@ -60,7 +62,7 @@ class TestAgentSessionsApiRouting:
         a._app.client.agents_sessions_setStatus.assert_called_once_with(
             channel_id="C123",
             thread_ts="parent_ts",
-            status="",
+            status="active",
         )
         a._app.client.assistant_threads_setStatus.assert_not_called()
 
@@ -78,3 +80,72 @@ class TestAgentSessionsApiRouting:
             title="Summarize the incident",
         )
         a._app.client.assistant_threads_setTitle.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_every_working_phrase_and_refresh_sends_processing(self):
+        """Live status phrases and refreshes are display text; Agent Sessions only takes enums."""
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._app.client.agents_sessions_setStatus = AsyncMock()
+        a._app.client.assistant_threads_setStatus = AsyncMock()
+        meta = {"thread_id": "parent_ts"}
+        await a.send_typing("C123", metadata=meta)
+        a.set_status_text("C123", "is running tests…")
+        await a.send_typing("C123", metadata=meta)
+        await a.stop_typing("C123", metadata=meta)
+        assert [c.kwargs for c in a._app.client.agents_sessions_setStatus.await_args_list] == [
+            {"channel_id": "C123", "thread_ts": "parent_ts", "status": "processing"},
+            {"channel_id": "C123", "thread_ts": "parent_ts", "status": "processing"},
+            {"channel_id": "C123", "thread_ts": "parent_ts", "status": "active"},
+        ]
+        a._app.client.assistant_threads_setStatus.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rejected_agent_sessions_call_falls_back_to_legacy_text(self, caplog):
+        """A rejected Agent Sessions call (invalid_arguments, not_allowed, ...) degrades to the
+        legacy endpoint with the original text, and is reported visibly exactly once."""
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        rejected = Exception("The request to the Slack API failed.")
+        rejected.response = {"ok": False, "error": "not_allowed"}
+        a._app.client.agents_sessions_setStatus = AsyncMock(side_effect=rejected)
+        a._app.client.assistant_threads_setStatus = AsyncMock()
+        a.set_status_text("C123", "is running tests…")
+        meta = {"thread_id": "parent_ts"}
+        with caplog.at_level(logging.DEBUG, logger=_slack_mod.logger.name):
+            await a.send_typing("C123", metadata=meta)
+            await a.send_typing("C123", metadata=meta)
+            await a.stop_typing("C123", metadata=meta)
+        assert [c.kwargs["status"] for c in a._app.client.agents_sessions_setStatus.await_args_list] == [
+            "processing", "processing", "active"]
+        assert [c.kwargs for c in a._app.client.assistant_threads_setStatus.await_args_list] == [
+            {"channel_id": "C123", "thread_ts": "parent_ts", "status": "is running tests…"},
+            {"channel_id": "C123", "thread_ts": "parent_ts", "status": "is running tests…"},
+            {"channel_id": "C123", "thread_ts": "parent_ts", "status": ""},
+        ]
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert "agents.sessions.setStatus" in warnings[0].getMessage()
+        assert "not_allowed" in warnings[0].getMessage()
+
+    @pytest.mark.asyncio
+    async def test_both_endpoints_failing_never_raises_and_warns_once_per_endpoint(self, caplog):
+        _slack_mod._AGENT_SESSIONS_SUPPORTED = True
+        a = self._adapter()
+        a._app.client.agents_sessions_setStatus = AsyncMock(side_effect=RuntimeError("down"))
+        a._app.client.assistant_threads_setStatus = AsyncMock(side_effect=RuntimeError("down"))
+        with caplog.at_level(logging.DEBUG, logger=_slack_mod.logger.name):
+            for _ in range(3):
+                await a.send_typing("C123", metadata={"thread_id": "parent_ts"})
+        warned = sorted(r.getMessage().split()[1] for r in caplog.records if r.levelno >= logging.WARNING)
+        assert warned == ["agents.sessions.setStatus", "assistant.threads.setStatus"]
+
+    @pytest.mark.asyncio
+    async def test_legacy_sdk_keeps_free_text_and_empty_clear(self):
+        a = self._adapter()  # autouse fixture pins the legacy assistant.threads API
+        a._app.client.assistant_threads_setStatus = AsyncMock()
+        a.set_status_text("C123", "is running tests…")
+        await a.send_typing("C123", metadata={"thread_id": "parent_ts"})
+        await a.stop_typing("C123", metadata={"thread_id": "parent_ts"})
+        assert [c.kwargs["status"] for c in a._app.client.assistant_threads_setStatus.await_args_list] == [
+            "is running tests…", ""]

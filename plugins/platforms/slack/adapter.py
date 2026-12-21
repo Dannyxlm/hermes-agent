@@ -302,13 +302,21 @@ def _sdk_supports_agent_sessions() -> bool:
     return _AGENT_SESSIONS_SUPPORTED
 
 
-def _session_status_method(client: Any):
-    """Return the status setter: Agent Sessions API when available, else legacy."""
-    if _sdk_supports_agent_sessions():
-        method = getattr(client, "agents_sessions_setStatus", None)
-        if method is not None:
-            return method
-    return client.assistant_threads_setStatus
+# (endpoint, Slack error code) pairs already reported at warning level in this process.
+_STATUS_FAILURES_REPORTED: set = set()
+
+
+def _report_status_failure(endpoint: str, fail_label: str, exc: BaseException, fallback: str = "") -> None:
+    """Warn once per (endpoint, error code), then debug: status refreshes run every few
+    seconds, and a debug-only failure hid a permanently broken indicator."""
+    getter = getattr(getattr(exc, "response", None), "get", None)  # SlackApiError.response
+    code = str((getter("error") if callable(getter) else None) or type(exc).__name__)
+    then = f"; falling back to {fallback}" if fallback else ""
+    if (endpoint, code) in _STATUS_FAILURES_REPORTED:
+        logger.debug("[Slack] %s %s (%s)%s: %s", endpoint, fail_label, code, then, exc)
+        return
+    _STATUS_FAILURES_REPORTED.add((endpoint, code))
+    logger.warning("[Slack] %s %s (%s)%s; repeats are logged at debug", endpoint, fail_label, code, then)
 
 
 def _session_title_method(client: Any):
@@ -2776,12 +2784,27 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackVaultCodeMixin, BasePlatformA
 
     async def _set_thread_status(
         self, chat_id: str, team_id: str, thread_ts: str, status: str, fail_label: str) -> None:
-        """``assistant.threads.setStatus`` (empty ``status`` clears); failures are debug-logged."""
+        """Set the thread's working status (empty ``status`` clears); never raises.
+
+        ``agents.sessions.setStatus`` only accepts lifecycle values (active, processing,
+        suspended, closed) and rejects display text with ``invalid_arguments``: send
+        ``processing`` for any working text and ``active`` to clear. If that call fails, fall
+        back to the legacy ``assistant.threads.setStatus`` with the original text.
+        """
+        client = self._get_client(chat_id, team_id=team_id)
+        legacy = "assistant.threads.setStatus"
+        if _sdk_supports_agent_sessions() and getattr(client, "agents_sessions_setStatus", None) is not None:
+            try:
+                await client.agents_sessions_setStatus(
+                    channel_id=chat_id, thread_ts=thread_ts,
+                    status="processing" if status else "active")
+                return
+            except Exception as e:  # health: allow BLE001 -- best-effort indicator: any API/transport error degrades to legacy, never fails the turn
+                _report_status_failure("agents.sessions.setStatus", fail_label, e, fallback=legacy)
         try:
-            _set_status = _session_status_method(self._get_client(chat_id, team_id=team_id))
-            await _set_status(channel_id=chat_id, thread_ts=thread_ts, status=status)
-        except Exception as e:
-            logger.debug("[Slack] assistant.threads.setStatus %s: %s", fail_label, e)
+            await client.assistant_threads_setStatus(channel_id=chat_id, thread_ts=thread_ts, status=status)
+        except Exception as e:  # health: allow BLE001 -- best-effort indicator: reported once, never fails the turn
+            _report_status_failure(legacy, fail_label, e)
 
     @staticmethod
     def _default_status_text(started: Optional[float]) -> str:
