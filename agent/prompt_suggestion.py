@@ -649,7 +649,10 @@ def take_capture(agent: Any) -> Any:
 
 def _normalized_url(raw: str) -> str:
     cleaned = raw.rstrip(".,;:!?)]}")
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return cleaned.lower()
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path}" + (
         f"?{parsed.query}" if parsed.query else ""
     )

@@ -15,6 +15,7 @@ import threading
 from typing import Any, Callable, Optional
 
 from agent.prompt_suggestion import (
+    has_pending_capture,
     has_restricted_context,
     is_direct_interactive_session,
     is_eligible_session_lineage,
@@ -104,7 +105,7 @@ def offer_after_idle(authority, ref, live) -> None:
         with live.event_stream.lock:
             anchor = live.event_stream.settled_turn
             receipt = getattr(live.event_stream, "settled_receipt", None)
-        if anchor is None or agent is None:
+        if anchor is None or agent is None or not has_pending_capture(agent):
             return
         if not _canonical_session_eligible(authority, ref):
             return

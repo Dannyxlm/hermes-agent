@@ -510,7 +510,7 @@ class AuthorityConnection:
         """Canonical impression receipt: mark the session's active pending suggestion as visibly shown."""
         from agent.prompt_suggestion import note_shown, note_shown_for_session
         session_id = str(params.get('session_id') or ref.session_id or '')
-        if not session_id or (session_id not in self.subscriptions and session_id not in self.authority.sessions):
+        if not session_id or session_id not in self.subscriptions:
             raise AuthorityRefusal('not_found')
         turn_id_raw = params.get('turn_id')
         turn_id = turn_id_raw if isinstance(turn_id_raw, str) and turn_id_raw else None
@@ -519,8 +519,10 @@ class AuthorityConnection:
             agent = self.authority.agent(ref)
         except Exception:
             agent = None
-        recorded = note_shown(agent, turn_id)
         profile_id = str(getattr(self.authority, 'profile_id', '') or '')
+        if agent is not None and profile_id:
+            agent._prompt_suggestion_profile_id = profile_id
+        recorded = note_shown(agent, turn_id)
         if turn_id:
             recorded = note_shown_for_session(
                 session_id, turn_id, profile_id=profile_id, require_pending=not recorded
