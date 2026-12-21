@@ -62,4 +62,12 @@ def persisted_turn_receipt(
         and len(row_ids) == len(tail)
         and sum(message.get("role") == "user" for message in tail) == 1
         and "final_assistant_row_id" in receipt)
+    # A follow-up runs after the turn's data-use scope has unwound. Preserve only the
+    # veto, never connector identities or content, across the compute-host boundary.
+    if receipt["complete"] and any(
+        isinstance(message, dict) and (message.get("data_use") or (
+            isinstance(meta := message.get("display_metadata"), dict) and meta.get("data_use")))
+        for message in messages
+    ):
+        receipt["restricted_context"] = True
     return receipt

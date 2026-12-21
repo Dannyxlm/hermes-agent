@@ -1106,6 +1106,18 @@ def _(rid, params: dict) -> dict:
                 if not _flag(params, "omit_info"):
                     from tui_gateway.session_stream_cut import stream_cut
                     result["stream_snapshot"] = stream_cut(sid, session)
+                from gateway.session_prompt_suggestion import verified_late_attach_for_session
+                latest_row_id = None
+                try:
+                    with _session_db(session) as _la_db, _persistence_for(_la_db) as _la_persistence:
+                        if _la_persistence is not None and session.get("session_key"):
+                            latest_row_id = _la_persistence.messages.active_watermark(
+                                str(session["session_key"])
+                            ).last_active
+                except Exception:
+                    latest_row_id = None
+                if (late_ps := verified_late_attach_for_session(sid, session, latest_row_id=latest_row_id)) is not None:
+                    result["prompt_suggestion"] = late_ps
                 _revalidate_resume_auto_continue(sid, session, result)
                 if params.get("have_row_id") is not None:
                     apply_rpc_resume_delta(result, params, session, default_home=_hermes_home)
@@ -2438,6 +2450,28 @@ def _(rid, params):
 def _(rid, params):
     from tui_gateway.response_transfers import transfer_rpc
     return transfer_rpc(rid, params, release=True)
+
+
+@method("prompt.suggestion.shown")
+def _(rid, params: dict) -> dict:
+    """Client impression receipt: mark a published suggestion as actually rendered so unshown
+    late-attach drafts never poison the 20-miss backoff."""
+    from agent.prompt_suggestion import note_shown, note_shown_for_session
+
+    sid = str(params.get("session_id") or "")
+    turn_id_raw = params.get("turn_id")
+    turn_id = turn_id_raw if isinstance(turn_id_raw, str) and turn_id_raw else None
+    session = _sessions.get(sid) if sid else None
+    recorded = note_shown(
+        session.get("agent") if isinstance(session, dict) else None,
+        turn_id,
+    )
+    if sid and turn_id:
+        recorded = note_shown_for_session(sid, turn_id) or recorded
+        session_key = str(session.get("session_key") or "") if isinstance(session, dict) else ""
+        if session_key and session_key != sid:
+            recorded = note_shown_for_session(session_key, turn_id) or recorded
+    return _ok(rid, {"recorded": bool(recorded)})
 
 
 @method("session.events.stats")

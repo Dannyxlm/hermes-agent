@@ -1001,6 +1001,17 @@ event("bot_relay.outbox.pending", ChangeSignalPayload, doc="A bot-relay outbox e
 # ── groups.changed (names the rooms that moved) ──────────────────────────────────────────────
 
 
+class PromptSuggestionPayload(Payload):
+    """``prompt.suggestion``: one predicted next user message anchored to ``turn_id``."""
+
+    text: str
+    turn_id: str | None = None
+
+
+event("prompt.suggestion", PromptSuggestionPayload,
+      doc="Predicted next message the user is likely to type after a finished turn; accepting only fills the draft.")
+
+
 class GroupsChangedPayload(OpenPayload):
     """``change_watcher._groups_changed_payload``: the rooms whose log, tasks or live status moved; absent
     when something process-wide moved (every open room re-reads). ``broadcast_id`` names one broadcast: the
@@ -1022,7 +1033,7 @@ __all__ = [
     "NotificationClearPayload", "NotificationShowPayload", "OpenPayload", "PaneRevealPayload",
     "PetChangedPayload", "PetGenerateProgressPayload", "PetHatchProgressPayload", "PreviewClosePayload",
     "PreviewOpenPayload", "PreviewRestartProgressPayload", "ProfileSessionsChangePayload",
-    "ProjectsChangedPayload", "ReactionPayload", "ResumePhaseStatus",
+    "ProjectsChangedPayload", "PromptSuggestionPayload", "ReactionPayload", "ResumePhaseStatus",
     "ReviewSummaryPayload", "SessionControlSnapshot", "SessionControlUpdatePayload",
     "SessionReclaimedPayload", "SessionResumeProgressPayload", "SessionTitlePayload",
     "SessionUsagePayload", "SessionsChangedPayload",

@@ -1045,6 +1045,7 @@ class AuthorityConnection:
         if not omit_info:
             self._spawn_notice(ref)
         from gateway.session_connections import pending_connection
+        from gateway.session_prompt_suggestion import verified_late_attach_for_canonical
         from gateway.session_queue_hold import queue_held
         from gateway.session_server_requests import open_requests
         verdict = self._write_verdict(ref)
@@ -1054,20 +1055,25 @@ class AuthorityConnection:
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             display['display_messages'] = display_projection(
                 [row for row in history if not model_only(row)], self.authority.profile_id)
+        live_session = self.authority.sessions[snapshot.handle.ref.session_id]
+        running = snapshot.handle.execution_state == 'running'
+        prompt_suggestion = verified_late_attach_for_canonical(
+            self.authority, ref, live_session, running=running)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
                 **verdict, **transcript, **display,
-                'running': snapshot.handle.execution_state == 'running',
+                'running': running,
                 'authority_epoch': snapshot.handle.authority_epoch,
                 'replay_epoch': snapshot.replay_epoch, 'last_sequence': snapshot.last_sequence,
                 'subscription_id': snapshot.subscription_id, 'revision': snapshot.handle.revision,
                 'execution_generation': snapshot.handle.execution_generation,
                 'pending': (pending := [asdict(r) for r in snapshot.pending]),
-                'queue_held': queue_held(self.authority.sessions[snapshot.handle.ref.session_id], pending),
+                'queue_held': queue_held(live_session, pending),
                 'prompts': list(snapshot.prompts), 'info': info,
                 'pending_connection': pending_connection(self.authority, ref.session_id),
                 # Still-waiting server→client requests: the event ring cannot say "still open".
-                'open_requests': open_requests(self.authority.sessions[snapshot.handle.ref.session_id].event_stream,
-                                               snapshot.handle.ref.session_id)}
+                'open_requests': open_requests(live_session.event_stream,
+                                               snapshot.handle.ref.session_id),
+                **({'prompt_suggestion': prompt_suggestion} if prompt_suggestion is not None else {})}
 
     def _spawn_notice(self, ref):
         """Low-disk auto-prune question for this viewer, off the resume reply's path."""

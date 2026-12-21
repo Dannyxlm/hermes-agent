@@ -355,11 +355,21 @@ class PlanUsage(Result):
     credits_pay: bool | None = None
 
 
+class PromptSuggestionSnapshot(Result):
+    """Verified late-attach next-prompt suggestion carried on ``session.resume`` and
+    ``session.stream.snapshot`` for an idle session."""
+
+    text: str
+    turn_id: str
+    final_assistant_row_id: int | None = None
+    user_row_id: int | None = None
+
+
 __all__ = [
     "TERMINAL_SUBAGENT_STATUSES", "AccountOwner", "ConnectorOwner", "EmptyPayload", "EmptyResult", "McpServerStatus",
     "MessageReaction", "OkResult", "OpenModel", "PendingApproval", "PlanUsage", "PlanUsageGauge",
-    "ProfileParams", "ProjectRef", "SessionLiveInfo", "SessionOwner", "SessionParams", "StatusResult", "StoredSessionRow",
-    "SubagentStatus", "ToolLabel", "ToolLabelKind", "TranscriptMessage", "Usage",
+    "ProfileParams", "ProjectRef", "PromptSuggestionSnapshot", "SessionLiveInfo", "SessionOwner", "SessionParams",
+    "StatusResult", "StoredSessionRow", "SubagentStatus", "ToolLabel", "ToolLabelKind", "TranscriptMessage", "Usage",
 ]
 
 

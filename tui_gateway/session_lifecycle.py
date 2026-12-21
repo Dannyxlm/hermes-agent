@@ -1129,7 +1129,20 @@ def _snapshot_for_transport(rid, params):
         if Path(get_profile_dir(params["profile"])).resolve() != Path(session.get("profile_home") or _hermes_home).resolve():
             return _err(rid, 4400, "runtime profile mismatch")
     from tui_gateway.response_transfers import recovery_reply
-    return recovery_reply(rid, stream_cut(sid, session), sid, params)
+    snapshot = stream_cut(sid, session)
+    from gateway.session_prompt_suggestion import verified_late_attach_for_session
+    latest_row_id = None
+    try:
+        with _session_db(session) as _la_db, _persistence_for(_la_db) as _la_persistence:
+            if _la_persistence is not None and session.get("session_key"):
+                latest_row_id = _la_persistence.messages.active_watermark(
+                    str(session["session_key"])
+                ).last_active
+    except Exception:
+        latest_row_id = None
+    if (late_ps := verified_late_attach_for_session(sid, session, latest_row_id=latest_row_id)) is not None:
+        snapshot["prompt_suggestion"] = late_ps
+    return recovery_reply(rid, snapshot, sid, params)
 
 
 def _revalidate_resume_auto_continue(sid: str, session: dict, result: dict) -> None:

@@ -233,6 +233,8 @@ def effective_cache_ttl(ttl: str | None, *, model: str = "", provider: str = "",
 # Seconds per tier name: Anthropic markers (5m/1h), OpenAI GPT-5.6+ ``prompt_cache_options.ttl`` (30m/12h).
 TTL_SECONDS = {"5m": 300, "30m": 1800, "1h": 3600, "12h": 43200}
 _CEILING_TIERS = ("5m", "1h")
+#: The prompt-cache clock's specs a provider profile may declare (``prompt_cache_spec``).
+_CACHE_SPECS = ("anthropic_spec", "openai_spec")
 
 
 def _route_names(provider: str, base_url: str) -> list[str]:
@@ -248,6 +250,17 @@ def _route_names(provider: str, base_url: str) -> list[str]:
             if candidate and candidate not in names:
                 names.append(candidate)
     return names
+
+
+def declared_cache_spec(provider: str, base_url: str = "") -> str | None:
+    """The prompt-cache spec the route's provider profile declares (``prompt_cache_spec``), or None."""
+    from providers import get_provider_profile
+
+    for name in _route_names(provider, base_url):
+        spec = getattr(get_provider_profile(name), "prompt_cache_spec", None)
+        if spec in _CACHE_SPECS:
+            return spec
+    return None
 
 
 def _catalog_route(provider: str, base_url: str) -> bool:

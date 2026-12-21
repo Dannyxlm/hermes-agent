@@ -831,6 +831,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "display": {
         "compact": False,
         "personality": "",
+        # Default OFF on Ava/CloudSeed until live warm-cache probe passes (CE Plan KTD3).
+        "prompt_suggestions": False,
         "resume_display": "full",
         # Recap tuning for /resume and startup resume.
         "resume_exchanges": 10,            # max user+assistant pairs to show

@@ -359,6 +359,20 @@ async def execute_admission(authority, ref, row):
     author = event.metadata.get('turn_author')
     author_token = admission_author.set(author if author is not None else row_turn_author(local_policy, row))
     from gateway.session_operator import is_viewer_input
+    from agent.prompt_suggestion import _interactive_admission_var, _restricted_turn_var
+    _is_interactive_viewer = (
+        is_viewer_input(row)
+        and not event.internal
+        and not is_api
+        and row['payload'].get('local_automation_v1') is None
+        and row['payload'].get('api_turn_v1') is None
+    )
+    _is_restricted_turn = bool(
+        row['payload'].get('voice_turn')
+        or (row['payload'].get('display_v1') or {}).get('data_use')
+    )
+    ps_interactive_token = _interactive_admission_var.set(_is_interactive_viewer)
+    ps_restricted_token = _restricted_turn_var.set(_is_restricted_turn)
     viewer_token = viewer_turn.set(live if is_viewer_input(row) else None)
     api_token = api_execution.set(None)
     captured = {}
@@ -430,6 +444,8 @@ async def execute_admission(authority, ref, row):
         api_execution.reset(api_token)
         admission_author.reset(author_token)
         viewer_turn.reset(viewer_token)
+        _restricted_turn_var.reset(ps_restricted_token)
+        _interactive_admission_var.reset(ps_interactive_token)
 
 
 def _launch_body_if_launch_owner(authority):

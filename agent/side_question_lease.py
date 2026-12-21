@@ -23,7 +23,7 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from agent.side_question_request import SideQuestionCapture, ask_text_only, runtime_key
+from agent.side_question_request import SideQuestionCapture, ask_text_only, capture_turn, runtime_key
 
 logger = logging.getLogger(__name__)
 
@@ -105,17 +105,7 @@ def issue_side_question_token(
 
     if is_unattended_turn(agent) or not _consented_plugin_loaded():
         return None
-    capture = SideQuestionCapture(
-        parent_ref=weakref.ref(agent),
-        messages=copy.deepcopy(messages),
-        system_prompt=agent._cached_system_prompt,
-        system_prompt_static=getattr(agent, "_cached_system_prompt_static", None),
-        tools=copy.deepcopy(agent.tools or []),
-        session_id=agent.session_id,
-        turn_id=turn_id,
-        runtime=runtime_key(agent),
-        context=contextvars.copy_context(),
-    )
+    capture = capture_turn(agent, messages, turn_id)
     token = secrets.token_urlsafe(24)
     now = time.monotonic()
     with _lock:
@@ -141,6 +131,15 @@ def _redeemable(lease: Optional[_Lease], prompt: Any, max_prompt_chars: int = MA
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > max_prompt_chars:
         return "bad_prompt"
     return None
+
+
+def lease_capture(token: Any) -> Optional[SideQuestionCapture]:
+    """The frozen capture held by an active lease ``token``, or None (read-only; does not spend it)."""
+    if not isinstance(token, str) or not token:
+        return None
+    with _lock:
+        lease = _leases.get(token)
+        return lease.capture if lease is not None else None
 
 
 def lease_parent(token: Any, home: Any = None) -> Any:
