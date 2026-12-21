@@ -266,4 +266,26 @@ describe('useVoiceRecorder', () => {
     await waitFor(() => expect(onTranscriptAndSend).toHaveBeenCalledTimes(1))
     expect(onTranscriptAndSend).toHaveBeenCalledWith('My own dictated words.')
   })
+
+  it('transcribes without auto-sending if MediaRecorder stops unexpectedly before Stop and send', async () => {
+    const onTranscript = vi.fn()
+    const onTranscriptAndSend = vi.fn()
+    const onTranscribeAudio = vi.fn().mockResolvedValue('Captured before disconnect.')
+    const view = mount({ onTranscribeAudio, onTranscript, onTranscriptAndSend })
+
+    act(() => view.result.current.dictate())
+    await waitFor(() => expect(view.result.current.voiceStatus).toBe('recording'))
+
+    const unexpectedStop = mic.handle.start.mock.calls[0]?.[0]?.onUnexpectedStop
+    expect(unexpectedStop).toBeTypeOf('function')
+
+    await act(async () => {
+      unexpectedStop!({ audio: new Blob(['speech']), durationMs: 900, heardSpeech: true })
+    })
+
+    await waitFor(() => expect(view.result.current.voiceStatus).toBe('idle'))
+    expect(onTranscribeAudio).toHaveBeenCalledTimes(1)
+    expect(onTranscript).toHaveBeenCalledWith('Captured before disconnect.')
+    expect(onTranscriptAndSend).not.toHaveBeenCalled()
+  })
 })

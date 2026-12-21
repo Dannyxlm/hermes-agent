@@ -240,7 +240,51 @@ export function useVoiceRecorder({
       await handle.start({
         onError: error => recordingFailed(dictation, error),
         onPcm: stream.push,
-        onPcmRate: stream.open
+        onPcmRate: stream.open,
+        onUnexpectedStop: recording => {
+          if (dictationRef.current !== dictation || dictation.stopping) {
+            return
+          }
+          dictation.stopping = true
+          clearTimers()
+          if (!recording || !onTranscribeAudio) {
+            finish(dictation)
+            setVoiceStatus('idle')
+            notify({ kind: 'warning', title: voiceCopy.noSpeechDetected, message: voiceCopy.tryRecordingAgain })
+
+            return
+          }
+          setVoiceStatus('transcribing')
+          void (async () => {
+            const live = () => dictationRef.current === dictation
+            try {
+              await dictation.warmup
+              if (!live()) {
+                return
+              }
+              const transcript =
+                (await liveTranscript(dictation)) ?? (await onTranscribeAudio(recording.audio, dictation.owner)).trim()
+              if (!live()) {
+                return
+              }
+              if (transcript) {
+                onTranscript(transcript)
+              } else {
+                notify({ kind: 'warning', title: voiceCopy.noSpeechDetected, message: voiceCopy.tryRecordingAgain })
+              }
+            } catch (error) {
+              if (live()) {
+                notifyError(error, voiceCopy.transcriptionFailed)
+              }
+            } finally {
+              if (live()) {
+                finish(dictation)
+                setVoiceStatus('idle')
+                focusInput()
+              }
+            }
+          })()
+        }
       })
 
       if (dictationRef.current !== dictation) {
