@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 PRICING_DATE = "2026-10-19"
 REFRESH_PRICING_DATE = "2026-12-15"
+CLAUDE_5_6_PRICING_DATE = "2026-12-21"
 PRICING_SNAPSHOT_FILENAME = "pricing_snapshot.json"
 
 OPENAI_SOURCE = "https://developers.openai.com/api/docs/pricing"
@@ -174,6 +175,8 @@ _ANTHROPIC_CARDS: dict[str, RateCard] = {
                                pricing_date=REFRESH_PRICING_DATE),
     "claude-fable-5-1": _card("10", "50", "0.25", "12.5", write_1h="20", source_url=ANTHROPIC_SOURCE,
                               pricing_date=REFRESH_PRICING_DATE),
+    "claude-opus-5-6": _card("4", "20", "0.2", "5", write_1h="8", source_url=ANTHROPIC_SOURCE,
+                             pricing_date=CLAUDE_5_6_PRICING_DATE),
     "claude-opus-5-5": _card("4", "20", "0.2", "5", write_1h="8", source_url=ANTHROPIC_SOURCE,
                              pricing_date=PRICING_DATE),
     "claude-opus-5": _card("5", "25", "0.5", "6.25", write_1h="10", source_url=ANTHROPIC_SOURCE,
@@ -184,6 +187,8 @@ _ANTHROPIC_CARDS: dict[str, RateCard] = {
                              pricing_date=PRICING_DATE),
     "claude-opus-4-6": _card("5", "25", "0.5", "6.25", write_1h="10", source_url=ANTHROPIC_SOURCE,
                              pricing_date=PRICING_DATE),
+    "claude-sonnet-5-6": _card("2", "10", "0.1", "2.5", write_1h="4", source_url=ANTHROPIC_SOURCE,
+                               pricing_date=CLAUDE_5_6_PRICING_DATE),
     "claude-sonnet-5-5": _card("2", "10", "0.1", "2.5", write_1h="4", source_url=ANTHROPIC_SOURCE,
                                pricing_date=PRICING_DATE),
     "claude-sonnet-5": _card("2", "10", "0.2", "2.5", write_1h="4", source_url=ANTHROPIC_SOURCE,

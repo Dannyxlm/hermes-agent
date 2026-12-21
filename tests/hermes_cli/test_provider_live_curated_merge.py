@@ -140,3 +140,22 @@ class TestGenericProviderLiveCuratedMerge:
 
         assert "x-preview-f-free" not in result
         assert "kimi-k3" in result
+
+
+def test_anthropic_picker_leads_with_opus_5_6_when_live_catalog_lags():
+    """The native Anthropic picker is curated-first: a launch-day ``/v1/models`` page (or the
+    credential-fingerprinted disk cache falling back to the curated list) must still show
+    Opus 5.6 first and Sonnet 5.6, not bury them after Opus 4.x as live-only extras."""
+    from hermes_cli.models import _anthropic_catalog
+
+    live = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+    with (
+        patch("hermes_cli.runtime_provider.anthropic_catalog_route",
+              return_value={"base_url": None, "api_key": None}),
+        patch("hermes_cli.models._fetch_anthropic_models", return_value=live),
+    ):
+        result = _anthropic_catalog("anthropic", False)
+
+    assert result[0] == "claude-opus-5-6"
+    assert result.index("claude-sonnet-5-6") < result.index("claude-sonnet-5-5")
+    assert result.count("claude-opus-5-5") == 1

@@ -283,6 +283,21 @@ def test_bedrock_claude_cached_session_estimates_cost_not_unknown():
     assert result.amount_usd is not None
 
 
+@pytest.mark.parametrize(("model", "predecessor"), [
+    ("claude-opus-5-6", "claude-opus-5-5"),
+    ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+])
+def test_claude_5_6_prices_like_its_5_5_predecessor(model, predecessor):
+    """Anthropic kept 5.5 rates for the 5.6 models (incl. 0.05x cache hits); without an entry
+    every 5.6 turn priced as ``unknown``."""
+    new = get_pricing_entry(model, provider="anthropic")
+    old = get_pricing_entry(predecessor, provider="anthropic")
+    assert new is not None and old is not None
+    for field in ("input", "output", "cache_read", "cache_write"):
+        attr = f"{field}_cost_per_million"
+        assert getattr(new, attr) == getattr(old, attr), attr
+
+
 @pytest.mark.parametrize("bare", ["claude-opus-5", "claude-opus-5-5", "claude-fable-5-2"])
 @pytest.mark.parametrize("scope", ["", "us.", "global."])
 def test_bedrock_claude_opus_5_prices_like_direct_anthropic(bare, scope):
