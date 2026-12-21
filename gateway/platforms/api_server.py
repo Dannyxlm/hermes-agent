@@ -3386,7 +3386,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     return prompt_err
                 extra_prompt = extra_prompt or None
         return self._job_response(
-            lambda jid: _cron_trigger(jid, extra_prompt=extra_prompt) if _cron_trigger is not None else None, job_id, notify=False)
+            lambda jid: _cron_trigger(jid, extra_prompt=extra_prompt) if _cron_trigger is not None else None, job_id, notify=False,
+            invalid_input=ValueError)
 
     async def _handle_cron_fire(self, request: web.Request) -> web.Response:
         """POST /api/cron/fire — Chronos fire webhook (NAS -> agent), authenticated by a

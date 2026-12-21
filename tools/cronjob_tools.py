@@ -43,7 +43,7 @@ from cron.jobs import (
     resume_job,
     trigger_job,
     update_job)
-from cron.constants import NOT_RUNNABLE_ERROR
+from cron.constants import NOT_RUNNABLE_ERROR, RUN_CONTEXT_UNSUPPORTED_ERROR
 from cron.prompt_scan import _scan_cron_prompt
 from cron.job_args import (
     _apply_continuity,
@@ -833,6 +833,8 @@ def _action_run(job: dict[str, Any], a: dict[str, Any]) -> str:
         scan_error = _scan_cron_prompt(extra_prompt)
         if scan_error:
             return tool_error(scan_error, success=False)
+        if job.get("no_agent"):
+            return tool_error(RUN_CONTEXT_UNSUPPORTED_ERROR, success=False)
     # Primary-routed satellite delivery has no sender outside the gateway: hand the run to its ticker.
     handed_off = _hand_off_primary_routed_run(job, extra_prompt=extra_prompt)
     if handed_off is not None:
