@@ -69,6 +69,8 @@ def test_voice_turn_routes_then_restores(tmp_path, monkeypatch, voice_window_ok)
 @pytest.mark.parametrize("model,api_mode,expected", [
     ("gpt-6-astra", "codex_responses", "low"),        # Responses ladder has no "none"
     ("claude-opus-5-5", "anthropic_messages", "low"),  # mandatory thinking
+    ("claude-opus-5-6", "anthropic_messages", "low"),
+    ("claude-sonnet-5-6", "anthropic_messages", "low"),
     ("gpt-5.6-sol", "codex_responses", None),          # "none" is on its ladder: stays off
     ("claude-sonnet-4-6", "anthropic_messages", None),  # accepts thinking.type=disabled
 ])
