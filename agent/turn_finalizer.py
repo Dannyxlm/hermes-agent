@@ -687,6 +687,14 @@ def _settle_leftover_steer(agent, result) -> None:
         result["pending_steer"] = leftover
 
 
+def _finalize_prompt_suggestion(agent, messages, logger) -> None:
+    try:
+        from agent.prompt_suggestion import score_previous_offer
+        score_previous_offer(agent, messages)
+    except Exception:
+        logger.warning("prompt suggestion score_previous_offer failed", exc_info=True)
+
+
 def finalize_turn(
     agent, *, final_response, api_call_count, interrupted, failed, messages, conversation_history,
     effective_task_id, turn_id, user_message, original_user_message, _should_review_memory,
@@ -835,11 +843,7 @@ def finalize_turn(
             memory_review_due=_should_review_memory, skill_review_due=_should_review_skills,
         )
     else:
-        try:
-            from agent.prompt_suggestion import score_previous_offer
-            score_previous_offer(agent, messages)
-        except Exception:
-            logger.debug("prompt suggestion score_previous_offer failed", exc_info=True)
+        _finalize_prompt_suggestion(agent, messages, logger)
 
     # Context engine observation hook: the turn finished with the finalized transcript.
     # Fail-open. ``_last_turn_usage`` is the last response's canonical usage dict, or

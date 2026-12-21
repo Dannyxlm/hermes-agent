@@ -407,6 +407,28 @@ function activePausedReply(replyPaused: boolean, sessionLoading: boolean): boole
   return replyPaused && !sessionLoading
 }
 
+function isPromptSuggestionBlocked(params: {
+  awaitingInput: boolean
+  blockingPrompt: boolean
+  compacting: boolean
+  inputDisabled: boolean
+  queueEdit: unknown
+  sessionLoading: boolean
+  voiceConversationActive: boolean
+  voiceStatus: 'idle' | 'recording' | 'transcribing'
+}): boolean {
+  return (
+    params.awaitingInput ||
+    params.blockingPrompt ||
+    params.compacting ||
+    params.voiceStatus !== 'idle' ||
+    params.inputDisabled ||
+    Boolean(params.queueEdit) ||
+    params.sessionLoading ||
+    params.voiceConversationActive
+  )
+}
+
 // health: allow CC -- HADESK-378: the classic and portal composer bodies are extracted into own modules; the remaining count is the one redesign switch
 // health: allow FUNC_LINES -- HADESK-378: bodies extracted; what stays is the shared state engine plus the two-body branch
 export function ChatBar({
@@ -1484,15 +1506,16 @@ export function ChatBar({
   // The newest finished turn's next-prompt guess, painted as the empty editor's placeholder.
   const promptSuggestion = usePromptSuggestion({
     attachmentCount: attachments.length,
-    blocked:
-      awaitingInput ||
-      blockingPrompt ||
-      compacting ||
-      voiceStatus !== 'idle' ||
-      inputDisabled ||
-      Boolean(queueEdit) ||
-      sessionLoading ||
+    blocked: isPromptSuggestionBlocked({
+      awaitingInput,
+      blockingPrompt,
+      compacting,
+      inputDisabled,
+      queueEdit,
+      sessionLoading,
       voiceConversationActive,
+      voiceStatus
+    }),
     busy,
     composingRef,
     draftRef,

@@ -1106,22 +1106,7 @@ def _(rid, params: dict) -> dict:
                 if not _flag(params, "omit_info"):
                     from tui_gateway.session_stream_cut import stream_cut
                     result["stream_snapshot"] = stream_cut(sid, session)
-                from gateway.session_prompt_suggestion import (
-                    has_cached_sidecar_suggestion,
-                    verified_late_attach_for_session,
-                )
-                if has_cached_sidecar_suggestion(sid, session):
-                    latest_row_id = None
-                    try:
-                        with _session_db(session) as _la_db, _persistence_for(_la_db) as _la_persistence:
-                            if _la_persistence is not None and session.get("session_key"):
-                                latest_row_id = _la_persistence.messages.active_watermark(
-                                    str(session["session_key"])
-                                ).last_active
-                    except Exception:
-                        latest_row_id = None
-                    if (late_ps := verified_late_attach_for_session(sid, session, latest_row_id=latest_row_id)) is not None:
-                        result["prompt_suggestion"] = late_ps
+                _attach_sidecar_prompt_suggestion(sid, session, result)
                 _revalidate_resume_auto_continue(sid, session, result)
                 if params.get("have_row_id") is not None:
                     apply_rpc_resume_delta(result, params, session, default_home=_hermes_home)
@@ -2456,36 +2441,6 @@ def _(rid, params):
     return transfer_rpc(rid, params, release=True)
 
 
-@method("prompt.suggestion.shown")
-def _(rid, params: dict) -> dict:
-    """Client impression receipt: mark a published suggestion as actually rendered so unshown
-    late-attach drafts never poison the 20-miss backoff. Requires an attached live session and
-    a matching pending offer."""
-    from agent.prompt_suggestion import note_shown, note_shown_for_session
-
-    sid = str(params.get("session_id") or "")
-    turn_id_raw = params.get("turn_id")
-    turn_id = turn_id_raw if isinstance(turn_id_raw, str) and turn_id_raw else None
-    session = _sessions.get(sid) if sid else None
-    if not isinstance(session, dict) or not turn_id:
-        return _ok(rid, {"recorded": False})
-    transport = current_transport()
-    if transport is not None and not _session_transport_contains(session, transport):
-        return _ok(rid, {"recorded": False})
-    profile_id = str(session.get("profile_home") or "")
-    recorded = note_shown(session.get("agent"), turn_id)
-    session_key = str(session.get("session_key") or "")
-    if session_key:
-        recorded = note_shown_for_session(
-            session_key, turn_id, profile_id=profile_id, require_pending=not recorded
-        ) or recorded
-    if sid != session_key:
-        recorded = note_shown_for_session(
-            sid, turn_id, profile_id=profile_id, require_pending=not recorded
-        ) or recorded
-    return _ok(rid, {"recorded": bool(recorded)})
-
-
 @method("session.events.stats")
 def _(rid, params: dict) -> dict:
     """Replay-buffer telemetry (ops/debug)."""
@@ -2496,9 +2451,6 @@ def _(rid, params: dict) -> dict:
 def register(server) -> None:
     """Publish this module's helpers onto ``server`` (rebound to its globals) and install handlers."""
     bind_module(globals(), server, skip=("_",))
-    from . import methods_session_branch
-    methods_session_branch.register(server)
-    from . import methods_session_seed
-    methods_session_seed.register(server)
-    from . import methods_session_interrupt
-    methods_session_interrupt.register(server)
+    from . import methods_prompt_suggestion, methods_session_branch, methods_session_interrupt, methods_session_seed
+    for sub in (methods_session_branch, methods_session_seed, methods_session_interrupt, methods_prompt_suggestion):
+        sub.register(server)

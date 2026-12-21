@@ -81,7 +81,7 @@ def _normalize_profile_id(profile_id: Optional[str]) -> str:
         return ""
     try:
         return str(Path(raw).resolve()) if os.path.isabs(raw) else raw
-    except Exception:
+    except (OSError, RuntimeError, ValueError):
         return raw
 
 
@@ -295,7 +295,7 @@ def is_direct_interactive_session(row: Any) -> bool:
     if isinstance(raw_mc, str):
         try:
             raw_mc = json.loads(raw_mc) if raw_mc.strip() else {}
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             return False
     mc = raw_mc if isinstance(raw_mc, dict) else {}
     if mc.get("room_plumbing") or mc.get("_delegate_from"):
@@ -328,6 +328,7 @@ def is_eligible_session_lineage(store: Any, session_id: str) -> bool:
         tip = root if physical_tip_id == root_id else store.sessions.get(physical_tip_id)
         return is_direct_interactive_session(tip)
     except Exception:
+        logger.debug("prompt suggestions: session lineage check failed for %s", session_id, exc_info=True)
         return False
 
 
@@ -340,8 +341,8 @@ def has_restricted_context(agent: Any, messages: list[dict[str, Any]]) -> bool:
         from tools.connectors.data_use import session_data_use
         if session_data_use():
             return True
-    except Exception:
-        pass
+    except ImportError:
+        logger.debug("prompt suggestions: data_use helper unavailable", exc_info=True)
     if (
         getattr(agent, "_voice_turn_pending", False)
         or getattr(agent, "_voice_turn_unrouted", False)
@@ -468,7 +469,15 @@ def _taken_kind(user_text: str, offered: str) -> Optional[str]:
 
 
 def _append_telemetry_record(record: dict[str, Any]) -> None:
-    log_path_raw = os.environ.get("HERMES_PROMPT_SUGGESTION_LOG", "").strip()
+    from hermes_cli.config import cfg_get, load_config_readonly
+
+    try:
+        log_path_raw = str(
+            cfg_get(load_config_readonly(), "display", "prompt_suggestions_log", default="") or ""
+        ).strip()
+    except Exception:
+        logger.debug("prompt suggestion telemetry config read failed", exc_info=True)
+        return
     if not log_path_raw:
         return
     try:
@@ -477,7 +486,7 @@ def _append_telemetry_record(record: dict[str, Any]) -> None:
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except Exception:
+    except OSError:
         logger.debug("prompt suggestion telemetry write failed", exc_info=True)
 
 

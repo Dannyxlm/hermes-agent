@@ -287,6 +287,24 @@ def _log_audit(audit: _Audit) -> None:
     )
 
 
+def _emit_audit(
+    audit_sink: Optional[Callable[[dict[str, Any]], None]],
+    audit: _Audit,
+    *,
+    include_usage: bool = False,
+) -> None:
+    if audit_sink is None:
+        return
+    try:
+        audit_sink({
+            "outcome": audit.outcome,
+            "usage": dict(audit.usage or {}) if include_usage else {},
+            "latency_ms": int((time.monotonic() - audit.started) * 1000),
+        })
+    except Exception:
+        logger.debug("side question audit_sink failed", exc_info=True)
+
+
 def ask_text_only(
     capture: SideQuestionCapture, prompt: str, *, plugin_id: str = "", timeout: float = 15.0,
     task: str = PLUGIN_SIDE_QUESTION_TASK, reasoning_effort: Optional[str] = None,
@@ -312,11 +330,7 @@ def ask_text_only(
     if refusal is not None:
         audit.outcome = f"refused:{refusal}"
         _log_audit(audit)
-        if audit_sink is not None:
-            try:
-                audit_sink({"outcome": audit.outcome, "usage": {}, "latency_ms": int((time.monotonic() - audit.started) * 1000)})
-            except Exception:
-                pass
+        _emit_audit(audit_sink, audit)
         return None
     fork = None
     built: list = []  # the fork once built, for the timer
@@ -366,12 +380,4 @@ def ask_text_only(
                 parent, fork, task=f"{task}:{plugin_id}" if plugin_id else task,
                 session_id=capture.session_id)
         _log_audit(audit)
-        if audit_sink is not None:
-            try:
-                audit_sink({
-                    "outcome": audit.outcome,
-                    "usage": dict(audit.usage or {}),
-                    "latency_ms": int((time.monotonic() - audit.started) * 1000),
-                })
-            except Exception:
-                pass
+        _emit_audit(audit_sink, audit, include_usage=True)

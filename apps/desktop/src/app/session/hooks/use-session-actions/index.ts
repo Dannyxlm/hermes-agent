@@ -50,7 +50,7 @@ import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { $activeGatewayProfile, $gatewaySwapTarget, $newChatProfile, $profiles, ensureGatewayAgent, ensureGatewayProfile, invalidateNewChatIntent, isLegacyNewChatProfile, normalizeProfileKey, resolveNewChatOwnerRoute } from '@/store/profile'
 import { $projectScope } from '@/store/project-scope'
 import { resolveNewSessionCwd } from '@/store/projects'
-import { hydrateSessionPromptSuggestion } from '@/store/prompt-suggestion'
+import { hydrateIfIdlePromptSuggestion } from '@/store/prompt-suggestion'
 import { clearAllPrompts } from '@/store/prompts'
 import { markStoredTranscriptReadOnly, recordResumedSessionWriteVerdict } from '@/store/read-only-transcript'
 import {
@@ -1180,10 +1180,7 @@ export function useSessionActions({
                 : false
 
               const runtimeInfo = applyRuntimeInfo(activated.info, { owner: sessionOwner, controlScope: verdictScope, sessionId: cachedRuntimeId })
-
-              if (!activated.running && activated.prompt_suggestion) {
-                hydrateSessionPromptSuggestion(cachedRuntimeId, activated.prompt_suggestion)
-              }
+              hydrateIfIdlePromptSuggestion(cachedRuntimeId, activated.running, activated.prompt_suggestion)
 
               // `omit_messages` means the response carries NO transcript, not
               // an empty one — the cache is the base and the live projection is
@@ -1798,17 +1795,10 @@ export function useSessionActions({
         )
 
         restoreSessionTodosFromSnapshot(resumed.session_id, resumed.todo_state, resumedRunning)
-
-        if (!resumedRunning && resumed.prompt_suggestion) {
-          hydrateSessionPromptSuggestion(resumed.session_id, resumed.prompt_suggestion)
-        }
+        hydrateIfIdlePromptSuggestion(resumed.session_id, resumedRunning, resumed.prompt_suggestion)
 
         if (!resumedRunning && prefetchApplied && prefetchMatchesResumedSession && prefetchedTranscriptMessages) {
-          restoreSessionTodosFromSnapshot(
-            resumed.session_id,
-            latestSessionTodoSnapshot(prefetchedTranscriptMessages),
-            false
-          )
+          restoreSessionTodosFromSnapshot(resumed.session_id, latestSessionTodoSnapshot(prefetchedTranscriptMessages), false)
         }
 
         // Crash-survivable turn progress: fold a journaled in-flight tail (persisted while the turn streamed;

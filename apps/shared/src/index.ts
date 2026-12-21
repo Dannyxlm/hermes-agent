@@ -143,6 +143,7 @@ export {
 } from './plan-usage'
 export { pluginWsPath } from './plugin-ws-path'
 export { PORTAL_SHELL_RELEASE_ENABLED } from './portal-shell-flag'
+export type { PromptSuggestionSnapshot } from './prompt-suggestion'
 export {
   DEFAULT_REASONING_EFFORT,
   isReasoningEffort,

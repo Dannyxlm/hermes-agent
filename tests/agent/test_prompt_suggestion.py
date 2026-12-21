@@ -182,39 +182,40 @@ def test_is_direct_interactive_session_rejects_automated_and_rooms():
     assert ps.is_direct_interactive_session({"source": "tui", "created_source": "tui", "model_config": {"_delegate_from": "parent"}}) is False
 
 
-def test_not_shown_never_poisons_backoff_and_records_outcome(tmp_path, monkeypatch):
+def test_not_shown_never_poisons_backoff_and_records_outcome(tmp_path):
     log_file = tmp_path / "ps.jsonl"
-    monkeypatch.setenv("HERMES_PROMPT_SUGGESTION_LOG", str(log_file))
+    cfg = {"display": {"prompt_suggestions_log": str(log_file)}}
     agent = _fake_agent()
     ps.mark_interactive_admission(agent, interactive=True)
     msgs = _history(("first", "ok"), ("second", "ready"))
     cap = capture_turn(agent, msgs, "t-1")
 
-    # Published but NEVER shown (e.g. phone locked, late-attach unread)
-    ps.note_published(cap, "Ship it now", turn_id="t-1", shown_immediately=False, audit_info={"usage": {"cache_read_tokens": 5000}, "latency_ms": 840})
-    next_msgs = msgs + [{"role": "user", "content": "Actually check logs"}, {"role": "assistant", "content": "Checked."}]
-    ps.score_previous_offer(agent, next_msgs)
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        # Published but NEVER shown (e.g. phone locked, late-attach unread)
+        ps.note_published(cap, "Ship it now", turn_id="t-1", shown_immediately=False, audit_info={"usage": {"cache_read_tokens": 5000}, "latency_ms": 840})
+        next_msgs = msgs + [{"role": "user", "content": "Actually check logs"}, {"role": "assistant", "content": "Checked."}]
+        ps.score_previous_offer(agent, next_msgs)
 
-    state = ps._backoff(agent)
-    assert state.misses == 0
-    assert getattr(agent, ps._OUTCOME_ATTR)["outcome"] == "not_shown"
-    assert getattr(agent, ps._OUTCOME_ATTR)["taken"] is False
+        state = ps._backoff(agent)
+        assert state.misses == 0
+        assert getattr(agent, ps._OUTCOME_ATTR)["outcome"] == "not_shown"
+        assert getattr(agent, ps._OUTCOME_ATTR)["taken"] is False
 
-    # Now published AND shown via client impression receipt -> ignored increments misses
-    ps.note_published(cap, "Ship it now", turn_id="t-2", shown_immediately=False)
-    assert ps.note_shown(agent, "t-2") is True
-    ps.score_previous_offer(agent, next_msgs)
-    assert state.misses == 1
-    assert getattr(agent, ps._OUTCOME_ATTR)["outcome"] == "ignored"
+        # Now published AND shown via client impression receipt -> ignored increments misses
+        ps.note_published(cap, "Ship it now", turn_id="t-2", shown_immediately=False)
+        assert ps.note_shown(agent, "t-2") is True
+        ps.score_previous_offer(agent, next_msgs)
+        assert state.misses == 1
+        assert getattr(agent, ps._OUTCOME_ATTR)["outcome"] == "ignored"
 
-    # Now accepted (edited extension) -> resets misses to 0 and tags taken=True
-    ps.note_published(cap, "Ship it now", turn_id="t-3", shown_immediately=False)
-    assert ps.note_shown(agent, "t-3") is True
-    taken_msgs = msgs + [{"role": "user", "content": "Ship it now please"}, {"role": "assistant", "content": "Shipped."}]
-    ps.score_previous_offer(agent, taken_msgs)
-    assert state.misses == 0
-    assert getattr(agent, ps._OUTCOME_ATTR)["outcome"] == "accepted_edited"
-    assert getattr(agent, ps._OUTCOME_ATTR)["taken"] is True
+        # Now accepted (edited extension) -> resets misses to 0 and tags taken=True
+        ps.note_published(cap, "Ship it now", turn_id="t-3", shown_immediately=False)
+        assert ps.note_shown(agent, "t-3") is True
+        taken_msgs = msgs + [{"role": "user", "content": "Ship it now please"}, {"role": "assistant", "content": "Shipped."}]
+        ps.score_previous_offer(agent, taken_msgs)
+        assert state.misses == 0
+        assert getattr(agent, ps._OUTCOME_ATTR)["outcome"] == "accepted_edited"
+        assert getattr(agent, ps._OUTCOME_ATTR)["taken"] is True
 
     lines = [json.loads(line) for line in log_file.read_text().splitlines()]
     assert [r["outcome"] for r in lines] == ["not_shown", "ignored", "accepted_edited"]

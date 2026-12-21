@@ -164,6 +164,38 @@ def _compute_host_adopt_frame_meta(
     return True
 
 
+def _mirror_compute_host_prompt_suggestion(params: object) -> None:
+    """Mirror a compute-host child's verified late-attach suggestion into the parent LRU store."""
+    if not isinstance(params, dict):
+        return
+    sid = str(params.get("session_id") or "")
+    session = _sessions.get(sid)
+    if session is None:
+        return
+    text = str(params.get("text") or "")
+    turn_id = str(params.get("turn_id") or "")
+    aid = params.get("final_assistant_row_id")
+    uid = params.get("user_row_id")
+    if not (text and turn_id and type(aid) is int and aid > 0):
+        return
+    from agent.prompt_suggestion import late_attach_store
+    user_row_id = uid if type(uid) is int and uid > 0 else None
+    with _history_lock(session):
+        if session.get("running") or session.get("_closing"):
+            return
+        profile_id = str(session.get("profile_home") or params.get("profile_id") or "")
+        skey = str(session.get("session_key") or params.get("session_key") or sid)
+        late_attach_store.put(
+            skey, text=text, turn_id=turn_id,
+            final_assistant_row_id=aid, user_row_id=user_row_id, profile_id=profile_id,
+        )
+        if sid != skey:
+            late_attach_store.put(
+                sid, text=text, turn_id=turn_id,
+                final_assistant_row_id=aid, user_row_id=user_row_id, profile_id=profile_id,
+            )
+
+
 def _relay_compute_host_rpc(message: dict) -> bool:
     """Relay host frames to the client while mirroring the server→client request the host has open, so a
     reconnecting client gets it back through ``open_requests``."""
@@ -177,33 +209,7 @@ def _relay_compute_host_rpc(message: dict) -> bool:
                 _apply_compute_host_metadata_mirror(session, params, between_turns_publication=True)
         return True  # Internal publication, never a client event or replay entry.
     if isinstance(message, dict) and message.get("method") == "compute_host.prompt_suggestion":
-        if isinstance(params, dict):
-            sid = str(params.get("session_id") or "")
-            session = _sessions.get(sid)
-            if session is not None:
-                from agent.prompt_suggestion import late_attach_store
-                with _history_lock(session):
-                    if not session.get("running") and not session.get("_closing"):
-                        profile_id = str(session.get("profile_home") or params.get("profile_id") or "")
-                        skey = str(session.get("session_key") or params.get("session_key") or sid)
-                        text = str(params.get("text") or "")
-                        turn_id = str(params.get("turn_id") or "")
-                        aid = params.get("final_assistant_row_id")
-                        uid = params.get("user_row_id")
-                        if text and turn_id and type(aid) is int and aid > 0:
-                            late_attach_store.put(
-                                skey, text=text, turn_id=turn_id,
-                                final_assistant_row_id=aid,
-                                user_row_id=uid if type(uid) is int and uid > 0 else None,
-                                profile_id=profile_id,
-                            )
-                            if sid != skey:
-                                late_attach_store.put(
-                                    sid, text=text, turn_id=turn_id,
-                                    final_assistant_row_id=aid,
-                                    user_row_id=uid if type(uid) is int and uid > 0 else None,
-                                    profile_id=profile_id,
-                                )
+        _mirror_compute_host_prompt_suggestion(params)
         return True  # Internal mirror, never a client event or replay entry.
     if isinstance(message, dict) and message.get("method") == "compute_host.activity":
         if isinstance(params, dict):

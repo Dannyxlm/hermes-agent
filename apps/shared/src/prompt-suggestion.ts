@@ -41,9 +41,10 @@ type SuggestionFrame =
   | { payload?: { text?: unknown; turn_id?: unknown }; type: 'prompt.suggestion' }
 
 export interface PromptSuggestionSnapshot {
+  final_assistant_row_id?: unknown
   text?: unknown
   turn_id?: unknown
-  final_assistant_row_id?: unknown
+  user_row_id?: unknown
 }
 
 /** The track after one frame of the session's stream (frames of other types leave it unchanged). */

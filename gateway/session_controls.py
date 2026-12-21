@@ -518,6 +518,7 @@ class AuthorityConnection:
         try:
             agent = self.authority.agent(ref)
         except Exception:
+            logger.debug("prompt_suggestion_shown: no resident agent for %s", session_id, exc_info=True)
             agent = None
         profile_id = str(getattr(self.authority, 'profile_id', '') or '')
         if agent is not None and profile_id:

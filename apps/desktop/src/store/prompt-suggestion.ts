@@ -78,6 +78,17 @@ export function hydrateSessionPromptSuggestion(
   updateTrack(sessionId, current => hydratePromptSuggestionSnapshot(current, snapshot))
 }
 
+/** Hydrate a verified late-attach suggestion only when the resumed session is idle. */
+export function hydrateIfIdlePromptSuggestion(
+  sessionId: null | string | undefined,
+  running: boolean | undefined,
+  snapshot: null | PromptSuggestionSnapshot | undefined
+): void {
+  if (!running && snapshot) {
+    hydrateSessionPromptSuggestion(sessionId, snapshot)
+  }
+}
+
 /** Esc: hide this session's suggestion until its next new turn brings one. */
 export function dismissSessionPromptSuggestion(sessionId: null | string | undefined): void {
   if (!sessionId || !$promptSuggestionTracks.get()[sessionId]) {

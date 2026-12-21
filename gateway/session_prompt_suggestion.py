@@ -11,8 +11,9 @@ One shared warm-cache predictor (:mod:`agent.prompt_suggestion`) with two thin p
 from __future__ import annotations
 
 import logging
-import threading
 from typing import Any, Callable, Optional
+
+from agent.memory_provider import spawn_context_thread
 
 from agent.prompt_suggestion import (
     has_pending_capture,
@@ -59,8 +60,12 @@ def _canonical_physical_tip(authority: Any, ref: Any) -> str:
             tip = fn(ref)
             if isinstance(tip, str) and tip:
                 return tip
-        except Exception:  # health: allow BLE001 -- fall back to ref.session_id
-            pass
+        except Exception:
+            logger.debug(
+                "prompt suggestion: physical_target fallback for %s",
+                getattr(ref, "session_id", ""),
+                exc_info=True,
+            )
     return str(getattr(ref, "session_id", "") or "")
 
 
@@ -76,7 +81,8 @@ def _active_watermark_row_id(store: Any, session_id: str) -> Optional[int]:
         wm = watermark_fn(session_id)
         last_active = getattr(wm, "last_active", None)
         return last_active if type(last_active) is int and last_active > 0 else None
-    except Exception:  # health: allow BLE001 -- fail closed on storage errors
+    except Exception:
+        logger.debug("prompt suggestion: active_watermark unavailable for %s", session_id, exc_info=True)
         return None
 
 
@@ -139,8 +145,8 @@ def offer_after_idle(authority, ref, live) -> None:
             except Exception:  # health: allow BLE001 -- best effort on daemon thread
                 logger.warning("prompt suggestion for %s failed", ref.session_id, exc_info=True)
 
-        threading.Thread(  # health: allow HX012 -- request runs in turn's captured context
-            target=run, name=f"prompt-suggestion-{ref.session_id[:12]}", daemon=True,
+        spawn_context_thread(
+            run, name=f"prompt-suggestion-{ref.session_id[:12]}", daemon=True,
         ).start()
     except Exception:  # health: allow BLE001 -- drain must continue
         logger.warning("prompt suggestion for %s not started", ref.session_id, exc_info=True)
@@ -236,8 +242,8 @@ def offer_after_sidecar_idle(
             except Exception:  # health: allow BLE001 -- best effort
                 logger.warning("sidecar prompt suggestion for %s failed", sid, exc_info=True)
 
-        threading.Thread(  # health: allow HX012
-            target=run, name=f"prompt-suggestion-sidecar-{sid[:12]}", daemon=True,
+        spawn_context_thread(
+            run, name=f"prompt-suggestion-sidecar-{sid[:12]}", daemon=True,
         ).start()
         return True
     except Exception:  # health: allow BLE001
