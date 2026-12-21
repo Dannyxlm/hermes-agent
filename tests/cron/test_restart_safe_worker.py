@@ -1048,7 +1048,7 @@ def test_shared_run_path_hands_gateway_fire_to_external_worker(monkeypatch):
 
     assert scheduler.run_one_job(job, adapters={"discord": object()}) is True
 
-    launch.assert_called_once_with(job)
+    launch.assert_called_once_with(job, extra_prompt=None)
     run.assert_not_called()
 
 
@@ -1061,7 +1061,7 @@ def test_dispatch_failure_opens_incident_and_delivers_failure_notice(
     from cron import incidents
     from cron import scheduler
 
-    def _handoff_boom(_job):
+    def _handoff_boom(_job, **_kw):
         raise RuntimeError("worker exited before ownership acknowledgement")
 
     monkeypatch.setattr(scheduler, "_launch_external_cron_worker", _handoff_boom)
@@ -1119,13 +1119,13 @@ def test_dispatch_failure_notice_resolves_the_owning_profiles_home_channel(
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: home)
     monkeypatch.delenv("TELEGRAM_HOME_CHANNEL", raising=False)
 
-    def _handoff_boom(_job):
+    def _handoff_boom(_job, **_kw):
         raise RuntimeError("worker exited before ownership acknowledgement")
 
     if failing_stage == "handoff":
         monkeypatch.setattr(scheduler, "_launch_external_cron_worker", _handoff_boom)
     else:
-        monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda _job: False)
+        monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda _job, **_kw: False)
         monkeypatch.setattr(scheduler, "claim_dispatch", _handoff_boom)
     monkeypatch.setattr(scheduler, "mark_job_run", lambda *_a, **_k: True)
     resolved = []
@@ -1236,7 +1236,7 @@ def test_gateway_tool_run_without_adapter_objects_hands_off(monkeypatch):
 
     created.assert_called_once_with("tool-job", source="direct", scheduled_instant=None, job=job)
     assert job["execution_id"] == "exec-tool"
-    launch.assert_called_once_with(job)
+    launch.assert_called_once_with(job, extra_prompt=None)
     run.assert_not_called()
 
 
@@ -1417,7 +1417,7 @@ def test_post_handoff_waiter_failure_records_bookkeeping_without_alert(
     monkeypatch.setattr(scheduler, "_wait_for_external_cron_worker_body", _body_boom)
     monkeypatch.setattr(
         scheduler, "_launch_external_cron_worker",
-        lambda job: scheduler._wait_for_external_cron_worker(
+        lambda job, **_kw: scheduler._wait_for_external_cron_worker(
             object(), execution_id=job["execution_id"]))
     marks = []
     monkeypatch.setattr(scheduler, "mark_job_run", lambda *a, **k: marks.append((a, k)) or True)

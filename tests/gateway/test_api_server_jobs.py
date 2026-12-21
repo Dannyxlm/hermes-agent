@@ -421,6 +421,17 @@ class TestRunJob:
                 )
 
     @pytest.mark.asyncio
+    async def test_run_job_refused_prompt_is_a_client_error(self, adapter):
+        """trigger_job refuses context a script-only job cannot use: 400 with the reason, not a 500."""
+        app = _create_app(adapter)
+        mock_trigger = MagicMock(side_effect=ValueError("run prompt would be ignored"))
+        async with TestClient(TestServer(app)) as cli:
+            with patch(f"{_MOD}._CRON_AVAILABLE", True), patch(f"{_MOD}._cron_trigger", mock_trigger):
+                resp = await cli.post(f"/api/jobs/{VALID_JOB_ID}/run", json={"prompt": "only EU"})
+                assert resp.status == 400
+                assert (await resp.json())["error"] == "run prompt would be ignored"
+
+    @pytest.mark.asyncio
     async def test_run_job_prompt_too_long_rejected(self, adapter):
         """Transient run prompt honors the same length cap as stored prompts."""
         app = _create_app(adapter)

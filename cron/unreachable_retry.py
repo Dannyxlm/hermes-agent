@@ -157,7 +157,7 @@ def retry_cause_for_flags(
 
 def flag_transient_retry_failure(
     job: dict[str, Any], exc: BaseException, agent: Any = None, result: Any = None,
-    *, pre_script: bool = False,
+    *, pre_script: bool = False, extra_prompt: Optional[str] = None,
 ) -> Optional[str]:
     """Flag a failed run for the bounded ladder; returns its cause or ``None``.
 
@@ -168,14 +168,15 @@ def flag_transient_retry_failure(
       readiness file): the re-run sees ``wakeAgent: false`` and records an empty success;
     * a ``monitor_script``/``monitor_url`` source stored the changed output's hash before
       the agent ran (``cron/monitor.py``): the re-run sees no change and stays silent;
-    * a manual run-now (``extra_fire``) or a run scoped by a one-fire ``manual_run_prompt``:
-      completion consumes that prompt and keeps the pending slot, so a re-run would move
-      the slot and run the base prompt instead.
+    * a manual run-now (``extra_fire``) or a run scoped by a one-fire prompt (stamped as
+      ``manual_run_prompt`` or passed as ``extra_prompt``): completion consumes that prompt
+      and keeps the pending slot, so a re-run would move the slot and run the base prompt
+      instead.
 
     When ``pre_script=True`` (gateway admission refused before ``_prepare_job_prompt`` ever
     executed), ``owner_restarting`` is safe even for ``script``/``monitor_*`` jobs because
     neither trigger nor monitor hash was touched."""
-    if job.get("manual_run_prompt") or extra_fire.is_extra(job):
+    if extra_prompt or job.get("manual_run_prompt") or extra_fire.is_extra(job):
         return None
     if pre_script and is_owner_restarting_failure(exc, agent):
         job["_owner_restarting"] = True

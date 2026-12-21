@@ -73,12 +73,12 @@ def _lift_pause(job_id, pause):
             pass
 
 
-def _flag_pre_admission_owner_restarting(job, exc):
+def _flag_pre_admission_owner_restarting(job, exc, extra_prompt):
     """Classify a pre-admission draining/restarting gateway refusal before any script ran."""
     from cron.unreachable_retry import flag_transient_retry_failure, is_owner_restarting_failure
 
     if is_owner_restarting_failure(exc):
-        flag_transient_retry_failure(job, exc, pre_script=True)
+        flag_transient_retry_failure(job, exc, pre_script=True, extra_prompt=extra_prompt)
         job["_pre_admission_owner_restarting"] = True
 
 
@@ -126,7 +126,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             if owner is not None or isinstance(exc, GatewayRPCError):
                 state = await call('recover', params)
                 if state['status'] == 'missing':
-                    _flag_pre_admission_owner_restarting(job, exc)
+                    _flag_pre_admission_owner_restarting(job, exc, extra_prompt)
                     error = f'{error_type_name(exc)}: {exc}'
                     result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
                     record['refusal'] = result
@@ -182,7 +182,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     except Exception as exc:
         if attempted:
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc
-        _flag_pre_admission_owner_restarting(job, exc)
+        _flag_pre_admission_owner_restarting(job, exc, extra_prompt)
         error = f'{error_type_name(exc)}: {exc}'
         return False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error
 

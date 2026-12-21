@@ -18,6 +18,10 @@ CLAIM_TTL_INACTIVITY_HEADROOM = 3
 # Every manual-run surface (cronjob tool, `hermes cron run`, gateway /cron run, console) refuses a
 # paused/disabled job with this text; resuming stays an explicit operator action.
 NOT_RUNNABLE_ERROR = "Job is paused/disabled; resume it before running."
+# A script-only job has no agent turn to read one-fire context: refuse it, never run without it.
+RUN_CONTEXT_UNSUPPORTED_ERROR = (
+    "This job only runs a script (no_agent), so a run prompt would be ignored. Not started; "
+    "run it without a prompt.")
 
 
 def is_recurring(job: dict) -> bool:
