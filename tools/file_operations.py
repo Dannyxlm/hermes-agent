@@ -1372,17 +1372,25 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             # mode, device, inode, then a symlink's own ctime (GNU and busybox, else BSD)
             f"if [ -L {arg} ]; then t=1; else t=; fi; stat -c \"%f %d %i${{t:+ %z}}\" {arg} 2>/dev/null || "
             f"stat -f \"%p %d %i${{t:+ %Fc}}\" {arg} 2>/dev/null || :",
+            f"if [ -L {arg} ] && [ -e {arg} ]; then stat -L -c \"%d %i\" {arg} 2>/dev/null || "
+            f"stat -L -f \"%d %i\" {arg} 2>/dev/null; fi || :",
             f"readlink {arg} 2>/dev/null || :",
             resolve,
             f"if [ -f {arg} ] && [ \"$({resolve})\" = {real} ]; then echo vetted; {{ sha256sum < {real} || "
             f"shasum -a 256 < {real} || openssl dgst -sha256 -r < {real}; }} 2>/dev/null; fi")
         if segments is None or status != 0:
             return EntrySnapshot(error=f"{path}: {reply.cwd_error or 'the terminal environment did not answer'}")
-        entry, target, stat_line, link, resolved, answer = (_strip_terminal_fence_leaks(s).strip() for s in segments)
+        entry, target, stat_line, target_stat, link, resolved, answer = (
+            _strip_terminal_fence_leaks(s).strip() for s in segments)
         if entry not in ("absent", "file", "symlink", "dir", "other") or target not in ("absent", "file", "dir", "other"):
             return EntrySnapshot(error=f"{path}: the terminal environment gave a garbled answer")
         if (target == "file" or entry == "symlink") and not resolved:
             return EntrySnapshot(error=f"{path}: the terminal environment cannot tell where it leads")
+        # What exists is bound by its inode, never by its bytes alone, so no usable stat means no identity.
+        link_ctime = " .+" if entry == "symlink" else ""
+        if ((entry != "absent" and not re.fullmatch(rf"[0-9a-f]+ -?\d+ \d+{link_ctime}", stat_line))
+                or (entry == "symlink" and target != "absent" and not re.fullmatch(r"-?\d+ \d+", target_stat))):
+            return EntrySnapshot(error=f"{path}: the terminal environment cannot tell which file it is")
         hashed, *digest = answer.split() or [""]
         sha256 = digest[0].lstrip("\\") if digest else ""
         if hashed == "vetted" and not re.fullmatch(r"[0-9a-f]{64}", sha256):
@@ -1392,7 +1400,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             sha256 = hashlib.sha256(data).hexdigest()
         mode, *entry_id = stat_line.split() or [""]
         return EntrySnapshot(kind=entry, target_kind=target, mode=mode or None, entry_id=tuple(entry_id) or None,
-                             link_target=link or None, resolved=resolved or None, sha256=sha256 or None)
+                             target_id=tuple(target_stat.split()) or None, link_target=link or None,
+                             resolved=resolved or None, sha256=sha256 or None)
 
     def read_file_raw(self, path: str, max_bytes: Optional[int] = None) -> ReadResult:
         """Whole file as a plain string (no pagination/line numbers/clamping), refused past *max_bytes*

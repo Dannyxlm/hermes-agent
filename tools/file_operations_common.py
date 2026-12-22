@@ -53,6 +53,8 @@ class EntrySnapshot:
     mode: Optional[str] = None
     #: Device and inode of the entry, plus a symlink's ctime: a re-created link can reuse its inode.
     entry_id: Optional[tuple[int | str, ...]] = None
+    #: Device and inode of what a remote symlink leads to: an identical file put in its place is another one.
+    target_id: Optional[tuple[int | str, ...]] = None
     link_target: Optional[str] = None
     resolved: Optional[str] = None
     sha256: Optional[str] = None  # exact bytes of the regular file the entry leads to

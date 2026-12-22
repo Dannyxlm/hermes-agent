@@ -69,6 +69,7 @@ class RemoteEnv:
         self.namespace, self.disk = str(namespace), str(disk)
         self.cwd = self.namespace
         self.down = False
+        self.prelude = ""  # shell run before every command
         self.commands: list[str] = []
 
     def execute(self, command: str, cwd: str = "", stdin_data: str | None = None, **_kwargs) -> dict:
@@ -76,7 +77,7 @@ class RemoteEnv:
         if self.down:
             return {"output": "ssh: connection lost", "returncode": 255}
         done = subprocess.run(
-            ["bash", "-c", command.replace(self.namespace, self.disk)], cwd=self.disk, capture_output=True,
+            ["bash", "-c", (self.prelude + command).replace(self.namespace, self.disk)], cwd=self.disk, capture_output=True,
             input=(stdin_data or "").encode("utf-8", "surrogateescape"), timeout=30, check=False)
         return {"output": done.stdout.decode("utf-8", "surrogateescape").replace(self.disk, self.namespace),
                 "returncode": done.returncode}
@@ -425,6 +426,40 @@ def test_a_remote_file_replaced_by_an_identical_one_is_a_different_target(desk, 
     desk.answers = [lambda: twin.replace(entry) and "once", "deny"]
     assert _write(project / "AGENTS.md", "mine\n").get("error")
     assert len(desk.cards) == 2
+
+
+def test_a_remote_link_whose_target_is_replaced_by_an_identical_file_is_a_different_target(desk, project, remote):
+    disk = Path(remote.disk)
+    for name in ("one.md", "twin"):
+        (disk / name).write_text("rule\n")
+    (disk / "AGENTS.md").symlink_to("one.md")
+    desk.answers = [lambda: (disk / "twin").replace(disk / "one.md") and "once", "deny"]
+    assert _write(project / "AGENTS.md", "mine\n").get("error")
+    assert len(desk.cards) == 2, "the file put in the target's place was taken for the approved one"
+    assert (disk / "one.md").read_text() == "rule\n"
+
+
+@pytest.mark.parametrize("linked, stat", [(False, "return 1"), (True, "return 1"),
+                                          (True, '[ "$1" != -L ] && command stat "$@"')])
+def test_an_existing_remote_file_without_stat_metadata_is_refused(desk, project, remote, linked, stat):
+    disk = Path(remote.disk)
+    (disk / "one.md").write_text("rule\n")
+    if linked:
+        (disk / "AGENTS.md").symlink_to("one.md")
+    else:
+        (disk / "one.md").rename(disk / "AGENTS.md")
+    remote.prelude = f"stat() {{ {stat}; }}; "
+    assert "cannot tell which file it is" in _write(project / "AGENTS.md", "mine\n")["error"]
+    assert desk.cards == [], "a target nobody could identify was put to the user"
+    assert (disk / "AGENTS.md").read_text() == "rule\n"
+
+
+def test_a_remote_file_that_loses_its_stat_metadata_between_two_steps_is_not_written_again(desk, project, remote):
+    path, remote_file = project / "AGENTS.md", Path(remote.disk) / "AGENTS.md"
+    remote_file.write_text("one\n")
+    remote.prelude = f'stat() {{ ! grep -q two {remote_file} && command stat "$@"; }}; '
+    assert _v4a(_update(path, "one", "two"), _update(path, "two", "three")).get("error")
+    assert remote_file.read_text() == "two\n"
 
 
 @pytest.mark.parametrize("grant", ["session", "always"])

@@ -259,12 +259,28 @@ def test_a_source_that_never_changes_is_still_read_again_in_time(files, monkeypa
     assert read == [], 'nothing was due yet'
     with files.index.connection() as db:
         db.execute("UPDATE session_baseline SET verified_at=verified_at-? WHERE sid='a'", (ix.REVERIFY_SECONDS + 1,))
-    assert files.index.snapshot()['refresh_pending'] is False
     files.index.refresh(max_sessions=100)
     assert (read, 'a.png' in files.listed()) == (['a'], True)
     files.index.refresh(max_sessions=100)
     assert read == ['a'], 'it was read again before the next one was due'
     assert files.index.snapshot()['scan_epoch'] == 1
+
+
+def test_an_overdue_read_of_an_unchanged_source_is_pending_until_the_warmer_does_it(files, monkeypatch):
+    def pending():
+        snap = files.index.snapshot()
+        with files.index.connection(read_only=True) as db:
+            assert files.index.snapshot(db) == snap
+        return snap['refresh_pending'], snap['warm_pending']
+    read = _spy_scans(files, monkeypatch)
+    signature = files.meta()['source_signature']
+    assert pending() == (False, False)
+    with files.index.connection() as db:
+        db.execute("UPDATE session_baseline SET verified_at=verified_at-? WHERE sid='a'", (ix.REVERIFY_SECONDS + 1,))
+    assert files.index.snapshot_inputs()[0] == signature, 'the source was meant to stay as it was'
+    assert pending() == (True, True)
+    assert DeliverablesWarmer(lambda: [files.index], max_sessions=10).run_once() == 'idle'
+    assert (read, pending()) == (['a'], (False, False))
 
 
 # ── One session too large for a slice ────────────────────────────────────

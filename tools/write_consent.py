@@ -340,8 +340,10 @@ class _Guard:
 
     def _drifted(self, paths: tuple[str, ...]) -> str | None:
         """Judged with every other name the call has for the same file: a link beside it counts too."""
-        if any(_snapshot(self._ops, p, self._entries[p]) != self._entries[p] for p in self._related(paths)):
-            return "changed on disk after it was approved"
+        for path in self._related(paths):
+            now = _snapshot(self._ops, path, self._entries[path])
+            if now.error or now != self._entries[path]:  # unidentified twice is not the same entry twice
+                return "changed on disk after it was approved"
         return None
 
     def refusal(self, kind: str, paths: tuple[str, ...], sha256: str | None) -> str | None:

@@ -546,7 +546,11 @@ class DeliverablesIndex:
 
     def _reverify_due(self, cache) -> bool:
         """Whether a session is owed its ``REVERIFY_SECONDS`` read, which an unchanged source does not cancel."""
-        return self.files_index and bool(session_baseline.oldest(cache, time.time() - REVERIFY_SECONDS, 1))
+        try:
+            return self.files_index and bool(session_baseline.oldest(cache, time.time() - REVERIFY_SECONDS, 1))
+        except sqlite3.OperationalError as exc:
+            if not self._is_missing_schema_error(exc): raise
+            return False  # written by an older runtime and not opened for writing since
 
     @staticmethod
     def _reverify_oldest(cache, scan, room, deadline):
@@ -995,17 +999,19 @@ class DeliverablesIndex:
         return source_signature(self.home, ignore_empty_wal=self.files_index), self._grant_signature(), self.scan_version
 
     def snapshot(self, connection=None):
-        meta={}; legacy=False; publication=None
+        meta={}; legacy=False; publication=None; reverify_due=False
         if connection is not None:
             meta=self._meta(connection)
             legacy=connection.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
             publication=connection.execute('SELECT sid,after_id FROM publication ORDER BY sid LIMIT 1').fetchone()
+            reverify_due=self._reverify_due(connection)
         else:
             try:
                 with self.connection(read_only=True) as db:
                     meta=self._meta(db)
                     legacy=db.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
                     publication=db.execute('SELECT sid,after_id FROM publication ORDER BY sid LIMIT 1').fetchone()
+                    reverify_due=self._reverify_due(db)
             except FileNotFoundError:
                 pass
             except sqlite3.DatabaseError as exc:
@@ -1022,11 +1028,13 @@ class DeliverablesIndex:
         # Partial projection (e.g. malformed saved data) is not unfinished work.
         # Clients can stop polling it, while long sessions keep advancing even
         # before their first complete projection increments indexed_sessions.
-        meta['refresh_pending']=source_available and (not grants_current or not source_current or not scan_current or 'scan_signature' in meta)
+        meta['refresh_pending']=source_available and (not grants_current or not source_current or not scan_current or 'scan_signature' in meta
+                                                    or reverify_due)
         # Work the background warmer finishes on its own: a grant or scan-version change, or a
-        # started pass. Plain state.db churn is left to the next Files open (round 9 U29).
+        # started pass, or a session owed its periodic read, which no source change will announce.
+        # Plain state.db churn is left to the next Files open (round 9 U29).
         meta['warm_pending']=source_available and (not grants_current or not scan_current or 'scan_signature' in meta
-                                                 or bool(meta.get('scan_handoff') or meta.get('delta_pending')))
+                                                 or reverify_due or bool(meta.get('scan_handoff') or meta.get('delta_pending')))
         meta['refresh_progress']=digest([meta.get('scan_signature'),meta.get('scan_before'),(meta.get('scan_session') or {}).get('id'),meta.get('scan_after'),meta.get('scan_cleanup'),publication])
         return meta
 
