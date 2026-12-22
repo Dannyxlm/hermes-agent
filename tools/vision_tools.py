@@ -35,6 +35,7 @@ def _load_auxiliary_client() -> None:
 
 
 from hermes_constants import get_hermes_dir
+from session_rules.turns import IMAGE_ATTACHED_NOTE
 from tools.debug_helpers import DebugSession
 from tools.website_policy import check_website_access
 from tools.vision_tools_history_budget import (
@@ -594,13 +595,16 @@ def _should_use_native_vision_fast_path() -> bool:
 
 def _build_native_vision_tool_result(
     image_url: str, question: str, image_data_url: str, image_size_bytes: int,
-    scale_note: Optional[str] = None,
+    scale_note: Optional[str] = None, region: Optional[list] = None,
 ) -> dict[str, Any]:
-    """Multimodal tool-result envelope. The text part is intentionally minimal (the model already
-    has the question); ``text_summary`` is the fallback for providers without multimodal tool results."""
-    text_part = (
-        "Image loaded into your context — you can see it natively now. "
-        "Use your built-in vision to answer the user.")
+    """Multimodal tool-result envelope. ``IMAGE_ATTACHED_NOTE`` is swapped for a "no longer in this chat" note
+    when the row is stored, so the text names what to reopen; ``text_summary`` is all a provider without
+    multimodal tool results ever gets, so it must not claim a picture."""
+    # A data URL or an over-long URL is not repeated: it is still in the call's own arguments.
+    source = image_url if len(image_url) <= 2000 and not image_url.startswith("data:") else "the image_url of this call"
+    if region is not None:
+        source += f", region {region}"
+    text_part = f"vision_analyze opened {source}\n{IMAGE_ATTACHED_NOTE}"
     if isinstance(question, str) and question.strip():
         text_part += f"\n\nQuestion: {question.strip()}"
     if scale_note:
@@ -611,8 +615,8 @@ def _build_native_vision_tool_result(
             {"type": "text", "text": text_part},
             {"type": "image_url", "image_url": {"url": image_data_url}}],
         "text_summary": (
-            f"Image attached natively for the main model ({image_size_bytes / 1024:.1f} KB). "
-            "Answer using built-in vision."),
+            f"Image opened ({image_size_bytes / 1024:.1f} KB), but this text carries no pixels. If no picture "
+            f"came with it, you can't see the image: say so instead of describing it. Source: {source}"),
         "meta": {"image_url": image_url[:200], "size_bytes": image_size_bytes, "native_vision": True}}
 
 
@@ -746,7 +750,7 @@ async def _vision_analyze_native(
         return _build_native_vision_tool_result(
             image_url=image_url, question=question, image_data_url=image_data_url,
             image_size_bytes=prepared.size_bytes,
-            scale_note=_build_scale_note(_scale_info or None, prepared.crop_offset or None))
+            scale_note=_build_scale_note(_scale_info or None, prepared.crop_offset or None), region=region)
     except Exception as exc:
         logger.warning("Native vision fast path failed: %s", exc)
         return tool_error(f"Native vision failed: {exc}", success=False)
