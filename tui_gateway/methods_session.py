@@ -899,17 +899,40 @@ def _resume_guard(ctx: _Resume) -> dict | None:
     return None
 
 
+def _deferred_live_message_count(ctx: _Resume, session: dict, payload_count: int) -> int:
+    """Stored/hydrated message count for a deferred live resume without reading the full transcript.
+
+    Preserves legitimate ``0`` counts while falling back to the stored session row's ``message_count``
+    when ``resume_message_count`` is absent or zero on a session whose live history has not hydrated.
+    """
+    resume_count = session.get("resume_message_count")
+    found_count = (ctx.found or {}).get("message_count")
+    valid_found = found_count if isinstance(found_count, int) and not isinstance(found_count, bool) else None
+    if isinstance(resume_count, int) and not isinstance(resume_count, bool):
+        if resume_count > 0:
+            return max(resume_count, payload_count)
+        if payload_count > 0:
+            return payload_count
+        return valid_found if valid_found is not None else 0
+    if payload_count > 0:
+        return max(payload_count, valid_found) if valid_found is not None else payload_count
+    return valid_found if valid_found is not None else 0
+
+
 def _build_live_resume_response(ctx: _Resume, sid: str, session: dict, identity: tuple[str, str]) -> dict:
     """Build the live resume payload OUTSIDE ``_session_resume_lock``; refused if the runtime was closed meanwhile."""
     ctx.resume_mode, ctx.live = "live", (session, identity)
-    skip_read = ctx.omit_messages or (ctx.defer_history and bool(session.get("resume_message_count")))
+    skip_read = ctx.omit_messages or ctx.defer_history
     payload = _live_session_payload(
         sid, session, cols=ctx.cols, touch=True, omit_messages=skip_read, transport=None,
         inline_images=ctx.inline_images, include_info=False, message_limit=getattr(ctx, "message_limit", None))
     payload["resumed"], payload["messages_omitted"] = ctx.target, ctx.omit_messages
     if ctx.defer_history:
-        payload.update(messages=[], hydrating=bool(session.get("resume_hydrating")),
-                       message_count=int(session.get("resume_message_count") or payload["message_count"]))
+        payload.update(
+            messages=[],
+            hydrating=bool(session.get("resume_hydrating")),
+            message_count=_deferred_live_message_count(ctx, session, int(payload["message_count"])),
+        )
     if session.get("agent") is None and _child_run_active(ctx.target, ctx.profile_home):
         payload.update(running=True, status="streaming")
     payload["info"] = {} if getattr(ctx, "omit_info", False) else _fallback_session_info(session)

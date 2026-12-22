@@ -1053,11 +1053,13 @@ def _session_control_info(session):
     with _control_ledger(session) as (refusal, shared_db):
         info["blocking_unknown"] = blocking_unknown(session, refusal)
         lineage = {session['session_key']}
+        need_lineage = bool(session.get('_unsettled_local_queue'))
         try:
             receipts_db = contextlib.nullcontext(shared_db) if shared_db is not None else _session_db(session)
             with rpc_info_stage("queue_receipts"), receipts_db as db, borrow_persistence(db) as persistence:
                 if persistence is not None:
-                    lineage.update(persistence.lineage.lineage(session['session_key']))
+                    if need_lineage:
+                        lineage.update(persistence.lineage.lineage(session['session_key']))
                     info["queue_receipts"] = snapshot(persistence, session["session_key"], _sessions)
         except (OSError, RuntimeError, sqlite3.Error, *STORE_FAILURES):
             logger.warning('Local queue receipt projection unavailable', exc_info=True)
