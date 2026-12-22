@@ -53,11 +53,12 @@ def record_cron_delivery(platform: Any, chat_id: Any, text: str, send_result: An
                                   header or text.splitlines()[0], keep=bool(header))
 
 
-def hold_cron_header(obligation_id: str, header: Optional[str]) -> None:
-    """Keep a title-only report's header with its delivery-ledger row until the row is redelivered."""
-    if header:
-        from gateway import rich_sent_store
-        rich_sent_store.record_marker(_OBLIGATION_KEY, [obligation_id], _CRON_MARKER, header, keep=True)
+def hold_cron_header(obligation_id: str, header: str) -> bool:
+    """Keep a title-only report's header for its delivery-ledger row until the row is redelivered.
+    False when it did not land, so the caller queues text that carries its own header instead."""
+    from gateway import rich_sent_store
+    rich_sent_store.record_marker(_OBLIGATION_KEY, [obligation_id], _CRON_MARKER, header, keep=True)
+    return rich_sent_store.lookup_marker(_OBLIGATION_KEY, obligation_id, _CRON_MARKER) == header
 
 
 def record_redelivered_cron(row: dict, send_result: Any) -> None:
@@ -97,6 +98,7 @@ def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Opt
         chat_ids = dict.fromkeys((str(chat_id), str(chat_id).removeprefix("any;-;")))
         header = next(filter(None, (rich_sent_store.lookup_marker(_chat_key(platform, c), message_id, _CRON_MARKER)
                                     for c in chat_ids)), None)
+        header = strip_internal_markup(header) if header else None
         # The scheduler's own header outranks whatever the quoted text happens to start with.
         if header and not reply_text.lstrip().startswith(header):
             reply_text = f"{header}\n…\n{reply_text}"

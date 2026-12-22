@@ -180,6 +180,31 @@ def test_the_standalone_fallback_keeps_the_header_in_the_text(photon, monkeypatc
     assert reply_pointer("- Second item", replied_to=("photon", DM, "s1")).startswith(FRAMED)
 
 
+def test_report_formatting_is_untouched(photon):
+    _deliver(photon, _job(), "    indented code\n\n| a | b |")
+    assert photon.sent[0]["text"] == f"{NAME}\n\n    indented code\n\n| a | b |"
+
+
+def test_a_stored_header_never_brings_back_tool_markup(photon):
+    _deliver(photon, _job(name="Brief <TOOLCALL>[{}]</TOOLCALL>"))
+    framed = _reply(photon, "out-1", "- Second item")
+    assert framed.startswith(FRAMED) and "TOOLCALL" not in framed
+
+
+@pytest.mark.parametrize("platform, chat_id, thread_id, chat_type, private", [
+    ("telegram", "4242", None, "", True),
+    ("telegram", "4242", "7", "", False),        # may be a channel's direct-messages topic
+    ("telegram", "-1004242", None, "", False),
+    ("telegram", "4242", "7", "dm", True),       # the job's own origin DM
+    ("signal", "+15555550123", None, "dm", False),  # its sends return no message id
+])
+def test_which_chats_count_as_private(platform, chat_id, thread_id, chat_type, private):
+    from cron.scheduler_delivery import _is_private_chat
+    target = SimpleNamespace(is_relay=False, origin_target=bool(chat_type), origin={"chat_type": chat_type},
+                             platform_name=platform, chat_id=chat_id, thread_id=thread_id)
+    assert _is_private_chat(target, {"_resolved_from": "home"}) is private
+
+
 def test_every_landed_chunk_of_a_split_or_partial_send_is_framed(photon):
     from gateway.inbound_reply_context import cron_reply_header, record_cron_delivery
     partial = SimpleNamespace(success=False, message_id=None, raw_response={
@@ -212,6 +237,12 @@ def test_a_satellite_profiles_queued_send_keeps_the_header_in_the_text(photon, m
         [row] = _fail_both_lanes(photon, monkeypatch)
     finally:
         reset_hermes_home_override(token)
+    assert row["content"].startswith("Cronjob Response: ")
+
+
+def test_a_header_that_cannot_be_stored_stays_in_the_queued_text(photon, monkeypatch):
+    monkeypatch.setattr(rich_sent_store, "_update", lambda *a: False)
+    [row] = _fail_both_lanes(photon, monkeypatch)
     assert row["content"].startswith("Cronjob Response: ")
 
 

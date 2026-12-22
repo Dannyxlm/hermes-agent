@@ -1873,21 +1873,23 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
 
 def _is_private_chat(t: _TargetDelivery, target: dict) -> bool:
     """Whether the target is provably the job owner's own private chat: its origin DM, or the home
-    chat the job names, with an id only a direct chat has. Anything unproven is not private."""
-    if t.is_relay:
+    chat the job names, with an id only a direct chat has. Anything unproven is not private. Only
+    platforms whose sends return the message ids a later reply names qualify."""
+    platform, chat_id = t.platform_name.lower(), str(t.chat_id)
+    if t.is_relay or platform not in ("telegram", "photon"):
         return False
     if t.origin_target and str(t.origin.get("chat_type") or "").lower() == "dm":
         return True
     if not t.origin_target and target.get("_resolved_from") not in ("home", "origin_fallback"):
         return False
-    platform, chat_id = t.platform_name.lower(), str(t.chat_id)
     if platform == "telegram":
         from gateway.delivery import looks_like_telegram_private_chat_id
-        return looks_like_telegram_private_chat_id(chat_id)
-    return platform == "photon" and chat_id.startswith(("any;-;", "+"))
+        # With a topic, a positive id can also be a channel's direct-messages chat.
+        return not t.thread_id and looks_like_telegram_private_chat_id(chat_id)
+    return chat_id.startswith(("any;-;", "+"))
 
 
-def _set_title_only(job: dict, t: _TargetDelivery, target: dict, body: str, *, for_failure: bool) -> None:
+def _set_title_only(job: dict, t: _TargetDelivery, target: dict, content: str, *, for_failure: bool) -> None:
     """Show the job's name over its unmodified report when ``wrap_response`` is ``"title"`` and the
     target is a private chat. Failure notices, and a run whose pre-run script failed, keep the normal
     text. The header left out goes on ``t.reply_header`` and is stored against the sent message ids,
@@ -1898,7 +1900,9 @@ def _set_title_only(job: dict, t: _TargetDelivery, target: dict, body: str, *, f
         return
     name = _cron_display_name(job)
     t.reply_header = cron_reply_header(name, job.get("id", ""))
-    t.title_only_text = f"{name}\n\n{body}".strip()
+    from gateway.platforms.base import BasePlatformAdapter
+    _, text = BasePlatformAdapter.extract_media(f"{name}\n\n{content}")
+    t.title_only_text = _redact_cron_payload(text, "delivery content").strip()
 
 
 def _deliver_result(
@@ -2053,7 +2057,7 @@ def _deliver_result(
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
-        _set_title_only(job, t, target, mirror_text, for_failure=for_failure)
+        _set_title_only(job, t, target, content, for_failure=for_failure)
         target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
             t, t.title_only_text or cleaned_delivery_content, media_files, target_errors=target_errors,

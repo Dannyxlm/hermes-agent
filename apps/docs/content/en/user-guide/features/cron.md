@@ -908,7 +908,7 @@ hermes cron edit <job_id> --inherit-wrap-response                       # follow
 hermes cron edit <job_id> --title-only-response                         # just the job's name, in a private chat
 ```
 
-`--title-only-response` (stored as `wrap_response: "title"`) shows the job's name, a blank line, then the report, with no job ID or footer. It applies only in your own private chat: the direct chat the job was created from, or a Telegram or iMessage (Photon) home channel that is a direct chat. Replies are still marked as being about a past report. Failure notices, every other destination, and a send that bypasses the running gateway follow `cron.wrap_response`.
+`--title-only-response` (stored as `wrap_response: "title"`) shows the job's name, a blank line, then the report, with no job ID or footer. It applies only in your own private Telegram or iMessage (Photon) chat: the direct chat the job was created from, or a home channel that is a direct chat (for a Telegram home, without a topic). Replies are still marked as being about a past report. Failure notices, every other destination, and a send that bypasses the running gateway follow `cron.wrap_response`.
 
 Through the `cronjob` tool, set `wrap_response` to `on`, `off` or `inherit`. Leaving it out keeps the job's current setting, and a new job inherits. The dashboard API accepts `true`, `false`, `"title"` or `null` (inherit); any other value, including the string `"false"`, is rejected rather than stored.
 

@@ -21,8 +21,9 @@ from utils import atomic_json_write, read_json_or_empty
 _MAX_ENTRIES = 1000
 _MAX_TEXT_CHARS = 2000
 # Entries whose marker is the only record of what the message was (``record_marker(keep=True)``) are
-# trimmed against their own cap, so ordinary traffic cannot push them out within weeks.
-_MAX_KEPT_ENTRIES = 500
+# trimmed against their own cap, so ordinary traffic cannot push them out within weeks. Title-only
+# cron reports are the only users: at a few a day this is a year or more of them.
+_MAX_KEPT_ENTRIES = 2000
 _KEEP = "keep"
 # ``atomic_json_write`` makes each WRITE atomic, not the load/merge/save triple.
 # ``record_async`` runs ``_update`` on worker threads, so two concurrent callers
