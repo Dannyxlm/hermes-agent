@@ -511,6 +511,10 @@ class GatewayStartupMixin:
                 logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], send_err)
                 result = None
             with _log_suppressed(logging.DEBUG, "delivery ledger update failed", exc_info=True):
+                if result is not None:
+                    from gateway.inbound_reply_context import record_redelivered_cron
+                    with _log_suppressed(logging.DEBUG, "cron reply tag failed", exc_info=True):
+                        await asyncio.to_thread(record_redelivered_cron, row, result)
                 if result is not None and getattr(result, "success", False):
                     await asyncio.to_thread(mark_delivered, row["obligation_id"])
                     redelivered += 1

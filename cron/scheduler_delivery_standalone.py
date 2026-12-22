@@ -122,6 +122,7 @@ def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: lis
     sender ran); a timeout, a lost answer or a partial send is NOT queued, so a replay cannot
     duplicate. The ledger carries text only; dropped attachments are reported."""
     try:
+        from gateway.inbound_reply_context import hold_cron_header
         from gateway.delivery_ledger import (
             compute_obligation_id, is_reconnect_only, ledger_enabled, mark_failed, record_obligation)
         retryable_live_rejection = is_reconnect_only(t.live_error) or (
@@ -134,6 +135,7 @@ def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: lis
             obligation_id=obligation_id, session_key=session_key, platform=t.platform_name,
             chat_id=str(t.chat_id), thread_id=t.thread_id, content=content,
             adapter_profile=getattr(getattr(t.transport, "adapter", None), "_owner_profile", None))
+        hold_cron_header(obligation_id, t.reply_header)
         mark_failed(obligation_id, str(t.live_error))
         # Arm the in-process drain: this row lands in ``pending_retries`` (backoff tier 0, due in
         # ~30s), but the only arming sites for the flood worker are boot adoption and the

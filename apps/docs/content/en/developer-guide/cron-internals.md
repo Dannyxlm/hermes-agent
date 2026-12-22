@@ -458,7 +458,9 @@ By default (`cron.wrap_response: true`), cron deliveries are wrapped with:
 - A header identifying the cron job name and task
 - A footer noting the agent cannot see the delivered message in conversation
 
-`_should_wrap_cron_response(job, user_cfg)` in `cron/scheduler_delivery.py` makes the decision: a bool `wrap_response` stored on the job overrides the global setting, and `None` (the default) inherits it. `normalize_wrap_response` in `cron/jobs_tristate.py` only ever stores true, false or None.
+`_should_wrap_cron_response(job, user_cfg)` in `cron/scheduler_delivery.py` makes the decision: a bool `wrap_response` stored on the job overrides the global setting, and `None` (the default) inherits it. `normalize_wrap_response` in `cron/jobs_tristate.py` only ever stores true, false, `"title"` or None.
+
+`"title"` is decided per target by `_title_only_text`: a proven private chat gets the job name over the report, and everything else gets the inherited text. The omitted header travels as `_TargetDelivery.reply_header` and is stored against the sent message ids (and against the delivery-ledger row for a send queued until reconnect), which is how `gateway/inbound_reply_context.py` still frames a reply. An older gateway does not know the value and wraps normally.
 
 The `[SILENT]` prefix in a cron response suppresses delivery entirely — useful for jobs that only need to write to files or perform side effects.
 

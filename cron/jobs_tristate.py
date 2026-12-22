@@ -1,4 +1,4 @@
-"""Strict true/false/null normalizers for per-job boolean overrides (``create_job`` / ``update_job``).
+"""Strict normalizers for per-job true/false/null overrides (``create_job`` / ``update_job``).
 
 ``None`` means "inherit the default"; anything but a real bool or None raises, because
 ``bool("false")`` is True and a coerced string would silently flip the override.
@@ -13,9 +13,14 @@ def normalize_catch_up(value: Any) -> Optional[bool]:
     raise ValueError("catch_up must be true, false, or null (use the default).")
 
 
-def normalize_wrap_response(value: Any) -> Optional[bool]:
+# ``wrap_response`` value: a private chat shows only the job's name above the report.
+WRAP_TITLE = "title"
+
+
+def normalize_wrap_response(value: Any) -> bool | str | None:
     """``wrap_response``: True wraps delivered output, False delivers it raw, None inherits the
-    global ``cron.wrap_response``."""
-    if value is None or isinstance(value, bool):
+    global ``cron.wrap_response``, ``"title"`` shows only the job name in a private chat."""
+    if value is None or isinstance(value, bool) or value == WRAP_TITLE:
         return value
-    raise ValueError("wrap_response must be true, false, or null (inherit cron.wrap_response).")
+    raise ValueError(
+        'wrap_response must be true, false, "title", or null (inherit cron.wrap_response).')

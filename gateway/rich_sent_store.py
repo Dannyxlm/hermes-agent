@@ -20,6 +20,10 @@ from utils import atomic_json_write, read_json_or_empty
 
 _MAX_ENTRIES = 1000
 _MAX_TEXT_CHARS = 2000
+# Entries whose marker is the only record of what the message was (``record_marker(keep=True)``) are
+# trimmed against their own cap, so ordinary traffic cannot push them out within weeks.
+_MAX_KEPT_ENTRIES = 500
+_KEEP = "keep"
 # ``atomic_json_write`` makes each WRITE atomic, not the load/merge/save triple.
 # ``record_async`` runs ``_update`` on worker threads, so two concurrent callers
 # (two inbound WhatsApp-Cloud messages, a Telegram send racing an edit) would
@@ -44,9 +48,11 @@ def _update(chat_id, message_id, fields: dict) -> bool:
             entry = data.get(key)
             entry = entry if isinstance(entry, dict) else {}
             data[key] = {**entry, **fields, "ts": int(time.time())}
-            if len(data) > _MAX_ENTRIES:  # trim oldest by timestamp
-                for k, _ in sorted(data.items(), key=lambda kv: kv[1].get("ts", 0))[: len(data) - _MAX_ENTRIES]:
-                    data.pop(k, None)
+            for kept, cap in ((False, _MAX_ENTRIES), (True, _MAX_KEPT_ENTRIES)):  # trim oldest by timestamp
+                group = [k for k, v in data.items() if bool(v.get(_KEEP)) is kept]
+                if len(group) > cap:
+                    for k in sorted(group, key=lambda k: data[k].get("ts", 0))[: len(group) - cap]:
+                        data.pop(k, None)
             atomic_json_write(path, data, indent=None)  # see _LOCK
         except Exception:
             return False
@@ -91,10 +97,11 @@ def lookup(chat_id, message_id) -> Optional[str]:
     return _entry(chat_id, message_id).get("t") or None
 
 
-def record_marker(chat_id, message_ids, key: str, value: str) -> None:
-    """Tag each of ``message_ids`` (one logical send split into several messages) with ``key=value``."""
+def record_marker(chat_id, message_ids, key: str, value: str, *, keep: bool = False) -> None:
+    """Tag each of ``message_ids`` (one logical send split into several messages) with ``key=value``.
+    ``keep`` protects the entry from being trimmed by ordinary traffic (``_MAX_KEPT_ENTRIES``)."""
     for message_id in dict.fromkeys(str(m) for m in message_ids if m is not None):
-        _update(chat_id, message_id, {key: value})
+        _update(chat_id, message_id, {key: value, **({_KEEP: 1} if keep else {})})
 
 
 def lookup_marker(chat_id, message_id, key: str) -> Optional[str]:
