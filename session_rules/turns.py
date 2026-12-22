@@ -1306,6 +1306,14 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
 
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 
+# What a tool that attaches a picture tells the model, and what the stored row says instead: the DB keeps no
+# pixels, and a row still claiming them makes later turns disown an answer that came from the real picture.
+IMAGE_ATTACHED_NOTE = "The picture is attached to this result: answer from what you see in it."
+_IMAGE_GONE_NOTE = (
+    "[Added after your reply: the picture was attached here and you saw it when you replied, so what you said about "
+    "it then was read from the picture. Its pixels have since been dropped and are no longer in this chat: to say "
+    "anything new about it, open it again first (same path or URL, same region).]")
+
 
 def _is_ephemeral_scaffolding(msg: Any) -> bool:
     """True when ``msg`` is internal recovery scaffolding that must never reach the durable transcript."""
@@ -1323,7 +1331,7 @@ def _durable_content(content: Any) -> Any:
         for p in content
         if isinstance(p, dict) and (p.get("type") == "text" or p.get("type") in _IMAGE_PART_TYPES)
     ]
-    return "\n".join(txt) if txt else None
+    return "\n".join(txt).replace(IMAGE_ATTACHED_NOTE, _IMAGE_GONE_NOTE) if txt else None
 
 
 def _image_marker(part: dict) -> str:

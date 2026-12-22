@@ -15,6 +15,7 @@ from io import BytesIO
 from unittest.mock import patch
 
 
+from session_rules.turns import IMAGE_ATTACHED_NOTE, durable_content
 from tools.vision_tools import (
     _build_native_vision_tool_result,
     _handle_vision_analyze,
@@ -150,6 +151,18 @@ class TestBuildNativeVisionToolResult:
         assert env["content"][1]["type"] == "image_url"
         assert env["content"][1]["image_url"]["url"] == "data:image/png;base64,XYZ"
         assert "what does it say?" in env["content"][0]["text"]
+
+    def test_stored_row_says_the_pixels_are_gone_and_what_to_reopen(self):
+        """The next turn reads the stored row: it must not claim a picture the chat no longer holds."""
+        env = _build_native_vision_tool_result(
+            image_url="/tmp/foo.png", question="what does it say?", image_data_url="data:image/png;base64,XYZ",
+            image_size_bytes=1024, region=[10, 20, 30, 40])
+        live, stored = env["content"][0]["text"], durable_content(env["content"])
+        assert IMAGE_ATTACHED_NOTE in live and "no longer in this chat" not in live
+        assert IMAGE_ATTACHED_NOTE not in stored and "no longer in this chat" in stored
+        for reopen_with in ("/tmp/foo.png", "[10, 20, 30, 40]", "what does it say?"):
+            assert reopen_with in stored
+        assert durable_content(stored) == stored
 
 
 

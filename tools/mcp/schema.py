@@ -9,6 +9,7 @@ import fnmatch
 import json
 import base64
 import mimetypes
+from session_rules.turns import IMAGE_ATTACHED_NOTE
 from tools.results import truncate_head_tail
 import re
 import threading
@@ -678,9 +679,8 @@ def _mcp_result_with_native_images(text: str, image_paths: list[str]) -> Any:
             return json.dumps(payload, ensure_ascii=False)
         except (TypeError, ValueError, AttributeError):
             return text + notes
-    header = "The image(s) from this call are attached — inspect them with your native vision."
     return {"_multimodal": True,
-            "content": [{"type": "text", "text": text}, {"type": "text", "text": header + notes}, *attached],
+            "content": [{"type": "text", "text": text}, {"type": "text", "text": IMAGE_ATTACHED_NOTE + notes}, *attached],
             "text_summary": text}
 
 

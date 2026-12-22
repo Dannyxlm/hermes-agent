@@ -28,6 +28,7 @@ from hermes_cli.process_identity import (
     own_process_groups, register_child, release_process_group_once_empty, spawn_env, spawned_by_this_process)
 from hermes_constants import get_hermes_home, hermes_home_key
 from pm.environments import site_import_paths
+from session_rules.turns import IMAGE_ATTACHED_NOTE
 from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_pid_file, namespace_harness_dirs)
 from browser.lightpanda import merge_sane_path
@@ -356,7 +357,7 @@ def _native_screenshot_result(result: dict[str, Any], path: str) -> Optional[dic
                                             max_base64_bytes=resolve_embed_target_bytes(),
                                             max_dimension=_EMBED_MAX_DIMENSION, force_jpeg=True)
         text = json.dumps(result, ensure_ascii=False)
-        attached = text + "\n\nThe screenshot from this call is attached — inspect it with your native vision."
+        attached = f"{text}\n\n{IMAGE_ATTACHED_NOTE}"
         return {"_multimodal": True, "text_summary": text, "meta": {"screenshot_path": path, "native_vision": True},
                 "content": [{"type": "text", "text": attached}, {"type": "image_url", "image_url": {"url": data_url}}]}
     except Exception as e:
