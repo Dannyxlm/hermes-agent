@@ -89,6 +89,37 @@ class TestTryWalCheckpointPassive:
             db._conn = real_conn
         assert any(r.levelno >= logging.WARNING for r in caplog.records)
 
+    def test_checkpoint_skips_when_writer_lock_is_contended(self, db):
+        """Periodic PASSIVE checkpoint skips immediately rather than queuing behind hot writers."""
+        import threading
+        import time
+
+        executed = []
+        real_conn = db._conn
+        mock_conn = MagicMock()
+        mock_conn.execute.side_effect = lambda sql, *a, **kw: (executed.append(sql), real_conn.execute(sql, *a, **kw))[1]
+        db._conn = mock_conn
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def hold_writer_lock():
+            with db._lock:
+                acquired.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_writer_lock)
+        holder.start()
+        try:
+            assert acquired.wait(5)
+            started = time.monotonic()
+            db._try_wal_checkpoint()
+            assert time.monotonic() - started < 0.5
+            assert not any("wal_checkpoint" in sql for sql in executed)
+        finally:
+            release.set()
+            holder.join(timeout=5)
+            db._conn = real_conn
+
 
 
 
@@ -237,3 +268,69 @@ class TestCheckpointFrequency:
         assert call_count[0] == 1, (
             f"Expected 1 checkpoint after {n} writes, got {call_count[0]}"
         )
+
+
+class _BusyMutex:
+    """The writer mutex under steady contention: every attempt while ``busy`` fails after its own wait."""
+
+    def __init__(self, lock) -> None:
+        self._lock, self.busy, self.waits = lock, True, []
+
+    def acquire(self, blocking=True, timeout=-1):
+        if self.busy:
+            self.waits.append(timeout if blocking else 0)
+            return False
+        return self._lock.acquire(blocking, timeout)
+
+    def __getattr__(self, name):
+        return getattr(self._lock, name)
+
+
+class TestSkippedCheckpointStaysDue:
+    """With ``wal_autocheckpoint: 0`` the periodic call is the only checkpoint, so a miss may not be forgotten."""
+
+    @staticmethod
+    def _commit(db, i):
+        db._execute_write(lambda conn: conn.execute(
+            "INSERT INTO sessions (id, source, started_at) VALUES (?, 'test', 1)", (f"s{i}",)))
+
+    @staticmethod
+    def _checkpointed(db) -> bool:
+        """Whether every WAL frame has reached the main file, read without checkpointing it."""
+        copy = db.db_path.with_name("main-only.db")
+        copy.write_bytes(db.db_path.read_bytes())
+        with sqlite3.connect(f"file:{copy}?immutable=1", uri=True) as conn:
+            stored = {row[0] for row in conn.execute("SELECT id FROM sessions")}
+        return stored == {row[0] for row in db._conn.execute("SELECT id FROM sessions")}
+
+    def test_the_next_commit_retries_a_skipped_checkpoint(self, db):
+        db._conn.execute("PRAGMA wal_autocheckpoint=0")
+        if not db._wal_active:
+            pytest.skip("this SQLite build does not run state.db in WAL mode")
+        for i in range(5):  # far from the next periodic boundary
+            self._commit(db, i)
+        with db._lock:  # another writer holds the mutex when the checkpoint is due
+            db._try_wal_checkpoint()
+        self._commit(db, "due")
+
+        assert self._checkpointed(db)
+        assert db._checkpoint_skips == 0
+
+    def test_steady_contention_gets_one_short_wait_per_round_of_skips(self, db):
+        real = db._lock
+        db._lock = mutex = _BusyMutex(real)
+        try:
+            rounds = 3
+            for _ in range(rounds * db._CHECKPOINT_MAX_SKIPS + 1):
+                db._try_wal_checkpoint()
+                assert db._checkpoint_skips, "a missed checkpoint must stay due"
+            waited = [wait for wait in mutex.waits if wait]
+            assert waited == [db._CHECKPOINT_WAIT_S] * rounds
+            assert db._CHECKPOINT_WAIT_S <= 0.1
+            mutex.busy = False
+            db._try_wal_checkpoint()
+        finally:
+            db._lock = real
+
+        assert db._checkpoint_skips == 0
+        assert not real.locked()

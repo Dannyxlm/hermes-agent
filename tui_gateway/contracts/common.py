@@ -248,6 +248,15 @@ TERMINAL_SUBAGENT_STATUSES = frozenset({
 })
 
 
+class ApprovalRequester(Params):
+    """Optional subagent/teammate attribution when a delegated child triggers an approval."""
+
+    profile: str | None = None
+    kind: Literal["agent", "subagent"] | None = None
+    name: str | None = None
+    task: str | None = None
+
+
 class PendingApproval(OpenModel):
     """One unresolved ``approval/gate.py`` gateway queue entry as ``server._approval_request_payload``
     renders it (command redacted; ``choices`` precomputed). The key set is owned by the approval tool."""
@@ -262,6 +271,14 @@ class PendingApproval(OpenModel):
     smart_denied: bool | None = None
     choices: list[str] | None = None
     tool_name: str | None = None
+    change: Literal["create", "edit", "delete"] | None = None
+    paths: list[str] | None = None
+    diff: str | None = None
+    diff_truncated: bool | None = None
+    additions: int | None = None
+    deletions: int | None = None
+    reason: str | None = None
+    requester: ApprovalRequester | None = None
 
 
 class MessageReaction(OpenModel):

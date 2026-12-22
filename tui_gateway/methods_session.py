@@ -15,7 +15,14 @@ from .resume import read_history as _resume_read_history
 
 if typing.TYPE_CHECKING:
     # At runtime bind_module resolves these against the live server namespace.
-    from tui_gateway import methods_session_branch, model_switch, server, session_history, session_lifecycle
+    from tui_gateway import (
+        methods_session_branch,
+        model_switch,
+        server,
+        session_history,
+        session_lifecycle,
+        session_registry,
+    )
 
     _err = server._err
     _ok = server._ok
@@ -34,8 +41,12 @@ if typing.TYPE_CHECKING:
     _lazy_info_route = model_switch._lazy_info_route
     DESKTOP_BACKEND_CONTRACT = server.DESKTOP_BACKEND_CONTRACT
     _log_session_resume = session_lifecycle._log_session_resume
-    _revalidate_resume_auto_continue = session_lifecycle._revalidate_resume_auto_continue
+    _complete_resume_result = session_lifecycle._complete_resume_result
     _rollback_resume_transport = session_lifecycle._rollback_resume_transport
+    _reattach_live = session_lifecycle._reattach_live
+    _live_identity = session_lifecycle._live_identity
+    _publish_refusal = session_lifecycle._publish_refusal
+    _fallback_session_info = session_registry._fallback_session_info
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -596,6 +607,7 @@ class _Resume:
     message_limit: int | None = None
     persistence = None  # the storage handle beside ``db``, released by the handler unless handed on
     resume_mode: str = "cold"
+    live: tuple[dict, tuple[str, str]] | None = None  # the record the payload is built from, the identity it promises
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
@@ -707,24 +719,23 @@ def _resume_live_unpersisted(ctx: _Resume, live_sid: str, live: dict) -> dict:
     sentinel-parked the record) or it fires against this client."""
     ctx.resume_mode = "live"
     with _session_resume_lock:
-        if (refusal := _reattach_refusal(ctx.rid, live_sid, live)) is not None:
+        if (refusal := _reattach_live(ctx.rid, live_sid, live, stdio_fallback=False)) is not None:
             return refusal
         live["last_active"] = time.time()
-        if (transport := current_transport()) is not None:
-            with live.setdefault("history_lock", threading.Lock()):
-                _rebind_live_transport(live_sid, live, transport)
-        else:
-            _cancel_ws_orphan_reap(live_sid)
-    messages = ctx.messages(live.get("history") or [])  # count the wire, as every other resume path does
+        ctx.live = live, (identity := _live_identity(live_sid, live))
+    with live["history_lock"]:
+        history = list(live.get("history") or [])
+    messages = ctx.messages(history)  # count the wire, as every other resume path does
     # The chat's own pick, not the profile default: a warm reattach that reported `_resolve_model()` flipped the
     # Desktop picker on every reload while the session was still live, and back once it had been dropped.
     model, provider = _live_session_identity(live)
-    return _ok(ctx.rid, _attach_todo_state({
+    payload = _attach_todo_state({
         "session_id": live_sid, "stored_session_id": str(live.get("session_key") or ""),
         "message_count": len(messages), "messages": messages,
         "info": {"model": model, "provider": provider, "lazy": True,
                  "desktop_contract": DESKTOP_BACKEND_CONTRACT,
-                 "profile_name": profile_name_for_home(live.get("profile_home")) or _response_profile_name(ctx.profile)}}, live))
+                 "profile_name": profile_name_for_home(live.get("profile_home")) or _response_profile_name(ctx.profile)}}, live)
+    return _publish_refusal(ctx.rid, live_sid, live, identity) or _ok(ctx.rid, payload)
 
 
 def _resume_adopt_stranded(ctx: _Resume) -> None:
@@ -888,33 +899,29 @@ def _resume_guard(ctx: _Resume) -> dict | None:
     return None
 
 
-def _resume_reuse_live(ctx: _Resume, sid: str, session: dict) -> dict:
-    """Attach/reap atomically; build optional rich info without blocking unrelated resumes."""
-    with _session_resume_lock:
-        response = _resume_reuse_live_locked(ctx, sid, session)
-    if "result" in response:
-        response["result"]["info"] = {} if getattr(ctx, "omit_info", False) else _fallback_session_info(session)
-    return response
-
-
-def _resume_reuse_live_locked(ctx: _Resume, sid: str, session: dict) -> dict:
-    """Reuse with _session_resume_lock already held (including the eager double-check)."""
-    ctx.resume_mode = "live"
-    if (refusal := _reattach_refusal(ctx.rid, sid, session)) is not None:
-        return refusal
-    _cancel_ws_orphan_reap(sid)  # unconditionally: the fast path must never race the reap Timer
-    payload = _live_session_payload(sid, session, cols=ctx.cols, touch=True, omit_messages=ctx.omit_messages,
-                                    transport=current_transport() or _stdio_transport,
-                                    inline_images=ctx.inline_images, include_info=False,
-                                    message_limit=getattr(ctx, "message_limit", None))
-    payload["resumed"] = ctx.target
+def _build_live_resume_response(ctx: _Resume, sid: str, session: dict, identity: tuple[str, str]) -> dict:
+    """Build the live resume payload OUTSIDE ``_session_resume_lock``; refused if the runtime was closed meanwhile."""
+    ctx.resume_mode, ctx.live = "live", (session, identity)
+    skip_read = ctx.omit_messages or (ctx.defer_history and bool(session.get("resume_message_count")))
+    payload = _live_session_payload(
+        sid, session, cols=ctx.cols, touch=True, omit_messages=skip_read, transport=None,
+        inline_images=ctx.inline_images, include_info=False, message_limit=getattr(ctx, "message_limit", None))
+    payload["resumed"], payload["messages_omitted"] = ctx.target, ctx.omit_messages
     if ctx.defer_history:
         payload.update(messages=[], hydrating=bool(session.get("resume_hydrating")),
                        message_count=int(session.get("resume_message_count") or payload["message_count"]))
-    # A lazy watch session never owns a run loop — overlay the child-run registry.
     if session.get("agent") is None and _child_run_active(ctx.target, ctx.profile_home):
         payload.update(running=True, status="streaming")
-    return _ok(ctx.rid, payload)
+    payload["info"] = {} if getattr(ctx, "omit_info", False) else _fallback_session_info(session)
+    return _publish_refusal(ctx.rid, sid, session, identity) or _ok(ctx.rid, payload)
+
+
+def _resume_reuse_live(ctx: _Resume, sid: str, session: dict) -> dict:
+    """Attach/rebind atomically; read SQLite history and serialize outside ``_session_resume_lock``."""
+    with _session_resume_lock:
+        refusal = _reattach_live(ctx.rid, sid, session)
+        identity = _live_identity(sid, session)
+    return refusal if refusal is not None else _build_live_resume_response(ctx, sid, session, identity)
 
 
 def _resume_response(
@@ -923,6 +930,7 @@ def _resume_response(
     status: str = "idle", hydrating: bool | None = None, started_at=None, auto_continue=None,
 ) -> dict:
     """Common resume payload; omit_messages counts ``count_source`` (client still learns the stored size)."""
+    ctx.live = (record, (ctx.target, str(record.get("profile_home") or "")))
     if messages is None:
         messages = ctx.messages(display)
     msg_limit = getattr(ctx, "message_limit", None)
@@ -1035,12 +1043,12 @@ def _resume_eager(ctx: _Resume) -> dict:
                 auth_user_id=_transport_auth_user_id(current_transport()), **stored_runtime_overrides)
         except Exception as e:
             return _err(ctx.rid, 5000, resume_failed_message(e))
+    refusal = None
     with _session_resume_lock:
         live = _find_live_session_by_key(ctx.target, ctx.profile_home)
         if live is not None:
-            with contextlib.suppress(Exception):
-                agent.close()
-            response = _resume_reuse_live_locked(ctx, *live)
+            refusal = _reattach_live(ctx.rid, *live)
+            identity = _live_identity(*live)
         else:
             try:
                 with _profile_build_scope(ctx.profile_home):
@@ -1072,9 +1080,9 @@ def _resume_eager(ctx: _Resume) -> dict:
                 return _err(ctx.rid, 5000, resume_failed_message(e))
             session = _sessions.get(sid) or {}
     if live is not None:
-        if "result" in response:
-            response["result"]["info"] = {} if ctx.omit_info else _fallback_session_info(live[1])
-        return response
+        with contextlib.suppress(Exception):
+            agent.close()
+        return refusal if refusal is not None else _build_live_resume_response(ctx, *live, identity)
     return _resume_response(
         ctx, sid, session, info=_session_info(agent, session), display=display_history, count_source=raw_history,
         started_at=float(session.get("created_at") or time.time()),
@@ -1083,14 +1091,13 @@ def _resume_eager(ctx: _Resume) -> dict:
 
 @method("session.resume")
 def _(rid, params: dict) -> dict:
-    from hermes_cli.web_routers.session_delta import apply_rpc_resume_delta, validate_rpc_delta_params
+    from hermes_cli.web_routers.session_delta import validate_rpc_delta_params
     from tui_gateway.response_transfers import TransferError, transfers
     if (delta_err := validate_rpc_delta_params(params)) is not None:
         return _err(rid, 4000, delta_err)
     started = time.perf_counter()
     transport = current_transport()
-    reservation = session = None
-    sid = None
+    reservation = session = sid = None
     resume_meta: dict = {}
     previously_attached = {id(record) for record in list(_sessions.values())
                            if _session_transport_contains(record, transport)}
@@ -1101,21 +1108,13 @@ def _(rid, params: dict) -> dict:
         result = response.get("result")
         if isinstance(result, dict):
             sid = result.get("session_id")
-            session = _sessions.get(sid)
-            if session is not None:
-                if not _flag(params, "omit_info"):
-                    from tui_gateway.session_stream_cut import stream_cut
-                    result["stream_snapshot"] = stream_cut(sid, session)
-                _attach_sidecar_prompt_suggestion(sid, session, result)
-                _revalidate_resume_auto_continue(sid, session, result)
-                if params.get("have_row_id") is not None:
-                    apply_rpc_resume_delta(result, params, session, default_home=_hermes_home)
-                if reservation is not None:
-                    response = _ok(rid, transfers.prepare(result, sid, params.get("profile"), transport,
-                                                          reservation=reservation))
-                _commit_resume_recovery(session)
-            elif params.get("have_row_id") is not None:
-                result["delta_status"] = "reset"
+            session, identity = resume_meta.get("live") or (_sessions.get(sid), None)
+            if (refusal := _complete_resume_result(rid, sid, session, params, result, identity)) is not None:
+                return refusal
+            if reservation is not None:
+                response = _ok(rid, transfers.prepare(result, sid, params.get("profile"), transport,
+                                                      reservation=reservation))
+            _commit_resume_recovery(session)
             _log_session_resume(resume_meta, transport, started)
         return response
     except TransferError as exc:
@@ -1164,7 +1163,7 @@ def _resume_session(rid, params: dict, *, _meta: dict | None = None) -> dict:
             _resume_deferred(ctx) if ctx.defer_history else _resume_cold(ctx))
     finally:
         if _meta is not None:
-            _meta["mode"] = ctx.resume_mode
+            _meta.update(mode=ctx.resume_mode, live=ctx.live)
         # A dedicated profile store this resume still owns is released here; its handle beside it with it.
         if ctx.owns_db and ctx.db is not None:
             with contextlib.suppress(Exception):
@@ -1257,12 +1256,11 @@ def _(rid, params: dict, session: dict) -> dict:
     # Only the rebind is atomic with grace expiry; the payload (a DB history read unless
     # ``omit_messages``) must not hold the process-wide resume lock.
     with _session_resume_lock:
-        if (refusal := _reattach_refusal(rid, sid, session)) is not None:
+        if (refusal := _reattach_live(rid, sid, session)) is not None:
             return refusal
-        with session["history_lock"]:
-            _rebind_live_transport(sid, session, current_transport() or _stdio_transport)
-    return _ok(rid, _live_session_payload(
-        sid, session, touch=True, omit_messages=is_truthy_value(params.get("omit_messages", False))))
+    payload = _live_session_payload(
+        sid, session, touch=True, omit_messages=is_truthy_value(params.get("omit_messages", False)))
+    return _publish_refusal(rid, sid, session) or _ok(rid, payload)
 
 
 @method("session.delete")
@@ -1599,11 +1597,13 @@ def _(rid, params: dict, session: dict) -> dict:
     try:
         from agent.context_breakdown import compute_session_context_breakdown
         from agent.context_file_sources import context_file_sources_for_agent
-        with _session_profile_runtime_scope(session):
-            payload = compute_session_context_breakdown(agent, history)
-            # Structured per-file rows so the Desktop popover can explain "why is my CLAUDE.md ignored?".
-            payload["context_files"] = context_file_sources_for_agent(agent)
-        return _ok(rid, payload)
+        from tui_gateway.context_breakdown_cache import cached_context_breakdown
+        def _compute():
+            with _session_profile_runtime_scope(session):
+                return {**compute_session_context_breakdown(agent, history), "context_files": context_file_sources_for_agent(agent)}
+        # No secrets for a hit: it only looks at files and the prompt-cache clock.
+        with _session_profile_runtime_scope(session, hydrate_secrets=False):
+            return _ok(rid, cached_context_breakdown(session, agent, history, _compute))
     except Exception as exc:
         return _err(rid, 5000, f"Could not compute context breakdown: {exc}")
     finally:

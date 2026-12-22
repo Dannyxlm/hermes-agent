@@ -157,9 +157,14 @@ database:
   # reordering; EXTRA is honored.
   # synchronous: FULL
 
-  # Optional WAL sizing pragmas (integers). Unset = SQLite defaults.
+  # Optional sizing pragmas (integers). Unset = the values shown.
   # wal_autocheckpoint: 1000     # pages between automatic checkpoints
   # journal_size_limit: 67108864 # cap the WAL/journal size in bytes
+
+  # Page cache per state.db connection (negative = KiB). Unset gives the
+  # writer and its pooled readers 32 MiB, and short-lived read-only
+  # connections 8 MiB. A value set here applies to all of them.
+  # cache_size: -32768
 ```
 
 Hermes also warns (once per process per database) when an existing

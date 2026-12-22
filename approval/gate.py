@@ -20,7 +20,7 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from utils import env_var_enabled, is_truthy_value
 from agent.i18n import t
@@ -1124,18 +1124,22 @@ def _human_decision(spec: _GateSpec, *, description: str, pattern_key: str, **as
 def _ask_human(spec: _GateSpec, *, command: str, description: str,
                pattern_key: str, pattern_keys: list[str],
                session_key: str, approval_callback, is_cli: bool, is_gateway: bool,
-               is_ask: bool, smart: bool = False, pending_body=None) -> dict:
+               is_ask: bool, smart: bool = False, pending_body=None,
+               evidence: Callable[[], dict] | None = None) -> dict:
     """Ask a human (after the optional guardian-LLM step) and turn the answer into the gate result.
 
     ``pattern_keys`` are what :func:`_persist_choice` stores on session/always; a smart-DENY
     owner override reduces every surface to once/deny and persists nothing. ``pending_body`` is a thunk, built only once a human is
-    actually asked, so a smart APPROVE never pays for redacting a large script.
+    actually asked, so a smart APPROVE never pays for redacting a large script. ``evidence`` is one
+    too: the optional card context (paths, diff, reason), which also pins what is being approved, so
+    it runs on every surface that asks, whether or not that surface can show it.
 
     A key in ``SMART_MANUAL_ONLY_DESCRIPTIONS`` (osascript that can discard the operator's unsaved
     work) skips the guardian: its APPROVE is not the consent of the person who owns that work
     (#141346). The human answer then covers this one command; session/always are not offered.
     """
     from agent.redact import redact_approval_display
+    from tools.approval_diff import attach_evidence  # health: allow PLC0415 -- avoid tools/ import cycle at approval.gate load
 
     smart_denied = False
     manual_only = not SMART_MANUAL_ONLY_DESCRIPTIONS.isdisjoint(pattern_keys)
@@ -1145,6 +1149,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
         if result is not None:
             return result
     pending_body = pending_body() if pending_body else None
+    card_evidence = evidence() if evidence else None
     # A command the scanners could not read to the end is approved one run at a time: a session or
     # always grant on its key would wave through every later command that trips the scan budget.
     # A manual-only class (an osascript program that can discard unsaved work) is one run too.
@@ -1212,6 +1217,7 @@ def _ask_human(spec: _GateSpec, *, command: str, description: str,
                 "allow_permanent": not one_shot,
                 "allow_session": not one_shot,
             }
+            attach_evidence(data, card_evidence)
             if smart_denied:
                 data["smart_denied"] = True
             decision = _await_gateway_decision(session_key, notify_cb, data, surface="gateway", identity=command)
@@ -1322,7 +1328,8 @@ def _run_approval_gate(
     advice: str = "Find an alternative approach that avoids this action.",
     cron_deny_message: str = "", single_query_deny_message: str = "", unattended_deny_message: str = "",
     autoapprove_log_prefix: str, fail_closed_when_no_human: bool = False, no_human_block_message: str = "",
-    pattern_keys: list[str] | None = None,
+    pattern_keys: list[str] | None = None, evidence: Callable[[], dict] | None = None,
+    fresh_answer: bool = False,
 ) -> dict:
     """Shared human-approval gate for a flagged action (tool call or write): decision core for
     :func:`request_tool_approval` and the file-tool write gates.
@@ -1336,7 +1343,10 @@ def _run_approval_gate(
     skips that fail-closed branch.
     Unattended deny text is ``ctx.block_message(subject, noun, advice)`` unless the caller passes
     an explicit ``*_deny_message`` (the file-tool write gates word their own). ``pattern_keys``
-    (default ``[pattern_key]``) are what a session/always answer persists.
+    (default ``[pattern_key]``) are what a session/always answer persists. ``evidence``: see
+    :func:`_ask_human`; called only when someone is really asked. ``fresh_answer``: ask even when a
+    grant covers the key, because that grant was given moments ago for a version of this very action
+    that has changed since.
     """
     # Hardline blocks are the caller's job BEFORE this gate, so yolo here only skips the recoverable approval layer.
     # ``approvals.mode: off`` is the third bypass source (the Desktop "Approvals: off" toggle writes it); the shell
@@ -1345,7 +1355,7 @@ def _run_approval_gate(
     if _yolo_active() or approval_context._get_approval_mode() == "off":
         return _approved()
     session_key = get_current_session_key()
-    if is_approved(session_key, pattern_key):
+    if not fresh_answer and is_approved(session_key, pattern_key):
         return _approved()
 
     approval_callback, is_cli, is_gateway, is_ask = _presence(approval_callback)
@@ -1390,6 +1400,7 @@ def _run_approval_gate(
         _ACTION_GATE, command=display_target, description=description, pattern_key=pattern_key,
         pattern_keys=pattern_keys or [pattern_key], session_key=session_key,
         approval_callback=approval_callback, is_cli=is_cli, is_gateway=is_gateway, is_ask=is_ask,
+        evidence=evidence,
     )
 
 

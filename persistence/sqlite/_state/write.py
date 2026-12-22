@@ -135,7 +135,7 @@ def maintain_after_commit(db, *, mutated: bool = True):
     if not mutated:
         return
     db._write_count += 1
-    if db._write_count % db._CHECKPOINT_EVERY_N_WRITES == 0:
+    if db._write_count % db._CHECKPOINT_EVERY_N_WRITES == 0 or getattr(db, "_checkpoint_skips", 0):
         db._try_wal_checkpoint()
     if db._write_count % db._FTS_MERGE_EVERY_N_WRITES == 0:
         db._try_incremental_merge_fts()

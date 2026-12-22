@@ -20,9 +20,136 @@ from sqlite_support import read_only_db_uri
 
 MAX_PREVIEW = 256 * 1024
 MIN_FREE_BYTES = 5 * 1024**3
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+_STATS_VERSION = "2"
+_CACHE_SIZE_KIB = -16384  # 16 MiB page cache for multi-GB photo catalogs
 _INITIALIZED = {}
-_SCHEMA_LOCK = threading.Lock()
+_MIGRATION_LOCKS = {}
+_GUARD = threading.Lock()
+# How long a second writer waits for a migration before it is told to retry. The request pool has two
+# workers, so one that waited for the whole backfill would leave none for reads.
+_MIGRATION_WAIT = 1.0
+
+_ROW_BYTES_NEW = "(length(new.preview)+length(CAST(new.text AS BLOB))+length(CAST(new.albums AS BLOB)))"
+_ROW_BYTES_OLD = "(length(old.preview)+length(CAST(old.text AS BLOB))+length(CAST(old.albums AS BLOB)))"
+_ROW_BYTES_P = "(length(p.preview)+length(CAST(p.text AS BLOB))+length(CAST(p.albums AS BLOB)))"
+
+_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS devices (
+        id TEXT PRIMARY KEY, principal TEXT NOT NULL, profile TEXT NOT NULL,
+        secret TEXT NOT NULL, enabled INTEGER NOT NULL, epoch TEXT,
+        expected INTEGER NOT NULL DEFAULT 0, finished REAL, seen REAL NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS manifest (
+        device TEXT NOT NULL, asset TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        epoch TEXT NOT NULL, PRIMARY KEY(device,asset))""",
+    "CREATE INDEX IF NOT EXISTS manifest_epoch ON manifest(device,epoch)",
+    """CREATE TABLE IF NOT EXISTS photos (
+        device TEXT NOT NULL, asset TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        created REAL NOT NULL, albums TEXT NOT NULL, text TEXT NOT NULL,
+        favorite INTEGER NOT NULL, screenshot INTEGER NOT NULL,
+        preview BLOB NOT NULL, PRIMARY KEY(device,asset))""",
+    "CREATE INDEX IF NOT EXISTS photo_date ON photos(device,created DESC,asset)",
+    "CREATE VIRTUAL TABLE IF NOT EXISTS photo_text USING fts5(text, albums, content='photos', content_rowid='rowid')",
+    """CREATE TRIGGER IF NOT EXISTS photo_insert AFTER INSERT ON photos BEGIN
+        INSERT INTO photo_text(rowid,text,albums) VALUES(new.rowid,new.text,new.albums); END""",
+    """CREATE TRIGGER IF NOT EXISTS photo_delete AFTER DELETE ON photos BEGIN
+        INSERT INTO photo_text(photo_text,rowid,text,albums) VALUES('delete',old.rowid,old.text,old.albums); END""",
+    """CREATE TRIGGER IF NOT EXISTS photo_update AFTER UPDATE ON photos BEGIN
+        INSERT INTO photo_text(photo_text,rowid,text,albums) VALUES('delete',old.rowid,old.text,old.albums);
+        INSERT INTO photo_text(rowid,text,albums) VALUES(new.rowid,new.text,new.albums); END""",
+    """CREATE TABLE IF NOT EXISTS device_stats (
+        device TEXT NOT NULL, epoch TEXT NOT NULL,
+        photo_count INTEGER NOT NULL DEFAULT 0,
+        storage_bytes INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(device, epoch))""",
+    "CREATE TABLE IF NOT EXISTS catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    f"""CREATE TRIGGER IF NOT EXISTS photo_stats_insert AFTER INSERT ON photos BEGIN
+        INSERT INTO device_stats(device, epoch, photo_count, storage_bytes)
+        SELECT m.device, m.epoch, 1, {_ROW_BYTES_NEW}
+        FROM manifest m
+        WHERE m.device=new.device AND m.asset=new.asset AND m.fingerprint=new.fingerprint
+        ON CONFLICT(device, epoch) DO UPDATE SET
+            photo_count = photo_count + 1,
+            storage_bytes = storage_bytes + excluded.storage_bytes; END""",
+    f"""CREATE TRIGGER IF NOT EXISTS photo_stats_delete AFTER DELETE ON photos BEGIN
+        UPDATE device_stats
+        SET photo_count = photo_count - 1,
+            storage_bytes = storage_bytes - {_ROW_BYTES_OLD}
+        WHERE device=old.device
+          AND epoch IN (SELECT m.epoch FROM manifest m WHERE m.device=old.device AND m.asset=old.asset AND m.fingerprint=old.fingerprint); END""",
+    f"""CREATE TRIGGER IF NOT EXISTS photo_stats_update AFTER UPDATE ON photos BEGIN
+        UPDATE device_stats
+        SET photo_count = photo_count - 1,
+            storage_bytes = storage_bytes - {_ROW_BYTES_OLD}
+        WHERE device=old.device
+          AND epoch IN (SELECT m.epoch FROM manifest m WHERE m.device=old.device AND m.asset=old.asset AND m.fingerprint=old.fingerprint);
+        INSERT INTO device_stats(device, epoch, photo_count, storage_bytes)
+        SELECT m.device, m.epoch, 1, {_ROW_BYTES_NEW}
+        FROM manifest m
+        WHERE m.device=new.device AND m.asset=new.asset AND m.fingerprint=new.fingerprint
+        ON CONFLICT(device, epoch) DO UPDATE SET
+            photo_count = photo_count + 1,
+            storage_bytes = storage_bytes + excluded.storage_bytes; END""",
+    f"""CREATE TRIGGER IF NOT EXISTS manifest_stats_insert AFTER INSERT ON manifest BEGIN
+        INSERT INTO device_stats(device, epoch, photo_count, storage_bytes)
+        SELECT new.device, new.epoch, 1, {_ROW_BYTES_P}
+        FROM photos p
+        WHERE p.device=new.device AND p.asset=new.asset AND p.fingerprint=new.fingerprint
+        ON CONFLICT(device, epoch) DO UPDATE SET
+            photo_count = photo_count + 1,
+            storage_bytes = storage_bytes + excluded.storage_bytes; END""",
+    f"""CREATE TRIGGER IF NOT EXISTS manifest_stats_delete AFTER DELETE ON manifest BEGIN
+        UPDATE device_stats
+        SET photo_count = photo_count - 1,
+            storage_bytes = storage_bytes - (
+                SELECT {_ROW_BYTES_P} FROM photos p
+                WHERE p.device=old.device AND p.asset=old.asset AND p.fingerprint=old.fingerprint)
+        WHERE device=old.device AND epoch=old.epoch
+          AND EXISTS (SELECT 1 FROM photos p WHERE p.device=old.device AND p.asset=old.asset AND p.fingerprint=old.fingerprint); END""",
+    f"""CREATE TRIGGER IF NOT EXISTS manifest_stats_update AFTER UPDATE ON manifest BEGIN
+        UPDATE device_stats
+        SET photo_count = photo_count - 1,
+            storage_bytes = storage_bytes - (
+                SELECT {_ROW_BYTES_P} FROM photos p
+                WHERE p.device=old.device AND p.asset=old.asset AND p.fingerprint=old.fingerprint)
+        WHERE device=old.device AND epoch=old.epoch
+          AND EXISTS (SELECT 1 FROM photos p WHERE p.device=old.device AND p.asset=old.asset AND p.fingerprint=old.fingerprint);
+        INSERT INTO device_stats(device, epoch, photo_count, storage_bytes)
+        SELECT new.device, new.epoch, 1, {_ROW_BYTES_P}
+        FROM photos p
+        WHERE p.device=new.device AND p.asset=new.asset AND p.fingerprint=new.fingerprint
+        ON CONFLICT(device, epoch) DO UPDATE SET
+            photo_count = photo_count + 1,
+            storage_bytes = storage_bytes + excluded.storage_bytes; END""",
+)
+
+
+_STATS_OBJECTS = (
+    "catalog_meta", "device_stats",
+    "photo_stats_insert", "photo_stats_delete", "photo_stats_update",
+    "manifest_stats_insert", "manifest_stats_delete", "manifest_stats_update")
+
+
+def _stats_ready(db):
+    """Whether device_stats can be believed: backfilled by this version, and the table and every trigger
+    that keeps it current are still there. The marker alone outlives a dropped table."""
+    present = db.execute(
+        f"SELECT count(*) FROM sqlite_master WHERE name IN ({','.join('?' for _ in _STATS_OBJECTS)})",
+        _STATS_OBJECTS).fetchone()[0]
+    return present == len(_STATS_OBJECTS) and db.execute(
+        "SELECT 1 FROM catalog_meta WHERE key='stats_version' AND value=?", (_STATS_VERSION,)).fetchone() is not None
+
+
+def _rebuild_stats(db, device=None):
+    """Recompute device_stats from the rows themselves, for one device or all of them."""
+    only, args = ("", ()) if device is None else (" WHERE p.device=?", (device,))
+    db.execute("DELETE FROM device_stats" + only.replace("p.", ""), args)
+    db.execute(
+        f"""INSERT INTO device_stats(device, epoch, photo_count, storage_bytes)
+        SELECT m.device, m.epoch, count(*), coalesce(sum({_ROW_BYTES_P}), 0)
+        FROM photos p
+        JOIN manifest m ON m.device=p.device AND m.asset=p.asset AND m.fingerprint=p.fingerprint{only}
+        GROUP BY m.device, m.epoch""", args)
 
 
 def _catalog_identity(path):
@@ -42,6 +169,10 @@ class PhotoStorageFull(PhotoError):
 
 class PhotoResetRequired(PhotoError):
     pass
+
+
+class PhotoBusy(PhotoError):
+    """The catalog is being upgraded; the same write succeeds shortly."""
 
 
 def token(value):
@@ -72,13 +203,11 @@ class PhotoCatalog:
         self.free_bytes = free_bytes or (
             lambda: shutil.disk_usage(self.path.parent).free
         )
-        key = str(self.path.absolute())
-        with _SCHEMA_LOCK:
-            identity = _catalog_identity(self.path)
-            if identity is None or _INITIALIZED.get(key) != identity:
-                self._initialize()
-                _INITIALIZED[key] = _catalog_identity(self.path)
-            self._identity = _INITIALIZED[key]
+        if _catalog_identity(self.path) is None:
+            self._migrate()
+        # An existing catalog is opened by whoever uses it: a read needs neither a writable open nor the
+        # current schema, and must not wait for either.
+        self._identity = _catalog_identity(self.path)
 
     def current(self):
         return self._identity == _catalog_identity(self.path)
@@ -90,32 +219,39 @@ class PhotoCatalog:
                 if db is not None:
                     db.close()
 
+    def _migrate(self):
+        """Bring the schema up to date, once per catalog file and process, by one writer at a time."""
+        key = str(self.path.absolute())
+
+        def current():
+            identity = _catalog_identity(self.path)
+            return identity is not None and _INITIALIZED.get(key) == identity
+
+        if current():
+            return
+        with _GUARD:
+            lock = _MIGRATION_LOCKS.setdefault(key, threading.Lock())
+        if not lock.acquire(timeout=_MIGRATION_WAIT):
+            raise PhotoBusy("Photo catalog is being upgraded")
+        try:
+            if not current():
+                self._initialize()
+                _INITIALIZED[key] = _catalog_identity(self.path)
+        finally:
+            lock.release()
+
     def _initialize(self):
-        with self.connection() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS devices (
-                    id TEXT PRIMARY KEY, principal TEXT NOT NULL, profile TEXT NOT NULL,
-                    secret TEXT NOT NULL, enabled INTEGER NOT NULL, epoch TEXT,
-                    expected INTEGER NOT NULL DEFAULT 0, finished REAL, seen REAL NOT NULL);
-                CREATE TABLE IF NOT EXISTS manifest (
-                    device TEXT NOT NULL, asset TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                    epoch TEXT NOT NULL, PRIMARY KEY(device,asset));
-                CREATE INDEX IF NOT EXISTS manifest_epoch ON manifest(device,epoch);
-                CREATE TABLE IF NOT EXISTS photos (
-                    device TEXT NOT NULL, asset TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                    created REAL NOT NULL, albums TEXT NOT NULL, text TEXT NOT NULL,
-                    favorite INTEGER NOT NULL, screenshot INTEGER NOT NULL,
-                    preview BLOB NOT NULL, PRIMARY KEY(device,asset));
-                CREATE INDEX IF NOT EXISTS photo_date ON photos(device,created DESC,asset);
-                CREATE VIRTUAL TABLE IF NOT EXISTS photo_text USING fts5(text, albums, content='photos', content_rowid='rowid');
-                CREATE TRIGGER IF NOT EXISTS photo_insert AFTER INSERT ON photos BEGIN
-                    INSERT INTO photo_text(rowid,text,albums) VALUES(new.rowid,new.text,new.albums); END;
-                CREATE TRIGGER IF NOT EXISTS photo_delete AFTER DELETE ON photos BEGIN
-                    INSERT INTO photo_text(photo_text,rowid,text,albums) VALUES('delete',old.rowid,old.text,old.albums); END;
-                CREATE TRIGGER IF NOT EXISTS photo_update AFTER UPDATE ON photos BEGIN
-                    INSERT INTO photo_text(photo_text,rowid,text,albums) VALUES('delete',old.rowid,old.text,old.albums);
-                    INSERT INTO photo_text(rowid,text,albums) VALUES(new.rowid,new.text,new.albums); END;
-            """)
+        # One transaction: no other connection ever sees triggers without their baseline.
+        with self._transaction(readonly=False) as db:
+            ready = _stats_ready(db)
+            for stmt in _SCHEMA_STATEMENTS:
+                db.execute(stmt)
+            if not ready:
+                _rebuild_stats(db)
+                db.execute(
+                    "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES('stats_version', ?)",
+                    (_STATS_VERSION,),
+                )
         self.path.chmod(0o600)
 
     def _connect(self, readonly):
@@ -127,7 +263,11 @@ class PhotoCatalog:
             db.row_factory = sqlite3.Row
             if not readonly:
                 db.execute("PRAGMA journal_mode = WAL")
+                # Without this a REPLACE removes the old row without firing its delete triggers, and
+                # device_stats and photo_text both keep counting it.
+                db.execute("PRAGMA recursive_triggers = ON")
             db.execute("PRAGMA secure_delete = FAST")
+            db.execute(f"PRAGMA cache_size = {_CACHE_SIZE_KIB}")
             return db
         except BaseException:
             db.close()
@@ -135,6 +275,13 @@ class PhotoCatalog:
 
     @contextmanager
     def connection(self, readonly=False):
+        if not readonly:
+            self._migrate()
+        with self._transaction(readonly) as db:
+            yield db
+
+    @contextmanager
+    def _transaction(self, readonly):
         # One exclusive checkout per mode. A WAL reader can run beside the writer.
         with self._locks[readonly]:
             db = self._connections.get(readonly) or self._connect(readonly)
@@ -356,6 +503,8 @@ class PhotoCatalog:
             db.execute(
                 "DELETE FROM manifest WHERE device=? AND epoch!=?", (device, epoch)
             )
+            # The one pass per sync that already walks the device: any drift in its counts ends here.
+            _rebuild_stats(db, device)
             db.execute(
                 "UPDATE devices SET finished=?,seen=? WHERE id=?",
                 (time.time(), time.time(), device),
@@ -366,12 +515,22 @@ class PhotoCatalog:
     def _visible():
         return " FROM photos p JOIN manifest m ON m.device=p.device AND m.asset=p.asset AND m.fingerprint=p.fingerprint JOIN devices d ON d.id=p.device AND d.epoch=m.epoch WHERE d.enabled=1 AND d.profile=? AND d.id=? "
 
-    def _stats(self, db, row):
-        count, size = db.execute(
-            "SELECT count(*),coalesce(sum(length(p.preview)+length(CAST(p.text AS BLOB))+length(CAST(p.albums AS BLOB))),0)"
-            + self._visible(),
-            (row["profile"], row["id"]),
+    def _read_stats(self, db, row):
+        if not _stats_ready(db):
+            # Not migrated yet, or damaged since: count the rows until a writer has rebuilt the table.
+            return db.execute(
+                f"SELECT count(*),coalesce(sum({_ROW_BYTES_P}),0)" + self._visible(),
+                (row["profile"], row["id"]),
+            ).fetchone()
+        stats = db.execute(
+            "SELECT photo_count, storage_bytes FROM device_stats WHERE device=? AND epoch=?",
+            (row["id"], row["epoch"]),
         ).fetchone()
+        return (0, 0) if stats is None else (max(0, int(stats[0])), max(0, int(stats[1])))
+
+    def _stats(self, db, row):
+        epoch = row["epoch"]
+        count, size = self._read_stats(db, row) if epoch else (0, 0)
         return {
             "id": row["id"],
             "count": count,
@@ -379,7 +538,7 @@ class PhotoCatalog:
             "storage_bytes": size,
             "last_sync": row["finished"],
             "complete": row["finished"] is not None and count == row["expected"],
-            "epoch": row["epoch"],
+            "epoch": epoch,
         }
 
     def status(self, profile, device, principal=None):
@@ -496,4 +655,5 @@ class PhotoCatalog:
             db.execute("UPDATE devices SET enabled=0 WHERE id=?", (device,))
             db.execute("DELETE FROM photos WHERE device=?", (device,))
             db.execute("DELETE FROM manifest WHERE device=?", (device,))
+            db.execute("DELETE FROM device_stats WHERE device=?", (device,))
         return {"ok": True, "protocol_version": 1}

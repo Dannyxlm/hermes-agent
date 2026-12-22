@@ -7,9 +7,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import threading
 import time
 import typing
 from pathlib import Path
+
+from utils import is_truthy_value
 
 from .method_ctx import HandlerRegistry, bind_module
 from .store_handles import _is_handle
@@ -17,15 +20,52 @@ from .transport import current_transport
 
 if typing.TYPE_CHECKING:
     # At runtime bind_module preserves the live session registry and server logger namespace.
-    from tui_gateway import server, session_registry, session_transports, session_workdir
+    from tui_gateway import (
+        server,
+        session_auto_continue,
+        session_notifications,
+        session_reaper,
+        session_registry,
+        session_transports,
+        session_workdir,
+        store_handles,
+        tool_progress,
+    )
 
     _err = server._err
     _hermes_home = server._hermes_home
     _sessions = server._sessions
+    _sessions_lock = server._sessions_lock
     _session_db = session_workdir._session_db
+    _session_lookup_key = session_registry._session_lookup_key
+    _transport_is_dead = session_reaper._transport_is_dead
+    _detached_ws_transport = server._detached_ws_transport
+    _session_transport_lock = session_transports._session_transport_lock
+    _attach_session_transport = session_transports._attach_session_transport
+    _session_has_live_transport = session_transports._session_has_live_transport
     _session_transport_contains = session_transports._session_transport_contains
     _unregister_session_notify = session_registry._unregister_session_notify
     logger = server.logger
+    ConfigBackendUnavailable = server.ConfigBackendUnavailable
+    canonicalize_replay_history = server.canonicalize_replay_history
+    resume_failed_message = server.resume_failed_message
+    _persistence_for = store_handles._persistence_for
+    _release_persistence = store_handles._release_persistence
+    _emit = server._emit
+    _stdio_transport = server._stdio_transport
+    _session_resume_lock = server._session_resume_lock
+    _WS_ORPHAN_ACTIVITY_STALE_S = server._WS_ORPHAN_ACTIVITY_STALE_S
+    _WS_ORPHAN_REAP_GRACE_S = server._WS_ORPHAN_REAP_GRACE_S
+    _WS_ORPHAN_REAP_SLEEP_SLACK_S = server._WS_ORPHAN_REAP_SLEEP_SLACK_S
+    _WS_ORPHAN_INTERRUPT_REAP_POLL_S = server._WS_ORPHAN_INTERRUPT_REAP_POLL_S
+    _WS_ORPHAN_INTERRUPT_REAP_MAX_POLLS = server._WS_ORPHAN_INTERRUPT_REAP_MAX_POLLS
+    _detach_transport_from_sessions = session_transports._detach_transport_from_sessions
+    _session_owns_live_wakeup_schedule = session_notifications._session_owns_live_wakeup_schedule
+    _session_owns_pending_process_notification = session_notifications._session_owns_pending_process_notification
+    _load_resume_transcript = session_registry._load_resume_transcript
+    _start_agent_build = session_registry._start_agent_build
+    _maybe_schedule_auto_continue = session_auto_continue._maybe_schedule_auto_continue
+    _todo_state_from_history = tool_progress._todo_state_from_history
 
 _registry = HandlerRegistry()
 
@@ -1088,11 +1128,43 @@ def _reattach_refusal(rid, sid: str, session: dict) -> dict | None:
     """Under ``_session_resume_lock``: why a reattaching RPC (resume/activate/prompt.submit) must NOT rebind
     ``session`` — it is stale, or a client-gone interrupt is still settling and the reap Timer must keep
     polling. None when the reattach may proceed."""
-    if _sessions.get(sid) is not session:
+    if _sessions.get(sid) is not session or session.get("_closing"):
         return _err(rid, 4007, "session no longer live; retry resume")
     if session.get("_client_gone_interrupt_requested"):
         return _err(rid, 4009, "session disconnect interrupt settling")
     return None
+
+
+def _reattach_live(rid, sid: str, session: dict, *, stdio_fallback: bool = True) -> dict | None:
+    """Check and attach the caller as one step against registry removal; returns the refusal, or None once attached.
+
+    ``_sessions_lock``, not only ``_session_resume_lock``: the TTL and LRU reapers claim under the
+    registry lock alone, so a check outside it can pass on a record they are about to pop."""
+    transport = current_transport() or (_stdio_transport if stdio_fallback else None)
+    with _sessions_lock:
+        if (refusal := _reattach_refusal(rid, sid, session)) is not None:
+            return refusal
+        if transport is None:
+            _cancel_ws_orphan_reap(sid)
+        else:
+            _rebind_live_transport(sid, session, transport)
+    return None
+
+
+def _live_identity(sid: str, session: dict) -> tuple[str, str]:
+    """What a resume promised its client: the stored key and the profile behind the runtime id."""
+    return _session_lookup_key(session, fallback=sid), str(session.get("profile_home") or "")
+
+
+def _publish_refusal(rid, sid: str, session: dict | None, identity: tuple[str, str] | None = None) -> dict | None:
+    """The retryable stale-session error when *session* was closed, or changed *identity*, while its
+    payload was being read outside the locks; None when the payload may be published."""
+    with _sessions_lock:
+        if (session is not None and _sessions.get(sid) is session
+                and not session.get("_closing") and not session.get("_finalized")
+                and (identity is None or _live_identity(sid, session) == identity)):
+            return None
+    return _err(rid, 4007, "session no longer live; retry resume")
 
 
 # Trusted client surface attribution from WSTransport.client (derived at WS upgrade by
@@ -1149,6 +1221,24 @@ def _revalidate_resume_auto_continue(sid: str, session: dict, result: dict) -> N
             result.pop("auto_continue", None)
 
 
+def _complete_resume_result(rid, sid: str, session: dict | None, params: dict, result: dict,
+                            identity: tuple[str, str] | None = None) -> dict | None:
+    """Add what the live runtime knows to a resume payload built from *session* as *identity*; returns the
+    refusal when it was closed, replaced or rotated meanwhile, since a success would name a runtime nobody
+    can use or a chat it no longer shows."""
+    if (refusal := _publish_refusal(rid, sid, session, identity)) is not None or session is None:
+        return refusal
+    if not is_truthy_value(params.get("omit_info", False)):
+        from tui_gateway.session_stream_cut import stream_cut
+        result["stream_snapshot"] = stream_cut(sid, session)
+    _attach_sidecar_prompt_suggestion(sid, session, result)
+    _revalidate_resume_auto_continue(sid, session, result)
+    if params.get("have_row_id") is not None:
+        from hermes_cli.web_routers.session_delta import apply_rpc_resume_delta
+        apply_rpc_resume_delta(result, params, session, default_home=_hermes_home)
+    return _publish_refusal(rid, sid, session, identity)
+
+
 def _rollback_resume_transport(sid: str | None, session: dict | None, transport, previously_attached: set[int]) -> None:
     if sid is None or session is None or id(session) in previously_attached:
         return
@@ -1164,27 +1254,31 @@ def _rollback_resume_transport(sid: str | None, session: dict | None, transport,
                     _schedule_ws_orphan_reap(sid)
 
 
-def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> None:
-    """Attach a live peer without displacing existing subscribers (caller holds ``history_lock``).
-    Subagent control authority needs no bookkeeping here: it resolves against ``session["transport"]``
-    at RPC time (``agent.subagents.registry._subagent_transport_matches``)."""
-    if transport is not _detached_ws_transport and _transport_is_dead(transport):
-        # The rebinding socket already closed: its disconnect cleanup ran before this late RPC (a
-        # resume-then-drop burst), so nothing will detach it again. The client is NOT back — re-arm the
-        # reap the caller cancelled instead of leaving a detached session with no Timer (#116464).
-        with _sessions_lock:
-            if _ws_session_is_detached(session) and sid not in _pending_ws_reaps:
-                _schedule_ws_orphan_reap(sid)
-        return
-    _attach_session_transport(session, transport)
-    # Every transport that showed this session (pop-outs resume the same sid); on disconnect the last
-    # viewer becomes the transport instead of the drop sentinel.
-    session.setdefault("viewers", {})[transport] = time.time()
-    # See #83716.
-    if transport is not _detached_ws_transport:
-        session.pop("_ws_orphan_client", None)
-        session.pop("_ws_orphan_detached_at", None)
-        _cancel_ws_orphan_reap(sid)  # the client is back — a pending ws-orphan reap must not fire
+def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> bool:
+    """Attach a live peer without displacing existing subscribers; False when it did not attach.
+
+    Membership, the viewer entry and the orphan Timer change together under the registry lock and the leaf
+    ``_session_transport_lock``, so a disconnect scan sees all of them or none. Subagent control authority
+    needs no bookkeeping here: it resolves against ``session["transport"]`` at RPC time
+    (``agent.subagents.registry._subagent_transport_matches``)."""
+    with _sessions_lock, _session_transport_lock:
+        attached = (transport is _detached_ws_transport or not _transport_is_dead(transport)) and (
+            _attach_session_transport(session, transport))
+        if attached or not _transport_is_dead(transport):
+            # Every transport that showed this session (pop-outs resume the same sid), the process's own stdio
+            # behind a live peer included; on disconnect the last viewer becomes the transport instead of the
+            # drop sentinel.
+            session.setdefault("viewers", {})[transport] = time.time()
+        if transport is not _detached_ws_transport and (attached or _session_has_live_transport(session)):
+            # See #83716.
+            session.pop("_ws_orphan_client", None)
+            session.pop("_ws_orphan_detached_at", None)
+            _cancel_ws_orphan_reap(sid)  # the client is back — a pending ws-orphan reap must not fire
+        elif _ws_session_is_detached(session) and _sessions.get(sid) is session and sid not in _pending_ws_reaps:
+            # The rebinding socket already closed and its disconnect cleanup ran before this late RPC (a
+            # resume-then-drop burst), so nothing will detach it again: the session needs its Timer (#116464).
+            _schedule_ws_orphan_reap(sid)
+    return attached
 
 
 def _ws_orphan_turn_activity_is_fresh(session: dict) -> bool:
@@ -1396,6 +1490,24 @@ def _schedule_ws_orphan_reap(
     timer.start()
 
 
+def _park_or_hand_over(sid: str, session: dict, departed) -> bool:
+    """Under the registry and transport locks: give a clientless session to its newest surviving viewer, else
+    park it on the drop sentinel (NOT real stdio, so ``_ws_session_is_orphaned`` recognizes it; standalone
+    ``hermes --tui`` keeps real stdio). True when it was parked and needs an orphan Timer."""
+    if session.get("transport") is departed:
+        session["transport"] = _detached_ws_transport  # or it could still read as live and refuse the viewer
+    viewers = session.get("viewers") or {}  # See #83716.
+    for viewer in sorted(viewers, key=viewers.__getitem__, reverse=True):
+        if not _transport_is_dead(viewer) and _rebind_live_transport(sid, session, viewer):
+            return False
+    session["transport"] = _detached_ws_transport
+    session["_ws_orphan_client"] = _trusted_client_surface(departed)
+    session["_ws_orphan_detached_at"] = time.monotonic()
+    session.pop("_client_gone_interrupt_requested", None)
+    session.pop("_client_gone_interrupt_polls", None)
+    return True
+
+
 def _close_sessions_for_transport(transport, *, end_reason: str = "ws_disconnect") -> tuple[int, int]:
     """Single WS-disconnect teardown entry point: reap close_on_disconnect sessions (sidecar/dashboard) immediately;
     re-point the rest at the detached transport (later emits miss the dead socket) for the grace-windowed WS-orphan
@@ -1416,41 +1528,25 @@ def _close_sessions_for_transport(transport, *, end_reason: str = "ws_disconnect
             current = _sessions.get(sid)
             if current is not session:
                 continue
-            # Prune the departing viewer registration in every branch; it must not affect the new owner.
-            (current.get("viewers") or {}).pop(transport, None)
-            # Revalidate before claiming (#77129, kept under fan-out): between _detach_transport_from_sessions
-            # returning this session as clientless and this claim, a concurrent session.resume can attach a NEW
-            # live transport. Tearing the session down, or parking the sentinel over it, would knock an attached
-            # client into detached state and arm an orphan reap against a session that has a live owner. Attach
-            # and detach both serialize on _session_transport_lock, so this check is race-free against them; that
-            # lock is a leaf, so taking it under _sessions_lock is safe and _session_has_live_transport does not
-            # re-acquire it.
             with _session_transport_lock:
+                # Prune the departing viewer registration in every branch; it must not affect the new owner.
+                (current.get("viewers") or {}).pop(transport, None)
+                # Revalidate before claiming (#77129, kept under fan-out): between _detach_transport_from_sessions
+                # returning this session as clientless and this claim, a concurrent session.resume can attach a NEW
+                # live transport. Tearing the session down, or parking the sentinel over it, would knock an attached
+                # client into detached state and arm an orphan reap against a session that has a live owner.
                 if _session_has_live_transport(current, excluding=transport):
                     continue
-            if current.get("close_on_disconnect"):
+                close_now = bool(current.get("close_on_disconnect"))
+                if not close_now:
+                    should_schedule_reap = _park_or_hand_over(sid, current, transport)
+            if close_now:
                 claimed_for_teardown = _pop_session_by_id(sid)
-            else:
-                # Point at the drop sentinel (NOT real stdio) so _ws_session_is_orphaned recognizes it; standalone
-                # `hermes --tui` keeps real _stdio. UNLESS another window (pop-out viewer) still shows the session:
-                # re-bind to the most recent surviving viewer instead.
-                viewers = current.get("viewers") or {}
-                # See #83716.
-                viewers.pop(transport, None)
-                live = [vt for vt, ts in sorted(viewers.items(), key=lambda kv: kv[1]) if not _transport_is_dead(vt)]
-                if live:
-                    _rebind_live_transport(sid, current, live[-1])
-                else:
-                    current["transport"] = _detached_ws_transport
-                    current["_ws_orphan_client"] = _trusted_client_surface(transport)
-                    current["_ws_orphan_detached_at"] = time.monotonic()
-                    current.pop("_client_gone_interrupt_requested", None)
-                    current.pop("_client_gone_interrupt_polls", None)
-                    should_schedule_reap = True
-                    # Register before releasing the detachment claim: an old disconnect
-                    # must not arm its first timer over a reconnect's newer detachment.
-                    with contextlib.suppress(Exception):
-                        _schedule_ws_orphan_reap(sid)
+            elif should_schedule_reap:
+                # Register before releasing the detachment claim: an old disconnect
+                # must not arm its first timer over a reconnect's newer detachment.
+                with contextlib.suppress(Exception):
+                    _schedule_ws_orphan_reap(sid)
         if claimed_for_teardown is not None:
             reaped += _teardown_popped_session(claimed_for_teardown, end_reason=end_reason)
         elif should_schedule_reap:

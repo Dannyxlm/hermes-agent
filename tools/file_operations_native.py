@@ -10,20 +10,23 @@ turns both off).  Semantics mirror the shell scripts they replace; anything they
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import os
 import secrets
 import stat
-from typing import Optional
+from typing import Callable, Optional
+
+from tools.file_operations_common import EntrySnapshot
 
 _UTF8_BOM = b"\xef\xbb\xbf"
 
 
-def _open_regular(path: str) -> Optional[int]:
+def _open_regular(path: str, flags: int = 0) -> Optional[int]:
     """fd of ``path`` when it is a regular file; None when missing; raises ``_NotRegular`` otherwise.
     One lookup with O_NONBLOCK, judged by fstat: a FIFO swapped in never blocks this thread."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | flags)
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -50,7 +53,8 @@ def probe(path: str, want_text: bool) -> Optional[tuple[bool, Optional[bytes]]]:
     return data.startswith(_UTF8_BOM), data
 
 
-def atomic_write(path: str, data: bytes) -> Optional[str]:
+def atomic_write(path: str, data: bytes, *, target: Optional[str] = None,
+                 refusal: Optional[Callable[[], Optional[str]]] = None) -> Optional[str]:
     """Replace ``path`` with ``data`` atomically; None on success, else an error message.
 
     Same contract as the shell script: a symlink target is written through (the link survives),
@@ -60,8 +64,11 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
 
     The temp holds its final mode before the first byte lands: an existing target's temp is created
     0o600 and ``fchmod``-ed to the target's mode, so a private file's new contents are never readable
-    through a wider temp (the shell script's ``mktemp`` 0600 temp gave the same guarantee)."""
-    target = os.path.realpath(path) if os.path.islink(path) else path
+    through a wider temp (the shell script's ``mktemp`` 0600 temp gave the same guarantee).
+
+    An approved write names the ``target`` that was approved, so a link swapped since is not followed, and a
+    ``refusal`` asked once the temp is ready, right before the rename: its reason ends the write."""
+    target = target or (os.path.realpath(path) if os.path.islink(path) else path)
     parent = os.path.dirname(target) or "."
     try:
         os.makedirs(parent, exist_ok=True)
@@ -82,12 +89,71 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
                 pass  # best effort, as in the shell script (the temp then stays 0o600)
         with open(fd, "wb") as fh:
             fh.write(data)
+        if refusal is not None and (why := refusal()):
+            os.unlink(tmp)
+            return why
         os.replace(tmp, target)
     except OSError as e:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         return f"{e.strerror or e}: {e.filename or target}"
     return None
+
+
+# A hash streams in 1 MiB chunks, so memory stays flat; past this size an entry is not worth binding.
+_MAX_BIND_BYTES = 1 << 30
+
+
+def _kind(mode: int) -> str:
+    return {stat.S_IFREG: "file", stat.S_IFLNK: "symlink", stat.S_IFDIR: "dir"}.get(stat.S_IFMT(mode), "other")
+
+
+def entry_snapshot(path: str, denied: Callable[[str], Optional[str]]) -> EntrySnapshot:
+    """Identity of the directory entry ``path`` (a symlink is itself) and of the bytes it leads to. The file
+    is opened only where ``denied`` lets its real path through, and only as that file."""
+    resolved = os.path.realpath(path)
+    if why := denied(resolved):
+        return EntrySnapshot(error=why)
+    try:
+        entry = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return EntrySnapshot(resolved=resolved)
+    except OSError as e:
+        return EntrySnapshot(error=f"{path}: {e.strerror or e}")
+    kind = _kind(entry.st_mode)
+    try:
+        link_target = os.readlink(path) if kind == "symlink" else None
+        try:
+            target = os.stat(path)
+            target_kind = _kind(target.st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            target, target_kind = None, "absent"
+        digest = _bounded_sha256(resolved, target) if target is not None and target_kind == "file" else None
+    except OSError as e:
+        return EntrySnapshot(error=f"{path}: {e.strerror or e}")
+    link_ctime = (entry.st_ctime_ns,) if kind == "symlink" else ()
+    target_id = (target.st_dev, target.st_ino) if kind == "symlink" and target is not None else None
+    return EntrySnapshot(
+        kind=kind, target_kind=target_kind, mode=f"{entry.st_mode:o}",
+        entry_id=(entry.st_dev, entry.st_ino, *link_ctime), target_id=target_id,
+        link_target=link_target, resolved=resolved, sha256=digest)
+
+
+def _bounded_sha256(path: str, expected: os.stat_result) -> str:
+    """Of the file ``expected`` describes: another one put at the resolved ``path`` since is not read."""
+    fd = _open_regular(path, getattr(os, "O_NOFOLLOW", 0))
+    if fd is None:
+        raise FileNotFoundError(errno.ENOENT, "disappeared while it was being read", path)
+    digest, seen = hashlib.sha256(), 0
+    with open(fd, "rb") as fh:
+        if not os.path.samestat(os.fstat(fd), expected):
+            raise OSError(errno.ESTALE, "was replaced while it was being read", path)
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            seen += len(chunk)
+            if seen > _MAX_BIND_BYTES:
+                raise OSError(errno.EFBIG, "too large to fingerprint", path)
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def sha256_of(path: str) -> Optional[str]:
@@ -105,4 +171,4 @@ def sha256_of(path: str) -> Optional[str]:
     return digest.hexdigest()
 
 
-__all__ = ["atomic_write", "probe", "sha256_of"]
+__all__ = ["atomic_write", "entry_snapshot", "probe", "sha256_of"]

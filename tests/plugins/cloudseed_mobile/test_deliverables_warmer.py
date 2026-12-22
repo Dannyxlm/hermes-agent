@@ -623,3 +623,88 @@ def test_warmer_does_not_fast_retry_on_no_progress_or_error(tmp_path, monkeypatc
     assert not index.snapshot()['warm_pending']
     with index.connection(read_only=True) as db:
         assert {r[0] for r in db.execute("SELECT DISTINCT sid FROM entries WHERE sid='oversized'")} == {'oversized'}
+
+
+def test_multibatch_scan_finishes_ready_without_epoch_resets_across_quick_folder_and_append_churn(tmp_path):
+    """Regression for scan_epoch=43 non-convergence on default:
+    1. Flipping UI-only quick_folders mid-scan must not change grant_signature or reset scan_epoch.
+    2. New messages/sessions appended during or after a multi-batch full scan must be caught up
+       incrementally so refresh_status reaches 'ready' without kicking off endless full-scan epochs.
+    """
+    from hermes_state import SessionDB
+
+    home = tmp_path / 'home'
+    ws = tmp_path / 'ws'
+    (ws / 'outputs').mkdir(parents=True)
+    home.mkdir()
+    with SessionDB(db_path=home / 'state.db') as db:
+        for i in range(12):
+            sid = f'seed-{i:02d}'
+            db.create_session(sid, 'desktop')
+            db.append_message(sid, 'assistant', f'hello {i}')
+
+    quick = {'outputs': True, 'plans': False, 'reports': False}
+
+    def current_index():
+        grants = [{'id': 'w1', 'root_path': str(ws), 'name': 'ws', 'quick_folders': dict(quick)}]
+        return ix.DeliverablesIndex(home, 'default', grants, files_index=True)
+
+    warmer = DeliverablesWarmer(lambda: [current_index()], max_sessions=4, recent_max_sessions=25)
+
+    # Tick 1: starts scan_epoch=1 and indexes first 4 of 12 sessions.
+    assert warmer.run_once() == WORKING
+    snap1 = current_index().snapshot()
+    assert snap1['scan_epoch'] == 1
+    assert snap1['indexed_sessions'] == 4
+    assert snap1['warm_pending'] is True
+
+    # Mid-scan: flip UI-only quick_folders AND append a new session + message to state.db.
+    quick['plans'] = True
+    quick['reports'] = True
+    new_file = ws / 'outputs' / 'mid-scan.png'
+    new_file.write_bytes(b'\x89PNG\r\n\x1a\nmid')
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('mid-new', 'desktop')
+        db.append_message('mid-new', 'assistant', f'MEDIA:{new_file}')
+
+    # Remaining ticks MUST finish scan_epoch=1 without resetting or bumping scan_epoch.
+    for _ in range(10):
+        state = warmer.run_once()
+        if state == IDLE:
+            break
+    assert state == IDLE
+    after_full = current_index().snapshot()
+    assert after_full['scan_epoch'] == 1
+    assert after_full['warm_pending'] is False
+    # source_signature drifted during the multi-batch scan, so refresh_pending is True
+    # (and snapshot reports refresh_status='refresh_pending' until delta catch-up promotes it).
+    assert after_full['refresh_pending'] is True
+    with current_index().connection(read_only=True) as db:
+        assert current_index()._meta(db)['refresh_status'] == 'ready'
+
+    # Warmer delta pass catches up mid-new, then a Files-open refresh() promotes source_signature
+    # WITHOUT launching scan_epoch=2.
+    assert warmer.run_recent_once() is False
+    current_index().refresh(max_sessions=20)
+    settled = current_index().snapshot()
+    assert settled['scan_epoch'] == 1
+    assert settled['refresh_status'] == 'ready'
+    assert settled['refresh_pending'] is False
+    assert settled['warm_pending'] is False
+    with current_index().connection(read_only=True) as db:
+        assert {r[0] for r in db.execute("SELECT DISTINCT sid FROM entries WHERE sid='mid-new'")} == {'mid-new'}
+
+    # Further append-only traffic followed directly by Files-open refresh() ALSO stays on scan_epoch=1.
+    later_file = ws / 'outputs' / 'later.png'
+    later_file.write_bytes(b'\x89PNG\r\n\x1a\nlater')
+    with SessionDB(db_path=home / 'state.db') as db:
+        db.create_session('after-new', 'desktop')
+        db.append_message('after-new', 'assistant', f'MEDIA:{later_file}')
+    current_index().refresh(max_sessions=20)
+    settled2 = current_index().snapshot()
+    assert settled2['scan_epoch'] == 1
+    assert settled2['refresh_status'] == 'ready'
+    assert settled2['refresh_pending'] is False
+    assert settled2['warm_pending'] is False
+    with current_index().connection(read_only=True) as db:
+        assert {r[0] for r in db.execute("SELECT DISTINCT sid FROM entries WHERE sid='after-new'")} == {'after-new'}

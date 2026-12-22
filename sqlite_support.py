@@ -37,6 +37,11 @@ logger = logging.getLogger("hermes_state")
 _WAL_INCOMPAT_MARKERS = ("locking protocol", "not authorized", "disk i/o error")
 # SQLite's default journal_size_limit is -1 (unlimited); see _apply_wal_size_limit.
 _WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB
+# Default page cache when config.yaml sets no usable database.cache_size: SQLite's compiled-in -2000 (2 MiB)
+# thrashes on multi-GB state.db files. The large one is for the writer and its pooled WAL readers, which live
+# long and are few; a read_only holder is opened per request, so a burst of them multiplies its cache.
+_DEFAULT_STATE_DB_CACHE_SIZE_KIB = -32768  # 32 MiB
+READ_ONLY_STATE_DB_CACHE_SIZE_KIB = -8192  # 8 MiB
 
 # Once-per-process-per-db_label dedup sets (kanban_db.connect() runs on every kanban operation, so an undeduped
 # line would repeat per connection). Tests clear these sets by name.
@@ -764,14 +769,20 @@ def _apply_synchronous_pragma(conn: sqlite3.Connection, raw_value: Any, *, db_la
         conn.execute(f"PRAGMA synchronous={level}")
 
 
-def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.db") -> None:
+def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.db",
+                           default_cache_size: int = _DEFAULT_STATE_DB_CACHE_SIZE_KIB) -> None:
     """Apply optional performance and WAL-sizing PRAGMAs from ``config.yaml``.
 
     Journal mode is NOT handled here (owned by :func:`apply_wal_with_fallback`). ``database:`` keys: ``cache_size``
-    (negative = KiB, positive = pages), ``mmap_size`` (bytes, 0 = off), ``temp_store`` (0-3), ``wal_autocheckpoint``
-    (pages), ``journal_size_limit`` (bytes), ``synchronous`` (unset leaves the compile-time default, which differs
-    between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init never breaks on a
-    malformed section. Applied to ALL connection types: writer, read_only, WAL readers."""
+    (negative = KiB, positive = pages; *default_cache_size* on ``state.db`` when unset or not an integer), ``mmap_size``
+    (bytes, 0 = off), ``temp_store`` (0-3), ``wal_autocheckpoint`` (pages), ``journal_size_limit`` (bytes; WAL
+    connections default to 64 MiB via :func:`_apply_wal_size_limit`), ``synchronous`` (unset leaves the compile-time
+    default, which differs between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init
+    never breaks on a malformed section. Applied to ALL connection types: writer, read_only, WAL readers."""
+    if db_label == "state.db":  # first, so only a value that parses replaces it
+        # This pragma loads the schema, and undecodable bytes in it raise UnicodeDecodeError on some builds (#98924).
+        with contextlib.suppress(sqlite3.OperationalError, UnicodeDecodeError):
+            conn.execute(f"PRAGMA cache_size={default_cache_size}")
     try:
         from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids a circular import
         cfg = load_config_readonly()
@@ -785,7 +796,7 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
         except (TypeError, ValueError):
             logger.warning("%s: ignoring non-integer database.%s=%r", db_label, pragma_name, raw_value)
             continue
-        with contextlib.suppress(sqlite3.OperationalError):
+        with contextlib.suppress(sqlite3.OperationalError, UnicodeDecodeError):
             conn.execute(f"PRAGMA {pragma_name}={value}")
     # Last: sizing pragmas cannot change durability (see _apply_synchronous_pragma).
     if (raw_synchronous := cfg_get(cfg, "database", "synchronous", default=None)) is not None:

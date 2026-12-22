@@ -24,7 +24,7 @@ from starlette.requests import ClientDisconnect
 from hermes_cli.config import load_config
 from hermes_cli.web_server_profiles import _config_profile_scope
 from plugins.cloudseed_mobile.scope import profile_id, state_dir
-from plugins.cloudseed_mobile.photo_catalog import PhotoCatalog, PhotoError, PhotoResetRequired, PhotoStorageFull
+from plugins.cloudseed_mobile.photo_catalog import PhotoBusy, PhotoCatalog, PhotoError, PhotoResetRequired, PhotoStorageFull
 from plugins.cloudseed_mobile.iphone_reminders import ReminderOutbox, ReminderError
 from plugins.cloudseed_mobile import provider_accounts as accounts
 from plugins.cloudseed_mobile.memory_files import MAX_MEMORY, read_memory, write_memory
@@ -256,6 +256,8 @@ def device_args(principal, body):
 def guarded(fn):
     try:
         return fn()
+    except PhotoBusy:
+        return JSONResponse({'error': 'Photo catalog busy'}, status_code=503, headers={'Retry-After': '1'})
     except PhotoResetRequired:
         return JSONResponse({'error': 'reset_required'}, status_code=409)
     except PhotoStorageFull:

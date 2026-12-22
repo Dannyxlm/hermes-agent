@@ -716,7 +716,9 @@ def _approval_request_payload(data: dict | None) -> dict:
         offered = payload.get("choices", choices + ["deny"])
         payload["choices"] = [choice for choice in choices + ["deny"] if choice in offered]
     from gateway.run import _redact_approval_command  # description too: consent prompts carry MCP/vault text
+    from tools.approval_diff import sanitize_approval_diff_fields
     payload.update({k: _redact_approval_command(payload[k]) for k in ("command", "description", "path", "host", "label", "risk") if k in payload})
+    sanitize_approval_diff_fields(payload)
     return payload
 
 

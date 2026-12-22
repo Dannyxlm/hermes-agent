@@ -39,7 +39,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # weak-fsync/shared filesystems where WAL is not crash-safe (macOS virtiofs, NFS, SMB).
     "database": {
         "journal_mode": "wal",
-        # WAL sizing pragmas (ints). None = SQLite defaults (autocheckpoint 1000 pages, no limit).
+        # Sizing pragmas (ints). None = 1000 pages, 64 MiB. cache_size unset = 32 MiB, 8 MiB read-only.
         "wal_autocheckpoint": None,
         "journal_size_limit": None,
     },

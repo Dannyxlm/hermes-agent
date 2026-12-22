@@ -14,6 +14,7 @@ from pydantic import Field, field_validator, model_validator
 from tools.tour_presets import TourPreset
 
 from .base import JsonValue, Params, Payload, Result, WireEnum
+from .common import ApprovalRequester
 from .registry import event, server_request
 
 
@@ -306,6 +307,14 @@ class ApprovalRequestParams(ServerRequestParams):
     access: ApprovalAccessLevel | None = None
     host: str | None = None
     label: str | None = None
+    change: Literal["create", "edit", "delete"] | None = None
+    paths: list[str] | None = None
+    diff: str | None = None
+    diff_truncated: bool | None = None
+    additions: int | None = None
+    deletions: int | None = None
+    reason: str | None = None
+    requester: ApprovalRequester | None = None
     # The approval queue entry carries tool-specific context the card may render; the closed set
     # of keys is owned by approval/gate.py, so it stays open here.
     model_config = Params.model_config | {"extra": "allow"}

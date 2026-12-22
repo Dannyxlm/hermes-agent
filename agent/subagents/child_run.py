@@ -648,6 +648,26 @@ class _SchemaOutcome:
     errors: list[str]
     retries: int
 
+def _child_requester_metadata(child: Any, goal: str = "") -> dict[str, str]:
+    """Requester identity for approvals emitted while this child executes; in-process only, never sent as is."""
+    from pathlib import Path
+
+    info: dict[str, str] = {"kind": "subagent"}
+    profile_home = getattr(child, "_delegate_profile_home", None)
+    if isinstance(profile_home, (str, os.PathLike)):
+        home_path = Path(profile_home)
+        if home_path.parent.name == "profiles" and home_path.name:
+            info["profile"] = home_path.name
+            info["name"] = home_path.name.replace("_", " ").replace("-", " ").title()
+    if "name" not in info:
+        role = getattr(child, "_delegate_role", None)
+        if isinstance(role, str) and role.strip():
+            info["name"] = role.strip().replace("_", " ").replace("-", " ").title()
+    if isinstance(goal, str) and goal.strip():
+        info["task"] = goal  # whole: tools.approval_diff redacts it before cutting, or a cut could hide a credential
+    return info
+
+
 def _validate_child_output_schema(
     child: Any, result: dict[str, Any], task_index: int, child_task_id: str, relay_child_text: Any
 ) -> _SchemaOutcome:
@@ -674,7 +694,8 @@ def _validate_child_output_schema(
         # unmarked turn is misread as the dispatcher-owned worker by every HERMES_KANBAN_* gate.
         from agent.delegation_context import delegated_child_context
         from agent.subagents.routes import child_profile_scope
-        with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+        child_req = _child_requester_metadata(child, (getattr(child, "_delegate_resume", None) or {}).get("goal", ""))
+        with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or ""), requester=child_req):
             _retry_result = child.run_conversation(
                 user_message=append_output_contract(build_retry_message(_schema_errors), _output_schema),
                 task_id=child_task_id,
@@ -1115,8 +1136,9 @@ class _ChildRun:
             worker_thread_holder["t"] = threading.current_thread()
             from agent.delegation_context import delegated_child_context
             from agent.subagents.routes import child_profile_scope
+            child_req = _child_requester_metadata(child, self.goal)
             # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
-            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or "")):
+            with child_profile_scope(child), delegated_child_context(str(getattr(child, "session_id", "") or ""), requester=child_req):
                 return child.run_conversation(
                     user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
                 )

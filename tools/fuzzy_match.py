@@ -383,14 +383,21 @@ def _format_match_locations(content: str, matches: list[Span], cap: int = 5) -> 
     return "\n".join(rows)
 
 
+class ReplacementTooLarge(ValueError):
+    """The replaced text would grow past the caller's ``max_chars``."""
+
+
 def fuzzy_find_and_replace(content: str, old_string: str, new_string: str,
                            replace_all: bool = False, *,
-                           correction_notes: Optional[list[str]] = None) -> tuple[str, int, Optional[str], Optional[str]]:
+                           correction_notes: Optional[list[str]] = None,
+                           max_chars: Optional[int] = None) -> tuple[str, int, Optional[str], Optional[str]]:
     """Find and replace via the strategy chain.
 
     Returns ``(new_content, match_count, strategy_name, error)``; on failure
     ``(content, 0, None, error)``. Successful escape corrections append their
     explanation to ``correction_notes`` when supplied by a tool caller.
+    ``max_chars`` ends the splice with :class:`ReplacementTooLarge` as soon as the
+    text outgrows it: how often old_string matches is only known once a strategy has.
     """
     if not old_string:
         # Actionable recovery text: a terse "cannot be empty" leaves the model
@@ -422,12 +429,12 @@ def fuzzy_find_and_replace(content: str, old_string: str, new_string: str,
     # gutter paste, a single numbered line included, is stripped BEFORE any similarity
     # strategy sees it: a `41|` prefix barely moves per-line similarity, so context_aware
     # would accept the raw paste and write the prefixes into the file.
-    result = _run_strategy_chain(content, old_string, new_string, replace_all, _PRECISE_STRATEGIES)
+    result = _run_strategy_chain(content, old_string, new_string, replace_all, _PRECISE_STRATEGIES, max_chars)
     stripped = None if result else _gutter_stripped_old(content, old_string)
     if result is None and stripped is not None:
-        result = _gutter_recovery(content, *stripped, new_string, replace_all, correction_notes)
+        result = _gutter_recovery(content, *stripped, new_string, replace_all, correction_notes, max_chars)
     elif result is None:
-        result = _run_strategy_chain(content, old_string, new_string, replace_all, _SIMILARITY_TIER)
+        result = _run_strategy_chain(content, old_string, new_string, replace_all, _SIMILARITY_TIER, max_chars)
     if result is None:
         _note_edit_match(None, "no_match")
         return content, 0, None, "Could not find a match for old_string in the file" + (
@@ -438,7 +445,8 @@ def fuzzy_find_and_replace(content: str, old_string: str, new_string: str,
 
 
 def _run_strategy_chain(content: str, old_string: str, new_string: str, replace_all: bool,
-                        strategies: list[tuple[str, Callable[[str, str], list[Span]]]]) -> Optional[tuple]:
+                        strategies: list[tuple[str, Callable[[str, str], list[Span]]]],
+                        max_chars: Optional[int] = None) -> Optional[tuple]:
     """Apply the first strategy in ``strategies`` that matches; None when none does."""
     for strategy_name, strategy_fn in strategies:
         matches = strategy_fn(content, old_string)
@@ -472,7 +480,8 @@ def _run_strategy_chain(content: str, old_string: str, new_string: str, replace_
             content, matches, effective_new,
             old_string=old_string if strategy_name != "exact" else None,
             unicode_plan=(_unicode_edit_plan(old_string, effective_new)
-                          if strategy_name == "unicode_normalized" else None))
+                          if strategy_name == "unicode_normalized" else None),
+            max_chars=max_chars)
         _note_edit_match(strategy_name)
         return new_content, len(matches), strategy_name, None
     return None
@@ -536,7 +545,8 @@ def _gutter_stripped_old(content: str, old_string: str) -> Optional[tuple[str, l
 
 
 def _gutter_recovery(content: str, stripped_old: str, strategies: list, new_string: str,
-                     replace_all: bool, correction_notes: Optional[list[str]]) -> Optional[tuple]:
+                     replace_all: bool, correction_notes: Optional[list[str]],
+                     max_chars: Optional[int] = None) -> Optional[tuple]:
     """Match a gutter-stripped old_string; None when no precise strategy matches.
 
     Only the exact/normalizing strategies may match the stripped text: a similarity
@@ -552,7 +562,7 @@ def _gutter_recovery(content: str, stripped_old: str, strategies: list, new_stri
         stripped_new = new_string
     if stripped_old == stripped_new:
         return content, 0, None, IDENTICAL_STRINGS_ERROR
-    result = _run_strategy_chain(content, stripped_old, stripped_new, replace_all, strategies)
+    result = _run_strategy_chain(content, stripped_old, stripped_new, replace_all, strategies, max_chars)
     if result and result[3] is None and correction_notes is not None:
         correction_notes.append(GUTTER_STRIPPED_NOTE)
     return result
@@ -773,7 +783,8 @@ def _preserve_unicode_in_replacement(file_region: str, new_string: str,
 
 def _apply_replacements(content: str, matches: list[Span],
                         new_string: str, old_string: Optional[str] = None,
-                        unicode_plan: Optional[tuple[str, list]] = None) -> str:
+                        unicode_plan: Optional[tuple[str, list]] = None, *,
+                        max_chars: Optional[int] = None) -> str:
     """Splice ``new_string`` over each span (end-to-start so offsets stay valid);
     ``old_string`` non-None (non-exact match) re-indents it per region, and
     ``unicode_plan`` (unicode_normalized match) keeps each region's typography."""
@@ -790,6 +801,8 @@ def _apply_replacements(content: str, matches: list[Span],
                 region, old_string, adjusted,
                 match_starts_mid_line=_match_starts_mid_line(content, start, end),
             )
+        if max_chars is not None and len(result) + len(adjusted) - (end - start) > max_chars:
+            raise ReplacementTooLarge
         result = result[:start] + adjusted + result[end:]
     return result
 
