@@ -1165,9 +1165,11 @@ def _rollback_resume_transport(sid: str | None, session: dict | None, transport,
 
 
 def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> None:
-    """Attach a live peer without displacing existing subscribers (caller holds ``history_lock``).
-    Subagent control authority needs no bookkeeping here: it resolves against ``session["transport"]``
-    at RPC time (``agent.subagents.registry._subagent_transport_matches``)."""
+    """Attach a live peer without displacing existing subscribers (guarded by leaf
+    ``_session_transport_lock`` so callers do not need ``history_lock`` under
+    ``_session_resume_lock``). Subagent control authority needs no bookkeeping here:
+    it resolves against ``session["transport"]`` at RPC time
+    (``agent.subagents.registry._subagent_transport_matches``)."""
     if transport is not _detached_ws_transport and _transport_is_dead(transport):
         # The rebinding socket already closed: its disconnect cleanup ran before this late RPC (a
         # resume-then-drop burst), so nothing will detach it again. The client is NOT back — re-arm the
@@ -1176,14 +1178,16 @@ def _rebind_live_transport(sid: str, session: dict, transport: Transport) -> Non
             if _ws_session_is_detached(session) and sid not in _pending_ws_reaps:
                 _schedule_ws_orphan_reap(sid)
         return
-    _attach_session_transport(session, transport)
-    # Every transport that showed this session (pop-outs resume the same sid); on disconnect the last
-    # viewer becomes the transport instead of the drop sentinel.
-    session.setdefault("viewers", {})[transport] = time.time()
-    # See #83716.
+    with _session_transport_lock:
+        _attach_session_transport(session, transport)
+        # Every transport that showed this session (pop-outs resume the same sid); on disconnect the last
+        # viewer becomes the transport instead of the drop sentinel.
+        session.setdefault("viewers", {})[transport] = time.time()
+        # See #83716.
+        if transport is not _detached_ws_transport:
+            session.pop("_ws_orphan_client", None)
+            session.pop("_ws_orphan_detached_at", None)
     if transport is not _detached_ws_transport:
-        session.pop("_ws_orphan_client", None)
-        session.pop("_ws_orphan_detached_at", None)
         _cancel_ws_orphan_reap(sid)  # the client is back — a pending ws-orphan reap must not fire
 
 
