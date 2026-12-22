@@ -286,3 +286,86 @@ async def test_photo_http_backpressure_tracks_physical_completion(monkeypatch):
             responses = await asyncio.gather(*tasks)
             await asyncio.to_thread(workers.close)
         assert all(r.status_code == 200 for r in responses)
+
+
+def test_status_uses_o1_device_stats_and_backfills_v1_catalog(tmp_path, monkeypatch):
+    """POST /photo-catalog/status must read O(1) materialized device_stats instead of joining
+    all rows in the multi-GB photos table, while matching legacy SUM(length(...)) exactly
+    across puts, updates, deltas, finish, disconnect, and v1->v2 upgrade backfill."""
+    path = tmp_path / 'catalog.sqlite3'
+    store = photos.PhotoCatalog(path, free_bytes=lambda: 10 * 1024**3)
+    store.register('owner', 'default', DEVICE, SECRET)
+    epoch = store.begin('owner', 'default', DEVICE, SECRET, 50)['epoch']
+    batch = [
+        {
+            **item(i),
+            'text': f'ocr text {i} — café' * (i % 5 + 1),
+            'albums': ['Camera Roll', f'Trip {i % 3}'],
+            'preview': base64.b64encode(b'\xff\xd8\xff' + (b'x' * (100 + i * 17)) + b'\xff\xd9').decode(),
+        }
+        for i in range(50)
+    ]
+    store.manifest('owner', 'default', DEVICE, SECRET, epoch, batch)
+    for row in batch:
+        store.put('owner', 'default', DEVICE, SECRET, epoch, row)
+    store.finish('owner', 'default', DEVICE, SECRET, epoch)
+
+    def legacy_sum():
+        with store.connection(readonly=True) as db:
+            return tuple(db.execute(
+                "SELECT count(*), coalesce(sum(length(p.preview)+length(CAST(p.text AS BLOB))+length(CAST(p.albums AS BLOB))),0)"
+                + store._visible(),
+                ('default', DEVICE),
+            ).fetchone())
+
+    # 1. Parity after initial finish + verify EXPLAIN QUERY PLAN never scans photos/manifest.
+    expected = legacy_sum()
+    statements, _ = traced(monkeypatch)
+    st = store.status('default', DEVICE)
+    assert (st['count'], st['storage_bytes']) == expected
+    assert not any('FROM photos' in sql or 'JOIN manifest' in sql for sql in statements), statements
+    with sqlite3.connect(path) as conn:
+        plan = [r[3] for r in conn.execute(
+            "EXPLAIN QUERY PLAN SELECT photo_count, storage_bytes FROM device_stats WHERE device=? AND epoch=?",
+            (DEVICE, epoch),
+        )]
+    assert any('device_stats' in line and 'SEARCH' in line for line in plan), plan
+
+    # 2. Parity across delta delete + fingerprint change + replacement put + in-place metadata update.
+    changed = {
+        **batch[0],
+        'fingerprint': 'e' * 64,
+        'text': 'updated longer text payload',
+        'preview': base64.b64encode(b'\xff\xd8\xff' + (b'y' * 2048) + b'\xff\xd9').decode(),
+    }
+    store.delta('owner', 'default', DEVICE, SECRET, epoch,
+                [{'id': changed['id'], 'fingerprint': changed['fingerprint']}],
+                [batch[1]['id'], batch[2]['id']])
+    st = store.status('default', DEVICE)
+    assert (st['count'], st['storage_bytes']) == legacy_sum()
+    store.put('owner', 'default', DEVICE, SECRET, epoch, changed)
+    st = store.status('default', DEVICE)
+    assert (st['count'], st['storage_bytes']) == legacy_sum()
+
+    # 3. Simulate an existing v1 database (no device_stats / catalog_meta / v2 triggers) and verify backfill.
+    with sqlite3.connect(path) as conn:
+        conn.executescript("""
+            DROP TRIGGER IF EXISTS photo_stats_insert;
+            DROP TRIGGER IF EXISTS photo_stats_delete;
+            DROP TRIGGER IF EXISTS photo_stats_update;
+            DROP TRIGGER IF EXISTS manifest_stats_insert;
+            DROP TRIGGER IF EXISTS manifest_stats_delete;
+            DROP TRIGGER IF EXISTS manifest_stats_update;
+            DROP TABLE IF EXISTS device_stats;
+            DROP TABLE IF EXISTS catalog_meta;
+        """)
+    photos._INITIALIZED.pop(str(path.absolute()), None)
+    upgraded = photos.PhotoCatalog(path, free_bytes=lambda: 10 * 1024**3)
+    st_up = upgraded.status('default', DEVICE)
+    assert (st_up['count'], st_up['storage_bytes']) == legacy_sum()
+    assert st_up['count'] == 48
+
+    # 4. Disconnect zeroes/cleans device_stats cleanly.
+    upgraded.disconnect('owner', 'default', DEVICE, SECRET)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT count(*) FROM device_stats WHERE device=?", (DEVICE,)).fetchone()[0] == 0
