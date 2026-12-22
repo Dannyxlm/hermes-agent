@@ -401,6 +401,10 @@ class DeliverablesIndex:
             return bool(values[1] or values[2])
         return old!=values
 
+    def _grant_signature(self) -> str:
+        """Hash only grant-relevant workspace fields; ignore volatile UI quick_folders."""
+        return digest([{k: v for k, v in w.items() if k != 'quick_folders'} for w in self.workspaces])
+
     def _reset_meta(self,meta,grant_signature,generation,epoch):
         updated={'scan_version':self.scan_version,'grant_signature':grant_signature,
                  'generation':generation or digest([grant_signature,2]),'scan_epoch':epoch}
@@ -408,12 +412,18 @@ class DeliverablesIndex:
             updated['index_revision']=meta.get('index_revision')
         return updated
 
-    def _finish_scan(self,meta):
+    def _finish_scan(self,meta,source=None):
         meta['source_signature']=meta.pop('scan_signature')
+        meta.pop('delta_caught_up_signature',None)
+        meta.pop('delta_caught_up_total_sessions',None)
         if 'scan_start_max_msg_id' in meta:
             meta['last_message_id']=meta.pop('scan_start_max_msg_id')
         if 'scan_start_max_sess_rowid' in meta:
             meta['last_session_rowid']=meta.pop('scan_start_max_sess_rowid')
+        if self.files_index and source is not None and 'last_session_rowid' in meta:
+            meta['cursor_session_count']=int(
+                source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (int(meta['last_session_rowid']),)).fetchone()[0]
+            )
         if not meta.get('index_revision'):
             meta['index_revision']=digest([meta['generation'],'published'])
 
@@ -447,6 +457,9 @@ class DeliverablesIndex:
         try:
             source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
             meta['last_message_id'], meta['last_session_rowid'] = self._high_water_marks(source)
+            meta['cursor_session_count'] = int(
+                source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (int(meta['last_session_rowid']),)).fetchone()[0]
+            )
             self._save(cache, meta, previous)
         except sqlite3.Error:
             return
@@ -454,13 +467,77 @@ class DeliverablesIndex:
             if source is not None:
                 source.close()
 
+    def _try_incremental_refresh(self, cache, source, meta, signature, budget, deadline, hard_deadline, cancel) -> bool:
+        """Advance an already-converged ``files_index`` via delta cursors instead of starting a new
+        full scan epoch whenever ``state.db`` only received append-only messages/sessions (or was
+        already caught up by ``refresh_recent`` for this exact ``source_signature``)."""
+        if not self.files_index or 'scan_signature' in meta:
+            return False
+        if 'last_message_id' not in meta or 'last_session_rowid' not in meta or 'cursor_session_count' not in meta:
+            return False
+        last_msg_id = int(meta['last_message_id'])
+        last_sess_rowid = int(meta['last_session_rowid'])
+        cur_max_msg_id, cur_max_sess_rowid = self._high_water_marks(source)
+        cur_total_sessions = int(source.execute('SELECT COUNT(*) FROM sessions').fetchone()[0])
+        prefix_count = int(source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (last_sess_rowid,)).fetchone()[0])
+        if prefix_count != int(meta['cursor_session_count']):
+            return False  # a previously-indexed session was deleted; run full reconciliation
+        if (cur_max_msg_id == last_msg_id and cur_max_sess_rowid == last_sess_rowid
+                and meta.get('delta_caught_up_signature') == signature
+                and cur_total_sessions == int(meta.get('delta_caught_up_total_sessions', -1))):
+            meta['source_signature'] = signature
+            meta['total_sessions'] = cur_total_sessions
+            meta['indexed_sessions'] = cur_total_sessions
+            meta.pop('delta_caught_up_signature', None)
+            meta.pop('delta_caught_up_total_sessions', None)
+            inc = bool(meta.get('incomplete_segments'))
+            meta.update(partial=inc, refresh_status='partial' if inc else 'ready', updated_at=time.time())
+            return True
+        if cur_max_msg_id <= last_msg_id and cur_max_sess_rowid <= last_sess_rowid:
+            return False  # update-only mutation on existing rows; let full scan reconcile
+        session_columns, selection = self._session_select_columns(source)
+        msg_columns = {r[1] for r in source.execute('PRAGMA table_info(messages)')}
+        msg_targets, sess_targets, msg_more, sess_more = self._select_recent_dirty(source, meta, budget)
+        progress = {'scanned': 0, 'changed': False}
+        lineage_nodes = {}
+        seen_sids = set()
+        stopped_early = self._process_recent_targets(
+            cache, source, selection, session_columns, msg_columns, msg_targets,
+            meta, lineage_nodes, seen_sids,
+            budget=budget, deadline=deadline, hard_deadline=hard_deadline, cancel=cancel,
+            cursor_key='last_message_id', progress=progress,
+        )
+        if not stopped_early and not msg_more:
+            stopped_early = self._process_recent_targets(
+                cache, source, selection, session_columns, msg_columns, sess_targets,
+                meta, lineage_nodes, seen_sids,
+                budget=budget, deadline=deadline, hard_deadline=hard_deadline, cancel=cancel,
+                cursor_key='last_session_rowid', progress=progress,
+            )
+        if stopped_early and progress['scanned'] == 0 and not (cancel and cancel.is_set()):
+            return False  # oversized first target hands off to checkpointed full refresh
+        meta['cursor_session_count'] = int(
+            source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (int(meta['last_session_rowid']),)).fetchone()[0]
+        )
+        meta['total_sessions'] = cur_total_sessions
+        meta['indexed_sessions'] = min(cur_total_sessions, int(meta['cursor_session_count']))
+        meta.pop('delta_caught_up_signature', None)
+        meta.pop('delta_caught_up_total_sessions', None)
+        drained = not stopped_early and not msg_more and not sess_more
+        if drained:
+            meta['source_signature'] = signature
+            meta['indexed_sessions'] = cur_total_sessions
+        inc = bool(meta.get('incomplete_segments'))
+        meta.update(partial=(not drained) or inc, refresh_status='partial' if ((not drained) or inc) else 'ready', updated_at=time.time())
+        return True
+
     def refresh(self,max_sessions=20,cancel=None):
         if not self.lock.acquire(blocking=False): return
         source=None
         try:
             deadline=time.monotonic()+REFRESH_SECONDS
             signature=source_signature(self.home,ignore_empty_wal=self.files_index)
-            grant_signature=digest(self.workspaces)
+            grant_signature=self._grant_signature()
             with self.connection() as cache:
                 meta=self._meta(cache)
                 previous=meta.copy()
@@ -496,24 +573,20 @@ class DeliverablesIndex:
                     source.row_factory=sqlite3.Row
                     source.set_progress_handler(lambda: int(bool(cancel and cancel.is_set()) or time.monotonic()>(deadline if units>0 else hard_deadline)),1000)
                     source.execute('BEGIN')
-                    session_columns={r[1] for r in source.execute('PRAGMA table_info(sessions)')}
-                    selected_columns=['rowid AS scan_rowid']+[c for c in ('id','cwd','source','parent_session_id','end_reason','archived','hidden','git_metadata_generation','rewind_count') if c in session_columns]
-                    if 'title' in session_columns: selected_columns.append('substr(title,1,512) AS title')
-                    # Delegate children often inherit the parent's surface as `source`;
-                    # the delegation marker Hermes writes into model_config is structural.
-                    if 'model_config' in session_columns:
-                        selected_columns.append("instr(coalesce(model_config,''),'\"_delegate_from\"')>0 AS delegate_child")
+                    budget=max(0,min(max_sessions,100))
+                    if self._try_incremental_refresh(cache, source, meta, signature, budget, deadline, hard_deadline, cancel):
+                        self._save(cache, meta, previous)
+                        return
+                    session_columns, selection = self._session_select_columns(source)
                     if 'scan_signature' not in meta:
                         total=source.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
                         start_msg_id, start_sess_rowid = self._high_water_marks(source)
                         meta.update(scan_signature=signature,scan_before=None,indexed_sessions=0,incomplete_segments=False,
                                     total_sessions=total,scan_epoch=meta['scan_epoch']+1,scan_cleanup=0,incomplete_links=False,
                                     scan_start_max_msg_id=start_msg_id,scan_start_max_sess_rowid=start_sess_rowid)
-                    budget=max(0,min(max_sessions,100))
                     before=meta.get('scan_before')
                     where='' if before is None else ' WHERE rowid<?'
                     params=() if before is None else (before,)
-                    selection=','.join(selected_columns)
                     sessions=[dict(r) for r in source.execute('SELECT '+selection+' FROM sessions'+where+' ORDER BY rowid DESC LIMIT ?',(*params,budget+1))]
                     if meta.get('scan_session') and (not sessions or sessions[0]['id']!=meta['scan_session']['id']):
                         cache.execute('DELETE FROM staged')
@@ -576,7 +649,8 @@ class DeliverablesIndex:
                         meta['links_partial']=meta['incomplete_links']
                         units+=1
                         if more: break
-                        published=self._publish(cache,sid,meta['generation'],deadline,cancel)
+                        publish_deadline=hard_deadline if units==1 else deadline
+                        published=self._publish(cache,sid,meta['generation'],publish_deadline,cancel)
                         if published is None: break
                         published=self._publish_coverage(cache,session,meta) or published
                         meta.update(scan_before=session['scan_rowid'],indexed_sessions=meta['indexed_sessions']+1)
@@ -610,7 +684,7 @@ class DeliverablesIndex:
                             cleaned+=1
                         remaining=cleaned<len(stale)
                     if not remaining:
-                        self._finish_scan(meta)
+                        self._finish_scan(meta, source)
                     meta.update(partial=remaining or meta['incomplete_segments'],refresh_status='partial' if remaining or meta['incomplete_segments'] else 'ready',updated_at=time.time())
                 except sqlite3.Error as exc:
                     # A busy writer or expired read budget must not erase published files.
@@ -705,7 +779,7 @@ class DeliverablesIndex:
     def _process_recent_targets(
         self, cache, source, selection, session_columns, msg_columns, targets,
         meta, lineage_nodes, seen_sids, *, budget, deadline, cancel,
-        cursor_key, progress,
+        cursor_key, progress, hard_deadline=None,
     ):
         """Process one ordered batch of dirty sessions and update ``meta[cursor_key]`` per completed session."""
         stopped_early = False
@@ -726,7 +800,8 @@ class DeliverablesIndex:
                 cursor_value = max(cursor_value, marker)
                 meta[cursor_key] = cursor_value
                 continue
-            sess_deadline = max(deadline, time.monotonic() + 2.0) if progress['scanned'] == 0 else deadline
+            first_deadline = hard_deadline if hard_deadline is not None else max(deadline, time.monotonic() + 2.0)
+            sess_deadline = first_deadline if progress['scanned'] == 0 else deadline
             ok, changed = self._refresh_one_recent_session(
                 cache, source, session_columns, msg_columns, dict(row), meta, lineage_nodes, sess_deadline, cancel
             )
@@ -771,7 +846,7 @@ class DeliverablesIndex:
         from hermes_cli.sqlite_safe_read import connect_tracked
         source = None
         try:
-            grant_signature = digest(self.workspaces)
+            grant_signature = self._grant_signature()
             budget = max(1, min(int(max_sessions), 100))
             with self.connection() as cache:
                 meta = self._meta(cache)
@@ -785,6 +860,7 @@ class DeliverablesIndex:
                 msg_more = False
                 sess_more = False
                 try:
+                    pre_sig = source_signature(self.home, ignore_empty_wal=True)
                     source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
                     source.row_factory = sqlite3.Row
                     deadline = time.monotonic() + 2.5
@@ -804,18 +880,28 @@ class DeliverablesIndex:
                     stopped_early = self._process_recent_targets(
                         cache, source, selection, session_columns, msg_columns, msg_targets,
                         meta, lineage_nodes, seen_sids,
-                        budget=budget, deadline=deadline, cancel=cancel,
+                        budget=budget, deadline=deadline, hard_deadline=hard_deadline, cancel=cancel,
                         cursor_key='last_message_id', progress=progress,
                     )
                     if not stopped_early and not msg_more:
                         stopped_early = self._process_recent_targets(
                             cache, source, selection, session_columns, msg_columns, sess_targets,
                             meta, lineage_nodes, seen_sids,
-                            budget=budget, deadline=deadline, cancel=cancel,
+                            budget=budget, deadline=deadline, hard_deadline=hard_deadline, cancel=cancel,
                             cursor_key='last_session_rowid', progress=progress,
                         )
                     if progress['scanned'] > 0:
                         meta['updated_at'] = time.time()
+                        meta['cursor_session_count'] = int(
+                            source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (int(meta['last_session_rowid']),)).fetchone()[0]
+                        )
+                        if not stopped_early and not msg_more and not sess_more:
+                            post_sig = source_signature(self.home, ignore_empty_wal=True)
+                            if post_sig == pre_sig:
+                                meta['delta_caught_up_signature'] = post_sig
+                                meta['delta_caught_up_total_sessions'] = int(
+                                    source.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
+                                )
                 except sqlite3.Error:
                     meta.pop('scan_coverage', None)
                     # Keep meta coherent with any sessions already published in this transaction.
@@ -854,7 +940,7 @@ class DeliverablesIndex:
 
     def snapshot_inputs(self):
         """The parts of a snapshot that can change without an index commit."""
-        return source_signature(self.home, ignore_empty_wal=self.files_index), digest(self.workspaces), self.scan_version
+        return source_signature(self.home, ignore_empty_wal=self.files_index), self._grant_signature(), self.scan_version
 
     def snapshot(self, connection=None):
         meta={}; legacy=False; publication=None
