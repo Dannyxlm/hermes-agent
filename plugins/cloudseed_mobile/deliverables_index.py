@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from sqlite_support import read_only_db_uri
+from plugins.cloudseed_mobile import session_baseline
 from plugins.cloudseed_mobile.deliverables import delegate_child, earliest, project, decode, MAX_STRING, is_image
 from plugins.cloudseed_mobile.image_probe import probe_fd_dimensions
 from plugins.cloudseed_mobile.links_index import mention_target
@@ -39,6 +40,9 @@ FILES_SCAN_VERSION=11
 # Desktop keeps at most this many versions of one artifact; the versions route matches.
 MAX_ARTIFACT_VERSIONS=20
 MAX_LINEAGE_HOPS=64
+# Every session is read again at least this often, a few per refresh and never as a new scan epoch,
+# in case the source changed in a way its own counters do not show.
+REVERIFY_SECONDS=24*3600
 _LOCKS={}
 _LOCK_GUARD=threading.Lock()
 
@@ -148,6 +152,7 @@ class DeliverablesIndex:
                     ON index_occurrences(category,sort_null,sort_time,sid,id);
                 CREATE TABLE IF NOT EXISTS prepared_occurrences AS SELECT * FROM index_occurrences WHERE 0;
                 CREATE UNIQUE INDEX IF NOT EXISTS prepared_occurrences_key ON prepared_occurrences(sid,id,ordinal);
+            ''' + session_baseline.BASELINE_TABLE_SQL + '''
                 CREATE TABLE IF NOT EXISTS prepared_entries(
                     sid TEXT,id TEXT,generation TEXT,sort_time REAL,workspace_id TEXT,kind TEXT,
                     private INTEGER,recent INTEGER,search TEXT,data TEXT,inline_content TEXT,
@@ -223,6 +228,13 @@ class DeliverablesIndex:
                 JOIN session_nodes child ON child.parent_id=parent.sid
         ) SELECT sid FROM lineage''',(sid,))}
 
+    @staticmethod
+    def _descendants(cache, sid):
+        return [r[0] for r in cache.execute('''WITH RECURSIVE below(sid) AS (
+            SELECT sid FROM session_nodes WHERE parent_id=?
+            UNION SELECT child.sid FROM below JOIN session_nodes child ON child.parent_id=below.sid
+        ) SELECT sid FROM below WHERE sid!=?''', (sid, sid))]
+
     def _lineage_root(self,source,columns,session,nodes):
         """Oldest compression ancestor, read from the source so scan order cannot change
         it. A delegate child is its own root: its parent's compression is not its own."""
@@ -255,9 +267,10 @@ class DeliverablesIndex:
             cache.execute('DELETE FROM session_nodes WHERE sid=?',(sid,))
             cache.execute('DELETE FROM index_coverage WHERE sid=?',(sid,))
             cache.execute('DELETE FROM index_occurrences WHERE sid=?',(sid,))
+            session_baseline.forget(cache,[sid])
             changed = had_entries or had_partial
         if changed: meta['index_revision']=digest([meta.get('index_revision'),sid,time.time_ns()])
-        meta['scan_cleanup']+=1
+        meta['scan_cleanup']=meta.get('scan_cleanup',0)+1
 
     def _stage(self,cache,sid,rows):
         if rows:
@@ -405,6 +418,18 @@ class DeliverablesIndex:
         """Hash only grant-relevant workspace fields; ignore volatile UI quick_folders."""
         return digest([{k: v for k, v in w.items() if k != 'quick_folders'} for w in self.workspaces])
 
+    def _grants_current(self,meta) -> bool:
+        """Also true for the digest written before ``quick_folders`` left it: the same grants."""
+        return meta.get('grant_signature') in (self._grant_signature(),digest(self.workspaces))
+
+    def _adopt_legacy_grant(self,cache,meta):
+        """Rename the older digest in place. Treating it as a grant change would hide every published
+        row behind a new generation and rebuild the index on the first use after a deploy."""
+        signature=self._grant_signature()
+        if self._grants_current(meta) and meta['grant_signature']!=signature:
+            meta['grant_signature']=signature
+            cache.execute('INSERT OR REPLACE INTO meta VALUES(?,?)',('grant_signature',json.dumps(signature)))
+
     def _reset_meta(self,meta,grant_signature,generation,epoch):
         updated={'scan_version':self.scan_version,'grant_signature':grant_signature,
                  'generation':generation or digest([grant_signature,2]),'scan_epoch':epoch}
@@ -412,20 +437,24 @@ class DeliverablesIndex:
             updated['index_revision']=meta.get('index_revision')
         return updated
 
-    def _finish_scan(self,meta,source=None):
+    def _mark(self,source,sid):
+        return session_baseline.fingerprint(source,sid) if self.files_index else None
+
+    def _remember_mark(self,cache,sid,mark):
+        if self.files_index: session_baseline.remember(cache,sid,mark)
+
+    def _finish_scan(self,meta):
         meta['source_signature']=meta.pop('scan_signature')
-        meta.pop('delta_caught_up_signature',None)
-        meta.pop('delta_caught_up_total_sessions',None)
+        meta.pop('scan_delta',None)
+        meta.pop('delta_pending',None)
         if 'scan_start_max_msg_id' in meta:
             meta['last_message_id']=meta.pop('scan_start_max_msg_id')
         if 'scan_start_max_sess_rowid' in meta:
             meta['last_session_rowid']=meta.pop('scan_start_max_sess_rowid')
-        if self.files_index and source is not None and 'last_session_rowid' in meta:
-            meta['cursor_session_count']=int(
-                source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (int(meta['last_session_rowid']),)).fetchone()[0]
-            )
         if not meta.get('index_revision'):
             meta['index_revision']=digest([meta['generation'],'published'])
+        # A runtime that resets the index drops this key, so its baselines are never trusted.
+        meta['baseline_generation']=meta['generation']
 
     @staticmethod
     def _session_select_columns(source):
@@ -457,9 +486,6 @@ class DeliverablesIndex:
         try:
             source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
             meta['last_message_id'], meta['last_session_rowid'] = self._high_water_marks(source)
-            meta['cursor_session_count'] = int(
-                source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (int(meta['last_session_rowid']),)).fetchone()[0]
-            )
             self._save(cache, meta, previous)
         except sqlite3.Error:
             return
@@ -468,68 +494,99 @@ class DeliverablesIndex:
                 source.close()
 
     def _try_incremental_refresh(self, cache, source, meta, signature, budget, deadline, hard_deadline, cancel) -> bool:
-        """Advance an already-converged ``files_index`` via delta cursors instead of starting a new
-        full scan epoch whenever ``state.db`` only received append-only messages/sessions (or was
-        already caught up by ``refresh_recent`` for this exact ``source_signature``)."""
-        if not self.files_index or 'scan_signature' in meta:
+        """Bring a converged ``files_index`` up to date without a new scan epoch, by reading again
+        exactly the sessions that differ from what was indexed (``session_baseline``).
+
+        ``source_signature`` moves only once no difference is left, so a write that touched nothing
+        indexed settles at once and an edit next to an append is never taken for the append alone.
+        False: only an epoch can reconcile (no baseline yet, or a source that can hide an edit)."""
+        if (not self.files_index or 'scan_signature' in meta or meta.get('scan_handoff')
+                or meta.get('baseline_generation') != meta['generation']):
             return False
-        if 'last_message_id' not in meta or 'last_session_rowid' not in meta or 'cursor_session_count' not in meta:
+        current = session_baseline.read_source_state(source)
+        if not current.provable:
             return False
-        last_msg_id = int(meta['last_message_id'])
-        last_sess_rowid = int(meta['last_session_rowid'])
-        cur_max_msg_id, cur_max_sess_rowid = self._high_water_marks(source)
-        cur_total_sessions = int(source.execute('SELECT COUNT(*) FROM sessions').fetchone()[0])
-        prefix_count = int(source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (last_sess_rowid,)).fetchone()[0])
-        if prefix_count != int(meta['cursor_session_count']):
-            return False  # a previously-indexed session was deleted; run full reconciliation
-        if (cur_max_msg_id == last_msg_id and cur_max_sess_rowid == last_sess_rowid
-                and meta.get('delta_caught_up_signature') == signature
-                and cur_total_sessions == int(meta.get('delta_caught_up_total_sessions', -1))):
-            meta['source_signature'] = signature
-            meta['total_sessions'] = cur_total_sessions
-            meta['indexed_sessions'] = cur_total_sessions
-            meta.pop('delta_caught_up_signature', None)
-            meta.pop('delta_caught_up_total_sessions', None)
-            inc = bool(meta.get('incomplete_segments'))
-            meta.update(partial=inc, refresh_status='partial' if inc else 'ready', updated_at=time.time())
-            return True
-        if cur_max_msg_id <= last_msg_id and cur_max_sess_rowid <= last_sess_rowid:
-            return False  # update-only mutation on existing rows; let full scan reconcile
+        baseline = session_baseline.load(cache)
+        max_msg_id, max_sess_rowid = self._high_water_marks(source)
         session_columns, selection = self._session_select_columns(source)
         msg_columns = {r[1] for r in source.execute('PRAGMA table_info(messages)')}
-        msg_targets, sess_targets, msg_more, sess_more = self._select_recent_dirty(source, meta, budget)
+        gone = baseline.keys() - current.sessions.keys()
+        for sid in gone:
+            self._reconcile_session(cache, source, selection, sid, meta)
+        dirty = current.changed(baseline)
         progress = {'scanned': 0, 'changed': False}
-        lineage_nodes = {}
-        seen_sids = set()
-        stopped_early = self._process_recent_targets(
-            cache, source, selection, session_columns, msg_columns, msg_targets,
-            meta, lineage_nodes, seen_sids,
-            budget=budget, deadline=deadline, hard_deadline=hard_deadline, cancel=cancel,
-            cursor_key='last_message_id', progress=progress,
-        )
-        if not stopped_early and not msg_more:
-            stopped_early = self._process_recent_targets(
-                cache, source, selection, session_columns, msg_columns, sess_targets,
-                meta, lineage_nodes, seen_sids,
-                budget=budget, deadline=deadline, hard_deadline=hard_deadline, cancel=cancel,
-                cursor_key='last_session_rowid', progress=progress,
-            )
+
+        def scan(sids, first_deadline):
+            return self._process_recent_targets(
+                cache, source, selection, session_columns, msg_columns, [(sid, 0) for sid in sids], meta, {}, set(),
+                budget=budget, deadline=deadline, hard_deadline=first_deadline, cancel=cancel, cursor_key=None,
+                progress=progress)
+
+        try:
+            stopped_early = scan(dirty[:budget], hard_deadline)
+        except sqlite3.OperationalError:
+            in_time = time.monotonic() <= (deadline if progress['scanned'] else hard_deadline)
+            if in_time or (cancel and cancel.is_set()):
+                raise
+            stopped_early = True  # the read budget ran out inside a query
         if stopped_early and progress['scanned'] == 0 and not (cancel and cancel.is_set()):
-            return False  # oversized first target hands off to checkpointed full refresh
-        meta['cursor_session_count'] = int(
-            source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (int(meta['last_session_rowid']),)).fetchone()[0]
-        )
-        meta['total_sessions'] = cur_total_sessions
-        meta['indexed_sessions'] = min(cur_total_sessions, int(meta['cursor_session_count']))
-        meta.pop('delta_caught_up_signature', None)
-        meta.pop('delta_caught_up_total_sessions', None)
-        drained = not stopped_early and not msg_more and not sess_more
-        if drained:
+            meta['scan_handoff'] = True  # too big for one slice: the next refresh reads it from checkpoints
+        # Asked again, because a session that changed place in its lineage puts its descendants back.
+        pending = len(current.changed(session_baseline.load(cache)))
+        total = len(current.sessions)
+        meta['total_sessions'], meta['indexed_sessions'] = total, total - pending
+        meta['delta_pending'] = bool(pending)  # started work, so the warmer finishes it
+        if not pending:
             meta['source_signature'] = signature
-            meta['indexed_sessions'] = cur_total_sessions
-        inc = bool(meta.get('incomplete_segments'))
-        meta.update(partial=(not drained) or inc, refresh_status='partial' if ((not drained) or inc) else 'ready', updated_at=time.time())
+            meta['last_message_id'], meta['last_session_rowid'] = max_msg_id, max_sess_rowid
+            self._reverify_oldest(cache, scan, budget - progress['scanned'], deadline)
+        inc = bool(pending or meta.get('incomplete_segments'))
+        meta.update(partial=inc, refresh_status='partial' if inc else 'ready', updated_at=time.time())
         return True
+
+    @staticmethod
+    def _reverify_oldest(cache, scan, room, deadline):
+        for sid in session_baseline.oldest(cache, time.time() - REVERIFY_SECONDS, room):
+            if time.monotonic() > deadline:
+                return
+            try:
+                stopped = scan([sid], deadline)
+            except sqlite3.OperationalError:
+                stopped = True
+            if stopped:
+                # Not in the time that was left. Unverified, it is ordinary work for the next change.
+                session_baseline.forget(cache, [sid])
+                return
+
+    def _begin_epoch(self, cache, source, meta, signature):
+        total = source.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
+        start_msg_id, start_sess_rowid = self._high_water_marks(source)
+        meta.update(scan_signature=signature,scan_before=None,indexed_sessions=0,incomplete_segments=False,
+                    total_sessions=total,scan_epoch=meta['scan_epoch']+1,scan_cleanup=0,incomplete_links=False,
+                    scan_start_max_msg_id=start_msg_id,scan_start_max_sess_rowid=start_sess_rowid)
+        if not meta.pop('scan_handoff', None) or meta.get('baseline_generation') != meta['generation']:
+            return
+        # Handed over for one large session: the ones already verified count as scanned.
+        state = session_baseline.read_source_state(source)
+        if state.provable:
+            verified = state.sessions.keys() - set(state.changed(session_baseline.load(cache)))
+            cache.executemany('UPDATE session_nodes SET scan_epoch=? WHERE sid=?', [(meta['scan_epoch'], sid) for sid in verified])
+            meta.update(scan_delta=True, indexed_sessions=len(verified))
+
+    @staticmethod
+    def _epoch_page(cache, source, meta, selection, budget):
+        """The next sessions of the epoch, newest first, one more than *budget*."""
+        before, where, params = meta.get('scan_before'), '', ()
+        if meta.get('scan_delta'):
+            if meta.get('scan_session'):
+                before = meta['scan_session']['scan_rowid'] + 1  # finish it before anything that changed since
+            state = session_baseline.read_source_state(source)
+            rowids = [state.sessions[sid][0] for sid in state.changed(session_baseline.load(cache))]
+            params = [rowid for rowid in rowids if before is None or rowid < before][:budget + 1]
+            where = f" WHERE rowid IN ({','.join('?' for _ in params)})"
+        elif before is not None:
+            where, params = ' WHERE rowid<?', (before,)
+        return [dict(r) for r in source.execute('SELECT '+selection+' FROM sessions'+where+' ORDER BY rowid DESC LIMIT ?',(*params,budget+1))]
 
     def refresh(self,max_sessions=20,cancel=None):
         if not self.lock.acquire(blocking=False): return
@@ -540,6 +597,7 @@ class DeliverablesIndex:
             grant_signature=self._grant_signature()
             with self.connection() as cache:
                 meta=self._meta(cache)
+                self._adopt_legacy_grant(cache,meta)
                 previous=meta.copy()
                 # Old runtimes upsert metadata without removing unknown keys.
                 # Their lineage write is the signal to rebuild after rollback.
@@ -560,6 +618,7 @@ class DeliverablesIndex:
                     cache.execute('DELETE FROM publication')
                     cache.execute('DELETE FROM prepared_entries')
                     cache.execute('DELETE FROM prepared_occurrences')
+                    cache.execute('DELETE FROM session_baseline')
                     cache.execute("DELETE FROM meta WHERE key='lineage'")
                 if not (self.home/'state.db').is_file() or (self.home/'state.db').is_symlink():
                     meta.update(partial=True,refresh_status='source_missing',generation=None,updated_at=None)
@@ -578,16 +637,8 @@ class DeliverablesIndex:
                         self._save(cache, meta, previous)
                         return
                     session_columns, selection = self._session_select_columns(source)
-                    if 'scan_signature' not in meta:
-                        total=source.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
-                        start_msg_id, start_sess_rowid = self._high_water_marks(source)
-                        meta.update(scan_signature=signature,scan_before=None,indexed_sessions=0,incomplete_segments=False,
-                                    total_sessions=total,scan_epoch=meta['scan_epoch']+1,scan_cleanup=0,incomplete_links=False,
-                                    scan_start_max_msg_id=start_msg_id,scan_start_max_sess_rowid=start_sess_rowid)
-                    before=meta.get('scan_before')
-                    where='' if before is None else ' WHERE rowid<?'
-                    params=() if before is None else (before,)
-                    sessions=[dict(r) for r in source.execute('SELECT '+selection+' FROM sessions'+where+' ORDER BY rowid DESC LIMIT ?',(*params,budget+1))]
+                    if 'scan_signature' not in meta: self._begin_epoch(cache,source,meta,signature)
+                    sessions=self._epoch_page(cache,source,meta,selection,budget)
                     if meta.get('scan_session') and (not sessions or sessions[0]['id']!=meta['scan_session']['id']):
                         cache.execute('DELETE FROM staged')
                         cache.execute('DELETE FROM publication'); cache.execute('DELETE FROM prepared_entries')
@@ -615,6 +666,7 @@ class DeliverablesIndex:
                                 meta['scan_coverage']={}
                                 if self._publish_coverage(cache,session,meta):
                                     meta['index_revision']=digest([meta.get('index_revision'),sid,time.time_ns()])
+                                self._remember_mark(cache,sid,self._mark(source,sid))
                                 meta.update(scan_before=session['scan_rowid'],indexed_sessions=meta['indexed_sessions']+1)
                                 meta.pop('scan_session',None); meta.pop('scan_after',None)
                                 units+=1
@@ -623,7 +675,7 @@ class DeliverablesIndex:
                             cache.execute('DELETE FROM staged')
                             cache.execute('DELETE FROM publication'); cache.execute('DELETE FROM prepared_entries')
                             cache.execute('DELETE FROM prepared_occurrences')
-                            meta.update(scan_session=session,scan_after=-1,scan_coverage={})
+                            meta.update(scan_session=session,scan_after=-1,scan_coverage={},scan_fingerprint=self._mark(source,sid))
                         elif meta.get('scan_session')!=session:
                             meta['scan_session']=session
                         if self._remember_session(cache,session,meta['scan_epoch']):
@@ -653,6 +705,7 @@ class DeliverablesIndex:
                         published=self._publish(cache,sid,meta['generation'],publish_deadline,cancel)
                         if published is None: break
                         published=self._publish_coverage(cache,session,meta) or published
+                        self._remember_mark(cache,sid,meta.pop('scan_fingerprint',None))
                         meta.update(scan_before=session['scan_rowid'],indexed_sessions=meta['indexed_sessions']+1)
                         meta.pop('scan_session',None); meta.pop('scan_after',None)
                         if published: meta['index_revision']=digest([meta.get('index_revision'),sid,time.time_ns()])
@@ -684,7 +737,7 @@ class DeliverablesIndex:
                             cleaned+=1
                         remaining=cleaned<len(stale)
                     if not remaining:
-                        self._finish_scan(meta, source)
+                        self._finish_scan(meta)
                     meta.update(partial=remaining or meta['incomplete_segments'],refresh_status='partial' if remaining or meta['incomplete_segments'] else 'ready',updated_at=time.time())
                 except sqlite3.Error as exc:
                     # A busy writer or expired read budget must not erase published files.
@@ -704,16 +757,20 @@ class DeliverablesIndex:
         """Rescan one session atomically for delta catch-up without touching scan_signature."""
         sid = session['id']
         epoch = int(meta.get('scan_epoch') or 0)
+        mark = session_baseline.fingerprint(source, sid)
         if session.get('archived') or session.get('hidden'):
             has_segment = cache.execute('SELECT 1 FROM segments WHERE sid=? LIMIT 1', (sid,)).fetchone() is not None
             if not has_segment:
                 changed = self._remember_session(cache, session, epoch)
                 meta['scan_coverage'] = {}
                 changed = self._publish_coverage(cache, session, meta) or changed
+                session_baseline.remember(cache, sid, mark)
                 return True, changed
         self._clear_session_staging(cache, sid)
         meta['scan_coverage'] = {}
         node_changed = self._remember_session(cache, session, epoch)
+        if node_changed:
+            session_baseline.forget(cache, self._descendants(cache, sid))  # their lineage root may have moved
         root = self._lineage_root(source, session_columns, session, lineage_nodes)
         after = -1
         incomplete = False
@@ -755,6 +812,7 @@ class DeliverablesIndex:
                 return False, False
             published = self._publish(cache, sid, meta['generation'], deadline, cancel)
         cov_changed = self._publish_coverage(cache, session, meta)
+        session_baseline.remember(cache, sid, mark)
         meta.pop('scan_coverage', None)
         return True, bool(node_changed or published or cov_changed)
 
@@ -781,9 +839,13 @@ class DeliverablesIndex:
         meta, lineage_nodes, seen_sids, *, budget, deadline, cancel,
         cursor_key, progress, hard_deadline=None,
     ):
-        """Process one ordered batch of dirty sessions and update ``meta[cursor_key]`` per completed session."""
+        """Process one ordered batch of dirty sessions; ``meta[cursor_key]``, when given, follows each completed one."""
         stopped_early = False
-        cursor_value = int(meta[cursor_key])
+
+        def advance(marker):
+            if cursor_key:
+                meta[cursor_key] = max(int(meta[cursor_key]), marker)
+
         for sid, marker in targets:
             if cancel and cancel.is_set():
                 stopped_early = True
@@ -792,13 +854,11 @@ class DeliverablesIndex:
                 stopped_early = True
                 break
             if sid in seen_sids:
-                cursor_value = max(cursor_value, marker)
-                meta[cursor_key] = cursor_value
+                advance(marker)
                 continue
             row = source.execute('SELECT ' + selection + ' FROM sessions WHERE id=?', (sid,)).fetchone()
             if row is None:
-                cursor_value = max(cursor_value, marker)
-                meta[cursor_key] = cursor_value
+                advance(marker)
                 continue
             first_deadline = hard_deadline if hard_deadline is not None else max(deadline, time.monotonic() + 2.0)
             sess_deadline = first_deadline if progress['scanned'] == 0 else deadline
@@ -813,15 +873,14 @@ class DeliverablesIndex:
             if changed:
                 progress['changed'] = True
                 meta['index_revision'] = digest([meta.get('index_revision'), sid, time.time_ns()])
-            cursor_value = max(cursor_value, marker)
-            meta[cursor_key] = cursor_value
+            advance(marker)
         return stopped_early
 
-    def _recent_index_ready(self, cache, meta, grant_signature) -> bool:
+    def _recent_index_ready(self, cache, meta) -> bool:
         legacy = cache.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
         return not (
             legacy
-            or meta.get('grant_signature') != grant_signature
+            or not self._grants_current(meta)
             or meta.get('scan_version') != self.scan_version
             or 'scan_signature' in meta
             or not meta.get('generation')
@@ -832,7 +891,7 @@ class DeliverablesIndex:
 
         Scans only sessions with new ``messages.id`` or new ``sessions.rowid``
         without setting ``scan_signature`` / ``warm_pending`` or overwriting
-        ``source_signature`` (update-only changes stay pending for full reconciliation).
+        ``source_signature``: only ``refresh()`` compares the rest of the source and may do that.
         When cursors are absent on an existing index, returns ``needs_full_seed=True``
         so the warmer runs a bounded full ``refresh()`` to seed them accurately.
         """
@@ -846,12 +905,12 @@ class DeliverablesIndex:
         from hermes_cli.sqlite_safe_read import connect_tracked
         source = None
         try:
-            grant_signature = self._grant_signature()
             budget = max(1, min(int(max_sessions), 100))
             with self.connection() as cache:
                 meta = self._meta(cache)
+                self._adopt_legacy_grant(cache, meta)
                 previous = meta.copy()
-                if not self._recent_index_ready(cache, meta, grant_signature):
+                if not self._recent_index_ready(cache, meta):
                     return {'status': 'skipped', 'changed': False, 'scanned': 0, 'more': False, 'needs_full_seed': False}
                 if 'last_message_id' not in meta or 'last_session_rowid' not in meta:
                     return {'status': 'needs_seed', 'changed': False, 'scanned': 0, 'more': True, 'needs_full_seed': True}
@@ -860,7 +919,6 @@ class DeliverablesIndex:
                 msg_more = False
                 sess_more = False
                 try:
-                    pre_sig = source_signature(self.home, ignore_empty_wal=True)
                     source = connect_tracked(read_only_db_uri(state_path), tracking_path=state_path, uri=True, timeout=1.0)
                     source.row_factory = sqlite3.Row
                     deadline = time.monotonic() + 2.5
@@ -892,16 +950,6 @@ class DeliverablesIndex:
                         )
                     if progress['scanned'] > 0:
                         meta['updated_at'] = time.time()
-                        meta['cursor_session_count'] = int(
-                            source.execute('SELECT COUNT(*) FROM sessions WHERE rowid <= ?', (int(meta['last_session_rowid']),)).fetchone()[0]
-                        )
-                        if not stopped_early and not msg_more and not sess_more:
-                            post_sig = source_signature(self.home, ignore_empty_wal=True)
-                            if post_sig == pre_sig:
-                                meta['delta_caught_up_signature'] = post_sig
-                                meta['delta_caught_up_total_sessions'] = int(
-                                    source.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]
-                                )
                 except sqlite3.Error:
                     meta.pop('scan_coverage', None)
                     # Keep meta coherent with any sessions already published in this transaction.
@@ -918,9 +966,9 @@ class DeliverablesIndex:
                         'more': True,
                         'needs_full_seed': False,
                     }
-                self._save(cache, meta, previous)
                 # An oversized first target that cannot finish in one slice hands off to checkpointed refresh().
                 needs_handoff = bool(stopped_early and progress['scanned'] == 0 and not (cancel and cancel.is_set()))
+                self._save(cache, meta, previous)
                 return {
                     'status': 'needs_seed' if needs_handoff else ('updated' if progress['changed'] else 'idle'),
                     'changed': progress['changed'],
@@ -959,8 +1007,8 @@ class DeliverablesIndex:
             except sqlite3.DatabaseError as exc:
                 if not self._is_missing_schema_error(exc): raise
         source_available=(self.home/'state.db').is_file() and not (self.home/'state.db').is_symlink()
-        signature, grants, version = self.snapshot_inputs()
-        grants_current=meta.get('grant_signature')==grants
+        signature, _grants, version = self.snapshot_inputs()
+        grants_current=self._grants_current(meta)
         source_current=meta.get('source_signature')==signature
         scan_current=not legacy and meta.get('scan_version')==version
         if not grants_current or not source_available:
@@ -973,7 +1021,8 @@ class DeliverablesIndex:
         meta['refresh_pending']=source_available and (not grants_current or not source_current or not scan_current or 'scan_signature' in meta)
         # Work the background warmer finishes on its own: a grant or scan-version change, or a
         # started pass. Plain state.db churn is left to the next Files open (round 9 U29).
-        meta['warm_pending']=source_available and (not grants_current or not scan_current or 'scan_signature' in meta)
+        meta['warm_pending']=source_available and (not grants_current or not scan_current or 'scan_signature' in meta
+                                                 or bool(meta.get('scan_handoff') or meta.get('delta_pending')))
         meta['refresh_progress']=digest([meta.get('scan_signature'),meta.get('scan_before'),(meta.get('scan_session') or {}).get('id'),meta.get('scan_after'),meta.get('scan_cleanup'),publication])
         return meta
 
