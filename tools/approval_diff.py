@@ -122,15 +122,16 @@ class _Masks:
     """What each raw line may be shown as, learned from whole-text redaction of every side of a change.
 
     Shared across sides: a line that is part of a secret in the old file stays masked in the new one,
-    where the armor that gave it away may be gone."""
+    where the armor that gave it away may be gone. Lines are known by their text without trailing CRs, so
+    neither a CRLF file nor a change of line endings hides a line from its mask."""
 
     def __init__(self, redact: Redactor) -> None:
         self._redact = redact
         self._shown: dict[str, tuple[str, bool]] = {}
 
     def learn(self, text: str) -> None:
-        raw = text.split("\n")
-        masked_text = self._redact(text)
+        raw = [line.rstrip("\r") for line in text.split("\n")]
+        masked_text = self._redact("\n".join(raw))
         if not isinstance(masked_text, str):
             raise TypeError("redactor returned no text")
         masked = masked_text.split("\n")
@@ -147,10 +148,13 @@ class _Masks:
                     self._shown[raw[k]] = (masked[j1 + k - i1], False) if paired else (_MASKED_LINE, True)
 
     def line(self, marker: str, raw: str, hunk: int) -> _Line:
-        shown, spanning = self._shown.get(raw, (raw, False))
+        text = raw.rstrip("\r")
+        shown, spanning = self._shown.get(text, (text, False))
         shown = _redact_line(shown, self._redact)
         if not isinstance(shown, str):
             raise TypeError("redactor returned no text")
+        if not spanning:
+            shown += raw[len(text):]  # a line ending that differs is part of the change
         # Last, so hidden and direction-changing characters are visible and the line stays one line.
         shown = redact_approval_display(shown, force=True).replace("\n", " ")
         return _Line(marker, shown, hunk, spanning)

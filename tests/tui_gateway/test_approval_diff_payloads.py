@@ -326,11 +326,15 @@ def test_a_key_block_cut_by_a_cap_leaves_no_key_line_behind(lead, key_lines, mar
     assert "SYNTHETICKEYLINE" not in (finalize_diff(formatted)[0] or "")
 
 
-def test_editing_inside_a_key_block_shows_none_of_it():
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_editing_inside_a_key_block_shows_none_of_it(eol):
+    """The armor is outside the hunk, so nothing in the finished diff gives the key lines away again."""
     block = _fake_pem(30)
     edited = [*block[:15], "SYNTHETICKEYLINEnew".ljust(64, "B"), *block[16:]]
-    shown = render_changes([FileChange("AGENTS.md", "\n".join(block) + "\n", "\n".join(edited) + "\n")])
-    assert "SYNTHETICKEYLINE" not in shown.get("diff", "")
+    shown = render_changes([FileChange("AGENTS.md", eol.join(block) + eol, eol.join(edited) + eol)])
+    for _ in range(3):
+        assert shown["diff"].count("[redacted]") == 8 and "SYNTHETICKEYLINE" not in shown["diff"]
+        sanitize_approval_diff_fields(shown)
 
 
 def test_a_credential_crossing_the_requester_cap_is_masked_before_the_cut():
@@ -381,3 +385,20 @@ def test_the_redaction_opt_out_does_not_reach_any_approval_projection(tmp_path, 
     for surface, text in seen.items():
         assert "+rule: new" in text, surface
         assert FAKE_PASSWORD not in text, surface
+
+
+@pytest.mark.parametrize("before_eol, after_eol", [("\r\n", "\r\n"), ("\r\n", "\n"), ("\n", "\r\n")])
+def test_a_crlf_key_block_shows_no_key_line_in_any_pass(before_eol, after_eol):
+    block = [*_fake_pem(8), "rule one", "rule two"]
+    before = before_eol.join(["intro", *block]) + before_eol
+    # The armor is gone from the new side, so only what the old side taught can mask the key lines there.
+    after = after_eol.join(["intro", *block[1:9], "rule one", "rule 2"]) + after_eol
+    payload = render_changes([FileChange("AGENTS.md", before, after)])
+    formatted = {"diff": "".join(difflib.unified_diff(
+        before.splitlines(True), after.splitlines(True), "a/AGENTS.md", "b/AGENTS.md"))}
+    assert "rule 2" in payload["diff"]
+    for shown in (payload, formatted):
+        for _ in range(3):
+            assert shown is formatted or "SYNTHETICKEYLINE" not in shown["diff"]
+            sanitize_approval_diff_fields(shown)
+            assert "SYNTHETICKEYLINE" not in shown["diff"]

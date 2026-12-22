@@ -14,7 +14,7 @@ import pytest
 
 from approval import context as approval_context, gate as approval
 from terminal_backends.local import LocalEnvironment
-from tools import approval_diff, file_tools, write_consent
+from tools import approval_diff, file_operations_native, file_tools, write_consent
 from tools.file_operations import ShellFileOperations
 from tools.file_tools import patch_tool, read_file_tool, write_file_tool
 
@@ -207,6 +207,73 @@ def test_a_denied_sibling_ends_the_patch_before_anything_is_read(desk, project, 
     assert agents.read_text() == "old rule\n"
 
 
+def _opened(monkeypatch) -> list[str]:
+    """Every file this process opens for reading bytes, by the real path it leads to."""
+    opened: list[str] = []
+    real = os.open
+    monkeypatch.setattr(os, "open", lambda path, *a, **k: (opened.append(os.path.realpath(path)), real(path, *a, **k))[1])
+    return opened
+
+
+@pytest.mark.parametrize("through_link", [False, True])
+def test_a_read_denied_file_in_a_gated_call_is_never_opened(desk, project, monkeypatch, through_link):
+    agents, secret = project / "AGENTS.md", project / ".env"
+    secret.write_text("TOKEN=synthetic\n")
+    if through_link:
+        agents.symlink_to(secret)
+    else:
+        agents.write_text("old rule\n")
+    opened = _opened(monkeypatch)
+    result = _v4a(_update(agents, "TOKEN=synthetic" if through_link else "old rule", "x"),
+                  *([] if through_link else [_update(secret, "TOKEN=synthetic", "x")]))
+    assert "BLOCKED" in result["error"] and "synthetic" not in json.dumps(result)
+    assert (desk.cards, opened) == ([], [])
+    assert secret.read_text() == "TOKEN=synthetic\n"
+
+
+def test_a_link_turned_to_a_read_denied_file_during_binding_is_not_opened(desk, project, monkeypatch):
+    agents, secret, rules = project / "AGENTS.md", project / ".env", project / "rules.md"
+    secret.write_text("TOKEN=synthetic\n")
+    rules.write_text("rule\n")
+    agents.symlink_to(rules)
+    readlink = os.readlink
+
+    def turn(path, *args, **kwargs):  # after the real path passed policy, before the bytes are read
+        target = readlink(path, *args, **kwargs)
+        if str(path) == str(agents) and target == str(rules) and turning:
+            agents.unlink()
+            agents.symlink_to(secret)
+        return target
+    turning = []
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(project)), cwd=str(project))
+    monkeypatch.setattr(file_operations_native, "_kind", lambda mode, _k=file_operations_native._kind: (
+        turning.append(1), _k(mode))[1])
+    monkeypatch.setattr(os, "readlink", turn)
+    opened = _opened(monkeypatch)
+    snapshot = ops.entry_snapshot(str(agents))
+    assert turning and snapshot.error and snapshot.sha256 is None
+    assert str(secret) not in opened
+
+
+@pytest.mark.parametrize("denied", [".env", "home/.ssh/authorized_keys"])
+def test_a_remote_link_to_a_denied_file_is_refused_before_its_content_is_hashed(desk, project, remote, monkeypatch,
+                                                                                denied):
+    disk = Path(remote.disk)
+    secret = disk / denied
+    secret.parent.mkdir(parents=True, exist_ok=True)
+    secret.write_text("TOKEN=synthetic\n")
+    monkeypatch.setenv("HOME", str(project / "home"))
+    (disk / "AGENTS.md").symlink_to(secret)
+    before = os.stat(secret).st_atime_ns
+    os.utime(secret, ns=(before - 10**15, os.stat(secret).st_mtime_ns))  # any read now moves atime (relatime)
+    unread = os.stat(secret).st_atime_ns
+    result = _write(project / "AGENTS.md", "mine\n")
+    assert "BLOCKED" in result["error"] and "denied" in result["error"].lower()
+    assert desk.cards == []
+    assert os.stat(secret).st_atime_ns == unread, "the denied file was read on the backend"
+    assert secret.read_text() == "TOKEN=synthetic\n"
+
+
 def test_a_write_nobody_is_asked_about_builds_no_preview(desk, project, monkeypatch):
     def planned(*_a, **_k):
         raise AssertionError("a pre-approved write paid for a preview")
@@ -261,6 +328,103 @@ def test_a_target_that_changes_during_both_reviews_is_never_written(desk, projec
     assert "changed on disk while awaiting approval" in result["error"]
     assert len(desk.cards) == 2
     assert target.read_text() == "v3\n"
+
+
+@pytest.mark.parametrize("tool", ["write", "patch"])
+def test_a_drifted_change_that_left_every_gate_is_not_run_unasked(desk, project, tool):
+    notes, rules = project / "notes.md", project / "AGENTS.md"
+    rules.write_text("rule\n")
+    notes.symlink_to(rules)
+
+    def swap():
+        notes.unlink()
+        notes.write_text("rule\n")  # an ordinary file now: no gate asks about it
+        return "once"
+    desk.answers = [swap]
+    if tool == "write":
+        read_file_tool(str(notes))
+    result = _write(notes, "mine\n") if tool == "write" else _v4a(_update(notes, "rule", "mine"))
+    assert "changed on disk while awaiting approval" in result["error"]
+    assert len(desk.cards) == 1
+    assert (notes.read_text(), rules.read_text()) == ("rule\n", "rule\n")
+
+
+def test_a_link_swapped_while_the_new_content_is_staged_is_not_written_through(desk, project, monkeypatch):
+    link, approved, other = project / "AGENTS.md", project / "rules.md", project / "other.md"
+    for file in (approved, other):
+        file.write_text("rule\n")
+    link.symlink_to(approved)
+    stage = file_operations_native.atomic_write
+
+    def swap_then_stage(path, data, **kwargs):  # the guard has already passed this write
+        link.unlink()
+        link.symlink_to(other)
+        return stage(path, data, **kwargs)
+    monkeypatch.setattr(file_operations_native, "atomic_write", swap_then_stage)
+    result = json.loads(patch_tool(path=str(link), old_string="rule", new_string="mine"))
+    assert "changed on disk after it was approved" in result["error"]
+    assert (approved.read_text(), other.read_text()) == ("rule\n", "rule\n")
+    assert sorted(p.name for p in project.iterdir()) == ["AGENTS.md", "other.md", "rules.md"], "a temp was left"
+
+
+def test_an_edit_landing_while_the_new_content_is_staged_survives(desk, project, monkeypatch):
+    target = project / "AGENTS.md"
+    target.write_text("rule\n")
+    chmod = os.fchmod
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: (chmod(fd, mode), target.write_text("theirs\n"))[0])
+    result = json.loads(patch_tool(path=str(target), old_string="rule", new_string="mine"))
+    assert "changed on disk after it was approved" in result["error"]
+    assert target.read_text() == "theirs\n"
+
+
+@pytest.mark.parametrize("operation", ["delete", "move"])
+def test_an_approved_entry_operation_leaves_no_process_spawn_to_race(desk, project, monkeypatch, operation):
+    target = project / "AGENTS.md"
+    target.write_text("rule\n")
+    spawn, spawned = ShellFileOperations._exec, []
+
+    def swap_then_spawn(self, command, *args, **kwargs):
+        if "b64decode" in command or command.startswith("mv "):  # the Delete snippet travels encoded
+            spawned.append(command)
+            target.write_text("theirs\n")
+        return spawn(self, command, *args, **kwargs)
+    monkeypatch.setattr(ShellFileOperations, "_exec", swap_then_spawn)
+    moved = project / "MOVED.md"
+    result = _v4a(f"*** Delete File: {target}" if operation == "delete" else f"*** Move File: {target} -> {moved}")
+    assert not result.get("error"), result
+    assert (spawned, target.exists()) == ([], False)
+    assert operation == "delete" or moved.read_text() == "rule\n"
+
+
+@pytest.mark.parametrize("swap", ["target", "middle link", "same target"])
+def test_a_remote_link_swapped_between_consent_and_apply_is_a_different_target(desk, project, remote, swap):
+    disk = Path(remote.disk)
+    for name in ("one.md", "two.md"):
+        (disk / name).write_text("rule\n")  # equal bytes: only identity tells them apart
+    entry, middle = disk / "AGENTS.md", disk / "current"
+    middle.symlink_to("one.md")
+    entry.symlink_to("current" if swap == "middle link" else "one.md")
+
+    def change():
+        link, leads_to = {"target": (entry, "two.md"), "middle link": (middle, "two.md"),
+                          "same target": (entry, "one.md")}[swap]
+        link.unlink()
+        link.symlink_to(leads_to)
+        return "once"
+    desk.answers = [change, "deny"]
+    result = json.loads(patch_tool(path=str(project / "AGENTS.md"), old_string="rule", new_string="mine"))
+    assert result.get("error")
+    assert len(desk.cards) == 2, "the swapped link was taken for the approved one"
+    assert [(disk / name).read_text() for name in ("one.md", "two.md")] == ["rule\n"] * 2
+
+
+def test_a_remote_file_replaced_by_an_identical_one_is_a_different_target(desk, project, remote):
+    entry, twin = Path(remote.disk) / "AGENTS.md", Path(remote.disk) / "twin"
+    for file in (entry, twin):
+        file.write_text("rule\n")
+    desk.answers = [lambda: twin.replace(entry) and "once", "deny"]
+    assert _write(project / "AGENTS.md", "mine\n").get("error")
+    assert len(desk.cards) == 2
 
 
 @pytest.mark.parametrize("grant", ["session", "always"])
@@ -360,3 +524,24 @@ def test_proposed_text_past_the_budget_is_not_rendered(desk, project, monkeypatc
     grown = json.loads(patch_tool(path=str(target), old_string="a", new_string="b" * 2000, replace_all=True))
     assert not grown.get("error"), grown
     assert "diff" not in desk.cards[1]
+
+
+def test_a_fuzzy_replace_all_that_outgrows_the_budget_is_not_rendered(desk, project, monkeypatch):
+    """No line holds old_string literally, so only the matches a fuzzy strategy finds show the real size."""
+    monkeypatch.setattr(write_consent, "render_changes", lambda _c: pytest.fail("rendered an oversized replacement"))
+    target = project / "AGENTS.md"
+    before = "a  b\n" * 300
+    target.write_text(before)
+    assert before.count("a b") == 0
+    grown = json.loads(patch_tool(path=str(target), old_string="a b", new_string="z" * 2048, replace_all=True))
+    assert not grown.get("error"), grown
+    assert "diff" not in desk.cards[0]
+    assert target.stat().st_size > write_consent.MAX_PREVIEW_FILE_BYTES
+
+
+def test_an_oversized_expansion_ends_the_plan_itself(project):
+    target = project / "AGENTS.md"
+    target.write_text("a  b\n" * 100)  # 100 matches of 256 KiB
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(project)), cwd=str(project))
+    plan = ops.plan_replace(str(target), "a b", "z" * (256 * 1024), True, max_bytes=write_consent.MAX_PREVIEW_FILE_BYTES)
+    assert "too large to preview" in plan.error

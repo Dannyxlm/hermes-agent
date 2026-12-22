@@ -994,6 +994,8 @@ def _write_file_once(path: str, content: str, task_id: str, cross_profile: bool,
     err = _write_precheck_error([path], [path], task_id, cross_profile, consent)
     if err:
         return tool_error(err)
+    if consent.lapsed:
+        return None
     targets = _resolve_targets([path], task_id)
     _resolved = targets[path][0]
     try:
@@ -1179,6 +1181,8 @@ def _patch_once(edit: _PatchEdit, task_id: str, cross_profile: bool, session_id:
     precheck_err = _write_precheck_error(edit.paths, edit.content_paths, task_id, cross_profile, consent)
     if precheck_err:
         return tool_error(precheck_err)
+    if consent.lapsed:
+        return None
     targets = _resolve_targets(edit.paths, task_id)
     _path_to_resolved: dict[str, Optional[str]] = {_p: _t[0] for _p, _t in targets.items()}
     _path_to_entry: dict[str, Optional[str]] = {_p: targets[_p][1] for _p in edit.entry_paths}

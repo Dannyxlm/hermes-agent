@@ -118,9 +118,8 @@ class _Mutation:
 class _DryRun:
     """The file operations of a plan: reads go to the backend (bounded), mutations only to an overlay."""
 
-    def __init__(self, file_ops: Any, unreadable: frozenset[str]) -> None:
+    def __init__(self, file_ops: Any) -> None:
         self._real = file_ops
-        self._unreadable = unreadable  # read policy: may be written, never shown
         self._budget = MAX_PREVIEW_CALL_BYTES
         self._reads: dict[str, ReadResult] = {}
         self._overlay: dict[str, str | None] = {}  # key -> text on disk by now; None = removed
@@ -136,9 +135,6 @@ class _DryRun:
     def entry_write_denied(self, path: str, verb: str) -> str | None:
         return self._real.entry_write_denied(path, verb=verb)
 
-    def _hidden(self, path: str) -> bool:
-        return self._expand_path(path) in self._unreadable
-
     def read_file_raw(self, path: str) -> ReadResult:
         key = _overlay_key(path, self)
         if key in self._overlay:
@@ -150,8 +146,6 @@ class _DryRun:
         return self._reads[key]
 
     def _first_read(self, path: str) -> ReadResult:
-        if self._hidden(path):
-            return ReadResult(error=f"{path}: not shown (read policy)", _too_large=True)
         result = self._real.read_file_raw(path, max_bytes=min(MAX_PREVIEW_FILE_BYTES, self._budget))
         if classify_read(result) is Evidence.OK:
             self._budget -= len(result.content.encode("utf-8"))
@@ -237,9 +231,9 @@ class _Plan:
     preview: dict[str, Any] = field(default_factory=dict)
 
 
-def _snapshot(file_ops: Any, path: str) -> EntrySnapshot:
+def _snapshot(file_ops: Any, path: str, known: EntrySnapshot | None = None) -> EntrySnapshot:
     try:
-        snapshot = file_ops.entry_snapshot(path)
+        snapshot = file_ops.entry_snapshot(path, known.resolved if known else None)
     except Exception as exc:  # health: allow BLE001 -- any backend failure means the entry is unidentified
         return EntrySnapshot(error=f"{path}: {type(exc).__name__}")
     return snapshot if isinstance(snapshot, EntrySnapshot) else EntrySnapshot(error=f"{path}: no answer")
@@ -255,6 +249,15 @@ def _refuse_denied(operations: list[PatchOperation], file_ops: Any) -> None:
             denials = [get_write_denied_error(file_ops._expand_path(op.file_path))]
         if denied := next(filter(None, denials), None):
             raise ConsentRefused(denied)
+
+
+def _refuse_unreadable(paths: list[str]) -> None:
+    """Read denials for every path, before any is opened: what may not be read can be neither shown nor
+    fingerprinted. Where a path leads is checked by the backend's ``entry_snapshot``."""
+    if denied := next(filter(None, map(get_read_block_error, paths)), None):
+        raise ConsentRefused(
+            f"BLOCKED: this change needs approval, but it cannot be reviewed. {denied} Leave that file out "
+            "of the call. Nothing was modified.")
 
 
 def _bind(paths: list[str], file_ops: Any) -> dict[str, EntrySnapshot]:
@@ -283,9 +286,9 @@ def _build_plan(call: WriteCall, resolution: Resolution, file_ops: Any) -> _Plan
     _refuse_denied(operations, file_ops)
     named = [file_ops._expand_path(p) for op in operations for p in (op.file_path, op.new_path) if p]
     paths = list(dict.fromkeys([*named, *resolution.entries()]))
-    unreadable = frozenset(p for p in paths if get_read_block_error(p))
+    _refuse_unreadable(paths)
     entries = _bind(paths, file_ops)
-    mutations = _dry_run(call, file_ops, entries, unreadable)
+    mutations = _dry_run(call, file_ops, entries)
     evidence: dict[str, Any] = {
         "tool_name": call.tool_name, "change": _change_verb(call, operations, entries),
         "paths": list(dict.fromkeys(display_path(p) for p in named))[:MAX_PATHS]}
@@ -296,12 +299,11 @@ def _build_plan(call: WriteCall, resolution: Resolution, file_ops: Any) -> _Plan
     return _Plan(call, resolution, _backend_identity(file_ops, resolution.host_paths), entries, mutations, preview)
 
 
-def _dry_run(call: WriteCall, file_ops: Any, entries: dict[str, EntrySnapshot],
-             unreadable: frozenset[str]) -> list[_Mutation] | None:
+def _dry_run(call: WriteCall, file_ops: Any, entries: dict[str, EntrySnapshot]) -> list[_Mutation] | None:
     """The call's mutations in order, or None when they cannot all be computed within the preview's limits."""
     if call.proposed_bytes() > MAX_PREVIEW_FILE_BYTES:
         return None
-    dry = _DryRun(file_ops, unreadable)
+    dry = _DryRun(file_ops)
     result = call.run(dry)
     if dry.refused:
         raise ConsentRefused(dry.refused)
@@ -334,19 +336,34 @@ class _Guard:
             planned = self._expected.pop(0) if self._expected else None
             if planned is None or (planned.kind, planned.paths, planned.sha256) != (kind, paths, sha256):
                 return "would get a different change from the approved one"
-        if any(_snapshot(self._ops, p) != self._entries[p] for p in self._related(paths)):
+        return self._drifted(paths)
+
+    def _drifted(self, paths: tuple[str, ...]) -> str | None:
+        """Judged with every other name the call has for the same file: a link beside it counts too."""
+        if any(_snapshot(self._ops, p, self._entries[p]) != self._entries[p] for p in self._related(paths)):
             return "changed on disk after it was approved"
         return None
 
     def refusal(self, kind: str, paths: tuple[str, ...], sha256: str | None) -> str | None:
         if self._tripped is None and (why := self._mismatch(kind, paths, sha256)):
-            self._tripped = (f"BLOCKED: {' -> '.join(paths)} {why}. This step was not applied; "
-                             "re-read the file and request approval again.")
+            self._trip(paths, why)
         return self._tripped
+
+    def _trip(self, paths: tuple[str, ...], why: str) -> None:
+        self._tripped = (f"BLOCKED: {' -> '.join(paths)} {why}. This step was not applied; "
+                         "re-read the file and request approval again.")
+
+    def changed(self, path: str) -> str | None:
+        if self._tripped is None and (why := self._drifted((path,))):
+            self._trip((path,), why)
+        return self._tripped
+
+    def target(self, path: str) -> str | None:
+        return self._entries[path].resolved
 
     def applied(self, paths: tuple[str, ...]) -> None:
         for path in self._related(paths):
-            self._entries[path] = _snapshot(self._ops, path)
+            self._entries[path] = _snapshot(self._ops, path, self._entries[path])
 
 
 class WriteConsent:
@@ -380,6 +397,12 @@ class WriteConsent:
     def asked(self) -> bool:
         return self._plan is not None
 
+    @property
+    def lapsed(self) -> bool:
+        """This call was approved, drifted, and is about to run again with nobody asked: the target now
+        misses every gate, but it is still not the change the user reviewed."""
+        return self._plan is None and bool(self._asked_before)
+
     def drift(self, call: WriteCall, resolution: Resolution, file_ops: Any) -> bool:
         """Under the write locks: is this no longer the change that was approved?"""
         plan = self._plan
@@ -387,7 +410,7 @@ class WriteConsent:
             return False
         return (call != plan.call or resolution != plan.resolution
                 or _backend_identity(file_ops, resolution.host_paths) != plan.backend
-                or any(_snapshot(file_ops, path) != entry for path, entry in plan.entries.items()))
+                or any(_snapshot(file_ops, path, entry) != entry for path, entry in plan.entries.items()))
 
     def guard(self, file_ops: Any) -> Any:
         """*file_ops*, held to the approved plan; unchanged when nothing was asked."""

@@ -46,7 +46,10 @@ def _columns(source: sqlite3.Connection, table: str) -> set[str]:
 
 def read_source_state(source: sqlite3.Connection, sid: str | None = None) -> SourceState:
     """The state of every session, or of *sid* alone. No message content is read: the per-session
-    message aggregate is answered from the covering index ``idx_messages_session_active``."""
+    message aggregate is answered from the covering index ``idx_messages_session_active``.
+
+    Every message is listed by id, visibility and time: sums and counts can agree for two different sets
+    of messages, and no trigger reports a changed timestamp. Sorted here, so the query plan has no say."""
     session_columns, message_columns = _columns(source, "sessions"), _columns(source, "messages")
     fields = [f for f in _SESSION_FIELDS if f in session_columns]
     if "title" in session_columns:
@@ -54,12 +57,12 @@ def read_source_state(source: sqlite3.Connection, sid: str | None = None) -> Sou
     if "model_config" in session_columns:
         fields.append("instr(coalesce(model_config,''),'\"_delegate_from\"')>0")
     one, args = ("", ()) if sid is None else (" WHERE {}=?", (sid,))
-    messages: dict[str, tuple] = {}
+    messages: dict[str, tuple[int, str]] = {}
     if "session_id" in message_columns:
-        # Ids identify the rows; the active ones are summed apart, so hiding one and showing another counts.
         active = "coalesce(active,1)" if "active" in message_columns else "1"
-        messages = {row[0]: tuple(row)[1:] for row in source.execute(
-            f"SELECT session_id,COUNT(*),MAX(id),SUM(id),SUM({active}*id) FROM messages"
+        micros = "coalesce(CAST(timestamp*1000000 AS INTEGER),'')" if "timestamp" in message_columns else "''"
+        messages = {row[0]: (row[1], ",".join(sorted(row[2].split(",")))) for row in source.execute(
+            f"SELECT session_id,COUNT(*),group_concat(id||':'||{active}||':'||{micros}) FROM messages"
             f"{one.format('session_id')} GROUP BY session_id", args)}
     sessions = {}
     for row in source.execute(f"SELECT {','.join(['id', 'rowid', *fields])} FROM sessions{one.format('id')}", args):

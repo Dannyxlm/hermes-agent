@@ -1221,11 +1221,13 @@ def _revalidate_resume_auto_continue(sid: str, session: dict, result: dict) -> N
             result.pop("auto_continue", None)
 
 
-def _complete_resume_result(rid, sid: str, session: dict | None, params: dict, result: dict) -> dict | None:
-    """Add what the live runtime knows to a resume payload; returns the refusal when it was closed meanwhile,
-    since a success would name a runtime nobody can use."""
-    if session is None:
-        return _publish_refusal(rid, sid, session)
+def _complete_resume_result(rid, sid: str, session: dict | None, params: dict, result: dict,
+                            identity: tuple[str, str] | None = None) -> dict | None:
+    """Add what the live runtime knows to a resume payload built from *session* as *identity*; returns the
+    refusal when it was closed, replaced or rotated meanwhile, since a success would name a runtime nobody
+    can use or a chat it no longer shows."""
+    if (refusal := _publish_refusal(rid, sid, session, identity)) is not None or session is None:
+        return refusal
     if not is_truthy_value(params.get("omit_info", False)):
         from tui_gateway.session_stream_cut import stream_cut
         result["stream_snapshot"] = stream_cut(sid, session)
@@ -1234,7 +1236,7 @@ def _complete_resume_result(rid, sid: str, session: dict | None, params: dict, r
     if params.get("have_row_id") is not None:
         from hermes_cli.web_routers.session_delta import apply_rpc_resume_delta
         apply_rpc_resume_delta(result, params, session, default_home=_hermes_home)
-    return _publish_refusal(rid, sid, session)
+    return _publish_refusal(rid, sid, session, identity)
 
 
 def _rollback_resume_transport(sid: str | None, session: dict | None, transport, previously_attached: set[int]) -> None:

@@ -544,6 +544,10 @@ class DeliverablesIndex:
         meta.update(partial=inc, refresh_status='partial' if inc else 'ready', updated_at=time.time())
         return True
 
+    def _reverify_due(self, cache) -> bool:
+        """Whether a session is owed its ``REVERIFY_SECONDS`` read, which an unchanged source does not cancel."""
+        return self.files_index and bool(session_baseline.oldest(cache, time.time() - REVERIFY_SECONDS, 1))
+
     @staticmethod
     def _reverify_oldest(cache, scan, room, deadline):
         for sid in session_baseline.oldest(cache, time.time() - REVERIFY_SECONDS, room):
@@ -604,7 +608,7 @@ class DeliverablesIndex:
                 legacy=cache.execute("SELECT 1 FROM meta WHERE key='lineage'").fetchone() is not None
                 if (not legacy and meta.get('scan_version')==self.scan_version and meta.get('source_signature')==signature
                     and meta.get('grant_signature')==grant_signature and 'scan_signature' not in meta
-                    and meta.get('refresh_status') in {'ready','partial'}):
+                    and meta.get('refresh_status') in {'ready','partial'} and not self._reverify_due(cache)):
                     self._seed_cursors_if_current(cache, meta, previous)
                     return
                 if legacy or meta.get('grant_signature')!=grant_signature or meta.get('scan_version')!=self.scan_version:

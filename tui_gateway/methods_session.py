@@ -607,6 +607,7 @@ class _Resume:
     message_limit: int | None = None
     persistence = None  # the storage handle beside ``db``, released by the handler unless handed on
     resume_mode: str = "cold"
+    live: tuple[dict, tuple[str, str]] | None = None  # the record the payload is built from, the identity it promises
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
@@ -721,7 +722,7 @@ def _resume_live_unpersisted(ctx: _Resume, live_sid: str, live: dict) -> dict:
         if (refusal := _reattach_live(ctx.rid, live_sid, live, stdio_fallback=False)) is not None:
             return refusal
         live["last_active"] = time.time()
-        identity = _live_identity(live_sid, live)
+        ctx.live = live, (identity := _live_identity(live_sid, live))
     with live["history_lock"]:
         history = list(live.get("history") or [])
     messages = ctx.messages(history)  # count the wire, as every other resume path does
@@ -898,10 +899,9 @@ def _resume_guard(ctx: _Resume) -> dict | None:
     return None
 
 
-
 def _build_live_resume_response(ctx: _Resume, sid: str, session: dict, identity: tuple[str, str]) -> dict:
     """Build the live resume payload OUTSIDE ``_session_resume_lock``; refused if the runtime was closed meanwhile."""
-    ctx.resume_mode = "live"
+    ctx.resume_mode, ctx.live = "live", (session, identity)
     skip_read = ctx.omit_messages or (ctx.defer_history and bool(session.get("resume_message_count")))
     payload = _live_session_payload(
         sid, session, cols=ctx.cols, touch=True, omit_messages=skip_read, transport=None,
@@ -930,6 +930,7 @@ def _resume_response(
     status: str = "idle", hydrating: bool | None = None, started_at=None, auto_continue=None,
 ) -> dict:
     """Common resume payload; omit_messages counts ``count_source`` (client still learns the stored size)."""
+    ctx.live = (record, (ctx.target, str(record.get("profile_home") or "")))
     if messages is None:
         messages = ctx.messages(display)
     msg_limit = getattr(ctx, "message_limit", None)
@@ -1096,8 +1097,7 @@ def _(rid, params: dict) -> dict:
         return _err(rid, 4000, delta_err)
     started = time.perf_counter()
     transport = current_transport()
-    reservation = session = None
-    sid = None
+    reservation = session = sid = None
     resume_meta: dict = {}
     previously_attached = {id(record) for record in list(_sessions.values())
                            if _session_transport_contains(record, transport)}
@@ -1108,8 +1108,8 @@ def _(rid, params: dict) -> dict:
         result = response.get("result")
         if isinstance(result, dict):
             sid = result.get("session_id")
-            session = _sessions.get(sid)
-            if (refusal := _complete_resume_result(rid, sid, session, params, result)) is not None:
+            session, identity = resume_meta.get("live") or (_sessions.get(sid), None)
+            if (refusal := _complete_resume_result(rid, sid, session, params, result, identity)) is not None:
                 return refusal
             if reservation is not None:
                 response = _ok(rid, transfers.prepare(result, sid, params.get("profile"), transport,
@@ -1163,7 +1163,7 @@ def _resume_session(rid, params: dict, *, _meta: dict | None = None) -> dict:
             _resume_deferred(ctx) if ctx.defer_history else _resume_cold(ctx))
     finally:
         if _meta is not None:
-            _meta["mode"] = ctx.resume_mode
+            _meta.update(mode=ctx.resume_mode, live=ctx.live)
         # A dedicated profile store this resume still owns is released here; its handle beside it with it.
         if ctx.owns_db and ctx.db is not None:
             with contextlib.suppress(Exception):

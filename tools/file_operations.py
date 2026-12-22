@@ -18,15 +18,16 @@ import hashlib
 import json
 import logging
 import secrets
+import shutil
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Optional, Dict, Protocol
+from typing import Callable, Optional, Dict, Protocol
 from pathlib import Path
 
 from tools.binary_extensions import has_binary_extension
-from tools.fuzzy_match import boundary_note, fuzzy_find_and_replace
-from agent.file_safety import get_write_denied_error
+from tools.fuzzy_match import ReplacementTooLarge, boundary_note, fuzzy_find_and_replace
+from agent.file_safety import get_read_block_error, get_write_denied_error
 from tools.file_operations_common import (
     EntrySnapshot, ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom,
@@ -226,6 +227,12 @@ class MutationGuard(Protocol):
     def refusal(self, kind: str, paths: tuple[str, ...], sha256: Optional[str]) -> Optional[str]:
         """Why this mutation is not the approved one, or None to let it through."""
 
+    def changed(self, path: str) -> Optional[str]:
+        """Why the entry about to be replaced is no longer the approved one, or None."""
+
+    def target(self, path: str) -> Optional[str]:
+        """The real path the approved entry led to."""
+
     def applied(self, paths: tuple[str, ...]) -> None:
         """The mutation landed: these entries now carry this call's own state."""
 
@@ -288,6 +295,16 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
     def _mutated(self, *paths: str) -> None:
         if self.mutation_guard is not None:
             self.mutation_guard.applied(paths)
+
+    def _apply_checked(self, act: Callable[[], object], *paths: str) -> WriteResult:
+        """An approved Delete/Move of host entries, in-process right after its check: the shell spawn between
+        the two is time enough to swap an entry."""
+        try:
+            act()
+        except OSError as e:
+            return WriteResult(error=f"{' -> '.join(paths)}: {e.strerror or e}")
+        self._mutated(*paths)
+        return WriteResult()
 
     def _exec(self, command: str, cwd: str | None = None, timeout: int | None = None,
               stdin_data: str | None = None) -> ExecuteResult:
@@ -661,7 +678,10 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         The local POSIX backend does the same in-process (``tools.file_operations_native``).
         """
         if self._native_read_enabled():
-            error = _native_io.atomic_write(self._native_path(path), content.encode("utf-8", "surrogateescape"))
+            data, guard = content.encode("utf-8", "surrogateescape"), self.mutation_guard
+            error = _native_io.atomic_write(self._native_path(path), data) if guard is None else (
+                _native_io.atomic_write(self._native_path(path), data, target=guard.target(path),
+                                        refusal=lambda: guard.changed(path)))
             return ExecuteResult(stdout=error or "", exit_code=1 if error else 0)
         q_path = self._escape_shell_arg(path)
         q_parent = self._escape_shell_arg(os.path.dirname(path) or ".")
@@ -1313,35 +1333,66 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ReadResult(error=f"File not found: {path}", not_found=True,
                           similar_files=[fp for _, fp in scored[:5]])
 
-    def entry_snapshot(self, path: str) -> EntrySnapshot:
+    def entry_snapshot(self, path: str, vetted: Optional[str] = None) -> EntrySnapshot:
         """Identity of the entry ``path`` as THIS backend sees it; never the controller's disk for a
-        remote one. Every question is asked of the shell in one fenced round-trip there."""
+        remote one. No content is read, not even for its hash, before the real path it leads to has passed
+        the read and write policies. ``vetted``: the real path that passed them for an earlier snapshot."""
         path = self._expand_path(path)
         if self._native_read_enabled():
-            return _native_io.entry_snapshot(self._native_path(path))
+            return _native_io.entry_snapshot(
+                self._native_path(path), lambda real: None if real == vetted else self._entry_denied(real))
+        if vetted is None:
+            vetted = path
+            if denied := self._entry_denied(path):
+                return EntrySnapshot(error=denied)
+        snapshot = self._shell_entry_snapshot(path, vetted)
+        if not snapshot.error and snapshot.resolved not in (None, vetted):
+            if denied := self._entry_denied(snapshot.resolved):
+                return EntrySnapshot(error=denied)
+            if snapshot.target_kind == "file":
+                snapshot = self._shell_entry_snapshot(path, snapshot.resolved)
+        if snapshot.target_kind == "file" and not snapshot.sha256:
+            return EntrySnapshot(error=f"{path}: it changed while it was being identified")
+        return snapshot
+
+    @staticmethod
+    def _entry_denied(path: str) -> Optional[str]:
+        return get_read_block_error(path) or get_write_denied_error(path)
+
+    def _shell_entry_snapshot(self, path: str, vetted: str) -> EntrySnapshot:
+        """One fenced round-trip. The content is hashed only when the entry leads to ``vetted``, the real path
+        policy has passed, and then from there; otherwise the snapshot carries no hash."""
         arg = self._escape_shell_arg(f"./{path}" if path.startswith("-") else path)
+        real = self._escape_shell_arg(vetted)
+        resolve = f"{{ readlink -f {arg} || realpath {arg} || readlink -m {arg}; }} 2>/dev/null || :"
         kind = (f"if [ -f {arg} ]; then echo file; elif [ -d {arg} ]; then echo dir; "
                 f"elif [ -e {arg} ]; then echo other; else echo absent; fi")
         segments, status, reply = self._fenced_read(
             f"if [ -L {arg} ]; then echo symlink; else {kind}; fi", kind,
-            f"stat -c %f {arg} 2>/dev/null || stat -f %p {arg} 2>/dev/null || :",
+            # mode, device, inode, then a symlink's own ctime (GNU and busybox, else BSD)
+            f"if [ -L {arg} ]; then t=1; else t=; fi; stat -c \"%f %d %i${{t:+ %z}}\" {arg} 2>/dev/null || "
+            f"stat -f \"%p %d %i${{t:+ %Fc}}\" {arg} 2>/dev/null || :",
             f"readlink {arg} 2>/dev/null || :",
-            f"readlink -f {arg} 2>/dev/null || realpath {arg} 2>/dev/null || :",
-            f"if [ -f {arg} ]; then {{ sha256sum < {arg} || shasum -a 256 < {arg} || "
-            f"openssl dgst -sha256 -r < {arg}; }} 2>/dev/null; fi")
+            resolve,
+            f"if [ -f {arg} ] && [ \"$({resolve})\" = {real} ]; then echo vetted; {{ sha256sum < {real} || "
+            f"shasum -a 256 < {real} || openssl dgst -sha256 -r < {real}; }} 2>/dev/null; fi")
         if segments is None or status != 0:
             return EntrySnapshot(error=f"{path}: {reply.cwd_error or 'the terminal environment did not answer'}")
-        entry, target, mode, link, resolved, digest = (_strip_terminal_fence_leaks(s).strip() for s in segments)
+        entry, target, stat_line, link, resolved, answer = (_strip_terminal_fence_leaks(s).strip() for s in segments)
         if entry not in ("absent", "file", "symlink", "dir", "other") or target not in ("absent", "file", "dir", "other"):
             return EntrySnapshot(error=f"{path}: the terminal environment gave a garbled answer")
-        sha256 = digest.split()[0].lstrip("\\") if digest else ""
-        if target == "file" and not re.fullmatch(r"[0-9a-f]{64}", sha256):
-            data, _failed = self._read_exact_bytes(path, max_bytes=_RAW_READ_MAX_BYTES)  # no hash tool there
+        if (target == "file" or entry == "symlink") and not resolved:
+            return EntrySnapshot(error=f"{path}: the terminal environment cannot tell where it leads")
+        hashed, *digest = answer.split() or [""]
+        sha256 = digest[0].lstrip("\\") if digest else ""
+        if hashed == "vetted" and not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            data, _failed = self._read_exact_bytes(vetted, max_bytes=_RAW_READ_MAX_BYTES)  # no hash tool there
             if data is None:
                 return EntrySnapshot(error=f"{path}: its content could not be fingerprinted")
             sha256 = hashlib.sha256(data).hexdigest()
-        return EntrySnapshot(kind=entry, target_kind=target, mode=mode or None, link_target=link or None,
-                             resolved=resolved or None, sha256=sha256 or None)
+        mode, *entry_id = stat_line.split() or [""]
+        return EntrySnapshot(kind=entry, target_kind=target, mode=mode or None, entry_id=tuple(entry_id) or None,
+                             link_target=link or None, resolved=resolved or None, sha256=sha256 or None)
 
     def read_file_raw(self, path: str, max_bytes: Optional[int] = None) -> ReadResult:
         """Whole file as a plain string (no pagination/line numbers/clamping), refused past *max_bytes*
@@ -1420,6 +1471,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         path = self._expand_path(path)
         if refused := self._refused_mutation("delete", (path,)):
             return refused
+        if self.mutation_guard is not None and self._native_read_enabled():
+            return self._apply_checked(lambda: os.unlink(self._native_path(path)), path)
         # Path baked in via repr() for shell-independent quoting; no
         # ``unlink(missing_ok=True)`` (a 3.7 remote interpreter lacks it).
         snippet = (
@@ -1461,6 +1514,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         dst = self._expand_path(dst)
         if refused := self._refused_mutation("move", (src, dst)):
             return refused
+        if self.mutation_guard is not None and self._native_read_enabled():
+            return self._apply_checked(lambda: shutil.move(self._native_path(src), self._native_path(dst)), src, dst)
         result = self._exec(f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
@@ -1768,14 +1823,14 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # first-line match); the raw read becomes write_file's pre_content.
         raw_content = data.decode("utf-8", "surrogateescape")
         content, _ = _strip_bom(raw_content)
-        if max_bytes is not None and old_string:
-            hits = content.count(old_string) if replace_all else 1
-            if len(content) + hits * (len(new_string) - len(old_string)) > max_bytes:
-                return PatchResult(error=f"The replacement in {path} is too large to preview")
 
+        too_large = PatchResult(error=f"The replacement in {path} is too large to preview")
         correction_notes: list[str] = []
-        new_content, match_count, strategy, error = fuzzy_find_and_replace(
-            content, old_string, new_string, replace_all, correction_notes=correction_notes)
+        try:
+            new_content, match_count, strategy, error = fuzzy_find_and_replace(
+                content, old_string, new_string, replace_all, correction_notes=correction_notes, max_chars=max_bytes)
+        except ReplacementTooLarge:
+            return too_large
         if error or match_count == 0:
             return self._no_match_result(path, content, old_string, new_string, match_count, error)
         # Models send bare-LF old/new strings; normalize the substituted region to
@@ -1783,6 +1838,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         file_ending = _detect_line_ending(content)
         if file_ending:
             new_content = _normalize_line_endings(new_content, file_ending)
+        if max_bytes is not None and len(new_content.encode("utf-8", "surrogateescape")) > max_bytes:
+            return too_large
         notes = tuple(n for n in (*correction_notes, boundary_note([strategy])) if n)
         return ReplacePlan(path, raw_content, content, new_content, hashlib.sha256(data).hexdigest(), notes)
 

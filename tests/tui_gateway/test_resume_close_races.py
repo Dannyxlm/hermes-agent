@@ -275,3 +275,57 @@ def test_stdio_behind_a_live_peer_gets_the_session_back(live):
 
     assert session["transport"] is server._stdio_transport
     assert "terminal" not in server._pending_ws_reaps
+
+
+def _rotate(sid: str) -> None:
+    server._sessions[sid]["session_key"] = "key-after-compression"
+
+
+def _replace(sid: str) -> None:
+    server._sessions[sid] = dict(server._sessions[sid])
+
+
+@pytest.mark.parametrize("swap", [_rotate, _replace, None])
+@pytest.mark.parametrize("kind", ["draft", "live", "cold"])
+@pytest.mark.parametrize("moment", ["before completion", "during completion"])
+def test_resume_handler_refuses_a_runtime_swapped_after_the_payload_was_built(
+        monkeypatch, tmp_path, live, swap, kind, moment):
+    from hermes_state import SessionDB
+    profile = tmp_path / ".hermes" / "profiles" / "ops"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    monkeypatch.setattr(server, "_schedule_agent_build", lambda *_a, **_k: None)
+    if kind != "cold":
+        live("outer", profile_home=str(profile))
+    if kind != "draft":
+        with SessionDB(db_path=profile / "state.db") as db:
+            db.create_session("key-outer", "desktop")
+            db.append_message("key-outer", "user", "hello")
+    before = set(server._sessions)
+    build, swapped = server._resume_session, []
+
+    def interfere(sid: str) -> None:
+        if swap is not None and not swapped:
+            swapped.append(sid)
+            swap(sid)
+
+    def built(rid, params, _meta=None):
+        response = build(rid, params, _meta=_meta)
+        if moment == "before completion":
+            interfere(response["result"]["session_id"])
+        return response
+
+    monkeypatch.setattr(server, "_resume_session", built)
+    monkeypatch.setattr(server, "_revalidate_resume_auto_continue", lambda sid, *_: interfere(sid))
+    try:
+        response = server._methods["session.resume"](
+            "r", {"session_id": "key-outer", "profile": "ops", "omit_info": True})
+    finally:
+        for sid in set(server._sessions) - before:
+            server._cancel_ws_orphan_reap(sid)
+            server._sessions.pop(sid)
+
+    if swap is None:
+        assert "error" not in response, response
+    else:
+        assert response["error"] == {"code": 4007, "message": "session no longer live; retry resume"}

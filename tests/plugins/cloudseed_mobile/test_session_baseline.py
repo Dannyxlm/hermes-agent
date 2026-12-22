@@ -131,6 +131,46 @@ def test_a_change_to_one_session_is_not_hidden_by_an_append_to_another(files, ch
     assert (snap['refresh_pending'], snap['scan_epoch']) == (False, 1)
 
 
+def test_equal_sums_over_different_visible_messages_are_a_change(files):
+    """Rows n+0..n+3: hiding the outer pair or the inner pair leaves the same count, bounds and sums."""
+    outer = [files.deliver('a', 'outer-1.png', create=False)]
+    inner = [files.deliver('a', f'inner-{n}.png', create=False) for n in (1, 2)]
+    outer.append(files.deliver('a', 'outer-2.png', create=False))
+    assert sum(outer) == sum(inner)
+    hide = 'UPDATE messages SET active=? WHERE id IN (?,?)'
+    files.sql(hide, 0, *outer)
+    files.index.refresh(max_sessions=100)
+    assert files.listed() == {'a.png', 'b.png', 'c.png', 'inner-1.png', 'inner-2.png'}
+
+    files.sql(hide, 1, *outer)
+    files.sql(hide, 0, *inner)
+    files.index.refresh(max_sessions=100)
+    assert files.listed() == {'a.png', 'b.png', 'c.png', 'outer-1.png', 'outer-2.png'}
+
+
+def test_a_changed_timestamp_alone_is_a_change(files):
+    def observed():
+        with files.index.connection(read_only=True) as db:
+            return db.execute("SELECT sort_time FROM index_occurrences WHERE sid='a'").fetchall()
+    before = observed()
+    files.sql('UPDATE messages SET timestamp=timestamp-86400 WHERE id=?', files.first['a'])
+    files.index.refresh(max_sessions=100)
+    assert observed() != before
+
+
+def test_the_message_aggregate_never_leaves_the_covering_index(files):
+    statements = []
+    with sqlite3.connect(files.home / 'state.db') as db:
+        db.set_trace_callback(statements.append)
+        session_baseline.read_source_state(db)
+        session_baseline.read_source_state(db, 'a')
+        db.set_trace_callback(None)
+        plans = [db.execute(f'EXPLAIN QUERY PLAN {sql}').fetchall() for sql in statements if 'FROM messages' in sql]
+    db.close()
+    assert len(plans) == 2
+    assert all('USING COVERING INDEX' in row[3] for plan in plans for row in plan)
+
+
 def test_a_session_moved_beside_an_append_is_projected_again(files):
     files.sql("UPDATE sessions SET title='Renamed chat' WHERE id='a'")
     files.deliver('b', 'b2.png', create=False)
@@ -207,6 +247,23 @@ def test_every_session_is_read_again_in_time_without_a_new_epoch(files, monkeypa
         files.sql("INSERT OR REPLACE INTO state_meta(key,value) VALUES('synthetic.heartbeat',?)", str(beat))
         files.index.refresh(max_sessions=1)
     assert 'a.png' in files.listed()
+    assert files.index.snapshot()['scan_epoch'] == 1
+
+
+def test_a_source_that_never_changes_is_still_read_again_in_time(files, monkeypatch):
+    with files.index.connection() as db:  # drift, and nothing in state.db will ever move the signature
+        db.execute("DELETE FROM entries WHERE sid='a'")
+        db.execute("DELETE FROM segments WHERE sid='a'")
+    read = _spy_scans(files, monkeypatch)
+    files.index.refresh(max_sessions=100)
+    assert read == [], 'nothing was due yet'
+    with files.index.connection() as db:
+        db.execute("UPDATE session_baseline SET verified_at=verified_at-? WHERE sid='a'", (ix.REVERIFY_SECONDS + 1,))
+    assert files.index.snapshot()['refresh_pending'] is False
+    files.index.refresh(max_sessions=100)
+    assert (read, 'a.png' in files.listed()) == (['a'], True)
+    files.index.refresh(max_sessions=100)
+    assert read == ['a'], 'it was read again before the next one was due'
     assert files.index.snapshot()['scan_epoch'] == 1
 
 
