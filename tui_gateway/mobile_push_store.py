@@ -765,7 +765,9 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             payload["event_id"] = hashlib.sha256(event_id.encode()).hexdigest()
             # Optional display text must never make an otherwise valid alert too large.
             if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 4000:
-                payload["aps"]["alert"] = generic_alert(run["status"])
+                payload.pop("hermex.reply", None)
+                if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 4000:
+                    payload["aps"]["alert"] = generic_alert(run["status"])
         from .mobile_push_attention import deadline
         expires = min(sub["expires_at"], now + (3600 if urgent else 120))
         if run["status"] in ATTENTION and (request_deadline := deadline(preview)) is not None:
@@ -811,6 +813,7 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                 self._claim_completion_alert(db, job, now)
             # A preference change also governs alerts that were queued earlier.
             if job["kind"] == "alert" and not job["preview_enabled"]:
+                job["payload"].pop("hermex.reply", None)
                 if job["payload"].get("hermex.unified_inbox"):
                     job["payload"]["aps"]["alert"] = generic_unified_inbox_alert(
                         job["payload"]["aps"].get("category")

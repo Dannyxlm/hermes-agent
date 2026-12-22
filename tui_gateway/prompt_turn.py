@@ -1396,6 +1396,7 @@ def _run_prompt_submit(
         goal_followup = None
         between_turns_ready = False
         settled_persisted_turn = None
+        deferred_mobile_push: list = []
         try:
             st.marker_key = _record_turn_marker(
                 session, text, auto_continue=auto_continue and terminal_callback is None,
@@ -1418,7 +1419,20 @@ def _run_prompt_submit(
                 # Before message.complete: the desktop re-reads the sign-in offer on that event.
                 from tui_gateway.free_tier_task_done import note_task_done
                 note_task_done(session, st.result, st.agent, display_kind)
-            _emit("message.complete", sid, payload)
+            # Invalidate the owning profile's Bot Chat history cache after commit and before
+            # message.complete, regardless of whether any WS client is currently attached.
+            with contextlib.suppress(Exception):
+                from tui_gateway.mobile_history_cache import history_pages
+                history_pages.invalidate(session.get("profile_home") or _hermes_home)
+            # Defer ONLY the completion APNs enqueue until settle_after_run + lease release +
+            # running=False have finished in finally, keeping WS message.complete ordering intact.
+            if status == "complete":
+                session["_mobile_push_defer_complete"] = deferred_mobile_push
+            try:
+                _emit("message.complete", sid, payload)
+            finally:
+                if session.get("_mobile_push_defer_complete") is deferred_mobile_push:
+                    session.pop("_mobile_push_defer_complete", None)
             between_turns_ready = status == "complete"
             if status == "complete":
                 settled_persisted_turn = payload.get("persisted_turn")
@@ -1455,6 +1469,9 @@ def _run_prompt_submit(
                     _release_hosted_room_turn_slot(session)
                     if session.get(SESSION_KEY) is segments:
                         session.pop(SESSION_KEY)
+                # Enqueue any deferred completion APNs now that settle_after_run has completed,
+                # session_turn_leases is released, and running is False (exactly once).
+                _flush_deferred_mobile_push_complete(session, deferred_mobile_push)
                 # Closing bookend of "tui prompt accepted" — exactly one per accepted prompt.
                 # agent.session_id is re-read because compression may have rotated it (an
                 # accepted/finished pair whose id changed IS a rotation trace).
