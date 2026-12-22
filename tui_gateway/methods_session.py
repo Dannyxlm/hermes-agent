@@ -1602,7 +1602,9 @@ def _(rid, params: dict, session: dict) -> dict:
         def _compute():
             with _session_profile_runtime_scope(session):
                 return {**compute_session_context_breakdown(agent, history), "context_files": context_file_sources_for_agent(agent)}
-        return _ok(rid, cached_context_breakdown(session, agent, history, _compute))
+        # No secrets for a hit: it only looks at files and the prompt-cache clock.
+        with _session_profile_runtime_scope(session, hydrate_secrets=False):
+            return _ok(rid, cached_context_breakdown(session, agent, history, _compute))
     except Exception as exc:
         return _err(rid, 5000, f"Could not compute context breakdown: {exc}")
     finally:

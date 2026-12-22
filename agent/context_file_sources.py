@@ -99,18 +99,39 @@ def list_context_file_sources(
     return sources
 
 
+def _agent_context_cwd(agent: Any) -> Optional[str]:
+    from agent.runtime_cwd import resolve_context_cwd
+    launch_artifact = getattr(agent, "_context_cwd_is_launch_artifact", False)
+    cwd = resolve_context_cwd(include_session_override=not launch_artifact)
+    return str(cwd) if cwd is not None else None
+
+
+def context_file_watch_paths(agent: Any) -> list[Path]:
+    """Every location whose creation, edit or removal can change :func:`context_file_sources_for_agent`,
+    present or not: the candidate names of ``agent.prompt_builder`` along its directory chain, and SOUL.md."""
+    from agent.system_prompt import _agent_home
+    paths = [(_agent_home(agent) or _pb.get_hermes_home()) / "SOUL.md"]
+    cwd = None if getattr(agent, "skip_context_files", False) else _pb._context_cwd_path(_agent_context_cwd(agent))
+    if cwd is None:
+        return paths
+    for directory in _pb._agents_md_directory_chain(cwd):
+        paths += [directory / name for name in (
+            ".hermes.md", "HERMES.md", "AGENTS.override.md", "AGENTS.md", "agents.md")]
+    rules = cwd / ".cursor" / "rules"  # the directory itself changes when a rule file is added or removed
+    paths += [cwd / "CLAUDE.md", cwd / "claude.md", cwd / ".cursorrules", rules]
+    return paths + (sorted(rules.glob("*.mdc")) if _pb._is_dir_or_denied(rules) else [])
+
+
 def context_file_sources_for_agent(agent: Any) -> list[dict[str, Any]]:
     """The manifest for a live agent, resolved exactly like ``agent.system_prompt._context_files_part``
     (session cwd, install-tree policy per platform, the agent's own profile home)."""
     if getattr(agent, "skip_context_files", False):
         return []
-    from agent.runtime_cwd import resolve_context_cwd
     from agent.system_prompt import _agent_home
-    launch_artifact = getattr(agent, "_context_cwd_is_launch_artifact", False)
-    cwd = resolve_context_cwd(include_session_override=not launch_artifact)
+    cwd = _agent_context_cwd(agent)
     ctx_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
     return list_context_file_sources(
-        cwd=str(cwd) if cwd is not None else None, context_length=ctx_len if isinstance(ctx_len, int) else None,
+        cwd=cwd, context_length=ctx_len if isinstance(ctx_len, int) else None,
         allow_install_tree_fallback=getattr(agent, "platform", None) in ("cli", "tui"), home_override=_agent_home(agent),
     )
 
