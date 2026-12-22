@@ -2942,6 +2942,9 @@ def _save_compose_deliver(
 
     from cron.prerun_outcome import is_prerun_script_error
     d.prerun_report = not d.success and is_prerun_script_error(d.error) and bool(str(final_response or "").strip())
+    job.pop("_prerun_report", None)
+    if d.prerun_report:
+        job["_prerun_report"] = True  # a failed run's report: delivery keeps the full wrapper
     deliver_for_failure = not d.success and not d.prerun_report
     (
         deliver_content, d.blocked_config, _silent_alert, d.incident_acked, d.failure_incident_id,

@@ -17,7 +17,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
-from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
+from cron.jobs_tristate import WRAP_TITLE
+from gateway.inbound_reply_context import (
+    cron_reply_header, record_cron_delivery, recording_cron_delivery)
 from gateway.outbound.targets import unknown_platform_error
 from cron import inbox as _inbox
 
@@ -1229,6 +1231,8 @@ class _TargetDelivery:
     live_retryable: Optional[bool] = None
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
     run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
+    title_only_text: Optional[str] = None  # what the live lane shows instead of the normal text
+    reply_header: Optional[str] = None  # the header ``title_only_text`` leaves out, for reply framing
 
     @property
     def is_relay(self) -> bool:
@@ -1408,7 +1412,8 @@ def _live_send_text(
     dispatch_lock = threading.Lock()
     dispatch = {"started": False, "abandoned": False}
     import contextvars as _cv, functools as _ft  # chunk ids tagged at send end, in THIS profile
-    record_ids = _ft.partial(_cv.copy_context().run, record_cron_delivery, t.platform_name, t.chat_id, text_to_send)
+    record_ids = _ft.partial(_cv.copy_context().run, record_cron_delivery, t.platform_name, t.chat_id, text_to_send,
+                             header=t.reply_header)
 
     async def _send_once():
         with dispatch_lock:
@@ -1710,7 +1715,8 @@ def _deliver_standalone(
         logger.error("Job '%s': %s", job["id"], msg)
         delivery_errors.append(msg)
     logger.info("Job '%s': delivered to %s:%s", job["id"], t.platform_name, t.chat_id)
-    record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)  # replies to ANY chunk framed
+    # Replies to ANY chunk are framed.
+    record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.
     _maybe_mirror_cron_delivery(
         job, t.platform_name, t.chat_id, t.mirror_text, thread_id=t.thread_id,
@@ -1854,7 +1860,8 @@ def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) ->
 def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
     """Whether to wrap delivered output in the cron header/footer. A bool per-job
     ``wrap_response`` overrides the global ``cron.wrap_response`` (read from the active
-    profile); an unreadable or malformed config falls back to the default (wrap)."""
+    profile); an unreadable or malformed config falls back to the default (wrap). ``"title"``
+    inherits here: it only changes private chats, per target (``_set_title_only``)."""
     if isinstance(job.get("wrap_response"), bool):
         return job["wrap_response"]
     cron_cfg = user_cfg.get("cron") if isinstance(user_cfg, dict) else None
@@ -1862,6 +1869,40 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
         return True
     # Truthiness, as the inline check this replaces used; YAML yields real bools here.
     return bool(cron_cfg.get("wrap_response", True))
+
+
+def _is_private_chat(t: _TargetDelivery, target: dict) -> bool:
+    """Whether the target is provably the job owner's own private chat: its origin DM, or the home
+    chat the job names, with an id only a direct chat has. Anything unproven is not private. Only
+    platforms whose sends return the message ids a later reply names qualify."""
+    platform, chat_id = t.platform_name.lower(), str(t.chat_id)
+    if t.is_relay or platform not in ("telegram", "photon"):
+        return False
+    if t.origin_target and str(t.origin.get("chat_type") or "").lower() == "dm":
+        return True
+    if not t.origin_target and target.get("_resolved_from") not in ("home", "origin_fallback"):
+        return False
+    if platform == "telegram":
+        from gateway.delivery import looks_like_telegram_private_chat_id
+        # With a topic, a positive id can also be a channel's direct-messages chat.
+        return not t.thread_id and looks_like_telegram_private_chat_id(chat_id)
+    return chat_id.startswith(("any;-;", "+"))
+
+
+def _set_title_only(job: dict, t: _TargetDelivery, target: dict, content: str, *, for_failure: bool) -> None:
+    """Show the job's name over its unmodified report when ``wrap_response`` is ``"title"`` and the
+    target is a private chat. Failure notices, and a run whose pre-run script failed, keep the normal
+    text. The header left out goes on ``t.reply_header`` and is stored against the sent message ids,
+    so a reply is still framed as being about a past report (gateway/inbound_reply_context.py). The
+    standalone lane cannot promise those ids (a late send, attachments), so it sends the normal text."""
+    if (job.get("wrap_response") != WRAP_TITLE or for_failure or job.get("_prerun_report")
+            or not _is_private_chat(t, target)):
+        return
+    name = _cron_display_name(job)
+    t.reply_header = cron_reply_header(name, job.get("id", ""))
+    from gateway.platforms.base import BasePlatformAdapter
+    _, text = BasePlatformAdapter.extract_media(f"{name}\n\n{content}")
+    t.title_only_text = _redact_cron_payload(text, "delivery content").strip()
 
 
 def _deliver_result(
@@ -2016,9 +2057,10 @@ def _deliver_result(
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
+        _set_title_only(job, t, target, content, for_failure=for_failure)
         target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, cleaned_delivery_content, media_files, target_errors=target_errors,
+            t, t.title_only_text or cleaned_delivery_content, media_files, target_errors=target_errors,
             delivery_errors=delivery_errors, unverified_targets=unverified_targets)
         reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
 

@@ -122,6 +122,8 @@ def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: lis
     sender ran); a timeout, a lost answer or a partial send is NOT queued, so a replay cannot
     duplicate. The ledger carries text only; dropped attachments are reported."""
     try:
+        from hermes_constants import get_hermes_home, get_process_hermes_home
+        from gateway.inbound_reply_context import hold_cron_header
         from gateway.delivery_ledger import (
             compute_obligation_id, is_reconnect_only, ledger_enabled, mark_failed, record_obligation)
         retryable_live_rejection = is_reconnect_only(t.live_error) or (
@@ -129,7 +131,14 @@ def _queue_for_live_reconnect(t: _TargetDelivery, content: str, media_files: lis
         if not retryable_live_rejection or not ledger_enabled():
             return
         session_key = f"cron:{t.platform_name}:{t.chat_id}" + (f":{t.thread_id}" if t.thread_id else "")
-        obligation_id = compute_obligation_id(session_key, f"job:{t.job.get('id', '?')}", content)
+        message_ref = f"job:{t.job.get('id', '?')}"
+        # The ledger is the launch home's, a satellite profile's sent index is not: only a launch-home
+        # row can hand its header back at redelivery, so any other keeps the header in its text. The
+        # header is stored BEFORE the row exists: a crash in between must not leave a row without it.
+        if (t.title_only_text and get_hermes_home() == get_process_hermes_home() and hold_cron_header(
+                compute_obligation_id(session_key, message_ref, t.title_only_text), t.reply_header)):
+            content = t.title_only_text
+        obligation_id = compute_obligation_id(session_key, message_ref, content)
         record_obligation(
             obligation_id=obligation_id, session_key=session_key, platform=t.platform_name,
             chat_id=str(t.chat_id), thread_id=t.thread_id, content=content,

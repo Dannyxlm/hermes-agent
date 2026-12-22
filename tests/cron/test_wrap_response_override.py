@@ -43,13 +43,13 @@ def test_new_job_inherits_by_default():
     assert get_job(_create()).get("wrap_response") is None
 
 
-@pytest.mark.parametrize("value,expected", [(True, True), (False, False), (None, None)])
-def test_normaliser_accepts_only_bool_or_null(value, expected):
+@pytest.mark.parametrize("value,expected", [(True, True), (False, False), (None, None), ("title", "title")])
+def test_normaliser_accepts_only_known_values(value, expected):
     assert normalize_wrap_response(value) is expected
 
 
-@pytest.mark.parametrize("value", ["false", "true", "off", 0, 1])
-def test_normaliser_rejects_strings_and_ints(value):
+@pytest.mark.parametrize("value", ["false", "true", "off", "Title", 0, 1])
+def test_normaliser_rejects_other_strings_and_ints(value):
     with pytest.raises(ValueError):
         normalize_wrap_response(value)
 
@@ -70,6 +70,11 @@ def test_cli_edit_inherit_flag_parses_to_reset():
     assert args.wrap_response == "inherit"
     args = parser.parse_args(["cron", "edit", "abc123", "--no-wrap-response"])
     assert args.wrap_response is False
+    args = parser.parse_args(["cron", "edit", "abc123", "--title-only-response"])
+    assert args.wrap_response == "title"
+    job_id = _create()
+    assert json.loads(cronjob(action="update", job_id=job_id, wrap_response=args.wrap_response))["success"]
+    assert get_job(job_id)["wrap_response"] == "title"
 
 
 @pytest.mark.parametrize("job,cfg,expected", [

@@ -26,10 +26,10 @@ def isolated_profiles(tmp_path, monkeypatch):
 async def test_dashboard_update_sets_and_resets_wrap_response(isolated_profiles):
     job = _web_server_cron._call_cron_for_profile(
         "worker_alpha", "create_job", prompt="brief", schedule="every 1h", name="wrap")
-    for value in (False, True, None):
+    for value in (False, True, "title", None):
         updated = await _rt_cron.update_cron_job(
             job["id"], _web_models.CronJobUpdate(updates={"wrap_response": value}), profile="worker_alpha")
-        assert updated.get("wrap_response") is value
+        assert updated.get("wrap_response") == value
 
 
 @pytest.mark.parametrize("bad", ["false", "on", 0, 1])

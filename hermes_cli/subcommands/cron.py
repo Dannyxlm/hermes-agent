@@ -34,6 +34,10 @@ def _add_wrap_response(parser, *, allow_inherit: bool = False) -> None:
     parser.add_argument(
         "--no-wrap-response", dest="wrap_response", action="store_const", const=False,
         help="Deliver this job's output raw, without the cron header/footer.")
+    parser.add_argument(
+        "--title-only-response", dest="wrap_response", action="store_const", const="title",
+        help="In a private chat, show only the job's name above its output. Replies are still "
+             "recognised as replies to a past report. Failures and other chats keep the header/footer.")
     if allow_inherit:
         parser.add_argument(
             "--inherit-wrap-response", dest="wrap_response", action="store_const", const="inherit",
