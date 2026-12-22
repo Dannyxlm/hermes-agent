@@ -43,6 +43,22 @@ class ReadResult:
         return {k: v for k, v in self.__dict__.items() if not k.startswith("_") and v is not None and v != []}
 
 
+@dataclass(frozen=True)
+class EntrySnapshot:
+    """Identity of one directory entry on the execution backend, compared for equality to prove that
+    what a human approved is still what is there. ``error`` set: the entry could not be identified,
+    so nothing may be bound to it."""
+    kind: str = "absent"  # absent | file | symlink | dir | other (the entry itself, link not followed)
+    target_kind: str = "absent"  # the same question with the link followed
+    mode: Optional[str] = None
+    #: (st_dev, st_ino) plus a symlink's ctime, host filesystem only: a re-created link reuses its inode.
+    host_id: Optional[tuple[int, ...]] = None
+    link_target: Optional[str] = None
+    resolved: Optional[str] = None
+    sha256: Optional[str] = None  # exact bytes of the regular file the entry leads to
+    error: Optional[str] = None
+
+
 @dataclass
 class WriteResult:
     """Result from writing a file."""

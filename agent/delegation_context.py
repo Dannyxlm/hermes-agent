@@ -48,7 +48,7 @@ def delegated_child_context(
 
 
 def get_delegated_child_requester() -> dict[str, str] | None:
-    """Return bounded requester metadata for the active delegated child, if any."""
+    """Raw requester metadata of the active delegated child, if any; ``tools.approval_diff`` redacts and bounds it."""
     value = _DELEGATED_CHILD_REQUESTER.get()
     return dict(value) if isinstance(value, dict) else None
 

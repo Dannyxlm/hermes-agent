@@ -718,7 +718,7 @@ def _approval_request_payload(data: dict | None) -> dict:
     from gateway.run import _redact_approval_command  # description too: consent prompts carry MCP/vault text
     from tools.approval_diff import sanitize_approval_diff_fields
     payload.update({k: _redact_approval_command(payload[k]) for k in ("command", "description", "path", "host", "label", "risk") if k in payload})
-    sanitize_approval_diff_fields(payload, redactor=_redact_approval_command)
+    sanitize_approval_diff_fields(payload)
     return payload
 
 

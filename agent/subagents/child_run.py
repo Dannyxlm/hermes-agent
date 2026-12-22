@@ -649,7 +649,7 @@ class _SchemaOutcome:
     retries: int
 
 def _child_requester_metadata(child: Any, goal: str = "") -> dict[str, str]:
-    """Bounded requester identity for approvals emitted while this child executes."""
+    """Requester identity for approvals emitted while this child executes; in-process only, never sent as is."""
     from pathlib import Path
 
     info: dict[str, str] = {"kind": "subagent"}
@@ -663,10 +663,8 @@ def _child_requester_metadata(child: Any, goal: str = "") -> dict[str, str]:
         role = getattr(child, "_delegate_role", None)
         if isinstance(role, str) and role.strip():
             info["name"] = role.strip().replace("_", " ").replace("-", " ").title()
-    if isinstance(goal, str):
-        first_line = next((line.strip() for line in goal.splitlines() if line.strip()), "")
-        if first_line:
-            info["task"] = first_line[:160]
+    if isinstance(goal, str) and goal.strip():
+        info["task"] = goal  # whole: tools.approval_diff redacts it before cutting, or a cut could hide a credential
     return info
 
 

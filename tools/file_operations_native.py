@@ -16,6 +16,8 @@ import secrets
 import stat
 from typing import Optional
 
+from tools.file_operations_common import EntrySnapshot
+
 _UTF8_BOM = b"\xef\xbb\xbf"
 
 
@@ -90,6 +92,53 @@ def atomic_write(path: str, data: bytes) -> Optional[str]:
     return None
 
 
+# A hash streams in 1 MiB chunks, so memory stays flat; past this size an entry is not worth binding.
+_MAX_BIND_BYTES = 1 << 30
+
+
+def _kind(mode: int) -> str:
+    return {stat.S_IFREG: "file", stat.S_IFLNK: "symlink", stat.S_IFDIR: "dir"}.get(stat.S_IFMT(mode), "other")
+
+
+def entry_snapshot(path: str) -> EntrySnapshot:
+    """Identity of the directory entry ``path`` (a symlink is itself) and of the bytes it leads to."""
+    resolved = os.path.realpath(path)
+    try:
+        entry = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return EntrySnapshot(resolved=resolved)
+    except OSError as e:
+        return EntrySnapshot(error=f"{path}: {e.strerror or e}")
+    kind = _kind(entry.st_mode)
+    try:
+        link_target = os.readlink(path) if kind == "symlink" else None
+        try:
+            target_kind = _kind(os.stat(path).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            target_kind = "absent"
+        digest = _bounded_sha256(path) if target_kind == "file" else None
+    except OSError as e:
+        return EntrySnapshot(error=f"{path}: {e.strerror or e}")
+    link_ctime = (entry.st_ctime_ns,) if kind == "symlink" else ()
+    return EntrySnapshot(
+        kind=kind, target_kind=target_kind, mode=f"{entry.st_mode:o}",
+        host_id=(entry.st_dev, entry.st_ino, *link_ctime), link_target=link_target, resolved=resolved, sha256=digest)
+
+
+def _bounded_sha256(path: str) -> str:
+    fd = _open_regular(path)
+    if fd is None:
+        raise FileNotFoundError(2, "disappeared while it was being read", path)
+    digest, seen = hashlib.sha256(), 0
+    with open(fd, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            seen += len(chunk)
+            if seen > _MAX_BIND_BYTES:
+                raise OSError(27, "too large to fingerprint", path)
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def sha256_of(path: str) -> Optional[str]:
     """Hex sha256 of the regular file at ``path``; None when it cannot be read natively."""
     try:
@@ -105,4 +154,4 @@ def sha256_of(path: str) -> Optional[str]:
     return digest.hexdigest()
 
 
-__all__ = ["atomic_write", "probe", "sha256_of"]
+__all__ = ["atomic_write", "entry_snapshot", "probe", "sha256_of"]

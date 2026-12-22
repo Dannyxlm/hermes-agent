@@ -1,0 +1,362 @@
+"""What a human is shown before a gated write, and that the approved change is the only one that runs.
+
+The write tools plan a gated call without side effects, show that plan, and hold the real call to it.
+These tests answer the real gateway queue, so each one covers the prompt and the write after it."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from approval import context as approval_context, gate as approval
+from terminal_backends.local import LocalEnvironment
+from tools import approval_diff, file_tools, write_consent
+from tools.file_operations import ShellFileOperations
+from tools.file_tools import patch_tool, read_file_tool, write_file_tool
+
+SESSION = "write-consent-session"
+
+
+class Desk:
+    """The person answering. ``answers`` maps the nth prompt (0-based) to a choice or a callable that acts
+    first and returns one; prompts past the list are approved once."""
+
+    def __init__(self) -> None:
+        self.cards: list[dict] = []
+        self.answers: list = []
+
+    def notify(self, data: dict) -> None:
+        turn = len(self.cards)
+        self.cards.append(dict(data))
+        answer = self.answers[turn] if turn < len(self.answers) else "once"
+        approval.resolve_gateway_approval(SESSION, answer() if callable(answer) else answer)
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+    (tmp_path / "hermes-home").mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    token = approval_context.set_current_session_key(SESSION)
+    monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+    desk = Desk()
+    approval.register_gateway_notify(SESSION, desk.notify)
+    yield desk
+    approval.unregister_gateway_notify(SESSION)
+    approval.clear_session(SESSION)
+    approval_context.reset_current_session_key(token)
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    return root
+
+
+class RemoteEnv:
+    """A sandbox whose paths are spelled like the controller's but live under ``disk``."""
+    env_type = "ssh"
+    uses_host_filesystem = False
+
+    def __init__(self, namespace: Path, disk: Path) -> None:
+        self.namespace, self.disk = str(namespace), str(disk)
+        self.cwd = self.namespace
+        self.down = False
+        self.commands: list[str] = []
+
+    def execute(self, command: str, cwd: str = "", stdin_data: str | None = None, **_kwargs) -> dict:
+        self.commands.append(command)
+        if self.down:
+            return {"output": "ssh: connection lost", "returncode": 255}
+        done = subprocess.run(
+            ["bash", "-c", command.replace(self.namespace, self.disk)], cwd=self.disk, capture_output=True,
+            input=(stdin_data or "").encode("utf-8", "surrogateescape"), timeout=30, check=False)
+        return {"output": done.stdout.decode("utf-8", "surrogateescape").replace(self.disk, self.namespace),
+                "returncode": done.returncode}
+
+
+@pytest.fixture
+def remote(project, tmp_path, monkeypatch):
+    disk = tmp_path / "remote-disk"
+    disk.mkdir()
+    env = RemoteEnv(project, disk)
+    ops = ShellFileOperations(env, cwd=str(project))
+    monkeypatch.setattr(file_tools, "_get_file_ops", lambda _task="default": ops)
+    return env
+
+
+def _write(path: Path, content: str) -> dict:
+    return json.loads(write_file_tool(str(path), content))
+
+
+def _rewrite(path: Path, before: str, after: str) -> dict:
+    """A whole-file rewrite by a task that has read the file."""
+    path.write_text(before)
+    read_file_tool(str(path))
+    return _write(path, after)
+
+
+def _v4a(*sections: str) -> dict:
+    return json.loads(patch_tool(mode="patch", patch="\n".join(["*** Begin Patch", *sections, "*** End Patch"])))
+
+
+def _update(path: Path, old: str, new: str) -> str:
+    return f"*** Update File: {path}\n@@\n-{old}\n+{new}"
+
+
+# ── The backend that will write is the only one that is read ─────────────
+
+def test_a_failing_remote_reader_never_falls_back_to_the_same_named_local_file(desk, project, remote):
+    (project / "AGENTS.md").write_text("LOCAL-SENTINEL\n")
+    remote.down = True
+    result = _write(project / "AGENTS.md", "new rules\n")
+    assert "BLOCKED" in result["error"]
+    assert desk.cards == [], "a target nobody could identify was put to the user"
+    assert "LOCAL-SENTINEL" not in json.dumps(result)
+
+
+def test_a_remote_change_is_previewed_from_the_remote_file(desk, project, remote):
+    (project / "AGENTS.md").write_text("LOCAL-SENTINEL\n")
+    remote_file = Path(remote.disk) / "AGENTS.md"
+    remote_file.write_text("remote rule\n")
+    result = json.loads(patch_tool(path=str(project / "AGENTS.md"), old_string="remote rule", new_string="new rule"))
+    assert not result.get("error"), result
+    assert "-remote rule\n+new rule\n" in desk.cards[0]["diff"]
+    assert "LOCAL-SENTINEL" not in json.dumps(desk.cards)
+    assert remote_file.read_text() == "new rule\n"
+    assert (project / "AGENTS.md").read_text() == "LOCAL-SENTINEL\n"
+
+
+def test_a_remote_file_changed_during_review_is_not_overwritten(desk, project, remote):
+    remote_file = Path(remote.disk) / "AGENTS.md"
+    remote_file.write_text("one\n")
+    desk.answers = [lambda: remote_file.write_text("two\n") and "once", "deny"]
+    result = _write(project / "AGENTS.md", "mine\n")
+    assert "BLOCKED" in result["error"]
+    assert [("-one\n" in c["diff"], "-two\n" in c["diff"]) for c in desk.cards] == [(True, False), (False, True)]
+    assert remote_file.read_text() == "two\n"
+
+
+# ── What cannot be shown is left out, and still bound ────────────────────
+
+@pytest.mark.parametrize("content", [b"\x00\x01SECRET-BYTES\x00", b"text \xff\xfe SECRET-BYTES\n"])
+def test_binary_content_is_never_put_on_the_card(desk, project, content):
+    target = project / "AGENTS.md"
+    target.write_bytes(content)
+    _write(target, "plain text now\n")
+    assert "diff" not in desk.cards[0]
+    assert desk.cards[0]["paths"] == [str(target)]
+    assert "SECRET-BYTES" not in json.dumps(desk.cards)
+
+
+def test_an_oversized_file_is_not_shown_but_an_edit_to_it_during_review_is_caught(desk, project):
+    target = project / "AGENTS.md"
+    body = "x" * (write_consent.MAX_PREVIEW_FILE_BYTES + 1)
+    target.write_text(body)
+    desk.answers = [lambda: target.write_text(body[:-1] + "y") and "once", "deny"]
+    result = _v4a(f"*** Delete File: {target}")
+    assert result.get("error")
+    assert len(desk.cards) == 2, "the drifted deletion must be asked about again"
+    assert not any("xxxx" in c.get("diff", "") for c in desk.cards)
+    assert target.read_text().endswith("y"), "the changed file must survive"
+
+
+def test_a_file_growing_after_it_was_measured_is_read_no_further_than_the_cap(project, monkeypatch):
+    target = project / "AGENTS.md"
+    target.write_text("y" * 10_000)
+    ops = ShellFileOperations(LocalEnvironment(cwd=str(project)), cwd=str(project))
+    monkeypatch.setattr(ops, "_probe_regular_file", lambda _path: (10, "ok"))  # the size it had a moment ago
+    read = ops.read_file_raw(str(target), max_bytes=1_000)
+    assert write_consent.classify_read(read) is write_consent.Evidence.OVERSIZED
+    assert not read.content
+
+
+def test_read_failures_are_not_reported_as_absence(project, remote):
+    ops = file_tools._get_file_ops()
+    missing = write_consent.classify_read(ops.read_file_raw(str(project / "nope.md")))
+    remote.down = True
+    failed = write_consent.classify_read(ops.read_file_raw(str(project / "nope.md")))
+    assert (missing, failed) == (write_consent.Evidence.ABSENT, write_consent.Evidence.UNREADABLE)
+
+
+# ── Policy first ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_denied_sibling_ends_the_patch_before_anything_is_read(desk, project, monkeypatch, order):
+    agents = project / "AGENTS.md"
+    agents.write_text("old rule\n")
+    denied = Path(os.environ["HOME"]) / ".ssh" / "id_rsa"
+    denied.parent.mkdir()
+    denied.write_text("SYNTHETIC-KEY\n")
+    reads: list[str] = []
+    for name in ("read_file_raw", "entry_snapshot", "plan_replace"):
+        original = getattr(ShellFileOperations, name)
+        monkeypatch.setattr(ShellFileOperations, name, lambda self, path, *a, _o=original, **k: (
+            reads.append(path), _o(self, path, *a, **k))[1])
+    sections = [_update(agents, "old rule", "new rule"), _update(denied, "SYNTHETIC-KEY", "x")]
+    result = _v4a(*sections[::order])
+    assert "denied" in result["error"].lower()
+    assert (desk.cards, reads) == ([], [])
+    assert agents.read_text() == "old rule\n"
+
+
+def test_a_write_nobody_is_asked_about_builds_no_preview(desk, project, monkeypatch):
+    def planned(*_a, **_k):
+        raise AssertionError("a pre-approved write paid for a preview")
+    monkeypatch.setattr(write_consent, "_build_plan", planned)
+    rc = Path(os.environ["HOME"]) / ".bashrc"
+    monkeypatch.setattr(approval, "is_approved", lambda _session, key: key == "shell_rc_write")
+    assert not _write(rc, "alias a=b\n").get("error")
+    monkeypatch.setattr(approval, "is_approved", lambda *_a: False)
+    monkeypatch.setattr(approval, "_yolo_active", lambda: True)
+    assert not _write(rc, "alias a=c\n").get("error")
+    assert not _write(project / "notes.md", "ordinary\n").get("error")
+    assert desk.cards == []
+
+
+# ── The approved change is the one that runs ─────────────────────────────
+
+def test_a_change_to_a_target_beyond_the_display_cap_is_caught(desk, project, monkeypatch):
+    monkeypatch.setattr(write_consent, "MAX_PATHS", 2)
+    files = [project / f"n{i:02}" / "AGENTS.md" for i in range(write_consent.MAX_PATHS + 2)]
+    for file in files:
+        file.parent.mkdir()
+        file.write_text("old\n")
+    desk.answers = [lambda: files[-1].write_text("old\nadded by someone else\n") and "once", "deny"]
+    result = _v4a(*(_update(file, "old", "new") for file in files))
+    assert "BLOCKED" in result["error"]
+    assert len(desk.cards) == 2 and len(desk.cards[0]["paths"]) == write_consent.MAX_PATHS
+    assert [f.read_text() for f in files[:-1]] == ["old\n"] * (len(files) - 1)
+
+
+def test_a_symlink_swapped_for_another_to_the_same_file_is_a_different_target(desk, project):
+    real = project / "rules.md"
+    real.write_text("rule\n")
+    link = project / "AGENTS.md"
+    link.symlink_to(real)
+
+    def swap():
+        link.unlink()
+        link.symlink_to("./rules.md")
+        return "once"
+    desk.answers = [swap, "deny"]
+    result = _v4a(f"*** Delete File: {link}")
+    assert result.get("error")
+    assert len(desk.cards) == 2
+    assert link.is_symlink() and real.read_text() == "rule\n"
+
+
+def test_a_target_that_changes_during_both_reviews_is_never_written(desk, project):
+    target = project / "AGENTS.md"
+    target.write_text("v1\n")
+    desk.answers = [lambda: target.write_text("v2\n") and "once", lambda: target.write_text("v3\n") and "once"]
+    result = _write(target, "mine\n")
+    assert "changed on disk while awaiting approval" in result["error"]
+    assert len(desk.cards) == 2
+    assert target.read_text() == "v3\n"
+
+
+@pytest.mark.parametrize("grant", ["session", "always"])
+def test_a_standing_grant_does_not_cover_a_version_the_user_never_saw(desk, monkeypatch, grant):
+    rc = Path(os.environ["HOME"]) / ".bashrc"
+    rc.write_text("alias a=1\n")
+    desk.answers = [lambda: rc.write_text("alias a=2\n") and grant, "deny"]
+    result = json.loads(patch_tool(path=str(rc), old_string="alias", new_string="export"))
+    assert result.get("error")
+    assert len(desk.cards) == 2, "the grant answered for a file that had changed since"
+    assert rc.read_text() == "alias a=2\n"
+
+
+def test_a_change_landing_between_two_files_of_one_patch_stops_the_rest(desk, project, monkeypatch):
+    first, second = project / "a" / "AGENTS.md", project / "b" / "AGENTS.md"
+    for file in (first, second):
+        file.parent.mkdir()
+        file.write_text("old\n")
+    original = ShellFileOperations._atomic_write
+
+    def write_then_race(self, path, content, *args, **kwargs):
+        done = original(self, path, content, *args, **kwargs)
+        if path == str(first):
+            second.write_text("old\nraced\n")
+        return done
+    monkeypatch.setattr(ShellFileOperations, "_atomic_write", write_then_race)
+    result = _v4a(_update(first, "old", "new"), _update(second, "old", "new"))
+    assert result.get("error")
+    assert second.read_text() == "old\nraced\n"
+
+
+def test_an_unidentifiable_target_is_refused_rather_than_asked_about(desk, project):
+    (project / "AGENTS.md").mkdir()
+    assert "BLOCKED" in _write(project / "AGENTS.md", "x\n")["error"]
+    assert desk.cards == []
+
+
+# ── The card shows the operation that is applied ─────────────────────────
+
+def _applied_equals_shown(card: dict, before: str, after: str) -> None:
+    shown = approval_diff.render_changes([approval_diff.FileChange(card["paths"][0], before, after)])
+    assert {k: card[k] for k in shown} == shown
+
+
+def test_patch_forms_show_the_text_that_lands(desk, project):
+    target = project / "AGENTS.md"
+    before = "# Rules\r\n\r\n    keep   it short\r\nlast\r\n"
+    target.write_bytes(before.encode())
+    # Fuzzy whitespace match, bare-LF replacement in a CRLF file.
+    result = json.loads(patch_tool(path=str(target), old_string="keep it short", new_string="keep it\nvery short"))
+    assert not result.get("error"), result
+    _applied_equals_shown(desk.cards[0], before, target.read_bytes().decode())
+
+    before = target.read_bytes().decode()
+    assert not _v4a(_update(target, "last", "final")).get("error")
+    _applied_equals_shown(desk.cards[1], before, target.read_bytes().decode())
+
+    before = target.read_bytes().decode()
+    assert not _v4a(f"*** Delete File: {target}").get("error")
+    _applied_equals_shown(desk.cards[2], before, None)
+    assert (desk.cards[2]["change"], desk.cards[2]["additions"]) == ("delete", 0)
+    assert desk.cards[2]["deletions"] == before.count("\n")
+
+
+def test_planning_a_change_leaves_no_trace_when_it_is_denied(desk, project):
+    target = project / "AGENTS.md"
+    target.write_text("old\n")
+    before = os.stat(target)
+    desk.answers = ["deny"]
+    assert _v4a(_update(target, "old", "new"), f"*** Add File: {project}/new/AGENTS.md\n+x").get("error")
+    after = os.stat(target)
+    assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+    assert sorted(p.name for p in project.iterdir()) == ["AGENTS.md"]
+
+
+def test_missing_final_newlines_keep_their_own_lines(desk, project):
+    target = project / "AGENTS.md"
+    assert not _rewrite(target, "before", "after").get("error")
+    marker = "\\ No newline at end of file"
+    assert desk.cards[0]["diff"].splitlines()[-4:] == ["-before", marker, "+after", marker]
+    assert (desk.cards[0]["additions"], desk.cards[0]["deletions"]) == (1, 1)
+
+
+def test_content_that_looks_like_diff_headers_is_counted_as_content(desk, project):
+    target = project / "AGENTS.md"
+    result = _rewrite(target, "-- old sql comment\n--- a/x\nkeep\n", "++ plus\n+++ b/x\n++i;\nkeep\n")
+    assert not result.get("error"), result
+    assert (desk.cards[0]["additions"], desk.cards[0]["deletions"]) == (3, 2)
+
+
+def test_proposed_text_past_the_budget_is_not_rendered(desk, project, monkeypatch):
+    monkeypatch.setattr(write_consent, "render_changes", lambda _c: pytest.fail("rendered an oversized proposal"))
+    target = project / "AGENTS.md"
+    assert not _write(target, "z" * (write_consent.MAX_PREVIEW_FILE_BYTES + 1)).get("error")
+    assert "diff" not in desk.cards[0]
+    target.write_text("a" * 1000)
+    grown = json.loads(patch_tool(path=str(target), old_string="a", new_string="b" * 2000, replace_all=True))
+    assert not grown.get("error"), grown
+    assert "diff" not in desk.cards[1]

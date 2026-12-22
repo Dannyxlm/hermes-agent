@@ -2,23 +2,31 @@
 
 from __future__ import annotations
 
+import difflib
 import json
+from types import SimpleNamespace
+
+import pytest
 
 from agent.delegation_context import delegated_child_context
 from approval import context as approval_context, gate as approval
-from tests.tui_gateway.test_human_input_push import (  # noqa: PLC0414 - pytest fixtures
+from tests.tui_gateway.test_human_input_push import (
     ask,
-    enrolled as enrolled,
-    mobile_home as mobile_home,
-    peer as peer,
+    enrolled as enrolled,  # noqa: PLC0414 - pytest fixture
+    mobile_home as mobile_home,  # noqa: PLC0414 - pytest fixture
+    peer as peer,  # noqa: PLC0414 - pytest fixture
     pending_jobs,
-    push_service as push_service,
+    push_service as push_service,  # noqa: PLC0414 - pytest fixture
 )
 from tools.approval_diff import (
     MAX_DIFF_BYTES,
     MAX_DIFF_LINES,
+    MAX_REQUESTER_FIELD_CHARS,
+    FileChange,
     finalize_diff,
+    render_changes,
     sanitize_approval_diff_fields,
+    sanitize_requester,
 )
 from tools.file_tools import patch_tool, write_file_tool
 from tui_gateway import server, server_requests as sr
@@ -275,3 +283,101 @@ def test_legacy_approval_payload_without_diff_fields_remains_valid():
     safe = safe_params("approval", {"session_id": "runtime", **legacy})
     assert safe["command"] == "rm -rf /tmp/demo"
     assert "diff" not in safe
+
+
+# ── Redaction runs on whole text, before markers and before clipping ─────
+
+FAKE_PASSWORD = "synthetic-Passw0rd-placeholder"
+
+
+def _fake_pem(lines: int) -> list[str]:
+    body = [f"SYNTHETICKEYLINE{i:04d}".ljust(64, "A") for i in range(lines)]
+    return ["-----BEGIN RSA PRIVATE KEY-----", *body, "-----END RSA PRIVATE KEY-----"]
+
+
+@pytest.mark.parametrize("before, after, marker", [
+    ("name: x\n", f"name: x\npassword: {FAKE_PASSWORD}\n", "+"),
+    (f"name: x\npassword: {FAKE_PASSWORD}\n", "name: x\n", "-"),
+    (f"password: {FAKE_PASSWORD}\nname: x\n", f"password: {FAKE_PASSWORD}\nname: y\n", " "),
+])
+@pytest.mark.parametrize("preformatted", [False, True])
+def test_bare_yaml_password_is_masked_on_every_kind_of_line(before, after, marker, preformatted):
+    if preformatted:
+        diff = finalize_diff("".join(difflib.unified_diff(
+            before.splitlines(True), after.splitlines(True), "a/AGENTS.md", "b/AGENTS.md")))[0]
+    else:
+        diff = render_changes([FileChange("AGENTS.md", before, after)])["diff"]
+    assert FAKE_PASSWORD not in diff
+    assert any(line.startswith(f"{marker}password:") for line in diff.splitlines()), diff
+
+
+@pytest.mark.parametrize("lead, key_lines", [
+    (MAX_DIFF_LINES - 40, 80),  # the 200-line cap lands inside the block
+    (0, 900),                   # so does the 16 KiB cap, on the block alone
+])
+@pytest.mark.parametrize("marker", ["-", "+"])
+def test_a_key_block_cut_by_a_cap_leaves_no_key_line_behind(lead, key_lines, marker):
+    text = "\n".join([*(f"rule {i}" for i in range(lead)), *_fake_pem(key_lines), "tail"]) + "\n"
+    sides = (text, "") if marker == "-" else ("", text)
+    diff = render_changes([FileChange("AGENTS.md", *sides)]).get("diff", "")
+    assert "SYNTHETICKEYLINE" not in diff
+    formatted = "".join(difflib.unified_diff(
+        sides[0].splitlines(True), sides[1].splitlines(True), "a/AGENTS.md", "b/AGENTS.md"))
+    assert "SYNTHETICKEYLINE" not in (finalize_diff(formatted)[0] or "")
+
+
+def test_editing_inside_a_key_block_shows_none_of_it():
+    block = _fake_pem(30)
+    edited = [*block[:15], "SYNTHETICKEYLINEnew".ljust(64, "B"), *block[16:]]
+    shown = render_changes([FileChange("AGENTS.md", "\n".join(block) + "\n", "\n".join(edited) + "\n")])
+    assert "SYNTHETICKEYLINE" not in shown.get("diff", "")
+
+
+def test_a_credential_crossing_the_requester_cap_is_masked_before_the_cut():
+    secret = "sk-ant-api03-" + "SYNTHETICPLACEHOLDER" * 4
+    lead = "Rotate the key " + "x" * (MAX_REQUESTER_FIELD_CHARS - 30)
+    shown = sanitize_requester({"kind": "subagent", "name": "Iris", "task": f"{lead} {secret} now"})
+    assert len(shown["task"]) <= MAX_REQUESTER_FIELD_CHARS
+    assert "sk-ant-api03-SYN" not in shown["task"] and "SYNTHETICPLACE" not in shown["task"]
+
+
+def test_the_child_run_hands_over_its_whole_goal_so_the_cut_comes_after_redaction():
+    from agent.subagents.child_run import _child_requester_metadata
+    goal = "Rotate the key " + "x" * 200 + " tail"
+    child = SimpleNamespace(_delegate_profile="iris", _delegate_name="Iris")
+    assert _child_requester_metadata(child, goal)["task"] == goal
+
+
+def test_the_redaction_opt_out_does_not_reach_any_approval_projection(tmp_path, monkeypatch):
+    """``security.redact_secrets: false`` is about tool output. The queue entry, the live frame and the
+    pending projection of an approval are masked regardless."""
+    frames = _setup_gateway_approval(monkeypatch, tmp_path)
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", False)
+    target = tmp_path / "AGENTS.md"
+    target.write_text(f"password: {FAKE_PASSWORD}\nrule: old\n")
+    seen: dict[str, str] = {}
+
+    def notify(data):
+        seen["queue"] = json.dumps([entry.data for entry in approval._gateway_queues["owner"]], default=str)
+        seen["notify"] = json.dumps(data, default=str)
+        server._emit_approval_request("runtime", data)
+        seen["ws"] = json.dumps(frames[-1], default=str)
+        request = sr.open_requests("runtime")[-1]
+        home = request["params"].get("profile_home") or str((tmp_path / "hermes").resolve())
+        seen["pending"] = json.dumps(sr.scoped_pending("runtime", profile_home=home), default=str)
+        sr.resolve_response({"id": request["id"], "result": {"choice": "once"}})
+
+    approval.register_gateway_notify("owner", notify)
+    try:
+        meta = {"kind": "subagent", "name": "Iris", "task": f"password: {FAKE_PASSWORD}"}
+        with delegated_child_context("child-1", requester=meta):
+            result = json.loads(patch_tool(path=str(target), old_string="rule: old", new_string="rule: new"))
+    finally:
+        approval.unregister_gateway_notify("owner")
+        sr.cancel()
+        sr.reset_for_tests()
+    assert not result.get("error"), result
+    assert set(seen) == {"queue", "notify", "ws", "pending"}
+    for surface, text in seen.items():
+        assert "+rule: new" in text, surface
+        assert FAKE_PASSWORD not in text, surface

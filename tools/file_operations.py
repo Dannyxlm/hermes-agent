@@ -9,6 +9,7 @@ implementation serves every environment (local, docker, ssh, modal, ...). Compan
 
 import base64
 import binascii
+import copy
 import os
 import re
 import sys
@@ -19,13 +20,15 @@ import logging
 import secrets
 import time
 from abc import ABC, abstractmethod
-from typing import Optional, Dict
+from dataclasses import dataclass
+from typing import Optional, Dict, Protocol
 from pathlib import Path
 
 from tools.binary_extensions import has_binary_extension
+from tools.fuzzy_match import boundary_note, fuzzy_find_and_replace
 from agent.file_safety import get_write_denied_error
 from tools.file_operations_common import (
-    ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
+    EntrySnapshot, ExecuteResult, PatchResult, ReadResult, SearchResult, WriteResult,
     _UTF8_BOM, _detect_line_ending, _has_bom, _normalize_line_endings, _strip_bom,
     _strip_terminal_fence_leaks, filename_match_key, normalize_read_pagination,
     normalize_search_pagination)
@@ -217,6 +220,36 @@ def _refuse_introduced_json_constant(path: str, content: str,
         "string instead and retry."))
 
 
+class MutationGuard(Protocol):
+    """Consent bound to one approved change, consulted right at each mutation (``tools.write_consent``)."""
+
+    def refusal(self, kind: str, paths: tuple[str, ...], sha256: Optional[str]) -> Optional[str]:
+        """Why this mutation is not the approved one, or None to let it through."""
+
+    def applied(self, paths: tuple[str, ...]) -> None:
+        """The mutation landed: these entries now carry this call's own state."""
+
+
+@dataclass(frozen=True)
+class PreparedWrite:
+    """What ``write_file`` puts on disk for one candidate, computed without touching it."""
+    path: str
+    content: str
+    pre_content: Optional[str]
+    data: bytes
+
+
+@dataclass(frozen=True)
+class ReplacePlan:
+    """What ``patch_replace`` writes, computed without touching the file."""
+    path: str
+    raw_content: str
+    content: str
+    new_content: str
+    read_sha256: str
+    notes: tuple[str, ...]
+
+
 class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
     """File operations over any terminal backend exposing ``execute(command, cwd)``
     returning ``{"output": str, "returncode": int}``.
@@ -238,6 +271,23 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         self._command_cache: dict[str, bool] = {}
         self._rg_resolution_cache: dict[str, str] = {}
         self._rg_modified_capability: dict[str, Optional[str]] = {}
+        self.mutation_guard: Optional[MutationGuard] = None
+
+    def guarded(self, guard: MutationGuard) -> "ShellFileOperations":
+        """These operations with every mutation checked by *guard*. A copy: the instance is shared per task."""
+        clone = copy.copy(self)
+        clone.mutation_guard = guard
+        return clone
+
+    def _refused_mutation(self, kind: str, paths: tuple[str, ...], data: Optional[bytes] = None) -> Optional[WriteResult]:
+        if self.mutation_guard is None:
+            return None
+        refusal = self.mutation_guard.refusal(kind, paths, None if data is None else hashlib.sha256(data).hexdigest())
+        return WriteResult(error=refusal) if refusal else None
+
+    def _mutated(self, *paths: str) -> None:
+        if self.mutation_guard is not None:
+            self.mutation_guard.applied(paths)
 
     def _exec(self, command: str, cwd: str | None = None, timeout: int | None = None,
               stdin_data: str | None = None) -> ExecuteResult:
@@ -1263,8 +1313,40 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         return ReadResult(error=f"File not found: {path}", not_found=True,
                           similar_files=[fp for _, fp in scored[:5]])
 
-    def read_file_raw(self, path: str) -> ReadResult:
-        """Whole file as a plain string (no pagination/line numbers/clamping)."""
+    def entry_snapshot(self, path: str) -> EntrySnapshot:
+        """Identity of the entry ``path`` as THIS backend sees it; never the controller's disk for a
+        remote one. Every question is asked of the shell in one fenced round-trip there."""
+        path = self._expand_path(path)
+        if self._native_read_enabled():
+            return _native_io.entry_snapshot(self._native_path(path))
+        arg = self._escape_shell_arg(f"./{path}" if path.startswith("-") else path)
+        kind = (f"if [ -f {arg} ]; then echo file; elif [ -d {arg} ]; then echo dir; "
+                f"elif [ -e {arg} ]; then echo other; else echo absent; fi")
+        segments, status, reply = self._fenced_read(
+            f"if [ -L {arg} ]; then echo symlink; else {kind}; fi", kind,
+            f"stat -c %f {arg} 2>/dev/null || stat -f %p {arg} 2>/dev/null || :",
+            f"readlink {arg} 2>/dev/null || :",
+            f"readlink -f {arg} 2>/dev/null || realpath {arg} 2>/dev/null || :",
+            f"if [ -f {arg} ]; then {{ sha256sum < {arg} || shasum -a 256 < {arg} || "
+            f"openssl dgst -sha256 -r < {arg}; }} 2>/dev/null; fi")
+        if segments is None or status != 0:
+            return EntrySnapshot(error=f"{path}: {reply.cwd_error or 'the terminal environment did not answer'}")
+        entry, target, mode, link, resolved, digest = (_strip_terminal_fence_leaks(s).strip() for s in segments)
+        if entry not in ("absent", "file", "symlink", "dir", "other") or target not in ("absent", "file", "dir", "other"):
+            return EntrySnapshot(error=f"{path}: the terminal environment gave a garbled answer")
+        sha256 = digest.split()[0].lstrip("\\") if digest else ""
+        if target == "file" and not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            data, _failed = self._read_exact_bytes(path, max_bytes=_RAW_READ_MAX_BYTES)  # no hash tool there
+            if data is None:
+                return EntrySnapshot(error=f"{path}: its content could not be fingerprinted")
+            sha256 = hashlib.sha256(data).hexdigest()
+        return EntrySnapshot(kind=entry, target_kind=target, mode=mode or None, link_target=link or None,
+                             resolved=resolved or None, sha256=sha256 or None)
+
+    def read_file_raw(self, path: str, max_bytes: Optional[int] = None) -> ReadResult:
+        """Whole file as a plain string (no pagination/line numbers/clamping), refused past *max_bytes*
+        (default ``_RAW_READ_MAX_BYTES``)."""
+        max_bytes = _RAW_READ_MAX_BYTES if max_bytes is None else max_bytes
         path = self._expand_path(path)
         file_size, status = self._probe_regular_file(path)
         if status == "missing":
@@ -1278,12 +1360,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         is_binary, sample_bytes = self._detect_binary(path)
         if is_binary:
             return ReadResult(is_binary=True, file_size=file_size, error=describe_binary_file(sample_bytes, file_size))
-        if file_size > _RAW_READ_MAX_BYTES:
+        if file_size > max_bytes:
             return ReadResult(
                 file_size=file_size, _too_large=True,
                 error=(f"File is too large ({file_size:,} bytes, limit is "
-                       f"{_RAW_READ_MAX_BYTES:,}). Read a range with offset/limit instead."))
-        data, failed = self._read_exact_bytes(path, max_bytes=_RAW_READ_MAX_BYTES)
+                       f"{max_bytes:,}). Read a range with offset/limit instead."))
+        data, failed = self._read_exact_bytes(path, max_bytes=max_bytes)
         if data is None:
             err_out = failed.stdout if failed is not None else "unknown error"
             return ReadResult(error=f"Failed to read file: {err_out}",
@@ -1336,6 +1418,8 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         if denied:
             return WriteResult(error=denied)
         path = self._expand_path(path)
+        if refused := self._refused_mutation("delete", (path,)):
+            return refused
         # Path baked in via repr() for shell-independent quoting; no
         # ``unlink(missing_ok=True)`` (a 3.7 remote interpreter lacks it).
         snippet = (
@@ -1365,6 +1449,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
 
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to delete {path}: {(result.stdout or '').strip() or 'unknown error'}")
+        self._mutated(path)
         return WriteResult()
 
     def move_file(self, src: str, dst: str) -> WriteResult:
@@ -1374,9 +1459,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 return WriteResult(error=denied)
         src = self._expand_path(src)
         dst = self._expand_path(dst)
+        if refused := self._refused_mutation("move", (src, dst)):
+            return refused
         result = self._exec(f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}")
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
+        self._mutated(src, dst)
         return WriteResult()
 
     # --- WRITE --------------------------------------------------------------
@@ -1538,19 +1626,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             pass
         return None, None
 
-    def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
-        """Write content atomically, creating parent directories as needed.
-
-        Order: deny list → lone-surrogate refusal → fail-closed syntax gate on the
-        CANDIDATE content (JSON/YAML/TOML) → one compound on-disk probe
-        (pre-content when wanted, CRLF, BOM; see ``_probe_write_target``) →
-        JSON NaN/Infinity refusal when the write introduces one → CRLF/BOM
-        preservation → atomic write (content rides stdin: no ARG_MAX limit) →
-        sha256 verification → lint delta → LSP check when syntax is clean
-        (non-blocking; the pre-edit content is its baseline, see ``_maybe_lsp_diagnostics``). ``pre_content``: pre-edit content the
-        caller already has (skips the read); BOM detection always probes disk.
-        """
-        started = time.monotonic()
+    def prepare_write(self, path: str, content: str, pre_content: Optional[str] = None, *,
+                      on_disk: Optional[tuple[bool, Optional[str], Optional[str]]] = None,
+                      ) -> "PreparedWrite | WriteResult":
+        """Everything ``write_file`` decides before it touches the disk: the refusal, or the exact bytes.
+        Side-effect-free, so an approval preview shows what the write will do. ``on_disk`` stands in for
+        the disk probe when an earlier step of the same plan already replaced the target."""
         path = self._expand_path(path)
         denied = get_write_denied_error(path)
         if denied:
@@ -1566,7 +1647,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # Pre-content is read only for extensions in the UNION of in-process lint and
         # LSP coverage (keeps the hot path fast for binaries).
         want_pre = ext in LINTERS_INPROC or self._lsp_handles_extension(ext)
-        has_bom, pre_content, original_ending = self._probe_write_target(path, pre_content, want_pre)
+        has_bom, pre_content, original_ending = on_disk or self._probe_write_target(path, pre_content, want_pre)
         if ext == ".json":
             refused = _refuse_introduced_json_constant(path, content, pre_content)
             if refused is not None:
@@ -1577,16 +1658,37 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             content = _normalize_line_endings(content, "\r\n")
         if has_bom and not _has_bom(content):
             content = _UTF8_BOM + content
-        # ``dirs_created`` means "parent dirs ensured" (mkdir -p is folded into
-        # _atomic_write; its failure surfaces as the atomic-write error below).
-        dirs_created = bool(os.path.dirname(path))
         # surrogateescape is the exact inverse of the decode that may have produced
         # this content, so these are the bytes on disk; the early rejection above
         # guarantees this cannot raise.
-        content_bytes = content.encode("utf-8", "surrogateescape")
+        return PreparedWrite(path, content, pre_content, content.encode("utf-8", "surrogateescape"))
+
+    def write_file(self, path: str, content: str, pre_content: Optional[str] = None) -> WriteResult:
+        """Write content atomically, creating parent directories as needed.
+
+        Order: deny list → lone-surrogate refusal → fail-closed syntax gate on the
+        CANDIDATE content (JSON/YAML/TOML) → one compound on-disk probe
+        (pre-content when wanted, CRLF, BOM; see ``_probe_write_target``) →
+        JSON NaN/Infinity refusal when the write introduces one → CRLF/BOM
+        preservation → atomic write (content rides stdin: no ARG_MAX limit) →
+        sha256 verification → lint delta → LSP check when syntax is clean
+        (non-blocking; the pre-edit content is its baseline, see ``_maybe_lsp_diagnostics``). ``pre_content``: pre-edit content the
+        caller already has (skips the read); BOM detection always probes disk.
+        """
+        started = time.monotonic()
+        prepared = self.prepare_write(path, content, pre_content)
+        if isinstance(prepared, WriteResult):
+            return prepared
+        path, content, pre_content, content_bytes = prepared.path, prepared.content, prepared.pre_content, prepared.data
+        # ``dirs_created`` means "parent dirs ensured" (mkdir -p is folded into
+        # _atomic_write; its failure surfaces as the atomic-write error below).
+        dirs_created = bool(os.path.dirname(path))
+        if refused := self._refused_mutation("write", (path,), content_bytes):
+            return refused
         write_result = self._atomic_write(path, content)
         if write_result.exit_code != 0:
             return WriteResult(error=f"Failed to write file: {write_result.stdout}")
+        self._mutated(path)
         content_verified, verify_error = self._verify_written_hash(path, content_bytes)
         if verify_error is not None:
             return verify_error
@@ -1648,15 +1750,16 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
                 "The patch did not persist. Re-read the file and try again."))
         return None
 
-    def patch_replace(self, path: str, old_string: str, new_string: str,
-                      replace_all: bool = False) -> PatchResult:
-        """Replace text in a file using fuzzy matching (``old_string`` must be
-        unique unless ``replace_all``). Returns a PatchResult with diff + lint."""
+    def plan_replace(self, path: str, old_string: str, new_string: str, replace_all: bool = False,
+                     *, max_bytes: Optional[int] = None) -> "ReplacePlan | PatchResult":
+        """The edit ``patch_replace`` applies, computed without writing: its plan, or the result that ends
+        the call (refusal, no match, already applied). ``max_bytes`` bounds both the read and the text the
+        replacement may grow to, for a preview."""
         path = self._expand_path(path)
         denied = get_write_denied_error(path)
         if denied:
             return PatchResult(error=denied)
-        data, failed = self._read_exact_bytes(path)
+        data, failed = self._read_exact_bytes(path, max_bytes=max_bytes)
         if data is None:
             return PatchResult(error=(failed.cwd_error if failed is not None else None) or f"Failed to read file: {path}")
         # Every line the replacement does not touch is written back, so read the exact bytes;
@@ -1665,9 +1768,12 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # first-line match); the raw read becomes write_file's pre_content.
         raw_content = data.decode("utf-8", "surrogateescape")
         content, _ = _strip_bom(raw_content)
+        if max_bytes is not None and old_string:
+            hits = content.count(old_string) if replace_all else 1
+            if len(content) + hits * (len(new_string) - len(old_string)) > max_bytes:
+                return PatchResult(error=f"The replacement in {path} is too large to preview")
 
-        from tools.fuzzy_match import boundary_note, fuzzy_find_and_replace
-        correction_notes = []
+        correction_notes: list[str] = []
         new_content, match_count, strategy, error = fuzzy_find_and_replace(
             content, old_string, new_string, replace_all, correction_notes=correction_notes)
         if error or match_count == 0:
@@ -1677,20 +1783,29 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         file_ending = _detect_line_ending(content)
         if file_ending:
             new_content = _normalize_line_endings(new_content, file_ending)
-        write_result = self.write_file(path, new_content, pre_content=raw_content)
+        notes = tuple(n for n in (*correction_notes, boundary_note([strategy])) if n)
+        return ReplacePlan(path, raw_content, content, new_content, hashlib.sha256(data).hexdigest(), notes)
+
+    def patch_replace(self, path: str, old_string: str, new_string: str,
+                      replace_all: bool = False) -> PatchResult:
+        """Replace text in a file using fuzzy matching (``old_string`` must be
+        unique unless ``replace_all``). Returns a PatchResult with diff + lint."""
+        plan = self.plan_replace(path, old_string, new_string, replace_all)
+        if isinstance(plan, PatchResult):
+            return plan
+        write_result = self.write_file(plan.path, plan.new_content, pre_content=plan.raw_content)
         if write_result.error:
             return PatchResult(error=f"Failed to write changes: {write_result.error}")
-        verify_error = self._verify_patch_persisted(path, new_content)
+        verify_error = self._verify_patch_persisted(plan.path, plan.new_content)
         if verify_error is not None:
             return verify_error
         # write_file already ran the lint delta on these bytes (pre = the raw read).
         return PatchResult(
-            success=True, diff=self._unified_diff(content, new_content, path), files_modified=[path],
-            lint=write_result.lint,
-            note="\n".join(n for n in (*correction_notes, boundary_note([strategy])) if n) or None,
+            success=True, diff=self._unified_diff(plan.content, plan.new_content, plan.path),
+            files_modified=[plan.path], lint=write_result.lint, note="\n".join(plan.notes) or None,
             # From the internal write_file call, whose baseline was the pre-patch content.
             lsp_diagnostics=write_result.lsp_diagnostics,
-            _writes=[(path, hashlib.sha256(data).hexdigest(), write_result._content_sha256)])
+            _writes=[(plan.path, plan.read_sha256, write_result._content_sha256)])
 
     def patch_v4a(self, patch_content: str) -> PatchResult:
         """Apply a V4A format patch (``*** Begin Patch`` / ``*** Update File:`` /
