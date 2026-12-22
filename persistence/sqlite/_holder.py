@@ -64,7 +64,7 @@ from persistence.sqlite._state.dbfile import (
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift
-from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback, stat_db_file_identity as _stat_db_file_identity
+from sqlite_support import READ_ONLY_STATE_DB_CACHE_SIZE_KIB, _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback, stat_db_file_identity as _stat_db_file_identity
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
 
@@ -273,6 +273,10 @@ class StoreHolder:
     _WRITE_RETRY_SLOW_MIN_S, _WRITE_RETRY_SLOW_MAX_S = 0.250, 1.000
     # PASSIVE WAL checkpoint every N successful writes.
     _CHECKPOINT_EVERY_N_WRITES = 50
+    # A checkpoint that found the writer mutex busy stays due and is retried after each commit without waiting;
+    # one retry in every _MAX_SKIPS waits this long, so steady contention cannot postpone it for good.
+    _CHECKPOINT_MAX_SKIPS, _CHECKPOINT_WAIT_S = 8, 0.05
+    _checkpoint_skips = 0  # consecutive attempts that found the mutex busy; nonzero = a checkpoint is due
     # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
     # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
@@ -492,7 +496,8 @@ class StoreHolder:
             try:
                 self._conn = conn = self._connect_read_only(timeout=self._read_busy_timeout_s)
                 try:
-                    apply_database_pragmas(conn, db_label="state.db")
+                    apply_database_pragmas(
+                        conn, db_label="state.db", default_cache_size=READ_ONLY_STATE_DB_CACHE_SIZE_KIB)
                     if self._check_drift and (drift := declared_schema_drift(conn, self.db_path.parent)):
                         raise DeclarativeDrift(drift)
                     cursor = conn.cursor()
@@ -1460,11 +1465,15 @@ class StoreHolder:
 
         Previous TRUNCATE strategy caused B-tree corruption on large databases (65K+ pages) due to the
         exclusive-lock I/O pressure from checkpointing thousands of frames at once (issue #45383).
-        Uses a non-blocking lock acquisition so periodic checkpoints never queue behind or stall
-        contended hot writers.
+        A busy writer mutex skips the attempt instead of queueing behind hot writers; ``_checkpoint_skips``
+        keeps it due. That matters most with ``wal_autocheckpoint: 0``, where nothing else checkpoints.
         """
-        if not self._lock.acquire(blocking=False):
+        wait = self._checkpoint_skips >= self._CHECKPOINT_MAX_SKIPS
+        if not (self._lock.acquire(timeout=self._CHECKPOINT_WAIT_S) if wait else self._lock.acquire(blocking=False)):
+            self._checkpoint_skips = 1 if wait else self._checkpoint_skips + 1
             return
+        skips, self._checkpoint_skips = self._checkpoint_skips, 0
+        started = time.monotonic()
         try:
             if self._conn is None or self._quarantine_reason() is not None:
                 return
@@ -1473,7 +1482,8 @@ class StoreHolder:
                     _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
                 result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                 if result and result[1] > 0:
-                    logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
+                    logger.debug("WAL checkpoint: %d/%d pages checkpointed in %.0f ms after %d skipped attempts",
+                                 result[2], result[1], (time.monotonic() - started) * 1000, skips)
         except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
             logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
         finally:

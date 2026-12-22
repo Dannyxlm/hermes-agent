@@ -2,7 +2,10 @@
 import json
 import sqlite3
 
+import pytest
+
 from hermes_family import read_profile
+from persistence.sqlite._schema_ddl import LOCAL_RECEIPT_TARGET_INDEX_SQL
 from tests.persistence_sqlite.core._fork_store import SessionDB
 
 
@@ -72,3 +75,42 @@ def test_policy_target_lookup_uses_target_index_after_analyze_and_sorts_in_pytho
                  for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
     assert any("idx_state_meta_local_target" in plan and "<expr>=" in plan for plan in plans), plans
     assert not any("idx_state_meta_local_policy_target" in plan for plan in plans), plans
+
+
+@pytest.mark.parametrize("analyzed", [False, True], ids=["fresh", "analyzed"])
+@pytest.mark.parametrize("index", ["family", "handoff", "missing"])
+def test_policy_targets_resolve_the_same_on_every_index_definition(tmp_path, index, analyzed):
+    """Two releases used one index name for different expressions, and a store may have neither yet."""
+    path = tmp_path / "state.db"
+    prefix = "gateway.local_policy.v1:"
+    with SessionDB(path) as db:
+        for sid in ("tip", "7", "07"):
+            db.create_session(sid, source="local")
+        for logical, target, owner in (
+                ("logical-z", "tip", "zoe"), ("logical-a", "tip", "alice"), ("logical-\u00e9", "tip", "eve"),
+                ("text", "7", "text-owner"), ("number", 7, "number-owner"), ("padded", "07", "padded-owner"),
+                *((f"noise-{i:04d}", f"other-{i:04d}", "p") for i in range(400))):
+            db.set_meta(prefix + logical, json.dumps({
+                "entry": {"session_id": target}, "principal_id": owner, "policy": "x" * 1024}))
+        db.set_meta(prefix + "invalid", "not json")
+        if index != "family":
+            db._conn.execute("DROP INDEX idx_state_meta_local_target")
+        if index == "handoff":
+            db._conn.execute(LOCAL_RECEIPT_TARGET_INDEX_SQL)
+        if analyzed:
+            db._conn.execute("ANALYZE")
+        db._conn.commit()
+
+    statements: list[str] = []
+    tip = read_profile("default", path, seeds=[("default", "tip")], walk="lineage", trace=statements.append)
+    seven = read_profile("default", path, seeds=[("default", "7")], walk="lineage")
+
+    assert tip.aliases == {"logical-a": "tip", "logical-z": "tip", "logical-\u00e9": "tip"}
+    assert tip.owners == {"logical-a": "alice", "logical-z": "zoe", "logical-\u00e9": "eve", "tip": "eve"}
+    # JSON comparison: the number 7 is not the session id "7", and neither is "07".
+    assert seven.aliases == {"text": "7"}
+    with sqlite3.connect(path) as conn:
+        plans = [row[3] for sql in statements if "FROM state_meta" in sql
+                 for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+    searched = [plan for plan in plans if "idx_state_meta_local_target" in plan and "<expr>=" in plan]
+    assert plans and bool(searched) == (index != "missing"), plans

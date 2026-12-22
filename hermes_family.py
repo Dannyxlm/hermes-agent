@@ -14,7 +14,14 @@ import sqlite3
 import threading
 import time
 
-from hermes_family_storage import compression_owners, compression_tips, folder_project_id, read_folder_projects, read_metadata
+from hermes_family_storage import (
+    POLICY_TARGET_INDEX,
+    compression_owners,
+    compression_tips,
+    folder_project_id,
+    read_folder_projects,
+    read_metadata,
+)
 from utils import mtime_is_racy
 
 
@@ -133,7 +140,9 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
             conn.set_trace_callback(trace)
         conn.execute("PRAGMA query_only=1")
         conn.execute("BEGIN")
-        schema = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall())
+        # The policy index rides along so read_metadata can name it without a query of its own.
+        schema = dict(conn.execute(
+            f"SELECT name, sql FROM sqlite_master WHERE type='table' OR name='{POLICY_TARGET_INDEX}'").fetchall())
         tables = set(schema)
         columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
         fields = ",".join(f's."{field}"' if field in columns else f'NULL AS "{field}"' for field in SESSION_FIELDS)

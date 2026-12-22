@@ -313,6 +313,41 @@ class TestPerformancePragmasEndToEnd:
 
         ro = StoreHolder(db_path=db_path, read_only=True)
         try:
-            assert self._read(ro._conn) == expected
+            # Opened per request, so a burst must not multiply the writer's budget.
+            assert self._read(ro._conn) == {**defaults, "cache_size": -8192}
         finally:
             ro.close()
+
+    @pytest.mark.parametrize("value", ["big", "1.5", "true", "[]"])
+    def test_unusable_sizes_keep_the_hermes_defaults(self, tmp_path, monkeypatch, value):
+        from persistence.sqlite._holder import StoreHolder
+
+        home = self._fresh_home(
+            tmp_path, monkeypatch, f"database:\n  cache_size: {value}\n  journal_size_limit: {value}\n")
+        db = StoreHolder(db_path=home / "state.db")
+        try:
+            assert db._conn.execute("PRAGMA cache_size").fetchone()[0] == -32768
+            assert db._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == 64 * 1024 * 1024
+        finally:
+            db.close()
+        ro = StoreHolder(db_path=home / "state.db", read_only=True)
+        try:
+            assert ro._conn.execute("PRAGMA cache_size").fetchone()[0] == -8192
+        finally:
+            ro.close()
+
+    def test_unreadable_config_keeps_each_connections_default(self, tmp_path, monkeypatch):
+        from persistence.sqlite._holder import StoreHolder
+
+        home = self._fresh_home(tmp_path, monkeypatch)
+
+        def unreadable():
+            raise OSError("config.yaml unreadable")
+
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", unreadable)
+        for read_only, expected in ((False, -32768), (True, -8192)):
+            db = StoreHolder(db_path=home / "state.db", read_only=read_only)
+            try:
+                assert db._conn.execute("PRAGMA cache_size").fetchone()[0] == expected
+            finally:
+                db.close()

@@ -7,6 +7,9 @@ from functools import lru_cache
 from pathlib import Path
 
 
+POLICY_TARGET_INDEX = "idx_state_meta_local_target"
+
+
 def read_folder_projects(path):
     """Profile-local folder ownership, read-only: polling must not create/migrate projects.db."""
     uri = Path(path).resolve().as_uri() + "?mode=ro"
@@ -126,17 +129,21 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
     aliases, owners = {}, {}
     if "state_meta" in tables and sessions:
         prefix = "gateway.local_policy.v1:"
-        # Omit ORDER BY key in SQL so SQLite chooses idx_state_meta_local_target
-        # (<expr>=?) instead of range-scanning every local_policy row via
-        # idx_state_meta_local_policy_target; sort the small matched set in Python.
+        # Two releases gave POLICY_TARGET_INDEX different expressions: the raw JSON target and its text
+        # form. One predicate per form lets either definition answer with an equality search; the raw one keeps
+        # JSON comparison semantics (a numeric target is not its text). The index is named because an analyzed
+        # store otherwise range-scans every policy, and only if present: a store may not have been migrated.
+        indexed = f"INDEXED BY {POLICY_TARGET_INDEX} " if POLICY_TARGET_INDEX in tables else ""
         rows = conn.execute(
-            "SELECT substr(key,?), json_extract(value,'$.entry.session_id'), "
-            "json_extract(value,'$.principal_id') FROM state_meta "
+            "SELECT substr(key,?1), json_extract(value,'$.entry.session_id'), "
+            f"json_extract(value,'$.principal_id') FROM state_meta {indexed}"
             "WHERE key GLOB 'gateway.local_policy.v1:*' AND json_valid(value) AND "
-            "json_extract(value,'$.entry.session_id') IN (SELECT value FROM json_each(?))",
+            "json_extract(value,'$.entry.session_id') IN (SELECT value FROM json_each(?2)) AND "
+            "CAST(CASE WHEN json_valid(value) THEN json_extract(value, '$.entry.session_id') END AS TEXT) "
+            "IN (SELECT value FROM json_each(?2))",
             (len(prefix) + 1, json.dumps(list(sessions))),
         ).fetchall()
-        rows.sort(key=lambda r: r[0])
+        rows.sort(key=lambda r: r[0])  # the last alias in key order names the owner
         for row in rows:
             aliases[row[0]] = row[1]
             owners[row[0]] = owners[row[1]] = row[2]
