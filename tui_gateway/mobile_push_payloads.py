@@ -142,6 +142,10 @@ def _attach_inline_reply(
     stored_session_id: str,
 ) -> None:
     """Embed optional scrubbed & budgeted ``hermex.reply`` for zero-hop NSE caching."""
+    # Only attach inline assistant reply when backed by a committed assistant row_id;
+    # fallback producer text (with no persisted row_id) must never be tagged role="assistant".
+    if type(reply_row_id) is not int or reply_row_id <= 0:
+        return
     # Always scrub the ENTIRE reply before any truncation so secrets straddling the cutoff cannot leak.
     scrubbed = _scrub_full_reply_for_inline(preview.reply)
     if not scrubbed:
@@ -149,12 +153,11 @@ def _attach_inline_reply(
     resolved_sid = stored_session_id or (scope.session_id if scope.surface != "native" else "")
     base_reply: dict = {
         "role": "assistant",
+        "row_id": reply_row_id,
         "timestamp": run["updated_at"],
         "text": "",
         "truncated": False,
     }
-    if type(reply_row_id) is int and reply_row_id > 0:
-        base_reply["row_id"] = reply_row_id
     if resolved_sid:
         base_reply["stored_session_id"] = resolved_sid
 
@@ -366,6 +369,8 @@ def alert_payload(subscription, run, scope, preview=None):
         and scope.surface != "connection"
         and preview is not None
         and preview.reply
+        and type(reply_row_id) is int
+        and reply_row_id > 0
     ):
         _attach_inline_reply(
             payload, run, scope, preview,

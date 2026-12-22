@@ -842,7 +842,7 @@ def _reconcile_display_with_live(db_display: list[dict], in_memory: list[dict]) 
     return list(db_display) + list(in_memory[last_shared + 1 :])
 
 
-_LIVE_DISPLAY_COUNT_CACHE: dict[tuple[str, tuple, str], int] = {}
+_LIVE_DISPLAY_COUNT_CACHE: dict[tuple[str, tuple, str], tuple[int | None, bool]] = {}
 _LIVE_DISPLAY_COUNT_LOCK = threading.Lock()
 _LIVE_DISPLAY_COUNT_MAX_ENTRIES = 256
 _LIVE_PAGE_MAX_BACKFILLS = 8
@@ -860,9 +860,14 @@ def _decode_row_json(value):
 def _transcript_row_to_history_dict(row) -> dict:
     """Convert a ``TranscriptRow`` into the OpenAI-style history dict ``_history_to_messages`` and
     ``_reconcile_display_with_live`` expect, preserving ``_row_id`` and decoded tool/sidecar payloads."""
+    from session_rules.turns import sanitize_context
+
+    content = row.content
+    if row.role in {"user", "assistant"} and isinstance(content, str):
+        content = sanitize_context(content).strip()
     msg: dict = {
         "role": row.role,
-        "content": row.content,
+        "content": content,
         "_db_persisted": True,
         "_row_id": int(row.id),
     }

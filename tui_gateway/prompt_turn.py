@@ -1449,6 +1449,7 @@ def _run_prompt_submit(
             # structured control snapshot now so the Desktop card never paints the pre-judge turn count.
             _publish_session_control_snapshot(sid, session, only_if_present=True)
         except Exception as e:
+            _flush_deferred_mobile_push_complete(session, deferred_mobile_push)
             _recover_turn_exception(sid, session, st, e)
         finally:
             if not st.sidecar_settle_finalized:
@@ -1496,6 +1497,7 @@ def _run_prompt_submit(
                 session.pop("_auto_continue_scheduled", None)
                 _emit_settled_session_info(sid, session, st.agent)
             finally:
+                _flush_deferred_mobile_push_complete(session, deferred_mobile_push)
                 _post_turn_housekeeping(sid, session, st)
         return st.result, goal_followup, between_turns_ready, settled_persisted_turn
     def run():

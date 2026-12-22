@@ -574,7 +574,9 @@ def test_s3_and_s4_prompt_turn_invalidates_owning_profile_cache_and_defers_compl
 
 
 def test_s4_deferred_completion_apns_still_delivers_once_when_post_hook_raises(server, monkeypatch, tmp_path):
-    """If _after_complete_turn raises after message.complete, finally still flushes completion APNs once."""
+    """If _after_complete_turn raises after message.complete, the real _recover_turn_exception runs
+    and emits an error frame, yet the completion APNs still flushes first and delivers once (never
+    turned into a bogus 'failed' push)."""
     now = [1800000000.0]
     sender = Sender()
     service = PushService(tmp_path / "outbox2.sqlite3", sender, clock=lambda: now[0])
@@ -583,7 +585,9 @@ def test_s4_deferred_completion_apns_still_delivers_once_when_post_hook_raises(s
     service.register("p", scope, **ids, token="bb" * 32, environment="production", preview_enabled=True)
     run = service.start_run(scope)
 
-    agent = SimpleNamespace(session_id="sess-err-hook", model="m", provider="p", interim_assistant_callback=None)
+    agent = SimpleNamespace(
+        session_id="sess-err-hook", model="m", provider="p", interim_assistant_callback=None, messages=[]
+    )
     session = {
         "agent": agent,
         "session_key": "sess-err-hook",
@@ -599,6 +603,7 @@ def test_s4_deferred_completion_apns_still_delivers_once_when_post_hook_raises(s
     }
     server._sessions["sid-s4-err"] = session
 
+    monkeypatch.setattr(server, "_CRASH_LOG", str(tmp_path / "crash.log"))
     monkeypatch.setattr(server, "_mobile_push_service", lambda: service)
     monkeypatch.setattr(server, "_mobile_push_scope_for_session", lambda s, refresh=False: scope)
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda s: True)
@@ -631,7 +636,6 @@ def test_s4_deferred_completion_apns_still_delivers_once_when_post_hook_raises(s
     monkeypatch.setattr(
         server, "_after_complete_turn", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("hook boom"))
     )
-    monkeypatch.setattr(server, "_recover_turn_exception", lambda *a, **k: None)
     monkeypatch.setattr(server, "_finalize_sidecar_settle_after_run", lambda *a, **k: None)
     monkeypatch.setattr(server, "_release_sidecar_turn_lease", lambda *a, **k: None)
     monkeypatch.setattr(server, "_release_turn_scopes", lambda *a, **k: None)
@@ -650,6 +654,90 @@ def test_s4_deferred_completion_apns_still_delivers_once_when_post_hook_raises(s
         assert payload["hermex.status"] == "complete"
         assert payload["hermex.destination"]["reply_row_id"] == 404
         assert payload["hermex.reply"]["text"] == "Saved answer"
+    finally:
+        service.close()
+
+
+def test_s4_deferred_completion_apns_flushes_in_innermost_finally_when_cleanup_raises(
+    server, monkeypatch, tmp_path
+):
+    """If a cleanup step inside finally raises before the normal flush site, the innermost finally
+    backstop still flushes the deferred completion APNs once."""
+    now = [1800000000.0]
+    sender = Sender()
+    service = PushService(tmp_path / "outbox3.sqlite3", sender, clock=lambda: now[0])
+    scope = Scope("native_session", "default", "sess-cleanup-err")
+    ids = {"installation_id": str(uuid.uuid4()), "connection_id": str(uuid.uuid4())}
+    service.register("p", scope, **ids, token="dd" * 32, environment="production", preview_enabled=True)
+    run = service.start_run(scope)
+
+    agent = SimpleNamespace(
+        session_id="sess-cleanup-err", model="m", provider="p", interim_assistant_callback=None, messages=[]
+    )
+    session = {
+        "agent": agent,
+        "session_key": "sess-cleanup-err",
+        "profile_home": None,
+        "history": [],
+        "history_lock": threading.Lock(),
+        "running": True,
+        "transport": server._detached_ws_transport,
+        "_mobile_push_scope": scope,
+        "_mobile_push_run_id": run["run_id"],
+        "_mobile_push_status": "responding",
+        "_mobile_push_title": "Chat",
+    }
+    server._sessions["sid-s4-cleanup-err"] = session
+
+    monkeypatch.setattr(server, "_mobile_push_service", lambda: service)
+    monkeypatch.setattr(server, "_mobile_push_scope_for_session", lambda s, refresh=False: scope)
+    monkeypatch.setattr(server, "_ensure_session_db_row", lambda s: True)
+    monkeypatch.setattr(server, "_admit_prompt_turn", lambda *a, **k: ([], agent))
+    monkeypatch.setattr(server, "_record_turn_marker", lambda *a, **k: "mk")
+    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", 80, None))
+    monkeypatch.setattr(server, "_invoke_agent", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_absorb_turn_result", lambda *a, **k: "")
+    monkeypatch.setattr(
+        server,
+        "_complete_turn_payload",
+        lambda sess, st, note, cols: (
+            setattr(st, "result", {"final_response": "Cleanup survived", "completed": True}) or (
+                {
+                    "text": "Cleanup survived",
+                    "status": "complete",
+                    "persisted_turn": {
+                        "row_ids": [501, 502],
+                        "user_row_id": 501,
+                        "final_assistant_row_id": 502,
+                        "complete": True,
+                    },
+                },
+                "Cleanup survived",
+                "complete",
+            )
+        ),
+    )
+    monkeypatch.setattr(server, "_goal_followup_after_turn", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_after_complete_turn", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_finalize_sidecar_settle_after_run", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_publish_session_control_snapshot", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_release_sidecar_turn_lease", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_release_turn_scopes", lambda *a, **k: None)
+    monkeypatch.setattr(
+        server, "_release_hosted_room_turn_slot", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cleanup boom"))
+    )
+    monkeypatch.setattr(server, "_post_turn_housekeeping", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_start_session_work", lambda target, **k: target())
+
+    try:
+        with pytest.raises(RuntimeError, match="cleanup boom"):
+            server._run_prompt_submit("r3", "sid-s4-cleanup-err", session, "hi")
+        service.drain_once()
+        assert len(sender.jobs) == 1
+        payload = sender.jobs[0]["payload"]
+        assert payload["hermex.status"] == "complete"
+        assert payload["hermex.destination"]["reply_row_id"] == 502
+        assert payload["hermex.reply"]["text"] == "Cleanup survived"
     finally:
         service.close()
 
@@ -818,11 +906,130 @@ async def test_s5a_session_home_alert_passes_exact_committed_row_id_and_never_in
         for fallback_job in home.sender.jobs[1:]:
             dest = fallback_job["payload"]["hermex.destination"]
             assert "reply_row_id" not in dest
-            if "hermex.reply" in fallback_job["payload"]:
-                assert "row_id" not in fallback_job["payload"]["hermex.reply"]
+            assert "hermex.reply" not in fallback_job["payload"]
     finally:
         home.service.close()
         home.db.close()
+
+
+def test_s5a_inline_reply_omitted_when_reply_row_id_absent():
+    """Fallback text without a committed assistant reply_row_id must never attach hermex.reply."""
+    sub = {
+        "installation_id": str(uuid.uuid4()),
+        "connection_id": str(uuid.uuid4()),
+        "preview_enabled": True,
+    }
+    run = {"run_id": str(uuid.uuid4()), "status": "complete", "started_at": 1800000000.0, "updated_at": 1800000010.0}
+    scope = Scope("native", "default", "root-fallback")
+    preview = AlertPreview(title="Ava", reply="Producer fallback notice", reply_row_id=None, stored_session_id="tip-1")
+    payload = alert_payload(sub, run, scope, preview=preview)
+    assert "reply_row_id" not in payload["hermex.destination"]
+    assert "hermex.reply" not in payload
+
+
+def test_s1a_live_payload_sanitizes_memory_context_and_trailing_whitespace(server, monkeypatch, tmp_path):
+    """Paged live resume must apply sanitize_context(...).strip() on user/assistant rows like full read."""
+    sid = "sid-s1a-sanitize"
+    key = "sess-s1a-sanitize"
+    with open_persistence(profile_scope(home=tmp_path), eager=True) as persistence:
+        persistence.sessions.create(NewSession(session_id=key, source="desktop"))
+        with SessionDB(db_path=tmp_path / "state.db") as writer:
+            writer.append_message(
+                key,
+                "user",
+                "<memory-context>secret recalled note</memory-context>\n\nReal question   \n",
+                timestamp=10.0,
+            )
+            writer.append_message(
+                key,
+                "assistant",
+                "<memory-context>leaked block</memory-context>\nClean answer   \n",
+                timestamp=11.0,
+            )
+
+        monkeypatch.setattr(
+            persistence.messages, "read_conversation",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("full read")),
+        )
+        monkeypatch.setattr(server, "_get_db", lambda: persistence)
+
+        session = {
+            "agent": None,
+            "created_at": 10.0,
+            "history": [],
+            "history_lock": threading.Lock(),
+            "profile_home": None,
+            "running": False,
+            "session_key": key,
+        }
+        server._sessions[sid] = session
+
+        payload = server._live_session_payload(
+            sid, session, omit_messages=False, inline_images=False, include_info=False, message_limit=10
+        )
+
+    texts = [m["text"] for m in payload["messages"]]
+    assert texts == ["Real question", "Clean answer"]
+    for t in texts:
+        assert "<memory-context>" not in t
+
+
+def test_s1c_profile_skills_cache_refreshes_in_background_after_ttl(server, monkeypatch, tmp_path):
+    """Cached profile skills older than 300s return immediately AND trigger an async background refresh."""
+    from hermes_cli import banner
+
+    home_prof = tmp_path / "profiles" / "ttl-prof"
+    home_prof.mkdir(parents=True)
+    server._invalidate_profile_skills_cache(None)
+
+    calls = [0]
+    refresh_gate = threading.Event()
+    refresh_started = threading.Event()
+
+    def scan_skills():
+        calls[0] += 1
+        if calls[0] == 1:
+            return {"v1": ["old-skill"]}
+        refresh_started.set()
+        refresh_gate.wait(timeout=5.0)
+        return {"v2": ["new-skill"]}
+
+    monkeypatch.setattr(banner, "get_available_skills", scan_skills)
+    sess = {"profile_home": str(home_prof)}
+
+    # Cold miss kicks off initial warm
+    assert server._cached_profile_skills(sess) is None
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        got = server._cached_profile_skills(sess)
+        if got == {"v1": ["old-skill"]}:
+            break
+        time.sleep(0.02)
+    assert got == {"v1": ["old-skill"]}
+    assert calls[0] == 1
+
+    # Age the entry past the 300s TTL: call MUST return stale snapshot immediately (no stall) AND trigger background refresh
+    resolved = str(home_prof.resolve())
+    with server._profile_skills_lock:
+        old_ts, old_skills = server._profile_skills_cache[resolved]
+        server._profile_skills_cache[resolved] = (old_ts - server._PROFILE_SKILLS_TTL_SECONDS - 1.0, old_skills)
+
+    t0 = time.perf_counter()
+    immediate = server._cached_profile_skills(sess)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert immediate == {"v1": ["old-skill"]}
+    assert elapsed_ms < 500.0
+    assert refresh_started.wait(timeout=2.0)
+
+    refresh_gate.set()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        refreshed = server._cached_profile_skills(sess)
+        if refreshed == {"v2": ["new-skill"]}:
+            break
+        time.sleep(0.02)
+    assert refreshed == {"v2": ["new-skill"]}
+    assert calls[0] == 2
 
 
 # ── S5b: Read-plane single-message mount, /messages/around 503 exclusion, keepalive=65, serial prompt.submit ──

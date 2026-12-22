@@ -1527,9 +1527,12 @@ def _fast_tier_applies(agent, model: str, provider: str, *, route_known: bool, t
         return False
 
 
+_PROFILE_SKILLS_TTL_SECONDS = 300.0
 _profile_skills_lock = threading.Lock()
-_profile_skills_cache: dict[str, dict[str, list[str]]] = {}
+_profile_skills_cache: dict[str, tuple[float, dict[str, list[str]]]] = {}
 _profile_skills_warming: set[str] = set()
+_profile_skills_generation: dict[str, int] = {}
+_profile_skills_global_generation: int = 0
 
 
 def _skills_cache_owner_home(session: dict | None) -> str:
@@ -1538,24 +1541,61 @@ def _skills_cache_owner_home(session: dict | None) -> str:
 
 
 def _invalidate_profile_skills_cache(profile_home=None) -> None:
+    global _profile_skills_global_generation
     with _profile_skills_lock:
         if profile_home is None:
             _profile_skills_cache.clear()
+            _profile_skills_global_generation += 1
         else:
-            _profile_skills_cache.pop(str(Path(profile_home).resolve()), None)
+            key = str(Path(profile_home).resolve())
+            _profile_skills_cache.pop(key, None)
+            _profile_skills_generation[key] = _profile_skills_generation.get(key, 0) + 1
+
+
+def _start_profile_skills_warm(owner_home: str) -> None:
+    with _profile_skills_lock:
+        if owner_home in _profile_skills_warming:
+            return
+        _profile_skills_warming.add(owner_home)
+        start_gen = (_profile_skills_global_generation, _profile_skills_generation.get(owner_home, 0))
+
+    def _warm_profile_skills() -> None:
+        try:
+            from hermes_cli.banner import get_available_skills
+            with _session_profile_runtime_scope({"profile_home": owner_home}, hydrate_secrets=False):
+                scanned = get_available_skills()
+            if isinstance(scanned, dict):
+                copied = {str(k): list(v) for k, v in scanned.items() if isinstance(v, (list, tuple))}
+                with _profile_skills_lock:
+                    cur_gen = (_profile_skills_global_generation, _profile_skills_generation.get(owner_home, 0))
+                    if cur_gen == start_gen:
+                        _profile_skills_cache[owner_home] = (time.monotonic(), copied)
+        except Exception:
+            logger.debug("async skills warm failed for %s", owner_home, exc_info=True)
+        finally:
+            with _profile_skills_lock:
+                _profile_skills_warming.discard(owner_home)
+
+    threading.Thread(target=_warm_profile_skills, name="tui-skills-warm", daemon=True).start()
 
 
 def _cached_profile_skills(session: dict | None) -> dict[str, list[str]] | None:
     """Return cached skills for the session's OWN profile, or kick off a per-profile async warm.
 
     Never blocks ``_session_info()`` on a cold skills-tree scan (which can take ~14 s) and NEVER
-    shares the default launch profile's skills cache across routed profiles.
+    shares the default launch profile's skills cache across routed profiles. Entries older than
+    ``_PROFILE_SKILLS_TTL_SECONDS`` trigger an async background refresh while returning the cached
+    entry immediately so there is zero hot-path stall.
     """
     owner_home = _skills_cache_owner_home(session)
+    now = time.monotonic()
     with _profile_skills_lock:
-        cached = _profile_skills_cache.get(owner_home)
-        if cached is not None:
-            return {cat: list(names) for cat, names in cached.items()}
+        entry = _profile_skills_cache.get(owner_home)
+    if entry is not None:
+        scanned_at, cached = entry
+        if (now - scanned_at) >= _PROFILE_SKILLS_TTL_SECONDS:
+            _start_profile_skills_warm(owner_home)
+        return {cat: list(names) for cat, names in cached.items()}
 
     # Adopt the launch-home banner cache ONLY when this session truly owns the launch home.
     from hermes_cli import banner as _banner_mod
@@ -1566,30 +1606,10 @@ def _cached_profile_skills(session: dict | None) -> dict[str, list[str]] | None:
         if isinstance(banner_cached, tuple) and banner_cached and isinstance(banner_cached[0], dict):
             copied = {str(k): list(v) for k, v in banner_cached[0].items() if isinstance(v, (list, tuple))}
             with _profile_skills_lock:
-                _profile_skills_cache[owner_home] = copied
+                _profile_skills_cache[owner_home] = (now, copied)
             return {cat: list(names) for cat, names in copied.items()}
 
-    with _profile_skills_lock:
-        if owner_home in _profile_skills_warming:
-            return None
-        _profile_skills_warming.add(owner_home)
-
-    def _warm_profile_skills() -> None:
-        try:
-            from hermes_cli.banner import get_available_skills
-            with _session_profile_runtime_scope({"profile_home": owner_home}, hydrate_secrets=False):
-                scanned = get_available_skills()
-            if isinstance(scanned, dict):
-                copied = {str(k): list(v) for k, v in scanned.items() if isinstance(v, (list, tuple))}
-                with _profile_skills_lock:
-                    _profile_skills_cache[owner_home] = copied
-        except Exception:
-            logger.debug("async skills warm failed for %s", owner_home, exc_info=True)
-        finally:
-            with _profile_skills_lock:
-                _profile_skills_warming.discard(owner_home)
-
-    threading.Thread(target=_warm_profile_skills, name="tui-skills-warm", daemon=True).start()
+    _start_profile_skills_warm(owner_home)
     return None
 
 
