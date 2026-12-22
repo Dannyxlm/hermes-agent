@@ -290,6 +290,7 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
     mount("/api/sessions/batch", sessions.get_sessions_batch)
     mount("/api/sessions/{session_id}", sessions.get_session_detail)
     mount("/api/sessions/{session_id}/messages", sessions.get_session_messages)
+    mount("/api/sessions/{session_id}/messages/{message_id}", sessions.get_session_message)
     mount("/api/sessions/{session_id}/timeline", sessions.get_session_timeline)
     mount("/api/profiles", profiles_routes.list_profiles_endpoint)
     mount("/api/config", config_env.get_config, _prepare_profile_read)
@@ -348,7 +349,12 @@ def create_read_plane_app(
 
     @app.middleware("http")
     async def _unserved_route_to_503(request: Request, call_next):
-        if request.url.path in _GATEWAY_SESSION_LITERALS:
+        path = request.url.path
+        if path in _GATEWAY_SESSION_LITERALS or (
+            path.startswith("/api/sessions/")
+            and path.endswith("/messages/around")
+            and path.count("/") == 5
+        ):
             return JSONResponse(status_code=503, content={"detail": "Route requires primary gateway"})
         response = await call_next(request)
         if response.status_code == 404 and request.scope.get("route") is None:
@@ -459,7 +465,7 @@ def run_read_plane(host: str = "127.0.0.1", port: int = 9121) -> None:
         host=host,
         port=port,
         workers=1,
-        timeout_keep_alive=30,
+        timeout_keep_alive=65,
         proxy_headers=bool(getattr(app.state, "auth_required", False)),
         log_level="warning",
     )

@@ -97,14 +97,26 @@ def push_service():
     return mobile_push.service_for_home(gateway.run._hermes_home)
 
 
-def record_needs_you(authority, ref, body) -> bool:
+def _committed_reply_row_id(result) -> int | None:
+    """Exact committed assistant row id from ``persisted_turn``; never guessed from storage."""
+    if not isinstance(result, dict):
+        return None
+    persisted = result.get("persisted_turn")
+    if not isinstance(persisted, dict):
+        return None
+    row_id = persisted.get("final_assistant_row_id")
+    return row_id if type(row_id) is int and row_id > 0 else None
+
+
+def record_needs_you(authority, ref, body, *, reply_row_id: int | None = None) -> bool:
     """Record the alert run for the reply the turn on ``ref`` gave; False when nothing was recorded."""
     from gateway.session_persistence import authority_persistence
     from tui_gateway.mobile_push_payloads import AlertPreview, Scope, agent_name
 
     store = authority_persistence(authority)
     # The physical session the turn ended in: its compression tip, after any mid-turn compression.
-    root = _canonical_root(store, authority.physical_target(ref))
+    tip_id = authority.physical_target(ref)
+    root = _canonical_root(store, tip_id)
     if root is None:
         return False
     service = push_service()
@@ -113,7 +125,14 @@ def record_needs_you(authority, ref, body) -> bool:
         return False
     # A profile with no presentation name is titled by its agent ("default" is Ava), never its id.
     title = profile.bot_title or profile.display_name or agent_name(profile.name)
-    preview = AlertPreview(title=title, reply=body)
+    valid_row_id = reply_row_id if type(reply_row_id) is int and reply_row_id > 0 else None
+    stored_session_id = str(tip_id) if isinstance(tip_id, str) and tip_id else ""
+    preview = AlertPreview(
+        title=title,
+        reply=body,
+        reply_row_id=valid_row_id,
+        stored_session_id=stored_session_id,
+    )
     scope = Scope("native", profile.name, root)
     run = service.start_run(scope, preview=preview, listed=True)
     return service.record(scope, run["run_id"], "needs-you", "complete", preview=preview, category="attention")
@@ -136,26 +155,36 @@ async def alert_for_producer_turn(authority, ref, row, response, result) -> None
     - Otherwise: a settled, non-failed reply that opens with the marker alerts (the reply's judgment).
     """
     failed = bool(result.get('failed') or result.get('error'))  # the settlement predicate (session_results)
+    committed_row_id = None if failed else _committed_reply_row_id(result)
     if admitted_attention(row):
         if _bot_retry_attempt(row):
             return
         text = row['payload'].get('text', '') if isinstance(row.get('payload'), dict) else ''
-        await notify_if_needed(authority, ref, None if failed else response, attention_text=text)
+        await notify_if_needed(
+            authority, ref, None if failed else response,
+            attention_text=text, reply_row_id=committed_row_id,
+        )
     elif response and not result.get('failed'):
-        await notify_if_needed(authority, ref, response)
+        await notify_if_needed(authority, ref, response, reply_row_id=committed_row_id)
 
 
-async def notify_if_needed(authority, ref, content, *, attention_text=None) -> None:
+async def notify_if_needed(
+    authority, ref, content, *, attention_text=None, reply_row_id: int | None = None,
+) -> None:
     """Best effort, for a producer turn's final reply: a failed projection never fails the turn.
 
     ``attention_text`` is the admitted text of an ``attention`` turn: it alerts even when the reply
-    lacks the marker (or is empty), and still exactly once when the reply has it too."""
+    lacks the marker (or is empty), and still exactly once when the reply has it too.
+    ``reply_row_id`` is attached ONLY when the alert body came from a genuinely committed assistant
+    reply (never when emitting fallback ``attention_text``)."""
     body = needs_you_body(content)
+    effective_row_id = reply_row_id
     if body is None and attention_text is not None:
         body = producer_needs_you_body(attention_text)
+        effective_row_id = None
     if body is None or getattr(authority, "persistence", None) is None:
         return
     try:
-        await asyncio.to_thread(record_needs_you, authority, ref, body)
+        await asyncio.to_thread(record_needs_you, authority, ref, body, reply_row_id=effective_row_id)
     except Exception as error:  # health: allow BLE001 -- projection only; exception text can carry private paths
         logger.warning("Bot Chat needs-you alert unavailable (%s)", type(error).__name__)

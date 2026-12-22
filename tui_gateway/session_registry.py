@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import typing
 
 from .method_ctx import bind_module
@@ -841,6 +842,178 @@ def _reconcile_display_with_live(db_display: list[dict], in_memory: list[dict]) 
     return list(db_display) + list(in_memory[last_shared + 1 :])
 
 
+_LIVE_DISPLAY_COUNT_CACHE: dict[tuple[str, tuple, str], tuple[int | None, bool]] = {}
+_LIVE_DISPLAY_COUNT_LOCK = threading.Lock()
+_LIVE_DISPLAY_COUNT_MAX_ENTRIES = 256
+_LIVE_PAGE_MAX_BACKFILLS = 8
+
+
+def _decode_row_json(value):
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        return value
+
+
+def _transcript_row_to_history_dict(row) -> dict:
+    """Convert a ``TranscriptRow`` into the OpenAI-style history dict ``_history_to_messages`` and
+    ``_reconcile_display_with_live`` expect, preserving ``_row_id`` and decoded tool/sidecar payloads."""
+    from session_rules.turns import sanitize_context
+
+    content = row.content
+    if row.role in {"user", "assistant"} and isinstance(content, str):
+        content = sanitize_context(content).strip()
+    msg: dict = {
+        "role": row.role,
+        "content": content,
+        "_db_persisted": True,
+        "_row_id": int(row.id),
+    }
+    if row.timestamp is not None:
+        msg["timestamp"] = row.timestamp
+    if row.message_uid:
+        msg["message_uid"] = row.message_uid
+    if row.absorbed_message_uids:
+        absorbed = _decode_row_json(row.absorbed_message_uids)
+        if isinstance(absorbed, list):
+            msg["_absorbed_message_uids"] = absorbed
+    if row.tool_calls:
+        decoded_calls = _decode_row_json(row.tool_calls)
+        if isinstance(decoded_calls, list):
+            msg["tool_calls"] = decoded_calls
+    for key, value in (
+        ("api_content", row.api_content),
+        ("display_kind", row.display_kind),
+        ("display_metadata", row.display_metadata),
+        ("tool_call_id", row.tool_call_id),
+        ("tool_name", row.tool_name),
+        ("effect_disposition", row.effect_disposition),
+        ("message_id", row.platform_message_id),
+        ("finish_reason", row.finish_reason),
+        ("reasoning", row.reasoning),
+    ):
+        if value:
+            msg[key] = value
+    if row.compressed_summary:
+        msg["_compressed_summary"] = True
+    if row.observed:
+        msg["observed"] = True
+    if row.reasoning_content is not None:
+        msg["reasoning_content"] = row.reasoning_content
+    for key, value in (
+        ("reasoning_details", row.reasoning_details),
+        ("codex_reasoning_items", row.codex_reasoning_items),
+        ("codex_message_items", row.codex_message_items),
+    ):
+        if value is not None:
+            msg[key] = _decode_row_json(value)
+    return msg
+
+
+def _sqlite_visible_wire_count(resolved_path: Path, chain: list[str]) -> int | None:
+    """Count visible wire messages across *chain* directly in SQLite without deserializing JSON blobs."""
+    if not chain or not resolved_path.is_file():
+        return None
+    try:
+        from hermes_cli.sqlite_safe_read import connect_tracked
+        from persistence.sqlite.conversation._store.messages_sql import DISPLAY_VISIBLE_SQL
+        from sqlite_support import read_only_db_uri
+
+        with contextlib.closing(connect_tracked(read_only_db_uri(resolved_path), uri=True, timeout=0.5)) as conn:
+            conn.execute("PRAGMA query_only=1")
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if not cols or "session_id" not in cols or "role" not in cols or "content" not in cols:
+                return None
+            marks = ",".join("?" for _ in chain)
+            clauses = [f"session_id IN ({marks})"]
+            if "active" in cols and "compacted" in cols:
+                clauses.append("(active = 1 OR compacted = 1)")
+            elif "active" in cols:
+                clauses.append("active = 1")
+            clauses.append("role IN ('user', 'assistant', 'tool', 'system')")
+            if "display_metadata" in cols:
+                clauses.append(DISPLAY_VISIBLE_SQL.lstrip().removeprefix("AND ").strip())
+            if "display_kind" in cols:
+                clauses.append("COALESCE(display_kind, '') != 'hidden'")
+            clauses.append("NOT (role = 'user' AND ltrim(COALESCE(content, '')) LIKE '[System:%')")
+            detail_checks = []
+            for text_col in ("reasoning", "reasoning_content"):
+                if text_col in cols:
+                    detail_checks.append(f"COALESCE({text_col}, '') != ''")
+            for json_col in ("reasoning_details", "codex_reasoning_items", "codex_message_items"):
+                if json_col in cols:
+                    detail_checks.append(f"{json_col} IS NOT NULL")
+            if detail_checks:
+                assistant_detail = f"(role = 'assistant' AND ({' OR '.join(detail_checks)}))"
+                clauses.append(f"(role = 'tool' OR trim(COALESCE(content, '')) != '' OR {assistant_detail})")
+            else:
+                clauses.append("(role = 'tool' OR trim(COALESCE(content, '')) != '')")
+            if len(chain) == 1 and "display_order" in cols:
+                group_expr = "COALESCE(display_order, id)"
+            elif "display_identity" in cols:
+                group_expr = "COALESCE(display_identity, CAST(id AS TEXT))"
+            else:
+                group_expr = "id"
+            sql = f"SELECT COUNT(*) FROM (SELECT DISTINCT {group_expr} FROM messages WHERE {' AND '.join(clauses)})"
+            row = conn.execute(sql, tuple(chain)).fetchone()
+            return int(row[0]) if row is not None else 0
+    except Exception:
+        logger.debug("fast SQLite visible count failed; falling back to display_count", exc_info=True)
+        return None
+
+
+def _cached_lineage_display_count(persistence, db, key: str) -> tuple[int | None, bool]:
+    """Fast SQLite visible message count across a session lineage, cached by ``sqlite_data_version_token``.
+
+    Returns ``(count, is_wire_exact)`` where ``is_wire_exact`` is True when empty/hidden rows were
+    already excluded across the full lineage in SQLite.
+    """
+    db_path = getattr(db, "db_path", None)
+    if db_path is None:
+        scope = getattr(persistence, "scope", None)
+        if getattr(scope, "profile_dir", None) is not None:
+            db_path = Path(scope.profile_dir) / "state.db"
+    resolved = None
+    cache_key = None
+    if db_path is not None:
+        try:
+            from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+            resolved = Path(db_path).resolve()
+            dv_token = sqlite_data_version_token(resolved)
+            if dv_token is not None:
+                cache_key = (str(resolved), dv_token, key)
+                with _LIVE_DISPLAY_COUNT_LOCK:
+                    cached = _LIVE_DISPLAY_COUNT_CACHE.get(cache_key)
+                    if cached is not None:
+                        return cached
+        except Exception:
+            cache_key = None
+    chain: list[str] = [key]
+    lineage_repo = getattr(persistence, "lineage", None)
+    if lineage_repo is not None and callable(getattr(lineage_repo, "lineage", None)):
+        with contextlib.suppress(Exception):
+            resolved_chain = lineage_repo.lineage(key)
+            if resolved_chain:
+                chain = list(resolved_chain)
+    result: tuple[int | None, bool] = (None, False)
+    if resolved is not None:
+        exact_count = _sqlite_visible_wire_count(resolved, chain)
+        if exact_count is not None:
+            result = (exact_count, True)
+    if result[0] is None:
+        display_count = getattr(persistence.messages, "display_count", None)
+        if callable(display_count):
+            result = (sum(int(display_count(seg)) for seg in chain), False)
+    if cache_key is not None and result[0] is not None:
+        with _LIVE_DISPLAY_COUNT_LOCK:
+            if len(_LIVE_DISPLAY_COUNT_CACHE) >= _LIVE_DISPLAY_COUNT_MAX_ENTRIES:
+                _LIVE_DISPLAY_COUNT_CACHE.pop(next(iter(_LIVE_DISPLAY_COUNT_CACHE)))
+            _LIVE_DISPLAY_COUNT_CACHE[cache_key] = result
+    return result
+
+
 def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> list[dict]:
     """User-visible DISPLAY projection for a live/warm session: the persisted display lineage (same read as
     resume/REST so the payloads agree) reconciled with the in-memory tail; in-memory when the DB is unavailable."""
@@ -860,6 +1033,104 @@ def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> 
     return in_memory_fallback
 
 
+def _live_paged_messages(
+    session: dict,
+    db,
+    in_memory_fallback: list[dict],
+    *,
+    message_limit: int,
+    inline_images: bool,
+) -> tuple[list[dict], int, bool] | None:
+    """Bounded latest-page DISPLAY read for ``_live_session_payload`` when ``message_limit`` is set.
+
+    Reads only the tail via ``read_transcript_page(view=DISPLAY, include_lineage=True, latest=True)``,
+    reconciles unflushed live turns, backfills hidden rows so the visible page matches full-scan semantics,
+    and obtains full visible ``message_count`` via SQLite ``display_count`` (without deserializing the full
+    transcript). Returns ``None`` when the backing store lacks ``read_transcript_page`` (caller falls back).
+    """
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+    key = session.get("session_key")
+    profile_home = session.get("profile_home")
+    with _persistence_for(db) as persistence:
+        if persistence is None or not key:
+            return None
+        read_page = getattr(persistence.messages, "read_transcript_page", None)
+        if not callable(read_page):
+            return None
+        try:
+            initial_limit = min(max(message_limit + 24, message_limit + (message_limit // 4), 32), 500)
+            page = read_page(
+                key,
+                TranscriptRead(
+                    view=TranscriptView.DISPLAY,
+                    include_lineage=True,
+                    latest=True,
+                    limit=initial_limit,
+                ),
+            )
+            db_rows = [_transcript_row_to_history_dict(row) for row in page.rows]
+            reconciled = _reconcile_display_with_live(db_rows, in_memory_fallback)
+            live_tail = reconciled[len(db_rows):]
+            projected = _history_to_messages(reconciled, profile_home=profile_home, image_urls=inline_images)
+
+            # Backfill older DB pages when hidden/marker/carrier rows leave us short of
+            # `message_limit + 1` (needed both to fill the page and prove `has_more` accurately).
+            backfills = 0
+            while (
+                len(projected) <= message_limit
+                and page.has_more
+                and page.next_cursor is not None
+                and backfills < _LIVE_PAGE_MAX_BACKFILLS
+            ):
+                older = read_page(
+                    key,
+                    TranscriptRead(
+                        view=TranscriptView.DISPLAY,
+                        include_lineage=True,
+                        latest=True,
+                        limit=min(max(message_limit, 32), 500),
+                        before_cursor=page.next_cursor,
+                    ),
+                )
+                if not older.rows:
+                    page = older
+                    break
+                older_dicts = [_transcript_row_to_history_dict(row) for row in older.rows]
+                db_rows = older_dicts + db_rows
+                reconciled = db_rows + live_tail
+                projected = _history_to_messages(reconciled, profile_home=profile_home, image_urls=inline_images)
+                page = older
+                backfills += 1
+
+            has_more = len(projected) > message_limit or bool(page.has_more)
+            messages = projected[-message_limit:] if len(projected) > message_limit else projected
+            if not page.has_more:
+                total_count = len(projected)
+            else:
+                live_tail_visible = (
+                    len(_history_to_messages(live_tail, profile_home=profile_home, image_urls=inline_images))
+                    if live_tail
+                    else 0
+                )
+                db_visible_in_window = len(projected) - live_tail_visible
+                hidden_in_window = max(0, len(db_rows) - db_visible_in_window)
+                db_total, wire_exact = _cached_lineage_display_count(persistence, db, key)
+                if db_total is not None and wire_exact:
+                    total_count = max(len(projected), db_total + live_tail_visible)
+                elif db_total is not None and db_total >= len(db_rows):
+                    total_count = max(len(projected), db_total - hidden_in_window + live_tail_visible)
+                else:
+                    total_count = max(
+                        len(projected),
+                        int(session.get("resume_message_count") or 0),
+                        len(in_memory_fallback),
+                    )
+            return messages, total_count, has_more
+        except Exception:
+            logger.debug("live paged display projection read failed; falling back", exc_info=True)
+            return None
+
+
 def _live_session_payload(
     sid: str, session: dict, *, cols: int | None = None, touch: bool = False,
     transport: Transport | None = None, omit_messages: bool = False, inline_images: bool = True,
@@ -877,19 +1148,30 @@ def _live_session_payload(
         inflight, queued = _inflight_snapshot(session), _queued_prompt_snapshot(session)
         running, turn_started_at = bool(session.get("running")), _turn_started_at(session)
     # Persisted display lineage via the session's profile-aware DB (not the launch ``_get_db()``), read
-    # outside the history lock (the DB has its own). ``omit_messages`` skips the read (fast path).
+    # outside the history lock (the DB has its own). ``omit_messages`` skips the read (fast path);
+    # a bounded ``message_limit`` pages the latest display rows instead of projecting the whole lineage.
     if omit_messages:
-        history = in_memory_history
+        messages = []
+        total_count = len(in_memory_history)
+        has_more = False
     else:
-        with _session_db(session) as db:
-            history = _live_visible_history(session, db, in_memory_history)
-    # message_count follows _resume_response: the stored size when messages are omitted, else the wire count
-    # (a hidden seed row is in ``history`` but never on the wire).
-    all_messages = ([] if omit_messages else
-                    _history_to_messages(history, profile_home=session.get("profile_home"), image_urls=inline_images))
-    total_count = len(history) if omit_messages else len(all_messages)
-    has_more = message_limit is not None and not omit_messages and len(all_messages) > message_limit
-    messages = all_messages[-message_limit:] if has_more else all_messages
+        paged = None
+        if message_limit is not None and message_limit > 0:
+            with _session_db(session) as db:
+                paged = _live_paged_messages(
+                    session, db, in_memory_history,
+                    message_limit=message_limit, inline_images=inline_images,
+                )
+        if paged is not None:
+            messages, total_count, has_more = paged
+        else:
+            with _session_db(session) as db:
+                history = _live_visible_history(session, db, in_memory_history)
+            all_messages = _history_to_messages(
+                history, profile_home=session.get("profile_home"), image_urls=inline_images)
+            total_count = len(all_messages)
+            has_more = message_limit is not None and len(all_messages) > message_limit
+            messages = all_messages[-message_limit:] if has_more else all_messages
     payload = {
         "info": _fallback_session_info(session) if include_info else {},
         "message_count": total_count,

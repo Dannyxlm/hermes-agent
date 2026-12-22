@@ -12,6 +12,10 @@ from dataclasses import asdict, dataclass
 
 TOPIC = "co.cloudseed.hermex.ava"
 SWIFT_EPOCH = 978307200
+MAX_INLINE_REPLY_BYTES = 1800
+MAX_APNS_INLINE_PAYLOAD_BYTES = 3800
+# Reserve bytes for ``,"event_id":"<64-hex>"`` added at outbox enqueue time.
+_APNS_EVENT_ID_OVERHEAD_BYTES = 80
 TERMINAL = frozenset({"complete", "failed", "cancelled"})
 ATTENTION = frozenset({"waitingForApproval", "waitingForClarification"})
 LABELS = {
@@ -90,6 +94,107 @@ def scrub_sensitive_text(value):
     return cleaned
 
 
+def _scrub_full_reply_for_inline(value):
+    """Scrub and secret-redact the ENTIRE reply BEFORE any truncation, preserving markdown newlines."""
+    if not isinstance(value, str) or not value:
+        return ""
+    cleaned = value
+    for pattern, replacement in _LIVE_ACTIVITY_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = "".join(
+        c for c in cleaned
+        if unicodedata.category(c) not in {"Cc", "Cf"} or c in "\n\r\t"
+    )
+    return cleaned.strip()
+
+
+def _truncate_utf8_bytes(value: str, max_bytes: int) -> tuple[str, bool]:
+    """Truncate *value* to at most *max_bytes* UTF-8 bytes without splitting code points."""
+    if max_bytes <= 0:
+        return "", bool(value)
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value, False
+    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    return truncated, True
+
+
+def _valid_stored_session_id(value) -> str:
+    if isinstance(value, str) and value and len(value) <= 256 and not any(ord(c) < 32 for c in value):
+        return value
+    return ""
+
+
+def _apns_payload_wire_bytes(payload: dict) -> int:
+    """Worst-case serialized APNs byte length (covers both UTF-8 and ASCII-escaped JSON plus event_id)."""
+    utf8_len = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    ascii_len = len(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    return max(utf8_len, ascii_len) + _APNS_EVENT_ID_OVERHEAD_BYTES
+
+
+def _attach_inline_reply(
+    payload: dict,
+    run: dict,
+    scope: Scope,
+    preview: "AlertPreview",
+    *,
+    reply_row_id: int | None,
+    stored_session_id: str,
+) -> None:
+    """Embed optional scrubbed & budgeted ``hermex.reply`` for zero-hop NSE caching."""
+    # Only attach inline assistant reply when backed by a committed assistant row_id;
+    # fallback producer text (with no persisted row_id) must never be tagged role="assistant".
+    if type(reply_row_id) is not int or reply_row_id <= 0:
+        return
+    # Always scrub the ENTIRE reply before any truncation so secrets straddling the cutoff cannot leak.
+    scrubbed = _scrub_full_reply_for_inline(preview.reply)
+    if not scrubbed:
+        return
+    resolved_sid = stored_session_id or (scope.session_id if scope.surface != "native" else "")
+    base_reply: dict = {
+        "role": "assistant",
+        "row_id": reply_row_id,
+        "timestamp": run["updated_at"],
+        "text": "",
+        "truncated": False,
+    }
+    if resolved_sid:
+        base_reply["stored_session_id"] = resolved_sid
+
+    probe = {**payload, "hermex.reply": {**base_reply, "truncated": True}}
+    overhead = _apns_payload_wire_bytes(probe)
+    max_text_bytes = min(MAX_INLINE_REPLY_BYTES, MAX_APNS_INLINE_PAYLOAD_BYTES - overhead)
+    if max_text_bytes <= 0:
+        return
+
+    text, truncated = _truncate_utf8_bytes(scrubbed, max_text_bytes)
+    if not text:
+        return
+    candidate_reply = {**base_reply, "text": text, "truncated": truncated}
+    if _apns_payload_wire_bytes({**payload, "hermex.reply": candidate_reply}) <= MAX_APNS_INLINE_PAYLOAD_BYTES:
+        payload["hermex.reply"] = candidate_reply
+        return
+
+    # Binary-search the largest UTF-8 byte budget that fits under MAX_APNS_INLINE_PAYLOAD_BYTES
+    # even under heavy JSON escaping (multi-byte emojis -> \uXXXX surrogate pairs, quotes, newlines).
+    lo, hi = 1, len(text.encode("utf-8")) - 1
+    best_reply = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand_text, _ = _truncate_utf8_bytes(scrubbed, mid)
+        if not cand_text:
+            lo = mid + 1
+            continue
+        cand_reply = {**base_reply, "text": cand_text, "truncated": True}
+        if _apns_payload_wire_bytes({**payload, "hermex.reply": cand_reply}) <= MAX_APNS_INLINE_PAYLOAD_BYTES:
+            best_reply = cand_reply
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best_reply is not None:
+        payload["hermex.reply"] = best_reply
+
+
 def preview_text(value, limit):
     """A bounded display excerpt, never serialized objects or hidden control text."""
     if not isinstance(value, str):
@@ -138,6 +243,7 @@ class AlertPreview:
     alert_category: str = ""
     alert_summary: str = ""
     reply_row_id: int | None = None
+    stored_session_id: str = ""
 
     def alert(self, status):
         alert = generic_alert(status)
@@ -230,11 +336,17 @@ def alert_payload(subscription, run, scope, preview=None):
     # thread-id is the opaque scope digest, so one chat stacks as one thread without naming it.
     aps = {"alert": alert, "sound": "default", "mutable-content": 1, "thread-id": scope.key}
     dest = destination(subscription, scope, run["run_id"])
+    reply_row_id = None
+    stored_sid = ""
     if run["status"] == "complete" and scope.surface != "connection":
         aps["content-available"] = 1
-        reply_row_id = preview.reply_row_id if preview is not None else None
-        if type(reply_row_id) is int and reply_row_id > 0:
+        raw_row_id = preview.reply_row_id if preview is not None else None
+        if type(raw_row_id) is int and raw_row_id > 0:
+            reply_row_id = raw_row_id
             dest["reply_row_id"] = reply_row_id
+        stored_sid = _valid_stored_session_id(preview.stored_session_id if preview is not None else "")
+        if scope.surface == "native" and stored_sid:
+            dest["stored_session_id"] = stored_sid
     payload = {"aps": aps, "hermex.destination": dest,
                "hermex.status": run["status"], "hermex.run_started_at": run["started_at"],
                "hermex.updated_at": run["updated_at"]}
@@ -251,6 +363,19 @@ def alert_payload(subscription, run, scope, preview=None):
         payload["hermex.agent_id"] = ident
     if run["status"] in INPUT_KINDS:
         payload["hermex.input_kind"] = INPUT_KINDS[run["status"]]
+    if (
+        subscription["preview_enabled"]
+        and run["status"] == "complete"
+        and scope.surface != "connection"
+        and preview is not None
+        and preview.reply
+        and type(reply_row_id) is int
+        and reply_row_id > 0
+    ):
+        _attach_inline_reply(
+            payload, run, scope, preview,
+            reply_row_id=reply_row_id, stored_session_id=stored_sid,
+        )
     return payload
 
 

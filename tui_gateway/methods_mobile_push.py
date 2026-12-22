@@ -486,7 +486,8 @@ def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attentio
                         stage_label=step_label,
                         alert_category=alert_cat,
                         alert_summary=ask if alert_cat else "",
-                        reply_row_id=reply_row_id)
+                        reply_row_id=reply_row_id,
+                        stored_session_id=str(session.get("session_key") or ""))
 
 
 def _mobile_push_capture(obj):
@@ -623,12 +624,45 @@ def _mobile_push_capture_ordered(obj):
         import hashlib
         cut = hashlib.sha256(signature.encode()).hexdigest()[:24]
         event_id = f"{event}:{request_id or params.get('seq', 0)}:{cut}"
+        defer = session.get("_mobile_push_defer_complete")
+        if event == "message.complete" and status == "complete" and isinstance(defer, list):
+            # Capture immutable run identity & preview now under publication_lock; prompt_turn.py
+            # flushes it exactly once in finally right after settle_after_run, lease release,
+            # and running=False.
+            defer.append((push_scope, run_id, event_id, status, preview, signature))
+            return
         service.record(push_scope, run_id, event_id, status, preview=preview)
         session.update(_mobile_push_status=status, _mobile_push_sig=signature)
     except Exception as error:  # health: allow BLE001 -- projection is best-effort; traceback text can expose private inputs
         # Delivery is a projection. A disk/provider problem must not terminate the turn,
         # and exception messages may contain a path or token, so log only their class.
         logger.warning("mobile push event projection unavailable (%s)", type(error).__name__)
+
+
+def _flush_deferred_mobile_push_complete(session, deferred):
+    """Deliver any completion APNs captured during ``message.complete`` exactly once, after settle & lease release."""
+    if not deferred:
+        return
+    from tui_gateway.session_stream_cut import publication_lock
+    pending = list(deferred)
+    deferred.clear()
+    for push_scope, run_id, event_id, status, preview, signature in pending:
+        try:
+            with publication_lock(session):
+                service = _mobile_push_service()
+                if service is not None:
+                    service.record(push_scope, run_id, event_id, status, preview=preview)
+                else:
+                    from tui_gateway.mobile_push import _offline_store
+                    _offline_store(
+                        _hermes_home,
+                        lambda store, sc=push_scope, rid=run_id, eid=event_id, st=status, pv=preview:
+                        store.record(sc, rid, eid, st, preview=pv),
+                    )
+                if session.get("_mobile_push_run_id") == run_id:
+                    session.update(_mobile_push_status=status, _mobile_push_sig=signature)
+        except Exception as error:
+            logger.warning("mobile push deferred completion unavailable (%s)", type(error).__name__)
 
 
 def _mobile_push_finish(session, status):

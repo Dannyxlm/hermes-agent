@@ -1457,6 +1457,7 @@ def _skills_install(rid, params, query):
         log = "\n".join(captured.lines[-12:]).strip()
         return _err(rid, 5031, log.splitlines()[-1] if log else "skill install failed",
                     data={"installed": False, "name": query, "log": log or None})
+    _invalidate_profile_skills_cache(get_hermes_home())
     return _ok(rid, {"installed": True, "name": query})
 
 
@@ -1495,6 +1496,7 @@ def _(rid, params: dict) -> dict:
     with _session_home_scope(_sessions.get(params.get("session_id", "")), cwd=_completion_cwd(params),
                              profile=params.get("profile")):
         result = _tools_mod("agent.skill_commands").reload_skills()
+        _invalidate_profile_skills_cache(get_hermes_home())
     added, removed = result.get("added") or [], result.get("removed") or []
     lines = ["Reloading skills..."] + ([] if added or removed else ["No new skills detected."])
     for label, items in (("Added skills:", added), ("Removed skills:", removed)):

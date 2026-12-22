@@ -106,6 +106,7 @@ def test_manifest_includes_gateway_read_write_middleware_and_read_plane_routes()
         "/api/cron/jobs",
         SNAPSHOT_PATH,
         "/api/sessions/{session_id}/messages",
+        "/api/sessions/{session_id}/messages/{message_id}",
         "/api/profiles/projects/tree",
         "/api/profiles/sessions/sidebar",
         "/api/profiles/sessions",

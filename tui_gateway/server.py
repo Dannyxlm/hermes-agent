@@ -1527,6 +1527,92 @@ def _fast_tier_applies(agent, model: str, provider: str, *, route_known: bool, t
         return False
 
 
+_PROFILE_SKILLS_TTL_SECONDS = 300.0
+_profile_skills_lock = threading.Lock()
+_profile_skills_cache: dict[str, tuple[float, dict[str, list[str]]]] = {}
+_profile_skills_warming: set[str] = set()
+_profile_skills_generation: dict[str, int] = {}
+_profile_skills_global_generation: int = 0
+
+
+def _skills_cache_owner_home(session: dict | None) -> str:
+    raw = (session or {}).get("profile_home")
+    return str(Path(raw).resolve()) if raw else str(Path(get_hermes_home()).resolve())
+
+
+def _invalidate_profile_skills_cache(profile_home=None) -> None:
+    global _profile_skills_global_generation
+    with _profile_skills_lock:
+        if profile_home is None:
+            _profile_skills_cache.clear()
+            _profile_skills_global_generation += 1
+        else:
+            key = str(Path(profile_home).resolve())
+            _profile_skills_cache.pop(key, None)
+            _profile_skills_generation[key] = _profile_skills_generation.get(key, 0) + 1
+
+
+def _start_profile_skills_warm(owner_home: str) -> None:
+    with _profile_skills_lock:
+        if owner_home in _profile_skills_warming:
+            return
+        _profile_skills_warming.add(owner_home)
+        start_gen = (_profile_skills_global_generation, _profile_skills_generation.get(owner_home, 0))
+
+    def _warm_profile_skills() -> None:
+        try:
+            from hermes_cli.banner import get_available_skills
+            with _session_profile_runtime_scope({"profile_home": owner_home}, hydrate_secrets=False):
+                scanned = get_available_skills()
+            if isinstance(scanned, dict):
+                copied = {str(k): list(v) for k, v in scanned.items() if isinstance(v, (list, tuple))}
+                with _profile_skills_lock:
+                    cur_gen = (_profile_skills_global_generation, _profile_skills_generation.get(owner_home, 0))
+                    if cur_gen == start_gen:
+                        _profile_skills_cache[owner_home] = (time.monotonic(), copied)
+        except Exception:
+            logger.debug("async skills warm failed for %s", owner_home, exc_info=True)
+        finally:
+            with _profile_skills_lock:
+                _profile_skills_warming.discard(owner_home)
+
+    threading.Thread(target=_warm_profile_skills, name="tui-skills-warm", daemon=True).start()
+
+
+def _cached_profile_skills(session: dict | None) -> dict[str, list[str]] | None:
+    """Return cached skills for the session's OWN profile, or kick off a per-profile async warm.
+
+    Never blocks ``_session_info()`` on a cold skills-tree scan (which can take ~14 s) and NEVER
+    shares the default launch profile's skills cache across routed profiles. Entries older than
+    ``_PROFILE_SKILLS_TTL_SECONDS`` trigger an async background refresh while returning the cached
+    entry immediately so there is zero hot-path stall.
+    """
+    owner_home = _skills_cache_owner_home(session)
+    now = time.monotonic()
+    with _profile_skills_lock:
+        entry = _profile_skills_cache.get(owner_home)
+    if entry is not None:
+        scanned_at, cached = entry
+        if (now - scanned_at) >= _PROFILE_SKILLS_TTL_SECONDS:
+            _start_profile_skills_warm(owner_home)
+        return {cat: list(names) for cat, names in cached.items()}
+
+    # Adopt the launch-home banner cache ONLY when this session truly owns the launch home.
+    from hermes_cli import banner as _banner_mod
+    from hermes_constants import get_hermes_home_override
+    launch_home = str(Path(_hermes_home).resolve())
+    if owner_home == launch_home and get_hermes_home_override() is None:
+        banner_cached = getattr(_banner_mod, "_available_skills_cache", None)
+        if isinstance(banner_cached, tuple) and banner_cached and isinstance(banner_cached[0], dict):
+            copied = {str(k): list(v) for k, v in banner_cached[0].items() if isinstance(v, (list, tuple))}
+            with _profile_skills_lock:
+                _profile_skills_cache[owner_home] = (now, copied)
+            return {cat: list(names) for cat, names in copied.items()}
+
+    _start_profile_skills_warm(owner_home)
+    return None
+
+
 def _session_info(agent, session: dict | None = None) -> dict:
     if session is None:
         session = next((c for c in _sessions.values() if c.get("agent") is agent), None)
@@ -1598,8 +1684,9 @@ def _session_info(agent, session: dict | None = None) -> dict:
                 name = t["function"]["name"]
                 info["tools"].setdefault(get_toolset_for_tool(name) or "other", []).append(name)
         with contextlib.suppress(Exception):
-            from hermes_cli.banner import get_available_skills
-            info["skills"] = get_available_skills()
+            cached_skills = _cached_profile_skills(sess)
+            if cached_skills is not None:
+                info["skills"] = cached_skills
     info["mcp_servers"] = []
     with contextlib.suppress(Exception):
         from hermes_cli.route_metrics import rpc_info_stage

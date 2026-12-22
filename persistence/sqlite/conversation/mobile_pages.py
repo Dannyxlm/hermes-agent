@@ -97,7 +97,7 @@ def history_page(db: StoreHolder, tip_id: str, chain: Sequence[str], *, before: 
                     JOIN messages chosen ON chosen.id = page.id
                     ORDER BY page.logical_id DESC
                 """, flat_params).fetchall()
-            if token is not None:
+            if token is not None and not conn.in_transaction:
                 cache.publish(token, page_key, rows)
     result = []
     for row in reversed(rows[:limit]):
