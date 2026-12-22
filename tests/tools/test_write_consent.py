@@ -580,3 +580,28 @@ def test_an_oversized_expansion_ends_the_plan_itself(project):
     ops = ShellFileOperations(LocalEnvironment(cwd=str(project)), cwd=str(project))
     plan = ops.plan_replace(str(target), "a b", "z" * (256 * 1024), True, max_bytes=write_consent.MAX_PREVIEW_FILE_BYTES)
     assert "too large to preview" in plan.error
+
+
+def test_local_symlink_identical_content_target_replacement_is_drift(tmp_path):
+    from tools.file_operations_native import entry_snapshot
+
+    target = tmp_path / "real.txt"
+    target.write_text("same-bytes\n")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+
+    before = entry_snapshot(str(link), lambda _p: None)
+    assert before.error is None
+    assert before.kind == "symlink"
+    assert before.target_id is not None
+
+    replacement = tmp_path / "real.new"
+    replacement.write_text("same-bytes\n")
+    replacement.replace(target)
+
+    after = entry_snapshot(str(link), lambda _p: None)
+    assert after.error is None
+    assert after.sha256 == before.sha256
+    assert after.entry_id == before.entry_id
+    assert after.target_id != before.target_id
+    assert after != before

@@ -132,9 +132,11 @@ def entry_snapshot(path: str, denied: Callable[[str], Optional[str]]) -> EntrySn
     except OSError as e:
         return EntrySnapshot(error=f"{path}: {e.strerror or e}")
     link_ctime = (entry.st_ctime_ns,) if kind == "symlink" else ()
+    target_id = (target.st_dev, target.st_ino) if kind == "symlink" and target is not None else None
     return EntrySnapshot(
         kind=kind, target_kind=target_kind, mode=f"{entry.st_mode:o}",
-        entry_id=(entry.st_dev, entry.st_ino, *link_ctime), link_target=link_target, resolved=resolved, sha256=digest)
+        entry_id=(entry.st_dev, entry.st_ino, *link_ctime), target_id=target_id,
+        link_target=link_target, resolved=resolved, sha256=digest)
 
 
 def _bounded_sha256(path: str, expected: os.stat_result) -> str:
