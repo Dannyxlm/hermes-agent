@@ -24,7 +24,11 @@ SCHEMA_VERSION = 2
 _STATS_VERSION = "2"
 _CACHE_SIZE_KIB = -16384  # 16 MiB page cache for multi-GB photo catalogs
 _INITIALIZED = {}
-_SCHEMA_LOCK = threading.Lock()
+_MIGRATION_LOCKS = {}
+_GUARD = threading.Lock()
+# How long a second writer waits for a migration before it is told to retry. The request pool has two
+# workers, so one that waited for the whole backfill would leave none for reads.
+_MIGRATION_WAIT = 1.0
 
 _ROW_BYTES_NEW = "(length(new.preview)+length(CAST(new.text AS BLOB))+length(CAST(new.albums AS BLOB)))"
 _ROW_BYTES_OLD = "(length(old.preview)+length(CAST(old.text AS BLOB))+length(CAST(old.albums AS BLOB)))"
@@ -120,6 +124,34 @@ _SCHEMA_STATEMENTS = (
 )
 
 
+_STATS_OBJECTS = (
+    "catalog_meta", "device_stats",
+    "photo_stats_insert", "photo_stats_delete", "photo_stats_update",
+    "manifest_stats_insert", "manifest_stats_delete", "manifest_stats_update")
+
+
+def _stats_ready(db):
+    """Whether device_stats can be believed: backfilled by this version, and the table and every trigger
+    that keeps it current are still there. The marker alone outlives a dropped table."""
+    present = db.execute(
+        f"SELECT count(*) FROM sqlite_master WHERE name IN ({','.join('?' for _ in _STATS_OBJECTS)})",
+        _STATS_OBJECTS).fetchone()[0]
+    return present == len(_STATS_OBJECTS) and db.execute(
+        "SELECT 1 FROM catalog_meta WHERE key='stats_version' AND value=?", (_STATS_VERSION,)).fetchone() is not None
+
+
+def _rebuild_stats(db, device=None):
+    """Recompute device_stats from the rows themselves, for one device or all of them."""
+    only, args = ("", ()) if device is None else (" WHERE p.device=?", (device,))
+    db.execute("DELETE FROM device_stats" + only.replace("p.", ""), args)
+    db.execute(
+        f"""INSERT INTO device_stats(device, epoch, photo_count, storage_bytes)
+        SELECT m.device, m.epoch, count(*), coalesce(sum({_ROW_BYTES_P}), 0)
+        FROM photos p
+        JOIN manifest m ON m.device=p.device AND m.asset=p.asset AND m.fingerprint=p.fingerprint{only}
+        GROUP BY m.device, m.epoch""", args)
+
+
 def _catalog_identity(path):
     if not path.is_file():
         return None
@@ -137,6 +169,10 @@ class PhotoStorageFull(PhotoError):
 
 class PhotoResetRequired(PhotoError):
     pass
+
+
+class PhotoBusy(PhotoError):
+    """The catalog is being upgraded; the same write succeeds shortly."""
 
 
 def token(value):
@@ -167,13 +203,11 @@ class PhotoCatalog:
         self.free_bytes = free_bytes or (
             lambda: shutil.disk_usage(self.path.parent).free
         )
-        key = str(self.path.absolute())
-        with _SCHEMA_LOCK:
-            identity = _catalog_identity(self.path)
-            if identity is None or _INITIALIZED.get(key) != identity:
-                self._initialize()
-                _INITIALIZED[key] = _catalog_identity(self.path)
-            self._identity = _INITIALIZED[key]
+        if _catalog_identity(self.path) is None:
+            self._migrate()
+        # An existing catalog is opened by whoever uses it: a read needs neither a writable open nor the
+        # current schema, and must not wait for either.
+        self._identity = _catalog_identity(self.path)
 
     def current(self):
         return self._identity == _catalog_identity(self.path)
@@ -185,20 +219,35 @@ class PhotoCatalog:
                 if db is not None:
                     db.close()
 
+    def _migrate(self):
+        """Bring the schema up to date, once per catalog file and process, by one writer at a time."""
+        key = str(self.path.absolute())
+
+        def current():
+            identity = _catalog_identity(self.path)
+            return identity is not None and _INITIALIZED.get(key) == identity
+
+        if current():
+            return
+        with _GUARD:
+            lock = _MIGRATION_LOCKS.setdefault(key, threading.Lock())
+        if not lock.acquire(timeout=_MIGRATION_WAIT):
+            raise PhotoBusy("Photo catalog is being upgraded")
+        try:
+            if not current():
+                self._initialize()
+                _INITIALIZED[key] = _catalog_identity(self.path)
+        finally:
+            lock.release()
+
     def _initialize(self):
-        with self.connection() as db:
+        # One transaction: no other connection ever sees triggers without their baseline.
+        with self._transaction(readonly=False) as db:
+            ready = _stats_ready(db)
             for stmt in _SCHEMA_STATEMENTS:
                 db.execute(stmt)
-            ready = db.execute("SELECT value FROM catalog_meta WHERE key='stats_version'").fetchone()
-            if ready is None or ready[0] != _STATS_VERSION:
-                db.execute("DELETE FROM device_stats")
-                db.execute(
-                    f"""INSERT INTO device_stats(device, epoch, photo_count, storage_bytes)
-                    SELECT m.device, m.epoch, count(*), coalesce(sum({_ROW_BYTES_P}), 0)
-                    FROM photos p
-                    JOIN manifest m ON m.device=p.device AND m.asset=p.asset AND m.fingerprint=p.fingerprint
-                    GROUP BY m.device, m.epoch"""
-                )
+            if not ready:
+                _rebuild_stats(db)
                 db.execute(
                     "INSERT OR REPLACE INTO catalog_meta(key, value) VALUES('stats_version', ?)",
                     (_STATS_VERSION,),
@@ -214,6 +263,9 @@ class PhotoCatalog:
             db.row_factory = sqlite3.Row
             if not readonly:
                 db.execute("PRAGMA journal_mode = WAL")
+                # Without this a REPLACE removes the old row without firing its delete triggers, and
+                # device_stats and photo_text both keep counting it.
+                db.execute("PRAGMA recursive_triggers = ON")
             db.execute("PRAGMA secure_delete = FAST")
             db.execute(f"PRAGMA cache_size = {_CACHE_SIZE_KIB}")
             return db
@@ -223,6 +275,13 @@ class PhotoCatalog:
 
     @contextmanager
     def connection(self, readonly=False):
+        if not readonly:
+            self._migrate()
+        with self._transaction(readonly) as db:
+            yield db
+
+    @contextmanager
+    def _transaction(self, readonly):
         # One exclusive checkout per mode. A WAL reader can run beside the writer.
         with self._locks[readonly]:
             db = self._connections.get(readonly) or self._connect(readonly)
@@ -444,9 +503,8 @@ class PhotoCatalog:
             db.execute(
                 "DELETE FROM manifest WHERE device=? AND epoch!=?", (device, epoch)
             )
-            db.execute(
-                "DELETE FROM device_stats WHERE device=? AND epoch!=?", (device, epoch)
-            )
+            # The one pass per sync that already walks the device: any drift in its counts ends here.
+            _rebuild_stats(db, device)
             db.execute(
                 "UPDATE devices SET finished=?,seen=? WHERE id=?",
                 (time.time(), time.time(), device),
@@ -458,26 +516,17 @@ class PhotoCatalog:
         return " FROM photos p JOIN manifest m ON m.device=p.device AND m.asset=p.asset AND m.fingerprint=p.fingerprint JOIN devices d ON d.id=p.device AND d.epoch=m.epoch WHERE d.enabled=1 AND d.profile=? AND d.id=? "
 
     def _read_stats(self, db, row):
-        try:
-            ready = db.execute(
-                "SELECT 1 FROM catalog_meta WHERE key='stats_version' AND value=?",
-                (_STATS_VERSION,),
+        if not _stats_ready(db):
+            # Not migrated yet, or damaged since: count the rows until a writer has rebuilt the table.
+            return db.execute(
+                f"SELECT count(*),coalesce(sum({_ROW_BYTES_P}),0)" + self._visible(),
+                (row["profile"], row["id"]),
             ).fetchone()
-        except sqlite3.OperationalError:
-            ready = None
-        if ready is not None:
-            stat_row = db.execute(
-                "SELECT photo_count, storage_bytes FROM device_stats WHERE device=? AND epoch=?",
-                (row["id"], row["epoch"]),
-            ).fetchone()
-            if stat_row is None:
-                return 0, 0
-            return max(0, int(stat_row[0])), max(0, int(stat_row[1]))
-        return db.execute(
-            "SELECT count(*),coalesce(sum(length(p.preview)+length(CAST(p.text AS BLOB))+length(CAST(p.albums AS BLOB))),0)"
-            + self._visible(),
-            (row["profile"], row["id"]),
+        stats = db.execute(
+            "SELECT photo_count, storage_bytes FROM device_stats WHERE device=? AND epoch=?",
+            (row["id"], row["epoch"]),
         ).fetchone()
+        return (0, 0) if stats is None else (max(0, int(stats[0])), max(0, int(stats[1])))
 
     def _stats(self, db, row):
         epoch = row["epoch"]

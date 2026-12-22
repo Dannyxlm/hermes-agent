@@ -78,8 +78,9 @@ def test_schema_guard_reinitializes_for_schema_version_or_replaced_file(tmp_path
     photos.PhotoCatalog(path)
     assert sum('CREATE TABLE IF NOT EXISTS devices' in sql for sql in statements) == 1
     monkeypatch.setattr(photos, 'SCHEMA_VERSION', photos.SCHEMA_VERSION + 1)
-    photos.PhotoCatalog(path)
-    photos.PhotoCatalog(path)
+    for _ in range(2):  # an existing catalog is upgraded by its first writer, not by being opened
+        with photos.PhotoCatalog(path).connection():
+            pass
     assert sum('CREATE TABLE IF NOT EXISTS devices' in sql for sql in statements) == 2
     path.rename(tmp_path / 'old.sqlite3')
     photos.PhotoCatalog(path)
@@ -369,3 +370,162 @@ def test_status_uses_o1_device_stats_and_backfills_v1_catalog(tmp_path, monkeypa
     upgraded.disconnect('owner', 'default', DEVICE, SECRET)
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT count(*) FROM device_stats WHERE device=?", (DEVICE,)).fetchone()[0] == 0
+
+
+# ── Reads never wait for, or need, the upgrade ───────────────────────────
+
+V1_STATS_OBJECTS = ('photo_stats_insert', 'photo_stats_delete', 'photo_stats_update',
+                    'manifest_stats_insert', 'manifest_stats_delete', 'manifest_stats_update')
+
+
+def catalog_at(tmp_path, version):
+    """A finished two-photo catalog as version *version* left it on disk, not yet opened by this process."""
+    path = tmp_path / 'catalog.sqlite3'
+    store = photos.PhotoCatalog(path, free_bytes=lambda: 10 * 1024**3)
+    baseline(store)
+    expected = store.status('default', DEVICE)
+    if version == 1:
+        with sqlite3.connect(path) as db:
+            for name in V1_STATS_OBJECTS:
+                db.execute(f'DROP TRIGGER {name}')
+            db.execute('DROP TABLE device_stats')
+            db.execute('DROP TABLE catalog_meta')
+        db.close()
+    photos._INITIALIZED.pop(str(path.absolute()), None)
+    return path, expected
+
+
+def joined(statements):
+    return any('JOIN manifest' in sql and sql.startswith('SELECT count') for sql in statements)
+
+
+@pytest.mark.parametrize('version', [1, 2])
+@pytest.mark.parametrize('operation', ['status', 'devices'])
+def test_a_cold_readonly_catalog_answers_without_a_writable_open(tmp_path, monkeypatch, version, operation):
+    path, expected = catalog_at(tmp_path, version)
+    path.chmod(0o400)
+    statements, connections = traced(monkeypatch)
+    store = photos.PhotoCatalog(path)
+    if operation == 'status':
+        assert store.status('default', DEVICE) == expected
+    else:
+        assert [row['count'] for row in store.devices('default')] == [2]
+    assert connections and all('mode=ro' in name for name, _kwargs in connections)
+    assert joined(statements) is (version == 1)
+
+
+def test_a_read_during_a_migration_answers_and_a_second_writer_is_told_to_retry(tmp_path, monkeypatch):
+    import threading
+
+    path, expected = catalog_at(tmp_path, 1)
+    inside, release = threading.Event(), threading.Event()
+    rebuild = photos._rebuild_stats
+
+    def held(db, device=None):
+        inside.set()
+        assert release.wait(20)
+        rebuild(db, device)
+
+    monkeypatch.setattr(photos, '_rebuild_stats', held)
+    monkeypatch.setattr(photos, '_MIGRATION_WAIT', 0)
+    first = photos.PhotoCatalog(path)
+    migrating = threading.Thread(target=lambda: first.begin('owner', 'default', DEVICE, SECRET, 2))
+    migrating.start()
+    try:
+        assert inside.wait(20)
+        assert first.status('default', DEVICE) == expected
+        second = photos.PhotoCatalog(path)
+        assert second.status('default', DEVICE) == expected
+        with pytest.raises(photos.PhotoBusy):
+            second.begin('owner', 'default', DEVICE, SECRET, 2)
+    finally:
+        release.set()
+        migrating.join(20)
+    assert not migrating.is_alive()
+    with first.connection(readonly=True) as db:
+        assert photos._stats_ready(db)
+
+
+def test_a_catalog_being_upgraded_is_a_retryable_answer():
+    from plugins.cloudseed_mobile.dashboard import plugin_api as api
+
+    def busy():
+        raise photos.PhotoBusy('upgrading')
+    response = api.guarded(busy)
+    assert (response.status_code, response.headers['Retry-After']) == (503, '1')
+
+
+def test_an_interrupted_migration_leaves_the_catalog_as_it_was(tmp_path, monkeypatch):
+    path, expected = catalog_at(tmp_path, 1)
+    store = photos.PhotoCatalog(path)
+    with monkeypatch.context() as broken:
+        def interrupted(*_args):
+            raise sqlite3.OperationalError('interrupted')
+        broken.setattr(photos, '_rebuild_stats', interrupted)
+        with pytest.raises(sqlite3.OperationalError):
+            store.begin('owner', 'default', DEVICE, SECRET, 2)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE '%_stats%'").fetchone()[0] == 0
+    db.close()
+    assert store.status('default', DEVICE) == expected
+    epoch = store.begin('owner', 'default', DEVICE, SECRET, 0)['epoch']
+    assert store.finish('owner', 'default', DEVICE, SECRET, epoch)['complete']
+
+
+@pytest.mark.parametrize('damage', ['DROP TABLE device_stats', 'DROP TRIGGER photo_stats_delete'])
+def test_a_ready_marker_without_its_table_or_triggers_is_not_believed(tmp_path, damage):
+    path, expected = catalog_at(tmp_path, 2)
+    with sqlite3.connect(path) as db:
+        db.execute(damage)
+        if 'TRIGGER' in damage:
+            db.execute('UPDATE device_stats SET photo_count=99')
+    db.close()
+    store = photos.PhotoCatalog(path)
+    assert store.status('default', DEVICE) == expected
+    with store.connection():  # the next writer repairs it
+        pass
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT photo_count FROM device_stats').fetchall() == [(2,)]
+    db.close()
+    assert store.status('default', DEVICE) == expected
+
+
+def test_replace_keeps_counts_and_search_in_step(tmp_path):
+    store = photos.PhotoCatalog(tmp_path / 'catalog.sqlite3', free_bytes=lambda: 10 * 1024**3)
+    epoch = baseline(store)
+
+    def check():
+        with store.connection(readonly=True) as db:
+            counted = db.execute('SELECT photo_count,storage_bytes FROM device_stats WHERE device=?', (DEVICE,)).fetchone()
+            real = db.execute(f'SELECT count(*),coalesce(sum({photos._ROW_BYTES_P}),0)' + store._visible(),
+                              ('default', DEVICE)).fetchone()
+            assert tuple(counted) == tuple(real)
+        return tuple(counted)
+
+    before = check()
+    with store.connection() as db:
+        row = tuple(db.execute('SELECT * FROM photos WHERE asset=?', (item(0)['id'],)).fetchone())
+        db.execute('REPLACE INTO photos VALUES(?,?,?,?,?,?,?,?,?)', (*row[:5], 'giraffe', *row[6:]))
+    assert check() == (before[0], before[1] + len('giraffe') - len('cat'))
+    with store.connection() as db:
+        db.execute('REPLACE INTO manifest VALUES(?,?,?,?)', (DEVICE, item(0)['id'], item(0)['fingerprint'], epoch))
+    assert check()[0] == before[0]
+    assert [p['id'] for p in store.search('default', DEVICE, {'text': 'cat'})['items']] == [item(1)['id']]
+    with store.connection() as db:
+        db.execute('INSERT INTO photo_text(photo_text) VALUES(?)', ('integrity-check',))
+
+
+def test_finish_heals_counts_that_drifted_for_that_device_only(tmp_path):
+    store = photos.PhotoCatalog(tmp_path / 'catalog.sqlite3', free_bytes=lambda: 10 * 1024**3)
+    epoch, other = baseline(store), str(uuid.UUID(int=2))
+    baseline(store, other)
+    expected = store.status('default', DEVICE)
+    with store.connection() as db:
+        db.execute('UPDATE device_stats SET photo_count=7,storage_bytes=1')
+        db.execute("INSERT INTO device_stats VALUES(?,'abandoned',0,0)", (DEVICE,))
+    assert store.status('default', DEVICE)['complete'] is False
+    healed = store.finish('owner', 'default', DEVICE, SECRET, epoch)
+    assert (healed['count'], healed['storage_bytes'], healed['complete']) == (2, expected['storage_bytes'], True)
+    with store.connection(readonly=True) as db:
+        rows = {tuple(r) for r in db.execute('SELECT device,photo_count FROM device_stats')}
+    assert rows == {(DEVICE, 2), (other, 7)}
