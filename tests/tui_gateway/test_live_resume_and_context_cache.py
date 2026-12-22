@@ -115,41 +115,32 @@ def test_live_resume_does_not_hold_resume_lock_waiting_on_history_lock(monkeypat
     busy_sid, busy_key = "sid-busy", "key-busy"
     busy_session = _make_live_session(busy_sid, busy_key)
     monkeypatch.setitem(server._sessions, busy_sid, busy_session)
-    monkeypatch.setattr(server, "_reattach_refusal", lambda rid, sid, sess: None)
-    monkeypatch.setattr(server, "_cancel_ws_orphan_reap", lambda sid: None)
     monkeypatch.setattr(server, "_child_run_active", lambda key, home: False)
-    monkeypatch.setattr(server, "_pending_approval_request_payload", lambda key: None)
-    monkeypatch.setattr(server, "_pending_connection_request_payload", lambda sid: None)
-    monkeypatch.setattr(server, "_open_requests", lambda sid: [])
+    turn_lock, asked = busy_session["history_lock"], threading.Event()
 
-    busy_session["history_lock"].acquire()
-    resumed = threading.Event()
+    class AnnouncedLock:
+        """Signals once the resume has reached the lock the turn is holding."""
+
+        def __enter__(self):
+            asked.set()
+            return turn_lock.__enter__()
+
+        def __exit__(self, *exc):
+            return turn_lock.__exit__(*exc)
+
+    busy_session["history_lock"] = AnnouncedLock()
     out = {}
-
-    def run_busy():
-        out["resp"] = server._resume_reuse_live(_make_resume_ctx("r-busy", busy_key), busy_sid, busy_session)
-        resumed.set()
-
-    t = threading.Thread(target=run_busy)
-    t.start()
-    try:
-        # Give the worker time to pass _reattach_live_locked and block on busy_session["history_lock"].
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if server._session_resume_lock.acquire(blocking=False):
-                server._session_resume_lock.release()
-                break
-            time.sleep(0.01)
-        assert not resumed.is_set()
-        assert server._session_resume_lock.acquire(blocking=False), (
-            "_session_resume_lock must already be released before acquiring history_lock"
-        )
+    worker = threading.Thread(target=lambda: out.update(
+        server._resume_reuse_live(_make_resume_ctx("r-busy", busy_key), busy_sid, busy_session)))
+    with turn_lock:
+        worker.start()
+        assert asked.wait(20)
+        assert server._session_resume_lock.acquire(timeout=20)
         server._session_resume_lock.release()
-    finally:
-        busy_session["history_lock"].release()
-        t.join(timeout=5)
+        assert worker.is_alive()
+    worker.join(20)
 
-    assert out["resp"]["result"]["session_id"] == busy_sid
+    assert out["result"]["session_id"] == busy_sid
 
 
 def test_context_breakdown_cache_hits_and_invalidates(tmp_path, monkeypatch):

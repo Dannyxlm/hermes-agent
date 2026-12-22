@@ -963,10 +963,12 @@ def _rebind_submit_transport(rid, sid, session, params):
                     raise ValueError("runtime changed")
             except (ValueError, FileNotFoundError, KeyError):
                 return None, _err(rid, 4400, "mobile runtime changed; reopen canonical Bot Chat")
-        if (refusal := _reattach_refusal(rid, sid, session)) is not None:
-            return None, refusal
-        if (t := current_transport()) is not None:
-            _rebind_live_transport(sid, session, t)
+        with _sessions_lock:  # the reapers claim under this lock alone
+            if (refusal := _reattach_refusal(rid, sid, session)) is not None:
+                return None, refusal
+            if (t := current_transport()) is not None:
+                _rebind_live_transport(sid, session, t)
+        if t is not None:
             user_device_sidecar.note(sid, t)  # the submitting socket's computer is the chat's device
     return t, None
 

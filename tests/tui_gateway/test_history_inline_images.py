@@ -12,6 +12,8 @@ Contract: the SAME stored row inlines its data URI by default and renders ``[ima
 when asked; non-image content is byte-identical either way.
 """
 
+import threading
+
 import pytest
 
 import tui_gateway.server as srv
@@ -96,7 +98,7 @@ def test_resume_live_reattach_carries_the_switch(tmp_path, monkeypatch, inline_i
     record = {
         # In-memory history (no DB rows for the key): the payload projects from session["history"].
         "history": list(IMAGE_TURN), "display_history_prefix": [], "last_active": 0.0, "running": False,
-        "session_key": "live-img", "source": "desktop",
+        "session_key": "live-img", "source": "desktop", "history_lock": threading.Lock(),
     }
     monkeypatch.setattr(srv, "_get_db", lambda: db)
     monkeypatch.setattr(srv, "_find_live_session_by_key", lambda key, *_a: ("live-sid", record))
