@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import difflib
+from datetime import datetime
 import hashlib
 import json
 import logging
@@ -1359,6 +1360,33 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
     def _entry_denied(path: str) -> Optional[str]:
         return get_read_block_error(path) or get_write_denied_error(path)
 
+    @staticmethod
+    def _valid_stat_line(stat_line: str, *, is_symlink: bool) -> bool:
+        if not is_symlink:
+            return bool(re.fullmatch(r"[0-9a-f]+ -?\d+ \d+", stat_line))
+        m = re.fullmatch(r"[0-9a-f]+ -?\d+ \d+ (.+)", stat_line)
+        if not m:
+            return False
+        raw = m.group(1)
+        if re.fullmatch(r"\d+(?:\.\d{1,9})?", raw):
+            return True
+        ts = re.fullmatch(
+            r"(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?(?: ([+-])(\d{2})(\d{2})| (?:UTC|GMT)|Z)?",
+            raw,
+        )
+        if not ts:
+            return False
+        date_part, time_part, sign, tz_h, tz_m = ts.groups()
+        try:
+            datetime.fromisoformat(f"{date_part}T{time_part}")
+        except ValueError:
+            return False
+        if sign is not None:
+            h, mins = int(tz_h), int(tz_m)
+            if h > 14 or mins > 59 or (h == 14 and mins > 0):
+                return False
+        return True
+
     def _shell_entry_snapshot(self, path: str, vetted: str) -> EntrySnapshot:
         """One fenced round-trip. The content is hashed only when the entry leads to ``vetted``, the real path
         policy has passed, and then from there; otherwise the snapshot carries no hash."""
@@ -1387,8 +1415,7 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         if (target == "file" or entry == "symlink") and not resolved:
             return EntrySnapshot(error=f"{path}: the terminal environment cannot tell where it leads")
         # What exists is bound by its inode, never by its bytes alone, so no usable stat means no identity.
-        link_ctime = " .+" if entry == "symlink" else ""
-        if ((entry != "absent" and not re.fullmatch(rf"[0-9a-f]+ -?\d+ \d+{link_ctime}", stat_line))
+        if ((entry != "absent" and not self._valid_stat_line(stat_line, is_symlink=(entry == "symlink")))
                 or (entry == "symlink" and target != "absent" and not re.fullmatch(r"-?\d+ \d+", target_stat))):
             return EntrySnapshot(error=f"{path}: the terminal environment cannot tell which file it is")
         hashed, *digest = answer.split() or [""]

@@ -605,3 +605,38 @@ def test_local_symlink_identical_content_target_replacement_is_drift(tmp_path):
     assert after.entry_id == before.entry_id
     assert after.target_id != before.target_id
     assert after != before
+
+
+@pytest.mark.parametrize("bad_ctime", ["?", "%z", "garbage", "2026-12-22", "-1", "2026-99-99 99:99:99 +9999", "2026-02-30 12:00:00 +0000", "2026-12-22 12:00:00 +1500"])
+def test_remote_symlink_rejects_malformed_ctime_metadata(bad_ctime):
+    from tools.file_operations import ShellFileOperations
+
+    ops = ShellFileOperations(object())
+    ops._fenced_read = lambda *_a, **_kw: (
+        ["symlink", "file", f"a1ff 10 20 {bad_ctime}", "10 30", "/real.txt", "/real.txt", "vetted aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        0,
+        type("R", (), {"cwd_error": None})(),
+    )
+    snap = ops._shell_entry_snapshot("/link.txt", "/real.txt")
+    assert snap.error is not None
+
+
+@pytest.mark.parametrize("good_ctime", [
+    "2026-09-05 03:06:44.980000000 -0400",
+    "2026-12-22 04:53:17 +0000",
+    "2026-12-22 04:53:17Z",
+    "1797915792.123456789",
+    "1797915792",
+])
+def test_remote_symlink_accepts_valid_gnu_and_bsd_ctime_metadata(good_ctime):
+    from tools.file_operations import ShellFileOperations
+
+    ops = ShellFileOperations(object())
+    ops._fenced_read = lambda *_a, **_kw: (
+        ["symlink", "file", f"a1ff 10 20 {good_ctime}", "10 30", "/real.txt", "/real.txt", "vetted aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        0,
+        type("R", (), {"cwd_error": None})(),
+    )
+    snap = ops._shell_entry_snapshot("/link.txt", "/real.txt")
+    assert snap.error is None
+    assert snap.target_id == ("10", "30")
