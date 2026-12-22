@@ -3029,7 +3029,22 @@ export interface PendingApproval {
   smart_denied?: boolean | null
   choices?: string[] | null
   tool_name?: string | null
+  change?: 'create' | 'edit' | 'delete' | null
+  paths?: string[] | null
+  diff?: string | null
+  diff_truncated?: boolean | null
+  additions?: number | null
+  deletions?: number | null
+  reason?: string | null
+  requester?: ApprovalRequester | null
   [key: string]: unknown
+}
+/** Optional subagent/teammate attribution when a delegated child triggers an approval. */
+export interface ApprovalRequester {
+  profile?: string | null
+  kind?: 'agent' | 'subagent' | null
+  name?: string | null
+  task?: string | null
 }
 export interface ApprovalReceivedParams {
   session_id: string
@@ -4239,6 +4254,14 @@ export interface MobilePendingApproval {
   smart_denied?: boolean | null
   choices?: string[] | null
   tool_name?: string | null
+  change?: 'create' | 'edit' | 'delete' | null
+  paths?: string[] | null
+  diff?: string | null
+  diff_truncated?: boolean | null
+  additions?: number | null
+  deletions?: number | null
+  reason?: string | null
+  requester?: ApprovalRequester | null
   scoped_approval_response?: number | null
   request_epoch?: string | null
   request_revision?: number | null
@@ -7864,6 +7887,14 @@ export interface ApprovalRequestParams {
   access?: ApprovalAccessLevel | null
   host?: string | null
   label?: string | null
+  change?: 'create' | 'edit' | 'delete' | null
+  paths?: string[] | null
+  diff?: string | null
+  diff_truncated?: boolean | null
+  additions?: number | null
+  deletions?: number | null
+  reason?: string | null
+  requester?: ApprovalRequester | null
   [key: string]: unknown
 }
 export type ApprovalKind = 'command' | 'access' | 'network' | 'terminal' | 'tool' | 'payment' | 'mcp_trust' | 'mcp_elicitation'

@@ -18,6 +18,7 @@ from pathlib import Path
 from agent.file_safety import deny_key, get_nt_namespace_error, is_pseudo_filesystem_write_path
 from hermes_constants import get_hermes_home, named_profile_home
 from tools import file_state
+from tools.approval_diff import current_requester
 from tools.binary_extensions import (
     has_binary_extension,
     has_opaque_document_extension,
@@ -318,7 +319,12 @@ _APPROVAL_UNAVAILABLE = "requires approval but the approval subsystem is unavail
 _NO_HUMAN = "requires approval but no interactive user or gateway is present to approve it."
 
 
-def _request_protected_instruction_approval(reasons: list[str], task_id: str = "default") -> str | None:
+def _request_protected_instruction_approval(
+    reasons: list[str],
+    task_id: str = "default",
+    *,
+    extra_approval_data: dict | None = None,
+) -> str | None:
     """Ask the human to approve a write to protected instruction file(s); ``None`` when approved.
 
     Deliberately NOT routed through ``_run_approval_gate`` (honors --yolo and
@@ -359,8 +365,15 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
             "pattern_key": "protected_instruction_file",
             "pattern_keys": ["protected_instruction_file"],
             "description": description,
+            "reason": "This file steers future agents, so it always asks.",
             "allow_permanent": False,
             "allow_session": False}
+        if extra_approval_data:
+            for key, value in extra_approval_data.items():
+                if key not in approval_data and value is not None:
+                    approval_data[key] = value
+        if "requester" not in approval_data and (req := current_requester()):
+            approval_data["requester"] = req
         decision = _await_gateway_decision(session_key, notify_cb, approval_data, surface="gateway")
         if decision.get("notify_failed"):
             return blocked.format(why="requires approval but the approval request could not be delivered.")
@@ -401,7 +414,12 @@ def _request_protected_instruction_approval(reasons: list[str], task_id: str = "
     return timed_out if timed else denied
 
 
-def _check_protected_instruction_write(paths: list[str], task_id: str = "default") -> str | None:
+def _check_protected_instruction_write(
+    paths: list[str],
+    task_id: str = "default",
+    *,
+    preview_builder=None,
+) -> str | None:
     """Gate a write/patch touching protected instruction files. ONE protected file gates
     the ENTIRE multi-file patch (one prompt, all-or-nothing)."""
     enabled, extra = _protected_instruction_config()
@@ -411,7 +429,8 @@ def _check_protected_instruction_write(paths: list[str], task_id: str = "default
                            for p in paths) if r]
     if not reasons:
         return None
-    return _request_protected_instruction_approval(reasons, task_id)
+    preview_extra = preview_builder() if callable(preview_builder) else None
+    return _request_protected_instruction_approval(reasons, task_id, extra_approval_data=preview_extra)
 
 
 # Approval key -> (prompt noun, why it is gated). One key per class so an approve-always for one
@@ -423,7 +442,12 @@ _APPROVAL_WRITE_CLASSES = {
 }
 
 
-def _check_approval_required_write(paths: list[str], task_id: str = "default") -> str | None:
+def _check_approval_required_write(
+    paths: list[str],
+    task_id: str = "default",
+    *,
+    preview_builder=None,
+) -> str | None:
     """Gate a write/patch touching an approval-required path (``~/.ssh/config`` can steer
     execution via ``ProxyCommand``; shell rc files run at login). Routine gate: once/session/always,
     honors --yolo, fail-closed without an interactive/gateway channel. Each class is gated under
@@ -443,6 +467,11 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
         if key := write_approval_key(resolved):
             by_key.setdefault(key, []).append(p)
 
+    if not by_key:
+        return None
+
+    preview_extra = preview_builder() if callable(preview_builder) else None
+
     for pattern_key, targets in by_key.items():
         noun, why_gated = _APPROVAL_WRITE_CLASSES[pattern_key]
         display_targets = ", ".join(dict.fromkeys(targets))
@@ -456,6 +485,12 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
             import approval.gate as _approval
         except Exception:
             return blocked.format(why=_APPROVAL_UNAVAILABLE)
+
+        extra_data = {"reason": f"{why_gated}, so writes require your approval."}
+        if isinstance(preview_extra, dict):
+            for k, v in preview_extra.items():
+                if k not in extra_data and v is not None:
+                    extra_data[k] = v
 
         result = _approval._run_approval_gate(
             pattern_key=pattern_key,
@@ -474,7 +509,8 @@ def _check_approval_required_write(paths: list[str], task_id: str = "default") -
                     "approvals.unattended_mode: approve in config.yaml."),
             autoapprove_log_prefix=pattern_key,
             fail_closed_when_no_human=True,
-            no_human_block_message=blocked.format(why=_NO_HUMAN))
+            no_human_block_message=blocked.format(why=_NO_HUMAN),
+            extra_approval_data=extra_data)
         if not result.get("approved"):
             return result.get("message") or blocked.format(why="was denied.")
     return None

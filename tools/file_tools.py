@@ -31,6 +31,8 @@ from tools.file_operations_common import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing, settle_tail, tail_offset,
     tail_request, tail_start)
 from tools import file_state
+from tools.approval_diff import (
+    build_patch_replace_preview, build_patch_v4a_preview, build_write_file_preview, verify_fingerprints)
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
@@ -836,7 +838,7 @@ def _resolve_or_none(filepath: str, task_id: str, *, entry: bool = False) -> str
 
 
 def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: str,
-                          cross_profile: bool) -> str | None:
+                          cross_profile: bool, *, preview_builder=None) -> str | None:
     """Run the shared write/patch guards in order; return the first error string.
 
     Order matters: hard denies (sensitive path, mirror) and the corruption
@@ -852,8 +854,8 @@ def _write_precheck_error(paths: list[str], content_paths: list[str], task_id: s
         err = _check_binary_document_write(p, task_id)
         if err:
             return err
-    return (_check_protected_instruction_write(paths, task_id)
-            or _check_approval_required_write(paths, task_id))
+    return (_check_protected_instruction_write(paths, task_id, preview_builder=preview_builder)
+            or _check_approval_required_write(paths, task_id, preview_builder=preview_builder))
 
 
 def _edit_warnings(paths: list[str], path_to_resolved: dict, task_id: str) -> list[str]:
@@ -927,6 +929,39 @@ def _whole_file_rewrite_hint(task_id: str, resolved: str | None, new_content: st
     )
 
 
+def _preview_file_ops(task_id: str):
+    """Best-effort file_ops lookup for approval-diff previews; None if backend is not ready."""
+    try:
+        return _get_file_ops(task_id)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _make_patch_preview_builder(
+    shape: PatchShape, path: str | None, old_string: str | None, new_string: str | None,
+    replace_all: bool, patch: str | None, paths_to_check: list[str],
+    path_to_resolved: dict[str, Optional[str]], task_id: str,
+    fingerprints: dict[str, tuple[bool, str | None]], preview_cache: list[dict],
+):
+    """Lazy approval-preview builder for ``patch_tool`` (runs only if a write guard triggers)."""
+    def _build() -> dict:
+        if fingerprints:
+            return preview_cache[0]
+        fops = _preview_file_ops(task_id)
+        if shape is PatchShape.REPLACE and path:
+            extra, fps = build_patch_replace_preview(
+                path, old_string, new_string, replace_all, resolved=path_to_resolved.get(path), file_ops=fops,
+            )
+        else:
+            extra, fps = build_patch_v4a_preview(
+                paths_to_check, patch or "", resolved_map=path_to_resolved, file_ops=fops,
+            )
+        fingerprints.update(fps)
+        preview_cache[0] = extra
+        return extra
+    return _build
+
+
 def write_file_tool(path: str, content: str, task_id: str = "default",
                     cross_profile: bool = False,
                     session_id: str | None = None) -> str:
@@ -937,61 +972,83 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
     cross-PROFILE guard it was named for no longer exists).
     """
     # write_file checks the binary-document guard before the mirror guard.
-    err = (_check_sensitive_path(path, task_id)
-           or _check_binary_document_write(path, task_id)
-           or _check_protected_instruction_write([path], task_id)
-           or _check_approval_required_write([path], task_id)
-           or (None if cross_profile else _check_cross_profile_path(path, task_id)))
-    if not err and _is_internal_file_tool_content(content):
-        err = ("Refusing to write internal read_file display text as file content. "
-               "Strip read_file line-number prefixes or reconstruct the intended "
-               "file contents before writing.")
-    if err:
-        return tool_error(err)
-    try:
-        # Resolution failure falls back to the legacy unlocked path (the write
-        # still proceeds; the per-task staleness check still runs).
-        _resolved = _resolve_or_none(path, task_id)
-        path_to_resolved = {path: _resolved}
-        with ExitStack() as _lock:
-            if _resolved:
-                # Per-path lock serializes read→modify→write across concurrent
-                # subagents; different paths stay fully parallel.
-                _lock.enter_context(file_state.lock_path(_resolved))
-            # A whole-file overwrite of content this task never saw, or that
-            # changed since, is refused HERE — before the write — instead of
-            # warning after the clobber (#65604). Nothing below runs.
-            blocker = _stale_overwrite_blocker(path, _resolved, task_id)
-            if blocker:
-                return json.dumps(_stale_write_refusal(path, blocker, _resolved), ensure_ascii=False)
-            warnings = _edit_warnings([path], path_to_resolved, task_id)
-            rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
-            result = _get_file_ops(task_id).write_file(_resolved or path, content)
-            result_dict = result.to_dict()
-            if warnings:
-                result_dict["_warning"] = warnings[0]
-            if rewrite_hint and not result_dict.get("error"):
-                result_dict["hint"] = rewrite_hint
-            if _resolved:
-                # Always report the ABSOLUTE path written so a wrong-cwd mismatch
-                # is visible in the response instead of silently landing elsewhere.
-                result_dict["resolved_path"] = _resolved
-            if result_dict.get("error"):
-                _update_read_timestamp(path, task_id)
-            else:
+    _resolved = _resolve_or_none(path, task_id)
+    _approval_fingerprints: dict[str, tuple[bool, str | None]] = {}
+
+    def _build_preview() -> dict:
+        if _approval_fingerprints:
+            # Reuse the first preview in this attempt when both guards inspect the same write.
+            return _preview_cache[0]
+        extra, fps = build_write_file_preview(path, content, resolved=_resolved, file_ops=_preview_file_ops(task_id))
+        _approval_fingerprints.update(fps)
+        _preview_cache[0] = extra
+        return extra
+
+    _preview_cache: list[dict] = [{}]
+    for _attempt in range(2):
+        _approval_fingerprints.clear()
+        _preview_cache[0] = {}
+        err = (_check_sensitive_path(path, task_id)
+               or _check_binary_document_write(path, task_id)
+               or _check_protected_instruction_write([path], task_id, preview_builder=_build_preview)
+               or _check_approval_required_write([path], task_id, preview_builder=_build_preview)
+               or (None if cross_profile else _check_cross_profile_path(path, task_id)))
+        if not err and _is_internal_file_tool_content(content):
+            err = ("Refusing to write internal read_file display text as file content. "
+                   "Strip read_file line-number prefixes or reconstruct the intended "
+                   "file contents before writing.")
+        if err:
+            return tool_error(err)
+        try:
+            # Resolution failure falls back to the legacy unlocked path (the write
+            # still proceeds; the per-task staleness check still runs).
+            path_to_resolved = {path: _resolved}
+            with ExitStack() as _lock:
                 if _resolved:
-                    result_dict["files_modified"] = [_resolved]
-                    # Own write = current whole-file content: consecutive
-                    # same-task writes stay unblocked (patch_tool carries it).
-                    _mark_full_write_baseline(_resolved, task_id, getattr(result, "_content_sha256", None))
-                _note_edited(task_id, [path], path_to_resolved, session_id)
-        return json.dumps(result_dict, ensure_ascii=False)
-    except Exception as e:
-        if _is_expected_write_exception(e):
-            logger.debug("write_file expected denial: %s: %s", type(e).__name__, e)
-        else:
-            logger.error("write_file error: %s: %s", type(e).__name__, e, exc_info=True)
-        return tool_error(str(e))
+                    # Per-path lock serializes read→modify→write across concurrent
+                    # subagents; different paths stay fully parallel.
+                    _lock.enter_context(file_state.lock_path(_resolved))
+                if _approval_fingerprints and not verify_fingerprints(_approval_fingerprints, _preview_file_ops(task_id)):
+                    if _attempt == 0:
+                        continue  # target changed on disk while waiting for approval; re-ask with fresh diff
+                    return tool_error(
+                        f"BLOCKED: {path} changed on disk while awaiting approval; "
+                        "re-read the file and request approval again.")
+                # A whole-file overwrite of content this task never saw, or that
+                # changed since, is refused HERE — before the write — instead of
+                # warning after the clobber (#65604). Nothing below runs.
+                blocker = _stale_overwrite_blocker(path, _resolved, task_id)
+                if blocker:
+                    return json.dumps(_stale_write_refusal(path, blocker, _resolved), ensure_ascii=False)
+                warnings = _edit_warnings([path], path_to_resolved, task_id)
+                rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
+                result = _get_file_ops(task_id).write_file(_resolved or path, content)
+                result_dict = result.to_dict()
+                if warnings:
+                    result_dict["_warning"] = warnings[0]
+                if rewrite_hint and not result_dict.get("error"):
+                    result_dict["hint"] = rewrite_hint
+                if _resolved:
+                    # Always report the ABSOLUTE path written so a wrong-cwd mismatch
+                    # is visible in the response instead of silently landing elsewhere.
+                    result_dict["resolved_path"] = _resolved
+                if result_dict.get("error"):
+                    _update_read_timestamp(path, task_id)
+                else:
+                    if _resolved:
+                        result_dict["files_modified"] = [_resolved]
+                        # Own write = current whole-file content: consecutive
+                        # same-task writes stay unblocked (patch_tool carries it).
+                        _mark_full_write_baseline(_resolved, task_id, getattr(result, "_content_sha256", None))
+                    _note_edited(task_id, [path], path_to_resolved, session_id)
+            return json.dumps(result_dict, ensure_ascii=False)
+        except Exception as e:
+            if _is_expected_write_exception(e):
+                logger.debug("write_file expected denial: %s: %s", type(e).__name__, e)
+            else:
+                logger.error("write_file error: %s: %s", type(e).__name__, e, exc_info=True)
+            return tool_error(str(e))
+    return tool_error(f"BLOCKED: {path} changed on disk while awaiting approval.")
 
 
 def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[str]] | str:
@@ -1023,6 +1080,33 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
     return paths, content_paths, entry_paths
 
 
+def _attach_patch_not_found_hint(
+    result_dict: dict, shape: PatchShape, path: str | None,
+    path_to_resolved: dict[str, Optional[str]], task_id: str,
+) -> None:
+    """Attach find-and-replace escalation or recovery hint when ``old_string`` is missing."""
+    err = result_dict.get("error")
+    if not err or "Could not find" not in str(err):
+        return
+    failure_count = (
+        _record_patch_failure(task_id, path_to_resolved.get(path) or path)
+        if shape is PatchShape.REPLACE and path else 0
+    )
+    if failure_count >= 3:
+        result_dict["_hint"] = (
+            f"This is failure #{failure_count} patching {path!r}. "
+            "Stop retrying with variations of the same old_string. "
+            "Either: (1) re-read the file fresh to verify current "
+            "content, (2) use a longer / more unique old_string with "
+            "surrounding context lines, or (3) re-read the file in "
+            "full, then use write_file to replace it if the targeted "
+            "region is hard to anchor.")
+    elif "Did you mean one of these sections?" not in str(err):
+        result_dict["_hint"] = (
+            "old_string not found. Use read_file to verify the current "
+            "content, or search_files to locate the text.")
+
+
 def patch_tool(mode: str | None = None, path: str | None = None, old_string: str | None = None,
                new_string: str | None = None, replace_all: bool = False, patch: str | None = None,
                task_id: str = "default", cross_profile: bool = False,
@@ -1049,77 +1133,77 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
         _paths_to_check += collected[0]
         _content_write_paths += collected[1]
         _entry_paths = collected[2]
-    precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile)
-    if precheck_err:
-        return tool_error(precheck_err)
-    try:
-        # Lock paths in sorted, deduplicated order so concurrent callers with
-        # overlapping multi-file patches can't deadlock (every caller locks in
-        # the same order). An unresolvable path is simply not locked.
-        _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
-        _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
-        with ExitStack() as _locks:
-            for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
-                _locks.enter_context(file_state.lock_path(_r))
-            stale_warnings = _edit_warnings(_paths_to_check, _path_to_resolved, task_id)
-            file_ops = _get_file_ops(task_id)
-            # Whole-file knowledge held BEFORE the patch reads, under the same locks. Like
-            # every baseline check it stats the host path, so a sandbox path carries nothing.
-            _known = _known_full_content_sha256(_path_to_resolved.values(), task_id)
+    _path_to_resolved: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id) for _p in _paths_to_check}
+    _path_to_entry: dict[str, Optional[str]] = {_p: _resolve_or_none(_p, task_id, entry=True) for _p in _entry_paths}
+    _approval_fingerprints: dict[str, tuple[bool, str | None]] = {}
+    _preview_cache: list[dict] = [{}]
+    _build_patch_preview = _make_patch_preview_builder(
+        shape, path, old_string, new_string, replace_all, patch,
+        _paths_to_check, _path_to_resolved, task_id, _approval_fingerprints, _preview_cache,
+    )
 
-            # Hand the shell layer the RESOLVED targets so both layers agree on
-            # which file is edited even when the shell's cwd differs.
-            if shape is PatchShape.REPLACE:
-                if not path:
-                    return tool_error("path required")
-                if old_string is None or new_string is None:
-                    return tool_error("old_string and new_string required")
-                _replace_target = _path_to_resolved.get(path) or path
-                result = file_ops.patch_replace(_replace_target, old_string, new_string, replace_all)
-            else:
-                if patch is None:
-                    return tool_error(PATCH_SHAPE_ERROR)
-                result = file_ops.patch_v4a(
-                    _rewrite_v4a_patch_paths_for_host(patch, _path_to_resolved, _path_to_entry, file_ops, task_id))
+    for _attempt in range(2):
+        _approval_fingerprints.clear()
+        _preview_cache[0] = {}
+        precheck_err = _write_precheck_error(
+            _paths_to_check, _content_write_paths, task_id, cross_profile, preview_builder=_build_patch_preview,
+        )
+        if precheck_err:
+            return tool_error(precheck_err)
+        try:
+            # Lock paths in sorted, deduplicated order so concurrent callers with
+            # overlapping multi-file patches can't deadlock (every caller locks in
+            # the same order). An unresolvable path is simply not locked.
+            with ExitStack() as _locks:
+                for _r in sorted({_r for _r in (*_path_to_resolved.values(), *_path_to_entry.values()) if _r}):
+                    _locks.enter_context(file_state.lock_path(_r))
+                if _approval_fingerprints and not verify_fingerprints(_approval_fingerprints, _preview_file_ops(task_id)):
+                    if _attempt == 0:
+                        continue  # target changed on disk while waiting for approval; re-ask with fresh diff
+                    return tool_error(
+                        "BLOCKED: target file(s) changed on disk while awaiting approval; "
+                        "re-read and request approval again.")
+                stale_warnings = _edit_warnings(_paths_to_check, _path_to_resolved, task_id)
+                file_ops = _get_file_ops(task_id)
+                # Whole-file knowledge held BEFORE the patch reads, under the same locks. Like
+                # every baseline check it stats the host path, so a sandbox path carries nothing.
+                _known = _known_full_content_sha256(_path_to_resolved.values(), task_id)
 
-            result_dict = result.to_dict()
-            if stale_warnings:
-                result_dict["_warning"] = " | ".join(stale_warnings)
-            if not result_dict.get("error"):
-                # Report the ABSOLUTE path(s) actually patched so a wrong-cwd
-                # mismatch is visible instead of silently landing elsewhere.
-                _resolved_modified = [_path_to_entry.get(_p) or _path_to_resolved.get(_p) or _p
-                                      for _p in _paths_to_check]
-                result_dict["files_modified"] = _resolved_modified
-                if len(_resolved_modified) == 1:
-                    result_dict["resolved_path"] = _resolved_modified[0]
-                _note_edited(task_id, _paths_to_check, _path_to_resolved, session_id)
-                _carry_full_write_baselines(task_id, _known, getattr(result, "_writes", ()), _path_to_resolved)
-                # Clear failure counters so a future miss starts a fresh count.
-                _reset_patch_failures(task_id, [_r for _r in _path_to_resolved.values() if _r])
-        # old_string-not-found hint. Failure escalation is tracked for
-        # find-and-replace only (V4A misses are rare); the generic hint is suppressed when
-        # patch_replace already attached a richer "Did you mean?" snippet.
-        if result_dict.get("error") and "Could not find" in str(result_dict["error"]):
-            failure_count = 0
-            if shape is PatchShape.REPLACE and path:
-                failure_count = _record_patch_failure(task_id, _path_to_resolved.get(path) or path)
-            if failure_count >= 3:
-                result_dict["_hint"] = (
-                    f"This is failure #{failure_count} patching {path!r}. "
-                    "Stop retrying with variations of the same old_string. "
-                    "Either: (1) re-read the file fresh to verify current "
-                    "content, (2) use a longer / more unique old_string with "
-                    "surrounding context lines, or (3) re-read the file in "
-                    "full, then use write_file to replace it if the targeted "
-                    "region is hard to anchor.")
-            elif "Did you mean one of these sections?" not in str(result_dict["error"]):
-                result_dict["_hint"] = (
-                    "old_string not found. Use read_file to verify the current "
-                    "content, or search_files to locate the text.")
-        return json.dumps(result_dict, ensure_ascii=False)
-    except Exception as e:
-        return tool_error(str(e))
+                # Hand the shell layer the RESOLVED targets so both layers agree on
+                # which file is edited even when the shell's cwd differs.
+                if shape is PatchShape.REPLACE:
+                    if not path:
+                        return tool_error("path required")
+                    if old_string is None or new_string is None:
+                        return tool_error("old_string and new_string required")
+                    _replace_target = _path_to_resolved.get(path) or path
+                    result = file_ops.patch_replace(_replace_target, old_string, new_string, replace_all)
+                else:
+                    if patch is None:
+                        return tool_error(PATCH_SHAPE_ERROR)
+                    result = file_ops.patch_v4a(
+                        _rewrite_v4a_patch_paths_for_host(patch, _path_to_resolved, _path_to_entry, file_ops, task_id))
+
+                result_dict = result.to_dict()
+                if stale_warnings:
+                    result_dict["_warning"] = " | ".join(stale_warnings)
+                if not result_dict.get("error"):
+                    # Report the ABSOLUTE path(s) actually patched so a wrong-cwd
+                    # mismatch is visible instead of silently landing elsewhere.
+                    _resolved_modified = [_path_to_entry.get(_p) or _path_to_resolved.get(_p) or _p
+                                          for _p in _paths_to_check]
+                    result_dict["files_modified"] = _resolved_modified
+                    if len(_resolved_modified) == 1:
+                        result_dict["resolved_path"] = _resolved_modified[0]
+                    _note_edited(task_id, _paths_to_check, _path_to_resolved, session_id)
+                    _carry_full_write_baselines(task_id, _known, getattr(result, "_writes", ()), _path_to_resolved)
+                    # Clear failure counters so a future miss starts a fresh count.
+                    _reset_patch_failures(task_id, [_r for _r in _path_to_resolved.values() if _r])
+            _attach_patch_not_found_hint(result_dict, shape, path, _path_to_resolved, task_id)
+            return json.dumps(result_dict, ensure_ascii=False)
+        except Exception as e:
+            return tool_error(str(e))
+    return tool_error("BLOCKED: target file(s) changed on disk while awaiting approval.")
 
 
 def search_tool(pattern: str, target: str = "content", path: str = ".",
