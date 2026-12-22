@@ -1231,7 +1231,8 @@ class _TargetDelivery:
     live_retryable: Optional[bool] = None
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
     run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
-    reply_header: Optional[str] = None  # title-only send: the header its text leaves out, for reply framing
+    title_only_text: Optional[str] = None  # what the live lane shows instead of the normal text
+    reply_header: Optional[str] = None  # the header ``title_only_text`` leaves out, for reply framing
 
     @property
     def is_relay(self) -> bool:
@@ -1691,7 +1692,7 @@ def _deliver_standalone(
         target_errors.append(err)
         delivery_errors.extend(target_errors)
         # A partial split send: replies to the chunks that landed are framed as a past report too.
-        record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result or {}, t.reply_header)
+        record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result or {})
         if t.standalone_in_flight:
             # The payload may be on screen (in full or in part); queueing it would let the
             # redelivery sweep post it twice. Possible loss over certain duplication: surface the
@@ -1715,7 +1716,7 @@ def _deliver_standalone(
         delivery_errors.append(msg)
     logger.info("Job '%s': delivered to %s:%s", job["id"], t.platform_name, t.chat_id)
     # Replies to ANY chunk are framed.
-    record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result, t.reply_header)
+    record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.
     _maybe_mirror_cron_delivery(
         job, t.platform_name, t.chat_id, t.mirror_text, thread_id=t.thread_id,
@@ -1860,7 +1861,7 @@ def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
     """Whether to wrap delivered output in the cron header/footer. A bool per-job
     ``wrap_response`` overrides the global ``cron.wrap_response`` (read from the active
     profile); an unreadable or malformed config falls back to the default (wrap). ``"title"``
-    inherits here: it only changes private chats, per target (``_title_only_text``)."""
+    inherits here: it only changes private chats, per target (``_set_title_only``)."""
     if isinstance(job.get("wrap_response"), bool):
         return job["wrap_response"]
     cron_cfg = user_cfg.get("cron") if isinstance(user_cfg, dict) else None
@@ -1886,17 +1887,18 @@ def _is_private_chat(t: _TargetDelivery, target: dict) -> bool:
     return platform == "photon" and chat_id.startswith(("any;-;", "+"))
 
 
-def _title_only_text(job: dict, t: _TargetDelivery, target: dict, body: str, *, for_failure: bool) -> Optional[str]:
-    """The job's name over its unmodified report when ``wrap_response`` is ``"title"`` and the target
-    is a private chat, else None (keep the normal text). Failure notices, and a run whose pre-run
-    script failed, keep the full wrapper. The header left out goes on ``t.reply_header``, so a reply
-    is still framed as being about a past report (gateway/inbound_reply_context.py)."""
+def _set_title_only(job: dict, t: _TargetDelivery, target: dict, body: str, *, for_failure: bool) -> None:
+    """Show the job's name over its unmodified report when ``wrap_response`` is ``"title"`` and the
+    target is a private chat. Failure notices, and a run whose pre-run script failed, keep the normal
+    text. The header left out goes on ``t.reply_header`` and is stored against the sent message ids,
+    so a reply is still framed as being about a past report (gateway/inbound_reply_context.py). The
+    standalone lane cannot promise those ids (a late send, attachments), so it sends the normal text."""
     if (job.get("wrap_response") != WRAP_TITLE or for_failure or job.get("_prerun_report")
             or not _is_private_chat(t, target)):
-        return None
+        return
     name = _cron_display_name(job)
     t.reply_header = cron_reply_header(name, job.get("id", ""))
-    return f"{name}\n\n{body}".strip()
+    t.title_only_text = f"{name}\n\n{body}".strip()
 
 
 def _deliver_result(
@@ -2051,12 +2053,12 @@ def _deliver_result(
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
-        target_text = _title_only_text(job, t, target, mirror_text, for_failure=for_failure) or cleaned_delivery_content
+        _set_title_only(job, t, target, mirror_text, for_failure=for_failure)
         target_errors: list = []
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
-            t, target_text, media_files, target_errors=target_errors,
+            t, t.title_only_text or cleaned_delivery_content, media_files, target_errors=target_errors,
             delivery_errors=delivery_errors, unverified_targets=unverified_targets)
-        reached += bool(delivered or _deliver_standalone(t, target_text, media_files, target_errors, delivery_errors))
+        reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.

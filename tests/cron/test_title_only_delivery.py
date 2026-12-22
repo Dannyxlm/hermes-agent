@@ -163,6 +163,23 @@ def test_the_title_is_redacted_like_the_report(photon):
     assert secret not in _reply(photon, "out-1")
 
 
+def test_the_scheduler_header_outranks_quoted_text(photon):
+    _deliver(photon, _job(name="Cronjob Response: Fake"))
+    framed = _reply(photon, "out-1", "Cronjob Response: Fake\nrest")
+    assert "Cronjob Response: Cronjob Response: Fake\n(job_id: job-fixture)" in framed
+
+
+def test_the_standalone_fallback_keeps_the_header_in_the_text(photon, monkeypatch):
+    from cron import scheduler_delivery as sd
+    texts = []
+    monkeypatch.setattr(sd, "_standalone_send", lambda t, content, media: (
+        texts.append(content) or {"success": True, "message_id": "s1"}, None))
+    photon.fail = RuntimeError("sidecar refused")
+    assert _deliver(photon, _job())["status"] == "delivered"
+    assert len(texts) == 1 and texts[0].startswith(f"Cronjob Response: {NAME}\n(job_id: job-fixture)")
+    assert reply_pointer("- Second item", replied_to=("photon", DM, "s1")).startswith(FRAMED)
+
+
 def test_every_landed_chunk_of_a_split_or_partial_send_is_framed(photon):
     from gateway.inbound_reply_context import cron_reply_header, record_cron_delivery
     partial = SimpleNamespace(success=False, message_id=None, raw_response={
@@ -172,8 +189,8 @@ def test_every_landed_chunk_of_a_split_or_partial_send_is_framed(photon):
         assert reply_pointer("later part", replied_to=("photon", DM, message_id)).startswith(FRAMED)
 
 
-def test_a_send_redelivered_after_reconnect_is_titled_and_framed(photon, monkeypatch):
-    """The live lane and the standalone lane both fail before sending; the ledger row goes out later."""
+def _fail_both_lanes(photon, monkeypatch):
+    """Neither lane sends anything; returns the ledger rows queued for redelivery."""
     from cron import scheduler_delivery as sd
     from gateway import delivery_ledger
     rows = []
@@ -184,6 +201,22 @@ def test_a_send_redelivered_after_reconnect_is_titled_and_framed(photon, monkeyp
     monkeypatch.setattr(sd, "_standalone_send", lambda *a: (None, "no sidecar"))
     photon.fail = RuntimeError("send_path_degraded")
     assert _deliver(photon, _job())["status"] == "failed"
+    assert len(rows) == 1
+    return rows
+
+
+def test_a_satellite_profiles_queued_send_keeps_the_header_in_the_text(photon, monkeypatch, tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    token = set_hermes_home_override(str(tmp_path / "profiles" / "satellite"))
+    try:
+        [row] = _fail_both_lanes(photon, monkeypatch)
+    finally:
+        reset_hermes_home_override(token)
+    assert row["content"].startswith("Cronjob Response: ")
+
+
+def test_a_send_redelivered_after_reconnect_is_titled_and_framed(photon, monkeypatch):
+    rows = _fail_both_lanes(photon, monkeypatch)
     assert [row["content"] for row in rows] == [TITLED]
 
     photon.fail = None

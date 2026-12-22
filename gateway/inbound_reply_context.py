@@ -90,14 +90,15 @@ def reply_pointer(reply_text: str, *, own_message: bool = False, replied_to: Opt
     redacted, on every platform, so it never re-enters the model as reply context."""
     from agent.message_sanitization import strip_internal_markup
     reply_text = strip_internal_markup(reply_text) or ""
-    if not reply_text.lstrip().startswith(CRON_DELIVERY_PREFIX) and replied_to and replied_to[2]:
+    if replied_to and replied_to[2]:
         from gateway import rich_sent_store
         platform, chat_id, message_id = replied_to
         # An iMessage DM is inbound as ``any;-;+1555...`` but may be configured as the bare phone.
         chat_ids = dict.fromkeys((str(chat_id), str(chat_id).removeprefix("any;-;")))
         header = next(filter(None, (rich_sent_store.lookup_marker(_chat_key(platform, c), message_id, _CRON_MARKER)
                                     for c in chat_ids)), None)
-        if header:
+        # The scheduler's own header outranks whatever the quoted text happens to start with.
+        if header and not reply_text.lstrip().startswith(header):
             reply_text = f"{header}\n…\n{reply_text}"
     if reply_text.lstrip().startswith(CRON_DELIVERY_PREFIX):
         # Same ``[Replying to…: "…"]`` shape as every pointer: agent/context_compressor.py's
