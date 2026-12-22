@@ -293,23 +293,26 @@ class TestPerformancePragmasEndToEnd:
             ro.close()
 
     def test_defaults_unchanged_without_config(self, tmp_path, monkeypatch):
-        """No database: keys in config.yaml → SQLite defaults untouched."""
+        """No database: keys in config.yaml -> state.db gets 32 MiB cache_size and 64 MiB WAL limit;
+        mmap_size and temp_store remain at SQLite defaults."""
         from persistence.sqlite._holder import StoreHolder
 
         defaults = self._sqlite_defaults(tmp_path)
+        expected = {**defaults, "cache_size": sqlite_support._DEFAULT_STATE_DB_CACHE_SIZE_KIB}
         home = self._fresh_home(tmp_path, monkeypatch, config_text=None)
         db_path = home / "state.db"
         db = StoreHolder(db_path=db_path)
         try:
-            assert self._read(db._conn) == defaults
+            assert self._read(db._conn) == expected
+            assert db._conn.execute("PRAGMA journal_size_limit").fetchone()[0] == sqlite_support._WAL_SIZE_LIMIT_BYTES
             rconn = db._get_read_conn()
             if rconn is not None:
-                assert self._read(rconn) == defaults
+                assert self._read(rconn) == expected
         finally:
             db.close()
 
         ro = StoreHolder(db_path=db_path, read_only=True)
         try:
-            assert self._read(ro._conn) == defaults
+            assert self._read(ro._conn) == expected
         finally:
             ro.close()

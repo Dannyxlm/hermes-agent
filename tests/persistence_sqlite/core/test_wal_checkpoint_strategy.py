@@ -89,6 +89,37 @@ class TestTryWalCheckpointPassive:
             db._conn = real_conn
         assert any(r.levelno >= logging.WARNING for r in caplog.records)
 
+    def test_checkpoint_skips_when_writer_lock_is_contended(self, db):
+        """Periodic PASSIVE checkpoint skips immediately rather than queuing behind hot writers."""
+        import threading
+        import time
+
+        executed = []
+        real_conn = db._conn
+        mock_conn = MagicMock()
+        mock_conn.execute.side_effect = lambda sql, *a, **kw: (executed.append(sql), real_conn.execute(sql, *a, **kw))[1]
+        db._conn = mock_conn
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def hold_writer_lock():
+            with db._lock:
+                acquired.set()
+                release.wait(5)
+
+        holder = threading.Thread(target=hold_writer_lock)
+        holder.start()
+        try:
+            assert acquired.wait(5)
+            started = time.monotonic()
+            db._try_wal_checkpoint()
+            assert time.monotonic() - started < 0.5
+            assert not any("wal_checkpoint" in sql for sql in executed)
+        finally:
+            release.set()
+            holder.join(timeout=5)
+            db._conn = real_conn
+
 
 
 

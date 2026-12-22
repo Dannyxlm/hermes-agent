@@ -126,12 +126,18 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
     aliases, owners = {}, {}
     if "state_meta" in tables and sessions:
         prefix = "gateway.local_policy.v1:"
-        for row in conn.execute("SELECT substr(key,?), json_extract(value,'$.entry.session_id'), "
-                                "json_extract(value,'$.principal_id') FROM state_meta "
-                                "WHERE key GLOB 'gateway.local_policy.v1:*' AND json_valid(value) AND "
-                                "json_extract(value,'$.entry.session_id') IN (SELECT value FROM json_each(?)) "
-                                "ORDER BY key",
-                                (len(prefix) + 1, json.dumps(list(sessions)))):
+        # Omit ORDER BY key in SQL so SQLite chooses idx_state_meta_local_target
+        # (<expr>=?) instead of range-scanning every local_policy row via
+        # idx_state_meta_local_policy_target; sort the small matched set in Python.
+        rows = conn.execute(
+            "SELECT substr(key,?), json_extract(value,'$.entry.session_id'), "
+            "json_extract(value,'$.principal_id') FROM state_meta "
+            "WHERE key GLOB 'gateway.local_policy.v1:*' AND json_valid(value) AND "
+            "json_extract(value,'$.entry.session_id') IN (SELECT value FROM json_each(?))",
+            (len(prefix) + 1, json.dumps(list(sessions))),
+        ).fetchall()
+        rows.sort(key=lambda r: r[0])
+        for row in rows:
             aliases[row[0]] = row[1]
             owners[row[0]] = owners[row[1]] = row[2]
     if "session_turn_leases" in tables and sessions:
