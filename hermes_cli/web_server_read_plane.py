@@ -21,7 +21,7 @@ Security invariants:
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from functools import partial
 import logging
 import os
@@ -242,43 +242,6 @@ def _delegate() -> None:
     raise HTTPException(status_code=READ_PLANE_UNSERVED_STATUS, detail="Read requires primary gateway")
 
 
-def check_execution_ledger(home: Path) -> None:
-    """Cron enrichment swallows SQLite failures and can mistake an unreadable ledger for idle."""
-    from cron import executions
-    from hermes_cli.sqlite_safe_read import connect_tracked
-    from sqlite_support import read_only_db_uri
-
-    ledger = (executions.EXECUTIONS_FILE or home / "cron/executions.db").resolve()
-    try:
-        ledger.stat()
-    except FileNotFoundError:
-        return  # No execution history yet.
-    except OSError:
-        _delegate()
-    # mode=ro alone may create sidecars. Never open a closed ledger or use
-    # immutable=1, which would miss committed WAL frames.
-    if not all(Path(f"{ledger}{suffix}").is_file() for suffix in ("-wal", "-shm")):
-        _delegate()
-    try:
-        with closing(connect_tracked(read_only_db_uri(ledger), uri=True, timeout=0)) as conn:
-            # Without a process start fingerprint the owner check depends on
-            # the caller's PID. Only the gateway can answer that case.
-            if conn.execute(
-                "SELECT 1 FROM executions WHERE status IN ('claimed','running') "
-                "AND process_started_at IS NULL LIMIT 1"
-            ).fetchone():
-                _delegate()
-    except sqlite3.Error:
-        _delegate()
-
-
-def _check_cron_ledgers(profile: str = "all") -> None:
-    from hermes_cli.web_cron_wire import _targets
-
-    for _, home in _targets(profile):
-        check_execution_ledger(home)
-
-
 def _check_plugin_root() -> None:
     from hermes_cli.desktop_plugin_install import DESKTOP_PLUGINS_DIR
 
@@ -350,7 +313,7 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
     mount("/api/gateway-connections", gateway_connections.list_connections, route_on("gateway_connections"))
     mount("/api/ui-preferences", ui_preferences.get_ui_preferences, route_on("ui_preferences"))
     mount("/api/fs/stat", files.fs_stat, _check_stat_backend)
-    mount("/api/cron/jobs", cron.list_cron_jobs, _check_cron_ledgers)
+    mount("/api/cron/jobs", cron.list_cron_jobs)
     plugin_checks = (route_on("desktop_plugins"), _check_plugin_root)
     mount("/api/desktop-plugins/list", desktop_plugins.list_desktop_plugins, *plugin_checks)
     mount("/api/desktop-plugins/read", desktop_plugins.read_desktop_plugin_file, *plugin_checks)

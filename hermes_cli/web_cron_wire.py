@@ -19,7 +19,7 @@ from typing import Any, Optional
 from fastapi.responses import JSONResponse
 
 from hermes_cli import web_server_cron as io
-from hermes_cli.web_server_cron_cache import _stamp, execution_snapshot
+from hermes_cli.web_server_cron_cache import _stamp, execution_snapshot, ledger_stamp
 from hermes_cli.web_swr_cache import etag_matches_if_none_match, format_etag
 
 
@@ -60,8 +60,7 @@ def _revision(profile, targets):
     stamps = []
     for name, home in targets:
         ledger = (executions.EXECUTIONS_FILE or home / "cron/executions.db").resolve()
-        files = [home / "cron/jobs.json", ledger, Path(str(ledger) + "-wal")]
-        values = tuple(_stamp(path) for path in files)
+        values = _stamp(home / "cron/jobs.json"), *ledger_stamp(ledger)
         if any(value is None for value in values):
             return None
         stamps.append((name, str(home), str(home.resolve()), str(ledger), values))

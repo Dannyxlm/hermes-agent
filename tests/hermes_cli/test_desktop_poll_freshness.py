@@ -111,14 +111,16 @@ def test_status_next_call_matches_rich_selection_after_mutation(activity_store, 
 
 @pytest.fixture
 def cron_reads(isolated_profiles, monkeypatch):
+    from cron import executions
     from hermes_cli.web_routers import cron
-    from hermes_cli.web_server_cron import _call_cron_for_profile
+    from hermes_cli.web_server_cron import _cron_store_scope
 
     for name, home in isolated_profiles.items():
         path = home / "cron/jobs.json"
         path.write_text(json.dumps({"jobs": [{"id": name, "prompt": "fixture", "enabled": True}]}))
         os.utime(path, (10, 10))
-        _call_cron_for_profile(name, "list_jobs", True)
+        with _cron_store_scope(home), executions._transaction():  # reads never create the ledger
+            pass
         os.utime(home / "cron/executions.db", (10, 10))
     clock = [1000.0]
     monkeypatch.setattr(cron.time, "time", lambda: clock[0])
