@@ -495,29 +495,6 @@ def _mobile_push_crew(session):
         return None
 
 
-def _mobile_push_choices(session, sid, attention):
-    """Up to 2 short single-select clarify choices (<= 18 chars); never for secure prompts."""
-    if not attention:
-        return None
-    target = attention["primary"]
-    if target.get("category") == "HERMEX_SECURE_INPUT_V1" or target.get("method") != "clarify":
-        return None
-    from tui_gateway.mobile_push_attention import request_frames, updated_frame
-    frame = request_frames(session, sid).get(target.get("request_id"))
-    if frame is None:
-        return None
-    frame = updated_frame(session, frame)
-    q = next((q for q in frame["params"].get("questions", [])
-              if q.get("qid") == target.get("question_id")), None)
-    if not isinstance(q, dict) or q.get("multi_select"):
-        return None
-    raw = q.get("choices")
-    if not isinstance(raw, list):
-        return None
-    short = [c.strip() for c in raw if isinstance(c, str) and 0 < len(c.strip()) <= 18]
-    return short[:2] if short else None
-
-
 def _mobile_push_plan(session):
     todos = (session.get("todo_state") or {}).get("todos") if isinstance(session.get("todo_state"), dict) else None
     if not isinstance(todos, list):
@@ -526,8 +503,8 @@ def _mobile_push_plan(session):
     return sum(1 for state in states if state == "completed"), len(states)
 
 
-def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attention=None, reply_row_id=None,
-                              choices=None, resolved_on=""):
+def _mobile_push_presentation(session, push_scope, *, reply="", ask="", ask_detail=None, attention=None,
+                              reply_row_id=None, choices=None, resolved_on=""):
     from tui_gateway.mobile_push_payloads import AlertPreview, agent_id
     done, total = session.get("_mobile_push_plan") or (0, 0)
     if attention and attention["primary"]["category"] == "HERMEX_SECURE_INPUT_V1":
@@ -552,6 +529,7 @@ def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attentio
                         portrait_key=agent_id(push_scope.profile) or "",
                         last_step=session.get("_mobile_push_last_step") or "",
                         crew=session.get("_mobile_push_crew"),
+                        ask_detail=ask_detail,
                         choices=choices,
                         resolved_on=resolved_on)
 
@@ -610,8 +588,8 @@ def _mobile_push_capture_ordered(obj):
     from tui_gateway import server_requests
     from tui_gateway.human_input import HUMAN_METHODS
     from tui_gateway.mobile_push_attention import (
-        attention_state, input_preview, input_preview_for_target, note_connection,
-        note_update, pending_projection, status_for, target_id,
+        ask_detail_for_target, attention_state, choices_for_target, input_preview,
+        input_preview_for_target, note_connection, note_update, pending_projection, status_for, target_id,
     )
     parsed = _mobile_push_frame(obj)
     if parsed is None:
@@ -709,11 +687,13 @@ def _mobile_push_capture_ordered(obj):
         if event == "request.cancel" and payload.get("reason") == "resolved":
             src = server_requests.resolved_source(str(payload.get("id") or ""))
             resolved_on_card = "your Mac" if src == "desktop" else ("your phone" if src == "mobile" else "")
+        primary = attention["primary"] if attention else None
         preview = _mobile_push_presentation(
             session, push_scope, reply=payload.get("text", "") if status == "complete" else "",
             ask=input_preview(session, sid, attention),
+            ask_detail=ask_detail_for_target(session, sid, primary),
             attention=attention, reply_row_id=reply_row_id,
-            choices=_mobile_push_choices(session, sid, attention),
+            choices=choices_for_target(session, sid, primary),
             resolved_on=resolved_on_card)
         signature = preview.to_json()
 
@@ -767,7 +747,8 @@ def _mobile_push_capture_ordered(obj):
                 }
                 tgt_ask = input_preview_for_target(session, sid, tgt)
                 tgt_preview = _mobile_push_presentation(
-                    session, push_scope, ask=tgt_ask, attention=tgt_att,
+                    session, push_scope, ask=tgt_ask, ask_detail=ask_detail_for_target(session, sid, tgt),
+                    attention=tgt_att,
                 )
                 # Key idempotency on this target's own fields (revision, qid, ask, actions), not sibling count.
                 tgt_sig = hashlib.sha256(

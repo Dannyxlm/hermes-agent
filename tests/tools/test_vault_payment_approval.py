@@ -338,5 +338,7 @@ class TestPaymentPushCopy:
                                                            "lines": [], "card": {"label": "X", "last4": None}}}
         assert self.preview(monkeypatch, payload) == "Approve card fill at shop.test? X"
 
-    def test_ordinary_approval_command_stays_private(self, monkeypatch):
-        assert self.preview(monkeypatch, {"description": "run rm"}) == ""
+    def test_ordinary_approval_shows_its_description_and_keeps_its_command_private(self, monkeypatch):
+        payload = {"command": "rm -rf /srv/x", "description": "recursive delete"}
+        assert self.preview(monkeypatch, payload) == "recursive delete"
+        assert self.preview(monkeypatch, {**payload, "description": "run rm -rf /srv/x"}) == "Run a command"

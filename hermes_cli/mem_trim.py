@@ -36,6 +36,24 @@ _last_alloc_trim_monotonic = 0.0
 _probe_done = False
 _malloc_trim: Callable[[int], int] | None = None
 _trim_call_count = 0
+# Threads inside one of this module's own full collections. A GC callback reads it, so it is a plain set:
+# add, discard and lookup are each atomic, and a lookup allocates nothing.
+_collecting_threads: set[int] = set()
+
+
+def _collect_garbage() -> int:
+    """``gc.collect()``, attributable: ``collecting_on_this_thread`` is true while it runs."""
+    ident = threading.get_ident()
+    _collecting_threads.add(ident)
+    try:
+        return gc.collect()
+    finally:
+        _collecting_threads.discard(ident)
+
+
+def collecting_on_this_thread() -> bool:
+    """Whether the collection running on this thread is one this module asked for. Safe in a GC callback."""
+    return threading.get_ident() in _collecting_threads
 
 
 def _config_settings() -> tuple[bool, float, int, float]:
@@ -181,7 +199,7 @@ def trim_memory(
             before = collect_memory_snapshot()
             started = time.perf_counter()
             if collect:
-                gc.collect()
+                _collect_garbage()
             # Cycle collection is allocator-independent; only the page release needs glibc.
             trim_result = trim(0) if trim is not None else 0
             released = bool(trim_result)
@@ -235,7 +253,7 @@ def trim_memory_when_idle(*, reason: str) -> bool:
     if not due or not _config_settings()[0]:
         return trim_memory(reason=reason, collect=False)
     started = time.perf_counter()
-    freed = gc.collect()
+    freed = _collect_garbage()
     logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f",
                 reason, quiet_for, freed, (time.perf_counter() - started) * 1000)
     return trim_memory(force=True, reason=f"{reason} after idle collection", collect=False)

@@ -42,6 +42,10 @@ _CUT_TTL_SECONDS = 60
 # opt into negotiated page_size up to MAX_PAGE_SIZE via query parameter.
 DEFAULT_PAGE_SIZE = 100
 MAX_PAGE_SIZE = 500
+# Exactly the app's ``SessionSourcePolicy.inboxEligible``: the phone drops every other source from
+# its Inbox, so sending one only costs pages and moves the revision. Not the change cursor's
+# ``INBOX_SOURCES``, which omits ``gui`` and decides when to notify rather than what to list.
+_INBOX_SOURCES = frozenset({"cli", "codex", "desktop", "gateway", "gui", "local", "tui", "webui", "mobile"})
 
 # Process-local, bounded by served stores; never retains a connection or grant.
 _PROJECTIONS = OrderedDict()
@@ -129,6 +133,11 @@ def _cursor_offset(cursor, grant, revision, epoch, *, page_size=None):
     return value["offset"], cursor_page_size
 
 
+def _inbox_eligible(row):
+    source = row.get("source")
+    return isinstance(source, str) and source.strip().lower() in _INBOX_SOURCES
+
+
 def _replies(rows, signature):
     latest = {r[0]: (r[-2], r[-1]) for r in signature if r[-2] is not None}
     result = {}
@@ -207,6 +216,8 @@ def _projection(db, home, *, sidecar=None):
                 SessionQuery(order=SessionOrder.LAST_ACTIVE, settled="exclude"),
                 SessionWindow(limit=None), compact_rows=True,
             )
+            # Before replies, attention, revision and paging: a cron-only write must leave all four as they were.
+            rows = [row for row in rows if _inbox_eligible(row)]
             cut = _Projection(signature, rows, _replies(rows, signature))
         attention = (
             sidecar_page_attention(cut.rows, home, sidecar)

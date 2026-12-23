@@ -241,6 +241,7 @@ async def http_lifespan(app: FastAPI):
     from hermes_cli.route_metrics import (
         EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
         EVENT_LOOP_LAG_WATCHDOG_WARN_S,
+        GC_PAUSES,
         METRICS,
         install_event_loop_lag_monitor,
     )
@@ -253,27 +254,31 @@ async def http_lifespan(app: FastAPI):
     app.state.pty_active_session_files = {}
     app.state.chat_argv_lock = asyncio.Lock()
     PTY_REGISTRY.reopen()  # a prior lifespan's close_all() refuses spawns until reopened
-    cancel_lag_monitor = install_event_loop_lag_monitor(
-        asyncio.get_running_loop(),
-        interval_s=EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
-        warn_threshold_s=EVENT_LOOP_LAG_WATCHDOG_WARN_S,
-        logger=logger,
-        metrics=METRICS,
-        capture_stack=True,
-        role="gateway",
-    )
-    tasks = [
-        asyncio.create_task(run_reaper(PTY_REGISTRY), name="gateway-api-pty-reaper"),
-        asyncio.create_task(_dashboard_selftest_loop(), name="gateway-api-selftest"),
-    ]
-    # Off the loop: resolving the Nous login may refresh it over the network.
-    threading.Thread(target=contextvars.copy_context().run, args=(_list_cloud_machines_at_boot,),
-                     name="cloud-list-at-boot", daemon=True).start()
-    # Off the loop: eagerly warm the persistent compute_host child when dashboard.turn_isolation is enabled
-    # so the first prompt.submit does not pay a cold 2-5s subprocess boot on its serial lane.
-    threading.Thread(target=contextvars.copy_context().run, args=(_prewarm_compute_host_at_boot,),
-                     name="compute-host-prewarm-boot", daemon=True).start()
+    remove_gc_monitor = None
+    cancel_lag_monitor = None
+    tasks = []
     try:
+        remove_gc_monitor = GC_PAUSES.install()
+        cancel_lag_monitor = install_event_loop_lag_monitor(
+            asyncio.get_running_loop(),
+            interval_s=EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
+            warn_threshold_s=EVENT_LOOP_LAG_WATCHDOG_WARN_S,
+            logger=logger,
+            metrics=METRICS,
+            capture_stack=True,
+            role="gateway",
+        )
+        tasks = [
+            asyncio.create_task(run_reaper(PTY_REGISTRY), name="gateway-api-pty-reaper"),
+            asyncio.create_task(_dashboard_selftest_loop(), name="gateway-api-selftest"),
+        ]
+        # Off the loop: resolving the Nous login may refresh it over the network.
+        threading.Thread(target=contextvars.copy_context().run, args=(_list_cloud_machines_at_boot,),
+                         name="cloud-list-at-boot", daemon=True).start()
+        # Off the loop: eagerly warm the persistent compute_host child when dashboard.turn_isolation is enabled
+        # so the first prompt.submit does not pay a cold 2-5s subprocess boot on its serial lane.
+        threading.Thread(target=contextvars.copy_context().run, args=(_prewarm_compute_host_at_boot,),
+                         name="compute-host-prewarm-boot", daemon=True).start()
         async with AsyncExitStack() as surface:
             if policy(app.state).host_terminal:
                 from hermes_cli.web_host_terminal_sessions import host_terminal_lifespan
@@ -287,7 +292,10 @@ async def http_lifespan(app: FastAPI):
                 await surface.enter_async_context(watch_store())
             yield
     finally:
-        cancel_lag_monitor()
+        if remove_gc_monitor is not None:
+            remove_gc_monitor()
+        if cancel_lag_monitor is not None:
+            cancel_lag_monitor()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

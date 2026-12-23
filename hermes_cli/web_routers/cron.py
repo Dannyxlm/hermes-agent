@@ -26,6 +26,7 @@ from hermes_cli.isolated_scope import scope_to_launch_profile
 from hermes_cli.web_server_cron import (
     _create_cron_job_sync, _cron_optional_text, _cron_string_list, _keep_zero_tool_allowlist, _mutate_cron_for_profile, _normalize_dashboard_cron_script, _raise_if_cron_registration_error, _run_cron_dashboard_io, _validate_dashboard_cron_context_from, _validate_dashboard_cron_effective_job, _validate_dashboard_cron_security,
 )
+from hermes_cli.web_server_cron_cache import ExecutionLedgerUnavailable, open_execution_ledger
 from hermes_cli.web_models import AutomationBlueprintInstantiate, CronJobCreate, CronJobUpdate
 from hermes_cli.web_routers._common import log as _log
 from hermes_time import get_timezone as _get_timezone
@@ -134,7 +135,7 @@ def _job_owner_profile(job_id: str, profile: Optional[str]) -> Optional[str]:
     e.g. a copied jobs.json) keep reading the named profile.
     """
     if profile:
-        jobs = _call_cron_for_profile(profile, "list_jobs", True)
+        jobs = _call_cron_for_profile(profile, "list_jobs", True, with_executions=False)
         if any(j.get("id") == job_id or j.get("name") == job_id for j in jobs):
             return profile
     return _find_cron_job_profile(job_id)
@@ -174,7 +175,11 @@ def _list_cron_jobs_sync(profile: str = "all", *, failures: list | None = None):
             continue
         try:
             all_jobs.extend(_call_cron_for_profile(name, "list_jobs", True))
-        except Exception:
+        except ExecutionLedgerUnavailable:
+            raise  # dropping the profile, or calling its jobs idle, would both be wrong answers
+        except Exception as exc:
+            if is_read_plane_only():  # the gateway can still answer in full
+                raise HTTPException(status_code=503, detail="Read requires primary gateway") from exc
             if failures is not None:
                 failures.append(name)
             _log.exception("Failed to list cron jobs for profile %s", name)
@@ -342,12 +347,10 @@ def _owner_profile_executions(canonical_job_id: str) -> list[dict[str, Any]]:
     per-attempt record that pairs an output doc with its real status. Read inside
     the owner-home scope so it opens the OWNER's cron/executions.db.
     """
-    try:
-        from cron.executions import _TERMINAL_STATES, list_executions
+    from cron.executions import _TERMINAL_STATES, list_executions
 
-        rows = list_executions(job_id=canonical_job_id, limit=100)
-    except Exception:
-        return []
+    with open_execution_ledger() as conn:
+        rows = [] if conn is None else list_executions(job_id=canonical_job_id, limit=100, conn=conn)
     terminal: list[dict[str, Any]] = []
     for row in rows:
         if str(row.get("status") or "") not in _TERMINAL_STATES:
@@ -473,16 +476,15 @@ _OWNERSHIP_CLAIM_GRACE_SECONDS = 5.0
 
 
 def _live_inflight_execution(canonical_job_id: str) -> Optional[dict[str, Any]]:
-    """The job's claimed/running ledger attempt under a live owner, or None (fail closed).
+    """The job's claimed/running ledger attempt under a live owner, or None when nothing is running.
 
-    Must run inside the owner-home scope so it reads the OWNER's executions.db.
+    Must run inside the owner-home scope so it reads the OWNER's executions.db. An unreadable ledger
+    raises: it is not evidence that nothing is running.
     """
-    try:
-        from cron.executions import live_inflight_execution
+    from cron.executions import live_inflight_execution
 
-        return live_inflight_execution(canonical_job_id)
-    except Exception:
-        return None
+    with open_execution_ledger() as conn:
+        return None if conn is None else live_inflight_execution(canonical_job_id, conn=conn)
 
 
 def _run_owned_by(session: dict[str, Any], inflight: Optional[dict[str, Any]]) -> bool:
@@ -515,6 +517,9 @@ def cron_run_scheduler_owned(session: dict[str, Any], profile: Optional[str] = N
     A unified-runtime run's ``local-*`` id says nothing, so the caller stamps the
     row's ``cron_job_id`` / ``cron_execution_id`` (``SessionDB.cron_run_identity``)
     first; a legacy ``cron_{job_id}_{timestamp}`` id still names its job.
+
+    Also None on the gateway when the ledger cannot be read: the chat still opens, and the client judges
+    by recent activity instead of being told the run is over. The read plane delegates with a 503.
     """
     if session.get("source") != "cron":
         return None
@@ -524,11 +529,13 @@ def cron_run_scheduler_owned(session: dict[str, Any], profile: Optional[str] = N
     if session.get("ended_at") is not None:
         return False
     with _owner_home_scope(profile):
-        if is_read_plane_only():
-            from hermes_cli.web_server_read_plane import check_execution_ledger
-
-            check_execution_ledger(_get_hermes_home())
-        return _run_owned_by(session, _live_inflight_execution(job_id))
+        try:
+            inflight = _live_inflight_execution(job_id)
+        except ExecutionLedgerUnavailable:
+            if is_read_plane_only():
+                raise
+            return None
+        return _run_owned_by(session, inflight)
 
 
 def _list_cron_job_runs_sync(job_id: str, profile: Optional[str] = None, limit: int = 20):

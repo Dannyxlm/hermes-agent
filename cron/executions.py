@@ -179,6 +179,16 @@ def _readonly_connection() -> Iterator[Optional[sqlite3.Connection]]:
         conn.close()
 
 
+@contextmanager
+def _reading(conn: Optional[sqlite3.Connection]) -> Iterator[Optional[sqlite3.Connection]]:
+    """*conn* when the caller already holds a read connection, else a fresh one for this read."""
+    if conn is not None:
+        yield conn
+        return
+    with _readonly_connection() as own:
+        yield own
+
+
 def _fetch(conn: sqlite3.Connection, execution_id: str) -> Optional[dict[str, Any]]:
     row = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
     return dict(row) if row is not None else None
@@ -709,6 +719,7 @@ def give_up_execution(execution_id: str, *, reason: str) -> bool:
 
 def list_executions(
     *, job_id: Optional[str] = None, limit: int = 50, before_claimed_at: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> list[dict[str, Any]]:
     """Return indexed, newest-first execution history with cursor pagination."""
     clauses: list[str] = []
@@ -724,7 +735,7 @@ def list_executions(
     params.append(max(1, min(int(limit), 500)))
     # Stamps carry the local offset, which changes at DST and on a timezone change, so text order
     # is not time order. julianday() compares instants (ms); the text breaks same-ms ties.
-    with _readonly_connection() as conn:
+    with _reading(conn) as conn:
         if conn is None:
             return []
         try:
@@ -762,7 +773,9 @@ def latest_execution(job_id: str) -> Optional[dict[str, Any]]:
     return rows[0] if rows else None
 
 
-def live_inflight_execution(job_id: str) -> Optional[dict[str, Any]]:
+def live_inflight_execution(
+    job_id: str, *, conn: Optional[sqlite3.Connection] = None,
+) -> Optional[dict[str, Any]]:
     """The job's latest attempt while it is still claimed/running under a LIVE owner, else ``None``.
 
     This is scheduler OWNERSHIP, not recent activity: a run inside a long tool call writes no
@@ -771,7 +784,7 @@ def live_inflight_execution(job_id: str) -> Optional[dict[str, Any]]:
     """
     # A ``missed`` row is the due scan's note about skipped slots, not an attempt: one booked while
     # a long run is still live (machine slept through its next slots) must not hide that run.
-    with _readonly_connection() as conn:
+    with _reading(conn) as conn:
         if conn is None:
             return None
         try:
