@@ -625,6 +625,7 @@ def test_reference_backend_previews_every_tool_envelope_like_sqlite(preview_clie
         "c-term-std": ("terminal", json.dumps({"stdout": long, "stderr": long, "exit_code": 1})),
         "c-term-short-body": ("terminal", json.dumps({"output": "ok", "data": long, "exit_code": 0})),
         "c-term-newline": ("terminal", "\n" + json.dumps({"output": long, "exit_code": 0})),
+        "c-json-array": ("skill_view", "\n\t" + json.dumps([long, "tail"])),
         "c-term-text": ("execute_code", long),
         "c-read": ("read_file", json.dumps({"content": long, "total_lines": 9, "path": "a.py", "url": "u"})),
         "c-read-no-text": ("read_file", json.dumps({"content": ["line"] * 1500, "path": "b.py"})),

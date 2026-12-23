@@ -404,20 +404,39 @@ def test_b7_etag_and_if_revision_validate_epoch_and_coverage_before_304(push_ser
     # Different page_size produces a distinct ETag (no cross-page-size 304 collision).
     r100 = client.get(route + "?inbox=1", headers={**headers, "If-None-Match": etag500})
     assert r100.status_code == 200
-    assert r100.headers["etag"] != etag500
+    etag100 = r100.headers["etag"]
+    assert etag100 != etag500
 
-    # Explicit if_revision + if_epoch validates revision, epoch, AND complete coverage -> 304.
-    r_rev = client.get(
+    # Explicit if_revision + if_epoch is honored ONLY at default page_size (omitted or 100).
+    r_rev_default = client.get(
+        route,
+        params={"inbox": "1", "if_revision": revision, "if_epoch": epoch},
+        headers=headers,
+    )
+    assert r_rev_default.status_code == 304
+    assert r_rev_default.headers["etag"] == etag100
+
+    r_rev_100 = client.get(
+        route,
+        params={"inbox": "1", "page_size": "100", "if_revision": revision, "if_epoch": epoch},
+        headers=headers,
+    )
+    assert r_rev_100.status_code == 304
+    assert r_rev_100.headers["etag"] == etag100
+
+    # Non-default page_size=500 MUST NOT short-circuit via if_revision (must return 200 so a client
+    # upgrading from a 100-item snapshot gets the 500-item page & ETag, never a stale 304).
+    r_rev_500 = client.get(
         route,
         params={"inbox": "1", "page_size": "500", "if_revision": revision, "if_epoch": epoch},
         headers=headers,
     )
-    assert r_rev.status_code == 304
-    assert r_rev.headers["etag"] == etag500
+    assert r_rev_500.status_code == 200
+    assert r_rev_500.headers["etag"] == etag500
 
     # Bare if_revision WITHOUT if_epoch MUST NOT false-304 (cannot validate epoch!).
     r_bare = client.get(
-        route, params={"inbox": "1", "page_size": "500", "if_revision": revision}, headers=headers
+        route, params={"inbox": "1", "if_revision": revision}, headers=headers
     )
     assert r_bare.status_code == 200
 
@@ -432,7 +451,7 @@ def test_b7_etag_and_if_revision_validate_epoch_and_coverage_before_304(push_ser
     assert client.get(route + "?inbox=1&page_size=500", headers={**headers, "If-None-Match": etag500}).status_code == 200
     assert client.get(
         route,
-        params={"inbox": "1", "page_size": "500", "if_revision": revision, "if_epoch": epoch},
+        params={"inbox": "1", "if_revision": revision, "if_epoch": epoch},
         headers=headers,
     ).status_code == 200
 
@@ -457,6 +476,51 @@ def test_b7_etag_and_if_revision_validate_epoch_and_coverage_before_304(push_ser
     ).status_code == 200
     assert client.get(
         route,
-        params={"inbox": "1", "page_size": "500", "if_revision": revision, "if_epoch": epoch},
+        params={"inbox": "1", "if_revision": revision, "if_epoch": epoch},
         headers=headers,
     ).status_code == 200
+
+
+def test_b7_upgrade_from_100_snapshot_to_page_size_500_never_gets_stale_304(push_service, mobile_home, peer, monkeypatch):
+    """P2-3: a client holding a 100-item snapshot + 4-key cursor upgrading to page_size=500 with
+    if_revision+if_epoch must receive 200 with all items (never a stale 304 with an incompatible cursor)."""
+    from hermes_cli import web_server
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: mobile_home.parent)
+    _seed_widget_chats(mobile_home, count=125)
+    params, _ = register(peer)
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+    client = TestClient(web_server.app)
+    headers = {"Authorization": "Bearer " + params["read_token"]}
+    route = "/api/mobile/widgets/snapshot"
+
+    # Old client fetches default 100-item page (gets 4-key cursor).
+    old_resp = client.get(route + "?inbox=1", headers=headers)
+    assert old_resp.status_code == 200
+    old_body = old_resp.json()
+    assert len(old_body["items"]) == 100
+    assert old_body["next_cursor"] is not None
+    old_cursor = json.loads(base64.urlsafe_b64decode(old_body["next_cursor"].encode()))
+    assert set(old_cursor) == {"offset", "grant", "revision", "epoch"}
+
+    revision = old_body["revision"]
+    epoch = old_body["inbox_summary_scope"]["pending_epoch"]
+
+    # Upgraded client requests page_size=500 passing old if_revision + if_epoch -> MUST be 200 with all 126 items!
+    upgraded = client.get(
+        route,
+        params={"inbox": "1", "page_size": "500", "if_revision": revision, "if_epoch": epoch},
+        headers=headers,
+    )
+    assert upgraded.status_code == 200
+    upgraded_body = upgraded.json()
+    assert len(upgraded_body["items"]) == 126
+    assert upgraded_body["next_cursor"] is None
+    assert upgraded_body["revision"] == revision
+
+    # Subsequent request with page_size=500 ETag returns 304 cleanly.
+    r304 = client.get(
+        route + "?inbox=1&page_size=500",
+        headers={**headers, "If-None-Match": upgraded.headers["etag"]},
+    )
+    assert r304.status_code == 304

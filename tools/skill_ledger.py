@@ -14,7 +14,9 @@ import contextvars
 import copy
 import hashlib
 from collections import OrderedDict
+from collections.abc import Iterator, Mapping
 from contextlib import suppress
+import itertools
 import json
 import logging
 import os
@@ -541,7 +543,7 @@ def capture_before(
 _LEDGER_PARSE_LOCK = threading.Lock()
 _LEDGER_PARSE_CACHE_MAX = 16
 # resolved path str -> (dev, ino, size, mtime_ns, ended_with_nl, parsed_rows_oldest_first)
-_LEDGER_PARSE_CACHE: OrderedDict[str, tuple[int, int, int, int, bool, list[dict[str, Any]]]] = OrderedDict()
+_LEDGER_PARSE_CACHE: OrderedDict[str, tuple[int, int, int, int, bool, tuple[dict[str, Any], ...]]] = OrderedDict()
 
 
 def _parse_ledger_lines(text: str) -> list[dict[str, Any]]:
@@ -554,7 +556,7 @@ def _parse_ledger_lines(text: str) -> list[dict[str, Any]]:
     return rows
 
 
-def _read_ledger_entries_cached() -> list[dict[str, Any]]:
+def _read_ledger_entries_cached() -> tuple[dict[str, Any], ...]:
     """Parse ``.curator_ledger.jsonl`` with in-memory memoization by ``(dev, ino, size, mtime_ns)``
     and append-only tail parsing when the ledger grows on the same inode."""
     from utils import mtime_is_racy
@@ -564,7 +566,7 @@ def _read_ledger_entries_cached() -> list[dict[str, Any]]:
         resolved = str(path.resolve())
         st = path.stat()
     except OSError:
-        return []
+        return ()
     key = resolved
     dev, ino, size, mtime_ns = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
     racy = mtime_is_racy(mtime_ns)
@@ -574,10 +576,10 @@ def _read_ledger_entries_cached() -> list[dict[str, Any]]:
         if cached is not None and cached[0] == dev and cached[1] == ino:
             if cached[2] == size and cached[3] == mtime_ns and not racy:
                 _LEDGER_PARSE_CACHE.move_to_end(key)
-                return list(cached[5])
+                return cached[5]
             if size > cached[2] and cached[4] and not racy:
                 prev_size = cached[2]
-                prev_rows = list(cached[5])
+                prev_rows = cached[5]
                 try:
                     with open(path, "rb") as fh:
                         fh.seek(prev_size)
@@ -590,18 +592,18 @@ def _read_ledger_entries_cached() -> list[dict[str, Any]]:
                         and st_after.st_mtime_ns == mtime_ns
                     ):
                         tail_text = tail.decode("utf-8")
-                        merged = prev_rows + _parse_ledger_lines(tail_text)
+                        merged = prev_rows + tuple(_parse_ledger_lines(tail_text))
                         ended_nl = tail.endswith(b"\n")
                         _LEDGER_PARSE_CACHE[key] = (dev, ino, size, mtime_ns, ended_nl, merged)
                         _LEDGER_PARSE_CACHE.move_to_end(key)
-                        return list(merged)
+                        return merged
                 except (OSError, UnicodeError):
                     pass
 
     raw = _read_ledger("listing empty", quiet_missing=True)
     if raw is None:
-        return []
-    rows = _parse_ledger_lines(raw.decode("utf-8"))
+        return ()
+    rows = tuple(_parse_ledger_lines(raw.decode("utf-8")))
     try:
         st_after = path.stat()
         if (
@@ -617,18 +619,35 @@ def _read_ledger_entries_cached() -> list[dict[str, Any]]:
                     _LEDGER_PARSE_CACHE.popitem(last=False)
     except OSError:
         pass
-    return list(rows)
+    return rows
+
+
+def iter_entries_readonly(skill: Optional[str] = None) -> Iterator[Mapping[str, Any]]:
+    """Iterate cached ledger entries newest-first without copying.
+
+    Callers MUST treat yielded entries (and nested structures) as read-only,
+    or ``copy.deepcopy`` matched rows before mutating/returning them.
+    """
+    for row in reversed(_read_ledger_entries_cached()):
+        if not skill or row.get("skill") == skill:
+            yield row
 
 
 def list_entries(skill: Optional[str] = None, limit: Optional[int] = None) -> list[dict[str, Any]]:
     """Read the ledger, newest first. Malformed lines are skipped."""
-    all_rows = _read_ledger_entries_cached()
-    rows = [copy.deepcopy(row) for row in reversed(all_rows) if not skill or row.get("skill") == skill]
-    return rows[:limit] if limit is not None and limit >= 0 else rows
+    matched: Iterator[Mapping[str, Any]] = iter_entries_readonly(skill=skill)
+    if limit is not None and limit >= 0:
+        matched = itertools.islice(matched, limit)
+    return [copy.deepcopy(row) for row in matched]
 
 
 def get_entry(entry_id: str) -> Optional[dict[str, Any]]:
-    return next((r for r in list_entries() if r.get("id") == entry_id), None) if entry_id else None
+    if not entry_id:
+        return None
+    for row in iter_entries_readonly():
+        if row.get("id") == entry_id:
+            return copy.deepcopy(row)
+    return None
 
 
 def _validate_entry_paths(entry: dict[str, Any]) -> Optional[str]:

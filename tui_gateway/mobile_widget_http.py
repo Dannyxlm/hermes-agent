@@ -120,8 +120,18 @@ def _inbox_coverage_valid(snapshot: dict) -> bool:
     )
 
 
-def _revision_query_matches(snapshot: dict, *, if_revision: str | None, if_epoch: str | None) -> bool:
-    """Short-circuit ``if_revision`` only when revision, epoch, AND full coverage all match."""
+def _revision_query_matches(
+    snapshot: dict,
+    *,
+    if_revision: str | None,
+    if_epoch: str | None,
+    page_size: int | None = None,
+) -> bool:
+    """Short-circuit ``if_revision`` only at the default page size when revision, epoch, AND full coverage all match."""
+    from .mobile_widget_inbox import DEFAULT_PAGE_SIZE
+
+    if page_size is not None and page_size != DEFAULT_PAGE_SIZE:
+        return False
     if if_revision is None or if_epoch is None:
         return False
     if snapshot.get("revision") != if_revision:
@@ -207,7 +217,7 @@ async def widget_snapshot_response(request, *, service=None, read_plane=None, he
     response_headers = {**headers, "ETag": etag}
     if _inbox_coverage_valid(snapshot) and (
         etag_matches_if_none_match(etag, request.headers.get("if-none-match", ""), weak_comparison=True)
-        or _revision_query_matches(snapshot, if_revision=if_revision, if_epoch=if_epoch)
+        or _revision_query_matches(snapshot, if_revision=if_revision, if_epoch=if_epoch, page_size=page_size)
     ):
         return Response(status_code=304, headers=response_headers)
     return JSONResponse(snapshot, headers=response_headers)

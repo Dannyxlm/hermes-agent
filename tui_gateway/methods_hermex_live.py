@@ -60,9 +60,10 @@ def _skill_page(home, params, principal, read):
     """Run ``skills.changes.list`` decoupled from ``state.db`` writes.
 
     ``tools.skill_ledger`` memoizes the 4.6 MiB ``.curator_ledger.jsonl`` by file
-    ``(dev, ino, size, mtime_ns)`` with append-only tail parsing, and ``hermex_skill_changes``
-    memoizes content-addressed blob diffs while always evaluating live on-disk Undo eligibility
-    (``can_undo``) against the current skill files.
+    ``(dev, ino, size, mtime_ns)`` with append-only tail parsing and exposes a zero-copy
+    read-only iterator (``iter_entries_readonly``) so ``hermex_skill_changes`` copies only
+    matched rows, memoizes content-addressed blob diffs, and always evaluates live on-disk
+    Undo eligibility (``can_undo``) against the current skill files.
     """
     return read()
 

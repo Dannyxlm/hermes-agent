@@ -20,7 +20,7 @@ from persistence.conversation.messages import (
     TOOL_PREVIEW_ENVELOPE_FAMILIES,
     WHOLE_CARD_TOOL_NAMES,
 )
-from persistence.sqlite.conversation._store.sql_common import _lineage_bindings
+from persistence.sqlite.conversation._store.sql_common import _lineage_bindings, _sql_ltrim_whitespace
 
 def _sql_in_list(names: Sequence[str], *, named_prefix: Optional[str] = None) -> tuple[str, dict[str, Any] | list[Any]]:
     if named_prefix is not None:
@@ -89,9 +89,10 @@ def _generic_json_preview_sql(col: str, limit_expr: str) -> str:
 
 
 def _json_envelope_preview_sql(alias: str, limit_expr: str) -> str:
-    """SQL expression that slices known JSON tool envelopes and generic JSON objects in-place
-    while keeping valid JSON (never raw-slicing JSON objects)."""
+    """SQL expression that slices known JSON tool envelopes and generic JSON values in-place
+    while keeping valid JSON (never raw-slicing JSON objects or arrays)."""
     col = f"{alias}.content"
+    trimmed = _sql_ltrim_whitespace(col)
     tname = f"COALESCE({alias}.tool_name, '')"
     generic_json = _generic_json_preview_sql(col, limit_expr)
     branches = []
@@ -109,12 +110,12 @@ def _json_envelope_preview_sql(alias: str, limit_expr: str) -> str:
         # inside the `CASE WHEN json_valid(...)` branch.
         branches.append(
             f"WHEN {tname} IN ({', '.join(repr(n) for n in names)}) "
-            f"AND substr(ltrim({col}), 1, 1) = '{{' AND json_valid({col}) "
+            f"AND substr({trimmed}, 1, 1) = '{{' AND json_valid({col}) "
             f"THEN CASE WHEN ({has_body}) THEN json_patch('{{}}', json_object({pairs})) "
             f"ELSE {generic_json} END "
         )
     branches.append(
-        f"WHEN substr(ltrim({col}), 1, 1) = '{{' AND json_valid({col}) "
+        f"WHEN substr({trimmed}, 1, 1) IN ('{{', '[') AND json_valid({col}) "
         f"THEN {generic_json} "
     )
     return f"CASE {''.join(branches)}ELSE substr({col}, 1, {limit_expr}) END"

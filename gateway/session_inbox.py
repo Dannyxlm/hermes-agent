@@ -261,8 +261,9 @@ def _list(store, limit, known_revision: str | None = None):
 
 
 def _live_inbox_digest(live_snap: LiveInboxSnapshot, home: Path | None) -> str:
-    """Digest of live session running/attention/auth state + server_requests attention generation."""
-    from tui_gateway import server_requests
+    """Digest of live session running/attention/auth state + external attention + attention generation."""
+    import sys
+    from tui_gateway import mobile_push_attention, server_requests
     from tui_gateway.inbox_summaries import summary_scope
     from persistence_assembly import store_owner_name
 
@@ -271,11 +272,23 @@ def _live_inbox_digest(live_snap: LiveInboxSnapshot, home: Path | None) -> str:
         scope_meta = summary_scope(profile_name)
     except Exception:  # health: allow BLE001 -- fallback to empty scope if summary_scope unavailable
         scope_meta = {}
+    server = sys.modules.get("tui_gateway.server")
+    external: dict = {}
+    if server is not None:
+        sessions = getattr(server, "_sessions", None)
+        if isinstance(sessions, dict):
+            sids = [
+                sid for sid, s in list(sessions.items())
+                if not (isinstance(s, dict) and s.get("_finalized"))
+            ]
+            if sids:
+                external = mobile_push_attention.external_attention(sids)
     body = {
         "live_ids": sorted(live_snap.live_ids),
         "live_running": sorted(live_snap.live_running),
         "live_readable": sorted(live_snap.live_readable),
         "live_attention": sorted(live_snap.live_attention.items()),
+        "external_attention": sorted((sid, sorted(map(list, e))) for sid, e in external.items()),
         "attention_gen": server_requests.attention_generation(),
         "pending_epoch": scope_meta.get("pending_epoch"),
         "pending_complete": scope_meta.get("pending_complete"),

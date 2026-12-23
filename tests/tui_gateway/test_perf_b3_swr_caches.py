@@ -17,10 +17,10 @@ from types import SimpleNamespace
 import pytest
 
 
-def test_inbox_list_is_classified_as_slow_lane():
+def test_inbox_list_is_classified_as_fast_lane():
     from tui_gateway import ws_read_lane
 
-    assert ws_read_lane.READ_METHODS["inbox.list"] == ws_read_lane.SLOW
+    assert ws_read_lane.READ_METHODS["inbox.list"] == ws_read_lane.FAST
 
 
 def test_inbox_list_batches_cold_auth_preserves_cross_scope_counts_and_respects_mutation_epochs(tmp_path, monkeypatch):
@@ -112,6 +112,138 @@ def test_inbox_list_batches_cold_auth_preserves_cross_scope_counts_and_respects_
         )
         assert after["counts"] == {"all": 12, "chats": 11, "scheduled": 1}
         assert batch_calls == 2
+
+
+def test_inbox_list_cache_immediately_reflects_compute_host_open_requests_and_bumps_generation(tmp_path, monkeypatch):
+    """P1-1: compute-host mirrored approval/clarify immediately busts _CHAT_INBOX_CACHE via
+    _live_inbox_digest external_attention, and compute_host_bridge mirror mutations bump
+    server_requests.attention_generation()."""
+    from gateway import session_inbox, session_inbox_chats
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+    from tui_gateway import compute_host_bridge, server, server_requests
+
+    home = tmp_path / "hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    session_inbox.invalidate_inbox_cache()
+
+    sid = "chat-compute-attn"
+    with open_persistence(profile_scope(home=home), eager=True) as store:
+        store.sessions.create(NewSession(session_id=sid, source="telegram"))
+        store.sessions.set_title(sid, "Compute Host Chat")
+        store.sessions.set_read(sid, False)
+        store.messages.append(sid, NewMessage(role="assistant", content="Running turn"))
+
+        actor = SimpleNamespace(
+            profile_id=str(home),
+            subject="owner",
+            capabilities=frozenset({"session:read", "session:control", "session:operator"}),
+            transport_id="t1",
+        )
+        live_snap = session_inbox_chats.LiveInboxSnapshot(
+            profile_id=str(home),
+            native_transport=True,
+            wake_transport=False,
+            live_ids=frozenset(),
+            live_running=frozenset(),
+            live_open_asks=frozenset(),
+            live_attention={},
+            live_readable=frozenset(),
+            live_controllable=frozenset(),
+        )
+
+        fake_session = {
+            "history_lock": threading.Lock(),
+            "profile_home": str(home),
+            "running": True,
+        }
+        monkeypatch.setitem(server._sessions, sid, fake_session)
+
+        # 1. Cache a no-attention inbox.list (chats & all).
+        first = session_inbox._list_scoped(
+            store, actor, live_snap, limit=50, known_revision=None, scope="chats", scope_explicit=True,
+        )
+        assert len(first["items"]) == 1
+        assert "attention" not in first["items"][0]
+
+        # Confirm warm cache hit before external attention appears.
+        batch_calls = 0
+        orig_batch = store.bindings.cold_inbox_auth_batch
+
+        def _counted_batch(ids):
+            nonlocal batch_calls
+            batch_calls += 1
+            return orig_batch(ids)
+
+        monkeypatch.setattr(store.bindings, "cold_inbox_auth_batch", _counted_batch)
+        warm = session_inbox._list_scoped(
+            store, actor, live_snap, limit=50, known_revision=None, scope="chats", scope_explicit=True,
+        )
+        assert warm["items"] == first["items"]
+        assert batch_calls == 0
+
+        # 2. Mirror a compute-host approval directly onto session["_compute_host_open_requests"]
+        # (even without bumping attention_generation or touching state.db!).
+        fake_session["_compute_host_open_requests"] = {
+            "srq-ch-1": {
+                "id": "srq-ch-1",
+                "method": "approval",
+                "params": {"session_id": sid, "command": "rm -rf /tmp/demo"},
+            }
+        }
+        with_attn = session_inbox._list_scoped(
+            store, actor, live_snap, limit=50, known_revision=None, scope="chats", scope_explicit=True,
+        )
+        assert batch_calls == 1
+        assert with_attn["items"][0]["session_id"] == sid
+        assert with_attn["items"][0]["attention"]["kind"] == "approval"
+        assert with_attn["items"][0]["attention"]["count"] == 1
+
+        # 3. Clearing the mirrored request immediately removes attention on the next inbox.list.
+        fake_session.pop("_compute_host_open_requests", None)
+        cleared = session_inbox._list_scoped(
+            store, actor, live_snap, limit=50, known_revision=None, scope="chats", scope_explicit=True,
+        )
+        assert "attention" not in cleared["items"][0]
+
+    # 4. Verify all three compute_host_bridge mirror mutation sites bump attention_generation().
+    mirror_sid = "chat-bridge-gen"
+    bridge_session = {"history_lock": threading.Lock(), "running": True}
+    monkeypatch.setitem(server._sessions, mirror_sid, bridge_session)
+    monkeypatch.setattr(server, "write_json", lambda _msg: True)
+    monkeypatch.setattr(server, "_clear_inflight_turn", lambda _s: None)
+    monkeypatch.setattr(server, "_release_deferred_active_session_lease", lambda _s: None)
+    monkeypatch.setattr(server, "_drain_queued_prompt", lambda *_a, **_kw: None)
+    monkeypatch.setattr(server, "_emit", lambda *_a, **_kw: None)
+
+    gen0 = server_requests.attention_generation()
+    # Site 1: _relay_compute_host_rpc mirrors child request
+    server._relay_compute_host_rpc({
+        "jsonrpc": "2.0",
+        "id": "srq-bridge-1",
+        "method": "approval",
+        "params": {"session_id": mirror_sid, "command": "ls"},
+    })
+    gen1 = server_requests.attention_generation()
+    assert gen1 > gen0
+
+    # Site 2: _forget_compute_request clears a mirrored request
+    server._forget_compute_request(bridge_session, "srq-bridge-1")
+    gen2 = server_requests.attention_generation()
+    assert gen2 > gen1
+
+    # Site 3: _on_compute_host_turn_done clears remaining mirrored requests
+    bridge_session["_compute_host_open_requests"] = {"srq-bridge-2": {"id": "srq-bridge-2", "method": "clarify", "params": {"session_id": mirror_sid}}}
+    bridge_session["_compute_host_open_request"] = bridge_session["_compute_host_open_requests"]["srq-bridge-2"]
+    server._on_compute_host_turn_done(
+        "rid-1", mirror_sid, bridge_session, {"type": "turn.done", "session_info_emitted": True},
+    )
+    gen3 = server_requests.attention_generation()
+    assert gen3 > gen2
+    assert "_compute_host_open_request" not in bridge_session
+    assert "_compute_host_open_requests" not in bridge_session
 
 
 def test_family_admissions_index_eliminates_temp_btree_and_preserves_200_node_default(tmp_path):
@@ -260,6 +392,92 @@ def test_skills_changes_memoizes_ledger_off_state_db_while_keeping_live_undo_eli
         third = hsc.list_changes(db, {"profile": "default", "session_id": "s-skill"}, "principal-1")
         assert third["items"][0]["can_undo"] is False
         assert parse_calls == 1
+
+
+def test_skills_changes_readonly_ledger_avoids_full_deepcopy_and_is_mutation_safe(tmp_path, monkeypatch):
+    """P2-2: skills.changes.list, get_entry, and list_entries(limit=...) iterate the cached
+    ledger read-only and copy ONLY matched rows (zero full-ledger deep-copy overhead) while
+    preserving complete mutation safety against cached rows."""
+    import copy as copy_mod
+    from tools import skill_ledger
+    import hermex_skill_changes as hsc
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope
+
+    home = tmp_path / "hermes"
+    skill_dir = home / "skills" / "demo-skill"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("# v0\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    skill_ledger._LEDGER_PARSE_CACHE.clear()
+    hsc._DIFF_CACHE.clear()
+
+    # Seed 39 unrelated entries + 1 matching target entry.
+    for i in range(39):
+        skill_ledger.append_entry(
+            "patch", f"other-skill-{i}", before=[], after=[],
+            evidence={"review_committed": True, "capture_complete": True, "session_id": f"s-other-{i}"},
+        )
+    before = skill_ledger.snapshot_paths(skill_dir)
+    skill_file.write_text("# v1\n", encoding="utf-8")
+    after = skill_ledger.snapshot_paths(skill_dir)
+    target_id = skill_ledger.append_entry(
+        "patch", "demo-skill", before=before, after=after,
+        evidence={"review_committed": True, "capture_complete": True, "session_id": "s-target", "title": "Target"},
+    )
+    assert target_id
+
+    lpath = skill_ledger.ledger_path()
+    old_ns = time.time_ns() - 10_000_000_000
+    os.utime(lpath, ns=(old_ns, old_ns))
+
+    # Warm parse cache once.
+    assert len(list(skill_ledger.iter_entries_readonly())) == 40
+
+    deepcopy_calls = 0
+    orig_deepcopy = copy_mod.deepcopy
+
+    def _counted_deepcopy(obj, memo=None):
+        nonlocal deepcopy_calls
+        if memo is None and isinstance(obj, dict) and "skill" in obj and "action" in obj:
+            deepcopy_calls += 1
+        return orig_deepcopy(obj, memo)
+
+    monkeypatch.setattr(copy_mod, "deepcopy", _counted_deepcopy)
+
+    with open_persistence(profile_scope(home=home), eager=True) as db:
+        db.sessions.create(NewSession(session_id="s-target", source="desktop"))
+        deepcopy_calls = 0
+        res = hsc.list_changes(db, {"profile": "default", "session_id": "s-target"}, "principal-1")
+        assert len(res["items"]) == 1
+        # Only the 1 matched row was deep-copied, NEVER all 40 ledger entries!
+        assert deepcopy_calls == 1
+
+    # get_entry copies ONLY the 1 matched entry (never all 40) and is mutation-safe.
+    deepcopy_calls = 0
+    got = skill_ledger.get_entry(target_id)
+    assert got is not None and got["id"] == target_id
+    assert deepcopy_calls == 1
+    got["evidence"]["title"] = "MUTATED_BY_CALLER"
+    got["skill"] = "mutated"
+    fresh = skill_ledger.get_entry(target_id)
+    assert fresh["evidence"]["title"] == "Target"
+    assert fresh["skill"] == "demo-skill"
+
+    # list_entries(limit=3) applies limit BEFORE deep-copying (3 copies, not 40) and is mutation-safe.
+    deepcopy_calls = 0
+    top3 = skill_ledger.list_entries(limit=3)
+    assert len(top3) == 3
+    assert deepcopy_calls == 3
+    top3[0]["evidence"]["title"] = "MUTATED_TOP"
+    assert skill_ledger.get_entry(target_id)["evidence"]["title"] == "Target"
+
+    # Zero-copy read-only scan for receipt existence checks (as in _apply_undo).
+    deepcopy_calls = 0
+    found = any(e.get("evidence", {}).get("undo_receipt") == "nonexistent" for e in skill_ledger.iter_entries_readonly())
+    assert found is False
+    assert deepcopy_calls == 0
 
 
 def test_model_options_ignores_auth_json_token_churn_but_rebuilds_on_inventory_or_model_change(tmp_path, monkeypatch):

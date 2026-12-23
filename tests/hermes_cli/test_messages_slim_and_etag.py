@@ -298,3 +298,57 @@ def test_f5_delta_append_and_reset_support_slim_previews_and_body_hash_etag_304(
     assert reset_body["delta_status"] == "reset"
     reset_tools = [m for m in reset_body["messages"] if m["role"] == "tool"]
     assert len(reset_tools) == 2 and all(m["content_truncated"] is True for m in reset_tools)
+
+
+def test_leading_whitespace_json_object_and_array_stay_valid_json_in_preview(slim_client):
+    """P3: leading newline/tab/CR whitespace before JSON '{' or '[' stays valid JSON (never raw-sliced)."""
+    from tests.contracts._reference.conversation._tool_preview import apply_tool_preview_python
+
+    db, client, _ = slim_client
+    ws_term_obj = "\n\t\r " + json.dumps({"output": "T" * 1500 + "END_T", "exit_code": 0})
+    ws_generic_obj = "\t\n" + json.dumps({"status": "ok", "path": "/repo/a.py", "detail": "D" * 1500 + "END_D"})
+    ws_json_arr = "\n\t " + json.dumps([{"item": "A" * 800}, {"item": "B" * 800}])
+
+    _append(db, "slim-sess", [
+        {"role": "user", "content": "leading whitespace json"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c-ws-term", "type": "function", "function": {"name": "terminal", "arguments": "{}"}},
+                {"id": "c-ws-gen", "type": "function", "function": {"name": "custom_tool", "arguments": "{}"}},
+                {"id": "c-ws-arr", "type": "function", "function": {"name": "custom_list", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "content": ws_term_obj, "tool_call_id": "c-ws-term", "tool_name": "terminal"},
+        {"role": "tool", "content": ws_generic_obj, "tool_call_id": "c-ws-gen", "tool_name": "custom_tool"},
+        {"role": "tool", "content": ws_json_arr, "tool_call_id": "c-ws-arr", "tool_name": "custom_list"},
+    ])
+
+    resp = client.get("/api/sessions/slim-sess/messages?display_only=true&tool_preview_chars=400")
+    assert resp.status_code == 200
+    by_id = {m["tool_call_id"]: m for m in resp.json()["messages"] if m["role"] == "tool"}
+    ref_by_id = {
+        m["tool_call_id"]: m
+        for m in apply_tool_preview_python(transcript_rows(db, "slim-sess"), limit=400)
+        if m["role"] == "tool"
+    }
+
+    # Terminal JSON with leading \n\t\r stays valid JSON with exit_code preserved.
+    parsed_term = json.loads(by_id["c-ws-term"]["content"])
+    assert parsed_term["exit_code"] == 0
+    assert len(parsed_term["output"]) == 400
+    assert parsed_term == json.loads(ref_by_id["c-ws-term"]["content"])
+
+    # Generic JSON object with leading \t\n stays valid JSON with status & path preserved.
+    parsed_gen = json.loads(by_id["c-ws-gen"]["content"])
+    assert parsed_gen["status"] == "ok"
+    assert parsed_gen["path"] == "/repo/a.py"
+    assert len(parsed_gen["detail"]) == 400
+    assert parsed_gen == json.loads(ref_by_id["c-ws-gen"]["content"])
+
+    # Leading-whitespace JSON array stays valid JSON (wrapped preview + _truncated=True), never raw-sliced.
+    parsed_arr = json.loads(by_id["c-ws-arr"]["content"])
+    assert parsed_arr["_truncated"] is True
+    assert len(parsed_arr["preview"]) == 400
+    assert parsed_arr == json.loads(ref_by_id["c-ws-arr"]["content"])

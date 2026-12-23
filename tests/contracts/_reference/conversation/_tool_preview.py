@@ -116,13 +116,15 @@ def _generic_json_preview_python(parsed: dict[str, Any], content: str, limit: in
 
 
 def _slice_content_python(content: str, limit: int, tool_name: str) -> str:
-    """Slice one tool output like the SQLite envelope projection (``ltrim`` strips spaces only, as in SQLite)."""
-    if not content.lstrip(" ").startswith("{"):
+    """Slice one tool output like the SQLite envelope projection."""
+    if not content.lstrip(" \t\r\n").startswith(("{", "[")):
         return content[:limit]
     try:
         parsed = json.loads(content)
     except ValueError:
         return content[:limit]
+    if isinstance(parsed, list):
+        return json.dumps({"preview": content[:limit], "_truncated": True}, separators=(",", ":"), ensure_ascii=False)
     if not isinstance(parsed, dict):
         return content[:limit]
     family = next((f for f in TOOL_PREVIEW_ENVELOPE_FAMILIES if tool_name in f[0]), None)
