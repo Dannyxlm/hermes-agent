@@ -37,7 +37,9 @@ else:
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms._shared import coerce_port as _coerce_port
 from gateway.platforms._shared import (
+    DeliveryOutcome,
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
+    request_never_left,
     seed_extra_from_env as _seed_extra_from_env, send_error
 )
 from gateway.platforms.base import BasePlatformAdapter, SendResult
@@ -1584,7 +1586,21 @@ class PhotonAdapter(BasePlatformAdapter):
         return (isinstance(raw, dict) and raw.get("retryable") is False
                 and raw.get("error_class") in ("auth_or_config", "target_not_allowed"))
 
+    @property
+    def is_runtime_ready(self) -> bool:
+        """Live runtime readiness (active HTTP client + live sidecar process), distinct from config-only is_connected()."""
+        client = self._http_client
+        if client is None or getattr(client, "is_closed", False):
+            return False
+        proc = self._sidecar_proc
+        if proc is not None and proc.poll() is not None:
+            return False
+        return True
+
     def _send_retry_is_final(self, result: SendResult) -> bool:
+        raw = result.raw_response
+        if isinstance(raw, dict) and (raw.get("delivery") == "uncertain" or raw.get("nothing_sent") is False):
+            return True  # Never retry an ambiguous dispatch that may already have reached iMessage.
         return self._is_permanent_sidecar_failure(result)  # already carries the user-facing explanation
 
     async def _send_plain_fallback(self, chat_id: str, content: str, *, reply_to: Optional[str], metadata: Any) -> SendResult:
@@ -1602,12 +1618,27 @@ class PhotonAdapter(BasePlatformAdapter):
         try:
             data = await self._sidecar_call(path, body)
         except PhotonSidecarError as e:
+            pre_send = _richlink_failure_proves_nothing_sent(
+                status_code=e.status_code, error_class=e.error_class
+            ) if path == "/send-richlink" else (e.status_code in (400, 404))
+            raw_meta = {
+                "error_class": e.error_class,
+                "retryable": e.retryable,
+                "status_code": e.status_code,
+                "nothing_sent": pre_send,
+                "delivery": "none" if pre_send else "uncertain",
+            }
             if structured:
-                return SendResult(success=False, error=str(e), retryable=e.retryable,
-                                  raw_response={"error_class": e.error_class, "retryable": e.retryable})
-            return SendResult(success=False, error=str(e))
+                return SendResult(success=False, error=str(e), retryable=e.retryable, raw_response=raw_meta)
+            return SendResult(success=False, error=str(e), retryable=False, raw_response=raw_meta)
         except Exception as e:
-            return SendResult(success=False, error=str(e))
+            never_left = request_never_left(e)
+            raw_meta = {
+                "error_class": "sidecar_unavailable" if never_left else "sidecar_error",
+                "nothing_sent": never_left,
+                "delivery": "none" if never_left else "uncertain",
+            }
+            return SendResult(success=False, error=str(e), retryable=never_left, raw_response=raw_meta)
         self._record_sent_message(data.get("messageId"))
         if sent_text:
             await _record_sent_text_async(body.get("spaceId"), data.get("messageId"), sent_text)
@@ -1619,10 +1650,29 @@ class PhotonAdapter(BasePlatformAdapter):
         rich_url = _richlink_candidate(text) if richlink else None
         if rich_url:
             rich_result = await self._post_send("/send-richlink", {"spaceId": space_id, "url": rich_url},
-                                                sent_text=sent_text)
+                                                structured=True, sent_text=sent_text)
             if rich_result.success:
                 return rich_result
-            logger.warning("[photon] rich-link send failed, falling back to plain text: %s", rich_result.error)
+            raw = rich_result.raw_response if isinstance(rich_result.raw_response, dict) else {}
+            proved_unsent = bool(raw.get("nothing_sent") is True) or _richlink_failure_proves_nothing_sent(
+                status_code=raw.get("status_code"),
+                error_class=raw.get("error_class"),
+            )
+            if not proved_unsent:
+                # Ambiguous rich-link failure (HTTP 5xx, timeout, generic error, ok:false):
+                # the sidecar awaits space.send() before replying, so falling through to /send
+                # could post a duplicate iMessage. Fail closed with explicit uncertain status.
+                logger.warning(
+                    "[photon] rich-link send outcome uncertain (%s); refusing plain-text fallback to prevent duplicate",
+                    rich_result.error,
+                )
+                return SendResult(
+                    success=False,
+                    error=rich_result.error or "Photon rich-link send outcome uncertain",
+                    retryable=False,
+                    raw_response={**raw, "delivery": "uncertain", "nothing_sent": False},
+                )
+            logger.warning("[photon] rich-link rejected pre-send, falling back to plain text: %s", rich_result.error)
             markdown = False
         send_markdown = markdown and _markdown_enabled()
         # The format key stays even when the text is stripped: the sidecar owns the builder choice,
@@ -1726,6 +1776,35 @@ def _cache_inbound_attachment(content: dict[str, Any], name: str, mime: str, *,
 # -- Standalone (out-of-process) send for cron deliveries when the gateway is not
 # co-resident. Reuses a live sidecar (cron processes cannot spawn one). -----------
 
+_RICHLINK_PRE_SEND_ERROR_CLASSES = frozenset({
+    "unsupported",
+    "richlink_unsupported",
+    "bad_request",
+    "invalid_url",
+})
+
+
+def _richlink_failure_proves_nothing_sent(
+    *,
+    status_code: Optional[int] = None,
+    error_class: Optional[str] = None,
+    exc: Optional[BaseException] = None,
+) -> bool:
+    """True ONLY on affirmative pre-send proof that /send-richlink did not dispatch a message.
+
+    sidecar/index.mjs rejects malformed requests with 400 and unknown routes with 404 BEFORE
+    calling space.send(). HTTP 5xx, timeouts, generic ok:false, or lost acknowledgements do
+    NOT prove non-delivery and MUST NOT fall through to plain-text /send.
+    """
+    if exc is not None and request_never_left(exc):
+        return True
+    if status_code in (400, 404):
+        return True
+    if error_class and str(error_class).strip().lower() in _RICHLINK_PRE_SEND_ERROR_CLASSES:
+        return True
+    return False
+
+
 def _standalone_error(resp: Any) -> dict[str, Any]:
     """Structured error dict for a failed standalone call (mirrors
     ``_sidecar_error_from_response``, incl. the canonical target_not_allowed text)."""
@@ -1776,25 +1855,44 @@ async def _standalone_send(
     if not token:
         token, port, error = _standalone_token_from_record(port)
         if not token:
-            return send_error(error)
+            return {
+                **send_error(error, nothing_sent=True),
+                "delivery": "none",
+                "error_class": "sidecar_unavailable",
+            }
     base = f"http://{_DEFAULT_SIDECAR_BIND}:{port}"
     headers = {"X-Hermes-Sidecar-Token": token}
     last_message_id: Optional[str] = None
+    outcome = DeliveryOutcome()
+    any_request_reached_sidecar = False
     try:
         async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
             async def _post(path: str, body: dict[str, Any]) -> tuple[Any, Optional[dict[str, Any]]]:
                 """(response, data-if-ok-else-None)."""
+                nonlocal any_request_reached_sidecar
                 resp = await client.post(f"{base}{path}", json=body, headers=headers)
+                any_request_reached_sidecar = True
                 if resp.status_code != 200:
                     return resp, None
                 data = resp.json() or {}
                 return resp, (data if data.get("ok") else None)
+
             if message:  # 1. text body first, so it leads the conversation
                 rich_url = _richlink_candidate(message)
                 data = None
                 if rich_url:
-                    _resp, data = await _post("/send-richlink", {"spaceId": chat_id, "url": rich_url})
-                if not data:  # no URL-only message, or the rich-link send failed: plain text
+                    rich_resp, data = await _post("/send-richlink", {"spaceId": chat_id, "url": rich_url})
+                    if not data:
+                        rich_err = _standalone_error(rich_resp)
+                        proved_unsent = _richlink_failure_proves_nothing_sent(
+                            status_code=getattr(rich_resp, "status_code", None),
+                            error_class=rich_err.get("error_class"),
+                        )
+                        if not proved_unsent:
+                            # Refuse plain-text fallback on ambiguous /send-richlink failure (5xx, ok:false, etc.).
+                            outcome.ambiguous()
+                            return outcome.failure(rich_err, never_sent=False)
+                if not data:  # no URL-only message, or rich-link affirmatively rejected pre-send (400/404)
                     send_markdown = _markdown_enabled() and not rich_url
                     send_body: dict[str, Any] = {
                         "spaceId": chat_id, "text": _sidecar_payload_text(message, send_markdown)[:_MAX_MESSAGE_LENGTH]}
@@ -1802,8 +1900,10 @@ async def _standalone_send(
                         send_body["format"] = "markdown"
                     resp, data = await _post("/send", send_body)
                     if not data:
-                        return _standalone_error(resp)
+                        outcome.ambiguous()
+                        return outcome.failure(_standalone_error(resp), never_sent=False)
                 last_message_id = data.get("messageId")
+                outcome.landed(last_message_id)
                 await _record_sent_text_async(chat_id, last_message_id, message)
             # 2. Each attachment as a separate /send-attachment call; media_files is
             #    List[Tuple[path, is_voice]] (filter_media_delivery_paths).
@@ -1816,13 +1916,24 @@ async def _standalone_send(
                     chat_id, safe_path, kind="voice" if is_voice else "attachment", mime_type=_guess_mime(safe_path))
                 resp, data = await _post("/send-attachment", att_body)
                 if not data:
-                    return _standalone_error(resp)
+                    outcome.ambiguous()
+                    return outcome.failure(_standalone_error(resp), never_sent=False)
                 last_message_id = data.get("messageId") or last_message_id
+                outcome.landed(data.get("messageId"))
                 await _record_sent_text_async(chat_id, data.get("messageId"), _attachment_label(
                     "voice" if is_voice else "attachment", os.path.basename(safe_path)))
-        return {"success": True, "message_id": last_message_id}
+        return {"success": True, "message_id": last_message_id, **outcome.split_fields()}
     except Exception as e:
-        return send_error(f"Photon standalone send failed: {e}")
+        never_sent = (
+            (not any_request_reached_sidecar)
+            and (not outcome.has_landed)
+            and (not outcome.is_ambiguous)
+            and request_never_left(e)
+        )
+        err_payload = send_error(f"Photon standalone send failed: {e}", nothing_sent=never_sent)
+        if never_sent:
+            err_payload["error_class"] = "sidecar_unavailable"
+        return outcome.failure(err_payload, never_sent=never_sent)
 
 
 # -- Plugin entry point ----------------------------------------------------------

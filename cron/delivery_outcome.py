@@ -51,10 +51,16 @@ def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[
                 status = "error"
             else:
                 status = "delivery_failed" if delivery_error else "ok"
-        if (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
+        clear_queued = bool(job.get("last_delivery_queued")) and status != "delivery_queued"
+        if (
+            (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error"))
+            and not clear_queued
+        ):
             return True
         job["last_status"] = status
         job["last_delivery_error"] = delivery_error
+        if clear_queued:
+            job["last_delivery_queued"] = None
         save_jobs(jobs)
         return True
 
@@ -185,6 +191,9 @@ def record_delivery_result(
         return
     try:
         if not delivery_error:
+            if job.get("_script_redelivery_partial_errors"):
+                # Another target in the same run already failed permanently: do NOT clear job-wide incidents.
+                return
             from cron.incidents import resolve_delivery_incidents
 
             resolve_delivery_incidents(job["id"])

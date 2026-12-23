@@ -133,7 +133,9 @@ async def test_direct_url_only_send_falls_back_to_plain_send(
     async def _fake_call(path: str, body: dict[str, Any]) -> dict[str, Any]:
         calls.append((path, body))
         if path == "/send-richlink":
-            raise RuntimeError("richlink unsupported")
+            raise photon_adapter.PhotonSidecarError(
+                path="/send-richlink", status_code=404, error="not found", error_class="unsupported"
+            )
         return {"ok": True, "messageId": "plain-msg"}
 
     adapter._sidecar_call = _fake_call  # type: ignore[assignment]

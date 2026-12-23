@@ -1336,16 +1336,57 @@ def _reclaim_fds_best_effort() -> None:
         apply_nofile_soft_limit(None)
 
 
+def _adapter_runtime_ready(adapter: Any, loop: Any) -> bool:
+    """True when *adapter* has an active runtime transport (never config-only is_connected(cfg))."""
+    if adapter is None:
+        return False
+    if loop is not None:
+        is_closed = getattr(loop, "is_closed", None)
+        if callable(is_closed) and is_closed():
+            return False
+    if hasattr(adapter, "is_runtime_ready"):
+        return bool(adapter.is_runtime_ready)
+    if hasattr(adapter, "_http_client"):
+        client = getattr(adapter, "_http_client", None)
+        if client is None or getattr(client, "is_closed", False):
+            return False
+    return True
+
+
+def _ready_drain_platforms(adapters: Any, loop: Any) -> set[str]:
+    ready: set[str] = set()
+    if not adapters or loop is None:
+        return ready
+    is_closed = getattr(loop, "is_closed", None)
+    if callable(is_closed) and is_closed():
+        return ready
+    items = adapters.items() if isinstance(adapters, dict) else ()
+    for key, adapter in items:
+        if _adapter_runtime_ready(adapter, loop):
+            name = getattr(key, "value", key)
+            if name:
+                ready.add(str(name).strip().lower())
+    return ready
+
+
 def drain_delivery_queue(adapters, loop) -> int:
-    """Send queued worker results through this gateway's live adapters."""
-    from cron.delivery_queue import _path, drain
+    """Send queued worker results through this gateway's live adapters without head-of-line stalls."""
+    from cron.delivery_queue import DeliveryDrainResult, _path, drain
 
     # Only restart-safe workers create the queue file.  Every gateway (macOS,
     # Windows, launchd, Docker) runs this housekeeping tick, so skip the sqlite
     # open/create entirely until a worker has actually queued something.
     if not _path().exists():
         return 0
+    ready_platforms = _ready_drain_platforms(adapters, loop)
+
     def send(queued_job, queued_content, queued_for_failure):
+        queued_job["_from_delivery_queue"] = True
+        # Re-check runtime readiness for script redelivery targets before attempting any transport I/O.
+        if queued_job.get("no_agent"):
+            lane = str(_delivery_lane_value(queued_job, for_failure=queued_for_failure) or "").strip().lower()
+            if lane.startswith("photon") and "photon" not in _ready_drain_platforms(adapters, loop):
+                return DeliveryDrainResult(status="not_ready")
         error = _deliver_result(
             queued_job, queued_content, adapters=adapters, loop=loop,
             for_failure=queued_for_failure,
@@ -1357,7 +1398,7 @@ def drain_delivery_queue(adapters, loop) -> int:
             _mark_incident_alerted(queued_job.get("_failure_incident_id"))
         return error
 
-    return drain(send)
+    return drain(send, ready_platforms=ready_platforms)
 
 
 _DEFAULT_SCRIPT_TIMEOUT = 3600  # seconds (1 hour)

@@ -129,9 +129,10 @@ class DeliverySendError(RuntimeError):
     must not re-derive that verdict from the string, so it rides the exception.
     """
 
-    def __init__(self, message: str, *, retryable: bool = False):
+    def __init__(self, message: str, *, retryable: bool = False, uncertain: bool = False):
         super().__init__(message)
         self.send_retryable = retryable
+        self.delivery_uncertain = uncertain
 
 
 @dataclass
@@ -370,7 +371,12 @@ class DeliveryRouter:
             from gateway.platforms.base import BasePlatformAdapter
             if BasePlatformAdapter._is_partial_delivery(result):
                 raise PartialDeliveryError(error, result)
+            raw_resp = _result_field(result, "raw_response")
+            uncertain = isinstance(raw_resp, dict) and (
+                raw_resp.get("delivery") == "uncertain" or raw_resp.get("nothing_sent") is False
+            )
             raise DeliverySendError(
                 error or f"{target.platform.value} delivery failed",
-                retryable=_result_field(result, "retryable") is True)
+                retryable=_result_field(result, "retryable") is True,
+                uncertain=uncertain)
         return result
