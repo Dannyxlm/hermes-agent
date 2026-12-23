@@ -615,7 +615,7 @@ def _has_readable_activity_text(content, *, status: str, profile: str = "default
     return activity not in generic_lines
 
 
-def _offered_input(preview, shown_ask, *, has_readable_text=True):
+def _offered_input(preview, shown_ask, *, has_readable_text=False):
     """The primary request a card offers; Allow goes without readable text or beside an inexact command."""
     target = preview.attention["primary"]
     if not has_readable_text:
