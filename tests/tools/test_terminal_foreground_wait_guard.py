@@ -128,6 +128,9 @@ def test_over_cap_wait_is_still_promoted(chat):
 
 
 def test_classic_cli_is_refused_too(monkeypatch):
+    from gateway.session_context import reset_session_vars
+
+    reset_session_vars()
     monkeypatch.setenv("HERMES_INTERACTIVE", "1")
     assert foreground_wait_guidance(LOG_POLL, 400)
 
@@ -223,3 +226,61 @@ def test_advice_names_only_arguments_the_schema_offers(chat):
         named = set(re.findall(r"\b([a-z_]+)=true", text))
         assert named <= set(tt.TERMINAL_SCHEMA["parameters"]["properties"]), text
     assert "notify=true" in annotate_failure("make", 124, "")
+class TestFreshEyesGuardRegressions:
+    """Regressions from independent Fresh-Eyes adversarial audit."""
+
+    @pytest.mark.parametrize("command", [
+        "cat > poll.sh <<EOF\nsleep 300\nEOF",
+        "cat > poll.sh <<'EOF' && chmod +x poll.sh\nsleep 300\nEOF",
+        "tee poll.sh <<'EOF'\nsleep 300\nEOF",
+        "gh pr comment 337 --body-file - <<'EOF'\nRepro:\nsleep 120\nEOF",
+        "git commit -F - <<'EOF'\nFix guard\n\nsleep 120 broke\nEOF",
+        "timeout 5 sleep 120",
+        "timeout 10s sleep 300",
+        "timeout 5 sleep inf",
+        "for ((i=5; i>0; i--)); do sleep 2; done",
+        "for ((i=5; i>=1; i--)); do sleep 2; done",
+        "MAX=3; for ((i=0; i<MAX; i++)); do sleep 2; done",
+        "for ((i=0; i!=5; i++)); do sleep 2; done",
+        "for ((i=95; i<100; i++)); do sleep 2; done",
+        "for ((i=0; i<100; i+=20)); do sleep 2; done",
+        'for msg in "hello world from staging server one" "hello world from staging server two"; do echo "$msg"; sleep 10; done',
+        "for x in a b # retry twice after restarting the local worker daemon\ndo\n  sleep 10\ndone",
+        "for x in a b # reduced from {1..100}\ndo\n  sleep 5\ndone",
+        'case "$x" in\n  while)\n    echo a\n    ;;\n  do)\n    sleep 1\n    ;;\nesac',
+    ])
+    def test_false_positive_commands_are_allowed(self, chat, command):
+        assert foreground_wait_guidance(command, 400) is None
+
+    @pytest.mark.parametrize("command", [
+        "cat <<EOF\nfor details see docs\nEOF\nsleep 300",
+        "bash <<'EOF'\nsleep 300\nEOF",
+        "timeout 120 sleep 300",
+        "timeout 0 sleep 300",
+        "if true; then for ((i=0; i<30; i++)); do sleep 5; done; fi",
+        "for p in a b; do for ((i=0; i<30; i++)); do sleep 5; done; done",
+        "for ((;;)); do sleep 2; done",
+        'case "$x" in\n  for)\n    echo a\n    ;;\nesac\nsleep 300',
+        "while ! grep -q DONE run.log; do # not localhost\n  sleep 5\ndone",
+    ])
+    def test_real_long_sleeps_still_refused(self, chat, command):
+        assert foreground_wait_guidance(command, 400)
+
+    def test_huge_numeric_ranges_never_raise_overflow_or_value_error(self, chat):
+        for cmd in (
+            f"for i in {{1..{'9' * 350}}}; do sleep 1; done",
+            f"for i in $(seq 1 {'9' * 350}); do sleep 1; done",
+            f"for i in {{1..{'9' * 4500}}}; do sleep 1; done",
+        ):
+            assert foreground_wait_guidance(cmd, 400)
+
+    def test_ambient_hermes_interactive_does_not_override_explicit_empty_surface(self, monkeypatch):
+        """Standalone ACP binds session_key/session_id with empty platform/source and has no async reader."""
+        monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+        tokens = set_session_vars(session_key="acp-1", session_id="acp-1", cron_session="")
+        try:
+            assert foreground_wait_guidance(LOG_POLL, 400) is None
+        finally:
+            clear_session_vars(tokens)
+        # Cleared context must also stay exempt despite ambient HERMES_INTERACTIVE=1.
+        assert foreground_wait_guidance(LOG_POLL, 400) is None

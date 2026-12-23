@@ -116,8 +116,17 @@ def foreground_wait_can_be_handed_off() -> bool:
     if (is_delegated_child_process_context() or is_programmatic_read()
             or is_truthy_value(get_session_env("HERMES_CRON_SESSION", ""))):
         return False
-    has_surface = (get_session_env("HERMES_SESSION_PLATFORM", "") or get_session_env("HERMES_SESSION_SOURCE", "")
-                   or env_var_enabled("HERMES_INTERACTIVE"))
+    # A NUL sentinel distinguishes "never bound in this task" (classic CLI) from "" (explicitly
+    # cleared or bound without a chat surface, e.g. standalone ACP), so ambient HERMES_INTERACTIVE=1
+    # cannot override an explicit empty-surface binding.
+    platform = get_session_env("HERMES_SESSION_PLATFORM", "\x00")
+    source = get_session_env("HERMES_SESSION_SOURCE", "\x00")
+    unbound = platform == "\x00" and source == "\x00"
+    has_surface = (
+        (platform if platform != "\x00" else "")
+        or (source if source != "\x00" else "")
+        or (unbound and env_var_enabled("HERMES_INTERACTIVE"))
+    )
     return bool(has_surface) and session_accepts_notify() and _can_deliver_completion() and _enabled()
 
 

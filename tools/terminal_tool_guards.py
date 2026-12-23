@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+from approval.detection.shell_heredoc import heredoc_body_spans, strip_inert_heredoc_bodies
 from tools.process_registry_wait_policy import foreground_wait_can_be_handed_off
 
 logger = logging.getLogger("tools.terminal_tool")
@@ -486,7 +486,8 @@ _FOREGROUND_WAIT_LIMIT_S = 60
 # however many tries it allows itself.
 _READINESS_MAX_INTERVAL_S = 15
 _LOCAL_READINESS_RE = re.compile(
-    r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|pg_isready|redis-cli|mysqladmin)\b|\[::1\]|/dev/tcp/")
+    r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|host\.docker\.internal|pg_isready|redis-cli|mysqladmin)\b"
+    r"|\[::1\]|/dev/tcp/|--unix-socket\b|Health\.Status")
 # Text the shell does not split into commands: escapes, quotes, backticks, `(( ))` and comments,
 # matched left to right so an apostrophe inside double quotes opens nothing.
 _SHELL_OPAQUE_RE = re.compile(
@@ -497,7 +498,16 @@ _SLEEP_ARG_RE = re.compile(r"(\d+\.?\d*|\.\d+|inf(?:inity)?)([smhd]?)")
 _SLEEP_UNIT_S = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 _SEQ_RE = re.compile(r"\bseq\s+(?:-w\s+)?((?:-?\d+\s+){0,2}-?\d+)\s*[)`]")
 _BRACE_RANGE_RE = re.compile(r"\{(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?\}")
-_ARITH_BOUND_RE = re.compile(r"<(=?)\s*(\d+)")
+_ARITH_FOR_RE = re.compile(r"(?:^|\W)for\s*\(\((.*)\)\)", re.DOTALL)
+_ARITH_INIT_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(-?\d+)\s*$")
+_ARITH_COND_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*(<=|>=|<|>|!=)\s*(-?\d+)\s*$")
+_ARITH_STEP_INC_RE = re.compile(r"(?:\+\+|\+=\s*(\d+))")
+_ARITH_STEP_DEC_RE = re.compile(r"(?:--|-=\s*(\d+))")
+_SHELL_HEREDOC_OPENER_RE = re.compile(
+    r"(?:^|[;&|(\n])\s*(?:(?:env|sudo|command|time)\s+)*(?:/(?:usr/)?(?:local/)?bin/)?(?:ba|da|k|z|a|fi)?sh\b[^\n]*<<"
+)
+_MAX_EXACT_INT_DIGITS = 15
+_MAX_EXACT_ITERATIONS = 10**9
 
 
 @dataclass
@@ -516,6 +526,36 @@ def _mask_opaque(match: re.Match) -> str:
     return (" " if text.startswith("#") or text == "\\\n" else "x") * len(text)
 
 
+def _mask_comments_only(match: re.Match) -> str:
+    """Blank `# comments` while preserving string literals so probes work inside quotes but not comments."""
+    text = match.group()
+    return " " * len(text) if text.startswith("#") else text
+
+
+def _mask_non_shell_heredocs(command: str) -> str:
+    """Blank heredoc bodies fed to non-shell commands (cat, tee, git, gh, python, etc.), preserving
+    newlines so commands after the terminator still scan cleanly while script/message data does not."""
+    if "<<" not in command:
+        return command
+    spans = heredoc_body_spans(command)
+    if spans is None:
+        return strip_inert_heredoc_bodies(command)
+    if not spans:
+        return command
+    parts: list[str] = []
+    previous = 0
+    for start, end in spans:
+        opener_chunk = command[previous:start]
+        if _SHELL_HEREDOC_OPENER_RE.search(opener_chunk):
+            parts.append(command[previous:end])
+        else:
+            parts.append(opener_chunk)
+            parts.append("\n" * command.count("\n", start, end))
+        previous = end
+    parts.append(command[previous:])
+    return "".join(parts)
+
+
 def _sleep_seconds(args: list) -> float:
     total = 0.0
     for arg in args:
@@ -526,20 +566,140 @@ def _sleep_seconds(args: list) -> float:
     return total
 
 
-def _for_iterations(header: str) -> float:
+def _segment_timeout_cap(tokens: list) -> float | None:
+    """Extract the shortest positive `timeout <duration>` wrapper cap ahead of the segment's command."""
+    cap: float | None = None
+    i = 0
+    while i < len(tokens):
+        word = tokens[i].lstrip("({").lower()
+        if word.startswith(_SYSTEM_BIN_DIRS) and ".." not in word:
+            word = word.rsplit("/", 1)[-1]
+        if not word:
+            i += 1
+        elif word == "sudo":
+            i += 1
+            while i < len(tokens) and tokens[i].startswith("-"):
+                if tokens[i] in ("-u", "-g"):
+                    i += 2
+                elif tokens[i] in _SUDO_FLAGS:
+                    i += 1
+                else:
+                    return cap
+        elif word == "timeout" and i + 1 < len(tokens) and _DURATION_RE.match(tokens[i + 1]):
+            dur = _sleep_seconds([tokens[i + 1]])
+            if dur > 0:  # GNU `timeout 0` disables the timeout
+                cap = dur if cap is None else min(cap, dur)
+            i += 2
+        elif word in _TRANSPARENT_PREFIXES or _ENV_ASSIGNMENT_RE.match(tokens[i]):
+            i += 1
+        else:
+            break
+    return cap
+
+
+def _parse_bounded_int(raw: str) -> int | None:
+    stripped = raw.strip()
+    digits = stripped[1:] if stripped.startswith("-") else stripped
+    if not digits or len(digits) > _MAX_EXACT_INT_DIGITS:
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
+def _saturate_count(count: int) -> float:
+    if count <= 0:
+        return 0.0
+    if count > _MAX_EXACT_ITERATIONS:
+        return math.inf
+    return float(count)
+
+
+def _arith_for_iterations(inner: str) -> float:
+    """Estimate passes of a C-style `for ((init; cond; update))` header; fails open (1.0) on
+    non-literal bounds and returns inf only for explicit unconditional loops (`for ((;;))`)."""
+    clauses = inner.split(";")
+    if len(clauses) != 3:
+        return 1.0
+    init_s, cond_s, update_s = (c.strip() for c in clauses)
+    if not cond_s or cond_s in ("1", "true"):
+        return math.inf
+    cond_m = _ARITH_COND_RE.match(cond_s)
+    if not cond_m:
+        return 1.0
+    op, bound_raw = cond_m[1], cond_m[2]
+    bound = _parse_bounded_int(bound_raw)
+    if bound is None:
+        return math.inf
+    start = 0
+    if init_s:
+        init_m = _ARITH_INIT_RE.match(init_s)
+        if not init_m:
+            return 1.0
+        parsed_start = _parse_bounded_int(init_m[1])
+        if parsed_start is None:
+            return 1.0
+        start = parsed_start
+    if op in ("<", "<="):
+        step_m = _ARITH_STEP_INC_RE.search(update_s)
+        if not step_m:
+            return 1.0
+        step = _parse_bounded_int(step_m[1]) if step_m[1] else 1
+        if step is None or step <= 0:
+            return math.inf
+        span = bound - start + (0 if op == "<=" else -1)
+        return _saturate_count(span // step + 1) if span >= 0 else 0.0
+    if op in (">", ">="):
+        step_m = _ARITH_STEP_DEC_RE.search(update_s)
+        if not step_m:
+            return 1.0
+        step = _parse_bounded_int(step_m[1]) if step_m[1] else 1
+        if step is None or step <= 0:
+            return math.inf
+        span = start - bound + (0 if op == ">=" else -1)
+        return _saturate_count(span // step + 1) if span >= 0 else 0.0
+    if op == "!=":
+        inc_m = _ARITH_STEP_INC_RE.search(update_s)
+        dec_m = _ARITH_STEP_DEC_RE.search(update_s)
+        if inc_m and bound >= start:
+            step = _parse_bounded_int(inc_m[1]) if inc_m[1] else 1
+            if step and step > 0:
+                return _saturate_count((bound - start + step - 1) // step)
+        if dec_m and start >= bound:
+            step = _parse_bounded_int(dec_m[1]) if dec_m[1] else 1
+            if step and step > 0:
+                return _saturate_count((start - bound + step - 1) // step)
+        return 1.0
+    return 1.0
+
+
+def _for_iterations(raw_header: str, masked_header: str) -> float:
     """Passes of a `for` header; a list the shell expands (`$PIDS`, `*.log`) counts its words."""
-    if re.match(r"\W*for\s*\(\(", header):
-        bound = _ARITH_BOUND_RE.search(header)
-        return float(bound[2]) + bool(bound[1]) if bound else math.inf
+    # Trim trailing `# comment` (already replaced with spaces in masked_header) before parsing ranges.
+    header = raw_header[:len(masked_header.rstrip())]
+    if arith := _ARITH_FOR_RE.search(header):
+        return _arith_for_iterations(arith[1])
     if seq := _SEQ_RE.search(header):
-        numbers = [int(n) for n in seq[1].split()]
-        first, step, last = (numbers[0] if len(numbers) > 1 else 1), (numbers[1] if len(numbers) == 3 else 1), numbers[-1]
-    elif braces := _BRACE_RANGE_RE.search(header):
-        first, last = int(braces[1]), int(braces[2])
-        step = abs(int(braces[3] or 1)) * (1 if last >= first else -1)
-    else:
-        return max(1, len(header.partition(" in ")[2].split()))
-    return max(0, (last - first) // step + 1) if step else math.inf
+        parts = seq[1].split()
+        numbers = [_parse_bounded_int(n) for n in parts]
+        if any(n is None for n in numbers):
+            return math.inf
+        first = numbers[0] if len(numbers) > 1 else 1
+        step = numbers[1] if len(numbers) == 3 else 1
+        last = numbers[-1]
+        assert first is not None and step is not None and last is not None
+        return _saturate_count((last - first) // step + 1) if step else math.inf
+    if braces := _BRACE_RANGE_RE.search(header):
+        first = _parse_bounded_int(braces[1])
+        last = _parse_bounded_int(braces[2])
+        raw_step = _parse_bounded_int(braces[3]) if braces[3] else 1
+        if first is None or last is None or raw_step is None:
+            return math.inf
+        step = abs(raw_step) * (1 if last >= first else -1)
+        return _saturate_count((last - first) // step + 1) if step else math.inf
+    # Use masked_header so quoted strings with spaces stay one word and `# comments` contribute zero.
+    return float(max(1, len(masked_header.partition(" in ")[2].split())))
 
 
 def _close_loop(stack: list, probes: list, end: int) -> None:
@@ -549,7 +709,7 @@ def _close_loop(stack: list, probes: list, end: int) -> None:
     has_probe = bisect.bisect_left(probes, loop.start) < bisect.bisect_left(probes, end)
     if not loop.seconds or not loop.iterations or (has_probe and loop.longest_sleep <= _READINESS_MAX_INTERVAL_S):
         return
-    stack[-1].seconds += loop.iterations * loop.seconds
+    stack[-1].seconds += float(loop.iterations) * loop.seconds
     stack[-1].longest_sleep = max(stack[-1].longest_sleep, loop.longest_sleep)
 
 
@@ -559,27 +719,36 @@ def _foreground_wait_seconds(command: str) -> float:
     Reads the command's own statements, not what a quoted string runs elsewhere (`ssh host '…'`,
     `bash -c "…"`). Unknown durations count as nothing: a miss runs as before.
     """
-    text = strip_inert_heredoc_bodies(command)
-    probes = [match.start() for match in _LOCAL_READINESS_RE.finditer(text)]
+    text = _mask_non_shell_heredocs(command)
+    probe_text = _SHELL_OPAQUE_RE.sub(_mask_comments_only, text)
+    probes = [match.start() for match in _LOCAL_READINESS_RE.finditer(probe_text)]
     stack, headers = [_Loop(1, 0)], []  # headers: loops whose `do` has not come yet
     for segment in _WAIT_SEGMENT_RE.finditer(_SHELL_OPAQUE_RE.sub(_mask_opaque, text)):
-        tokens = segment.group().split()
+        masked_seg = segment.group()
+        tokens = masked_seg.split()
         word, args = _command_word(tokens)
         for token in tokens:
-            keyword = token.lstrip("({").rstrip(")}")
-            if keyword == "for":
-                headers.append(_Loop(_for_iterations(text[segment.start():segment.end()]), segment.start()))
-            elif keyword in ("while", "until"):
+            # Only `done` validly precedes `)` or `}`; stripping `)` on loop headers misreads
+            # `case` pattern labels like `while)` or `for)` as loop keywords.
+            open_kw = token.lstrip("({")
+            close_kw = open_kw.rstrip(")}")
+            if open_kw == "for":
+                headers.append(_Loop(_for_iterations(text[segment.start():segment.end()], masked_seg), segment.start()))
+            elif open_kw in ("while", "until"):
                 # `while read …` runs once per input line: work, not a poll.
                 headers.append(_Loop(1 if word == "read" else math.inf, segment.start()))
-            elif keyword == "do" and headers:
+            elif open_kw == "do" and headers:
                 stack.append(headers.pop())
-            elif keyword == "done" and len(stack) > 1:
+            elif close_kw == "done" and len(stack) > 1:
                 _close_loop(stack, probes, segment.end())
-            if keyword and keyword not in _TRANSPARENT_PREFIXES:
+            if open_kw and open_kw not in _TRANSPARENT_PREFIXES:
                 break
         if word == "sleep":
-            seconds, loop = _sleep_seconds(args), (headers or stack)[-1]
+            seconds = _sleep_seconds(args)
+            cap = _segment_timeout_cap(tokens)
+            if cap is not None:
+                seconds = min(seconds, cap)
+            loop = (headers or stack)[-1]
             loop.seconds += seconds
             loop.longest_sleep = max(loop.longest_sleep, seconds)
     while len(stack) > 1:
