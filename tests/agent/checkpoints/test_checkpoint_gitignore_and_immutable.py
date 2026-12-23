@@ -442,3 +442,44 @@ class TestImmutableAndReadonlySkip:
         )
         assert mgr_arg.ensure_checkpoint(str(child), "auto") is False
         assert mgr_arg.last_status(str(child))["status"] == "skipped_immutable"
+    @pytest.mark.platforms("posix")
+    def test_restore_in_readonly_root_still_takes_pre_rollback_snapshot(
+        self, tmp_path, monkeypatch,
+    ):
+        """Pre-rollback safety snapshot must not be skipped when root dir is 0555."""
+        store_base = tmp_path / "store"
+        monkeypatch.setattr(cm, "_resolve_checkpoint_base", lambda: store_base)
+        monkeypatch.setattr(cm, "load_checkpoint_config", dict)
+
+        ws = tmp_path / "ws"
+        (ws / "src").mkdir(parents=True)
+        target = ws / "src" / "a.txt"
+        target.write_text("v1\n", encoding="utf-8")
+
+        mgr = cm.CheckpointManager(enabled=True, off_turn_seed=False)
+        assert mgr.ensure_checkpoint(str(ws), "initial") is True
+        snaps_before = mgr.list_checkpoints(str(ws))
+        assert len(snaps_before) == 1
+        initial_hash = snaps_before[0]["hash"]
+
+        # Edit writable file inside a subdirectory, then make workspace root 0555.
+        target.write_text("v2-unsaved-edit\n", encoding="utf-8")
+        ws.chmod(0o555)
+        try:
+            res = mgr.restore(str(ws), initial_hash)
+            assert res["success"] is True, res
+            assert target.read_text(encoding="utf-8") == "v1\n"
+
+            snaps_after = mgr.list_checkpoints(str(ws))
+            pre_rollback = [
+                s for s in snaps_after
+                if "pre-rollback snapshot" in s.get("reason", "")
+            ]
+            assert len(pre_rollback) == 1, f"expected pre-rollback snapshot, got {snaps_after}"
+
+            # Verify undo-the-undo actually restores the v2 edit.
+            undo = mgr.restore(str(ws), pre_rollback[0]["hash"])
+            assert undo["success"] is True, undo
+            assert target.read_text(encoding="utf-8") == "v2-unsaved-edit\n"
+        finally:
+            ws.chmod(0o755)

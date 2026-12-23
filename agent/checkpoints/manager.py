@@ -1462,7 +1462,15 @@ class CheckpointManager:
             assets.require_restorable(tree_out, kept)
 
         # Take a pre-rollback snapshot so you can undo the undo.
-        self._take(abs_dir, f"pre-rollback snapshot (restoring to {commit_hash[:8]})", prune=False)
+        # Bypass the read-only/immutable skip check here: restoring is already
+        # modifying files in a previously checkpointed tree, and the snapshot
+        # writes only to the shadow store so rollback stays reversible.
+        self._take(
+            abs_dir,
+            f"pre-rollback snapshot (restoring to {commit_hash[:8]})",
+            prune=False,
+            check_readonly=False,
+        )
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
@@ -1795,9 +1803,16 @@ class CheckpointManager:
                 return False, v_err
         return True, ""
 
-    def _take(self, working_dir: str, reason: str, *, prune: bool = True) -> bool:
+    def _take(
+        self,
+        working_dir: str,
+        reason: str,
+        *,
+        prune: bool = True,
+        check_readonly: bool = True,
+    ) -> bool:
         """Take a snapshot.  Returns True on success."""
-        if self._skip_if_immutable_or_readonly(working_dir, str(_normalize_path(working_dir))):
+        if check_readonly and self._skip_if_immutable_or_readonly(working_dir, str(_normalize_path(working_dir))):
             return False
         store = _store_path()
         err = _init_store(store, working_dir)
