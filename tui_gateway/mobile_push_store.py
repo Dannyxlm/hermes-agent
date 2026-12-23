@@ -778,6 +778,11 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                 if owner == self.owner:
                     if held is None or run["run_id"] in (running or ()):
                         continue
+                    if run["status"] in ATTENTION and run["run_id"] in held:
+                        from .mobile_push_attention import deadline
+                        req_deadline = deadline(AlertPreview.from_json(run["presentation"]))
+                        if req_deadline is not None and req_deadline > now:
+                            continue  # never orphan-close a held run whose approval/question is still unexpired
                     idle = now - run["updated_at"]
                     if idle < (_HELD_IDLE_GRACE if run["run_id"] in held else _ORPHAN_GRACE):
                         continue
@@ -1028,9 +1033,11 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         else:
             enforce_apns_budget(payload, status=run["status"], profile=scope.profile)
         from .mobile_push_attention import deadline
-        expires = min(sub["expires_at"], now + (3600 if (urgent or not activity) else 120))
         if run["status"] in ATTENTION and (request_deadline := deadline(preview)) is not None:
-            expires = min(expires, request_deadline)
+            # Align attention job lifetime cleanly with the server's real request deadline (bounded by 8h ceiling).
+            expires = min(sub["expires_at"], request_deadline, now + _RUN_LIFETIME)
+        else:
+            expires = min(sub["expires_at"], now + (3600 if (urgent or not activity) else 120))
         if expires <= now:
             return
         db.execute("""INSERT OR IGNORE INTO outbox

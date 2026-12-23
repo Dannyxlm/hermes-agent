@@ -789,6 +789,10 @@ def scoped_respond(body: dict, *, scope: tuple) -> dict:
                     _remember_terminal(req, 'outcome_unknown' if req.on_result else 'accepted', source='mobile')
             else:
                 result = _answer_result(req, body['result'])
+                if req.method == 'approval' and result.get('choice') == 'once':
+                    from approval.gateway_wait import _consent_kind
+                    if _consent_kind(req.params) == 'payment' and not result.get('auth'):
+                        raise PermissionError('Payment approval requires recognized authentication metadata')
                 _consume(req, result, 'accepted', source='mobile')
                 deliver = True
             status = 'accepted'

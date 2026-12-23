@@ -118,13 +118,16 @@ class ActivityPushStore:
             aps.pop("sound", None)
 
     def _claim_attention_activity(self, db, job, now):
+        aps = job["payload"]["aps"]
+        aps.pop("alert", None)
+        # Quiet freshness heartbeats must never emit a visible/audible alert banner.
+        if ":heartbeat:" in str(job.get("event_id") or ""):
+            return
         alert = db.execute("""SELECT a.* FROM subscriptions a WHERE a.kind='alert'
             AND a.principal=? AND a.installation_id=? AND a.scope=? AND a.environment=? AND a.expires_at>?
             AND EXISTS (SELECT 1 FROM json_each(a.categories) WHERE value='attention')
             ORDER BY a.expires_at DESC,a.rowid DESC LIMIT 1""",
             (job["principal"], job["installation_id"], job["scope"], job["environment"], now)).fetchone()
-        aps = job["payload"]["aps"]
-        aps.pop("alert", None)
         if alert is None or self._foreground(db, alert):
             return
         covered = db.execute("""SELECT 1 FROM outbox o JOIN subscriptions s ON s.id=o.subscription_id
@@ -257,11 +260,33 @@ class ActivityPushStore:
         return sub["finished_at"] + 120 <= now or sub["announced_at"] != 0 and sub["end_due"] <= now
 
     def _heartbeat_activity(self, db, sub, run, now):
-        if (run["status"] not in {"starting", "thinking", "responding", "usingTool"}
+        waiting = run["status"] in ATTENTION
+        working = run["status"] in {"starting", "thinking", "responding", "usingTool"}
+        if (not (working or waiting)
                 or run["owner"] != self.owner or sub["expires_at"] <= now + 120
                 or now - run["started_at"] > 4 * 3600):
             return
         preview = AlertPreview.from_json(run.get("presentation"))
+        if waiting:
+            from .mobile_push_attention import deadline
+            req_deadline = deadline(preview)
+            # Never heartbeat an expired attention request; keep unexpired ones fresh until their real deadline.
+            if req_deadline is not None and now >= req_deadline:
+                return
+            if now - run["updated_at"] < 100 or now - sub["last_timestamp"] < 100:
+                return
+            if db.execute("SELECT 1 FROM outbox WHERE subscription_id=? AND state='pending' AND expires_at>?",
+                          (sub["id"], now)).fetchone():
+                return
+            scope = Scope(sub["surface"], sub["profile"], sub["session_id"])
+            projected = {**run, "updated_at": now}
+            payload = activity_payload(projected, scope, now, preview=preview, previews=self._device_previews(db, sub))
+            expires = min(sub["expires_at"], req_deadline) if req_deadline is not None else min(sub["expires_at"], now + 120)
+            if expires <= now:
+                return
+            _insert_job(db, sub, run["run_id"], f"{sub['id']}:heartbeat:{int(now)}", payload,
+                        expires, now, urgent=False)
+            return
         started = preview.step_started_at if preview and preview.step_started_at else run["updated_at"]
         if now - started <= 120 or now - sub["last_timestamp"] < 100:
             return

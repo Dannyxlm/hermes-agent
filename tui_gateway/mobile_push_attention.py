@@ -305,9 +305,79 @@ def deadline(preview):
     return (preview.attention or {}).get("nearest_expires_at") if preview else None
 
 
+_MAX_ATTENTION_FRESHNESS_S = 8 * 3600
+_VALID_ALLOWED_ACTIONS = frozenset({"open", "open_securely", "once", "deny", "suggest", "reply", "skip"})
+
+
+def is_payment_approval(params):
+    """True when an approval request involves spending/money/payment (strictly in-app review only)."""
+    if not isinstance(params, dict):
+        return False
+    surface = str(params.get("surface") or "").strip().lower()
+    kind = str(params.get("kind") or "").strip().lower()
+    return (
+        params.get("payment") is not None
+        or kind == "payment"
+        or surface in {"payment", "vault-payment"}
+    )
+
+
+def approval_action_policy(target, *, now, activity_stale=False, params=None):
+    """Server-side approval action policy aligned to the request's real deadline (no 120s cap).
+
+    Preserves exact fresh selectors, excludes stale cards and expired requests, and keeps
+    spending/money approvals strictly in-app only (never advertising quick ``once`` outside the app).
+    """
+    if activity_stale or not isinstance(target, dict) or not _time(now):
+        return {"quick_actions": [], "in_app_only": True, "expired": False}
+    expires_at = _time(target.get("expires_at"))
+    if expires_at is not None and expires_at <= now:
+        return {"quick_actions": [], "in_app_only": True, "expired": True}
+    # Require fresh canonical selectors before permitting any quick action.
+    request_id = target.get("request_id")
+    epoch = target.get("request_epoch")
+    revision = target.get("request_revision")
+    actions = target.get("allowed_actions") or []
+    canonical = (
+        target.get("version") == 1
+        and target.get("method") == "approval"
+        and target.get("category") == CATEGORIES["approval"]
+        and isinstance(request_id, str) and bool(request_id)
+        and isinstance(epoch, str) and bool(epoch)
+        and type(revision) is int and revision >= 1
+        and expires_at is not None
+        and isinstance(actions, list)
+        and all(a in _VALID_ALLOWED_ACTIONS for a in actions)
+        and "open_securely" not in actions
+    )
+    if not canonical:
+        return {"quick_actions": [], "in_app_only": True, "expired": False}
+    # Spending/money/payment approvals are strictly in-app only (never quick-approvable outside the app).
+    if is_payment_approval(params):
+        return {"quick_actions": [], "in_app_only": True, "expired": False}
+    quick = [a for a in ("deny", "once") if a in actions]
+    return {"quick_actions": quick, "in_app_only": not quick, "expired": False}
+
+
 def freshness(aps, now):
-    """Freshness expiry is not human expiry; neither can extend the request deadline."""
+    """Align waiting-state freshness with the server's real request lifetime (no 120s cap).
+
+    Working phases retain the 120-second heartbeat freshness window. Waiting attention phases
+    (approvals and clarifications) set ``stale-date`` directly from the request's real deadline
+    (``nearestExpiresAt`` / ``pendingInput.expires_at``), bounded only by Apple's 8-hour
+    Live Activity ceiling, and never extending past the request deadline.
+    """
     content = aps.get("content-state") or {}
     pending = content.get("pendingInput") or {}
-    expires = _time(content.get("nearestExpiresAt")) or _time(pending.get("expires_at"))
+    status = content.get("status")
+    deadlines = [
+        d for d in (_time(content.get("nearestExpiresAt")), _time(pending.get("expires_at")))
+        if d is not None
+    ]
+    expires = min(deadlines) if deadlines else None
+    if status in {"waitingForApproval", "waitingForClarification"}:
+        if expires is not None:
+            return int(min(expires, now + _MAX_ATTENTION_FRESHNESS_S))
+        from .human_input import human_timeout
+        return int(now + min(_MAX_ATTENTION_FRESHNESS_S, max(120.0, human_timeout())))
     return int(min(now + 120, expires)) if expires is not None else int(now + 120)

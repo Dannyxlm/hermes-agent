@@ -126,7 +126,7 @@ def _(rid, params):
                      "read_through", "cards", "location_pulse", "session_settle",
                      "widget_inbox_page_size", "activity_token_http", "home_live_activity",
                      "time_sensitive_attention", "request_collapse_ids", "passive_alert_dismissal",
-                     *mounted_features],
+                     "approval_lifetime_aligned", *mounted_features],
         "feature_versions": {"rich_stream_snapshot": 1, "inbox_summaries": 2, "widget_inbox": 1,
                              "widget_inbox_page_size": 1, "activity_token_http": 1,
                              "display_history": 1, "chunked_recovery": 1, "video_upload": 1,
