@@ -322,7 +322,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # bot_relay). Plain background processes without notify_on_complete are never waited on. 0
         # disables.
         "oneshot_completion_wait_seconds": 600.0,
-        "process_wait_auto_notify": True,  # 2 unchanged wait/poll -> notify_on_complete + stop; False = old polling
+        "process_wait_auto_notify": True,  # 2 unchanged wait/poll -> notify + stop; 60s+ foreground sleeps refused; False = neither
         # Env vars passed into sandboxed terminal/execute_code (plus skill-declared required_environment_variables).
         "env_passthrough": [],
         "client_env_passthrough": [],  # Extra non-secret toolchain names a CLI/TUI client sends for its tools

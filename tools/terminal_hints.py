@@ -181,6 +181,6 @@ def annotate_failure(command: str, exit_code: int, output: str) -> Optional[str]
         return (
             "Exit 124: the command hit its timeout. Raise timeout= "
             f"(foreground max {_effective_foreground_cap()}s) or run it with "
-            "background=true and notify_on_complete=true."
+            "background=true, notify=true."
         )
     return _EXIT_CODE_HINTS.get(exit_code)

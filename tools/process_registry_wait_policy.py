@@ -11,12 +11,21 @@ workers, stateless HTTP sessions, delegated subagents, profiles whose effective
 completion (another session's process, a subagent's un-handed-off process) keep the old result, since
 nothing would start a turn for the notice there. ``terminal.process_wait_auto_notify: false`` restores the old behaviour
 everywhere.
+
+:func:`foreground_wait_can_be_handed_off` answers the same question for the terminal tool's guard against long
+foreground sleeps, under the same switch.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+
+from agent.delegation_context import is_delegated_child_process_context
+from gateway.session_context import get_session_env
+from tools.file_tools_read_tracking import is_programmatic_read
+from tools.terminal_tool_background import session_accepts_notify
+from utils import env_var_enabled, is_truthy_value
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +104,30 @@ def _can_deliver_completion() -> bool:
         logger.debug("background_process_notifications unreadable; assuming on", exc_info=True)
         return True
     return not any(m is False or str(m or "").strip().lower() == "off" for m in modes)
+
+
+def foreground_wait_can_be_handed_off() -> bool:
+    """Whether ``background=true, notify=true`` can replace a long foreground wait for this caller, so refusing
+    the wait costs nothing. Fails open: the wait stays allowed unless a later turn is certain.
+
+    A subagent's processes die with it, cron and one-shot runs have no later turn, and an ``execute_code``
+    script may not pass background or notify. A caller with no bound surface (library use, batch runs, ACP) has
+    no known reader for its completions."""
+    if (is_delegated_child_process_context() or is_programmatic_read()
+            or is_truthy_value(get_session_env("HERMES_CRON_SESSION", ""))):
+        return False
+    # A NUL sentinel distinguishes "never bound in this task" (classic CLI) from "" (explicitly
+    # cleared or bound without a chat surface, e.g. standalone ACP), so ambient HERMES_INTERACTIVE=1
+    # cannot override an explicit empty-surface binding.
+    platform = get_session_env("HERMES_SESSION_PLATFORM", "\x00")
+    source = get_session_env("HERMES_SESSION_SOURCE", "\x00")
+    unbound = platform == "\x00" and source == "\x00"
+    has_surface = (
+        (platform if platform != "\x00" else "")
+        or (source if source != "\x00" else "")
+        or (unbound and env_var_enabled("HERMES_INTERACTIVE"))
+    )
+    return bool(has_surface) and session_accepts_notify() and _can_deliver_completion() and _enabled()
 
 
 def _caller_receives_completion(session) -> bool:
