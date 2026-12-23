@@ -541,3 +541,214 @@ def test_uncertain_live_failure_does_not_fall_through_to_standalone(
     assert err is not None and "uncertain" in err
     assert standalone_called == []
     assert get_status("exec-unc-1") is None
+
+
+# ---------------------------------------------------------------------------
+# 4. Fable 5.2 Delta Regressions (P1-1 mixed lanes, P2-2 readiness/defer, P2-4, P2-5)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("finish_order", ["photon_first", "photon_first_then_session_fails", "others_first"])
+def test_mixed_no_agent_photon_bot_chat_session_settlement_both_orders(
+    isolated_cron_home: Path,
+    finish_order: str,
+) -> None:
+    """Fable P1-1: settling queued Photon row MUST NOT wipe sibling bot-chat/session receipts
+    or flip last_status to ok / ledger to delivered while other lanes remain pending!
+    """
+    from cron.jobs import load_jobs, save_jobs, update_job
+    from cron.session_delivery_outcome import settle_receipt
+
+    bot_dlv_id = "a" * 64
+    sess_dlv_id = "b" * 64
+
+    created = create_job(
+        prompt="script",
+        schedule="every 1h",
+        name="Mixed Multi-Lane Script",
+        deliver="photon:+15551112222",
+    )
+    job_id = created["id"]
+    all_jobs = load_jobs()
+    for j in all_jobs:
+        if j["id"] == job_id:
+            j["no_agent"] = True
+            j["deliver"] = "photon:+15551112222,bot-chat:alice,session:sess-wake-1"
+    save_jobs(all_jobs)
+    exec_id = create_execution(job_id, source="scheduled")["id"]
+
+    job = dict(get_job(job_id), execution_id=exec_id)
+    enqueue(
+        exec_id,
+        dict(job, deliver="photon:+15551112222", _from_delivery_queue=True),
+        "Mixed output",
+        platform="photon",
+        max_age_seconds=1800.0,
+        source_kind=SCRIPT_REDELIVERY_SOURCE_KIND,
+    )
+    job["last_delivery_queued"] = {
+        "photon:+15551112222": {"status": "pending", "execution_id": exec_id, "platform": "photon"},
+        "bot-chat:alice": {"status": "queued", "delivery_id": bot_dlv_id},
+        "session:sess-wake-1": {"status": "queued", "delivery_id": sess_dlv_id},
+    }
+    update_job(job_id, {"last_delivery_queued": dict(job["last_delivery_queued"])})
+
+    class _RunD:
+        def __init__(self):
+            self.job = job
+            self.success = True
+            self.error = None
+            self.delivery_error = None
+            self.should_deliver = True
+            self.unresolved_origin = False
+            self.incident_acked = False
+            self.failure_incident_id = None
+            self.blocked_config = False
+            self.prerun_report = False
+
+    scheduler_bookkeeping.finish_completed_run(_RunD(), fire_owner=None, execution_id=exec_id)
+    assert get_job(job_id)["last_status"] == "delivery_queued"
+    assert get_execution(exec_id)["delivery_outcome"] == "queued"
+
+    producer = {"id": job_id, "execution_id": exec_id}
+
+    if finish_order in ("photon_first", "photon_first_then_session_fails"):
+        # Step 1: Photon settles FIRST -> MUST remove ONLY Photon receipt and stay delivery_queued / queued!
+        assert drain(lambda *a: None, execution_id=exec_id) == 1
+        mid = get_job(job_id)
+        assert mid["last_status"] == "delivery_queued"
+        assert get_execution(exec_id)["delivery_outcome"] == "queued"
+        remaining = mid["last_delivery_queued"]
+        assert "photon:+15551112222" not in remaining
+        assert remaining["bot-chat:alice"]["delivery_id"] == bot_dlv_id
+        assert remaining["session:sess-wake-1"]["delivery_id"] == sess_dlv_id
+
+        # Step 2: Bot Chat settles -> session wake still pending!
+        assert settle_receipt(isolated_cron_home, producer, bot_dlv_id, None, "settled", None) is True
+        mid2 = get_job(job_id)
+        assert mid2["last_status"] == "delivery_queued"
+        assert get_execution(exec_id)["delivery_outcome"] == "queued"
+        assert list(mid2["last_delivery_queued"].keys()) == ["session:sess-wake-1"]
+
+        # Step 3: session wake settles (either ok or failed)
+        if finish_order == "photon_first":
+            assert settle_receipt(isolated_cron_home, producer, sess_dlv_id, "session:sess-wake-1", "settled", None) is True
+            done = get_job(job_id)
+            assert done["last_status"] == "ok"
+            assert done["last_delivery_queued"] is None
+            assert get_execution(exec_id)["delivery_outcome"] == "delivered"
+        else:
+            assert settle_receipt(isolated_cron_home, producer, sess_dlv_id, "session:sess-wake-1", "failed", "wake refused") is True
+            done = get_job(job_id)
+            assert done["last_status"] == "delivery_failed"
+            assert "wake refused" in (done["last_delivery_error"] or "")
+            assert done["last_delivery_queued"] is None
+            assert get_execution(exec_id)["delivery_outcome"] == "failed"
+    else:
+        # Reverse order: Bot Chat + session wake settle FIRST, Photon remains queued until drain!
+        assert settle_receipt(isolated_cron_home, producer, bot_dlv_id, None, "settled", None) is True
+        assert settle_receipt(isolated_cron_home, producer, sess_dlv_id, "session:sess-wake-1", "settled", None) is True
+        mid = get_job(job_id)
+        assert mid["last_status"] == "delivery_queued"
+        assert get_execution(exec_id)["delivery_outcome"] == "queued"
+        assert list(mid["last_delivery_queued"].keys()) == ["photon:+15551112222"]
+
+        # Now Photon drains -> settles to ok / delivered!
+        assert drain(lambda *a: None, execution_id=exec_id) == 1
+        done = get_job(job_id)
+        assert done["last_status"] == "ok"
+        assert done["last_delivery_queued"] is None
+        assert get_execution(exec_id)["delivery_outcome"] == "delivered"
+
+
+def test_bare_photon_home_lane_preserves_home_routing_mirroring_and_failure_deliver(
+    isolated_cron_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fable P2-4 & P2-5: bare deliver='photon' stays 'photon' (not explicit) so home mirroring
+    is preserved on drain, and failure_deliver is NOT stripped from the queued job snapshot.
+    """
+    import json as _json
+
+    home_chat = "+15557778888"
+    monkeypatch.setenv("PHOTON_HOME_CHANNEL", home_chat)
+    cfg = GatewayConfig(
+        platforms={
+            Platform("photon"): PlatformConfig(
+                enabled=True, token="", extra={"home_channel": home_chat}
+            )
+        }
+    )
+    monkeypatch.setattr("gateway.config.load_gateway_config", lambda: cfg)
+    monkeypatch.setattr(scheduler, "load_config", lambda: {"cron": {"wrap_response": False, "mirror_delivery": True}})
+    monkeypatch.setattr(
+        scheduler_delivery,
+        "_standalone_send",
+        lambda t, c, m: (
+            {"error": "sidecar offline", "retryable": True, "delivery": "none", "error_class": "sidecar_unavailable"},
+            None,
+        ),
+    )
+
+    job = {
+        "id": "job-bare-home",
+        "name": "Bare Home Photon",
+        "no_agent": True,
+        "execution_id": "exec-bare-home-1",
+        "deliver": "photon",
+        "failure_deliver": "telegram:99999",
+    }
+    err = scheduler_delivery._deliver_result(job, "Daily home brief", adapters=None, loop=None, for_failure=False)
+    assert err is None
+    row = get_status("exec-bare-home-1")
+    assert row is not None and row["status"] == "pending"
+    qjob = _json.loads(row["job_json"])
+    # P2-5: bare home lane stays "photon" (NOT rewritten to explicit "photon:+15557778888")!
+    assert qjob["deliver"] == "photon"
+    # P2-4: failure_deliver is preserved on the queued job snapshot!
+    assert qjob["failure_deliver"] == "telegram:99999"
+
+    # Verify draining qjob resolves _resolved_from="home", reaches home_chat, and keeps mirror_this_target=True!
+    resolved = scheduler_delivery._resolve_delivery_targets(qjob, for_failure=False)
+    assert len(resolved) == 1
+    assert resolved[0]["chat_id"] == home_chat
+    assert resolved[0]["_resolved_from"] == "home"
+    assert scheduler_delivery._target_mirror_eligible(qjob, resolved[0], global_mirror=True) is True
+
+
+def test_photon_booting_not_ready_and_drain_pre_send_unavailable_defers_not_fails(
+    isolated_cron_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fable P2-2: booting sidecar before /healthz is not_ready; pre-send unavailable during drain defers with backoff."""
+    cfg = PlatformConfig(enabled=True, token="", extra={})
+    adapter = PhotonAdapter(cfg)
+    adapter._http_client = object()  # type: ignore[assignment]
+    adapter._autostart_sidecar = True
+    adapter._sidecar_proc = type("Proc", (), {"poll": lambda self: None})()  # type: ignore[assignment]
+
+    # Before /healthz succeeds -> NOT ready!
+    adapter._sidecar_healthy = False
+    assert adapter.is_runtime_ready is False
+    # After /healthz succeeds -> ready!
+    adapter._sidecar_healthy = True
+    assert adapter.is_runtime_ready is True
+
+    enqueue(
+        "exec-drain-presend",
+        {"id": "j-ps", "name": "Script", "no_agent": True, "deliver": "photon:+15550002222"},
+        "Body",
+        platform="photon",
+        max_age_seconds=1800.0,
+        source_kind=SCRIPT_REDELIVERY_SOURCE_KIND,
+    )
+
+    def _fake_deliver_presend_fail(qjob, qcontent, **kw):
+        qjob["_drain_pre_send_unavailable"] = True
+        return "live adapter send failed: connect refused"
+
+    monkeypatch.setattr(scheduler, "_deliver_result", _fake_deliver_presend_fail)
+    assert scheduler.drain_delivery_queue({Platform("photon"): adapter}, _DummyLoop()) == 0
+    row = get_status("exec-drain-presend")
+    # Row deferred cleanly with backoff instead of terminalizing as failed!
+    assert row["status"] == "pending"
+    assert row["defer_count"] == 1
+    assert row["not_before"] > 0

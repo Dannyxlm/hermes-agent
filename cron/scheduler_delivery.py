@@ -1236,8 +1236,10 @@ class _TargetDelivery:
     # is not — so the queue gate keys on this flag, not on widening a string set.
     live_retryable: Optional[bool] = None
     live_uncertain: bool = False  # live adapter send may have landed; NEVER fall through to standalone
+    live_pre_send_unavailable: bool = False  # live adapter proved request never left / pre-send 401
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
     standalone_pre_send_unavailable: bool = False  # proven pre-send sidecar outage (delivery_state == NONE)
+    resolved_from: str = ""  # target _resolved_from ("home", "origin_fallback", "explicit", etc.)
     run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
     title_only_text: Optional[str] = None  # what the live lane shows instead of the normal text
     reply_header: Optional[str] = None  # the header ``title_only_text`` leaves out, for reply framing
@@ -1470,6 +1472,7 @@ def _live_send_text(
         t.live_error = str(ex)
         t.live_retryable = getattr(ex, "send_retryable", None)
         t.live_uncertain = bool(getattr(ex, "delivery_uncertain", False))
+        t.live_pre_send_unavailable = bool(getattr(ex, "pre_send_unavailable", False))
         target_errors.append(f"live adapter send failed: {ex}")
         raise
 
@@ -1499,8 +1502,13 @@ def _live_send_text(
         else:
             t.live_retryable = getattr(send_result, "retryable", None)
             raw_r = getattr(send_result, "raw_response", None)
-        if isinstance(raw_r, dict) and (raw_r.get("delivery") == "uncertain" or raw_r.get("nothing_sent") is False):
-            t.live_uncertain = True
+        if isinstance(raw_r, dict):
+            if raw_r.get("delivery") == "uncertain" or raw_r.get("final_uncertain") is True:
+                t.live_uncertain = True
+            if raw_r.get("nothing_sent") is True and (
+                raw_r.get("error_class") == "sidecar_unavailable" or raw_r.get("status_code") == 401
+            ):
+                t.live_pre_send_unavailable = True
         _warn_live_lane_failure(job, msg, t.is_relay)
         target_errors.append(msg)
         return False, False, None
@@ -1719,6 +1727,10 @@ def _script_redelivery_max_age(job: dict) -> float:
 
 
 def _format_pinned_target(t: _TargetDelivery) -> str:
+    # Preserve bare-platform home routing (mirroring + private-chat semantics) when the
+    # original target resolved from the platform's home channel rather than an explicit id.
+    if t.resolved_from in ("home", "origin_fallback") and not t.thread_id:
+        return t.platform_name
     return f"{t.platform_name}:{t.chat_id}:{t.thread_id}" if t.thread_id else f"{t.platform_name}:{t.chat_id}"
 
 
@@ -1745,10 +1757,13 @@ def _deliver_standalone(
         # contract's NONE (``gateway.platforms._shared.delivery_state``) makes a replay safe.
         from gateway.platforms._shared import NONE, PARTIAL, delivery_state
         state = delivery_state(result)
-        t.standalone_in_flight = t.standalone_in_flight or state != NONE
+        permanent_refusal = bool(result.get("permanent_refusal"))
+        t.standalone_in_flight = t.standalone_in_flight or (state != NONE and not permanent_refusal)
         partial = state == PARTIAL
         if state == NONE and result.get("error_class") == "sidecar_unavailable":
             t.standalone_pre_send_unavailable = True
+    else:
+        permanent_refusal = False
     if err is not None:
         target_errors.append(err)
         if defer_script_error and _script_redelivery_admissible(job, t):
@@ -1766,7 +1781,7 @@ def _deliver_standalone(
                 "Job '%s': NOT queueing %s for post-reconnect redelivery — the standalone "
                 "send may have delivered the payload; a replay could duplicate it",
                 job["id"], t.where)
-        else:
+        elif not permanent_refusal:
             # A satellite profile's worker has no platform token, so standalone cannot stand in
             # for a live adapter that is only waiting to reconnect: keep the payload for that adapter.
             _queue_for_live_reconnect(t, content, media_files, delivery_errors)
@@ -1896,7 +1911,8 @@ def _prepare_target_delivery(
         origin=origin, origin_target=origin_target, origin_user_id=origin_user_id,
         is_dm_target=is_dm_target, mirror_text=mirror_text, mirror_this_target=mirror_this_target,
         in_channel_surface=in_channel_surface, inchannel_continuable=inchannel_continuable,
-        opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready)
+        opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready,
+        resolved_from=str(target.get("_resolved_from") or ""))
 
 
 def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:
@@ -2143,6 +2159,16 @@ def _deliver_result(
         if not sa_reached and _script_redelivery_admissible(job, t):
             deferred_script_targets.append((t, list(target_errors)))
         else:
+            if (
+                not sa_reached
+                and job.get("_from_delivery_queue")
+                and job.get("no_agent")
+                and t.platform_name in _SCRIPT_REDELIVERY_PLATFORMS
+                and not t.live_uncertain
+                and not t.standalone_in_flight
+                and (t.live_pre_send_unavailable or t.standalone_pre_send_unavailable)
+            ):
+                job["_drain_pre_send_unavailable"] = True
             reached += bool(sa_reached)
 
     # Enqueue ONE row under the real execution_id with RAW content (preserves attachments & single wrap!)
@@ -2157,7 +2183,6 @@ def _deliver_result(
             queued_job["failure_deliver"] = pinned_lane
         else:
             queued_job["deliver"] = pinned_lane
-            queued_job.pop("failure_deliver", None)
         queued_job["_from_delivery_queue"] = True
         if delivery_errors:
             queued_job["_script_redelivery_partial_errors"] = list(delivery_errors)

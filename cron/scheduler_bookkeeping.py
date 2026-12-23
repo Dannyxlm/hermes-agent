@@ -67,7 +67,14 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     mark_kwargs: dict = {"delivery_error": d.delivery_error}
     from cron.scheduler_authority import journal_path
     journal = journal_path(job['id'], execution_id)
-    if not job.get('no_agent') or job.get('last_delivery_queued'):
+    queued_map = job.get('last_delivery_queued')
+    has_queue_row = isinstance(queued_map, dict) and any(
+        isinstance(v, dict)
+        and str(v.get('execution_id') or '') == str(execution_id)
+        and not v.get('delivery_id')
+        for v in queued_map.values()
+    )
+    if not job.get('no_agent') or has_queue_row:
         mark_kwargs['execution_id'] = execution_id
     if not d.success and job.pop("_model_unreachable", False):
         # Never-reached-the-model failure: schedule the Cowork-style bounded re-run

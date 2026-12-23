@@ -249,3 +249,122 @@ async def test_live_adapter_ambiguous_richlink_failure_refuses_plain_fallback_an
         )
     assert exc_info.value.delivery_uncertain is True
     assert calls == ["/send-richlink"]
+
+
+@pytest.mark.asyncio
+async def test_live_plain_send_http_500_retries_and_falls_back_while_richlink_is_final(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fable P1-2: plain /send HTTP 500 retries cleanly & keeps markdown->plain fallback,
+    while ambiguous /send-richlink HTTP 500 and ReadTimeout emit ZERO second POST!
+    """
+    monkeypatch.setenv("PHOTON_PROJECT_ID", "proj")
+    monkeypatch.setenv("PHOTON_PROJECT_SECRET", "sec")
+    cfg = PlatformConfig(enabled=True, token="", extra={})
+    adapter = PhotonAdapter(cfg)
+
+    # Speed up retry sleep in unit test
+    async def _no_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr("gateway.platforms.base.asyncio.sleep", _no_sleep)
+
+    # 1. Plain /send HTTP 500 upstream_transient (retryable=True) -> retries and succeeds on attempt 2!
+    send_calls: list[dict[str, Any]] = []
+
+    async def _transient_then_ok(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        send_calls.append({"path": path, **body})
+        if len(send_calls) == 1:
+            raise PhotonSidecarError(
+                path=path, status_code=500, error="spectrum transient 500",
+                error_class="upstream_transient", retryable=True,
+            )
+        return {"ok": True, "messageId": "msg-retry-ok"}
+
+    adapter._sidecar_call = _transient_then_ok  # type: ignore[assignment]
+    res_retry = await adapter._send_with_retry("+15551234567", "Hello retryable world", base_delay=0.0)
+    assert res_retry.success is True
+    assert res_retry.message_id == "msg-retry-ok"
+    assert len(send_calls) == 2
+    assert all(c["path"] == "/send" for c in send_calls)
+
+    # 2. Plain /send HTTP 500 sidecar_internal -> falls back cleanly to plain text (format stripped)!
+    fb_calls: list[dict[str, Any]] = []
+
+    async def _internal_then_plain_ok(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        fb_calls.append({"path": path, **body})
+        if body.get("format") == "markdown":
+            raise PhotonSidecarError(
+                path=path, status_code=500, error="markdown parse boom",
+                error_class="sidecar_internal", retryable=False,
+            )
+        return {"ok": True, "messageId": "msg-plain-fb-ok"}
+
+    adapter._sidecar_call = _internal_then_plain_ok  # type: ignore[assignment]
+    res_fb = await adapter._send_with_retry("+15551234567", "**Bold heading**", base_delay=0.0)
+    assert res_fb.success is True
+    assert res_fb.message_id == "msg-plain-fb-ok"
+    assert len(fb_calls) == 2
+    assert fb_calls[0].get("format") == "markdown"
+    assert "format" not in fb_calls[1]
+
+    # 3. Plain /send httpx.ReadTimeout -> final uncertain, ZERO retry (1 POST only)!
+    to_calls: list[str] = []
+
+    async def _read_timeout(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        to_calls.append(path)
+        raise httpx.ReadTimeout("lost ack after send")
+
+    adapter._sidecar_call = _read_timeout  # type: ignore[assignment]
+    res_to = await adapter._send_with_retry("+15551234567", "Time sensitive reply", base_delay=0.0)
+    assert res_to.success is False
+    assert to_calls == ["/send"]
+    assert isinstance(res_to.raw_response, dict) and res_to.raw_response.get("final_uncertain") is True
+
+    # 4. Ambiguous /send-richlink HTTP 500 upstream_transient -> ZERO retry & ZERO plain /send POST!
+    rl_calls: list[str] = []
+
+    async def _richlink_500(path: str, body: dict[str, Any]) -> dict[str, Any]:
+        rl_calls.append(path)
+        raise PhotonSidecarError(
+            path=path, status_code=500, error="spectrum timeout during richlink",
+            error_class="upstream_transient", retryable=True,
+        )
+
+    adapter._sidecar_call = _richlink_500  # type: ignore[assignment]
+    res_rl = await adapter._send_with_retry("+15551234567", _URL, base_delay=0.0)
+    assert res_rl.success is False
+    assert rl_calls == ["/send-richlink"]
+    assert isinstance(res_rl.raw_response, dict) and res_rl.raw_response.get("delivery") == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_standalone_http_401_is_pre_send_none_and_target_not_allowed_is_permanent_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fable P2-1 + P2-3: HTTP 401 stale sidecar token -> pre-send NONE/sidecar_unavailable;
+    target_not_allowed -> permanent_refusal (not mislabeled uncertain/in-flight).
+    """
+    monkeypatch.setenv("PHOTON_SIDECAR_TOKEN", "stale-tok")
+    cfg = PlatformConfig(enabled=True, token="", extra={})
+
+    # 1. HTTP 401 before handler -> NONE + sidecar_unavailable (eligible for clean queue retry)
+    async def _handler_401(url: str, body: dict[str, Any]):
+        return _StubResponse(401, {"ok": False, "error": "unauthorized"})
+
+    _install_fake_httpx(monkeypatch, _handler_401)
+    res_401 = await photon_adapter._standalone_send(cfg, "+15551234567", "hello")
+    assert delivery_state(res_401) == NONE
+    assert res_401.get("retryable") is True
+    assert res_401.get("error_class") == "sidecar_unavailable"
+
+    # 2. target_not_allowed -> permanent_refusal=True, retryable=False (1 call only, no fallback)
+    async def _handler_refused(url: str, body: dict[str, Any]):
+        return _StubResponse(500, {"ok": False, "error_class": "target_not_allowed", "error": "denied"})
+
+    posted = _install_fake_httpx(monkeypatch, _handler_refused)
+    res_ref = await photon_adapter._standalone_send(cfg, "+15551234567", _URL)
+    assert len(posted) == 1
+    assert res_ref.get("permanent_refusal") is True
+    assert res_ref.get("retryable") is False
+    assert res_ref.get("error_class") == "target_not_allowed"

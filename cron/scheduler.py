@@ -1387,10 +1387,13 @@ def drain_delivery_queue(adapters, loop) -> int:
             lane = str(_delivery_lane_value(queued_job, for_failure=queued_for_failure) or "").strip().lower()
             if lane.startswith("photon") and "photon" not in _ready_drain_platforms(adapters, loop):
                 return DeliveryDrainResult(status="not_ready")
+        queued_job.pop("_drain_pre_send_unavailable", None)
         error = _deliver_result(
             queued_job, queued_content, adapters=adapters, loop=loop,
             for_failure=queued_for_failure,
         )
+        if error and queued_job.get("no_agent") and queued_job.pop("_drain_pre_send_unavailable", False):
+            return DeliveryDrainResult(status="not_ready")
         # The ping left the process: book the incident alerted. A notice every target hid
         # (warning notifications suppressed) is a durable disposition, not an alert.
         if (not error and queued_for_failure
