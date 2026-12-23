@@ -11,13 +11,16 @@ logs — except ``rollback_entry``, which FAILS CLOSED when its safety capture f
 from __future__ import annotations
 
 import contextvars
+import copy
 import hashlib
+from collections import OrderedDict
 from contextlib import suppress
 import json
 import logging
 import os
 import re
 import tarfile
+import threading
 import time as _time
 import uuid
 from datetime import datetime, timezone, UTC
@@ -535,18 +538,92 @@ def capture_before(
         return None
 
 
-def list_entries(skill: Optional[str] = None, limit: Optional[int] = None) -> list[dict[str, Any]]:
-    """Read the ledger, newest first. Malformed lines are skipped."""
-    raw = _read_ledger("listing empty", quiet_missing=True)  # missing/unreadable/undecodable == empty
-    if raw is None:
-        return []
+_LEDGER_PARSE_LOCK = threading.Lock()
+_LEDGER_PARSE_CACHE_MAX = 16
+# resolved path str -> (dev, ino, size, mtime_ns, ended_with_nl, parsed_rows_oldest_first)
+_LEDGER_PARSE_CACHE: OrderedDict[str, tuple[int, int, int, int, bool, list[dict[str, Any]]]] = OrderedDict()
+
+
+def _parse_ledger_lines(text: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for line in raw.decode("utf-8").splitlines():
+    for line in text.splitlines():
         with suppress(json.JSONDecodeError):
             row = json.loads(line) if line.strip() else None
-            if isinstance(row, dict) and (not skill or row.get("skill") == skill):
+            if isinstance(row, dict):
                 rows.append(row)
-    rows.reverse()
+    return rows
+
+
+def _read_ledger_entries_cached() -> list[dict[str, Any]]:
+    """Parse ``.curator_ledger.jsonl`` with in-memory memoization by ``(dev, ino, size, mtime_ns)``
+    and append-only tail parsing when the ledger grows on the same inode."""
+    from utils import mtime_is_racy
+
+    path = ledger_path()
+    try:
+        resolved = str(path.resolve())
+        st = path.stat()
+    except OSError:
+        return []
+    key = resolved
+    dev, ino, size, mtime_ns = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+    racy = mtime_is_racy(mtime_ns)
+
+    with _LEDGER_PARSE_LOCK:
+        cached = _LEDGER_PARSE_CACHE.get(key)
+        if cached is not None and cached[0] == dev and cached[1] == ino:
+            if cached[2] == size and cached[3] == mtime_ns and not racy:
+                _LEDGER_PARSE_CACHE.move_to_end(key)
+                return list(cached[5])
+            if size > cached[2] and cached[4] and not racy:
+                prev_size = cached[2]
+                prev_rows = list(cached[5])
+                try:
+                    with open(path, "rb") as fh:
+                        fh.seek(prev_size)
+                        tail = fh.read(size - prev_size)
+                    st_after = path.stat()
+                    if (
+                        st_after.st_dev == dev
+                        and st_after.st_ino == ino
+                        and st_after.st_size == size
+                        and st_after.st_mtime_ns == mtime_ns
+                    ):
+                        tail_text = tail.decode("utf-8")
+                        merged = prev_rows + _parse_ledger_lines(tail_text)
+                        ended_nl = tail.endswith(b"\n")
+                        _LEDGER_PARSE_CACHE[key] = (dev, ino, size, mtime_ns, ended_nl, merged)
+                        _LEDGER_PARSE_CACHE.move_to_end(key)
+                        return list(merged)
+                except (OSError, UnicodeError):
+                    pass
+
+    raw = _read_ledger("listing empty", quiet_missing=True)
+    if raw is None:
+        return []
+    rows = _parse_ledger_lines(raw.decode("utf-8"))
+    try:
+        st_after = path.stat()
+        if (
+            st_after.st_dev == dev
+            and st_after.st_ino == ino
+            and st_after.st_size == size
+            and st_after.st_mtime_ns == mtime_ns
+        ):
+            with _LEDGER_PARSE_LOCK:
+                _LEDGER_PARSE_CACHE[key] = (dev, ino, size, mtime_ns, raw.endswith(b"\n"), rows)
+                _LEDGER_PARSE_CACHE.move_to_end(key)
+                while len(_LEDGER_PARSE_CACHE) > _LEDGER_PARSE_CACHE_MAX:
+                    _LEDGER_PARSE_CACHE.popitem(last=False)
+    except OSError:
+        pass
+    return list(rows)
+
+
+def list_entries(skill: Optional[str] = None, limit: Optional[int] = None) -> list[dict[str, Any]]:
+    """Read the ledger, newest first. Malformed lines are skipped."""
+    all_rows = _read_ledger_entries_cached()
+    rows = [copy.deepcopy(row) for row in reversed(all_rows) if not skill or row.get("skill") == skill]
     return rows[:limit] if limit is not None and limit >= 0 else rows
 
 

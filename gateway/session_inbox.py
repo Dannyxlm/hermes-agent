@@ -100,6 +100,8 @@ _INBOX_CACHE_LOCK = threading.Lock()
 _INBOX_CACHE_MAX = 64
 # (resolved db_path, window_limit) -> (dv_token, global_epoch, path_epoch, items_tuple, unread_count)
 _INBOX_CACHE: dict[tuple[str, int], tuple[tuple, int, int, tuple[dict, ...], int]] = {}
+# (resolved db_path, actor_auth_key, window_limit) -> (dv_token, global_epoch, path_epoch, live_digest, items_tuple)
+_CHAT_INBOX_CACHE: dict[tuple, tuple[tuple, int, int, str, tuple[dict, ...]]] = {}
 _INBOX_MUTATION_EPOCHS: dict[str, int] = {}
 _INBOX_GLOBAL_EPOCH = 0
 
@@ -127,6 +129,7 @@ def invalidate_inbox_cache(db_path: Path | str | None = None) -> None:
         if db_path is None:
             _INBOX_GLOBAL_EPOCH += 1
             _INBOX_CACHE.clear()
+            _CHAT_INBOX_CACHE.clear()
             return
         try:
             key = str(Path(db_path).resolve())
@@ -135,6 +138,8 @@ def invalidate_inbox_cache(db_path: Path | str | None = None) -> None:
         _INBOX_MUTATION_EPOCHS[key] = _INBOX_MUTATION_EPOCHS.get(key, 0) + 1
         for cache_key in [k for k in _INBOX_CACHE if k[0] == key]:
             _INBOX_CACHE.pop(cache_key, None)
+        for cache_key in [k for k in _CHAT_INBOX_CACHE if k[0] == key]:
+            _CHAT_INBOX_CACHE.pop(cache_key, None)
 
 
 def _bump_inbox_mutation_epoch(store) -> None:
@@ -255,6 +260,85 @@ def _list(store, limit, known_revision: str | None = None):
     return {'items': page, 'unread_count': unread_count, 'revision': revision}
 
 
+def _live_inbox_digest(live_snap: LiveInboxSnapshot, home: Path | None) -> str:
+    """Digest of live session running/attention/auth state + server_requests attention generation."""
+    from tui_gateway import server_requests
+    from tui_gateway.inbox_summaries import summary_scope
+    from persistence_assembly import store_owner_name
+
+    profile_name = (store_owner_name(home) if home is not None else None) or "default"
+    try:
+        scope_meta = summary_scope(profile_name)
+    except Exception:  # health: allow BLE001 -- fallback to empty scope if summary_scope unavailable
+        scope_meta = {}
+    body = {
+        "live_ids": sorted(live_snap.live_ids),
+        "live_running": sorted(live_snap.live_running),
+        "live_readable": sorted(live_snap.live_readable),
+        "live_attention": sorted(live_snap.live_attention.items()),
+        "attention_gen": server_requests.attention_generation(),
+        "pending_epoch": scope_meta.get("pending_epoch"),
+        "pending_complete": scope_meta.get("pending_complete"),
+    }
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def _list_chats_cached(store, actor, live_snap: LiveInboxSnapshot) -> tuple[dict, ...]:
+    """Cache projected chat inbox items keyed stably per actor + profile, validating DB/live/mutation
+    tokens inside the cache entry (preserving live authorization, cross-scope counts, and mutation epochs)."""
+    db_path = _store_db_path(store)
+    dv_token = sqlite_data_version_token(db_path) if db_path is not None else None
+    can_cache = (
+        db_path is not None
+        and dv_token is not None
+        and project_chat_inbox_items is _DEFAULT_PROJECT_CHATS
+    )
+    if can_cache:
+        actor_key = (
+            str(getattr(actor, 'profile_id', '')),
+            str(getattr(actor, 'subject', '')),
+            tuple(sorted(getattr(actor, 'capabilities', ()))),
+            bool(live_snap.native_transport),
+            bool(live_snap.wake_transport),
+        )
+        cache_key = (str(db_path), actor_key, LIST_MAX)
+        live_digest = _live_inbox_digest(live_snap, db_path.parent)
+        with _INBOX_CACHE_LOCK:
+            global_epoch = _INBOX_GLOBAL_EPOCH
+            path_epoch = _INBOX_MUTATION_EPOCHS.get(cache_key[0], 0)
+            cached = _CHAT_INBOX_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and cached[0] == dv_token
+                and cached[1] == global_epoch
+                and cached[2] == path_epoch
+                and cached[3] == live_digest
+            ):
+                return cached[4]
+    else:
+        cache_key = None
+        live_digest = ""
+        global_epoch = path_epoch = 0
+
+    chat_items = tuple(project_chat_inbox_items(store, actor, live_snap, limit=LIST_MAX))
+    if cache_key is not None and not live_snap.live_open_asks and not any(item.get('attention') for item in chat_items):
+        # Attention items can derive from live in-process approval/clarify queues; only cache
+        # when no live sidecar/in-process attention items are present, or rely on live_digest.
+        with _INBOX_CACHE_LOCK:
+            if (
+                _INBOX_GLOBAL_EPOCH == global_epoch
+                and _INBOX_MUTATION_EPOCHS.get(cache_key[0], 0) == path_epoch
+            ):
+                _CHAT_INBOX_CACHE.pop(cache_key, None)
+                _CHAT_INBOX_CACHE[cache_key] = (dv_token, global_epoch, path_epoch, live_digest, chat_items)
+                while len(_CHAT_INBOX_CACHE) > _INBOX_CACHE_MAX:
+                    _CHAT_INBOX_CACHE.pop(next(iter(_CHAT_INBOX_CACHE)), None)
+    return chat_items
+
+
+_DEFAULT_PROJECT_CHATS = project_chat_inbox_items
+
+
 def _list_scoped(
     store,
     actor,
@@ -269,7 +353,7 @@ def _list_scoped(
         return _list(store, limit, known_revision)
     sched_seq, _ = _list_scheduled_cached(store)
     scheduled_items = [{**item, 'kind': 'scheduled'} for item in sched_seq]
-    chat_items = project_chat_inbox_items(store, actor, live_snap, limit=LIST_MAX)
+    chat_items = [dict(item) for item in _list_chats_cached(store, actor, live_snap)]
     all_items = sort_unified_inbox_items([*chat_items, *scheduled_items])
     counts = {'all': len(all_items), 'chats': len(chat_items), 'scheduled': len(scheduled_items)}
     scoped = {'scheduled': scheduled_items, 'chats': chat_items, 'all': all_items}[scope]

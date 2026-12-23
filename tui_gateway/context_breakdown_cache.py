@@ -10,10 +10,12 @@ memory provider, the workspace snapshot).
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
 import stat
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -49,9 +51,33 @@ class _Entry:
     payload: dict[str, Any]
     watched: tuple[_Watched, ...]
     expires: float
+    agent_uid: int
 
 
 _CACHE: OrderedDict[tuple[str, int], _Entry] = OrderedDict()
+_AGENT_UIDS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+_AGENT_UID_COUNTER = itertools.count(1)
+
+
+def _agent_cache_uid(agent: Any) -> int:
+    """Monotonic per-agent identity that never collides after Python GC reuses memory addresses."""
+    with _CACHE_LOCK:
+        try:
+            uid = _AGENT_UIDS.get(agent)
+            if uid is None:
+                uid = next(_AGENT_UID_COUNTER)
+                _AGENT_UIDS[agent] = uid
+            return uid
+        except TypeError:
+            # Non-weakrefable mock objects fall back to a dedicated attribute when writable.
+            uid = getattr(agent, "_hermes_breakdown_cache_uid", None)
+            if type(uid) is not int:
+                uid = next(_AGENT_UID_COUNTER)
+                try:
+                    setattr(agent, "_hermes_breakdown_cache_uid", uid)
+                except Exception:  # health: allow BLE001 -- immutable stub fallback
+                    return 0
+            return uid
 
 
 def clear_context_breakdown_cache() -> None:
@@ -130,14 +156,14 @@ def _copy(payload: dict[str, Any]) -> dict[str, Any]:
             for key, value in payload.items()}
 
 
-def _lookup(key: tuple[str, int], signature: bytes) -> dict[str, Any] | None:
+def _lookup(key: tuple[str, int], signature: bytes, agent_uid: int) -> dict[str, Any] | None:
     """The cached payload when it still holds. File stats run outside ``_CACHE_LOCK``, so the entry is kept
     or dropped only if it is still the one that was judged."""
     with _CACHE_LOCK:
         entry = _CACHE.get(key)
     if entry is None:
         return None
-    valid = (entry.signature == signature and time.monotonic() < entry.expires
+    valid = (entry.agent_uid == agent_uid and entry.signature == signature and time.monotonic() < entry.expires
              and all(watched.unchanged() for watched in entry.watched))
     with _CACHE_LOCK:
         if _CACHE.get(key) is entry:
@@ -162,8 +188,9 @@ def cached_context_breakdown(
     session's profile scope: file discovery and the prompt-cache clock both read profile state. The clock is
     never cached, and no file or clock read holds the process-wide lock, so profiles do not wait on each other."""
     key = (str(session.get("session_key") or ""), id(agent))
+    agent_uid = _agent_cache_uid(agent)
     signature = _signature(session, agent, history)
-    if (payload := _lookup(key, signature)) is not None:
+    if (payload := _lookup(key, signature, agent_uid)) is not None:
         if "prompt_cache" in payload:
             payload["prompt_cache"] = cache_window_payload(agent)
         return payload
@@ -172,7 +199,7 @@ def cached_context_breakdown(
     before = _file_sigs(context_file_watch_paths(agent))
     expires = time.monotonic() + _TTL_S
     payload = compute()
-    entry = _Entry(signature, _copy(payload), _watch(before, payload.get("context_files")), expires)
+    entry = _Entry(signature, _copy(payload), _watch(before, payload.get("context_files")), expires, agent_uid)
     with _CACHE_LOCK:
         _CACHE[key] = entry
         _CACHE.move_to_end(key)

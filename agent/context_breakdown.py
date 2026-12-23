@@ -172,13 +172,67 @@ def stored_context_breakdown(system_prompt: str, tools: Sequence[dict], messages
     return _categories(_strip_blocks(system_prompt, skills_index), skills_index, tools, messages)
 
 
-def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]] = None) -> dict[str, Any]:
-    """Return a Cursor-style context usage breakdown for one live agent."""
-    from agent.prompt_cache_clock import cache_window_payload
-    from agent.usage_anchor import anchored_reading
+def _prompt_tier_input_fingerprint(agent: Any) -> tuple | None:
+    """Real-input fingerprint for decomposing an agent's system prompt tiers.
+
+    Checks actual prompt inputs AND live context-file stat signatures rather than trusting
+    unproduced prompt-revision tokens alone. Returns None when a stat fails so callers fall
+    back cleanly to rebuilding.
+    """
+    import os
+    from agent.context_file_sources import context_file_watch_paths
+    from hermes_constants import get_hermes_home
+
+    store = getattr(agent, "_memory_store", None)
+    try:
+        watched_sigs = []
+        for path in context_file_watch_paths(agent):
+            pstr = str(path)
+            try:
+                st = os.stat(pstr, follow_symlinks=False)
+                entry = (st.st_mode, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            except OSError:
+                entry = None
+            watched_sigs.append((pstr, entry))
+    except Exception:  # health: allow BLE001 -- fail open to uncached rebuild
+        return None
+
+    return (
+        str(get_hermes_home()),
+        getattr(agent, "model", None),
+        getattr(agent, "provider", None),
+        getattr(agent, "base_url", None),
+        getattr(agent, "platform", None),
+        getattr(agent, "session_id", None),
+        getattr(agent, "_cached_system_prompt", None),
+        getattr(agent, "_system_prompt_revision", None),
+        getattr(agent, "_prompt_revision", None),
+        getattr(agent, "_plugin_system_prompt_sections_snapshot", None),
+        bool(getattr(agent, "_memory_enabled", True)),
+        bool(getattr(agent, "_user_profile_enabled", True)),
+        bool(getattr(agent, "skip_context_files", False)),
+        bool(getattr(agent, "_context_cwd_is_launch_artifact", False)),
+        getattr(store, "_system_prompt_snapshot", None),
+        tuple(sorted(map(str, getattr(agent, "valid_tool_names", None) or ()))),
+        tuple(watched_sigs),
+    )
+
+
+def _cached_prompt_tier_texts(agent: Any) -> tuple[str, str, str, str]:
+    """Return ``(system_prompt_text, skills_index, rules_text, memory_text)``, reusing a cached
+    decomposition on *agent* only when all real prompt inputs and watched files match."""
     from agent.system_prompt import build_system_prompt_parts
 
-    messages = messages or []
+    fp = _prompt_tier_input_fingerprint(agent)
+    if fp is not None:
+        cached = getattr(agent, "_context_breakdown_tiers_cache", None)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 2
+            and cached[0] == fp
+        ):
+            return cached[1]
+
     parts = build_system_prompt_parts(agent)
     stable = parts.get("stable", "") or ""
     skills_index = _skills_block(stable)
@@ -186,8 +240,24 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]]
     system_prompt_text = _join(
         _strip_blocks(stable, skills_index), _strip_blocks(parts.get("volatile", "") or "", memory_block, user_block)
     )
+    tiers = (system_prompt_text, skills_index, parts.get("context", "") or "", _join(memory_block, user_block))
+    if fp is not None:
+        try:
+            setattr(agent, "_context_breakdown_tiers_cache", (fp, tiers))
+        except Exception:  # health: allow BLE001 -- immutable stub agents simply skip caching
+            pass
+    return tiers
+
+
+def compute_session_context_breakdown(agent: Any, messages: Optional[list[dict]] = None) -> dict[str, Any]:
+    """Return a Cursor-style context usage breakdown for one live agent."""
+    from agent.prompt_cache_clock import cache_window_payload
+    from agent.usage_anchor import anchored_reading
+
+    messages = messages or []
+    system_prompt_text, skills_index, rules_text, memory_text = _cached_prompt_tier_texts(agent)
     breakdown = _categories(system_prompt_text, skills_index, list(getattr(agent, "tools", None) or []), messages,
-                            rules=parts.get("context", "") or "", memory=_join(memory_block, user_block))
+                            rules=rules_text, memory=memory_text)
     estimated_total = breakdown["estimated_total"]
 
     comp = getattr(agent, "context_compressor", None)

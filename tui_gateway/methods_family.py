@@ -8,11 +8,12 @@ method = _registry.method
 
 
 def _family_profiles(*, root=None, since=None):
-    from hermes_family import Profile, read_profile
+    from hermes_family import Profile, cached_family_graph, read_profile
     from hermes_family_storage import read_graph
     from hermes_cli.profiles import get_profile_dir, list_profile_names
     from tui_gateway.ws_legacy_fallback import connection_profile_home
     own = connection_profile_home()
+    own_key = str(Path(own).resolve()) if own else None
     paths, empty, unavailable = {}, {}, []
     for profile in list_profile_names():
         home = get_profile_dir(profile)
@@ -22,13 +23,16 @@ def _family_profiles(*, root=None, since=None):
             empty[profile] = Profile(profile, {}, [])
         else:
             paths[profile] = home / "state.db"
-    from tui_gateway.profile_roster_cache import cached_projection, store_signature
-    if root is None:
-        versions = tuple((name, path, store_signature(path.parent)) for name, path in paths.items())
-        profiles, failed = cached_projection(("family.overview", own, versions, since),
-                                             lambda: read_graph(paths, read_profile, since=since))
-    else:
-        profiles, failed = read_graph(paths, read_profile, root=root, since=since)
+    from tui_gateway.profile_roster_cache import store_signature
+    versions = tuple((name, str(path.resolve()), store_signature(path.parent)) for name, path in sorted(paths.items()))
+    cacheable = all(sig is not None for _, _, sig in versions)
+    stable_key = ("session.family" if root is not None else "family.overview", own_key, root, since)
+    profiles, failed = cached_family_graph(
+        stable_key,
+        versions,
+        cacheable=cacheable,
+        build=lambda: read_graph(paths, read_profile, root=root, since=since),
+    )
     profiles.update(empty)
     return profiles, unavailable + failed
 

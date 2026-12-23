@@ -406,6 +406,10 @@ CREATE TABLE IF NOT EXISTS session_admissions (
 );
 CREATE INDEX IF NOT EXISTS session_admissions_pending
     ON session_admissions(target_session_id, status, seq);
+-- Family/thread status queries fetch the newest admission per session (ORDER BY seq DESC LIMIT 1)
+-- plus MAX(status ...) aggregates; this covering index eliminates temp B-tree sorts per session.
+CREATE INDEX IF NOT EXISTS idx_session_admissions_target_seq
+    ON session_admissions(target_session_id, seq DESC, status, outcome);
 -- Cron run history finds a job's unified-runtime runs by the scheduler principal's request ids
 -- (``cron:<job>:<execution>``); without this a lookup walked
 -- every cron admission of every job. Partial: interactive turns, the bulk of admissions, pay

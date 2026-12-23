@@ -56,7 +56,7 @@ READ_METHODS = {
     "skills.changes.list": SLOW, "usage.rollup": SLOW, "commands.catalog": SLOW,
     "session.active_list": FAST, "subagent.roster": FAST, "projects.list": FAST, "spawn_tree.list": FAST,
     "mobile.capabilities": FAST, "mobile.bots": FAST, "mobile.snapshot": FAST, "session.info": FAST,
-    "inbox.list": FAST,
+    "inbox.list": SLOW,
     "groups.list": SLOW, "pet.info": FAST, "config.get": FAST,
     "free_tier.status": FAST, "approval.pending": FAST, "session.worktrees": FAST,
     # projects.tree can reconcile discovery and must stay on the serial lane.

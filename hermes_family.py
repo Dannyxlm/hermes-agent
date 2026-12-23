@@ -4,7 +4,7 @@ Edges are recorded provenance. Activity text and a missing end timestamp never p
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from contextlib import closing
 from dataclasses import dataclass, field
 import json
@@ -48,9 +48,14 @@ class Profile:
     owners: dict[str, str] = field(default_factory=dict)
 
 
-_READ_PROFILE_CACHE: dict[tuple, tuple[float | None, Profile]] = {}
+# Stably keyed by (name, resolved_path, seeds_key, walk) -> (state_sig, projects_sig, since, Profile)
+# so a write to one profile's state.db replaces ONLY that profile's slot and never evicts other profiles.
+_READ_PROFILE_CACHE: OrderedDict[tuple, tuple[tuple, tuple, float | None, Profile]] = OrderedDict()
 _READ_PROFILE_CACHE_LOCK = threading.Lock()
 _READ_PROFILE_CACHE_MAX = 256
+# Stably keyed by (kind, own_home_str, root, since) -> (versions_tuple, profiles_snapshot, failed_tuple)
+_FAMILY_GRAPH_CACHE: OrderedDict[tuple, tuple[tuple, dict[str, Profile], tuple]] = OrderedDict()
+_FAMILY_GRAPH_CACHE_MAX = 64
 
 
 def _wal_change_token(db_path: Path) -> tuple | None:
@@ -99,7 +104,42 @@ def invalidate_profile_cache() -> None:
     from hermes_cli.sqlite_safe_read import close_data_version_probes
     with _READ_PROFILE_CACHE_LOCK:
         _READ_PROFILE_CACHE.clear()
+        _FAMILY_GRAPH_CACHE.clear()
     close_data_version_probes()
+
+
+def cached_family_graph(
+    stable_key: tuple,
+    versions: tuple,
+    *,
+    cacheable: bool,
+    build,
+) -> tuple[dict[str, Profile], list]:
+    """Per-graph isolated snapshot cache shared by ``family.overview`` and ``session.family``.
+
+    Validates *versions* inside the entry instead of embedding volatile DB signatures into the key,
+    returns isolated cloned ``Profile`` objects (never double ``copy.deepcopy``), and never uses ``id()``.
+    """
+    if cacheable:
+        with _READ_PROFILE_CACHE_LOCK:
+            hit = _FAMILY_GRAPH_CACHE.get(stable_key)
+            if hit is not None and hit[0] == versions:
+                _FAMILY_GRAPH_CACHE.move_to_end(stable_key)
+                return {name: _clone_profile(prof) for name, prof in hit[1].items()}, list(hit[2])
+    profiles, failed = build()
+    has_leases = any(
+        session.get("turn_leased")
+        for prof in profiles.values()
+        for session in prof.sessions.values()
+    )
+    if cacheable and not failed and not has_leases:
+        snapshot = {name: _clone_profile(prof) for name, prof in profiles.items()}
+        with _READ_PROFILE_CACHE_LOCK:
+            _FAMILY_GRAPH_CACHE[stable_key] = (versions, snapshot, tuple(failed))
+            _FAMILY_GRAPH_CACHE.move_to_end(stable_key)
+            while len(_FAMILY_GRAPH_CACHE) > _FAMILY_GRAPH_CACHE_MAX:
+                _FAMILY_GRAPH_CACHE.popitem(last=False)
+    return profiles, failed
 
 
 def _covers_cut(previous, since, snapshot):
@@ -121,17 +161,24 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
     resolved = Path(path).resolve()
     projects_path = resolved.parent / "projects.db"
     cache_key = None
+    state_sig = None
     projects_sig = None
     if trace is None:
         state_sig = _db_files_signature(resolved)
         projects_sig = _db_files_signature(projects_path, allow_wal_probe=False)
         if state_sig is not None and state_sig[0] is not None and projects_sig is not None:
             seeds_key = None if seeds is None else tuple(tuple(s) for s in seeds)
-            cache_key = (name, str(resolved), state_sig, projects_sig, seeds_key, walk)
+            cache_key = (name, str(resolved), seeds_key, walk)
             with _READ_PROFILE_CACHE_LOCK:
                 cached = _READ_PROFILE_CACHE.get(cache_key)
-            if cached is not None and _covers_cut(cached[0], since, cached[1]):
-                return _clone_profile(cached[1])
+                if (
+                    cached is not None
+                    and cached[0] == state_sig
+                    and cached[1] == projects_sig
+                    and _covers_cut(cached[2], since, cached[3])
+                ):
+                    _READ_PROFILE_CACHE.move_to_end(cache_key)
+                    return _clone_profile(cached[3])
     from hermes_cli.sqlite_safe_read import connect_tracked
     uri = resolved.as_uri() + "?mode=ro"
     with closing(connect_tracked(uri, tracking_path=resolved, uri=True, timeout=2)) as conn:
@@ -158,12 +205,13 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
         session["projectId"] = folder_project_id(session.get("cwd"), folders or ())
     result = Profile(name, sessions, launches, aliases, owners)
     # A lease can expire or lose its holder without another database write.
-    if cache_key is not None and folders is not None and not any(r.get("turn_leased") for r in sessions.values()):
+    if cache_key is not None and state_sig is not None and folders is not None and not any(r.get("turn_leased") for r in sessions.values()):
         snapshot = _clone_profile(result)
         with _READ_PROFILE_CACHE_LOCK:
-            if len(_READ_PROFILE_CACHE) >= _READ_PROFILE_CACHE_MAX:
-                _READ_PROFILE_CACHE.clear()
-            _READ_PROFILE_CACHE[cache_key] = (since, snapshot)
+            _READ_PROFILE_CACHE[cache_key] = (state_sig, projects_sig, since, snapshot)
+            _READ_PROFILE_CACHE.move_to_end(cache_key)
+            while len(_READ_PROFILE_CACHE) > _READ_PROFILE_CACHE_MAX:
+                _READ_PROFILE_CACHE.popitem(last=False)
     return result
 
 

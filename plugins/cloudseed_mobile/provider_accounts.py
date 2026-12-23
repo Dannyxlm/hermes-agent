@@ -31,6 +31,7 @@ ANTIGRAVITY = "antigravity"
 _PROBE_KINDS = {"Current session": "session", "Session": "session", "Current week": "weekly", "Weekly": "weekly",
                 "Current period": "period", "Fable week": "fable", "Opus week": "opus", "Sonnet week": "sonnet"}
 _USAGE_TTL = 60
+_USAGE_STALE_TTL = 900
 _USAGE_RETRY = 15
 _USAGE_CAPACITY = 128
 _USAGE_WORKERS = 4
@@ -545,13 +546,17 @@ def get_account_usage(provider, *, refresh=False, recheck=False):
         entries, _, _, owner, _, _, _ = _pool_state(provider, profile_id, home, auth)
         owner_home = owner.parent.resolve()
         jobs = []
+        non_blocking_swr = not refresh
+        now_mono = time.monotonic()
         with _usage_lock:
             for entry in entries:
                 key = _usage_key(owner_home, provider, entry)
                 cached = _usage_cache.get(key)
-                age = time.monotonic() - cached[2] if cached else float("inf")
+                age = now_mono - cached[2] if cached else float("inf")
                 if age < (_USAGE_RETRY if refresh else _USAGE_TTL):
                     continue
+                if not cached or (now_mono - cached[0]) >= _USAGE_STALE_TTL:
+                    non_blocking_swr = False
                 if key in _usage_jobs:
                     epoch, future = _usage_jobs[key]
                     jobs.append((key, epoch, future))
@@ -561,8 +566,10 @@ def get_account_usage(provider, *, refresh=False, recheck=False):
                     _usage_jobs[key] = (epoch, future)
                     future.add_done_callback(lambda f, k=key, e=epoch: _finish_probe(k, e, f))
                     jobs.append((key, epoch, future))
-        # Metadata GET is always instant; only this explicit usage route waits.
-        if jobs:
+        # Non-blocking SWR: when refresh=False and every account needing refresh already has a
+        # cached snapshot within _USAGE_STALE_TTL (15 min), trigger the background probe and
+        # return immediately with stale=True, refreshing=True instead of blocking up to 20s.
+        if jobs and not non_blocking_swr:
             wait([future for _, _, future in jobs], timeout=20.0)
             # Future completion precedes callback execution. Publish completed
             # snapshots here as well; identity guard makes the callback a no-op
