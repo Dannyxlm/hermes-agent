@@ -70,8 +70,6 @@ from agent.checkpoints.pruning import (
     SEED_CHUNK_SIZE,
     clear_seed_marker,
     configured_int,
-    count_dir_files,
-    count_dir_files_with_witnesses,
     dir_size_bytes as _dir_size_bytes,
     format_checkpoint_list,
     hash_file as _hash_file,
@@ -94,7 +92,19 @@ from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import selected_git_env, windows_hide_flags
 from hermes_cli.gitlock import clear_stale_index_lock
 from hermes_platform.resolver.git import resolve_usable_git
-from typing import Optional
+from agent.checkpoints.scope import (
+    DEFAULT_SKIP_PATHS,
+    _COMMIT_HASH_RE,
+    configured_skip_paths,
+    count_dir_files,
+    count_dir_files_with_witnesses,
+    is_immutable_or_readonly,
+    normalize_path as _normalize_path,
+    too_broad as _too_broad,
+    validate_commit_hash as _validate_commit_hash,
+    validate_file_path as _validate_file_path,
+)
+from typing import Optional, Sequence
 
 from utils import env_int
 from tools import checkpoint_unborn as unborn
@@ -191,55 +201,9 @@ _GIT_TIMEOUT: int = max(10, min(60, env_int("HERMES_CHECKPOINT_TIMEOUT", 30)))
 # Max files to snapshot — skip huge directories to avoid slowdowns.
 _MAX_FILES = 50_000
 
-# Valid git commit hash pattern: 4–40 hex chars (short or full SHA-1/SHA-256).
-_COMMIT_HASH_RE = re.compile(r'^[0-9a-fA-F]{4,64}$')
-
-
-# ---------------------------------------------------------------------------
-# Input validation helpers
-# ---------------------------------------------------------------------------
-
-def _validate_commit_hash(commit_hash: str) -> Optional[str]:
-    """Validate a commit hash to prevent git argument injection.
-
-    Returns an error string if invalid, None if valid.
-    Values starting with '-' would be interpreted as git flags
-    (e.g., '--patch', '-p') instead of revision specifiers.
-    """
-    if not commit_hash or not commit_hash.strip():
-        return "Empty commit hash"
-    if commit_hash.startswith("-"):
-        return f"Invalid commit hash (must not start with '-'): {commit_hash!r}"
-    if not _COMMIT_HASH_RE.match(commit_hash):
-        return f"Invalid commit hash (expected 4-64 hex characters): {commit_hash!r}"
-    return None
-
-
-def _validate_file_path(file_path: str, working_dir: str) -> Optional[str]:
-    """Validate a file path to prevent path traversal outside the working directory.
-
-    Returns an error string if invalid, None if valid.
-    """
-    if not file_path or not file_path.strip():
-        return "Empty file path"
-    if os.path.isabs(file_path):
-        return f"File path must be relative, got absolute path: {file_path!r}"
-    abs_workdir = _normalize_path(working_dir)
-    resolved = (abs_workdir / file_path).resolve()
-    try:
-        resolved.relative_to(abs_workdir)
-    except ValueError:
-        return f"File path escapes the working directory via traversal: {file_path!r}"
-    return None
-
-
 # ---------------------------------------------------------------------------
 # Path / hash helpers
 # ---------------------------------------------------------------------------
-
-def _normalize_path(path_value: str) -> Path:
-    """Return a canonical absolute path for checkpoint operations."""
-    return Path(path_value).expanduser().resolve()
 
 
 def _project_hash(working_dir: str) -> str:
@@ -894,7 +858,11 @@ def _check_exceeds_max_files(path: str) -> bool:
         return True
     key = str(_normalize_path(path))
     root_before = _stat_dir_sig(key)
-    count, witnesses, complete = count_dir_files_with_witnesses(key, DEFAULT_EXCLUDES, _MAX_FILES)
+    count, witnesses, complete = count_dir_files_with_witnesses(
+        key, DEFAULT_EXCLUDES, _MAX_FILES,
+        exclude_rel_paths=tuple(_store_pathspecs(_resolve_checkpoint_base(), key)),
+        git_env_fn=selected_git_env,
+    )
     if count <= _MAX_FILES:
         with _MAX_FILES_SKIP_LOCK:
             _MAX_FILES_SKIP_CACHE.pop(key, None)
@@ -921,17 +889,15 @@ def _check_exceeds_max_files(path: str) -> bool:
 
 
 def _dir_file_count(path: str) -> int:
-    """Count checkpoint candidates, pruning the default excludes."""
-    return count_dir_files(path, DEFAULT_EXCLUDES, _MAX_FILES)
+    """Count checkpoint candidates, honoring default excludes and .gitignore."""
+    return count_dir_files(
+        path, DEFAULT_EXCLUDES, _MAX_FILES,
+        exclude_rel_paths=tuple(_store_pathspecs(_resolve_checkpoint_base(), path)),
+        git_env_fn=selected_git_env,
+    )
 
 
 _DEFAULT_DIR_FILE_COUNT = _dir_file_count
-
-
-def _too_broad(abs_dir: str) -> bool:
-    """``/``, the user's home and every ancestor of it: never a project, always huge."""
-    home = Path.home().resolve()
-    return Path(abs_dir) in {Path("/"), home, *home.parents}
 
 
 # ---------------------------------------------------------------------------
@@ -970,11 +936,11 @@ class CheckpointManager:
         background_seed_threshold_bytes: Optional[int] = None,
         background_seed_threshold_files: Optional[int] = None,
         off_turn_seed: Optional[bool] = None,
+        skip_paths: Optional[Sequence[str]] = None,
     ):
         cfg = load_checkpoint_config() if (
-            max_unseeded_bytes is None
-            or background_seed_threshold_bytes is None
-            or background_seed_threshold_files is None
+            max_unseeded_bytes is None or background_seed_threshold_bytes is None
+            or background_seed_threshold_files is None or skip_paths is None
         ) else {}
         self.enabled = enabled
         self.max_snapshots = max(1, int(max_snapshots))
@@ -1000,11 +966,22 @@ class CheckpointManager:
             )
         )
         self.off_turn_seed = off_turn_seed
+        self.skip_paths = configured_skip_paths(cfg, skip_paths)
         self._checkpointed_dirs: set[str] = set()
         self._warned_unborn: set[tuple[str, tuple[str, ...]]] = set()
         self._last_status: dict[str, dict] = {}
         self._seed_threads: dict[str, threading.Thread] = {}
         self._seed_threads_lock = threading.Lock()
+
+    def _skip_if_immutable_or_readonly(self, working_dir: str, abs_dir: str) -> bool:
+        reason = is_immutable_or_readonly(working_dir, abs_dir, self.skip_paths)
+        if reason is None:
+            return False
+        msg = f"Checkpoint skipped: {reason} ({abs_dir})"
+        logger.debug(msg)
+        self._record_status(abs_dir, "skipped_immutable", skipped=True, reason=reason, message=msg)
+        self._checkpointed_dirs.add(abs_dir)
+        return True
 
     def _record_status(self, working_dir: str, status: str, **details) -> dict:
         abs_dir = str(_normalize_path(working_dir))
@@ -1173,9 +1150,10 @@ class CheckpointManager:
 
         abs_dir = str(_normalize_path(working_dir))
 
-        # Skip root, home, and other overly broad directories
         if _too_broad(abs_dir):
             logger.debug("Checkpoint skipped: directory too broad (%s)", abs_dir)
+            return False
+        if self._skip_if_immutable_or_readonly(working_dir, abs_dir):
             return False
 
         if abs_dir in self._checkpointed_dirs:
@@ -1484,7 +1462,15 @@ class CheckpointManager:
             assets.require_restorable(tree_out, kept)
 
         # Take a pre-rollback snapshot so you can undo the undo.
-        self._take(abs_dir, f"pre-rollback snapshot (restoring to {commit_hash[:8]})", prune=False)
+        # Bypass the read-only/immutable skip check here: restoring is already
+        # modifying files in a previously checkpointed tree, and the snapshot
+        # writes only to the shadow store so rollback stays reversible.
+        self._take(
+            abs_dir,
+            f"pre-rollback snapshot (restoring to {commit_hash[:8]})",
+            prune=False,
+            check_readonly=False,
+        )
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
@@ -1684,11 +1670,16 @@ class CheckpointManager:
             if measured > self.background_seed_threshold_bytes:
                 return True
         if self.background_seed_threshold_files > 0:
-            if count_dir_files(abs_dir, DEFAULT_EXCLUDES, self.background_seed_threshold_files) > self.background_seed_threshold_files:
+            if count_dir_files(
+                abs_dir, DEFAULT_EXCLUDES, self.background_seed_threshold_files,
+                exclude_rel_paths=tuple(_store_pathspecs(store.parent, abs_dir)), git_env_fn=selected_git_env,
+            ) > self.background_seed_threshold_files:
                 return True
         return False
 
     def _maybe_start_off_turn_seed(self, abs_dir: str, reason: str) -> bool:
+        if self._skip_if_immutable_or_readonly(abs_dir, str(_normalize_path(abs_dir))):
+            return False
         store = _store_path()
         dir_hash = _project_hash(abs_dir)
         if _check_exceeds_max_files(abs_dir):
@@ -1812,8 +1803,17 @@ class CheckpointManager:
                 return False, v_err
         return True, ""
 
-    def _take(self, working_dir: str, reason: str, *, prune: bool = True) -> bool:
+    def _take(
+        self,
+        working_dir: str,
+        reason: str,
+        *,
+        prune: bool = True,
+        check_readonly: bool = True,
+    ) -> bool:
         """Take a snapshot.  Returns True on success."""
+        if check_readonly and self._skip_if_immutable_or_readonly(working_dir, str(_normalize_path(working_dir))):
+            return False
         store = _store_path()
         err = _init_store(store, working_dir)
         if err:
