@@ -14,9 +14,13 @@ from typing import Any, Mapping, Sequence
 
 from persistence.conversation.messages import (
     CONTENT_JSON_PREFIX,
+    GENERIC_JSON_RESULT_BODY_KEYS,
+    GENERIC_JSON_RESULT_PATH_KEYS,
+    GENERIC_JSON_RESULT_SCALAR_KEYS,
     GENERIC_LARGE_TEXT_TOOL_NAMES,
     TOOL_PREVIEW_ENVELOPE_FAMILIES,
     WHOLE_CARD_TOOL_NAMES,
+    is_preserved_whole_tool,
 )
 from session_rules.turns import tool_call_id_variants, tool_result_id_variants
 
@@ -33,7 +37,7 @@ def apply_tool_preview_python(
     """The in-memory reference's tool-output preview over decoded row dicts, mirroring the SQLite projection."""
     if type(limit) is not int or limit <= 0:
         raise ValueError("tool_preview_chars must be a positive int")
-    whole_names = WHOLE_CARD_TOOL_NAMES | frozenset(extra_whole_tool_names)
+    extra = frozenset(extra_whole_tool_names)
     generic_names = frozenset(GENERIC_LARGE_TEXT_TOOL_NAMES)
 
     out: list[dict[str, Any]] = []
@@ -46,9 +50,10 @@ def apply_tool_preview_python(
             or not isinstance(content, str)
             or len(content) <= limit
             or content.startswith(CONTENT_JSON_PREFIX)
-            or not tool_name
-            or tool_name in whole_names
+            or is_preserved_whole_tool(tool_name, extra)
             or "MEDIA:" in content
+            or '"media"' in content
+            or '"screenshot_path"' in content
         ):
             out.append(msg)
             continue
@@ -89,27 +94,54 @@ def apply_tool_preview_python(
     return out
 
 
-def _slice_content_python(content: str, limit: int, tool_name: str) -> str:
-    """Slice one tool output like the SQLite envelope projection (``ltrim`` strips spaces only, as in SQLite)."""
-    family = next((f for f in TOOL_PREVIEW_ENVELOPE_FAMILIES if tool_name in f[0]), None)
-    if family is None or not content.lstrip(" ").startswith("{"):
-        return content[:limit]
-    try:
-        parsed = json.loads(content)
-    except ValueError:
-        return content[:limit]
-    _names, body_keys, scalar_keys = family
-    if not isinstance(parsed, dict) or not any(isinstance(parsed.get(k), str) for k in body_keys):
-        return content[:limit]
-    both_std = isinstance(parsed.get("stdout"), str) and isinstance(parsed.get("stderr"), str)
+def _generic_json_preview_python(parsed: dict[str, Any], content: str, limit: int) -> str:
     rebuilt: dict[str, Any] = {}
-    for key in body_keys:
-        if isinstance(parsed.get(key), str):
-            rebuilt[key] = parsed[key][:max(limit // 2, 1) if both_std and key in ("stdout", "stderr") else limit]
-    for key, cap in (("error", limit), *((k, 256) for k in scalar_keys)):
+    for key in GENERIC_JSON_RESULT_PATH_KEYS:
+        value = parsed.get(key)
+        if isinstance(value, str):
+            rebuilt[key] = value
+    for key, cap in (("error", limit), *((k, 256) for k in GENERIC_JSON_RESULT_SCALAR_KEYS)):
         value = parsed.get(key)
         if isinstance(value, (bool, int, float)):
             rebuilt[key] = value
         elif isinstance(value, str):
             rebuilt[key] = value[:cap]
+    for key in GENERIC_JSON_RESULT_BODY_KEYS:
+        value = parsed.get(key)
+        if isinstance(value, str):
+            rebuilt[key] = value[:limit]
+    if rebuilt:
+        return json.dumps(rebuilt, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps({"preview": content[:limit], "_truncated": True}, separators=(",", ":"), ensure_ascii=False)
+
+
+def _slice_content_python(content: str, limit: int, tool_name: str) -> str:
+    """Slice one tool output like the SQLite envelope projection."""
+    if not content.lstrip(" \t\r\n").startswith(("{", "[")):
+        return content[:limit]
+    try:
+        parsed = json.loads(content)
+    except ValueError:
+        return content[:limit]
+    if isinstance(parsed, list):
+        return json.dumps({"preview": content[:limit], "_truncated": True}, separators=(",", ":"), ensure_ascii=False)
+    if not isinstance(parsed, dict):
+        return content[:limit]
+    family = next((f for f in TOOL_PREVIEW_ENVELOPE_FAMILIES if tool_name in f[0]), None)
+    if family is None:
+        return _generic_json_preview_python(parsed, content, limit)
+    _names, body_keys, scalar_keys = family
+    if not any(isinstance(parsed.get(k), str) for k in body_keys):
+        return _generic_json_preview_python(parsed, content, limit)
+    both_std = isinstance(parsed.get("stdout"), str) and isinstance(parsed.get("stderr"), str)
+    rebuilt: dict[str, Any] = {}
+    for key in body_keys:
+        if isinstance(parsed.get(key), str):
+            rebuilt[key] = parsed[key][:max(limit // 2, 1) if both_std and key in ("stdout", "stderr") else limit]
+    for key, cap in (("error", limit), *((k, None if k in GENERIC_JSON_RESULT_PATH_KEYS else 256) for k in scalar_keys)):
+        value = parsed.get(key)
+        if isinstance(value, (bool, int, float)):
+            rebuilt[key] = value
+        elif isinstance(value, str):
+            rebuilt[key] = value if cap is None else value[:cap]
     return json.dumps(rebuilt, separators=(",", ":"), ensure_ascii=False)

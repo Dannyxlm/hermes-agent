@@ -176,6 +176,7 @@ class HostSupervisor:
         self._hello: dict[str, Any] = {}
         self._closing = False
         self._stopped_respawning = False
+        self._respawn_pending = False
         self._restart_times: list[float] = []
         self._pending_turns: dict[str, tuple[str, Callable[[dict], None] | None]] = {}
         self._pending_controls: dict[str, queue.Queue[dict]] = {}
@@ -203,6 +204,18 @@ class HostSupervisor:
         proc = self._proc
         return proc is not None and proc.poll() is None and not self._stopped_respawning
 
+    @property
+    def closing(self) -> bool:
+        return self._closing
+
+    @property
+    def stopped_respawning(self) -> bool:
+        return self._stopped_respawning
+
+    @property
+    def respawn_pending(self) -> bool:
+        return self._respawn_pending
+
     def start(self) -> None:
         with self._lock:
             if self.is_running():
@@ -214,6 +227,7 @@ class HostSupervisor:
     def shutdown(self) -> None:
         with self._lock:
             self._closing = True
+            self._respawn_pending = False
             proc = self._proc
         if proc is None:
             return
@@ -556,27 +570,35 @@ class HostSupervisor:
             _call_logged(handler, frame, "compute host late control error handler failed")
 
     def _maybe_respawn_after_crash(self) -> None:
-        now = time.monotonic()
-        self._restart_times = [t for t in self._restart_times if now - t <= _RESPAWN_WINDOW_SECS]
-        if len(self._restart_times) >= self.respawn_max:
-            self._stopped_respawning = True
-            logger.error(
-                "compute host crash loop: max %s restarts per 5min reached; not respawning",
-                self.respawn_max)
-            return
-        self._restart_times.append(now)
-        # Small bounded backoff; tests and first recovery stay quick.
-        delay = min(5.0, 0.25 * (2 ** max(0, len(self._restart_times) - 1)))
+        with self._lock:
+            if self._closing or self._stopped_respawning or self._respawn_pending or self._proc is not None:
+                return
+            now = time.monotonic()
+            self._restart_times = [t for t in self._restart_times if now - t <= _RESPAWN_WINDOW_SECS]
+            if len(self._restart_times) >= self.respawn_max:
+                self._stopped_respawning = True
+                logger.error(
+                    "compute host crash loop: max %s restarts per 5min reached; not respawning",
+                    self.respawn_max)
+                return
+            self._restart_times.append(now)
+            self._respawn_pending = True
+            # Small bounded backoff; tests and first recovery stay quick.
+            delay = min(5.0, 0.25 * (2 ** max(0, len(self._restart_times) - 1)))
 
         def _respawn() -> None:
-            time.sleep(delay)
-            with self._lock:
-                if self._closing or self._stopped_respawning or self._proc is not None:
-                    return
-                try:
-                    self._spawn_locked(reason="crash")
-                except Exception:
-                    logger.exception("compute host respawn failed")
+            try:
+                time.sleep(delay)
+                with self._lock:
+                    if self._closing or self._stopped_respawning or self._proc is not None:
+                        return
+                    try:
+                        self._spawn_locked(reason="crash")
+                    except Exception:
+                        logger.exception("compute host respawn failed")
+            finally:
+                with self._lock:
+                    self._respawn_pending = False
         threading.Thread(target=_respawn, name="compute-host-respawn", daemon=True).start()
 
     _pid_matches_compute_host = staticmethod(is_compute_host_identity)

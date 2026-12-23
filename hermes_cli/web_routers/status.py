@@ -380,6 +380,29 @@ def _project_gateway_platforms(gateway_platforms: dict, configured: set[str] | N
     return {}
 
 
+_CONFIGURED_PLATFORMS_LOCK = threading.Lock()
+_CONFIGURED_PLATFORMS_CACHE: dict[tuple[str, Any, int], tuple[float, set[str] | None]] = {}
+_CONFIGURED_PLATFORMS_TTL_S = 5.0
+
+
+def _load_configured_gateway_platforms_cached(home: Path) -> set[str] | None:
+    """Cache configured gateway platform names for 5 s keyed on config.yaml stamp & callable identity."""
+    fn = _load_configured_gateway_platforms
+    key = (str(home), _fast_file_stamp(home / "config.yaml"), id(fn))
+    now = time.monotonic()
+    with _CONFIGURED_PLATFORMS_LOCK:
+        hit = _CONFIGURED_PLATFORMS_CACHE.get(key)
+        if hit is not None and now - hit[0] < _CONFIGURED_PLATFORMS_TTL_S:
+            return None if hit[1] is None else set(hit[1])
+    result = fn()
+    stored = None if result is None else frozenset(result)
+    with _CONFIGURED_PLATFORMS_LOCK:
+        if len(_CONFIGURED_PLATFORMS_CACHE) >= 32:
+            _CONFIGURED_PLATFORMS_CACHE.clear()
+        _CONFIGURED_PLATFORMS_CACHE[key] = (now, stored)
+    return result
+
+
 async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> dict[str, Any]:
     """Liveness + runtime-state readout (running/pid/state/platforms/exit_reason/updated_at
     plus the raw ``runtime`` document).
@@ -402,7 +425,8 @@ async def _resolve_gateway_status(profile_dir: Optional[Path], health_url) -> di
     remote_health_body: dict | None = liveness.health_body
 
     try:
-        configured = await run_in_threadpool(_load_configured_gateway_platforms)
+        own_cfg_home = profile_dir or get_hermes_home()
+        configured = await run_in_threadpool(_load_configured_gateway_platforms_cached, own_cfg_home)
     except Exception:
         configured = None
 
@@ -741,48 +765,31 @@ def _status_signed_out_batch_sync() -> dict[str, Any]:
     }
 
 
-def _status_data_generation(
+def _status_static_generation(
     home: Path,
     auth_snapshot: dict[str, Any],
-    gateway: dict[str, Any],
-    active_sessions: Optional[int],
-    request: Optional[Request],
+    *,
+    verified: bool,
+    requested_profile: str,
+    check_hosted_move: bool,
 ) -> tuple[Any, ...]:
-    import json
-    from gateway import readiness
+    """Static/config generation key for `/api/status` — deliberately excludes ticking
+    `gateway_updated_at`, `gateway_heartbeat_stale_s`, and `state.db` mtime so SWR actually
+    reuses static config/topology while live PID, heartbeat, and readiness always run fresh."""
     import hermes_cli.web_server_gateway as _wsg
     from hermes_cli.web_swr_cache import WEB_SWR_CACHE
 
-    relay = getattr(request.app.state, "session_relay", None) if request is not None else None
-    relay_snap = json.dumps(relay.snapshot(), sort_keys=True, default=str) if relay is not None else None
-    gateway_fp = json.dumps(
-        {
-            "gateway_running": gateway.get("gateway_running"),
-            "gateway_state": gateway.get("gateway_state"),
-            "gateway_exit_reason": gateway.get("gateway_exit_reason"),
-            "gateway_updated_at": gateway.get("gateway_updated_at"),
-            "gateway_heartbeat_stale_s": gateway.get("gateway_heartbeat_stale_s"),
-            "gateway_pid": gateway.get("gateway_pid"),
-            "gateway_shared_with": gateway.get("gateway_shared_with"),
-            "gateway_platforms": gateway.get("gateway_platforms"),
-            "active_agents": (gateway.get("runtime") or {}).get("active_agents", 0),
-        },
-        sort_keys=True,
-        default=str,
-    )
     return (
         WEB_SWR_CACHE.route_epoch("/api/status"),
-        _fast_file_stamp(home / "gateway_state.json"),
         _fast_file_stamp(home / "config.yaml"),
-        _fast_file_stamp(home / "state.db"),
+        _fast_file_stamp(home / "auth.json"),
+        bool(verified),
+        requested_profile,
+        bool(check_hosted_move),
         bool(auth_snapshot.get("auth_required")),
         tuple(auth_snapshot.get("auth_providers") or ()),
         tuple(auth_snapshot.get("auth_flows") or ()),
         id(getattr(_wsg, "_collect_profile_gateway_topology_cached", None)),
-        id(getattr(readiness, "_probe_state_db", None)),
-        gateway_fp,
-        active_sessions,
-        relay_snap,
     )
 
 
@@ -832,132 +839,150 @@ async def get_status(profile: Optional[str] = None,
     try:
         active_home = profile_dir if profile_dir else get_hermes_home()
         auth = _auth_gate_status()
-        # Resolve live gateway status (and signature-cached active sessions when not signed-out)
-        # fresh so PID/watchdog/heartbeat-stale transitions are never hidden behind SWR TTL.
-        if signed_out:
-            gateway = await _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL)
-            active_sessions: Optional[int] = None
-        else:
-            gateway, active_sessions = await asyncio.gather(
-                _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL),
-                _status_active_sessions(),
-            )
-        data_gen = await run_in_threadpool(
-            _status_data_generation, active_home, auth, gateway, active_sessions, request,
+        check_hosted_move = bool(
+            not signed_out and verified and auth["auth_required"] and request is not None
+            and surface(request.app.state) == "dashboard"
         )
-        cache_key = SwrRepresentationKey(
+        ws_id = workspace_scope_id(requested_profile, str(active_home))
+        static_gen = _status_static_generation(
+            active_home,
+            auth,
+            verified=verified,
+            requested_profile=requested_profile,
+            check_hosted_move=check_hosted_move,
+        )
+        static_key = SwrRepresentationKey(
             route="/api/status",
-            operation="get_status",
+            operation="static_signed_out_batch" if signed_out else "static_batch",
             scope=scope,
-            workspace=workspace_scope_id(requested_profile, str(active_home)),
+            workspace=ws_id,
             args=canonical_args(profile=requested_profile),
             variant=auth_variant,
-            data_generation=data_gen,
+            data_generation=static_gen,
         )
 
-        async def _build_status() -> dict[str, Any]:
-            gw = dict(gateway)
+        async def _load_static_batch() -> dict[str, Any]:
             if signed_out:
-                batch = await run_in_threadpool(_status_signed_out_batch_sync)
-                topology = batch["topology"]
-                if not requested_profile:
-                    gw["gateway_platforms"] = _merge_profile_gateway_platforms(
-                        gw["gateway_platforms"], topology.get("profile_platforms") or {})
-                public = {
-                    "version": batch["version"], "release_date": __release_date__,
-                    "gateway_running": gw["gateway_running"],
-                    "gateway_state": gw["gateway_state"],
-                    **auth}
-                await _add_component_health(public, gw)
-                redact_status_for_unverified(public)
-                return {key: value for key, value in public.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
-
-            check_hosted_move = bool(
-                verified and auth["auth_required"] and request is not None
-                and surface(request.app.state) == "dashboard"
-            )
-            batch = await run_in_threadpool(
+                return await run_in_threadpool(_status_signed_out_batch_sync)
+            return await run_in_threadpool(
                 _status_batch_reads_sync,
                 verified=verified,
                 requested_profile=requested_profile,
                 check_hosted_move=check_hosted_move,
             )
-            local = batch["local"]
+
+        # Static/semi-static configuration & topology use SWR (15s fresh / 60s stale) while live
+        # PID, heartbeat-staleness, active_sessions, and component readiness ALWAYS run fresh.
+        if signed_out:
+            gateway, batch = await asyncio.gather(
+                _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL),
+                WEB_SWR_CACHE.get_or_fetch(
+                    static_key, _load_static_batch, fresh_ttl_s=15.0, stale_ttl_s=60.0,
+                ),
+            )
+            gw = dict(gateway)
             topology = batch["topology"]
-            gateway_running, gateway_state = gw["gateway_running"], gw["gateway_state"]
             if not requested_profile:
                 gw["gateway_platforms"] = _merge_profile_gateway_platforms(
                     gw["gateway_platforms"], topology.get("profile_platforms") or {})
+            public = {
+                "version": batch["version"], "release_date": __release_date__,
+                "gateway_running": gw["gateway_running"],
+                "gateway_state": gw["gateway_state"],
+                **auth}
+            await _add_component_health(public, gw)
+            redact_status_for_unverified(public)
+            return {key: value for key, value in public.items() if key in _WEBAPP_SIGNED_OUT_STATUS_KEYS}
 
-            active_agents = parse_active_agents((gw["runtime"] or {}).get("active_agents", 0))
-            status: dict[str, Any] = {
-                "version": local["version"], "release_date": __release_date__,
-                "import_keep_host": 1,
-                "config_version": local["config_version"], "latest_config_version": local["latest_config_version"],
-                "can_update_hermes": local["can_update_hermes"],
-                "gateway_running": gateway_running, "gateway_state": gateway_state,
-                "gateway_platforms": gw["gateway_platforms"],
-                "gateway_exit_reason": gw["gateway_exit_reason"],
-                "gateway_updated_at": gw["gateway_updated_at"],
-                "gateway_heartbeat_stale_s": gw["gateway_heartbeat_stale_s"],
-                "gateway_shared_with": gw["gateway_shared_with"],
-                "active_agents": active_agents,
-                "gateway_busy": derive_gateway_busy(
-                    gateway_running=gateway_running, gateway_state=gateway_state,
-                    active_agents=active_agents),
-                "gateway_drainable": derive_gateway_drainable(
-                    gateway_running=gateway_running, gateway_state=gateway_state),
-                "restart_drain_timeout": batch["restart_drain_timeout"],
-                "active_sessions": active_sessions or 0,
-                **auth, "nous_session_valid": local["nous_session_valid"]}
-
-            if batch["install_id"]:
-                status["install_id"] = batch["install_id"]
-
-            status["config_unset"] = [] if is_managed() else [".".join(block) for block in UNSETTABLE_CONFIG_BLOCKS]
-
-            if verified:
-                status.update(batch["verified_extras"])
-
-            status["shared_profile_warning"] = batch["shared_warning"]
-
-            if request is not None and (relay := getattr(request.app.state, "session_relay", None)) is not None:
-                status["session_relay"] = relay.snapshot()
-
-            await asyncio.gather(
-                _add_component_health(status, gw),
-                _advisory_pressure(status, active_home),
-            )
-
-            status["profiles"] = scope_to_launch_profile(topology["profiles"])
-            status["parked_profiles"] = scope_to_launch_profile(topology.get("parked_profiles", []))
-            status["isolated_profile"] = isolated_launch_profile()
-            status["gateway_mode"] = topology["gateway_mode"]
-            status["multiplex_standalone_reason"] = topology.get("multiplex_standalone_reason")
-
-            if not auth["auth_required"]:
-                status.update({
-                    "hermes_home": str(get_hermes_home()), "config_path": str(get_config_path()),
-                    "env_path": str(get_env_path()), "gateway_pid": gw["gateway_pid"],
-                    "gateway_health_url": _GATEWAY_HEALTH_URL, "gateways": topology["gateways"]})
-
-            if batch["hosted_move"]:
-                status["webapp_state"] = batch["hosted_move"]["state"]
-                if batch["hosted_move"]["url"]:
-                    status["webapp_url"] = batch["hosted_move"]["url"]
-
-            if not verified:
-                redact_status_for_unverified(status)
-            return status
-
-        payload = await WEB_SWR_CACHE.get_or_fetch(
-            cache_key,
-            _build_status,
-            fresh_ttl_s=2.0,
-            stale_ttl_s=10.0,
-            is_complete=lambda v: isinstance(v, dict) and "overall" in v,
+        pressure_key = SwrRepresentationKey(
+            route="/api/status",
+            operation="advisory_pressure",
+            scope=scope,
+            workspace=ws_id,
+            args=canonical_args(profile=requested_profile),
+            variant=auth_variant,
+            data_generation=(WEB_SWR_CACHE.route_epoch("/api/status"), str(active_home)),
         )
-        return dict(payload)
+
+        gateway, active_sessions, batch, pressure = await asyncio.gather(
+            _resolve_gateway_status(profile_dir, _GATEWAY_HEALTH_URL),
+            _status_active_sessions(),
+            WEB_SWR_CACHE.get_or_fetch(
+                static_key, _load_static_batch, fresh_ttl_s=15.0, stale_ttl_s=60.0,
+            ),
+            WEB_SWR_CACHE.get_or_fetch(
+                pressure_key,
+                lambda: run_in_threadpool(_collect_advisory_pressure_sync, active_home),
+                fresh_ttl_s=10.0,
+                stale_ttl_s=30.0,
+            ),
+        )
+        gw = dict(gateway)
+        local = batch["local"]
+        topology = batch["topology"]
+        gateway_running, gateway_state = gw["gateway_running"], gw["gateway_state"]
+        if not requested_profile:
+            gw["gateway_platforms"] = _merge_profile_gateway_platforms(
+                gw["gateway_platforms"], topology.get("profile_platforms") or {})
+
+        active_agents = parse_active_agents((gw["runtime"] or {}).get("active_agents", 0))
+        status: dict[str, Any] = {
+            "version": local["version"], "release_date": __release_date__,
+            "import_keep_host": 1,
+            "config_version": local["config_version"], "latest_config_version": local["latest_config_version"],
+            "can_update_hermes": local["can_update_hermes"],
+            "gateway_running": gateway_running, "gateway_state": gateway_state,
+            "gateway_platforms": gw["gateway_platforms"],
+            "gateway_exit_reason": gw["gateway_exit_reason"],
+            "gateway_updated_at": gw["gateway_updated_at"],
+            "gateway_heartbeat_stale_s": gw["gateway_heartbeat_stale_s"],
+            "gateway_shared_with": gw["gateway_shared_with"],
+            "active_agents": active_agents,
+            "gateway_busy": derive_gateway_busy(
+                gateway_running=gateway_running, gateway_state=gateway_state,
+                active_agents=active_agents),
+            "gateway_drainable": derive_gateway_drainable(
+                gateway_running=gateway_running, gateway_state=gateway_state),
+            "restart_drain_timeout": batch["restart_drain_timeout"],
+            "active_sessions": active_sessions or 0,
+            **auth, "nous_session_valid": local["nous_session_valid"]}
+
+        if batch["install_id"]:
+            status["install_id"] = batch["install_id"]
+
+        status["config_unset"] = [] if is_managed() else [".".join(block) for block in UNSETTABLE_CONFIG_BLOCKS]
+
+        if verified:
+            status.update(batch["verified_extras"])
+
+        status["shared_profile_warning"] = batch["shared_warning"]
+
+        if request is not None and (relay := getattr(request.app.state, "session_relay", None)) is not None:
+            status["session_relay"] = relay.snapshot()
+
+        status.update(pressure)
+        await _add_component_health(status, gw)
+
+        status["profiles"] = scope_to_launch_profile(topology["profiles"])
+        status["parked_profiles"] = scope_to_launch_profile(topology.get("parked_profiles", []))
+        status["isolated_profile"] = isolated_launch_profile()
+        status["gateway_mode"] = topology["gateway_mode"]
+        status["multiplex_standalone_reason"] = topology.get("multiplex_standalone_reason")
+
+        if not auth["auth_required"]:
+            status.update({
+                "hermes_home": str(get_hermes_home()), "config_path": str(get_config_path()),
+                "env_path": str(get_env_path()), "gateway_pid": gw["gateway_pid"],
+                "gateway_health_url": _GATEWAY_HEALTH_URL, "gateways": topology["gateways"]})
+
+        if batch["hosted_move"]:
+            status["webapp_state"] = batch["hosted_move"]["state"]
+            if batch["hosted_move"]["url"]:
+                status["webapp_url"] = batch["hosted_move"]["url"]
+
+        if not verified:
+            redact_status_for_unverified(status)
+        return status
     finally:
         if status_scope is not None:
             status_scope.__exit__(*sys.exc_info())

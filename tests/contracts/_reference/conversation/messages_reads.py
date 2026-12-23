@@ -199,6 +199,7 @@ class MessageReadsMixin(MessageBase):
         page = self.read_transcript_page(request.session_id, TranscriptRead(
             view=TranscriptView.DISPLAY if request.include_compacted else TranscriptView.ACTIVE,
             limit=request.baseline_limit, latest=True, include_lineage=True,
+            tool_preview_chars=request.tool_preview_chars,
         ))
         return HistoryDeltaSnapshot(
             found=True, delta_status=status, rows=tuple(row.as_wire_row() for row in page.rows),

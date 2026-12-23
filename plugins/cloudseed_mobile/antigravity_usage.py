@@ -237,21 +237,30 @@ def _finish(meter: _Meter, generation: int, future: Future):
 
 
 def refresh(home: Path, enabled: bool, *, force: bool, recheck: bool) -> dict | None:
-    """Run (or join) one bounded probe unless paused, fenced or recently read; then the view."""
+    """Run (or join) one bounded probe unless paused, fenced or recently read; then the view.
+
+    When ``force`` and ``recheck`` are both False and a verified reading already exists inside
+    the retention window, schedule the probe asynchronously (non-blocking SWR) instead of waiting
+    up to 35s for the subprocess.
+    """
     meter = _meter(home)
+    has_warm_reading = False
     with meter.lock:
         if not enabled:
             pass
-        elif meter.job is None and (recheck or not meter.paused):
-            meter.enabled = True
-            fence = REFRESH_RETRY if force or recheck else REFRESH_TTL
-            if meter.finished is None or time.monotonic() - meter.finished >= fence:
-                generation = meter.generation
-                job = _executor.submit(_probe, meter, generation)
-                meter.job = job
-                job.add_done_callback(lambda f, g=generation: _finish(meter, g, f))
+        else:
+            current_view = meter.view(time.time())
+            has_warm_reading = bool(current_view and current_view.get("observed_at"))
+            if meter.job is None and (recheck or not meter.paused):
+                meter.enabled = True
+                fence = REFRESH_RETRY if force or recheck else REFRESH_TTL
+                if meter.finished is None or time.monotonic() - meter.finished >= fence:
+                    generation = meter.generation
+                    job = _executor.submit(_probe, meter, generation)
+                    meter.job = job
+                    job.add_done_callback(lambda f, g=generation: _finish(meter, g, f))
         job, generation = meter.job, meter.generation
-    if job is not None and enabled:
+    if job is not None and enabled and (force or recheck or not has_warm_reading):
         wait([job], timeout=PROBE_TIMEOUT + 2)
         if job.done():
             _finish(meter, generation, job)  # identity guard makes the callback a no-op afterwards

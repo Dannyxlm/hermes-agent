@@ -497,6 +497,130 @@ def lineage_owner(holder, session_id):
         return local_lineage_owner(conn, session_id)
 
 
+def cold_inbox_auth_batch(holder, session_ids):
+    """Batch-read cold inbox authorization facts for *session_ids* in ONE SQLite read transaction.
+
+    Replaces the 4x N+1 per-row reads (`lineage_owner`, `sessions.get`, `binding_marks`,
+    `receipt`/`history_binding`) during `inbox.list` projection while preserving identical
+    per-row authorization semantics.
+    """
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local_migration import LEGACY_PREFIX
+    from . import _binding_history
+
+    ids = list(dict.fromkeys(str(sid) for sid in session_ids if sid))
+    if not ids:
+        return {}
+
+    def _chunked(seq, size=450):
+        for i in range(0, len(seq), size):
+            yield seq[i:i + size]
+
+    with holder._read_ctx() as conn:
+        # 1) Fetch session metadata for every requested cold session id.
+        sess_rows: dict[str, tuple[str | None, str | None, str | None]] = {}
+        for chunk in _chunked(ids):
+            ph = ",".join("?" for _ in chunk)
+            for sid, chat_id, source, profile_name in conn.execute(
+                f"SELECT id, chat_id, source, profile_name FROM sessions WHERE id IN ({ph})",
+                chunk,
+            ):
+                sess_rows[str(sid)] = (chat_id, source, profile_name)
+
+        # 2) Candidate policy keys: each session_id AND its chat_id (if different).
+        policy_candidates = list(dict.fromkeys(
+            cand
+            for sid in ids
+            for cand in (sid, (sess_rows.get(sid) or (None, None, None))[0])
+            if isinstance(cand, str) and cand
+        ))
+        policy_raw: dict[str, str] = {}
+        for chunk in _chunked(policy_candidates):
+            keys = [POLICY_PREFIX + cand for cand in chunk]
+            ph = ",".join("?" for _ in keys)
+            for key, value in conn.execute(
+                f"SELECT key, value FROM state_meta WHERE key IN ({ph})",
+                keys,
+            ):
+                policy_raw[key[len(POLICY_PREFIX):]] = value
+
+        # 3) Resolve lineage_owner for every requested session_id (exact local_lineage_owner semantics).
+        owners: dict[str, str] = {}
+        parsed_receipts: dict[str, dict | None] = {}
+
+        def _parse_policy(cid: str) -> dict | None:
+            if cid in parsed_receipts:
+                return parsed_receipts[cid]
+            raw = policy_raw.get(cid)
+            if raw is None:
+                parsed_receipts[cid] = None
+                return None
+            try:
+                val = json.loads(raw)
+                parsed_receipts[cid] = val if isinstance(val, dict) else None
+            except (TypeError, ValueError):
+                parsed_receipts[cid] = None
+            return parsed_receipts[cid]
+
+        for sid in ids:
+            chat_id = (sess_rows.get(sid) or (None, None, None))[0]
+            if not chat_id or chat_id == sid:
+                owners[sid] = sid
+                continue
+            rec = _parse_policy(chat_id)
+            lineage = rec.get("lineage") if isinstance(rec, dict) else None
+            owners[sid] = chat_id if isinstance(lineage, list) and sid in lineage else sid
+
+        unique_owners = list(dict.fromkeys(owners.values()))
+        # 4) Fetch any owner session rows not already in sess_rows.
+        missing_owners = [oid for oid in unique_owners if oid not in sess_rows]
+        for chunk in _chunked(missing_owners):
+            ph = ",".join("?" for _ in chunk)
+            for sid, chat_id, source, profile_name in conn.execute(
+                f"SELECT id, chat_id, source, profile_name FROM sessions WHERE id IN ({ph})",
+                chunk,
+            ):
+                sess_rows[str(sid)] = (chat_id, source, profile_name)
+
+        # 5) Fetch LEGACY_PREFIX marks and history_bindings for all unique owners.
+        legacy_set: set[str] = set()
+        for chunk in _chunked(unique_owners):
+            keys = [LEGACY_PREFIX + oid for oid in chunk]
+            ph = ",".join("?" for _ in keys)
+            for (key,) in conn.execute(f"SELECT key FROM state_meta WHERE key IN ({ph})", keys):
+                legacy_set.add(key[len(LEGACY_PREFIX):])
+
+        hist_bindings = _binding_history.history_bindings(conn, unique_owners)
+
+        # 6) Assemble per-session auth metadata tuple.
+        out: dict[str, dict] = {}
+        for sid in ids:
+            oid = owners[sid]
+            row = sess_rows.get(oid) or sess_rows.get(sid)
+            has_policy = oid in policy_raw
+            rec = _parse_policy(oid) if has_policy else None
+            principal_id = None
+            receipt_valid = False
+            if has_policy and isinstance(rec, dict):
+                pid = rec.get("principal_id")
+                if isinstance(pid, str) and pid and isinstance(rec.get("entry"), dict):
+                    principal_id = pid
+                    receipt_valid = True
+            out[sid] = {
+                "owner_id": oid,
+                "found": row is not None,
+                "chat_id": row[0] if row is not None else None,
+                "source": row[1] if row is not None else None,
+                "profile_name": row[2] if row is not None else None,
+                "has_policy": has_policy,
+                "has_legacy": oid in legacy_set,
+                "receipt_valid": receipt_valid,
+                "principal_id": principal_id,
+                "history_binding": hist_bindings.get(oid),
+            }
+        return out
+
+
 def conversation_ids(holder, session_id):
     """``local_conversation_ids`` in one read."""
     from ..conversation._store.local import local_conversation_ids

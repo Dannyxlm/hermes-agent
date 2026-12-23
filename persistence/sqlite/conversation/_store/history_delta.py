@@ -31,6 +31,7 @@ from persistence.sqlite.conversation._store.messages_sql import (
 )
 from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _in_one_read
 from persistence.sqlite.conversation._store.stored_reads import _transcript_durable_firsts
+from persistence.sqlite.conversation._store.tool_preview import build_tool_preview_select
 from persistence.sqlite.conversation._store.transcript_paging import get_messages_page
 from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY
 
@@ -259,11 +260,21 @@ def _cursor_for_anchor(
 
 
 def _clean_baseline_on_conn(
-    holder: StoreHolder, conn, session_id: str, limit: int, include_compacted: bool,
+    holder: StoreHolder,
+    conn,
+    session_id: str,
+    limit: int,
+    include_compacted: bool,
+    *,
+    tool_preview_chars: Optional[int] = None,
 ) -> tuple[list[dict[str, Any]], bool, Optional[TranscriptCursor]]:
+    if tool_preview_chars is not None:
+        cols_sql, preview_params = build_tool_preview_select(conn, "messages", limit=tool_preview_chars)
+    else:
+        cols_sql, preview_params = "*", []
     raw = conn.execute(
-        "SELECT * FROM messages WHERE session_id = ? AND active = 1 ORDER BY id DESC LIMIT ?",
-        (session_id, limit + 1),
+        f"SELECT {cols_sql} FROM messages WHERE session_id = ? AND active = 1 ORDER BY id DESC LIMIT ?",
+        [*preview_params, session_id, limit + 1],
     ).fetchall()
     has_more = len(raw) > limit
     raw = list(reversed(raw[:limit]))
@@ -294,10 +305,14 @@ def _read_baseline_result(
     baseline_limit: Optional[int],
     include_compacted: bool,
     delta_status: Optional[str],
+    tool_preview_chars: Optional[int] = None,
 ) -> dict[str, Any]:
     rows, has_more, next_cursor = [], False, None
     if clean and baseline_limit is not None:
-        rows, has_more, next_cursor = _clean_baseline_on_conn(holder, conn, session_id, baseline_limit, include_compacted)
+        rows, has_more, next_cursor = _clean_baseline_on_conn(
+            holder, conn, session_id, baseline_limit, include_compacted,
+            tool_preview_chars=tool_preview_chars,
+        )
     cursor = None
     if clean and tip_row_id is not None and rows and rows[-1].get("id") == tip_row_id:
         cursor = _cursor_for_anchor(
@@ -317,18 +332,30 @@ def _read_baseline_result(
     }
 
 
-def _bounded_suffix_on_conn(conn, session_id: str, after_row_id: int, limit: int, msg_cols: set[str]):
+def _bounded_suffix_on_conn(
+    conn,
+    session_id: str,
+    after_row_id: int,
+    limit: int,
+    msg_cols: set[str],
+    *,
+    tool_preview_chars: Optional[int] = None,
+):
     size = " + ".join(f"COALESCE(length(CAST({name} AS BLOB)), 0)" for name in sorted(_PAYLOAD_COLUMNS & msg_cols))
     count, size_bytes = conn.execute(
         f"SELECT COUNT(*), COALESCE(SUM(n), 0) FROM (SELECT {size} AS n FROM messages"
         " WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id LIMIT ?)",
         (session_id, after_row_id, limit + 1),
     ).fetchone()
-    if count > limit or size_bytes > _MAX_SUFFIX_SOURCE_BYTES:
+    if count > limit or (tool_preview_chars is None and size_bytes > _MAX_SUFFIX_SOURCE_BYTES):
         return None
+    if tool_preview_chars is not None:
+        cols_sql, preview_params = build_tool_preview_select(conn, "messages", limit=tool_preview_chars)
+    else:
+        cols_sql, preview_params = "*", []
     return conn.execute(
-        "SELECT * FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id LIMIT ?",
-        (session_id, after_row_id, limit),
+        f"SELECT {cols_sql} FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id LIMIT ?",
+        [*preview_params, session_id, after_row_id, limit],
     ).fetchall()
 
 
@@ -346,6 +373,7 @@ def _try_append_result(
     tip_row_id: int,
     reply_candidates: tuple[dict[str, Any], ...],
     msg_cols: set[str],
+    tool_preview_chars: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     expected = _cursor_for_anchor(
         conn, profile_home=profile_home, session_id=session_id,
@@ -353,7 +381,10 @@ def _try_append_result(
     )
     if expected is None or not hmac.compare_digest(have_cursor, expected):
         return None
-    suffix_raw = _bounded_suffix_on_conn(conn, session_id, after_row_id, max_delta_rows, msg_cols)
+    suffix_raw = _bounded_suffix_on_conn(
+        conn, session_id, after_row_id, max_delta_rows, msg_cols,
+        tool_preview_chars=tool_preview_chars,
+    )
     if suffix_raw is None:
         return None
     suffix_rows = [
@@ -411,6 +442,7 @@ def read_history_delta_snapshot(
     include_compacted: bool = True,
     force_reset: bool = False,
     terminal_row_ids: tuple[int, ...] = (),
+    tool_preview_chars: Optional[int] = None,
 ) -> dict[str, Any]:
     """Read a consistent history baseline or bounded append proof in one read transaction."""
     now = time.time()
@@ -441,6 +473,7 @@ def read_history_delta_snapshot(
                     session=session, lineage_ids=lineage_ids, after_row_id=after_row_id,
                     have_cursor=have_cursor, max_delta_rows=max_delta_rows,
                     tip_row_id=tip_row_id, reply_candidates=reply_candidates, msg_cols=msg_cols,
+                    tool_preview_chars=tool_preview_chars,
                 )
                 if appended is not None and (
                     "state_meta" not in tables or not _has_unsettled_local_receipt(conn, session_id)
@@ -452,6 +485,7 @@ def read_history_delta_snapshot(
             tip_row_id=tip_row_id, reply_candidates=reply_candidates,
             baseline_limit=baseline_limit, include_compacted=include_compacted,
             delta_status="reset" if after_row_id is not None else None,
+            tool_preview_chars=tool_preview_chars,
         )
 
     result = _in_one_read(holder, _read)
@@ -459,6 +493,7 @@ def read_history_delta_snapshot(
         rows, has_more, next_cursor = get_messages_page(
             holder, session_id, include_compacted=include_compacted,
             limit=baseline_limit, latest=True, include_ancestors=True,
+            tool_preview_chars=tool_preview_chars,
         )
         # The normal page is a later snapshot. Never pair it with the failed proof's metadata.
         result.update(rows=rows, has_more=has_more, next_cursor=next_cursor,

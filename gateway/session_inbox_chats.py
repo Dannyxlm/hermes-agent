@@ -369,6 +369,93 @@ def _extra_live_attention_rows(store, live_snap: LiveInboxSnapshot, seen_ids: se
     return extras
 
 
+def _filter_readable_chat_rows(
+    store,
+    actor,
+    live_snap: LiveInboxSnapshot,
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Batch-authorize eligible chat rows for *actor*, avoiding 4x N+1 per-row SQLite reads."""
+    if not rows:
+        return []
+    if actor.profile_id != live_snap.profile_id or "session:read" not in actor.capabilities:
+        return []
+    batch_fn = getattr(getattr(store, "bindings", None), "cold_inbox_auth_batch", None)
+    if not callable(batch_fn):
+        return [
+            row for row in rows
+            if can_access_chat_inbox(store, actor, live_snap, str(row["id"]), capability="read")
+        ]
+
+    # Pre-fetch cold metadata for all rows whose lineage/owner might be cold.
+    cold_ids = [str(row["id"]) for row in rows if str(row["id"]) not in live_snap.live_ids]
+    # Note: a row id not in live_ids might still belong to an owner_id that IS in live_ids,
+    # and vice versa; batch_fn returns owner_id for every cold id in ONE SQLite read.
+    batch_meta = batch_fn(cold_ids) if cold_ids else {}
+    own_profile = _own_profile(store)
+    is_operator = "session:operator" in actor.capabilities
+    may_create = "session:create" in actor.capabilities
+    rule = owner_rule()
+
+    readable: list[dict[str, Any]] = []
+    for row in rows:
+        sid = str(row["id"])
+        if sid in live_snap.live_ids:
+            if sid in live_snap.live_readable:
+                readable.append(row)
+            continue
+        meta = batch_meta.get(sid)
+        if meta is None:
+            if can_access_chat_inbox(store, actor, live_snap, sid, capability="read"):
+                readable.append(row)
+            continue
+        owner_id = str(meta["owner_id"])
+        if owner_id in live_snap.live_ids:
+            if owner_id in live_snap.live_readable:
+                readable.append(row)
+            continue
+        if not meta["found"]:
+            continue
+        source = str(meta["source"] or "").strip().lower()
+        chat_id = str(meta["chat_id"] or "")
+        if meta["has_policy"]:
+            if not meta["receipt_valid"]:
+                # Malformed policy receipt -> verify via full receipt() path (fail-closed).
+                if can_access_chat_inbox(store, actor, live_snap, sid, capability="read"):
+                    readable.append(row)
+                continue
+            if same_owner(meta["principal_id"], actor.subject) or is_operator:
+                readable.append(row)
+            continue
+        if meta["has_legacy"] or source in _LOCAL_SOURCE_SET or chat_id.startswith("local-"):
+            try:
+                if store.bindings.authorize_history(
+                    session_id=owner_id,
+                    profile_id=actor.profile_id,
+                    subject=actor.subject,
+                    may_create=may_create,
+                    native_transport=live_snap.native_transport,
+                    wake_transport=live_snap.wake_transport,
+                    owner=rule,
+                ):
+                    readable.append(row)
+            except AuthorityRefusal:
+                pass
+            continue
+        if _messaging_platform(source) is not None:
+            if meta["profile_name"] in (None, "", own_profile):
+                readable.append(row)
+            continue
+        binding = meta["history_binding"]
+        if binding is not None:
+            if binding_names(binding, actor.subject, rule):
+                readable.append(row)
+            continue
+        if meta["profile_name"] in (None, "", own_profile) and (is_operator or live_snap.native_transport):
+            readable.append(row)
+    return readable
+
+
 def _listing_eligible_chats(store, actor, live_snap: LiveInboxSnapshot, *, limit: int) -> list[dict[str, Any]]:
     query = SessionQuery(
         order=SessionOrder.LAST_ACTIVE,
@@ -380,11 +467,8 @@ def _listing_eligible_chats(store, actor, live_snap: LiveInboxSnapshot, *, limit
         include_hidden=False,
     )
     rows = store.sessions.listing_rows(query, SessionWindow(limit=max(limit, 200)), compact_rows=True)
-    eligible = [
-        row for row in rows
-        if _is_eligible_chat_row(row)
-        and can_access_chat_inbox(store, actor, live_snap, str(row["id"]), capability="read")
-    ]
+    candidates = [row for row in rows if _is_eligible_chat_row(row)]
+    eligible = _filter_readable_chat_rows(store, actor, live_snap, candidates)
     seen: set[str] = set()
     for row in eligible:
         seen.add(str(row["id"]))

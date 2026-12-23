@@ -57,16 +57,15 @@ def _hermex_rpc(name, operation):
 
 
 def _skill_page(home, params, principal, read):
-    import json
-    from hermex_skill_changes import _journal_path
-    from tools.skill_ledger import ledger_path
-    from tui_gateway.profile_roster_cache import cached_projection, store_signature, _file_parts
-    revision = store_signature(home)
-    if revision is None:
-        return read()
-    key = ("skills.changes.list", home, principal, revision, json.dumps(params, sort_keys=True),
-           _file_parts(ledger_path()), _file_parts(_journal_path()))
-    return cached_projection(key, read)
+    """Run ``skills.changes.list`` decoupled from ``state.db`` writes.
+
+    ``tools.skill_ledger`` memoizes the 4.6 MiB ``.curator_ledger.jsonl`` by file
+    ``(dev, ino, size, mtime_ns)`` with append-only tail parsing and exposes a zero-copy
+    read-only iterator (``iter_entries_readonly``) so ``hermex_skill_changes`` copies only
+    matched rows, memoizes content-addressed blob diffs, and always evaluates live on-disk
+    Undo eligibility (``can_undo``) against the current skill files.
+    """
+    return read()
 
 
 def _hermex_search(db, home, params, principal):

@@ -79,13 +79,18 @@ NETWORK_STATUS = frozenset({'satisfied', 'unsatisfied'})
 NETWORK_IFACES = frozenset({'wifi', 'cell', 'wired', 'other'})
 PREWARM_SKIP_REASONS = frozenset({'active', 'no_content_available', 'not_session', 'locked', 'viewing',
                                   'sign_out', 'no_server', 'token_expiring', 'token_expired', 'host_not_ready'})
+LAUNCH_ABANDON_REASONS = frozenset({'background_launch', 'delayed_foreground'})
+RECORDER_MODES = frozenset({'lightweight', 'full'})
 SPAN_ATTRS = frozenset({'cached', 'editing_begins', 'entry', 'from', 'host_ready', 'inbox_rows', 'keyboard_shown',
                         'keyboard_was_visible', 'loading', 'notice', 'pre_main_ms', 'restored', 'rows',
                         'should_begin_calls', 'state', 'surface', 'to', 'verified_empty',
                         'will_show_ms', 'did_show_ms', 'kb_anim_ms', 'tail', 'source', 'launch',
                         'door', 'path', 'runtime', 'away_s', 'rows_before', 'rows_after',
                         'tip_before', 'tip_after', 'tip_server', 'new_rows', 'follow',
-                        'newest_visible', 'net', 'upload_busy', 'reason'})
+                        'newest_visible', 'net', 'upload_busy', 'reason',
+                        'frames', 'hitches', 'hitch_ms', 'longest_gap_ms',
+                        'peak_memory_mb', 'peak_memory_jump_mb',
+                        'bg_launch', 'fg_delay_ms', 'already_visible', 'mode', 'not_modified'})
 _SPAN_BOOL_VALUES = frozenset({'true', 'false'})
 SPAN_ATTR_VALUES = {
     'tail': frozenset({'memory', 'disk', 'none'}),
@@ -99,9 +104,17 @@ SPAN_ATTR_VALUES = {
     'newest_visible': _SPAN_BOOL_VALUES,
     'net': NET_TYPES,
     'upload_busy': _SPAN_BOOL_VALUES,
-    'reason': PREWARM_SKIP_REASONS,
+    'reason': PREWARM_SKIP_REASONS | LAUNCH_ABANDON_REASONS,
+    'bg_launch': _SPAN_BOOL_VALUES,
+    'already_visible': _SPAN_BOOL_VALUES,
+    'not_modified': _SPAN_BOOL_VALUES,
+    'mode': RECORDER_MODES,
 }
-_SPAN_UINT32_ATTRS = frozenset({'away_s', 'rows_before', 'rows_after', 'new_rows'})
+_SPAN_UINT32_ATTRS = frozenset({
+    'away_s', 'rows_before', 'rows_after', 'new_rows',
+    'frames', 'hitches', 'hitch_ms', 'longest_gap_ms',
+    'peak_memory_mb', 'peak_memory_jump_mb', 'fg_delay_ms',
+})
 _SPAN_ROW_ID_ATTRS = frozenset({'tip_before', 'tip_after', 'tip_server'})
 BG_TRIGGERS = frozenset({'scheduled', 'silent_push'})
 BG_OUTCOMES = frozenset({'new_data', 'no_data', 'failed', 'expired'})
@@ -235,6 +248,10 @@ def _span_attrs(value):
 
 _ms = lambda v: _num(v, 0, 3_600_000)
 _int_ms = lambda v: _int(v, 0, 3_600_000)
+_uint32 = lambda v: _int(v, 0, 2**31 - 1)
+_memory_mb = lambda v: _int(v, 0, 65_536)
+_pages = lambda v: _int(v, 0, 10_000)
+_session_duration_s = lambda v: _int(v, 0, 31_536_000)
 _bytes = lambda v: _int(v, 0, 2**31)
 _row_id = lambda v: _int(v, 1, 2**63 - 1)
 _earliest_s = lambda v: _int(v, 0, 31_536_000)
@@ -242,13 +259,49 @@ _code = lambda v: _int(v, -2**31, 2**31)
 _token = lambda v: _match(_TOKEN, v)
 _session = lambda v: _match(_SESSION, v)
 
+_MAX_SUMMARY_BUCKETS = 64
+
+
+def _summary_bucket_map(value, key_check, field_checks):
+    """Validate bounded content-free summary histograms (route/method/span -> numeric stats)."""
+    if not isinstance(value, dict) or len(value) > _MAX_SUMMARY_BUCKETS:
+        _fail('invalid summary map')
+    cleaned = {}
+    for raw_key, bucket in value.items():
+        key = key_check(raw_key)
+        if not isinstance(bucket, dict) or 'count' not in bucket:
+            _fail('invalid summary bucket')
+        if set(bucket) - set(field_checks):
+            _fail('unknown summary bucket key')
+        cleaned[key] = {field: field_checks[field](val) for field, val in bucket.items() if val is not None}
+    return cleaned
+
+
+_HTTP_SUMMARY_FIELDS = {
+    'count': _uint32, 'errors': _uint32, 'not_modified': _uint32, 'bytes': _bytes,
+    'p50_ms': _int_ms, 'p95_ms': _int_ms, 'max_ms': _int_ms,
+}
+_RPC_SUMMARY_FIELDS = {
+    'count': _uint32, 'errors': _uint32, 'bytes': _bytes,
+    'p50_ms': _int_ms, 'p95_ms': _int_ms, 'max_ms': _int_ms,
+}
+_SPAN_SUMMARY_FIELDS = {
+    'count': _uint32, 'ok': _uint32, 'abandoned': _uint32,
+    'p50_ms': _int_ms, 'p95_ms': _int_ms, 'max_ms': _int_ms,
+}
+_summary_http_routes = lambda v: _summary_bucket_map(v, lambda k: _match(_ROUTE, k), _HTTP_SUMMARY_FIELDS)
+_summary_rpc_methods = lambda v: _summary_bucket_map(v, lambda k: _match(_METHOD, k), _RPC_SUMMARY_FIELDS)
+_summary_spans = lambda v: _summary_bucket_map(v, _one_of(SPAN_NAMES), _SPAN_SUMMARY_FIELDS)
+
 # kind -> (required keys, optional keys); every value has a validator.
 # Mirror of HermesMobile/Diagnostics/FlightRecorderEvent.swift. Adding a key on
 # one side without the other must fail closed (unknown keys are rejected).
 KINDS = {
     'lifecycle': ({'state': _one_of(LIFECYCLE)},
-                  {'screen': _one_of(SCREENS), 'session_id': _session}),
-    'screen': ({'screen': _one_of(SCREENS)}, {'session_id': _session}),
+                  {'screen': _one_of(SCREENS), 'session_id': _session,
+                   'peak_memory_mb': _memory_mb, 'peak_memory_jump_mb': _memory_mb}),
+    'screen': ({'screen': _one_of(SCREENS)},
+               {'session_id': _session, 'peak_memory_mb': _memory_mb, 'peak_memory_jump_mb': _memory_mb}),
     'tap': ({'control': _token, 'screen': _one_of(SCREENS)}, {'session_id': _session}),
     'rpc': ({'method': lambda v: _match(_METHOD, v), 'outcome': _one_of(OUTCOMES), 'ms': _ms},
             {'bytes': _bytes, 'code': _code, 'session_id': _session,
@@ -267,7 +320,8 @@ KINDS = {
     'metrickit': ({'payload_type': _one_of(METRICKIT_TYPES), 'payload': _metrickit_payload}, {}),
     # R53: lane A and E lifecycle events, so they can be verified on the phone.
     'bg_refresh': ({'trigger': _one_of(BG_TRIGGERS), 'outcome': _one_of(BG_OUTCOMES), 'ms': _ms},
-                   {'reason': _one_of(BG_FAIL_REASONS)}),
+                   {'reason': _one_of(BG_FAIL_REASONS), 'auth_ms': _int_ms, 'widget_fetch_ms': _int_ms,
+                    'prewarm_ms': _int_ms, 'save_ms': _int_ms, 'pages': _pages, 'not_modified': _bool}),
     'bg_schedule': ({'outcome': _one_of(BG_SCHEDULE_OUTCOMES)},
                     {'earliest_s': _earliest_s}),
     'network': ({'status': _one_of(NETWORK_STATUS), 'expensive': _bool, 'constrained': _bool},
@@ -279,6 +333,15 @@ KINDS = {
     'live_activity': ({'action': _one_of(LIVE_ACTIONS), 'origin': _one_of(LIVE_ORIGINS)},
                       {'end_state': _one_of(LIVE_END_STATES), 'session_id': _session,
                        'act': lambda v: _match(_ACT, v)}),
+    # Ava 3.31.3 (flight_recorder_extensions v2): peak memory jump + lightweight beacon summary.
+    'memory_jump': ({'peak_memory_jump_mb': _memory_mb, 'screen': _one_of(SCREENS)},
+                    {'peak_memory_mb': _memory_mb, 'from_screen': _one_of(SCREENS), 'session_id': _session}),
+    'session_summary': ({'mode': _one_of(RECORDER_MODES), 'duration_s': _session_duration_s},
+                        {'screen': _one_of(SCREENS), 'hitches': _uint32, 'hitch_ms': _int_ms,
+                         'longest_hitch_ms': _int_ms, 'peak_memory_mb': _memory_mb,
+                         'peak_memory_jump_mb': _memory_mb, 'peak_memory_screen': _one_of(SCREENS),
+                         'anomaly_count': _uint32, 'http_routes': _summary_http_routes,
+                         'rpc_methods': _summary_rpc_methods, 'spans': _summary_spans}),
 }
 
 

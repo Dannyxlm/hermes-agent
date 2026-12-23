@@ -119,6 +119,10 @@ class SQLiteSessionBindingRepository:
         with refused():
             return SessionId(_local.lineage_owner(self._store.holder(), session_id))
 
+    def cold_inbox_auth_batch(self, session_ids: Sequence[str]) -> dict[str, dict]:
+        with refused():
+            return _local.cold_inbox_auth_batch(self._store.holder(), session_ids)
+
     def conversation_ids(self, session_id: SessionId) -> list[SessionId]:
         with refused():
             return [SessionId(sid) for sid in _local.conversation_ids(self._store.holder(), session_id)]

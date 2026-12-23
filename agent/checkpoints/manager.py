@@ -48,6 +48,8 @@ reclaim object storage.  A size-cap pass drops the oldest checkpoints per
 project until total store size is under ``max_total_size_mb``.
 """
 
+from collections import OrderedDict
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
@@ -69,6 +71,7 @@ from agent.checkpoints.pruning import (
     clear_seed_marker,
     configured_int,
     count_dir_files,
+    count_dir_files_with_witnesses,
     dir_size_bytes as _dir_size_bytes,
     format_checkpoint_list,
     hash_file as _hash_file,
@@ -825,9 +828,104 @@ def _list_projects(store: Path) -> list[dict]:
     return out
 
 
+_MAX_FILES_SKIP_TTL_SECONDS = 600.0
+_MAX_FILES_SKIP_PARTIAL_TTL_SECONDS = 60.0
+_MAX_FILES_SKIP_MAX_ENTRIES = 128
+_MAX_FILES_SKIP_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class _MaxFilesSkipEntry:
+    max_files: int
+    expires_at: float
+    witness_sigs: tuple[tuple[str, tuple[int, int, int, int] | None], ...]
+
+
+_MAX_FILES_SKIP_CACHE: OrderedDict[str, _MaxFilesSkipEntry] = OrderedDict()
+
+
+def clear_max_files_skip_cache() -> None:
+    """Clear the process-local negative cache for ``skipped_max_files`` directories."""
+    with _MAX_FILES_SKIP_LOCK:
+        _MAX_FILES_SKIP_CACHE.clear()
+
+
+def _stat_dir_sig(path: str) -> tuple[int, int, int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _cached_max_files_exceeded(path: str) -> bool:
+    """True when ``path`` recently exceeded ``_MAX_FILES`` and every witness dir stat still matches."""
+    if _dir_file_count is not _DEFAULT_DIR_FILE_COUNT:
+        return False
+    key = str(_normalize_path(path))
+    with _MAX_FILES_SKIP_LOCK:
+        entry = _MAX_FILES_SKIP_CACHE.get(key)
+    if entry is None:
+        return False
+    if entry.max_files != _MAX_FILES or time.monotonic() >= entry.expires_at:
+        with _MAX_FILES_SKIP_LOCK:
+            if _MAX_FILES_SKIP_CACHE.get(key) is entry:
+                _MAX_FILES_SKIP_CACHE.pop(key, None)
+        return False
+    # Stat every witness directory outside the lock so nested deletions invalidate even
+    # when the root directory's own mtime did not change.
+    for witness_path, expected_sig in entry.witness_sigs:
+        if _stat_dir_sig(witness_path) != expected_sig:
+            with _MAX_FILES_SKIP_LOCK:
+                if _MAX_FILES_SKIP_CACHE.get(key) is entry:
+                    _MAX_FILES_SKIP_CACHE.pop(key, None)
+            return False
+    with _MAX_FILES_SKIP_LOCK:
+        if _MAX_FILES_SKIP_CACHE.get(key) is entry:
+            _MAX_FILES_SKIP_CACHE.move_to_end(key)
+    return True
+
+
+def _check_exceeds_max_files(path: str) -> bool:
+    """Return True if ``path`` exceeds ``_MAX_FILES``, using and populating the negative cache."""
+    if _dir_file_count is not _DEFAULT_DIR_FILE_COUNT:
+        return _dir_file_count(path) > _MAX_FILES
+    if _cached_max_files_exceeded(path):
+        return True
+    key = str(_normalize_path(path))
+    root_before = _stat_dir_sig(key)
+    count, witnesses, complete = count_dir_files_with_witnesses(key, DEFAULT_EXCLUDES, _MAX_FILES)
+    if count <= _MAX_FILES:
+        with _MAX_FILES_SKIP_LOCK:
+            _MAX_FILES_SKIP_CACHE.pop(key, None)
+        return False
+    witness_sigs = tuple((wpath, _stat_dir_sig(wpath)) for wpath in witnesses)
+    if (
+        root_before is not None
+        and witness_sigs
+        and _stat_dir_sig(key) == root_before
+        and all(sig is not None for _wp, sig in witness_sigs)
+    ):
+        ttl = _MAX_FILES_SKIP_TTL_SECONDS if complete else _MAX_FILES_SKIP_PARTIAL_TTL_SECONDS
+        entry = _MaxFilesSkipEntry(
+            max_files=_MAX_FILES,
+            expires_at=time.monotonic() + ttl,
+            witness_sigs=witness_sigs,
+        )
+        with _MAX_FILES_SKIP_LOCK:
+            _MAX_FILES_SKIP_CACHE[key] = entry
+            _MAX_FILES_SKIP_CACHE.move_to_end(key)
+            while len(_MAX_FILES_SKIP_CACHE) > _MAX_FILES_SKIP_MAX_ENTRIES:
+                _MAX_FILES_SKIP_CACHE.popitem(last=False)
+    return True
+
+
 def _dir_file_count(path: str) -> int:
     """Count checkpoint candidates, pruning the default excludes."""
     return count_dir_files(path, DEFAULT_EXCLUDES, _MAX_FILES)
+
+
+_DEFAULT_DIR_FILE_COUNT = _dir_file_count
 
 
 def _too_broad(abs_dir: str) -> bool:
@@ -1086,6 +1184,11 @@ class CheckpointManager:
         self._checkpointed_dirs.add(abs_dir)
 
         try:
+            if _cached_max_files_exceeded(abs_dir):
+                msg = f"Checkpoint skipped: >{_MAX_FILES} files in {abs_dir}"
+                logger.debug("%s (cached)", msg)
+                self._record_status(abs_dir, "skipped_max_files", skipped=True, reason="max_files", message=msg)
+                return False
             if self._should_seed_off_turn(abs_dir):
                 return self._maybe_start_off_turn_seed(abs_dir, reason)
             with store_lock(_resolve_checkpoint_base()):
@@ -1588,7 +1691,7 @@ class CheckpointManager:
     def _maybe_start_off_turn_seed(self, abs_dir: str, reason: str) -> bool:
         store = _store_path()
         dir_hash = _project_hash(abs_dir)
-        if _dir_file_count(abs_dir) > _MAX_FILES:
+        if _check_exceeds_max_files(abs_dir):
             msg = f"Checkpoint skipped: >{_MAX_FILES} files in {abs_dir}"
             logger.warning(msg)
             self._record_status(abs_dir, "skipped_max_files", skipped=True, reason="max_files", message=msg)
@@ -1719,7 +1822,7 @@ class CheckpointManager:
             return False
 
         _touch_project(store, working_dir)
-        if _dir_file_count(working_dir) > _MAX_FILES:
+        if _check_exceeds_max_files(working_dir):
             msg = f"Checkpoint skipped: >{_MAX_FILES} files in {working_dir}"
             logger.warning(msg)
             self._record_status(working_dir, "skipped_max_files", skipped=True, reason="max_files", message=msg)

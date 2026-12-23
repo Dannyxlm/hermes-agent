@@ -401,6 +401,77 @@ def _picker_config_revision(path: Path, parse_version: tuple) -> tuple:
     return revision
 
 
+_AUTH_VOLATILE_KEYS = frozenset({
+    "access_token", "refresh_token", "id_token", "token", "oauth_token",
+    "expires_at", "expires_in", "expiry", "token_expiry",
+    "updated_at", "last_used", "last_used_at", "last_refresh", "last_refreshed_at",
+    "request_count", "token_count", "usage", "tokens",
+    "rate_limited_until", "cooldown_until", "retry_after", "last_error", "last_error_at",
+})
+
+
+def _auth_inventory_projection(obj):
+    """Strip volatile OAuth token/counter/timestamp churn from ``auth.json`` while keeping
+    every provider/account/pool structural field that affects ``model.options`` inventory."""
+    if isinstance(obj, dict):
+        out = {}
+        for key, value in sorted(obj.items()):
+            if key in _AUTH_VOLATILE_KEYS:
+                # Preserve presence/non-emptiness (e.g. token cleared -> disconnect) without value churn.
+                if key in {"access_token", "refresh_token", "token", "oauth_token"}:
+                    out[f"__has_{key}"] = bool(value)
+                continue
+            out[key] = _auth_inventory_projection(value)
+        return out
+    if isinstance(obj, list):
+        return [_auth_inventory_projection(item) for item in obj]
+    return obj
+
+
+def _auth_inventory_stamp(path: Path):
+    """Revision stamp for ``auth.json`` that ignores OAuth token refresh & counter churn while
+    immediately invalidating on provider connect/disconnect, pool changes, or malformed edits."""
+    from hashlib import sha256
+    from stat import S_ISREG
+    from utils import file_signature, mtime_is_racy
+
+    cache_key = ("auth_inventory", path)
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        signature = digest = None
+    else:
+        if not S_ISREG(st.st_mode):
+            raise OSError("Not a regular credential file")
+        signature = file_signature(st)
+        previous = _MODEL_OPTIONS_FILE_REVISIONS.get(cache_key)
+        racy = mtime_is_racy(max(st.st_mtime_ns, st.st_ctime_ns))
+        if previous and previous[0] == signature and not racy:
+            return previous[2]
+        raw = path.read_bytes()
+        if file_signature(path.stat()) != signature:
+            raise OSError("Credential file unavailable or changed during read")
+        try:
+            parsed = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict):
+            projected = json.dumps(_auth_inventory_projection(parsed), sort_keys=True, separators=(",", ":"))
+            digest = sha256(b"json:" + projected.encode("utf-8")).digest()
+        else:
+            digest = sha256(b"raw:" + raw).digest()
+        if racy:
+            signature = None
+
+    with _MODEL_OPTIONS_LOCKS_GUARD:
+        previous = _MODEL_OPTIONS_FILE_REVISIONS.get(cache_key)
+        revision = previous[2] if previous and previous[1] == digest else object()
+        _MODEL_OPTIONS_FILE_REVISIONS[cache_key] = (signature, digest, revision)
+        if len(_MODEL_OPTIONS_FILE_REVISIONS) > 4 * _MODEL_OPTIONS_MAX_ENTRIES + 1:
+            _MODEL_OPTIONS_FILE_REVISIONS.pop(next(iter(_MODEL_OPTIONS_FILE_REVISIONS)))
+        return revision
+
+
 def _model_options_key(home, ctx, params: dict) -> tuple | None:
     from hermes_cli.config_backend import ConfigBackendUnavailable, config_cache_version
     from hermes_constants import get_default_hermes_root
@@ -416,8 +487,10 @@ def _model_options_key(home, ctx, params: dict) -> tuple | None:
         else:
             config_stamp = _picker_config_revision(config, parse_version)
         # read_credential_pool also consults the root store for missing providers.
-        stamps = (_credential_stamp(path / ".env"), _credential_stamp(path / "auth.json"),
-                  _credential_stamp(root / "auth.json") if root != path else None)
+        # Use structural inventory projection for auth.json so OAuth token refreshes and
+        # request_count/updated_at churn do not bust the 5-min TTL / 30-min SWR cache.
+        stamps = (_credential_stamp(path / ".env"), _auth_inventory_stamp(path / "auth.json"),
+                  _auth_inventory_stamp(root / "auth.json") if root != path else None)
     except (OSError, ConfigBackendUnavailable):
         return None
     # ConfigContext carries ordered provider maps and live overrides, but no session ID.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 import difflib
 import hashlib
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import uuid
 
 from hermes_constants import get_hermes_home
@@ -172,18 +174,47 @@ def _can_undo(entry, journal):
         return False
 
 
+_DIFF_CACHE_LOCK = threading.Lock()
+
+
+def _diff_cache_store():
+    return _DIFF_CACHE_LOCK
+
+
+_DIFF_CACHE: dict[tuple, str | None] = {}
+_DIFF_CACHE_MAX = 256
+
+
 def _diff(entry):
     try:
         before, after = _safe_manifest(entry)
+    except (LiveConflict, OSError, UnicodeError):
+        return None
+    cache_key = (
+        str(get_hermes_home()),
+        entry.get("id"),
+        tuple(sorted((str(p), sha) for p, sha in before.items())),
+        tuple(sorted((str(p), sha) for p, sha in after.items())),
+    )
+    lock = _diff_cache_store()
+    with lock:
+        if cache_key in _DIFF_CACHE:
+            return _DIFF_CACHE[cache_key]
+    try:
         diffs = []
         for path in sorted(before.keys() | after.keys()):
             left = _blob(before[path]).decode("utf-8").splitlines() if path in before else []
             right = _blob(after[path]).decode("utf-8").splitlines() if path in after else []
             relative = path.relative_to(get_hermes_home() / "skills").as_posix()
             diffs.extend(difflib.unified_diff(left, right, fromfile=relative, tofile=relative, lineterm=""))
-        return "\n".join(diffs)
+        rendered = "\n".join(diffs)
     except (LiveConflict, OSError, UnicodeError):
         return None
+    with lock:
+        if len(_DIFF_CACHE) >= _DIFF_CACHE_MAX:
+            _DIFF_CACHE.pop(next(iter(_DIFF_CACHE)))
+        _DIFF_CACHE[cache_key] = rendered
+    return rendered
 
 
 def _item(entry, journal):
@@ -204,7 +235,7 @@ def list_changes(db, params, principal):
     chain = owned_lineage(db, params["session_id"], params["profile"])
     with _review_lock():
         journal = _journal()
-        entries = [e for e in skill_ledger.list_entries()
+        entries = [copy.deepcopy(e) for e in skill_ledger.iter_entries_readonly()
                    if (e.get("before") or e.get("after"))
                    and e.get("evidence", {}).get("review_committed") is True
                    and e.get("evidence", {}).get("session_id") in chain]
@@ -257,7 +288,7 @@ def _apply_undo(entry, recovering, action):
     from agent.prompt_builder import clear_skills_system_prompt_cache
     clear_skills_system_prompt_cache(clear_snapshot=True)
     receipt = action["receipt"]["receipt_id"]
-    if any(e.get("evidence", {}).get("undo_receipt") == receipt for e in skill_ledger.list_entries()):
+    if any(e.get("evidence", {}).get("undo_receipt") == receipt for e in skill_ledger.iter_entries_readonly()):
         return
     audit_id = skill_ledger.record_mutation(
         "undo", entry["skill"], before=action["undo_before"], after_root=root if root.exists() else None,

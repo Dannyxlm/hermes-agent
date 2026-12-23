@@ -38,6 +38,10 @@ _MAX_CUTS_PER_HOME = 4
 _MAX_CUTS_TOTAL = 32
 _MAX_EXPIRED_CUTS = 64
 _CUT_TTL_SECONDS = 60
+# Keep the default page size at 100 for shipped Ava 3.31.2 clients; newer clients
+# opt into negotiated page_size up to MAX_PAGE_SIZE via query parameter.
+DEFAULT_PAGE_SIZE = 100
+MAX_PAGE_SIZE = 500
 
 # Process-local, bounded by served stores; never retains a connection or grant.
 _PROJECTIONS = OrderedDict()
@@ -83,14 +87,28 @@ def _revision(items):
     return hashlib.sha256(json.dumps(items, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _validated_page_size(page_size) -> int:
+    if page_size is None:
+        return DEFAULT_PAGE_SIZE
+    if isinstance(page_size, bool) or type(page_size) is not int or not (1 <= page_size <= MAX_PAGE_SIZE):
+        raise ValueError("invalid page_size")
+    return page_size
+
+
 def _cursor_value(cursor):
     try:
         if len(cursor) > 1024:
             raise ValueError("invalid cursor")
         value = json.loads(base64.urlsafe_b64decode(cursor.encode()))
         offset = value["offset"]
-        if type(offset) is not int or offset < 0 or set(value) != {"offset", "grant", "revision", "epoch"}:
+        keys = set(value)
+        if type(offset) is not int or offset < 0 or keys not in (
+            {"offset", "grant", "revision", "epoch"},
+            {"offset", "grant", "revision", "epoch", "page_size"},
+        ):
             raise ValueError("invalid cursor")
+        if "page_size" in value:
+            _validated_page_size(value["page_size"])
     except (ValueError, KeyError, TypeError, UnicodeError) as error:
         raise ValueError("invalid cursor") from error
     if not isinstance(value['revision'], str):
@@ -98,13 +116,17 @@ def _cursor_value(cursor):
     return value
 
 
-def _cursor_offset(cursor, grant, revision, epoch):
+def _cursor_offset(cursor, grant, revision, epoch, *, page_size=None):
+    explicit_page_size = _validated_page_size(page_size) if page_size is not None else None
     if cursor is None:
-        return 0
+        return 0, explicit_page_size if explicit_page_size is not None else DEFAULT_PAGE_SIZE
     value = _cursor_value(cursor)
     if (value["grant"], value["revision"], value["epoch"]) != (grant, revision, epoch):
         raise WidgetInboxChanged("Inbox changed between pages")
-    return value["offset"]
+    cursor_page_size = value.get("page_size", DEFAULT_PAGE_SIZE)
+    if explicit_page_size is not None and explicit_page_size != cursor_page_size:
+        raise ValueError("invalid cursor")
+    return value["offset"], cursor_page_size
 
 
 def _replies(rows, signature):
@@ -220,7 +242,8 @@ def _items(rows, replies, attention):
     return items
 
 
-def inbox_snapshot(store, token, cursor=None, *, read_plane=False, hermes_home=None):
+def inbox_snapshot(store, token, cursor=None, *, page_size=None, read_plane=False, hermes_home=None):
+    explicit_page_size = _validated_page_size(page_size) if page_size is not None else None
     grant = store.widget_inbox_grant(token)
     home = profile_home(grant['profile'], hermes_home=hermes_home)
     if str(home) != grant['home']:
@@ -252,7 +275,7 @@ def inbox_snapshot(store, token, cursor=None, *, read_plane=False, hermes_home=N
 
     if cursor is not None:
         value = _cursor_value(cursor)
-        _cursor_offset(cursor, grant['grant_id'], value['revision'], epoch)
+        _cursor_offset(cursor, grant['grant_id'], value['revision'], epoch, page_size=explicit_page_size)
         retained = _retained(home, value['revision'])
         if retained is not None:
             items, revision = retained
@@ -274,11 +297,23 @@ def inbox_snapshot(store, token, cursor=None, *, read_plane=False, hermes_home=N
     # Revocation/profile switches during projection assembly must win.
     if store.widget_inbox_grant(token) != grant:
         raise WidgetInboxChanged("widget grant changed")
-    offset = _cursor_offset(cursor, grant['grant_id'], revision, epoch)
-    more = len(items) > offset + 100
-    items = items[offset:offset + 100]
-    next_cursor = base64.urlsafe_b64encode(json.dumps({"offset": offset + len(items),
-        "grant": grant['grant_id'], "revision": revision, "epoch": epoch}).encode()).decode() if more else None
+    offset, effective_page_size = _cursor_offset(
+        cursor, grant['grant_id'], revision, epoch, page_size=explicit_page_size,
+    )
+    more = len(items) > offset + effective_page_size
+    items = items[offset:offset + effective_page_size]
+    if more:
+        cursor_payload = {
+            "offset": offset + len(items),
+            "grant": grant['grant_id'],
+            "revision": revision,
+            "epoch": epoch,
+        }
+        if effective_page_size != DEFAULT_PAGE_SIZE:
+            cursor_payload["page_size"] = effective_page_size
+        next_cursor = base64.urlsafe_b64encode(json.dumps(cursor_payload).encode()).decode()
+    else:
+        next_cursor = None
     return {"protocol_version": 2, "installation_id": grant['installation_id'],
             "connection_id": grant['connection_id'], "profile": grant['profile'],
             "grant_id": grant['grant_id'], "revision": revision,

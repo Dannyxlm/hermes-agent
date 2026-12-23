@@ -95,6 +95,61 @@ def selection(name, columns, has_launches, seeds, since, walk):
     return sql + ") ", params, "id IN (SELECT sid FROM reached WHERE profile=?)"
 
 
+_REPORT_HINT_SURVIVING_CAP = 200
+
+
+def _report_hint_eligible(row: dict, cutoff: float) -> bool:
+    """True when *row* qualifies for a last-assistant-reply report_hint lookup."""
+    if not row.get("child_session_id"):
+        return False
+    cause = row.get("terminal_cause")
+    finished = row.get("finished_at")
+    if (
+        row.get("kind") == "lane"
+        and cause in ("success", "error", "user_stop", "parent_stop")
+        and isinstance(finished, (int, float))
+        and finished >= cutoff
+    ):
+        return True
+    return (
+        (cause is None or cause in ("unknown", "owner_restart"))
+        and str(row.get("launch_id") or "").startswith("thread:")
+    )
+
+
+def _populate_report_hints(conn, launches: list[dict], *, since: float | None) -> None:
+    """Defer ``report_hint`` lookups to only bounded surviving eligible launches (<=200)."""
+    cutoff = -1e300 if since is None else since
+    eligible = [row for row in launches if _report_hint_eligible(row, cutoff)]
+    if not eligible:
+        return
+    # Preserve newest surviving launches up to the 200-node bound (never scan dead history).
+    if len(eligible) > _REPORT_HINT_SURVIVING_CAP:
+        eligible.sort(
+            key=lambda r: (
+                r.get("finished_at") is None,
+                float(r.get("finished_at") or r.get("created_at") or 0.0),
+                str(r.get("launch_id") or ""),
+            ),
+            reverse=True,
+        )
+        eligible = eligible[:_REPORT_HINT_SURVIVING_CAP]
+    unique_cids = list(dict.fromkeys(str(r["child_session_id"]) for r in eligible))
+    hints_by_cid: dict[str, str | None] = {}
+    for cid in unique_cids:
+        found = conn.execute(
+            "SELECT m.content FROM messages m WHERE m.session_id=? "
+            "AND m.role='assistant' AND m.content IS NOT NULL AND m.content<>'' "
+            "AND (m.tool_calls IS NULL OR m.tool_calls='[]') "
+            "ORDER BY m.id DESC LIMIT 1",
+            (cid,),
+        ).fetchone()
+        text = found[0] if found is not None else None
+        hints_by_cid[cid] = text.splitlines()[0] if isinstance(text, str) and text else None
+    for row in eligible:
+        row["report_hint"] = hints_by_cid.get(str(row["child_session_id"]))
+
+
 def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None, walk="descendants",
                   admission_columns=frozenset()):
     has_launches = "work_launches" in tables and walk != "lineage"
@@ -102,20 +157,12 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
     cte, params, where = selection(name, columns, has_launches, seeds, since, walk)
     launch_where = "launch_id IN (SELECT lid FROM reached WHERE profile=?)" if cte else "1"
     selected_params = (*params, name) if cte else ()
-    hints = (",(SELECT m.content FROM messages m WHERE m.session_id=w.child_session_id "
-             "AND m.role='assistant' AND m.content IS NOT NULL AND m.content<>'' "
-             "AND (m.tool_calls IS NULL OR m.tool_calls='[]') "
-             "AND (w.kind='lane' AND w.terminal_cause IN ('success','error','user_stop','parent_stop') AND w.finished_at>=? "
-             # A thread (a chat the thread tool opened) has no process to finish; its last reply is its report.
-             "OR (w.terminal_cause IS NULL OR w.terminal_cause IN ('unknown','owner_restart')) "
-             "AND substr(w.launch_id,1,7)='thread:') ORDER BY m.id DESC LIMIT 1) AS report_hint"
-             if "messages" in tables and has_launches else "")
-    launch_params = ((-1e300 if since is None else since,) if hints else ())
-    launches = [dict(r) for r in conn.execute(cte + "SELECT w.*" + hints + " FROM work_launches w WHERE " + launch_where,
-                                             (*params, *launch_params, name) if cte else launch_params)] if has_launches else []
-    for row in launches:
-        text = row.get("report_hint")
-        row["report_hint"] = text.splitlines()[0] if isinstance(text, str) and text else None
+    launches = [
+        {**dict(r), "report_hint": None}
+        for r in conn.execute(cte + "SELECT w.* FROM work_launches w WHERE " + launch_where, selected_params)
+    ] if has_launches else []
+    if has_launches and "messages" in tables and launches:
+        _populate_report_hints(conn, launches, since=since)
     session_where, session_params = ("s." + where, selected_params) if cte else ("1", ())
     # A thread is owner-hosted and never exits: its newest admission says what it is doing or last did.
     last = (",(SELECT CASE WHEN status='terminal' THEN outcome ELSE status END FROM session_admissions "

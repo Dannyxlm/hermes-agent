@@ -15,6 +15,8 @@ _registry = HandlerRegistry()
 
 _compute_host_supervisor = None
 _compute_host_supervisor_lock = threading.Lock()
+_compute_host_prewarm_lock = threading.Lock()
+_compute_host_prewarm_inflight = False
 # Cap on how long session.compress blocks its RPC on the compute host. Must stay
 # below the desktop's SESSION_COMPRESS_TIMEOUT_MS (660s) so the client gets the
 # `pending` answer, not its own timeout; the late-ack path covers anything slower.
@@ -50,6 +52,73 @@ def _get_compute_host_supervisor(cfg: dict | None = None):
                 heartbeat_secs=int(isolation_cfg.get("compute_host_heartbeat_secs") or 15),
                 respawn_max=int(isolation_cfg.get("compute_host_respawn_max") or 3))
         return _compute_host_supervisor
+
+
+def _supervisor_should_skip_prewarm(supervisor) -> bool:
+    """True when an existing supervisor is already running, closing, halted, or respawning."""
+    if supervisor is None:
+        return False
+    if supervisor.is_running():
+        return True
+    return bool(
+        getattr(supervisor, "closing", False)
+        or getattr(supervisor, "stopped_respawning", False)
+        or getattr(supervisor, "respawn_pending", False)
+    )
+
+
+def prewarm_compute_host(cfg: dict | None = None) -> bool:
+    """Eagerly warm the server-bound ``HostSupervisor`` when ``dashboard.turn_isolation`` is enabled.
+
+    Respects shutdown, crash-loop halt, and in-flight async crash respawn so prewarming never
+    fights the supervisor's own recovery loop. Returns True when the child is running.
+    """
+    isolation_cfg = cfg or _load_dashboard_process_isolation_config()
+    if not _turn_isolation_enabled(isolation_cfg):
+        return False
+    existing = _compute_host_supervisor
+    if existing is not None:
+        if existing.is_running():
+            return True
+        if _supervisor_should_skip_prewarm(existing):
+            return False
+    try:
+        supervisor = _get_compute_host_supervisor(isolation_cfg)
+        if supervisor.is_running():
+            return True
+        if _supervisor_should_skip_prewarm(supervisor):
+            return False
+        supervisor.start()
+        return bool(supervisor.is_running())
+    except Exception:  # health: allow BLE001 -- prewarm is best-effort; prompt.submit still handles startup errors
+        logger.warning("compute host prewarm failed", exc_info=True)
+        return False
+
+
+def prewarm_compute_host_async(cfg: dict | None = None) -> threading.Thread | None:
+    """Kick off off-loop prewarm of the server-bound ``HostSupervisor`` without blocking startup."""
+    global _compute_host_prewarm_inflight
+    isolation_cfg = cfg or _load_dashboard_process_isolation_config()
+    if not _turn_isolation_enabled(isolation_cfg):
+        return None
+    if _supervisor_should_skip_prewarm(_compute_host_supervisor):
+        return None
+    with _compute_host_prewarm_lock:
+        if _compute_host_prewarm_inflight or _supervisor_should_skip_prewarm(_compute_host_supervisor):
+            return None
+        _compute_host_prewarm_inflight = True
+
+    def _run() -> None:
+        global _compute_host_prewarm_inflight
+        try:
+            prewarm_compute_host(isolation_cfg)
+        finally:
+            with _compute_host_prewarm_lock:
+                _compute_host_prewarm_inflight = False
+
+    thread = threading.Thread(target=_run, name="compute-host-prewarm", daemon=True)
+    thread.start()
+    return thread
 
 
 def _compute_host_turn_frame(
@@ -243,6 +312,7 @@ def _relay_compute_host_rpc(message: dict) -> bool:
                     **({"params": dict(params)} if replayable else {"replayable": False})}
                 session.setdefault("_compute_host_open_requests", {})[message["id"]] = mirrored
                 session["_compute_host_open_request"] = mirrored
+            server_requests.bump_attention_generation()
     elif isinstance(params, dict) and params.get("type") == "request.cancel":
         session = _sessions.get(str(params.get("session_id") or ""))
         payload = params.get("payload")
@@ -260,11 +330,15 @@ def _history_lock(session: dict):
 
 def _forget_compute_request(session: dict, request_id) -> None:
     mirrors = session.get("_compute_host_open_requests", {})
-    mirrors.pop(request_id, None)
+    removed = mirrors.pop(request_id, None) is not None
     if (session.get("_compute_host_open_request") or {}).get("id") == request_id:
         session.pop("_compute_host_open_request", None)
+        removed = True
         if mirrors:
             session["_compute_host_open_request"] = next(iter(mirrors.values()))
+    if removed:
+        from tui_gateway import server_requests
+        server_requests.bump_attention_generation()
 
 
 def _open_request_matches(session: dict, request_id) -> bool:
@@ -423,10 +497,13 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict, *
         session["running"] = False
         session["last_active"] = time.time()
         _clear_inflight_turn(session)
-        session.pop("_compute_host_open_request", None)
-        session.pop("_compute_host_open_requests", None)
+        had_open_request = session.pop("_compute_host_open_request", None)
+        had_open_requests = session.pop("_compute_host_open_requests", None)
         if frame.get("type") != "turn.error":
             session.pop("pending_model_switch", None)
+    if had_open_request or had_open_requests:
+        from tui_gateway import server_requests
+        server_requests.bump_attention_generation()
     if frame.get("type") == "turn.error":
         message = str(frame.get("message") or "compute host turn failed")
         _emit("message.complete", sid, {"text": f"Error: {message}", "status": "error"})
