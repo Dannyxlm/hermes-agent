@@ -69,7 +69,7 @@ def _closed_wal_copy(path: Path) -> bytes | None:
     enough that a second write in the same clock tick could not hide behind it.
     """
     with offline_file_access(path, what="copy"), open(path, "rb") as handle:
-        before = path.stat()
+        before = os.fstat(handle.fileno())
         header = handle.read(100)
         if len(header) < 100 or not header.startswith(b"SQLite format 3\0"):
             raise ExecutionLedgerUnavailable("not a complete SQLite file")

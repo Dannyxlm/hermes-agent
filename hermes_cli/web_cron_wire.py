@@ -12,7 +12,6 @@ from dataclasses import dataclass
 import hashlib
 import json
 import logging
-from pathlib import Path
 from threading import Lock
 from typing import Any, Optional
 

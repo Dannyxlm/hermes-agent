@@ -187,7 +187,7 @@ def _approval_text(params, value, limit):
 
 def _is_private_approval(params):
     """Flagged sensitive, or worded like a credential prompt: only the generic copy may leave."""
-    if params.get("sensitive") is True or params.get("risk") == "sensitive":
+    if bool(params.get("sensitive")) or params.get("risk") == "sensitive":
         return True
     description = params.get("description")
     # The command scanner's own fixed copy ("copy/move file into sensitive credential/... path") names a
@@ -265,7 +265,7 @@ def ask_detail_for_target(session, sid, target):
         return None
     path, risk = params.get("path"), params.get("risk")
     where = params.get("mcp_server") or (PurePath(path).name if isinstance(path, str) else None)
-    why = params.get("reason") or (None if risk in _RISK_CLASSES else risk)  # a sandbox card's one risk line
+    why = params.get("reason") or (None if (not isinstance(risk, str) or risk in _RISK_CLASSES) else risk)  # a sandbox card's one risk line
     where, why = (None if _mentions_credential(text) else text for text in (where, why))
     where, why = _approval_text(params, where, 64), _approval_text(params, why, 120)
     return {key: text for key, text in (("title", title), ("where", where), ("why", why)) if text}
@@ -280,7 +280,7 @@ def choices_for_target(session, sid, target):
     raw = question.get("choices")
     if question.get("multi_select") or not isinstance(raw, list):
         return None
-    short = [display_text(c, 18) for c in raw if isinstance(c, str) and 0 < len(c.strip()) <= 18]
+    short = [t for c in raw if isinstance(c, str) and 0 < len(c.strip()) <= 18 and (t := display_text(c, 18))]
     return short[:2] or None
 
 

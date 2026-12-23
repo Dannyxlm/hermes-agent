@@ -498,8 +498,10 @@ class GCPauseMonitor:
                     return
                 installed = False
                 self._installs -= 1
-                if self._installs == 0 and self._on_gc in gc.callbacks:
-                    gc.callbacks.remove(self._on_gc)
+                if self._installs == 0:
+                    if self._on_gc in gc.callbacks:
+                        gc.callbacks.remove(self._on_gc)
+                    self._open.clear()
 
         return _remove
 
