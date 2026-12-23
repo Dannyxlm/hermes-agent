@@ -136,11 +136,18 @@ def payment_preview(payment):
     return f"{head} {tail}"
 
 
-def input_preview(session, sid, attention):
-    if not attention:
+def target_id(target):
+    """Canonical selector identifier for an attention descriptor (request_id or operation_id)."""
+    if not isinstance(target, dict):
         return ""
-    target = attention["primary"]
-    if target["category"] == SECURE_CATEGORY:
+    ident = target.get("request_id") or target.get("operation_id")
+    return ident if isinstance(ident, str) else ""
+
+
+def input_preview_for_target(session, sid, target):
+    if not isinstance(target, dict):
+        return ""
+    if target.get("category") == SECURE_CATEGORY:
         return ""
     frame = request_frames(session, sid).get(target.get("request_id"))
     if frame is None:
@@ -158,12 +165,23 @@ def input_preview(session, sid, attention):
                  if q.get("qid") == target.get("question_id")), "")
 
 
+def input_preview(session, sid, attention):
+    if not attention:
+        return ""
+    return input_preview_for_target(session, sid, attention["primary"])
+
+
 def attention_state(targets):
-    """One deterministic oldest descriptor; nearest expiry can belong to a different request."""
+    """Project ALL active open requests while keeping deterministic oldest primary + nearest expiry."""
     if not targets:
         return None
     deadlines = [t["expires_at"] for t in targets if t["expires_at"] is not None]
-    return {"count": len(targets), "primary": targets[0], "nearest_expires_at": min(deadlines) if deadlines else None}
+    return {
+        "count": len(targets),
+        "primary": targets[0],
+        "targets": list(targets),
+        "nearest_expires_at": min(deadlines) if deadlines else None,
+    }
 
 
 def external_attention(sids):
@@ -215,21 +233,43 @@ def project_connection_attention(service):
     with store._lock:
         for profile in list_profiles():
             frames = scoped_pending("", profile_home=str(Path(profile.path).resolve()))
-            attention = attention_state([target for frame in frames if (target := descriptor(frame)) is not None])
+            targets = [target for frame in frames if (target := descriptor(frame)) is not None]
+            attention = attention_state(targets)
             scope = Scope("connection", profile.name, "connection")
             current = store.current_run(scope)
             if not attention:
                 if current and current["status"] not in {"complete", "failed", "cancelled"}:
+                    prior_preview = AlertPreview.from_json(current.get("presentation"))
+                    prior_targets = (prior_preview.attention or {}).get("targets") if prior_preview else None
+                    if not prior_targets and prior_preview and prior_preview.attention:
+                        prior_targets = [prior_preview.attention["primary"]]
                     with store.transaction() as db:
+                        for prev in prior_targets or ():
+                            if rid := target_id(prev):
+                                store._resolve_attention_in_tx(
+                                    db, scope, current["run_id"], rid,
+                                    method=str(prev.get("method") or ""), reason="resolved",
+                                )
                         store._close(db, current, "resolved")
                     note_profile(profile.name)
                 continue
             note_profile(profile.name)
             if not current or current["status"] in {"complete", "failed", "cancelled"}:
                 current = service.start_run(scope)
+            prior_preview = AlertPreview.from_json(current.get("presentation"))
+            prior_targets = (prior_preview.attention or {}).get("targets") if prior_preview else None
+            if not prior_targets and prior_preview and prior_preview.attention:
+                prior_targets = [prior_preview.attention["primary"]]
+            active_ids = {target_id(t) for t in targets if target_id(t)}
+            resolved_reqs = [
+                {"request_id": rid, "method": str(t.get("method") or ""), "reason": "resolved"}
+                for t in (prior_targets or ())
+                if (rid := target_id(t)) and rid not in active_ids
+            ]
             preview = AlertPreview(attention=attention)
             event_id = "connection-input:" + hashlib.sha256(json.dumps(attention, sort_keys=True).encode()).hexdigest()
-            if not service.record(scope, current["run_id"], event_id, status_for(attention), preview=preview):
+            if not service.record(scope, current["run_id"], event_id, status_for(attention),
+                                  preview=preview, resolved_requests=resolved_reqs):
                 continue
             run = store.current_run(scope)
             with store.transaction() as db:
@@ -242,7 +282,19 @@ def project_connection_attention(service):
                     if identity in seen:
                         continue
                     seen.add(identity)
-                    store._enqueue(db, sub, run, scope, event_id, preview=preview)
+                    for tgt in targets:
+                        tgt_att = {
+                            "count": attention["count"],
+                            "primary": tgt,
+                            "nearest_expires_at": attention["nearest_expires_at"],
+                        }
+                        tgt_preview = AlertPreview(attention=tgt_att)
+                        tgt_eid = (
+                            f"{scope.key}:{run['run_id']}:connection-input:"
+                            + hashlib.sha256(json.dumps(tgt_att, sort_keys=True).encode()).hexdigest()
+                        )
+                        tgt_run = {**dict(run), "status": status_for(tgt_att)}
+                        store._enqueue(db, sub, tgt_run, scope, tgt_eid, preview=tgt_preview, category="attention")
 
 
 def status_for(attention):

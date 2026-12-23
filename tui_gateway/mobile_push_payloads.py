@@ -12,10 +12,13 @@ from dataclasses import asdict, dataclass
 
 TOPIC = "co.cloudseed.hermex.ava"
 SWIFT_EPOCH = 978307200
+MAX_COLLAPSE_ID_BYTES = 64
 MAX_INLINE_REPLY_BYTES = 1800
 MAX_APNS_INLINE_PAYLOAD_BYTES = 3800
+MAX_APNS_PAYLOAD_BYTES = 4000
 # Reserve bytes for ``,"event_id":"<64-hex>"`` added at outbox enqueue time.
 _APNS_EVENT_ID_OVERHEAD_BYTES = 80
+QUIET_ORIGIN_KINDS = frozenset({"desktop", "mac", "scheduled"})
 TERMINAL = frozenset({"complete", "failed", "cancelled"})
 ATTENTION = frozenset({"waitingForApproval", "waitingForClarification"})
 LABELS = {
@@ -329,12 +332,75 @@ def tool_verb(name):
     return "working"
 
 
-def alert_payload(subscription, run, scope, preview=None):
+def attention_collapse_id(request_id: str) -> str:
+    """Deterministic <= 64-byte APNs collapse id scoped to one open request."""
+    digest = hashlib.sha256(f"hermex-req:{request_id}".encode("utf-8")).hexdigest()[:48]
+    return f"req-{digest}"
+
+
+def reply_collapse_id(scope_key: str, run_id: str) -> str:
+    """Deterministic <= 64-byte APNs collapse id scoped to one chat run's reply/terminal alert."""
+    digest = hashlib.sha256(f"hermex-run:{scope_key}:{run_id}".encode("utf-8")).hexdigest()[:48]
+    return f"run-{digest}"
+
+
+def dismissal_hint_collapse_id(request_id: str) -> str:
+    """Deterministic <= 64-byte APNs collapse id for a background dismissal hint."""
+    digest = hashlib.sha256(f"hermex-dis:{request_id}".encode("utf-8")).hexdigest()[:48]
+    return f"dis-{digest}"
+
+
+def alert_collapse_id(sub_id: str, scope_key: str, run_id: str, payload: dict, event_id: str) -> str:
+    """Request-specific collapse id for attention alerts; chat+run for replies so replies never overwrite open asks."""
+    dest = payload.get("hermex.destination") if isinstance(payload, dict) else None
+    human_input = dest.get("human_input") if isinstance(dest, dict) else None
+    if isinstance(human_input, dict):
+        ident = human_input.get("request_id") or human_input.get("operation_id")
+        if isinstance(ident, str) and ident:
+            return attention_collapse_id(ident)
+    dismiss_req = payload.get("hermex.dismiss_request_id") if isinstance(payload, dict) else None
+    if isinstance(dismiss_req, str) and dismiss_req:
+        return attention_collapse_id(dismiss_req)
+    if payload.get("hermex.status") in ATTENTION:
+        digest = hashlib.sha256(f"hermex-att:{sub_id}:{run_id}:{event_id}".encode("utf-8")).hexdigest()[:48]
+        return f"att-{digest}"
+    return reply_collapse_id(scope_key, run_id)
+
+
+def _alert_interruption(status: str, *, category: str | None = None, origin_kind: str = "") -> tuple[str, float, bool]:
+    """Return ``(interruption_level, relevance_score, audible)`` for an alert notification."""
+    if status in ATTENTION:
+        return "time-sensitive", 1.0, True
+    if status == "complete" and category == "attention":
+        # Producer/Bot Chat [NEEDS YOU] alert: time-sensitive so it breaks through Focus.
+        return "time-sensitive", 0.95, True
+    if status == "failed":
+        return "active", 0.8, True
+    if status == "complete":
+        if origin_kind in QUIET_ORIGIN_KINDS:
+            return "passive", 0.2, False
+        return "active", 0.7, True
+    return "passive", 0.1, False
+
+
+def alert_payload(subscription, run, scope, preview=None, *, category=None, origin_kind=""):
     alert = preview.alert(run["status"]) if subscription["preview_enabled"] and preview else generic_alert(run["status"])
     if long_completion(run):
         alert["subtitle"] = "Done · " + completion_summary(run, preview)
+    effective_origin = origin_kind or str(run.get("origin_kind") or "")
+    interruption, relevance, audible = _alert_interruption(
+        run["status"], category=category, origin_kind=effective_origin,
+    )
     # thread-id is the opaque scope digest, so one chat stacks as one thread without naming it.
-    aps = {"alert": alert, "sound": "default", "mutable-content": 1, "thread-id": scope.key}
+    aps = {
+        "alert": alert,
+        "interruption-level": interruption,
+        "relevance-score": relevance,
+        "mutable-content": 1,
+        "thread-id": scope.key,
+    }
+    if audible:
+        aps["sound"] = "default"
     dest = destination(subscription, scope, run["run_id"])
     reply_row_id = None
     stored_sid = ""
@@ -377,6 +443,58 @@ def alert_payload(subscription, run, scope, preview=None):
             reply_row_id=reply_row_id, stored_session_id=stored_sid,
         )
     return payload
+
+
+def resolved_alert_payload(subscription, scope, run_id, request_id, *,
+                           method="", reason="resolved", resolved_on="", preview_title=""):
+    """Passive in-place replacement for a resolved/cancelled ask; strips actionable category & sound."""
+    previews = bool(subscription["preview_enabled"])
+    title = (preview_text(preview_title, 80) if previews and preview_title else "") or GENERIC_TITLE
+    clean_where = preview_text(resolved_on, 40) if previews and resolved_on else ""
+    if not previews:
+        body = "Request handled."
+    elif reason == "timeout":
+        body = "Request expired."
+    elif reason != "resolved":
+        body = "Request cancelled."
+    elif clean_where:
+        verb = "Handled" if method not in {"approval", "clarify"} else (
+            "Resolved" if method == "approval" else "Answered"
+        )
+        body = f"{verb} on {clean_where}."
+    else:
+        body = "Answered elsewhere."
+    aps = {
+        "alert": {"title": title, "body": body},
+        "interruption-level": "passive",
+        "relevance-score": 0.0,
+        "mutable-content": 1,
+        "thread-id": scope.key,
+    }
+    # Strictly no sound and no actionable category so iOS strips Allow/Deny/Reply buttons on 3.31.2+.
+    payload = {
+        "aps": aps,
+        "hermex.destination": destination(subscription, scope, run_id),
+        "hermex.status": "resolved",
+        "hermex.dismiss_request_id": request_id,
+        "hermex.resolved_reason": reason if reason in {"resolved", "timeout", "interrupted", "cancelled"} else "resolved",
+    }
+    if (ident := agent_id(scope.profile)) is not None:
+        payload["hermex.agent_id"] = ident
+    return payload
+
+
+def dismiss_hint_payload(request_id, collapse_id, *, reason="resolved"):
+    """Content-free priority-5 background hint so 3.31.3 removes the answered alert; 3.31.2 ignores safely."""
+    return {
+        "aps": {"content-available": 1},
+        "hermex.dismiss": {
+            "version": 1,
+            "request_id": request_id,
+            "collapse_id": collapse_id,
+            "reason": reason if reason in {"resolved", "timeout", "interrupted", "cancelled"} else "resolved",
+        },
+    }
 
 
 def content_state(run, scope, *, preview=None, previews=False):
@@ -465,13 +583,13 @@ def redact_content_state(content, profile):
         content["currentActivity"] = generic_activity_line(status, profile)
 
 
-def activity_payload(run, scope, now, *, preview=None, previews=False):
+def activity_payload(run, scope, now, *, preview=None, previews=False, dismissal_after=120):
     final = run["status"] in TERMINAL
     aps = {"timestamp": int(run["updated_at"]), "event": "end" if final else "update",
            "content-state": content_state(run, scope, preview=preview, previews=previews),
            "relevance-score": 100 if run["status"] in ATTENTION else 0 if final else 10}
     from .mobile_push_attention import freshness
-    aps["dismissal-date" if final else "stale-date"] = int(run["updated_at"] + 120) if final else freshness(aps, now)
+    aps["dismissal-date" if final else "stale-date"] = int(run["updated_at"] + dismissal_after) if final else freshness(aps, now)
     return {"aps": aps}
 
 

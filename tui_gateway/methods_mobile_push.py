@@ -541,8 +541,12 @@ def _mobile_push_frame(obj):
 
 
 def _mobile_push_capture_ordered(obj):
+    from tui_gateway import server_requests
     from tui_gateway.human_input import HUMAN_METHODS
-    from tui_gateway.mobile_push_attention import attention_state, note_connection, note_update, pending_projection, input_preview
+    from tui_gateway.mobile_push_attention import (
+        attention_state, input_preview, input_preview_for_target, note_connection,
+        note_update, pending_projection, status_for, target_id,
+    )
     parsed = _mobile_push_frame(obj)
     if parsed is None:
         return
@@ -577,14 +581,20 @@ def _mobile_push_capture_ordered(obj):
             pending = [t for t in session.get("_mobile_push_human_turns") or () if now - t < _MOBILE_PUSH_HUMAN_MARKER_TTL]
             human = bool(pending)
             session["_mobile_push_human_turns"] = pending[1:]
+            origin_turns = [entry for entry in session.get("_mobile_push_origin_turns") or ()
+                            if now - entry[0] < _MOBILE_PUSH_HUMAN_MARKER_TTL]
+            origin_kind = origin_turns[0][1] if origin_turns else ""
+            session["_mobile_push_origin_turns"] = origin_turns[1:]
             # Continuations announce message.start before _run_prompt_submit announces it again.
             prior = session.get("_mobile_push_run_id") if current == "starting" else None
             session.update(_mobile_push_step="", _mobile_push_tool="", _mobile_push_step_id="",
                            _mobile_push_step_started_at=0, _mobile_push_agents=_mobile_push_agent_count(session),
-                           _mobile_push_plan=_mobile_push_plan(session))
+                           _mobile_push_plan=_mobile_push_plan(session),
+                           _mobile_push_projected_targets={},
+                           _mobile_push_transition_seq=0)
             preview = _mobile_push_presentation(session, push_scope)
             run = service.start_run(push_scope, reuse_run_id=prior, listed=bool(session.get("_mobile_push_listed")),
-                                    continuation=not human, preview=preview)
+                                    continuation=not human, preview=preview, origin_kind=origin_kind)
             if run["run_id"] != prior:
                 session.update(_mobile_push_run_id=run["run_id"], _mobile_push_status="starting",
                                _mobile_push_sig=preview.to_json())
@@ -592,7 +602,9 @@ def _mobile_push_capture_ordered(obj):
         run_id = session.get("_mobile_push_run_id")
         if not run_id:
             return  # do not bind an old run to an unrelated runtime after restart
-        attention = attention_state(pending_projection(session, params.get("session_id"), time.time()))
+        sid = params.get("session_id")
+        targets = pending_projection(session, sid, time.time())
+        attention = attention_state(targets)
         status = _mobile_push_event_status(session, event, payload, current, attention)
         if status is None:
             return
@@ -615,15 +627,87 @@ def _mobile_push_capture_ordered(obj):
         reply_row_id = raw_reply_row_id if type(raw_reply_row_id) is int and raw_reply_row_id > 0 else None
         preview = _mobile_push_presentation(
             session, push_scope, reply=payload.get("text", "") if status == "complete" else "",
-            ask=input_preview(session, params.get("session_id"), attention),
+            ask=input_preview(session, sid, attention),
             attention=attention, reply_row_id=reply_row_id)
         signature = preview.to_json()
-        if status == current and signature == session.get("_mobile_push_sig"):
+
+        # Multi-request projection & per-request resolution tracking.
+        import hashlib
+        projected = session.setdefault("_mobile_push_projected_targets", {})
+        active_ids = {tid for t in targets if (tid := target_id(t))}
+        cancel_id = payload.get("id") if event == "request.cancel" else (
+            payload.get("op_id") if event == "connection.update" and (payload.get("settled") or payload.get("settled_at")) else None
+        )
+        resolved_requests = []
+        preview_title = session.get("_mobile_push_title") or push_scope.profile
+        for old_tid in list(projected):
+            if old_tid not in active_ids:
+                meta = projected.pop(old_tid)
+                reason = payload.get("reason") if event == "request.cancel" and old_tid == cancel_id else "resolved"
+                source = server_requests.resolved_source(old_tid)
+                resolved_on = "your Mac" if source == "desktop" else ("your phone" if source == "mobile" else "")
+                resolved_requests.append({
+                    "request_id": old_tid,
+                    "method": meta.get("method", ""),
+                    "reason": str(reason or "resolved"),
+                    "resolved_on": resolved_on,
+                    "preview_title": preview_title,
+                })
+        if isinstance(cancel_id, str) and cancel_id and cancel_id not in active_ids and all(
+            r["request_id"] != cancel_id for r in resolved_requests
+        ):
+            source = server_requests.resolved_source(cancel_id)
+            resolved_on = "your Mac" if source == "desktop" else ("your phone" if source == "mobile" else "")
+            resolved_requests.append({
+                "request_id": cancel_id,
+                "method": str(payload.get("method") or ""),
+                "reason": str(payload.get("reason") or "resolved"),
+                "resolved_on": resolved_on,
+                "preview_title": preview_title,
+            })
+
+        attention_alerts = None
+        if status in {"waitingForApproval", "waitingForClarification"} and attention:
+            attention_alerts = []
+            for tgt in targets:
+                tid = target_id(tgt)
+                tgt_att = {
+                    "count": attention["count"],
+                    "primary": tgt,
+                    "nearest_expires_at": attention["nearest_expires_at"],
+                }
+                tgt_ask = input_preview_for_target(session, sid, tgt)
+                tgt_preview = _mobile_push_presentation(
+                    session, push_scope, ask=tgt_ask, attention=tgt_att,
+                )
+                # Key idempotency on this target's own fields (revision, qid, ask, actions), not sibling count.
+                tgt_sig = hashlib.sha256(
+                    json.dumps({"target": tgt, "ask": tgt_ask}, sort_keys=True).encode()
+                ).hexdigest()[:24]
+                if not tid:
+                    attention_alerts.append((f"ask:{tgt_sig}", tgt_preview, status_for(tgt_att)))
+                    continue
+                prior_meta = projected.get(tid)
+                if prior_meta is None or prior_meta.get("sig") != tgt_sig:
+                    rev = tgt.get("request_revision")
+                    rev_tag = f"r{rev}" if isinstance(rev, int) else tgt_sig[:8]
+                    item_eid = f"ask:{tid}:{rev_tag}:{tgt_sig[:12]}"
+                    attention_alerts.append((item_eid, tgt_preview, status_for(tgt_att)))
+                    projected[tid] = {"sig": tgt_sig, "method": str(tgt.get("method") or "")}
+
+        if status == current and signature == session.get("_mobile_push_sig") and not attention_alerts and not resolved_requests:
             return
         request_id = payload.get("id") if event == "request.cancel" else payload.get("request_id")
-        import hashlib
         cut = hashlib.sha256(signature.encode()).hexdigest()[:24]
-        event_id = f"{event}:{request_id or params.get('seq', 0)}:{cut}"
+        # Give genuine follow-up/repeat state transitions a unique event_id while keeping exact replays idempotent.
+        if event in {"message.complete", "human_input.request", "approval.request", "clarify.request"} and request_id:
+            event_id = f"{event}:{request_id}:{cut}"
+        elif event == "message.complete":
+            event_id = f"{event}:{params.get('seq', 0)}:{cut}"
+        else:
+            seq = int(session.get("_mobile_push_transition_seq") or 0) + 1
+            session["_mobile_push_transition_seq"] = seq
+            event_id = f"{event}:{request_id or params.get('seq', 0)}:{seq}:{cut}"
         defer = session.get("_mobile_push_defer_complete")
         if event == "message.complete" and status == "complete" and isinstance(defer, list):
             # Capture immutable run identity & preview now under publication_lock; prompt_turn.py
@@ -631,7 +715,10 @@ def _mobile_push_capture_ordered(obj):
             # and running=False.
             defer.append((push_scope, run_id, event_id, status, preview, signature))
             return
-        service.record(push_scope, run_id, event_id, status, preview=preview)
+        service.record(
+            push_scope, run_id, event_id, status, preview=preview,
+            attention_alerts=attention_alerts, resolved_requests=resolved_requests,
+        )
         session.update(_mobile_push_status=status, _mobile_push_sig=signature)
     except Exception as error:  # health: allow BLE001 -- projection is best-effort; traceback text can expose private inputs
         # Delivery is a projection. A disk/provider problem must not terminate the turn,
@@ -710,9 +797,23 @@ def _mobile_push_note_submission(session, params, status="streaming"):
                 service.store.set_origin(push_scope, _principal_digest(identity),
                                          installation_id=origin.get("installation_id"),
                                          connection_id=origin.get("connection_id"))
+                if status in {"streaming", "queued"}:
+                    session["_mobile_push_origin_turns"] = [
+                        *(session.get("_mobile_push_origin_turns") or ()), (time.monotonic(), "phone")
+                    ]
                 return
             except ValueError:
                 pass  # a malformed origin is not a phone: clear rather than keep a stale one
+        if params.get("_mobile_scope_params") is not None:
+            if status in {"streaming", "queued"}:
+                session["_mobile_push_origin_turns"] = [
+                    *(session.get("_mobile_push_origin_turns") or ()), (time.monotonic(), "phone")
+                ]
+            return
+        if status in {"streaming", "queued"}:
+            session["_mobile_push_origin_turns"] = [
+                *(session.get("_mobile_push_origin_turns") or ()), (time.monotonic(), "desktop")
+            ]
         service.store.set_origin(push_scope)
     except Exception as error:
         logger.warning("mobile push origin unavailable (%s)", type(error).__name__)

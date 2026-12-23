@@ -72,9 +72,16 @@ def test_settlement_replaces_exact_descriptor_and_drops_leased_retry(enrolled, p
     assert server_requests.resolve_response({"id": first["id"], "result": {"answers": {"q1": "yes"}}})
     remaining = pending_jobs(push_service)
     assert all(row["job_id"] != job["job_id"] for row in remaining)
-    target = json.loads(remaining[-1]["payload"])["hermex.destination"]["human_input"]
-    assert target["request_id"] == second["id"]
-    assert json.loads(remaining[-1]["payload"])["hermex.pending_count"] == 1
+    open_asks = [
+        json.loads(row["payload"]) for row in remaining
+        if json.loads(row["payload"]).get("hermex.status") in {"waitingForApproval", "waitingForClarification"}
+    ]
+    assert len(open_asks) == 1
+    assert open_asks[0]["hermex.destination"]["human_input"]["request_id"] == second["id"]
+    assert open_asks[0]["hermex.pending_count"] == 1
+    # Because `first` was already claimed before resolving, it also emits a passive replacement + background dismissal hint.
+    assert any(json.loads(row["payload"]).get("hermex.dismiss_request_id") == first["id"] for row in remaining)
+    assert any((json.loads(row["payload"]).get("hermex.dismiss") or {}).get("request_id") == first["id"] for row in remaining)
     assert push_service.current_run(scope)["status"] == "waitingForClarification"
 
 

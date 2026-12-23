@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS activity_cleanup (
 
 
 _ATTENTION_SOUND_S = 60
+_DONE_CARD_BEAT_S = 4
+_DONE_CARD_NO_ALERTS_DISMISS_S = 15 * 60
 
 
 def _device_event(sub, run_id, purpose):
@@ -76,25 +78,44 @@ class ActivityPushStore:
         db.execute("INSERT OR REPLACE INTO events VALUES (?,?)", (minute, now))
         db.execute("INSERT INTO events VALUES (?,?)", (taken, now))
 
+    @staticmethod
+    def _device_has_completion_alerts(db, sub, now):
+        row = db.execute("""SELECT 1 FROM subscriptions a WHERE a.kind='alert'
+            AND a.principal=? AND a.installation_id=? AND a.scope=? AND a.environment=? AND a.expires_at>?
+            AND EXISTS (SELECT 1 FROM json_each(a.categories) WHERE value='completion')
+            LIMIT 1""",
+            (sub["principal"], sub["installation_id"], sub["scope"], sub["environment"], now)).fetchone()
+        return row is not None
+
     def _claim_completion_alert(self, db, job, now):
         payload = job["payload"]
-        if payload.get("hermex.status") in ATTENTION:
+        if payload.get("hermex.dismiss") or payload.get("hermex.status") == "resolved":
+            return
+        status = payload.get("hermex.status")
+        if status in ATTENTION or (status == "complete" and job.get("category") == "attention"):
             _reserve_alert(db, job, f"attention:{job['event_id']}", now)
             self._claim_attention_sound(db, job, now)
             return
-        if payload.get("hermex.status") != "complete":
+        if status != "complete":
             return
-        reserved = db.execute("SELECT 1 FROM events WHERE event_id=?",
-                              (_device_event(job, job["run_id"], "done-alert"),)).fetchone()
         aps = payload["aps"]
-        if reserved or self._activity_can_finish(db, job, job["run_id"], now):
+        # Mac/Desktop-origin or quiet completions arrive silently as designed.
+        if aps.get("interruption-level") == "passive":
+            aps.pop("sound", None)
+            return
+        # The reply alert owns the single sound per finished run — never stolen by a Live Activity.
+        taken_by_job = _device_event(job, job["event_id"], "done-sound")
+        if db.execute("SELECT 1 FROM events WHERE event_id=?", (taken_by_job,)).fetchone():
+            aps["interruption-level"] = "active"
+            aps["sound"] = "default"
+            return
+        if _reserve_alert(db, job, "done-alert", now):
+            db.execute("INSERT OR IGNORE INTO events VALUES (?,?)", (taken_by_job, now))
+            aps["interruption-level"] = "active"
+            aps["sound"] = "default"
+        else:
             aps["interruption-level"] = "passive"
             aps.pop("sound", None)
-        else:
-            # Restore pre-upgrade queued payloads whose sound was stripped at enqueue.
-            aps.pop("interruption-level", None)
-            aps["sound"] = "default"
-            _reserve_alert(db, job, "done-alert", now)
 
     def _claim_attention_activity(self, db, job, now):
         alert = db.execute("""SELECT a.* FROM subscriptions a WHERE a.kind='alert'
@@ -128,12 +149,20 @@ class ActivityPushStore:
                 self._queue_activity_end(db, sub, cleanup["cleanup_until"], json.loads(cleanup["payload"]), now)
             return
         preview = preview or AlertPreview.from_json(run.get("presentation"))
-        # Cleanup retains public words/counts only, not the reply/chat held for the Island beat.
-        end = activity_payload(run, scope, now, preview=preview)
+        has_completion_alerts = self._device_has_completion_alerts(db, sub, now)
         done = (announce and run["status"] == "complete" and not run.get("activity_expired")
                 and run["updated_at"] + 120 > now and sub["expires_at"] > now)
+        # When alerts are enabled the card shows Done for ~4s then ends; when alerts are off,
+        # the Done card stays on Lock Screen for 15 minutes so it remains the completion surface.
+        dismissal_after = (
+            (_DONE_CARD_BEAT_S if has_completion_alerts else _DONE_CARD_NO_ALERTS_DISMISS_S)
+            if done else 120
+        )
+        # Cleanup retains public words/counts only, not the reply/chat held for the Island beat.
+        end = activity_payload(run, scope, now, preview=preview, dismissal_after=dismissal_after)
         db.execute("""UPDATE activity_cleanup SET finished_at=?, payload=?, end_due=?, announced_at=?
-            WHERE subscription_id=?""", (run["updated_at"], json.dumps(end), now + 8 if done else now,
+            WHERE subscription_id=?""", (run["updated_at"], json.dumps(end),
+                                        now + _DONE_CARD_BEAT_S if done else now,
                                         0 if done else -1, sub["id"]))
         db.execute("DELETE FROM outbox WHERE subscription_id=? AND state='pending'", (sub["id"],))
         if done:
@@ -141,17 +170,24 @@ class ActivityPushStore:
             aps = update["aps"]
             aps.pop("dismissal-date")
             aps.update(event="update", **{"stale-date": int(now + 120), "relevance-score": 100})
-            _insert_job(db, sub, run["run_id"], f"{sub['id']}:{run['run_id']}:done", update,
+            _insert_job(db, sub, run["run_id"], f"{sub['id']}:{run['run_id']}:done:{sub['version']}", update,
                         run["updated_at"] + 120, now)
         else:
             self._queue_activity_end(db, sub, cleanup["cleanup_until"], end, now)
 
     @staticmethod
     def _queue_activity_end(db, sub, expires, payload, now):
-        event_id = f"{sub['id']}:{sub['run_id']}:end:{sub['version']}"
-        # A failed/reaped job must not discharge the durable obligation.
-        db.execute("DELETE FROM outbox WHERE subscription_id=? AND event_id=? AND (state='failed' OR expires_at<=?)",
-                   (sub["id"], event_id, now))
+        # Give genuine retries/re-queues a unique event_id so outbox_device_event never drops them.
+        prefix = f"{sub['id']}:{sub['run_id']}:end:{sub['version']}"
+        existing_pending = db.execute(
+            "SELECT 1 FROM outbox WHERE subscription_id=? AND event_id LIKE ? AND state='pending' AND expires_at>?",
+            (sub["id"], prefix + "%", now),
+        ).fetchone()
+        if existing_pending is not None:
+            return
+        db.execute("DELETE FROM outbox WHERE subscription_id=? AND event_id LIKE ? AND (state='failed' OR expires_at<=?)",
+                   (sub["id"], prefix + "%", now))
+        event_id = f"{prefix}:{uuid.uuid4().hex[:8]}"
         _insert_job(db, sub, sub["run_id"], event_id, payload, expires, now)
 
     def _claim_activity_finish(self, db, job, now):
@@ -161,17 +197,10 @@ class ActivityPushStore:
             return
         if not aps["content-state"]["isFinal"]:
             return
+        # Reply owns the sound: never attach a generic "Ava · Done" alert or reserve done-alert here.
+        aps.pop("alert", None)
         db.execute("""UPDATE activity_cleanup SET announced_at=?, end_due=?
-            WHERE subscription_id=? AND announced_at=0""", (now, now + 8, job["subscription_id"]))
-        # Persist BEFORE sending: a timeout/crash can lose the beat, never duplicate its alert.
-        inserted = _reserve_alert(db, job, "done-alert", now)
-        if inserted:
-            content = aps["content-state"]
-            run = {"started_at": content["startedAt"], "updated_at": content["updatedAt"]}
-            plan = content.get("plan") or {}
-            aps["alert"] = {"title": agent_name(job["profile"]) + " · Done",
-                            "body": completion_summary(run, AlertPreview(plan_total=plan.get("total", 0))),
-                            "sound": "default"}
+            WHERE subscription_id=? AND announced_at=0""", (now, now + _DONE_CARD_BEAT_S, job["subscription_id"]))
 
     def _restore_final_preview(self, db, job, now):
         from .mobile_push_store import _RUNS

@@ -194,11 +194,21 @@ class PushService:
         run = self.store.current_run(scope)
         return {key: run[key] for key in ("run_id", "status", "started_at", "updated_at")} if run else None
 
-    def record(self, scope, run_id, event_id, status, *, preview=None, category=None):
-        result = self.store.record(scope, run_id, event_id, status, preview=preview, category=category)
+    def record(self, scope, run_id, event_id, status, *, preview=None, category=None,
+               attention_alerts=None, resolved_requests=None):
+        result = self.store.record(
+            scope, run_id, event_id, status, preview=preview, category=category,
+            attention_alerts=attention_alerts, resolved_requests=resolved_requests,
+        )
         self._maintain_dirty = True
         self._notify_wake()
         return result
+
+    def resolve_attention(self, scope, run_id, request_id, **options):
+        count = self.store.resolve_attention(scope, run_id, request_id, **options)
+        self._maintain_dirty = True
+        self._notify_wake()
+        return count
 
     _MAINTAIN_INTERVAL_S = 30.0
 

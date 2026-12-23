@@ -78,16 +78,20 @@ class APNsProvider:
             self._authorization = self._jwt.encode({"iss": self.team_id, "iat": int(now)}, self.key,
                 algorithm="ES256", headers={"kid": self.key_id})
             self._issued_at = now
+        aps = job["payload"].get("aps", {}) if isinstance(job.get("payload"), dict) else {}
         push_type = {"activity": "liveactivity", "activity_start": "liveactivity", "alert": "alert",
                      "widget": "widgets", "background": "background"}.get(job["kind"])
+        if push_type == "alert" and "alert" not in aps and aps.get("content-available") == 1:
+            push_type = "background"
         if push_type is None:
             return DeliveryResult("failed", "invalid_channel")
         # Alert and background (content-available) pushes use the bare bundle topic.
         topic = TOPIC + (".push-type." + push_type if push_type not in ("alert", "background") else "")
         host = "api.push.apple.com" if job["environment"] == "production" else "api.sandbox.push.apple.com"
+        priority = "5" if push_type == "background" else ("10" if job["urgent"] else "5")
         headers = {"authorization": "bearer " + self._authorization, "apns-topic": topic,
             "apns-push-type": push_type,
-            "apns-priority": "10" if job["urgent"] else "5", "apns-id": job["job_id"],
+            "apns-priority": priority, "apns-id": job["job_id"],
             "apns-expiration": str(int(job["expires_at"])), "apns-collapse-id": job["collapse_id"]}
         try:
             response = self._client.post(f"https://{host}/3/device/{job['token']}",
