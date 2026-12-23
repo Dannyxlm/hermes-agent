@@ -6,10 +6,12 @@ method registry. The GUI logger receives only interval aggregates, not samples.
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 import asyncio
 import functools
+import gc
 import inspect
 import json
 import logging
@@ -20,6 +22,8 @@ import sys
 import threading
 import time
 import traceback
+
+from hermes_cli.mem_trim import collecting_on_this_thread
 
 _LOG = logging.getLogger("hermes_cli.web_server.route_metrics")
 # Leading product token only; whatever follows the first space is never read.
@@ -171,6 +175,8 @@ EVENT_LOOP_LAG_LOG_WINDOW_S = 10.0
 EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S = 0.1
 EVENT_LOOP_LAG_WATCHDOG_WARN_S = 0.25
 EVENT_LOOP_LAG_STACK_COOLDOWN_S = 300.0
+GC_PAUSE_LOG_S = 0.05
+_MAX_GC_PAUSES = 256  # at 50 ms or more each, about 13 s of solid collection between two drains
 _RPC: ContextVar[_RPCObservation | None] = ContextVar("route_metrics_rpc", default=None)
 _HTTP: ContextVar[_HTTPObservation | None] = ContextVar("route_metrics_http", default=None)
 _CONNECTION: ContextVar[tuple[RouteMetrics, tuple[str, str]] | None] = ContextVar("route_metrics_connection", default=None)
@@ -449,6 +455,72 @@ def _format_thread_stack(thread_id: int, *, max_frames: int = 12) -> str | None:
     return " -> ".join(f"{os.path.basename(item.filename)}:{item.lineno}({item.name})" for item in extracted)
 
 
+class GCPauseMonitor:
+    """Times garbage collections, to show whether they are the freezes the lag watchdog reports.
+
+    ``_on_gc`` runs inside the collector with every other thread stopped: it reads a clock and keeps
+    numbers, and never logs, locks, does I/O or collects. A normal thread logs them through ``log_pauses``.
+    """
+
+    def __init__(self):
+        self._open: dict[int, float] = {}
+        self._pauses = deque(maxlen=_MAX_GC_PAUSES)
+        self._installs = 0
+        self._install_lock = threading.Lock()  # never taken by the callback
+
+    def _on_gc(self, phase, info):
+        generation = info["generation"]
+        # (thread, generation) packed into one int: a tuple key would be a garbage-collected allocation.
+        key = threading.get_ident() * 4 + generation
+        if phase == "start":
+            self._open[key] = time.monotonic()
+            return
+        started = self._open.pop(key, None)
+        if started is None:  # installed while this collection was already running
+            return
+        stopped = time.monotonic()
+        if stopped - started >= GC_PAUSE_LOG_S:
+            self._pauses.append((started, stopped, generation, info["collected"], info["uncollectable"],
+                                 collecting_on_this_thread()))
+
+    def install(self):
+        """Register once per process, however many lifespans ask; returns this caller's undo."""
+        with self._install_lock:
+            self._installs += 1
+            if self._installs == 1:
+                gc.callbacks.append(self._on_gc)
+        installed = True
+
+        def _remove() -> None:
+            nonlocal installed
+            with self._install_lock:
+                if not installed:
+                    return
+                installed = False
+                self._installs -= 1
+                if self._installs == 0 and self._on_gc in gc.callbacks:
+                    gc.callbacks.remove(self._on_gc)
+
+        return _remove
+
+    def log_pauses(self, logger: logging.Logger, role: str) -> None:
+        """Log and forget the pauses recorded so far. Numbers and fixed words only."""
+        while self._pauses:
+            try:
+                started, stopped, generation, collected, uncollectable, trimming = self._pauses.popleft()
+            except IndexError:  # another listener's watchdog took the last one
+                return
+            logger.info(
+                "gc pause role=%s pid=%d trigger=%s generation=%d duration_ms=%.1f start_mono=%.3f "
+                "stop_mono=%.3f collected=%d uncollectable=%d",
+                role, os.getpid(), "mem_trim" if trimming else "auto", generation, (stopped - started) * 1000,
+                started, stopped, collected, uncollectable,
+            )
+
+
+GC_PAUSES = GCPauseMonitor()
+
+
 def install_event_loop_lag_monitor(
     loop,
     *,
@@ -469,7 +541,8 @@ def install_event_loop_lag_monitor(
     strictly at ``stall_threshold_s`` (5.0 s), and emits a distinct rate-limited
     ``event loop lag`` warning (at most once per ``log_window_s`` with an event count)
     at ``warn_threshold_s``. When ``capture_stack=True``, a lightweight daemon helper thread
-    captures the event-loop thread's content-free Python frame chain while the loop is blocked.
+    captures the event-loop thread's content-free Python frame chain while the loop is blocked, and
+    logs the collections ``GC_PAUSES`` timed.
     """
     cancelled = False
     handle = None
@@ -516,10 +589,18 @@ def install_event_loop_lag_monitor(
         block_threshold_s = interval_s + warn_threshold_s
         role_label = role or "http"
 
+        def _log_gc_pauses() -> None:
+            try:
+                GC_PAUSES.log_pauses(logger, role_label)
+            except Exception:  # health: allow BLE001 -- logged here; one failed line must not end the watchdog
+                _LOG.debug("GC pause logging failed", exc_info=True)
+
         def _watchdog_loop() -> None:
             last_stack_at = -stack_cooldown_s
             last_dumped_beat = -1.0
             while not stop_event.wait(poll_s):
+                # Before every early exit below: one stack per cooldown must not hide the pauses behind it.
+                _log_gc_pauses()
                 beat = heartbeat[0]
                 now_mono = time.monotonic()
                 blocked_s = now_mono - beat
@@ -537,6 +618,7 @@ def install_event_loop_lag_monitor(
                     )
                 except Exception:  # health: allow BLE001 -- watchdog helper must never crash on logger failure
                     pass
+            _log_gc_pauses()
 
         watchdog_thread = threading.Thread(
             target=_watchdog_loop,

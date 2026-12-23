@@ -39,6 +39,7 @@ from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_rea
 from hermes_cli.route_metrics import (
     EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
     EVENT_LOOP_LAG_WATCHDOG_WARN_S,
+    GC_PAUSES,
     METRICS,
     RouteMetrics,
     RouteMetricsMiddleware,
@@ -183,8 +184,9 @@ def _configure_read_plane_auth(app: FastAPI, *, bound_host: str, webapp_home: Pa
 
 @asynccontextmanager
 async def _read_plane_lifespan(app: FastAPI):
-    """Minimal read-only lifespan: zero disk writes; installs 250 ms event-loop lag watchdog."""
+    """Minimal read-only lifespan: zero disk writes; installs the 250 ms event-loop lag watchdog and GC pause timing."""
     metrics = getattr(app.state, "route_metrics", None) or METRICS
+    remove_gc_monitor = GC_PAUSES.install()
     cancel_lag_monitor = install_event_loop_lag_monitor(
         asyncio.get_running_loop(),
         interval_s=EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
@@ -197,6 +199,7 @@ async def _read_plane_lifespan(app: FastAPI):
     try:
         yield
     finally:
+        remove_gc_monitor()
         cancel_lag_monitor()
         undo = getattr(app.state, "_undo_own_sign_in", None)
         app.state._undo_own_sign_in = None

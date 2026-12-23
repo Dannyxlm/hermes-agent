@@ -241,6 +241,7 @@ async def http_lifespan(app: FastAPI):
     from hermes_cli.route_metrics import (
         EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
         EVENT_LOOP_LAG_WATCHDOG_WARN_S,
+        GC_PAUSES,
         METRICS,
         install_event_loop_lag_monitor,
     )
@@ -253,6 +254,7 @@ async def http_lifespan(app: FastAPI):
     app.state.pty_active_session_files = {}
     app.state.chat_argv_lock = asyncio.Lock()
     PTY_REGISTRY.reopen()  # a prior lifespan's close_all() refuses spawns until reopened
+    remove_gc_monitor = GC_PAUSES.install()
     cancel_lag_monitor = install_event_loop_lag_monitor(
         asyncio.get_running_loop(),
         interval_s=EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
@@ -287,6 +289,7 @@ async def http_lifespan(app: FastAPI):
                 await surface.enter_async_context(watch_store())
             yield
     finally:
+        remove_gc_monitor()
         cancel_lag_monitor()
         for task in tasks:
             task.cancel()
