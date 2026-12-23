@@ -10,16 +10,21 @@ import logging
 import sys
 from typing import Any, List, Optional
 
+from gateway.session_context import async_delivery_supported, get_session_env
+from gateway.session_display import current_submission_id
+from terminal_backends.hosted_scope import hosted_scope
+from tools.thread_state import REQUEST_PREFIX
+
 logger = logging.getLogger("tools.terminal_tool")
 
 # A silent background process (no notify_on_complete / watch_patterns) is right
 # only for servers/watchers; for bounded tasks the agent almost always wanted a
 # notification and forgot the flag, so nudge it (cheap false positive).
 _SILENT_BACKGROUND_HINT = (
-    'background=true without notify_on_complete=true means this process runs SILENTLY — you '
+    'background=true without notify=true means this process runs SILENTLY — you '
     'will not be told when it exits. If this is a bounded task (test suite, build, CI poller, '
-    'deploy, anything with a defined end), you almost certainly wanted notify_on_complete=true '
-    'so the system pings you on exit. Re-launch with notify_on_complete=true, or call '
+    'deploy, anything with a defined end), you almost certainly wanted notify=true '
+    'so the system pings you on exit. Re-launch with notify=true, or call '
     "process_manage(action='poll') / process_manage(action='wait') yourself to learn the outcome. Only "
     'ignore this hint for genuine long-lived processes that never exit (servers, watchers, '
     'daemons).'
@@ -104,6 +109,15 @@ def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, 
     return process_registry.spawn_via_env(env=env, allow_cwd_fallback=allow_cwd_fallback, **common)
 
 
+def session_accepts_notify() -> bool:
+    """Whether a spawn in this session keeps its notify request (:func:`_apply_async_support`)."""
+    # A hosted agent's process is invisible outside its scope, and a tool-sent thread turn
+    # (request_id starting with "thread-") must wait/join in-turn rather than ending and
+    # delivering a premature "done" update to its lead while the process is still running.
+    is_thread_turn = (current_submission_id() or "").startswith(REQUEST_PREFIX)
+    return not is_thread_turn and async_delivery_supported() and hosted_scope() is None
+
+
 def _apply_async_support(proc_session, result_data, notify_on_complete, watch_patterns):
     """Finite sessions (stateless HTTP, one-shot Kanban workers) and tool-sent native thread
     turns can't route a completion back after the turn ends without ending prematurely or
@@ -111,16 +125,7 @@ def _apply_async_support(proc_session, result_data, notify_on_complete, watch_pa
     routing. Returns (notify, watch_patterns)."""
     if not (notify_on_complete or watch_patterns):
         return notify_on_complete, watch_patterns
-    from gateway.session_context import async_delivery_supported, get_session_env
-    from gateway.session_display import current_submission_id
-    from terminal_backends.hosted_scope import hosted_scope
-    from tools.thread_state import REQUEST_PREFIX
-
-    # A hosted agent's process is invisible outside its scope, and a tool-sent thread turn
-    # (request_id starting with "thread-") must wait/join in-turn rather than ending and
-    # delivering a premature "done" update to its lead while the process is still running.
-    is_thread_turn = (current_submission_id() or "").startswith(REQUEST_PREFIX)
-    if not is_thread_turn and async_delivery_supported() and hosted_scope() is None:
+    if session_accepts_notify():
         _stamp_gateway_routing(proc_session, get_session_env)
         return notify_on_complete, watch_patterns
     result_data["notify_on_complete"] = False
@@ -294,7 +299,6 @@ def yield_to_background_handler(
 
 def _stamp_routing_if_gateway(process_registry, session, session_key) -> None:
     """Route the adopted session's completion like a normal notify_on_complete spawn."""
-    from gateway.session_context import async_delivery_supported, get_session_env
     if not async_delivery_supported():
         session.notify_on_complete = False
         return

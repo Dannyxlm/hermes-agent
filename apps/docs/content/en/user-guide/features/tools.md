@@ -278,7 +278,18 @@ previous behaviour because they cannot receive a later completion, as does any a
 `display.background_process_notifications: off` (completions never start an agent turn there). Checking
 a process whose completion goes to someone else (another session's process, or a subagent's process
 that was not handed off) also stays plain polling. Admin-managed settings and `${VAR}` values count.
-To keep plain polling everywhere, set:
+
+### Long foreground sleeps
+
+In the same places, a foreground command that can sleep for 60 seconds or more (`sleep 300; tail run.log`,
+or a loop that greps a log every 10 seconds) is not run. The result names the call to send instead: the
+same command with `background=true, notify=true`, whose exit starts the agent's next turn. The limit counts
+only time the call can spend sleeping, so a `timeout` under 60 seconds is always allowed, and so is a loop
+that checks a local server (for example `curl` on `localhost`) at least every 15 seconds. Subagents, cron
+jobs, one-shot runs and scripts inside `execute_code` may still sleep, because they cannot receive a later
+completion or cannot start a background process.
+
+To keep plain polling and foreground sleeps everywhere, set:
 
 ```yaml
 terminal:

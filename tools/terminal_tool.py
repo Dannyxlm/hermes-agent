@@ -43,7 +43,7 @@ from tools.registry import tool_error
 from tools.terminal_tool_guards import (
     _command_requires_pipe_stdin, _docker_has_host_access,
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
-    gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
+    foreground_wait_guidance, gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
 )
 from terminal_backends.lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
@@ -184,7 +184,7 @@ from terminal_backends.environment import EnvironmentConnectionError
 # Tool description for LLM
 TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.
 
-Foreground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
+Foreground (default) returns when done; sleep in it only for waits under 60s. For longer ones (a build, CI, a log), run the job or the wait itself with background=true, notify=true: its exit starts your next turn, unless the result says this session can't be notified. Never sleep-poll. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
 
 # Appended by tools.schemas._rewrite_terminal only when the session has the tools they name: a
 # terminal-only session must not be told to avoid its only file route. Kept last in the description
@@ -1442,7 +1442,9 @@ def _plan_execution(
             if guidance:
                 raise _Rejected(_error_json(guidance, status="error"))
             if timeout and timeout > _effective_foreground_cap():
-                promoted = timeout
+                promoted = timeout  # returns at once, so it holds no turn open
+            elif guidance := foreground_wait_guidance(command, timeout or config["timeout"]):
+                raise _Rejected(_error_json(guidance, status="error"))
     else:
         auto_bg = None
 
@@ -1836,7 +1838,7 @@ TERMINAL_SCHEMA = {
             },
             "timeout": {
                 "type": "integer",
-                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify_on_complete=true (the result says so; do not re-run it).",
+                "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify=true (the result says so; do not re-run it).",
                 "minimum": 1
             },
             "workdir": {

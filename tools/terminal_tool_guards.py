@@ -1,7 +1,7 @@
 """Pre-execution guards for the terminal tool.
 
 Pure functions for command admission, Docker host access, PTY safety, workdir
-validation, the foreground long-lived/background-operator guidance, the
+validation, the foreground long-lived/background-operator and long-sleep guidance, the
 supervised-gateway lifecycle block, and the Windows self-repo git guard.
 Each ``*_block`` helper returns a finished JSON error string, or None when
 the command may proceed. Split out of tools/terminal_tool.py; the origin
@@ -9,17 +9,21 @@ module re-imports every public helper so ``tools.terminal_tool.<name>``
 keeps resolving.
 """
 
+import bisect
 import functools
 import json
 import logging
+import math
 import os
 import re
 import shlex
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
+from tools.process_registry_wait_policy import foreground_wait_can_be_handed_off
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -436,13 +440,13 @@ _FOREGROUND_GUIDANCE = (
         _SHELL_LEVEL_BACKGROUND_RE.search,
         "Foreground command uses shell-level background wrappers (nohup/disown/setsid). "
         "Re-send WITHOUT the wrapper as terminal(command=\"<cmd>\", background=true, "
-        "notify_on_complete=true) so Hermes tracks the process, then run readiness "
+        "notify=true) so Hermes tracks the process, then run readiness "
         "checks and tests in separate commands.",
     ),
     (
         lambda s: _INLINE_BACKGROUND_AMP_RE.search(s) or _TRAILING_BACKGROUND_AMP_RE.search(s),
         "Foreground command uses '&' backgrounding. Re-send WITHOUT the '&' as "
-        "terminal(command=\"<cmd>\", background=true) — add notify_on_complete=true "
+        "terminal(command=\"<cmd>\", background=true) — add notify=true "
         "for bounded jobs — then run health checks and tests in follow-up terminal calls.",
     ),
     (
@@ -472,6 +476,133 @@ def _foreground_background_guidance(command: str) -> str | None:
         return None
     unquoted = _strip_quotes(command)
     return next((msg for hit, msg in _FOREGROUND_GUIDANCE if hit(unquoted)), None)
+
+
+# A foreground sleep holds the whole turn open. In a week of production sessions most long ones only
+# waited to re-read a log (`sleep 390; tail run.log`, `for i in $(seq 38); do grep -q DONE run.log &&
+# break; sleep 10; done`), which background=true + notify=true does without a held turn.
+_FOREGROUND_WAIT_LIMIT_S = 60
+# A loop that probes a local server at up to this interval ends seconds after the port binds,
+# however many tries it allows itself.
+_READINESS_MAX_INTERVAL_S = 15
+_LOCAL_READINESS_RE = re.compile(
+    r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|pg_isready|redis-cli|mysqladmin)\b|\[::1\]|/dev/tcp/")
+# Text the shell does not split into commands: escapes, quotes, backticks, `(( ))` and comments,
+# matched left to right so an apostrophe inside double quotes opens nothing.
+_SHELL_OPAQUE_RE = re.compile(
+    r"\\.|'[^']*'|\"(?:[^\"\\]|\\.)*\"|`[^`]*`|\(\((?:[^()]|\([^()]*\))*\)\)|(?:(?<=\s)|^)#[^\n]*",
+    re.DOTALL | re.MULTILINE)
+_WAIT_SEGMENT_RE = re.compile(r"[^;&|\n]+")
+_SLEEP_ARG_RE = re.compile(r"(\d+\.?\d*|\.\d+|inf(?:inity)?)([smhd]?)")
+_SLEEP_UNIT_S = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+_SEQ_RE = re.compile(r"\bseq\s+(?:-w\s+)?((?:-?\d+\s+){0,2}-?\d+)\s*[)`]")
+_BRACE_RANGE_RE = re.compile(r"\{(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?\}")
+_ARITH_BOUND_RE = re.compile(r"<(=?)\s*(\d+)")
+
+
+@dataclass
+class _Loop:
+    """An open shell loop (or the command itself): how often it runs and how long one pass sleeps."""
+    iterations: float
+    start: int
+    seconds: float = 0.0
+    longest_sleep: float = 0.0
+
+
+def _mask_opaque(match: re.Match) -> str:
+    """Same-length filler, so offsets still index the original text. A comment or a line
+    continuation is blank; anything else stays one word."""
+    text = match.group()
+    return (" " if text.startswith("#") or text == "\\\n" else "x") * len(text)
+
+
+def _sleep_seconds(args: list) -> float:
+    total = 0.0
+    for arg in args:
+        parsed = _SLEEP_ARG_RE.fullmatch(arg.rstrip(")}"))
+        if parsed is None:  # a redirect, or a variable whose value is unknown here
+            break
+        total += float(parsed[1]) * _SLEEP_UNIT_S[parsed[2]]
+    return total
+
+
+def _for_iterations(header: str) -> float:
+    """Passes of a `for` header; a list the shell expands (`$PIDS`, `*.log`) counts its words."""
+    if re.match(r"\W*for\s*\(\(", header):
+        bound = _ARITH_BOUND_RE.search(header)
+        return float(bound[2]) + bool(bound[1]) if bound else math.inf
+    if seq := _SEQ_RE.search(header):
+        numbers = [int(n) for n in seq[1].split()]
+        first, step, last = (numbers[0] if len(numbers) > 1 else 1), (numbers[1] if len(numbers) == 3 else 1), numbers[-1]
+    elif braces := _BRACE_RANGE_RE.search(header):
+        first, last = int(braces[1]), int(braces[2])
+        step = abs(int(braces[3] or 1)) * (1 if last >= first else -1)
+    else:
+        return max(1, len(header.partition(" in ")[2].split()))
+    return max(0, (last - first) // step + 1) if step else math.inf
+
+
+def _close_loop(stack: list, probes: list, end: int) -> None:
+    """Fold the innermost loop's sleep into what encloses it, unless it waits for a local server
+    (*probes*: sorted offsets of the readiness checks in the command)."""
+    loop = stack.pop()
+    has_probe = bisect.bisect_left(probes, loop.start) < bisect.bisect_left(probes, end)
+    if not loop.seconds or not loop.iterations or (has_probe and loop.longest_sleep <= _READINESS_MAX_INTERVAL_S):
+        return
+    stack[-1].seconds += loop.iterations * loop.seconds
+    stack[-1].longest_sleep = max(stack[-1].longest_sleep, loop.longest_sleep)
+
+
+def _foreground_wait_seconds(command: str) -> float:
+    """The longest *command* can spend in `sleep`; infinite for a loop only its condition ends.
+
+    Reads the command's own statements, not what a quoted string runs elsewhere (`ssh host '…'`,
+    `bash -c "…"`). Unknown durations count as nothing: a miss runs as before.
+    """
+    text = strip_inert_heredoc_bodies(command)
+    probes = [match.start() for match in _LOCAL_READINESS_RE.finditer(text)]
+    stack, headers = [_Loop(1, 0)], []  # headers: loops whose `do` has not come yet
+    for segment in _WAIT_SEGMENT_RE.finditer(_SHELL_OPAQUE_RE.sub(_mask_opaque, text)):
+        tokens = segment.group().split()
+        word, args = _command_word(tokens)
+        for token in tokens:
+            keyword = token.lstrip("({").rstrip(")}")
+            if keyword == "for":
+                headers.append(_Loop(_for_iterations(text[segment.start():segment.end()]), segment.start()))
+            elif keyword in ("while", "until"):
+                # `while read …` runs once per input line: work, not a poll.
+                headers.append(_Loop(1 if word == "read" else math.inf, segment.start()))
+            elif keyword == "do" and headers:
+                stack.append(headers.pop())
+            elif keyword == "done" and len(stack) > 1:
+                _close_loop(stack, probes, segment.end())
+            if keyword and keyword not in _TRANSPARENT_PREFIXES:
+                break
+        if word == "sleep":
+            seconds, loop = _sleep_seconds(args), (headers or stack)[-1]
+            loop.seconds += seconds
+            loop.longest_sleep = max(loop.longest_sleep, seconds)
+    while len(stack) > 1:
+        _close_loop(stack, probes, len(text))
+    return stack[0].seconds
+
+
+def foreground_wait_guidance(command: str, timeout: float) -> str | None:
+    """Refusal text for a foreground command that would sleep a minute or more of this turn away
+    (*timeout* ends the call, so it caps the wait), else None. Only where background + notify can
+    replace the wait: see ``process_registry_wait_policy.foreground_wait_can_be_handed_off``."""
+    if "sleep" not in command:
+        return None
+    held = min(_foreground_wait_seconds(command), timeout)
+    if held < _FOREGROUND_WAIT_LIMIT_S or not foreground_wait_can_be_handed_off():
+        return None
+    quoted = json.dumps(command, ensure_ascii=False) if len(command) <= 300 else '"<the same command>"'
+    return (
+        f"Not run: this foreground command can sleep for {held:.0f}s and hold the turn open. Send it as "
+        f"terminal(command={quoted}, background=true, notify=true), then do other work or end your turn: "
+        "its exit starts your next turn with the exit code and output tail. To wait for a job you are "
+        "about to start, start the job itself that way and skip the sleep. Do not split the wait into shorter sleeps."
+    )
 
 
 # `&` spellings that are not backgrounding: and-lists, fd redirects (`2>&1`, `>&2`, `&>`, `&>>`,
