@@ -26,10 +26,50 @@ _LEDGER_OUTCOME = {
 }
 
 
-def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[str]) -> bool:
+def _entry_owned_by_delivery_queue(key: str, value: object, execution_id: str) -> bool:
+    """True ONLY for queued-receipt entries owned by cron.delivery_queue for *execution_id*.
+
+    Bot Chat (``bot-chat:*``) and session wake (``session:*``) receipts carry a ``delivery_id``
+    owned by ``cron.session_delivery_outcome.settle_receipt`` and MUST NOT be cleared when a
+    sibling Photon script-redelivery row settles first.
+    """
+    if key == "canonical":
+        if not isinstance(value, dict):
+            return True
+        rec_exec = value.get("execution_id")
+        return not rec_exec or str(rec_exec) == execution_id
+    if isinstance(value, dict) and not value.get("delivery_id"):
+        return str(value.get("execution_id") or "") == execution_id
+    return False
+
+
+def _merge_delivery_error(existing: Optional[str], incoming: Optional[str]) -> Optional[str]:
+    from cron.jobs_error_text import sanitize_persisted_error
+
+    if not incoming:
+        return existing
+    if not existing:
+        return incoming
+    if incoming in existing:
+        return existing
+    return sanitize_persisted_error(f"{existing}; {incoming}")
+
+
+def _settle_job_record(
+    job_id: str,
+    execution_id: str,
+    delivery_error: Optional[str],
+    *,
+    ledger_outcome: Optional[str] = None,
+) -> bool:
     """Stamp the outcome onto the job only while *execution_id* is still its current run:
-    the ledger's latest attempt for the job AND the job's latest recorded completion."""
-    from cron.executions import latest_execution
+    the ledger's latest attempt for the job AND the job's latest recorded completion.
+
+    Removes ONLY queued receipts belonging to this delivery_queue row so sibling Bot Chat /
+    session-wake receipts remain intact and keep ``last_status = "delivery_queued"`` (and the
+    execution ledger ``queued``) until every lane settles.
+    """
+    from cron.executions import latest_execution, settle_delivery_outcome
     from cron.jobs import _with_job, save_jobs
     from cron.jobs_error_text import sanitize_persisted_error
 
@@ -38,27 +78,71 @@ def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[
     delivery_error = sanitize_persisted_error(delivery_error)
     latest = latest_execution(job_id)
     if latest is None or latest.get("id") != execution_id:
+        if ledger_outcome is not None:
+            settle_delivery_outcome(execution_id, ledger_outcome)
         return False
 
     def apply(jobs, _i, job):
         completions = job.get("canonical_completions") or []
         if not completions or completions[-1] != execution_id:
+            # Drain beat bookkeeping (mark_job_run). Never prematurely lock a no_agent run's
+            # ledger to delivered before we can inspect sibling bot-chat/session receipts.
+            if ledger_outcome is not None and (not job.get("no_agent") or ledger_outcome == "failed"):
+                settle_delivery_outcome(execution_id, ledger_outcome)
             return False
         from cron.prerun_outcome import is_prerun_script_error
-        status = job.get("last_status")
-        if status == "delivery_queued":
+
+        raw_queued = job.get("last_delivery_queued")
+        if isinstance(raw_queued, dict):
+            remaining = {
+                k: v for k, v in raw_queued.items()
+                if not _entry_owned_by_delivery_queue(k, v, execution_id)
+            }
+        else:
+            remaining = {}
+
+        prev_status = job.get("last_status")
+        prev_error = job.get("last_delivery_error")
+        merged_error = _merge_delivery_error(prev_error, delivery_error)
+
+        status = prev_status
+        if status in ("delivery_queued", "delivery_failed"):
             if is_prerun_script_error(job.get("last_error")):
                 status = "error"
+            elif merged_error:
+                status = "delivery_failed"
+            elif remaining:
+                status = "delivery_queued"
             else:
-                status = "delivery_failed" if delivery_error else "ok"
-        if (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
+                status = "ok"
+
+        # Ledger first (mirrors session_delivery_outcome.settle_receipt): keep ledger "queued"
+        # while sibling receipts remain pending without error so a later lane failure can still
+        # record "failed".
+        if ledger_outcome is not None:
+            effective_ledger = (
+                "failed" if merged_error else ("queued" if remaining else ledger_outcome)
+            )
+            if effective_ledger != "queued":
+                settle_delivery_outcome(execution_id, effective_ledger)
+
+        new_queued = remaining or None
+        if (
+            (status, merged_error, new_queued)
+            == (prev_status, prev_error, (raw_queued or None))
+        ):
             return True
         job["last_status"] = status
-        job["last_delivery_error"] = delivery_error
+        job["last_delivery_error"] = merged_error
+        job["last_delivery_queued"] = new_queued
         save_jobs(jobs)
         return True
 
-    return bool(_with_job(job_id, apply, missing=False))
+    res = _with_job(job_id, apply, missing="missing")
+    if res == "missing" and ledger_outcome is not None:
+        settle_delivery_outcome(execution_id, ledger_outcome)
+        return False
+    return bool(res)
 
 
 def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str]]]:
@@ -185,6 +269,9 @@ def record_delivery_result(
         return
     try:
         if not delivery_error:
+            if job.get("_script_redelivery_partial_errors"):
+                # Another target in the same run already failed permanently: do NOT clear job-wide incidents.
+                return
             from cron.incidents import resolve_delivery_incidents
 
             resolve_delivery_incidents(job["id"])
@@ -272,10 +359,7 @@ def settle_queued_delivery(job_id: Optional[str], execution_id: Optional[str]) -
     terminal = _terminal(str(execution_id))
     if terminal is None:
         return False
-    from cron.executions import settle_delivery_outcome
-
-    settle_delivery_outcome(str(execution_id), terminal[0])
-    _settle_job_record(str(job_id), str(execution_id), terminal[1])
+    _settle_job_record(str(job_id), str(execution_id), terminal[1], ledger_outcome=terminal[0])
     return True
 
 

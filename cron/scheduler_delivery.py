@@ -1145,9 +1145,15 @@ def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
     evidence, or None, alongside queued Bot Chat receipts and ``last_delivery_reached_none`` (from the
     transient ``_delivery_reached_none``: no target received a failed delivery). Never raises."""
     new_value = list(unverified_targets) or None
-    queued = {target: receipt for target, receipt in
-              job.get("_bot_chat_delivery_receipts", {}).items()
-              if receipt["status"] in ("queued", "claimed")} or None
+    queued_map = {
+        target: receipt
+        for target, receipt in job.get("_bot_chat_delivery_receipts", {}).items()
+        if receipt.get("status") in ("queued", "claimed")
+    }
+    for target, receipt in job.get("_script_delivery_queued_receipts", {}).items():
+        if receipt.get("status") in ("pending", "delivering", "queued"):
+            queued_map[target] = receipt
+    queued = queued_map or None
     values = {key: value for key, value in {
         "last_delivery_unverified": new_value, "last_delivery_queued": queued,
         "last_delivery_reached_none": job.pop("_delivery_reached_none", None) or None,
@@ -1229,7 +1235,11 @@ class _TargetDelivery:
     # Telegram's "Not connected" is retryable while the bot client rebuilds, permanent when the fatal
     # is not — so the queue gate keys on this flag, not on widening a string set.
     live_retryable: Optional[bool] = None
+    live_uncertain: bool = False  # live adapter send may have landed; NEVER fall through to standalone
+    live_pre_send_unavailable: bool = False  # live adapter proved request never left / pre-send 401
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
+    standalone_pre_send_unavailable: bool = False  # proven pre-send sidecar outage (delivery_state == NONE)
+    resolved_from: str = ""  # target _resolved_from ("home", "origin_fallback", "explicit", etc.)
     run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
     title_only_text: Optional[str] = None  # what the live lane shows instead of the normal text
     reply_header: Optional[str] = None  # the header ``title_only_text`` leaves out, for reply framing
@@ -1461,6 +1471,8 @@ def _live_send_text(
         # adapter's retryable verdict rides DeliverySendError.send_retryable (None if it didn't).
         t.live_error = str(ex)
         t.live_retryable = getattr(ex, "send_retryable", None)
+        t.live_uncertain = bool(getattr(ex, "delivery_uncertain", False))
+        t.live_pre_send_unavailable = bool(getattr(ex, "pre_send_unavailable", False))
         target_errors.append(f"live adapter send failed: {ex}")
         raise
 
@@ -1486,8 +1498,17 @@ def _live_send_text(
         t.live_error = str(err) if err else None
         if isinstance(send_result, dict):
             t.live_retryable = send_result.get("retryable")
+            raw_r = send_result.get("raw_response")
         else:
             t.live_retryable = getattr(send_result, "retryable", None)
+            raw_r = getattr(send_result, "raw_response", None)
+        if isinstance(raw_r, dict):
+            if raw_r.get("delivery") == "uncertain" or raw_r.get("final_uncertain") is True:
+                t.live_uncertain = True
+            if raw_r.get("nothing_sent") is True and (
+                raw_r.get("error_class") == "sidecar_unavailable" or raw_r.get("status_code") == 401
+            ):
+                t.live_pre_send_unavailable = True
         _warn_live_lane_failure(job, msg, t.is_relay)
         target_errors.append(msg)
         return False, False, None
@@ -1664,8 +1685,58 @@ def _deliver_via_live_adapter(
     return delivered
 
 
+_SCRIPT_REDELIVERY_PLATFORMS = frozenset({"photon"})
+_DEFAULT_SCRIPT_REDELIVERY_MAX_AGE_SECONDS = 1800.0
+
+
+def _script_redelivery_admissible(job: dict, t: _TargetDelivery) -> bool:
+    """Strict admission gate for queueing an out-of-process script delivery to deliveries.db.
+
+    Admits ONLY original no_agent script runs with a real execution_id, an allow-listed Photon
+    target, no live transport in this process, and proven pre-send sidecar unavailability —
+    explicitly excluding gateway drains, failure-notice recursion, and unrelated platforms.
+    """
+    return bool(
+        job.get("no_agent")
+        and job.get("execution_id")
+        and not job.get("_from_delivery_queue")
+        and not job.get("_failure_incident_id")
+        and t.transport is None
+        and t.platform_name in _SCRIPT_REDELIVERY_PLATFORMS
+        and not t.standalone_in_flight
+        and t.standalone_pre_send_unavailable
+    )
+
+
+def _script_redelivery_max_age(job: dict) -> float:
+    explicit = job.get("delivery_max_age_seconds")
+    if explicit is not None:
+        try:
+            return max(60.0, float(explicit))
+        except (TypeError, ValueError):
+            pass
+    sched = job.get("schedule")
+    if isinstance(sched, dict) and sched.get("kind") == "interval":
+        mins = sched.get("minutes") or sched.get("every_minutes")
+        try:
+            if mins is not None and float(mins) > 0:
+                return min(_DEFAULT_SCRIPT_REDELIVERY_MAX_AGE_SECONDS, max(300.0, float(mins) * 60.0 * 2.0))
+        except (TypeError, ValueError):
+            pass
+    return _DEFAULT_SCRIPT_REDELIVERY_MAX_AGE_SECONDS
+
+
+def _format_pinned_target(t: _TargetDelivery) -> str:
+    # Preserve bare-platform home routing (mirroring + private-chat semantics) when the
+    # original target resolved from the platform's home channel rather than an explicit id.
+    if t.resolved_from in ("home", "origin_fallback") and not t.thread_id:
+        return t.platform_name
+    return f"{t.platform_name}:{t.chat_id}:{t.thread_id}" if t.thread_id else f"{t.platform_name}:{t.chat_id}"
+
+
 def _deliver_standalone(
     t: _TargetDelivery, content: str, media_files: list, target_errors: list, delivery_errors: list,
+    *, defer_script_error: bool = False,
 ) -> Optional[bool]:
     """Standalone fallback for a target the live lane did not deliver; True once the text was sent,
     in full or in part (a split send that failed after a chunk landed)."""
@@ -1686,10 +1757,19 @@ def _deliver_standalone(
         # contract's NONE (``gateway.platforms._shared.delivery_state``) makes a replay safe.
         from gateway.platforms._shared import NONE, PARTIAL, delivery_state
         state = delivery_state(result)
-        t.standalone_in_flight = t.standalone_in_flight or state != NONE
+        permanent_refusal = bool(result.get("permanent_refusal"))
+        t.standalone_in_flight = t.standalone_in_flight or (state != NONE and not permanent_refusal)
         partial = state == PARTIAL
+        if state == NONE and result.get("error_class") == "sidecar_unavailable":
+            t.standalone_pre_send_unavailable = True
+    else:
+        permanent_refusal = False
     if err is not None:
         target_errors.append(err)
+        if defer_script_error and _script_redelivery_admissible(job, t):
+            # Caller (_deliver_result target loop) will enqueue raw content under real execution_id
+            # and surface target_errors ONLY if enqueue fails or hits an already-terminal row.
+            return False
         delivery_errors.extend(target_errors)
         # A partial split send: replies to the chunks that landed are framed as a past report too.
         record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result or {})
@@ -1701,7 +1781,7 @@ def _deliver_standalone(
                 "Job '%s': NOT queueing %s for post-reconnect redelivery — the standalone "
                 "send may have delivered the payload; a replay could duplicate it",
                 job["id"], t.where)
-        else:
+        elif not permanent_refusal:
             # A satellite profile's worker has no platform token, so standalone cannot stand in
             # for a live adapter that is only waiting to reconnect: keep the payload for that adapter.
             _queue_for_live_reconnect(t, content, media_files, delivery_errors)
@@ -1831,7 +1911,8 @@ def _prepare_target_delivery(
         origin=origin, origin_target=origin_target, origin_user_id=origin_user_id,
         is_dm_target=is_dm_target, mirror_text=mirror_text, mirror_this_target=mirror_this_target,
         in_channel_surface=in_channel_surface, inchannel_continuable=inchannel_continuable,
-        opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready)
+        opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready,
+        resolved_from=str(target.get("_resolved_from") or ""))
 
 
 def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:
@@ -2015,6 +2096,7 @@ def _deliver_result(
     delivery_errors = list(skipped)
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
+    deferred_script_targets: list[tuple[_TargetDelivery, list[str]]] = []
     for target in targets:
         # A failure notice for a platform that hides warning notifications is a suppressed
         # disposition, not a send; requested (non-failure) results are never gated.
@@ -2062,7 +2144,74 @@ def _deliver_result(
         delivered = t.live_adapter_ready and _deliver_via_live_adapter(
             t, t.title_only_text or cleaned_delivery_content, media_files, target_errors=target_errors,
             delivery_errors=delivery_errors, unverified_targets=unverified_targets)
-        reached += bool(delivered or _deliver_standalone(t, cleaned_delivery_content, media_files, target_errors, delivery_errors))
+        if not delivered and t.live_uncertain:
+            # Unconfirmed live failure may have landed; refuse standalone fallback to prevent duplicate.
+            delivery_errors.extend(target_errors)
+            reached += 1
+            continue
+        if delivered:
+            reached += 1
+            continue
+        sa_reached = _deliver_standalone(
+            t, cleaned_delivery_content, media_files, target_errors, delivery_errors,
+            defer_script_error=True,
+        )
+        if not sa_reached and _script_redelivery_admissible(job, t):
+            deferred_script_targets.append((t, list(target_errors)))
+        else:
+            if (
+                not sa_reached
+                and job.get("_from_delivery_queue")
+                and job.get("no_agent")
+                and t.platform_name in _SCRIPT_REDELIVERY_PLATFORMS
+                and not t.live_uncertain
+                and not t.standalone_in_flight
+                and (t.live_pre_send_unavailable or t.standalone_pre_send_unavailable)
+            ):
+                job["_drain_pre_send_unavailable"] = True
+            reached += bool(sa_reached)
+
+    # Enqueue ONE row under the real execution_id with RAW content (preserves attachments & single wrap!)
+    # pinned ONLY to the failed Photon target(s) and exact outcome lane (deliver vs failure_deliver).
+    if deferred_script_targets:
+        from cron.delivery_queue import SCRIPT_REDELIVERY_SOURCE_KIND, enqueue
+        execution_id = str(job["execution_id"])
+        pinned_specs = [_format_pinned_target(td) for td, _ in deferred_script_targets]
+        pinned_lane = ",".join(pinned_specs)
+        queued_job = dict(job)
+        if for_failure:
+            queued_job["failure_deliver"] = pinned_lane
+        else:
+            queued_job["deliver"] = pinned_lane
+        queued_job["_from_delivery_queue"] = True
+        if delivery_errors:
+            queued_job["_script_redelivery_partial_errors"] = list(delivery_errors)
+        try:
+            queued_row = enqueue(
+                execution_id,
+                queued_job,
+                content,
+                for_failure=for_failure,
+                platform=deferred_script_targets[0][0].platform_name,
+                max_age_seconds=_script_redelivery_max_age(job),
+                source_kind=SCRIPT_REDELIVERY_SOURCE_KIND,
+            )
+            if queued_row.get("already_terminal"):
+                # Never turn an already-terminal tombstone/row into a new queued success.
+                for _td, t_errs in deferred_script_targets:
+                    delivery_errors.extend(t_errs)
+            else:
+                receipts = job.setdefault("_script_delivery_queued_receipts", {})
+                for td, _ in deferred_script_targets:
+                    receipts[td.where] = {
+                        "status": queued_row["status"],
+                        "execution_id": execution_id,
+                        "platform": td.platform_name,
+                    }
+        except Exception as eq_exc:
+            logger.warning("Job '%s': failed to enqueue script Photon redelivery: %s", job["id"], eq_exc)
+            for _td, t_errs in deferred_script_targets:
+                delivery_errors.extend(t_errs)
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
