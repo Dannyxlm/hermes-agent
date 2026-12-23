@@ -1,3 +1,6 @@
+import time
+import gc
+import threading
 """Tests for the long-lived gateway heap-trim helper."""
 
 from unittest.mock import Mock
@@ -199,3 +202,119 @@ def test_allocator_only_trim_does_not_suppress_a_forced_collection(monkeypatch):
     assert mem_trim.trim_memory(reason="housekeeping", collect=False) is True
     assert mem_trim.trim_memory(force=True, reason="agent_cache_pressure") is True
     assert calls == ["gc"]
+
+
+class _Cycle:
+    def __init__(self):
+        self.me = self
+
+
+@pytest.mark.parametrize("collect", ["pressure", "idle"])
+def test_full_collections_free_garbage_that_was_frozen_alive_and_keep_the_heap_frozen(monkeypatch, collect):
+    """An automatic collection never sees a frozen cycle again, so these two passes must."""
+    import gc
+    import weakref
+
+    from agent.review_idle_queue import QUEUE
+
+    monkeypatch.setattr(mem_trim, "_idle_collected_for", None)
+    monkeypatch.setattr(QUEUE, "quiet_period", lambda: (mem_trim.IDLE_COLLECT_AFTER_SECONDS, 12.0))
+    agent, settled = _Cycle(), _Cycle()
+    closed = weakref.ref(agent)
+    try:
+        assert mem_trim.freeze_heap() > 0
+        del agent
+        gc.collect()
+        assert closed() is not None, "frozen: out of reach of an ordinary collection"
+
+        if collect == "pressure":
+            mem_trim._last_trim_monotonic = 0.0
+            mem_trim.trim_memory(force=True, reason="cache pressure")
+        else:
+            mem_trim.trim_memory_when_idle(reason="idle")
+        assert closed() is None
+        assert not any(o is settled for o in gc.get_objects()), "the survivors are frozen again"
+    finally:
+        mem_trim.thaw_heap()
+    assert any(o is settled for o in gc.get_objects())
+
+
+def test_a_process_that_never_froze_is_never_frozen_by_a_trim():
+    import gc
+
+    live = _Cycle()
+    mem_trim.trim_memory(force=True, reason="test")
+    mem_trim.thaw_heap()
+    assert any(o is live for o in gc.get_objects())
+def test_collect_garbage_refreezes_on_exception(monkeypatch):
+    """If gc.collect() raises while the heap is frozen, the finally block must keep freeze state consistent."""
+    mem_trim.freeze_heap()
+    try:
+        assert gc.get_freeze_count() > 0
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(mem_trim.gc, "collect", _boom)
+        with pytest.raises(RuntimeError, match="boom"):
+            mem_trim._collect_garbage()
+        assert mem_trim._heap_frozen is True
+        assert gc.get_freeze_count() > 0
+    finally:
+        mem_trim.thaw_heap()
+        assert gc.get_freeze_count() == 0
+
+
+def test_thaw_heap_racing_collect_garbage_never_leaves_orphaned_freeze(monkeypatch):
+    """Serializing _collect_garbage and thaw_heap prevents a TOCTOU orphaned freeze after shutdown."""
+    mem_trim.freeze_heap()
+    entered = threading.Event()
+    release = threading.Event()
+    real_collect = gc.collect
+
+    def _blocking_collect(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        return real_collect(*args, **kwargs)
+
+    monkeypatch.setattr(mem_trim.gc, "collect", _blocking_collect)
+    t_collect = threading.Thread(target=mem_trim._collect_garbage)
+    t_collect.start()
+    assert entered.wait(timeout=5)
+
+    thaw_started = threading.Event()
+
+    def _run_thaw():
+        thaw_started.set()
+        mem_trim.thaw_heap()
+
+    t_thaw = threading.Thread(target=_run_thaw)
+    t_thaw.start()
+    assert thaw_started.wait(timeout=5)
+    for _ in range(100):
+        time.sleep(0)
+    release.set()
+    t_collect.join(timeout=5)
+    t_thaw.join(timeout=5)
+
+    assert mem_trim._heap_frozen is False
+    assert gc.get_freeze_count() == 0
+
+
+def test_reentrant_trim_memory_inside_finalizer_does_not_deadlock(monkeypatch):
+    """A __del__ finalizer calling trim_memory() during our gc.collect() must return False without deadlocking."""
+    reentrant_results = []
+
+    class _Cycle:
+        def __del__(self):
+            reentrant_results.append(mem_trim.trim_memory(force=True, reason="from_finalizer", collect=False))
+
+    a, b = _Cycle(), _Cycle()
+    a.other = b
+    b.other = a
+    del a, b
+
+    mem_trim._last_trim_monotonic = 0.0
+    mem_trim._last_alloc_trim_monotonic = 0.0
+    mem_trim.trim_memory(force=True, reason="outer", collect=True)
+    assert reentrant_results and all(r is False for r in reentrant_results)

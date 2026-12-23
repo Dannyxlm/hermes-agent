@@ -42,7 +42,7 @@ logger = logging.getLogger("gateway.run")
 # restart helper's environment).
 STOP_PATH_MODULES = (
     "cron.jobs", "cron.scheduler",
-    "gateway.config_loader", "gateway.drain_control", "gateway.host_rendezvous", "gateway.lifecycle_ledger",
+    "gateway.config_loader", "gateway.drain_control", "gateway.gc_tuning", "gateway.host_rendezvous", "gateway.lifecycle_ledger",
     "gateway.restart_loop_guard", "gateway.restart_notice", "gateway.restart_watcher_env",
     "gateway.restart_when_idle", "gateway.run_api", "gateway.run_fast_boot", "gateway.session_acp_lifecycle",
     "gateway.session_hosted_service", "gateway.session_llm_oneshot", "gateway.shutdown_budget", "gateway.shutdown_flush", "gateway.status",
@@ -1145,10 +1145,16 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                 # gateway (chat -q, TUI) only uses the native WebSocket; it mounts on first request.
                 from gateway.run_api import warm_gateway_dashboard
                 warm_gateway_dashboard(runner)
+                from gateway.gc_tuning import tune_gateway_gc
+                tune_gateway_gc(runner)
             await wait_gateway_runtime(runner)
         finally:
             try:
                 from contextlib import suppress
+                # First: the cancelled warm-up must not freeze the heap of a gateway that is stopping.
+                with suppress(Exception):
+                    from gateway.gc_tuning import restore_gateway_gc
+                    restore_gateway_gc(runner)
                 with suppress(Exception):
                     from gateway.run_api import cancel_gateway_dashboard_warmup
                     cancel_gateway_dashboard_warmup(runner)

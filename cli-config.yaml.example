@@ -1421,6 +1421,12 @@ gateway:
   # An invalid value or unavailable uvloop.run logs a warning and falls back to asyncio.
   # event_loop: "asyncio"
 
+  # Shorter garbage-collection pauses. gc_freeze hides the heap built at startup from
+  # automatic collections; gc_thresholds are Python's gc.set_threshold values (all >= 1).
+  # To go back to Python's own behaviour: gc_freeze: false, gc_thresholds: [2000, 10, 10].
+  # gc_freeze: true
+  # gc_thresholds: [2000, 10, 50]
+
   # Loopback port of the private listener the CLI, TUI and Desktop use when the
   # Webapp is off. 0 = ephemeral. Pin it for an SSH PermitOpen rule or an OS
   # sandbox that allows only known loopback ports.
