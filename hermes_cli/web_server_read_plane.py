@@ -20,6 +20,7 @@ Security invariants:
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager, closing
 from functools import partial
 import logging
@@ -35,7 +36,14 @@ from starlette.routing import Route
 
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
-from hermes_cli.route_metrics import RouteMetrics, RouteMetricsMiddleware
+from hermes_cli.route_metrics import (
+    EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
+    EVENT_LOOP_LAG_WATCHDOG_WARN_S,
+    METRICS,
+    RouteMetrics,
+    RouteMetricsMiddleware,
+    install_event_loop_lag_monitor,
+)
 from hermes_cli.web_server_boundary import (
     DashboardAuthRefusal,
     _dashboard_public_hosts,
@@ -175,14 +183,56 @@ def _configure_read_plane_auth(app: FastAPI, *, bound_host: str, webapp_home: Pa
 
 @asynccontextmanager
 async def _read_plane_lifespan(app: FastAPI):
-    """Minimal read-only lifespan: zero background services; RouteMetricsMiddleware owns its reporter."""
+    """Minimal read-only lifespan: zero disk writes; installs 250 ms event-loop lag watchdog."""
+    metrics = getattr(app.state, "route_metrics", None) or METRICS
+    cancel_lag_monitor = install_event_loop_lag_monitor(
+        asyncio.get_running_loop(),
+        interval_s=EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
+        warn_threshold_s=EVENT_LOOP_LAG_WATCHDOG_WARN_S,
+        logger=_log,
+        metrics=metrics,
+        capture_stack=True,
+        role="read_plane",
+    )
     try:
         yield
     finally:
+        cancel_lag_monitor()
         undo = getattr(app.state, "_undo_own_sign_in", None)
         app.state._undo_own_sign_in = None
         if undo is not None:
             undo()
+
+
+def _configure_read_plane_logging(stream=None) -> tuple[logging.Logger, logging.Logger]:
+    """Emit ``route_metrics`` INFO and read-plane watchdog WARNINGs to stderr/journald.
+
+    Never opens any log file under HOME / HERMES_HOME because the systemd unit runs under
+    ``ProtectHome=read-only``.
+    """
+    target_stream = sys.stderr if stream is None else stream
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    def _attach(name: str, level: int) -> logging.Logger:
+        log = logging.getLogger(name)
+        log.setLevel(level)
+        existing = [h for h in log.handlers if getattr(h, "_hermes_read_plane_journal", False)]
+        if existing:
+            for handler in existing:
+                if hasattr(handler, "setStream"):
+                    handler.setStream(target_stream)
+        else:
+            handler = logging.StreamHandler(target_stream)
+            handler.setLevel(level)
+            handler.setFormatter(formatter)
+            handler._hermes_read_plane_journal = True  # type: ignore[attr-defined]
+            log.addHandler(handler)
+        log.propagate = False
+        return log
+
+    metrics_log = _attach("hermes_cli.web_server.route_metrics", logging.INFO)
+    rp_log = _attach("hermes_cli.web_server_read_plane", logging.INFO)
+    return metrics_log, rp_log
 
 
 def _delegate() -> None:
@@ -456,6 +506,7 @@ def run_read_plane(host: str = "127.0.0.1", port: int = 9121) -> None:
     except Exception as exc:  # health: allow BLE001 -- mirror dashboard startup; fail-closed gate enforces missing providers
         _log.warning("Plugin discovery failed during read-plane startup: %s", exc)
 
+    _configure_read_plane_logging()
     app = create_read_plane_app(bound_host=host, bound_port=port)
 
     import uvicorn

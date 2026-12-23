@@ -228,6 +228,12 @@ async def http_lifespan(app: FastAPI):
     """The gateway already owns schema, rooms, scheduler and model services."""
     from contextlib import AsyncExitStack
 
+    from hermes_cli.route_metrics import (
+        EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
+        EVENT_LOOP_LAG_WATCHDOG_WARN_S,
+        METRICS,
+        install_event_loop_lag_monitor,
+    )
     from hermes_cli.web_server import _dashboard_selftest_loop
     from hermes_cli.web_server_chat import PTY_REGISTRY
     from hermes_cli.web_server_surface import policy
@@ -237,6 +243,15 @@ async def http_lifespan(app: FastAPI):
     app.state.pty_active_session_files = {}
     app.state.chat_argv_lock = asyncio.Lock()
     PTY_REGISTRY.reopen()  # a prior lifespan's close_all() refuses spawns until reopened
+    cancel_lag_monitor = install_event_loop_lag_monitor(
+        asyncio.get_running_loop(),
+        interval_s=EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
+        warn_threshold_s=EVENT_LOOP_LAG_WATCHDOG_WARN_S,
+        logger=logger,
+        metrics=METRICS,
+        capture_stack=True,
+        role="gateway",
+    )
     tasks = [
         asyncio.create_task(run_reaper(PTY_REGISTRY), name="gateway-api-pty-reaper"),
         asyncio.create_task(_dashboard_selftest_loop(), name="gateway-api-selftest"),
@@ -258,6 +273,7 @@ async def http_lifespan(app: FastAPI):
                 await surface.enter_async_context(watch_store())
             yield
     finally:
+        cancel_lag_monitor()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

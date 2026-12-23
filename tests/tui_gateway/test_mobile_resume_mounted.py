@@ -152,20 +152,30 @@ def test_negotiated_versions_follow_the_mounted_rpc_and_http_handlers(phone, mon
     params = {'session_id': _CHAT, 'have_row_id': baseline['tip_row_id'], 'have_cursor': baseline['history_cursor']}
     with phone.socket() as ws:
         versions = _call(ws, 'mobile.capabilities')['result']['feature_versions']
-        assert versions['resume_delta'] == versions['flight_recorder_extensions'] == versions['location_pulse'] == 1
+        assert versions['resume_delta'] == versions['location_pulse'] == 1
+        assert versions['flight_recorder_extensions'] == 2
         frame = _call(ws, 'session.resume', **params, defer_history=True, omit_messages=True)
         assert frame['result']['delta_rows'] == []
     assert phone.client.post(_INGEST, json={}).status_code == 401
 
     with phone.socket('FixtureBrowser/1') as ws:
         versions = _call(ws, 'mobile.capabilities')['result']['feature_versions']
-        assert 'resume_delta' not in versions and versions['flight_recorder_extensions'] == 1
+        assert 'resume_delta' not in versions and versions['flight_recorder_extensions'] == 2
         frame = _call(ws, 'session.resume', **params)
         assert frame['error']['code'] == 4001
         assert frame['error']['data']['reason'] == 'invalid_params'
 
-    # A mounted v1 batch alone cannot promise the flag receiver. Neither legacy spelling counts.
+    # Removing only v2/flag downgrades advertised version cleanly to 1 (v1 still intact).
     routes = phone.app.router.routes
+    monkeypatch.setattr(
+        phone.app.router, 'routes',
+        [r for r in routes if getattr(r, 'path', '') != '/api/plugins/cloudseed_mobile/flight-recorder/v2/flag'],
+    )
+    with phone.socket() as ws:
+        versions = _call(ws, 'mobile.capabilities')['result']['feature_versions']
+        assert versions['flight_recorder_extensions'] == 1
+
+    # A mounted v1 batch alone cannot promise the flag receiver. Neither legacy spelling counts.
     missing = {_HISTORY, '/api/plugins/cloudseed_mobile/flight-recorder/v1/flag'}
     monkeypatch.setattr(phone.app.router, 'routes', [r for r in routes if getattr(r, 'path', '') not in missing])
     with phone.socket() as ws:
@@ -241,7 +251,7 @@ async def test_recorder_probe_checks_bound_profile_and_requires_readable_consent
     sibling = home / 'profiles' / 'fixture-sibling'
     sibling.mkdir(parents=True)
     (sibling / 'config.yaml').write_text('plugins:\n  disabled: [cloudseed_mobile]\n')
-    assert await versions(home) == {'flight_recorder_extensions': 1}
+    assert await versions(home) == {'flight_recorder_extensions': 2}
     assert await versions(sibling) == {}
 
     def unreadable():
@@ -266,7 +276,7 @@ def test_tagged_config_fallback_withholds_recorder_until_read_recovers(phone):
     params = dict(session_id=_CHAT, defer_history=True, omit_messages=True)
     with phone.socket() as ws:
         before = _call(ws, 'mobile.capabilities')['result']
-        assert before['feature_versions']['flight_recorder_extensions'] == 1
+        assert before['feature_versions']['flight_recorder_extensions'] == 2
         path.write_text('plugins: [\n')
         fallback = load_config_readonly()
         assert isinstance(fallback, FailedConfigRead)
@@ -340,7 +350,7 @@ def test_versioned_recorder_alias_uses_same_mounted_owner_profile_and_store(phon
         (profile / 'config.yaml').write_text(config)
 
     with phone.socket() as ws:
-        assert _call(ws, 'mobile.capabilities')['result']['feature_versions']['flight_recorder_extensions'] == 1
+        assert _call(ws, 'mobile.capabilities')['result']['feature_versions']['flight_recorder_extensions'] == 2
 
     body = recorder_body(action, profile=enabled.name)
     for path in (alias, legacy):

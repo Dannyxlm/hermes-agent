@@ -320,7 +320,7 @@ def test_allowlists_match_the_app_schema_exactly():
     assert fr.ERROR_DOMAINS == {'url', 'posix', 'cocoa', 'transport', 'auth', 'http', 'decoding', 'rpc', 'app'}
     assert set(fr.KINDS) == {'lifecycle', 'screen', 'tap', 'rpc', 'http', 'error', 'span', 'connection',
                              'metrickit', 'bg_refresh', 'bg_schedule', 'network', 'push', 'push_tap',
-                             'live_activity'}
+                             'live_activity', 'memory_jump', 'session_summary'}
 
 
 @pytest.mark.parametrize('index,mutation', [
@@ -620,6 +620,84 @@ def test_o1_bg_refresh_failed_reasons_accepted(client, reason):
     {'kind': 'bg_schedule', 't': T, 'outcome': 'submitted', 'earliest_s': True},
 ])
 def test_o1_invalid_fields_drop_only_the_event(client, invalid_event):
+    c, root = client
+    good = events()[0]
+    assert_event_dropped(c, root, [good, invalid_event], [good])
+
+
+# ---- Ava 3.31.3 B1: flight_recorder_extensions v2 (hitches, peak memory, lightweight beacon) ----
+
+def v2_events():
+    return [
+        {'kind': 'span', 't': T, 'name': 'ScrollInteraction', 'outcome': 'ok', 'ms': 620, 'screen': 'chat',
+         'attrs': {'frames': '72', 'hitches': '2', 'hitch_ms': '34', 'longest_gap_ms': '21'}},
+        {'kind': 'span', 't': T + 1, 'name': 'LaunchInboxContent', 'outcome': 'abandoned', 'ms': 4200,
+         'screen': 'inbox', 'attrs': {'bg_launch': 'true', 'fg_delay_ms': '3900', 'reason': 'delayed_foreground'}},
+        {'kind': 'span', 't': T + 2, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 85,
+         'screen': 'chat', 'session_id': SESSION,
+         'attrs': {'already_visible': 'true', 'not_modified': 'true', 'new_rows': '0'}},
+        {'kind': 'memory_jump', 't': T + 3, 'peak_memory_jump_mb': 142, 'peak_memory_mb': 410,
+         'screen': 'desktop', 'from_screen': 'chat', 'session_id': SESSION},
+        {'kind': 'screen', 't': T + 4, 'screen': 'files', 'peak_memory_mb': 260, 'peak_memory_jump_mb': 110},
+        {'kind': 'lifecycle', 't': T + 5, 'state': 'memory_warning', 'screen': 'chat',
+         'peak_memory_mb': 612, 'peak_memory_jump_mb': 185},
+        {'kind': 'bg_refresh', 't': T + 6, 'trigger': 'scheduled', 'outcome': 'no_data', 'ms': 65,
+         'auth_ms': 5, 'widget_fetch_ms': 48, 'prewarm_ms': 0, 'save_ms': 2, 'pages': 1, 'not_modified': True},
+        {'kind': 'session_summary', 't': T + 7, 'mode': 'lightweight', 'duration_s': 312,
+         'screen': 'chat', 'hitches': 3, 'hitch_ms': 110, 'longest_hitch_ms': 48,
+         'peak_memory_mb': 295, 'peak_memory_jump_mb': 105, 'peak_memory_screen': 'desktop',
+         'anomaly_count': 1,
+         'http_routes': {'/api/sessions/{session_id}/messages': {'count': 4, 'errors': 0, 'not_modified': 2,
+                                                                 'bytes': 48000, 'p50_ms': 60, 'p95_ms': 140, 'max_ms': 140}},
+         'rpc_methods': {'inbox.list': {'count': 3, 'errors': 0, 'p50_ms': 35, 'p95_ms': 60, 'max_ms': 60}},
+         'spans': {'ChatOpenContent': {'count': 2, 'ok': 2, 'abandoned': 0, 'p50_ms': 120, 'p95_ms': 145, 'max_ms': 145}}},
+    ]
+
+
+def test_v2_extensions_ingest_via_v2_v1_and_legacy_preserving_immutable_envelope_and_322_downgrade(client):
+    c, root = client
+    evs = v2_events()
+    # Envelope remains immutable: extra top-level mode key MUST still be rejected with 400.
+    assert c.post(P + '/v2/batch', json=batch(seq=0, evs=evs, mode='lightweight')).status_code == 400
+    assert c.post(P + '/batch', json=batch(seq=0, evs=evs, mode='lightweight')).status_code == 400
+    # Valid schema=1 envelope ingests via /v2/batch and deduplicates identically across /v1/batch & /batch.
+    resp = c.post(P + '/v2/batch', json=batch(seq=0, evs=evs))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()['accepted'] == len(evs)
+    assert resp.json()['dropped_invalid_events'] == 0
+    assert resp.json()['dropped_unknown_spans'] == 0
+    for alias in (P + '/v1/batch', P + '/batch'):
+        dup = c.post(alias, json=batch(seq=0, evs=evs))
+        assert dup.status_code == 200 and dup.json()['duplicate'] is True
+        assert dup.json()['receipt_id'] == resp.json()['receipt_id']
+    # Legacy 3.22 batch continues ingesting cleanly on the same store.
+    legacy = c.post(P + '/batch', json=batch(seq=1, evs=events(), app_build='2026100705'))
+    assert legacy.status_code == 200 and legacy.json()['accepted'] == len(events())
+    [day] = (root / 'events').iterdir()
+    records = [json.loads(line) for line in day.read_text().splitlines()]
+    assert records[0]['events'] == evs
+    assert records[1]['events'] == events()
+
+
+@pytest.mark.parametrize('invalid_event', [
+    {'kind': 'span', 't': T, 'name': 'ScrollInteraction', 'outcome': 'ok', 'ms': 100, 'attrs': {'frames': '-1'}},
+    {'kind': 'span', 't': T, 'name': 'ScrollInteraction', 'outcome': 'ok', 'ms': 100, 'attrs': {'hitches': '01'}},
+    {'kind': 'span', 't': T, 'name': 'ScrollInteraction', 'outcome': 'ok', 'ms': 100, 'attrs': {'longest_gap_ms': 'fast'}},
+    {'kind': 'span', 't': T, 'name': 'LaunchInboxContent', 'outcome': 'abandoned', 'ms': 100, 'attrs': {'bg_launch': '1'}},
+    {'kind': 'span', 't': T, 'name': 'ChatReturnToFresh', 'outcome': 'ok', 'ms': 10, 'attrs': {'already_visible': 'yes'}},
+    {'kind': 'memory_jump', 't': T, 'peak_memory_jump_mb': True, 'screen': 'chat'},
+    {'kind': 'memory_jump', 't': T, 'peak_memory_jump_mb': 120, 'screen': 'free text'},
+    {'kind': 'session_summary', 't': T, 'mode': 'verbose', 'duration_s': 10},
+    {'kind': 'session_summary', 't': T, 'mode': 'lightweight', 'duration_s': -1},
+    {'kind': 'session_summary', 't': T, 'mode': 'lightweight', 'duration_s': 60,
+     'http_routes': {'/api/x?secret=1': {'count': 1}}},
+    {'kind': 'session_summary', 't': T, 'mode': 'lightweight', 'duration_s': 60,
+     'rpc_methods': {'inbox.list': {'count': 1, 'note': SENTINEL}}},
+    {'kind': 'session_summary', 't': T, 'mode': 'lightweight', 'duration_s': 60,
+     'spans': {'UnknownSpan': {'count': 1}}},
+    {'kind': 'bg_refresh', 't': T, 'trigger': 'scheduled', 'outcome': 'no_data', 'ms': 50, 'not_modified': 'true'},
+])
+def test_v2_invalid_events_are_isolated_and_content_free(client, invalid_event):
     c, root = client
     good = events()[0]
     assert_event_dropped(c, root, [good, invalid_event], [good])

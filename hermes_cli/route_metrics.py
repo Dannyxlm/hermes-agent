@@ -14,9 +14,12 @@ import inspect
 import json
 import logging
 import math
+import os
 import re
+import sys
 import threading
 import time
+import traceback
 
 _LOG = logging.getLogger("hermes_cli.web_server.route_metrics")
 # Leading product token only; whatever follows the first space is never read.
@@ -165,6 +168,9 @@ EVENT_LOOP_LAG_INTERVAL_S = 0.5
 EVENT_LOOP_LAG_WARN_S = 0.75
 EVENT_LOOP_STALL_WARN_S = 5.0
 EVENT_LOOP_LAG_LOG_WINDOW_S = 10.0
+EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S = 0.1
+EVENT_LOOP_LAG_WATCHDOG_WARN_S = 0.25
+EVENT_LOOP_LAG_STACK_COOLDOWN_S = 300.0
 _RPC: ContextVar[_RPCObservation | None] = ContextVar("route_metrics_rpc", default=None)
 _HTTP: ContextVar[_HTTPObservation | None] = ContextVar("route_metrics_http", default=None)
 _CONNECTION: ContextVar[tuple[RouteMetrics, tuple[str, str]] | None] = ContextVar("route_metrics_connection", default=None)
@@ -432,6 +438,17 @@ def _instrument_route_list(routes) -> None:
             _instrument_route_list(sub_routes)
 
 
+def _format_thread_stack(thread_id: int, *, max_frames: int = 12) -> str | None:
+    """Content-free stack trace (file basename, line, function) for *thread_id*."""
+    frame = sys._current_frames().get(thread_id)
+    if frame is None:
+        return None
+    extracted = traceback.extract_stack(frame, limit=max_frames)
+    if not extracted:
+        return None
+    return " -> ".join(f"{os.path.basename(item.filename)}:{item.lineno}({item.name})" for item in extracted)
+
+
 def install_event_loop_lag_monitor(
     loop,
     *,
@@ -441,6 +458,9 @@ def install_event_loop_lag_monitor(
     log_window_s: float = EVENT_LOOP_LAG_LOG_WINDOW_S,
     logger: logging.Logger = _LOG,
     metrics: RouteMetrics = METRICS,
+    capture_stack: bool = False,
+    stack_cooldown_s: float = EVENT_LOOP_LAG_STACK_COOLDOWN_S,
+    role: str | None = None,
 ):
     """Schedule a cheap ``call_later`` monitor that warns and records bounded lag metrics.
 
@@ -448,13 +468,18 @@ def install_event_loop_lag_monitor(
     Preserves the legacy ``event loop stalled`` message (matched by ``scripts/iso-certify.py``)
     strictly at ``stall_threshold_s`` (5.0 s), and emits a distinct rate-limited
     ``event loop lag`` warning (at most once per ``log_window_s`` with an event count)
-    at ``warn_threshold_s`` (0.75 s).
+    at ``warn_threshold_s``. When ``capture_stack=True``, a lightweight daemon helper thread
+    captures the event-loop thread's content-free Python frame chain while the loop is blocked.
     """
     cancelled = False
     handle = None
     last_lag_log_at: float | None = None
     suppressed_count = 0
     window_max_drift = 0.0
+    heartbeat = [time.monotonic()]
+    stop_event = threading.Event()
+    watchdog_thread: threading.Thread | None = None
+    loop_thread_id = threading.get_ident()
 
     def _tick(expected: float) -> None:
         nonlocal handle, last_lag_log_at, suppressed_count, window_max_drift
@@ -462,6 +487,7 @@ def install_event_loop_lag_monitor(
             return
         now = loop.time()
         drift = now - expected
+        heartbeat[0] = time.monotonic()
         # Reschedule before any logging or metric work so an exception never ends the chain.
         handle = loop.call_later(interval_s, _tick, now + interval_s)
         if drift < warn_threshold_s:
@@ -485,11 +511,48 @@ def install_event_loop_lag_monitor(
 
     handle = loop.call_later(interval_s, _tick, loop.time() + interval_s)
 
+    if capture_stack:
+        poll_s = max(0.02, min(interval_s, warn_threshold_s / 2.0))
+        block_threshold_s = interval_s + warn_threshold_s
+        role_label = role or "http"
+
+        def _watchdog_loop() -> None:
+            last_stack_at = -stack_cooldown_s
+            last_dumped_beat = -1.0
+            while not stop_event.wait(poll_s):
+                beat = heartbeat[0]
+                now_mono = time.monotonic()
+                blocked_s = now_mono - beat
+                if blocked_s < block_threshold_s:
+                    continue
+                if beat == last_dumped_beat or (now_mono - last_stack_at) < stack_cooldown_s:
+                    continue
+                last_dumped_beat = beat
+                last_stack_at = now_mono
+                stack = _format_thread_stack(loop_thread_id)
+                try:
+                    logger.warning(
+                        "event loop watchdog (%s) blocked %.2fs (threshold %.2fs) stack=%s",
+                        role_label, blocked_s, warn_threshold_s, stack or "unavailable",
+                    )
+                except Exception:  # health: allow BLE001 -- watchdog helper must never crash on logger failure
+                    pass
+
+        watchdog_thread = threading.Thread(
+            target=_watchdog_loop,
+            name=f"event-loop-watchdog-{role_label}",
+            daemon=True,
+        )
+        watchdog_thread.start()
+
     def _cancel() -> None:
         nonlocal cancelled
         cancelled = True
+        stop_event.set()
         if handle is not None:
             handle.cancel()
+        if watchdog_thread is not None and watchdog_thread is not threading.current_thread():
+            watchdog_thread.join(timeout=0.2)
 
     return _cancel
 

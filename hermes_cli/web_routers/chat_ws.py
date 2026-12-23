@@ -724,10 +724,22 @@ async def _advertise_flight_recorder(ws: WebSocket, result: dict[str, Any]) -> N
     from hermes_cli.config_backend import ConfigBackendUnavailable
 
     try:
+        v1_versions: list[int] = []
         for action in ("batch", "flag"):
             ingest = _mounted_http_endpoint(ws, "POST", f"/api/plugins/cloudseed_mobile/flight-recorder/v1/{action}")
-            if getattr(ingest, "flight_recorder_extensions", None) != 1:
+            ver = getattr(ingest, "flight_recorder_extensions", None)
+            if type(ver) is not int or ver < 1:
                 return
+            v1_versions.append(ver)
+        advertised_version = 1
+        v2_versions: list[int] = []
+        for action in ("batch", "flag"):
+            ingest = _mounted_http_endpoint(ws, "POST", f"/api/plugins/cloudseed_mobile/flight-recorder/v2/{action}")
+            ver = getattr(ingest, "flight_recorder_extensions", None)
+            if type(ver) is int and ver >= 2:
+                v2_versions.append(ver)
+        if len(v2_versions) == 2:
+            advertised_version = min(min(v1_versions), min(v2_versions))
         from hermes_cli.web_server_dashboard import _plugin_api_request_refused
         from hermes_cli.web_server_plugin_profiles import in_process_router_refused
 
@@ -741,7 +753,7 @@ async def _advertise_flight_recorder(ws: WebSocket, result: dict[str, Any]) -> N
         _log.warning("Optional flight recorder availability probe failed")
         return
     result["features"].append("flight_recorder_extensions")
-    result["feature_versions"]["flight_recorder_extensions"] = 1
+    result["feature_versions"]["flight_recorder_extensions"] = advertised_version
 
 
 _ws_discovery_starter = threading.Lock()

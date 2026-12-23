@@ -261,3 +261,111 @@ def test_p2_2_route_instrumentation_fails_open_warns_once_and_never_retries(monk
     row = next(r for r in rows if r["label"] == ["http", "/api/ping", "phone", "20261208", "2xx"])
     assert row["count"] == 2
     assert "queue_p50_ms" not in row and "handler_p50_ms" not in row
+
+
+def test_event_loop_watchdog_250ms_captures_blocked_stack_and_stops_cleanly(caplog):
+    import asyncio
+    import time
+    from hermes_cli import route_metrics
+
+    assert route_metrics.EVENT_LOOP_LAG_WATCHDOG_WARN_S == 0.25
+    metrics = route_metrics.RouteMetrics(role="gateway")
+    log = logging.getLogger("test.event_loop_watchdog_stack")
+
+    def _deliberate_blocking_frame():
+        time.sleep(0.42)
+
+    async def _run():
+        cancel = route_metrics.install_event_loop_lag_monitor(
+            asyncio.get_running_loop(),
+            interval_s=0.05,
+            warn_threshold_s=0.25,
+            stack_cooldown_s=60.0,
+            logger=log,
+            metrics=metrics,
+            capture_stack=True,
+            role="gateway",
+        )
+        try:
+            await asyncio.sleep(0.06)
+            _deliberate_blocking_frame()
+            await asyncio.sleep(0.08)
+        finally:
+            cancel()
+
+    with caplog.at_level("WARNING", logger="test.event_loop_watchdog_stack"):
+        asyncio.run(_run())
+
+    messages = [r.message for r in caplog.records]
+    assert any("event loop watchdog (gateway) blocked" in m and "_deliberate_blocking_frame" in m for m in messages), messages
+    assert any("event loop lag" in m for m in messages), messages
+
+
+def test_read_plane_logging_emits_route_metrics_to_stream_without_home_writes(tmp_path, monkeypatch):
+    import io
+    from hermes_cli import route_metrics, web_server_read_plane
+
+    readonly_home = tmp_path / "ro-home"
+    readonly_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(readonly_home))
+    stream = io.StringIO()
+    metrics_log, rp_log = web_server_read_plane._configure_read_plane_logging(stream=stream)
+    try:
+        assert metrics_log.level == logging.INFO
+        assert rp_log.level == logging.INFO
+        m = route_metrics.RouteMetrics(role="read_plane")
+        m.record(("http", "/api/sessions/{session_id}/messages", "phone", "20261222", "2xx"), 18.0, 2048)
+        m.emit_summary()
+        rp_log.warning("event loop watchdog (read_plane) blocked 0.35s stack=test.py:1(fn)")
+        output = stream.getvalue()
+        assert "route_metrics" in output
+        assert '"role":"read_plane"' in output
+        assert "event loop watchdog (read_plane)" in output
+        # Zero files created under HERMES_HOME (ProtectHome=read-only safe).
+        assert list(readonly_home.iterdir()) == []
+    finally:
+        for log in (metrics_log, rp_log):
+            log.handlers[:] = [h for h in log.handlers if not getattr(h, "_hermes_read_plane_journal", False)]
+            log.propagate = True
+
+
+def test_gateway_http_and_read_plane_lifespans_install_250ms_watchdog(monkeypatch):
+    import asyncio
+    from hermes_cli import route_metrics, web_server_app, web_server_read_plane
+
+    installed = []
+    cancelled = []
+
+    def _fake_install(loop, **kwargs):
+        installed.append(kwargs)
+        return lambda: cancelled.append(kwargs.get("role"))
+
+    monkeypatch.setattr(route_metrics, "install_event_loop_lag_monitor", _fake_install)
+    monkeypatch.setattr(web_server_read_plane, "install_event_loop_lag_monitor", _fake_install)
+    monkeypatch.setattr(web_server_app, "_list_cloud_machines_at_boot", lambda: None)
+
+    async def _noop_loop(*_a, **_kw):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(web_server_app, "run_reaper", _noop_loop)
+    monkeypatch.setattr("hermes_cli.web_server._dashboard_selftest_loop", _noop_loop)
+
+    async def _run():
+        gw_app = FastAPI()
+        gw_app.state.gateway_runner = object()
+        async with web_server_app.http_lifespan(gw_app):
+            pass
+
+        rp_app = FastAPI()
+        rp_app.state.route_metrics = route_metrics.RouteMetrics(role="read_plane")
+        async with web_server_read_plane._read_plane_lifespan(rp_app):
+            pass
+
+    asyncio.run(_run())
+
+    roles = {entry.get("role"): entry for entry in installed}
+    assert set(roles) == {"gateway", "read_plane"}
+    for role in ("gateway", "read_plane"):
+        assert roles[role]["warn_threshold_s"] == 0.25
+        assert roles[role]["capture_stack"] is True
+    assert set(cancelled) == {"gateway", "read_plane"}
