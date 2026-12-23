@@ -1145,11 +1145,16 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                 # gateway (chat -q, TUI) only uses the native WebSocket; it mounts on first request.
                 from gateway.run_api import warm_gateway_dashboard
                 warm_gateway_dashboard(runner)
+                from gateway.gc_tuning import tune_gateway_gc
+                tune_gateway_gc(runner)
             await wait_gateway_runtime(runner)
         finally:
             try:
                 from contextlib import suppress
                 with suppress(Exception):
+                    # First: the cancelled warm-up must not freeze the heap of a gateway that is stopping.
+                    from gateway.gc_tuning import restore_gateway_gc
+                    restore_gateway_gc(runner)
                     from gateway.run_api import cancel_gateway_dashboard_warmup
                     cancel_gateway_dashboard_warmup(runner)
                 await runner.stop()

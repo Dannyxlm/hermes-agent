@@ -227,6 +227,32 @@ stamp is more than 120 s old, `hermes gateway status` prints
 for N s …` and the dashboard badge reads **Heartbeat stale** — the "looks
 running but nothing is scheduled" case. Restart the gateway.
 
+### Garbage-collection pauses
+
+Python's full garbage collections stop every thread while they walk the heap,
+which can take a second on a large gateway. Once a gateway you start or
+supervise (`hermes gateway run`, a service) has finished starting, it hides the
+heap it built from automatic collections (`gateway.gc_freeze`, on by default)
+and runs full ones less often (`gateway.gc_thresholds`, the three values of
+Python's `gc.set_threshold`). The collection Hermes runs while the gateway is
+idle still covers everything.
+
+```yaml
+gateway:
+  gc_freeze: true
+  gc_thresholds: [2000, 10, 50]
+```
+
+Each threshold must be a whole number of at least 1; anything else logs a
+warning and uses the default. Higher values mean fewer pauses and more memory
+held between them. For Python's own behaviour set `gc_freeze: false` and
+`gc_thresholds: [2000, 10, 10]`. Both are read once, so restart the gateway
+after a change.
+
+`~/.hermes/logs/agent.log` shows the result: `gc tuning:` has the thresholds in
+use, `gc freeze:` the number of frozen objects and the resident memory, and
+`gc pause` each collection that took 50 ms or longer.
+
 ### Optional Linux event-loop watchdog
 
 A systemd-managed gateway can opt into process recovery when Python's asyncio

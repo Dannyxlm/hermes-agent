@@ -199,3 +199,47 @@ def test_allocator_only_trim_does_not_suppress_a_forced_collection(monkeypatch):
     assert mem_trim.trim_memory(reason="housekeeping", collect=False) is True
     assert mem_trim.trim_memory(force=True, reason="agent_cache_pressure") is True
     assert calls == ["gc"]
+
+
+class _Cycle:
+    def __init__(self):
+        self.me = self
+
+
+@pytest.mark.parametrize("collect", ["pressure", "idle"])
+def test_full_collections_free_garbage_that_was_frozen_alive_and_keep_the_heap_frozen(monkeypatch, collect):
+    """An automatic collection never sees a frozen cycle again, so these two passes must."""
+    import gc
+    import weakref
+
+    from agent.review_idle_queue import QUEUE
+
+    monkeypatch.setattr(mem_trim, "_idle_collected_for", None)
+    monkeypatch.setattr(QUEUE, "quiet_period", lambda: (mem_trim.IDLE_COLLECT_AFTER_SECONDS, 12.0))
+    agent, settled = _Cycle(), _Cycle()
+    closed = weakref.ref(agent)
+    try:
+        assert mem_trim.freeze_heap() > 0
+        del agent
+        gc.collect()
+        assert closed() is not None, "frozen: out of reach of an ordinary collection"
+
+        if collect == "pressure":
+            mem_trim._last_trim_monotonic = 0.0
+            mem_trim.trim_memory(force=True, reason="cache pressure")
+        else:
+            mem_trim.trim_memory_when_idle(reason="idle")
+        assert closed() is None
+        assert not any(o is settled for o in gc.get_objects()), "the survivors are frozen again"
+    finally:
+        mem_trim.thaw_heap()
+    assert any(o is settled for o in gc.get_objects())
+
+
+def test_a_process_that_never_froze_is_never_frozen_by_a_trim():
+    import gc
+
+    live = _Cycle()
+    mem_trim.trim_memory(force=True, reason="test")
+    mem_trim.thaw_heap()
+    assert any(o is live for o in gc.get_objects())

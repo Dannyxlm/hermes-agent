@@ -2027,13 +2027,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT, which wins if set explicitly.
         "platform_connect_timeout": 30,
         "event_loop": "asyncio",  # Standalone gateway: "uvloop" opts in when uvloop.run is available.
+        # gateway/gc_tuning.py: hide the settled heap from automatic GC; gc.set_threshold's values, each >= 1.
+        "gc_freeze": True, "gc_thresholds": [2000, 10, 50],
         # A watchdog thread probes the loop. Consecutive misses dump all thread stacks and force
         # a service restart via systemd/launchd. Set to false to disable (#69089).
         "loop_watchdog": True,
-        # Watchdog tuning (defaults mirror gateway/shutdown_watchdog.py): probe_interval = seconds
-        # between probes; probe_timeout = seconds before an unprocessed probe counts as a miss;
-        # max_strikes = consecutive misses before hard-exit 75 (~90-120s of sustained loop block at
-        # the defaults).
+        # Watchdog tuning (defaults mirror gateway/shutdown_watchdog.py): probe_interval = seconds between probes;
+        # probe_timeout = seconds before an unprocessed probe counts as a miss; max_strikes = consecutive misses
+        # before hard-exit 75 (~90-120s of sustained loop block at the defaults).
         "loop_watchdog_probe_interval_s": 30.0,
         "loop_watchdog_probe_timeout_s": 10.0,
         "loop_watchdog_max_strikes": 3,
@@ -2043,10 +2044,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "allow_all_users": False,
         # Bot-to-bot loop guard: max_events per window before a cooldown; max_hops bot messages per exchange.
         "bot_loop_guard": {"enabled": True, "max_events": 20, "window_seconds": 300, "cooldown_seconds": 600, "max_hops": 4, "bot_replies_expect_reply": False},
-        # Startup-liveness watchdog: stdlib-only daemon thread armed at process entry that
-        # hard-exits 75 if the loop isn't live within the deadline. Armed before config loads, so
-        # run_gateway() bridges these to HERMES_STARTUP_WATCHDOG / HERMES_STARTUP_WATCHDOG_TIMEOUT_S
-        # and re-arms the live handle; explicit env wins.
+        # Startup-liveness watchdog: stdlib-only daemon thread armed at process entry that hard-exits 75 if the loop
+        # isn't live within the deadline. Armed before config loads, so run_gateway() bridges these to
+        # HERMES_STARTUP_WATCHDOG / HERMES_STARTUP_WATCHDOG_TIMEOUT_S and re-arms the live handle; explicit env wins.
         "startup_watchdog": True,
         "startup_watchdog_timeout_seconds": 300,
         # Keep writing the legacy ~/.hermes/sessions/sessions.json mirror of the routing index
