@@ -223,6 +223,16 @@ def _list_cloud_machines_at_boot() -> None:
         logger.warning("Hermes Cloud machines were not listed at boot", exc_info=True)
 
 
+def _prewarm_compute_host_at_boot() -> None:
+    """Prewarm the gateway's server-bound compute_host child off-loop when turn_isolation is enabled."""
+    try:
+        import tui_gateway.server as gw_server
+
+        gw_server.prewarm_compute_host_async()
+    except Exception:  # health: allow BLE001 -- best-effort startup prewarm must never block HTTP boot
+        logger.warning("Compute host prewarm at boot failed", exc_info=True)
+
+
 @asynccontextmanager
 async def http_lifespan(app: FastAPI):
     """The gateway already owns schema, rooms, scheduler and model services."""
@@ -259,6 +269,10 @@ async def http_lifespan(app: FastAPI):
     # Off the loop: resolving the Nous login may refresh it over the network.
     threading.Thread(target=contextvars.copy_context().run, args=(_list_cloud_machines_at_boot,),
                      name="cloud-list-at-boot", daemon=True).start()
+    # Off the loop: eagerly warm the persistent compute_host child when dashboard.turn_isolation is enabled
+    # so the first prompt.submit does not pay a cold 2-5s subprocess boot on its serial lane.
+    threading.Thread(target=contextvars.copy_context().run, args=(_prewarm_compute_host_at_boot,),
+                     name="compute-host-prewarm-boot", daemon=True).start()
     try:
         async with AsyncExitStack() as surface:
             if policy(app.state).host_terminal:

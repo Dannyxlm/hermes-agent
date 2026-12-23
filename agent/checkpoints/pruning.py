@@ -367,36 +367,81 @@ def seed_next_chunk(
     return ("more" if len(candidates) > len(chunk) else "complete"), ""
 
 
-def count_dir_files(path: str, excludes: list[str], max_files: int) -> int:
-    """Count checkpoint candidates, pruning ``excludes``."""
+def count_dir_files_with_witnesses(
+    path: str,
+    excludes: list[str],
+    max_files: int,
+    *,
+    max_witnesses: int = 128,
+) -> tuple[int, tuple[str, ...], bool]:
+    """Count checkpoint candidates, pruning ``excludes``, and capture witness directories.
+
+    Returns ``(count, witness_dirs, witnesses_complete)``. When ``count > max_files``,
+    ``witness_dirs`` includes the root plus every directory whose files contributed to
+    crossing ``max_files`` (capped at ``max_witnesses`` heaviest directories; ``witnesses_complete``
+    is True when every contributing directory fit inside the cap). Monitoring these witness
+    directories detects nested deletions even when the root directory's own mtime does not change.
+    """
     count = 0
+    contributors: dict[str, int] = {}
+    root_str = ""
     try:
         root = Path(path).expanduser().resolve()
         if not root.is_dir():
-            return 0
+            return 0, (), True
+        root_str = str(root)
         dir_patterns = tuple(p[:-1] for p in excludes if p.endswith("/"))
         file_patterns = tuple(p for p in excludes if not p.endswith("/"))
         dir_and_file = dir_patterns + file_patterns
         for current_dir, dir_names, file_names in os.walk(root, followlinks=False):
             retained = []
+            dir_added = 0
             for name in dir_names:
                 candidate = Path(current_dir) / name
                 if candidate.is_symlink():
                     if not any(fnmatch.fnmatchcase(name, p) for p in file_patterns):
                         count += 1
+                        dir_added += 1
                 elif not any(fnmatch.fnmatchcase(name, p) for p in dir_and_file):
                     retained.append(name)
                 if count > max_files:
-                    return count
+                    if dir_added:
+                        contributors[current_dir] = contributors.get(current_dir, 0) + dir_added
+                    return count, *_summarize_witnesses(root_str, contributors, max_witnesses)
             dir_names[:] = retained
             for name in file_names:
                 if any(fnmatch.fnmatchcase(name, p) for p in file_patterns):
                     continue
                 count += 1
+                dir_added += 1
                 if count > max_files:
-                    return count
+                    contributors[current_dir] = contributors.get(current_dir, 0) + dir_added
+                    return count, *_summarize_witnesses(root_str, contributors, max_witnesses)
+            if dir_added:
+                contributors[current_dir] = contributors.get(current_dir, 0) + dir_added
     except OSError as exc:
         logger.debug("Could not count files in %s: %s", path, exc)
+    return count, ((root_str,) if root_str else ()), True
+
+
+def _summarize_witnesses(
+    root_str: str,
+    contributors: dict[str, int],
+    max_witnesses: int,
+) -> tuple[tuple[str, ...], bool]:
+    cap = max(1, int(max_witnesses))
+    others = [(d, n) for d, n in contributors.items() if d != root_str]
+    complete = len(others) <= max(0, cap - 1)
+    if not complete:
+        others.sort(key=lambda item: (-item[1], item[0]))
+        others = others[: max(0, cap - 1)]
+    witnesses = (root_str, *(d for d, _ in others)) if root_str else tuple(d for d, _ in others)
+    return witnesses, complete
+
+
+def count_dir_files(path: str, excludes: list[str], max_files: int) -> int:
+    """Count checkpoint candidates, pruning ``excludes``."""
+    count, _witnesses, _complete = count_dir_files_with_witnesses(path, excludes, max_files)
     return count
 
 
