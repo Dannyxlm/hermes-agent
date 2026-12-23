@@ -319,9 +319,9 @@ class MobileWidgetInboxResult(Result):
 
 
 class MobileSessionDestination(Result):
-    surface: Literal["native_session"]
+    surface: Literal["native_session", "native"]
     profile: str
-    session_id: str  # compression lineage root
+    session_id: str  # compression lineage root (or canonical Bot Chat root for Home Live Activities)
 
 
 class MobileSessionRegistrationResult(MobileRegistrationResult):

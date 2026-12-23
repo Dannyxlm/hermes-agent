@@ -17,7 +17,7 @@ from .mobile_push_devices import migrate_device_keys
 from .mobile_push_payloads import (
     ATTENTION, GENERIC_TITLE, LABELS, QUIET_ORIGIN_KINDS, TERMINAL, AlertPreview, Scope,
     activity_payload, alert_collapse_id, alert_payload, attention_collapse_id,
-    dismiss_hint_payload, dismissal_hint_collapse_id, generic_alert,
+    dismiss_hint_payload, dismissal_hint_collapse_id, enforce_apns_budget, generic_alert,
     generic_unified_inbox_alert, redact_content_state, redact_start,
     resolved_alert_payload, start_payload)
 
@@ -258,6 +258,13 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         with self.transaction() as db:
             run = None
             if kind == "activity":
+                # Cleanly distinguish pushToStartToken from rotating per-activity update tokens.
+                if db.execute(
+                    """SELECT 1 FROM activity_start_tokens WHERE installation_id=? AND environment=?
+                    AND token=? AND expires_at>? LIMIT 1""",
+                    (installation_id, environment, token.lower(), now),
+                ).fetchone() is not None:
+                    raise ValueError("push-to-start token cannot be used as activity update token")
                 run = db.execute(f"{_RUNS} WHERE run_id=? AND scope=?", (run_id, scope.key)).fetchone()
                 if run is None or run["started_at"] + 8 * 3600 - 120 <= now:
                     raise ValueError("run unavailable")
@@ -285,6 +292,9 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             subscription = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
             if kind == "activity":
                 self._activity_cleanup_active = True
+                # Once the rotating per-activity update token registers, retire any pending push-to-start for this run.
+                db.execute("""DELETE FROM subscriptions WHERE installation_id=? AND scope=?
+                    AND kind='activity_start' AND run_id=?""", (installation_id, scope.key, run_id))
             if run:
                 self._register_activity_cleanup(db, subscription, now)
                 self._enqueue(db, subscription, run, scope, f"{run_id}:registered:{subscription['version']}")
@@ -316,6 +326,12 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         accepted = [(row, scope) for row, scope in accepted if accepts_scope(scope)]
         receipts = []
         with self.transaction() as db:
+            if kind == "activity" and accepted and db.execute(
+                """SELECT 1 FROM activity_start_tokens WHERE installation_id=? AND environment=?
+                AND token=? AND expires_at>? LIMIT 1""",
+                (installation_id, environment, token.lower(), now),
+            ).fetchone() is not None:
+                raise ValueError("push-to-start token cannot be used as activity update token")
             for row, scope in accepted:
                 expiry = row["expires_at"] if kind == "activity" or privacy_only else now + 30 * 86400
                 allowed = set(categories)
@@ -447,8 +463,15 @@ class PushStore(ActivityPushStore, WidgetPushStore):
     def register_start_token(self, principal, *, installation_id, connection_id, token, environment):
         installation_id, connection_id = normalized_uuid(installation_id), normalized_uuid(connection_id)
         _validate_delivery(principal, token, environment, "activity_start", ())
-        expires = self.clock() + 30 * 86400
+        now = self.clock()
+        expires = now + 30 * 86400
         with self.transaction() as db:
+            if db.execute(
+                """SELECT 1 FROM subscriptions WHERE installation_id=? AND environment=?
+                AND kind='activity' AND token=? AND expires_at>? LIMIT 1""",
+                (installation_id, environment, token.lower(), now),
+            ).fetchone() is not None:
+                raise ValueError("activity update token cannot be used as push-to-start token")
             db.execute("""INSERT INTO activity_start_tokens VALUES (?,?,?,?,?,?)
                 ON CONFLICT(principal, installation_id, connection_id) DO UPDATE SET token=excluded.token,
                 environment=excluded.environment, expires_at=excluded.expires_at""",
@@ -467,33 +490,93 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                 AND kind='activity_start'""", identity)
         return count
 
-    def _enqueue_remote_start(self, db, scope, run, preview):
+    def _remote_start_candidates(self, db, scope, now, *, listed=False):
+        """Select enrolled start-token devices independently of ``human_origins`` and deduplicate.
+
+        1. Latest phone origin for ``scope`` (when present and carrying a valid start token).
+        2. Independently enrolled devices (alert subscription on this scope, including Ava Home
+           and materialized ``all`` policy leases; or active ``all`` policy / profile inbox
+           background lease when ``listed``), so Desktop submissions that clear ``human_origins``
+           and Ava Home runs still reach the user's enrolled phone cleanly.
+        """
+        candidates = []
         origin = db.execute("SELECT * FROM human_origins WHERE scope=?", (scope.key,)).fetchone()
-        if origin is None:
-            return
-        identity = (origin["principal"], origin["installation_id"], origin["connection_id"])
+        if origin is not None:
+            start = db.execute("""SELECT * FROM activity_start_tokens WHERE principal=? AND installation_id=?
+                AND connection_id=? AND expires_at>?""",
+                (origin["principal"], origin["installation_id"], origin["connection_id"], now)).fetchone()
+            if start is not None:
+                candidates.append(start)
+
+        enrolled = db.execute("""SELECT t.* FROM activity_start_tokens t
+            WHERE t.expires_at>?
+              AND (
+                EXISTS (
+                  SELECT 1 FROM subscriptions s
+                  WHERE s.principal=t.principal AND s.installation_id=t.installation_id
+                    AND s.connection_id=t.connection_id AND s.scope=? AND s.kind='alert' AND s.expires_at>?
+                )
+                OR (? AND EXISTS (
+                  SELECT 1 FROM alert_policies p
+                  WHERE p.principal=t.principal AND p.installation_id=t.installation_id
+                    AND p.connection_id=t.connection_id AND p.policy='all' AND p.expires_at>?
+                ))
+                OR (? AND EXISTS (
+                  SELECT 1 FROM subscriptions b
+                  WHERE b.principal=t.principal AND b.installation_id=t.installation_id
+                    AND b.connection_id=t.connection_id AND b.kind='background' AND b.surface='inbox'
+                    AND b.profile=? AND b.expires_at>?
+                ))
+              )
+            ORDER BY t.expires_at DESC, t.rowid DESC""",
+            (now, scope.key, now, int(bool(listed)), now, int(bool(listed)), scope.profile, now)).fetchall()
+        candidates.extend(enrolled)
+        return candidates
+
+    def _enqueue_remote_start(self, db, scope, run, preview, *, listed=False, delay=0, exclude_installation_id=None):
         now = self.clock()
-        start = db.execute("""SELECT * FROM activity_start_tokens WHERE principal=? AND installation_id=?
-            AND connection_id=? AND expires_at>?""", (*identity, now)).fetchone()
-        if start is None:
+        delay_s = max(0.0, float(delay or 0))
+        candidates = self._remote_start_candidates(db, scope, now, listed=listed)
+        if not candidates:
             return
-        sid = str(uuid.uuid4())
+        seen_installations = set()
+        seen_tokens = set()
         expires = run["started_at"] + _RUN_LIFETIME
-        inserted = db.execute("""INSERT OR IGNORE INTO subscriptions
-            (id, principal, installation_id, connection_id, scope, surface, profile, session_id,
-             kind, activity_id, run_id, token, environment, categories, expires_at, preview_enabled, version, origin)
-            VALUES (?,?,?,?,?,?,?,?,'activity_start',?,?,?,?,'[]',?,0,1,'start')""",
-            (sid, *identity, scope.key, scope.surface, scope.profile, scope.session_id, run["run_id"],
-             run["run_id"], start["token"], start["environment"], expires)).rowcount
-        if not inserted:
-            return  # (installation, scope, run) already has its one start
-        sub = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
-        payload = start_payload(sub, dict(run), scope, now, preview=preview, previews=self._device_previews(db, sub))
-        db.execute("""INSERT OR IGNORE INTO outbox
-            (job_id, subscription_id, event_id, run_id, payload, urgent, collapse_id, expires_at, next_attempt, category)
-            VALUES (?,?,?,?,?,1,?,?,?,'completion')""", (str(uuid.uuid4()), sid,
-            f"{scope.key}:{run['run_id']}:remote-start", run["run_id"], json.dumps(payload, separators=(",", ":")),
-            sid, min(expires, now + 600), now))
+        for start in candidates:
+            inst = start["installation_id"]
+            token_key = (start["token"], start["environment"])
+            if exclude_installation_id and inst == exclude_installation_id:
+                continue
+            if inst in seen_installations or token_key in seen_tokens:
+                continue
+            seen_installations.add(inst)
+            seen_tokens.add(token_key)
+            # Deduplicate by (installation, scope, run): never start twice or overlap a local activity.
+            if db.execute(
+                """SELECT 1 FROM subscriptions WHERE installation_id=? AND scope=?
+                AND run_id=? AND kind IN ('activity', 'activity_start') AND expires_at>? LIMIT 1""",
+                (inst, scope.key, run["run_id"], now),
+            ).fetchone() is not None:
+                continue
+            identity = (start["principal"], inst, start["connection_id"])
+            sid = str(uuid.uuid4())
+            inserted = db.execute("""INSERT OR IGNORE INTO subscriptions
+                (id, principal, installation_id, connection_id, scope, surface, profile, session_id,
+                 kind, activity_id, run_id, token, environment, categories, expires_at, preview_enabled, version, origin)
+                VALUES (?,?,?,?,?,?,?,?,'activity_start',?,?,?,?,'[]',?,0,1,'start')""",
+                (sid, *identity, scope.key, scope.surface, scope.profile, scope.session_id, run["run_id"],
+                 run["run_id"], start["token"], start["environment"], expires)).rowcount
+            if not inserted:
+                continue  # (installation, scope, run) already has its one start
+            sub = db.execute("SELECT * FROM subscriptions WHERE id=?", (sid,)).fetchone()
+            payload = start_payload(sub, dict(run), scope, now, preview=preview, previews=self._device_previews(db, sub))
+            due = now + delay_s
+            db.execute("""INSERT OR IGNORE INTO outbox
+                (job_id, subscription_id, event_id, run_id, payload, urgent, collapse_id, expires_at, next_attempt, category)
+                VALUES (?,?,?,?,?,1,?,?,?,'completion')""", (str(uuid.uuid4()), sid,
+                f"{scope.key}:{run['run_id']}:remote-start:{inst}", run["run_id"],
+                json.dumps(payload, separators=(",", ":")),
+                sid, min(expires, due + 600), due))
 
     def _device_previews(self, db, sub):
         """The device's current preview choice: its alert lease for this chat, else its policy."""
@@ -596,13 +679,14 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             return dict(row) if row else None
 
     def start_run(self, scope, run_id=None, event_id=None, *, reuse_run_id=None, listed=False,
-                  continuation=False, preview=None, origin_kind=""):
+                  continuation=False, preview=None, origin_kind="", remote_start_delay=0,
+                  exclude_installation_id=None):
         """Open the scope's one run. A new start closes any older open run of the scope (R7).
 
         ``reuse_run_id`` names the caller's current run: if it is still a fresh ``starting`` run
         this start is the duplicate announcement of the same turn and yields that run.
-        ``listed`` materializes "All chats" alert leases; ``continuation`` may push-start a
-        Live Activity on the device whose human message is the chat's latest (KTD8).
+        ``listed`` materializes "All chats" alert leases; ``continuation`` (or Desktop/scheduled
+        ``origin_kind``) may push-start a Live Activity on enrolled devices (deduplicated per run).
         """
         run_id = run_id or str(uuid.uuid4())
         if not isinstance(run_id, str) or not 1 <= len(run_id) <= 256:
@@ -634,8 +718,16 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             if existing is None:
                 if listed:
                     self._materialize_policy(db, scope, now)
-                if continuation:
-                    self._enqueue_remote_start(db, scope, run, preview)
+                should_remote_start = bool(continuation or origin_kind in QUIET_ORIGIN_KINDS)
+                if should_remote_start:
+                    effective_delay = remote_start_delay if remote_start_delay else (
+                        15 if (not continuation and origin_kind in QUIET_ORIGIN_KINDS) else 0
+                    )
+                    self._enqueue_remote_start(
+                        db, scope, run, preview,
+                        listed=listed, delay=effective_delay,
+                        exclude_installation_id=exclude_installation_id,
+                    )
         self.record(scope, run_id, event_id or f"{run_id}:start", "starting")
         with self._lock:
             return dict(self._db.execute(f"{_RUNS} WHERE run_id=?", (run_id,)).fetchone())
@@ -886,7 +978,9 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         effective_category = category or _notification_category(run["status"])
         if activity:
             urgent = run["status"] in ATTENTION or run["status"] in TERMINAL
-            due = now if urgent else now + 10
+            last_ts = int(sub["last_timestamp"] or 0)
+            # Zero server hold on first update (last_ts == 0) or after >= 2s; coalesce rapid bursts over 2s.
+            due = now if (urgent or last_ts == 0 or now - last_ts >= 2) else last_ts + 2
         else:
             is_quiet_complete = (
                 run["status"] == "complete"
@@ -930,11 +1024,9 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                     (sub["id"], run["run_id"]))
         if not activity:
             payload["event_id"] = hashlib.sha256(event_id.encode()).hexdigest()
-            # Optional display text must never make an otherwise valid alert too large.
-            if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 4000:
-                payload.pop("hermex.reply", None)
-                if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 4000:
-                    payload["aps"]["alert"] = generic_alert(run["status"])
+            enforce_apns_budget(payload, status=run["status"], profile=scope.profile)
+        else:
+            enforce_apns_budget(payload, status=run["status"], profile=scope.profile)
         from .mobile_push_attention import deadline
         expires = min(sub["expires_at"], now + (3600 if (urgent or not activity) else 120))
         if run["status"] in ATTENTION and (request_deadline := deadline(preview)) is not None:
@@ -1016,9 +1108,20 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                     lambda aps, profile: redact_content_state(aps["content-state"], profile))
                 redact(job["payload"]["aps"], job["profile"])
             if job["kind"] == "activity_start":
+                # Drop redundant push-to-start if a local activity already registered for this device & run.
+                if db.execute(
+                    """SELECT 1 FROM subscriptions WHERE installation_id=? AND scope=? AND run_id=?
+                    AND kind='activity' AND expires_at>? LIMIT 1""",
+                    (job["installation_id"], job["scope"], job["run_id"], now),
+                ).fetchone() is not None:
+                    db.execute("DELETE FROM subscriptions WHERE id=?", (job["subscription_id"],))
+                    return None
                 # A delayed start must open the current waiting state, not its original working state.
                 from .mobile_push_attention import deadline, freshness
                 live = dict(db.execute(f"{_RUNS} WHERE run_id=?", (job["run_id"],)).fetchone())
+                if live["status"] in TERMINAL:
+                    db.execute("DELETE FROM subscriptions WHERE id=?", (job["subscription_id"],))
+                    return None
                 preview = AlertPreview.from_json(live["presentation"])
                 scope = Scope(live["surface"], live["profile"], live["session_id"])
                 job["payload"] = start_payload(job, live, scope, now, preview=preview,
@@ -1044,6 +1147,11 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                     aps["stale-date"] = freshness(aps, now)
                 db.execute("UPDATE subscriptions SET last_timestamp=? WHERE id=?", (int(now), job["subscription_id"]))
             if job["kind"] in {"activity", "activity_start"}:
+                enforce_apns_budget(
+                    job["payload"],
+                    status=job["payload"]["aps"]["content-state"]["status"],
+                    profile=job["profile"],
+                )
                 job["payload"]["event_id"] = hashlib.sha256(job["event_id"].encode()).hexdigest()
             return job
 

@@ -177,17 +177,18 @@ def _(rid, params, principal):
     return _mobile_push_unregister(rid, params, principal, "activity")
 
 
-def _mobile_session_destination(params):
+def _mobile_session_destination(params, *, allow_canonical=False):
     from tui_gateway.mobile_session_scope import resolve_destination
     profile, home = _mobile_profile(params)
-    return resolve_destination(profile, home, _mobile_string(params, "stored_session_id"))
+    return resolve_destination(profile, home, _mobile_string(params, "stored_session_id"), allow_canonical=allow_canonical)
 
 
 def _mobile_session_register(rid, params, principal, kind):
     service = _mobile_push_service()
     if service is None:
         return _err(rid, 4405, "mobile notifications are not configured")
-    destination, tip, _title = _mobile_session_destination(params)
+    # Enable Live Activities for Ava's own Home chat (native surface) alongside ordinary chats.
+    destination, tip, _title = _mobile_session_destination(params, allow_canonical=(kind == "activity"))
     token_key = {"alert": "device_token", "activity": "activity_token", "widget": "widget_token"}[kind]
     options = dict(installation_id=params.get("installation_id"), connection_id=params.get("connection_id"),
                    token=params.get(token_key, "" if kind == "widget" else None), environment=params.get("environment"), kind=kind)
@@ -306,6 +307,14 @@ def _mobile_session_refresh(rid, params, principal, kind):
     if service is None:
         return _err(rid, 4405, "mobile notifications are not configured")
     def accepts_scope(scope):
+        if kind == "activity" and scope.surface == "native":
+            try:
+                _profile, home = _mobile_profile({"profile": scope.profile})
+                with _mobile_read_db(home) as db:
+                    _mobile_canonical_identity(db, scope.session_id)
+                return True
+            except (ValueError, FileNotFoundError):
+                return False
         if scope.surface != "native_session":
             return False
         try:
@@ -337,8 +346,10 @@ def _(rid, params, principal):
 
 def _mobile_session_unregister(rid, params, principal, kind):
     from tui_gateway.mobile_push import unregister_for_home
+    # Activities unregister by explicit subscription_id across both ordinary and Ava Home (native) surfaces.
+    surface = None if kind == "activity" else "native_session"
     options = dict(installation_id=params.get("installation_id"), connection_id=params.get("connection_id"),
-                   subscription_id=params.get("subscription_id"), kind=kind, surface="native_session")
+                   subscription_id=params.get("subscription_id"), kind=kind, surface=surface)
     service = _mobile_push_service()
     removed = service.unregister(principal, **options) if service else unregister_for_home(_hermes_home, principal, **options)
     return _ok(rid, {"removed": removed})
@@ -458,6 +469,55 @@ def _mobile_push_agent_count(session):
         return 0
 
 
+def _mobile_push_crew(session):
+    """Up to 4 delegated crew entries ``[{id, name?, label, done}]``; never invent names."""
+    try:
+        from agent.subagents.registry import _active_subagents, _active_subagents_lock
+        home = str(Path(session.get("profile_home") or _hermes_home).resolve())
+        owners = {session.get("session_key"), getattr(session.get("agent"), "session_id", None)} - {None, ""}
+        with _active_subagents_lock:
+            rows = [
+                row for row in _active_subagents.values()
+                if row.get("owner_profile_home") == home and row.get("owner_conversation_id") in owners
+                and row.get("status") in {"running", "queued", "completed", "done"}
+            ]
+        crew = []
+        for idx, row in enumerate(rows[:4]):
+            ident = str(row.get("id") or row.get("task_id") or f"helper-{idx + 1}")
+            label = str(row.get("goal") or row.get("label") or row.get("task") or "Working")
+            item = {"id": ident, "label": label, "done": row.get("status") in {"completed", "done"}}
+            raw_name = row.get("agent_name") or row.get("name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                item["name"] = raw_name.strip()
+            crew.append(item)
+        return crew or None
+    except Exception:
+        return None
+
+
+def _mobile_push_choices(session, sid, attention):
+    """Up to 2 short single-select clarify choices (<= 18 chars); never for secure prompts."""
+    if not attention:
+        return None
+    target = attention["primary"]
+    if target.get("category") == "HERMEX_SECURE_INPUT_V1" or target.get("method") != "clarify":
+        return None
+    from tui_gateway.mobile_push_attention import request_frames, updated_frame
+    frame = request_frames(session, sid).get(target.get("request_id"))
+    if frame is None:
+        return None
+    frame = updated_frame(session, frame)
+    q = next((q for q in frame["params"].get("questions", [])
+              if q.get("qid") == target.get("question_id")), None)
+    if not isinstance(q, dict) or q.get("multi_select"):
+        return None
+    raw = q.get("choices")
+    if not isinstance(raw, list):
+        return None
+    short = [c.strip() for c in raw if isinstance(c, str) and 0 < len(c.strip()) <= 18]
+    return short[:2] if short else None
+
+
 def _mobile_push_plan(session):
     todos = (session.get("todo_state") or {}).get("todos") if isinstance(session.get("todo_state"), dict) else None
     if not isinstance(todos, list):
@@ -466,11 +526,12 @@ def _mobile_push_plan(session):
     return sum(1 for state in states if state == "completed"), len(states)
 
 
-def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attention=None, reply_row_id=None):
-    from tui_gateway.mobile_push_payloads import AlertPreview
+def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attention=None, reply_row_id=None,
+                              choices=None, resolved_on=""):
+    from tui_gateway.mobile_push_payloads import AlertPreview, agent_id
     done, total = session.get("_mobile_push_plan") or (0, 0)
     if attention and attention["primary"]["category"] == "HERMEX_SECURE_INPUT_V1":
-        return AlertPreview(attention=attention)
+        return AlertPreview(attention=attention, portrait_key=agent_id(push_scope.profile) or "")
     step_label = session.get("_mobile_push_step") or ""
     alert_cat = (
         "approval"
@@ -487,7 +548,12 @@ def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attentio
                         alert_category=alert_cat,
                         alert_summary=ask if alert_cat else "",
                         reply_row_id=reply_row_id,
-                        stored_session_id=str(session.get("session_key") or ""))
+                        stored_session_id=str(session.get("session_key") or ""),
+                        portrait_key=agent_id(push_scope.profile) or "",
+                        last_step=session.get("_mobile_push_last_step") or "",
+                        crew=session.get("_mobile_push_crew"),
+                        choices=choices,
+                        resolved_on=resolved_on)
 
 
 def _mobile_push_capture(obj):
@@ -587,14 +653,20 @@ def _mobile_push_capture_ordered(obj):
             session["_mobile_push_origin_turns"] = origin_turns[1:]
             # Continuations announce message.start before _run_prompt_submit announces it again.
             prior = session.get("_mobile_push_run_id") if current == "starting" else None
-            session.update(_mobile_push_step="", _mobile_push_tool="", _mobile_push_step_id="",
-                           _mobile_push_step_started_at=0, _mobile_push_agents=_mobile_push_agent_count(session),
+            session.update(_mobile_push_step="", _mobile_push_last_step="", _mobile_push_tool="",
+                           _mobile_push_step_id="", _mobile_push_step_started_at=0,
+                           _mobile_push_agents=_mobile_push_agent_count(session),
+                           _mobile_push_crew=_mobile_push_crew(session),
                            _mobile_push_plan=_mobile_push_plan(session),
                            _mobile_push_projected_targets={},
                            _mobile_push_transition_seq=0)
             preview = _mobile_push_presentation(session, push_scope)
+            # Desktop/Mac-started runs push-to-start after 15s so short replies never flash a card;
+            # phone-originated human turns start locally on the phone.
+            remote_start_delay = 15 if (human and origin_kind == "desktop") else 0
             run = service.start_run(push_scope, reuse_run_id=prior, listed=bool(session.get("_mobile_push_listed")),
-                                    continuation=not human, preview=preview, origin_kind=origin_kind)
+                                    continuation=not human, preview=preview, origin_kind=origin_kind,
+                                    remote_start_delay=remote_start_delay)
             if run["run_id"] != prior:
                 session.update(_mobile_push_run_id=run["run_id"], _mobile_push_status="starting",
                                _mobile_push_sig=preview.to_json())
@@ -609,15 +681,23 @@ def _mobile_push_capture_ordered(obj):
         if status is None:
             return
         if event == "tool.start":
-            session["_mobile_push_step"] = _mobile_push_step(payload)
+            prev_step = session.get("_mobile_push_step") or ""
+            next_step = _mobile_push_step(payload)
+            if prev_step and prev_step != next_step:
+                session["_mobile_push_last_step"] = prev_step
+            session["_mobile_push_step"] = next_step
             session.update(_mobile_push_tool=payload.get("name") or "",
                            _mobile_push_step_id=payload.get("tool_id") or "",
                            _mobile_push_step_started_at=time.time())
         elif event != "todo.updated" and status != "usingTool":
+            prev_step = session.get("_mobile_push_step") or ""
+            if event == "tool.complete" and prev_step:
+                session["_mobile_push_last_step"] = prev_step
             session.update(_mobile_push_step="", _mobile_push_tool="",
                            _mobile_push_step_id="", _mobile_push_step_started_at=0)
         if event in {"tool.start", "tool.complete"}:
             session["_mobile_push_agents"] = _mobile_push_agent_count(session)
+            session["_mobile_push_crew"] = _mobile_push_crew(session)
         persisted_turn = payload.get("persisted_turn") if isinstance(payload.get("persisted_turn"), dict) else None
         raw_reply_row_id = (
             persisted_turn.get("final_assistant_row_id")
@@ -625,10 +705,16 @@ def _mobile_push_capture_ordered(obj):
             else None
         )
         reply_row_id = raw_reply_row_id if type(raw_reply_row_id) is int and raw_reply_row_id > 0 else None
+        resolved_on_card = ""
+        if event == "request.cancel" and payload.get("reason") == "resolved":
+            src = server_requests.resolved_source(str(payload.get("id") or ""))
+            resolved_on_card = "your Mac" if src == "desktop" else ("your phone" if src == "mobile" else "")
         preview = _mobile_push_presentation(
             session, push_scope, reply=payload.get("text", "") if status == "complete" else "",
             ask=input_preview(session, sid, attention),
-            attention=attention, reply_row_id=reply_row_id)
+            attention=attention, reply_row_id=reply_row_id,
+            choices=_mobile_push_choices(session, sid, attention),
+            resolved_on=resolved_on_card)
         signature = preview.to_json()
 
         # Multi-request projection & per-request resolution tracking.
@@ -850,7 +936,9 @@ def _mobile_push_live_runs():
 
 def register(server):
     bind_module(globals(), server, skip=("_",))
-    server._MOBILE_METHODS += _MOBILE_PUSH_METHODS + ("session.stream.snapshot", "prompt.suggestion.shown")
+    server._MOBILE_METHODS = tuple(dict.fromkeys(
+        (*server._MOBILE_METHODS, *_MOBILE_PUSH_METHODS, "session.stream.snapshot", "prompt.suggestion.shown")
+    ))
     # Resume a persisted outbox when this existing backend starts, before any new events.
     service = server._mobile_push_service()
     if service is not None:

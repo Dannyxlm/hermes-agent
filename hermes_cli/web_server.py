@@ -932,6 +932,8 @@ app.include_router(_pool_claim_routes.router)
 app.include_router(_shared_metrics_routes.router)
 app.include_router(_media_uploads_routes.router)
 app.include_router(_delegation_routes.router)
+from tui_gateway.mobile_activity_http import router as _mobile_activity_http_router
+app.include_router(_mobile_activity_http_router)
 app.include_router(_webapp_access_routes.router, dependencies=[_Depends(_route_on("web_access"))])
 app.include_router(_ui_preferences_routes.router, dependencies=[_Depends(_route_on("ui_preferences"))])
 app.include_router(_gateway_connections_routes.router, dependencies=[_Depends(_route_on("gateway_connections"))])
