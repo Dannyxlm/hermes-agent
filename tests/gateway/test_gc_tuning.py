@@ -191,3 +191,24 @@ async def test_a_clients_own_idle_exit_gateway_is_left_alone(monkeypatch):
 
     await _run_gateway(monkeypatch, idle_exit=True, observe=serving)
     assert seen == {"thresholds": before, "walked": True}
+def test_gc_tuning_is_preloaded_in_stop_path_modules():
+    from gateway.run_bootstrap import STOP_PATH_MODULES
+
+    assert "gateway.gc_tuning" in STOP_PATH_MODULES
+
+
+def test_sync_freeze_base_exception_undoes_tuning(monkeypatch):
+    import gateway.gc_tuning as gc_tuning
+
+    before = gc.get_threshold()
+
+    def _interrupt():
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(gc_tuning, "freeze_heap", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        gc_tuning.start_gc_tuning(gc_tuning.GCSettings(freeze=True, thresholds=(2000, 10, 50)))
+
+    assert gc_tuning._active is False
+    assert gc.get_threshold() == before
+    assert gc.get_freeze_count() == 0

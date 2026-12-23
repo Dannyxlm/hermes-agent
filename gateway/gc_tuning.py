@@ -75,7 +75,7 @@ def start_gc_tuning(settings: GCSettings, warmup: asyncio.Task | None = None) ->
                 list(gc.get_threshold()), list(previous), "on" if settings.freeze else "off")
 
     def _freeze(_warmup: asyncio.Task | None = None) -> None:
-        if undone:  # the warm-up ended because the gateway is stopping
+        if undone or (_warmup is not None and _warmup.cancelled()):  # the warm-up ended because the gateway is stopping
             return
         started = time.perf_counter()
         frozen = freeze_heap()
@@ -92,10 +92,14 @@ def start_gc_tuning(settings: GCSettings, warmup: asyncio.Task | None = None) ->
         thaw_heap()
 
     if settings.freeze:
-        if warmup is None:
-            _freeze()
-        else:
-            warmup.add_done_callback(_freeze)
+        try:
+            if warmup is None:
+                _freeze()
+            else:
+                warmup.add_done_callback(_freeze)
+        except BaseException:
+            _undo()
+            raise
     return _undo
 
 

@@ -39,9 +39,28 @@ _trim_call_count = 0
 # Threads inside one of this module's own full collections. A GC callback reads it, so it is a plain set:
 # add, discard and lookup are each atomic, and a lookup allocates nothing.
 _collecting_threads: set[int] = set()
+# Serializes ``_heap_frozen`` transitions and full collections (thaw -> collect -> refreeze) across threads.
+# Lock ordering is strictly ``_trim_lock -> _gc_lock``; ``trim_memory`` skips re-entrant calls from GC finalizers.
+_gc_lock = threading.Lock()
 # This process keeps its settled heap in the collector's permanent generation (``freeze_heap``). A flag, because
 # ``gc.get_freeze_count()`` walks every frozen object to count it.
 _heap_frozen = False
+
+
+def _collect_garbage_locked() -> int:
+    """Run ``gc.collect()`` with ``_gc_lock`` held, thawing and refreezing atomically."""
+    ident = threading.get_ident()
+    _collecting_threads.add(ident)
+    try:
+        if _heap_frozen:
+            gc.unfreeze()
+        try:
+            return gc.collect()
+        finally:
+            if _heap_frozen:
+                gc.freeze()
+    finally:
+        _collecting_threads.discard(ident)
 
 
 def _collect_garbage() -> int:
@@ -50,17 +69,8 @@ def _collect_garbage() -> int:
     A frozen heap is thawed for the pass and frozen again after it. Automatic collections skip frozen objects, so
     this module's full collections are what still frees a cycle that was alive when it was frozen.
     """
-    ident = threading.get_ident()
-    _collecting_threads.add(ident)
-    try:
-        if _heap_frozen:
-            gc.unfreeze()
-        freed = gc.collect()
-        if _heap_frozen:
-            gc.freeze()
-        return freed
-    finally:
-        _collecting_threads.discard(ident)
+    with _gc_lock:
+        return _collect_garbage_locked()
 
 
 def freeze_heap() -> int:
@@ -69,17 +79,19 @@ def freeze_heap() -> int:
     Costs one full collection plus the count. Calling it again also freezes what was allocated since.
     """
     global _heap_frozen
-    _heap_frozen = True
-    _collect_garbage()
-    return gc.get_freeze_count()
+    with _gc_lock:
+        _heap_frozen = True
+        _collect_garbage_locked()
+        return gc.get_freeze_count()
 
 
 def thaw_heap() -> None:
     """Undo ``freeze_heap``: automatic collections see the whole heap again. No-op when nothing is frozen."""
     global _heap_frozen
-    if _heap_frozen:
-        _heap_frozen = False
-        gc.unfreeze()
+    with _gc_lock:
+        if _heap_frozen:
+            _heap_frozen = False
+            gc.unfreeze()
 
 
 def collecting_on_this_thread() -> bool:
@@ -209,6 +221,10 @@ def trim_memory(
     collection per quiet period. The forced collection otherwise stays only where memory is the
     emergency (agent-cache pressure eviction) or the process is single-session (slash worker).
     """
+    # Never re-enter trim_memory from a __del__ finalizer running inside our own gc.collect();
+    # avoids both single-thread _trim_lock self-deadlock and _gc_lock -> _trim_lock inversion.
+    if collecting_on_this_thread():
+        return False
     enabled, configured_cooldown, log_every_n, info_log_min_delta_mb = _config_settings()
     if not enabled:
         return False
