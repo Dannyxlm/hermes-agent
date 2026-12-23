@@ -53,22 +53,37 @@ def strip_mobile_display_fields(messages: list[dict[str, Any]]) -> list[dict[str
     for message in messages:
         for field in _MOBILE_OMITTED_FIELDS:
             message.pop(field, None)
-        if isinstance(message.get("reasoning"), str) and message["reasoning"].strip():
+        has_reasoning = isinstance(message.get("reasoning"), str) and bool(message["reasoning"].strip())
+        has_reasoning_content = (
+            isinstance(message.get("reasoning_content"), str) and bool(message["reasoning_content"].strip())
+        )
+        if has_reasoning:
             message.pop("reasoning_content", None)
+            message.pop("reasoning_details", None)
+        elif has_reasoning_content:
             message.pop("reasoning_details", None)
     return messages
 
 
 def project_mobile_display_rows(
-    messages: list[dict[str, Any]], *, home: Optional[Path]
+    messages: list[dict[str, Any]],
+    *,
+    home: Optional[Path],
+    tool_arg_preview_chars: Optional[int] = None,
+    omit_reasoning: bool = False,
 ) -> list[dict[str, Any]]:
     """Exact REST mobile display projection (display_only=true, inline_images=false)."""
-    from hermes_cli.web_routers.session_display import project_display_rows
+    from hermes_cli.web_routers.session_display import project_display_rows, slim_display_messages
     from hermes_cli.web_routers.sessions import _project_for_display
 
     projected = _project_for_display(messages, home=home, inline_images=False)
     projected = project_display_rows(projected)
-    return strip_mobile_display_fields(projected)
+    projected = strip_mobile_display_fields(projected)
+    return slim_display_messages(
+        projected,
+        tool_arg_preview_chars=tool_arg_preview_chars,
+        omit_reasoning=omit_reasoning,
+    )
 
 
 def resolve_reply_row_id(candidates: Sequence[Mapping[str, Any]]) -> Optional[int]:
@@ -189,6 +204,9 @@ def read_rest_messages_delta(
     with_db: Callable,
     resolve_session_id: Callable,
     history_session_id: Callable,
+    tool_preview_chars: Optional[int] = None,
+    tool_arg_preview_chars: Optional[int] = None,
+    omit_reasoning: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Read and render a baseline or bounded suffix on the caller's transcript worker."""
     effective_limit = 100 if limit is None else min(limit, 500)
@@ -211,6 +229,7 @@ def read_rest_messages_delta(
                 baseline_limit=effective_limit,
                 include_compacted=include_compacted,
                 force_reset=force_reset,
+                tool_preview_chars=tool_preview_chars,
             )
             try:
                 snapshot = store.messages.read_history_delta(request)
@@ -229,7 +248,12 @@ def read_rest_messages_delta(
     if loaded is None:
         return None
     sid, snapshot = loaded
-    projected = project_mobile_display_rows(list(snapshot.rows), home=profile_home)
+    projected = project_mobile_display_rows(
+        list(snapshot.rows),
+        home=profile_home,
+        tool_arg_preview_chars=tool_arg_preview_chars,
+        omit_reasoning=omit_reasoning,
+    )
 
     # Bounded payload size: never return a truncated append; fall back cleanly to a full reset page.
     if snapshot.delta_status == "append" and serialized_rows_bytes(projected) > MAX_DELTA_BYTES:
@@ -237,7 +261,12 @@ def read_rest_messages_delta(
         if reset_loaded is None:
             return None
         sid, snapshot = reset_loaded
-        projected = project_mobile_display_rows(list(snapshot.rows), home=profile_home)
+        projected = project_mobile_display_rows(
+            list(snapshot.rows),
+            home=profile_home,
+            tool_arg_preview_chars=tool_arg_preview_chars,
+            omit_reasoning=omit_reasoning,
+        )
 
     pagination: dict[str, int | str | None] = {
         "limit": effective_limit,

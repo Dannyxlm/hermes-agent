@@ -897,6 +897,7 @@ class SQLiteMessageRepository:
                 include_compacted=request.include_compacted,
                 force_reset=request.force_reset,
                 terminal_row_ids=request.terminal_row_ids,
+                tool_preview_chars=request.tool_preview_chars,
             )
         if not raw.get("found"):
             return HistoryDeltaSnapshot(found=False)

@@ -153,6 +153,7 @@ def test_negotiated_versions_follow_the_mounted_rpc_and_http_handlers(phone, mon
     with phone.socket() as ws:
         versions = _call(ws, 'mobile.capabilities')['result']['feature_versions']
         assert versions['resume_delta'] == versions['location_pulse'] == 1
+        assert versions['messages_slim_preview'] == versions['messages_etag'] == 1
         assert versions['flight_recorder_extensions'] == 2
         frame = _call(ws, 'session.resume', **params, defer_history=True, omit_messages=True)
         assert frame['result']['delta_rows'] == []
@@ -180,7 +181,7 @@ def test_negotiated_versions_follow_the_mounted_rpc_and_http_handlers(phone, mon
     monkeypatch.setattr(phone.app.router, 'routes', [r for r in routes if getattr(r, 'path', '') not in missing])
     with phone.socket() as ws:
         versions = _call(ws, 'mobile.capabilities')['result']['feature_versions']
-        assert {'resume_delta', 'flight_recorder_extensions'}.isdisjoint(versions)
+        assert {'resume_delta', 'messages_slim_preview', 'messages_etag', 'flight_recorder_extensions'}.isdisjoint(versions)
         frame = _call(ws, 'session.resume', session_id=_CHAT, defer_history=True, omit_messages=True)
         assert 'delta_status' not in frame['result']
 

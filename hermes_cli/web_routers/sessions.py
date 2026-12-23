@@ -199,14 +199,11 @@ def _if_none_match_hits(request: Optional[Request], etag: str) -> bool:
     """RFC 9110 If-None-Match: ``*`` always hits; otherwise any listed
     entity-tag matching our current one hits (weak comparison, so ``W/`` is ignored)."""
     header = request.headers.get("if-none-match") if request is not None else None
-
     if not header:
         return False
+    from hermes_cli.web_swr_cache import etag_matches_if_none_match
 
-    if header.strip() == "*":
-        return True
-
-    return any(token.strip().removeprefix("W/") == etag for token in header.split(","))
+    return etag_matches_if_none_match(etag, header, weak_comparison=True)
 
 
 @contextlib.contextmanager
@@ -1386,7 +1383,10 @@ async def get_session_messages(
     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
     include_compacted: bool = Query(False), inline_images: Optional[bool] = Query(None),
     display_only: bool = Query(False), source: Optional[str] = Query(None),
-    tool_preview_chars: _ToolPreviewChars = None, before_cursor: Optional[str] = None,
+    tool_preview_chars: _ToolPreviewChars = None,
+    tool_arg_preview_chars: _ToolPreviewChars = None,
+    omit_reasoning: bool = Query(False),
+    before_cursor: Optional[str] = None,
     after_row_id: Optional[int] = None, have_cursor: Optional[str] = None,
     return_cursor: bool = False, *, request: Request = None):
     from hermes_cli.web_routers.session_delta import validate_rest_delta_params
@@ -1397,7 +1397,7 @@ async def get_session_messages(
     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
     parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
     delta_requested = after_row_id is not None or have_cursor is not None or return_cursor
-    if delta_requested and (parsed_cursor is not None or tool_preview_chars is not None):
+    if delta_requested and parsed_cursor is not None:
         raise HTTPException(status_code=400, detail="history delta/cursor requires an unmodified latest page")
     delta_error = validate_rest_delta_params(
         after_row_id=after_row_id,
@@ -1421,8 +1421,9 @@ async def get_session_messages(
             session_id, profile, limit, offset, order, view, parsed_cursor,
             mobile_or_display=mobile_or_display, effective_inline_images=effective_inline_images,
             display_only=display_only, tool_preview_chars=tool_preview_chars,
+            tool_arg_preview_chars=tool_arg_preview_chars, omit_reasoning=bool(omit_reasoning),
             delta_requested=delta_requested, after_row_id=after_row_id, have_cursor=have_cursor)
-        return session_json_response(payload) if http else payload
+        return _conditional_list_response(request, payload) if http else payload
 
     return await _on_transcript_pool(render)
 
@@ -1430,6 +1431,7 @@ async def get_session_messages(
 def _session_messages_payload(
     session_id, profile, limit, offset, order, view, parsed_cursor, *,
     mobile_or_display, effective_inline_images, display_only, tool_preview_chars,
+    tool_arg_preview_chars=None, omit_reasoning=False,
     delta_requested, after_row_id, have_cursor,
 ):
     """Read and project one page on the same worker, releasing the store before rendering."""
@@ -1452,6 +1454,9 @@ def _session_messages_payload(
                 with_db=_with_db,
                 resolve_session_id=_resolve_session_id,
                 history_session_id=_history_session_id,
+                tool_preview_chars=tool_preview_chars,
+                tool_arg_preview_chars=tool_arg_preview_chars,
+                omit_reasoning=bool(omit_reasoning),
             )
         except RestHistoryProofUnavailable:
             order = "latest"
@@ -1494,12 +1499,24 @@ def _session_messages_payload(
         messages, home=_history_profile_home(profile),
         inline_images=effective_inline_images)
     if display_only:
-        from hermes_cli.web_routers.session_display import project_display_rows
+        from hermes_cli.web_routers.session_display import project_display_rows, slim_display_messages
         projected_messages = project_display_rows(projected_messages)
         if not effective_inline_images:
             # Phone display decoders do not consume these storage/replay fields, nor the reasoning
             # copies while ``reasoning`` is readable (they fall back to them only when it is blank).
             strip_mobile_display_fields(projected_messages)
+        projected_messages = slim_display_messages(
+            projected_messages,
+            tool_arg_preview_chars=tool_arg_preview_chars,
+            omit_reasoning=bool(omit_reasoning),
+        )
+    elif tool_arg_preview_chars is not None:
+        from hermes_cli.web_routers.session_display import slim_display_messages
+        projected_messages = slim_display_messages(
+            projected_messages,
+            tool_arg_preview_chars=tool_arg_preview_chars,
+            omit_reasoning=False,
+        )
     pagination = {
         "limit": _limit,
         "offset": offset,

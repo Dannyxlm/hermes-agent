@@ -25,10 +25,14 @@ __all__ = [
     "CONTENT_REFUSED_METADATA_KEY",
     "CONTENT_REFUSED_NOTICE",
     "DB_PERSISTED_MARKER_KEY",
+    "GENERIC_JSON_RESULT_BODY_KEYS",
+    "GENERIC_JSON_RESULT_PATH_KEYS",
+    "GENERIC_JSON_RESULT_SCALAR_KEYS",
     "GENERIC_LARGE_TEXT_TOOL_NAMES",
     "QUEUED_PROMPT_METADATA_KEY",
     "TOOL_PREVIEW_ENVELOPE_FAMILIES",
     "WHOLE_CARD_TOOL_NAMES",
+    "is_preserved_whole_tool",
     "AnchoredView",
     "AnchoredWindow",
     "BatchAppendProgress",
@@ -108,7 +112,30 @@ WHOLE_CARD_TOOL_NAMES: frozenset[str] = frozenset({
     "browser_take_screenshot",
     "vision_analyze",
     "web_search",
+    "show_card",
+    "browser_vault_fill",
 })
+
+
+def is_preserved_whole_tool(tool_name: str, extra_whole_tool_names: frozenset[str] = frozenset()) -> bool:
+    """True when *tool_name* must never have its arguments or results truncated."""
+    if not tool_name:
+        return True
+    if tool_name in WHOLE_CARD_TOOL_NAMES or tool_name in extra_whole_tool_names:
+        return True
+    lower = tool_name.lower()
+    return "dannyos" in lower and ("task" in lower or "focus" in lower)
+
+
+#: Keys preserved in generic JSON tool-result previews so valid JSON and status/path evidence survive.
+GENERIC_JSON_RESULT_PATH_KEYS: tuple[str, ...] = ("path", "file_path", "filename", "destination")
+GENERIC_JSON_RESULT_SCALAR_KEYS: tuple[str, ...] = (
+    "status", "ok", "success", "exit_code", "code", "url", "title", "id",
+    "count", "total", "total_count", "truncated",
+)
+GENERIC_JSON_RESULT_BODY_KEYS: tuple[str, ...] = (
+    "content", "text", "output", "result", "body", "message", "summary", "detail", "data",
+)
 
 #: Tools whose long results are generic text or logs. A result from any other tool is kept whole when an
 #: assistant ``MEDIA:`` reply follows it in its turn, so plugin media renderers still find the producing call.
@@ -554,6 +581,7 @@ class HistoryDeltaRequest:
     include_compacted: bool = True
     force_reset: bool = False
     terminal_row_ids: tuple[int, ...] = ()
+    tool_preview_chars: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)

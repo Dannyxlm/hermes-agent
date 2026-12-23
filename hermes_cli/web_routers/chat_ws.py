@@ -715,7 +715,7 @@ def _mounted_mobile_features(ws: WebSocket) -> tuple[str, ...]:
     from hermes_cli.web_routers.sessions import get_session_messages
 
     if _mounted_http_endpoint(ws, "GET", "/api/sessions/capability-check/messages") is get_session_messages:
-        return ("resume_delta",)
+        return ("resume_delta", "messages_slim_preview", "messages_etag")
     return ()
 
 

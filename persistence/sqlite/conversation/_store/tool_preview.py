@@ -13,6 +13,9 @@ from __future__ import annotations
 from typing import Any, Optional, Sequence
 
 from persistence.conversation.messages import (
+    GENERIC_JSON_RESULT_BODY_KEYS,
+    GENERIC_JSON_RESULT_PATH_KEYS,
+    GENERIC_JSON_RESULT_SCALAR_KEYS,
     GENERIC_LARGE_TEXT_TOOL_NAMES,
     TOOL_PREVIEW_ENVELOPE_FAMILIES,
     WHOLE_CARD_TOOL_NAMES,
@@ -58,17 +61,48 @@ def _json_body_slice_expr(col: str, key: str, limit_expr: str) -> str:
     return f"CASE WHEN json_type({col}, {path}) = 'text' THEN substr(json_extract({col}, {path}), 1, {limit_expr}) END"
 
 
+def _json_whole_str_expr(col: str, key: str) -> str:
+    path = f"'$.{key}'"
+    return f"CASE WHEN json_type({col}, {path}) = 'text' THEN json_extract({col}, {path}) END"
+
+
+def _generic_json_preview_sql(col: str, limit_expr: str) -> str:
+    """Keep valid JSON for generic JSON tool results, preserving path/status/scalar keys."""
+    pairs = ", ".join([
+        *(f"'{k}', {_json_whole_str_expr(col, k)}" for k in GENERIC_JSON_RESULT_PATH_KEYS),
+        f"'error', {_json_scalar_expr(col, 'error', limit_expr)}",
+        *(f"'{k}', {_json_scalar_expr(col, k, '256')}" for k in GENERIC_JSON_RESULT_SCALAR_KEYS),
+        *(f"'{k}', {_json_body_slice_expr(col, k, limit_expr)}" for k in GENERIC_JSON_RESULT_BODY_KEYS),
+    ])
+    scalar_checks = [
+        *(f"json_type({col}, '$.{k}') = 'text'" for k in GENERIC_JSON_RESULT_PATH_KEYS),
+        f"json_type({col}, '$.error') IN ('true', 'false', 'integer', 'real', 'text')",
+        *(f"json_type({col}, '$.{k}') IN ('true', 'false', 'integer', 'real', 'text')"
+          for k in GENERIC_JSON_RESULT_SCALAR_KEYS),
+        *(f"json_type({col}, '$.{k}') = 'text'" for k in GENERIC_JSON_RESULT_BODY_KEYS),
+    ]
+    has_known = " OR ".join(scalar_checks)
+    return (
+        f"CASE WHEN ({has_known}) THEN json_patch('{{}}', json_object({pairs})) "
+        f"ELSE json_object('preview', substr({col}, 1, {limit_expr}), '_truncated', json('true')) END"
+    )
+
+
 def _json_envelope_preview_sql(alias: str, limit_expr: str) -> str:
-    """SQL expression that slices known JSON tool envelopes in-place while avoiding
-    redundant JSON parses on generic/plain-text tool outputs."""
+    """SQL expression that slices known JSON tool envelopes and generic JSON objects in-place
+    while keeping valid JSON (never raw-slicing JSON objects)."""
     col = f"{alias}.content"
     tname = f"COALESCE({alias}.tool_name, '')"
+    generic_json = _generic_json_preview_sql(col, limit_expr)
     branches = []
     for names, body_keys, scalar_keys in TOOL_PREVIEW_ENVELOPE_FAMILIES:
         pairs = ", ".join([
             *(f"'{k}', {_json_body_slice_expr(col, k, limit_expr)}" for k in body_keys),
             f"'error', {_json_scalar_expr(col, 'error', limit_expr)}",
-            *(f"'{k}', {_json_scalar_expr(col, k, '256')}" for k in scalar_keys),
+            *(
+                f"'{k}', {_json_whole_str_expr(col, k) if k in GENERIC_JSON_RESULT_PATH_KEYS else _json_scalar_expr(col, k, '256')}"
+                for k in scalar_keys
+            ),
         ])
         has_body = " OR ".join(f"json_type({col}, '$.{k}') = 'text'" for k in body_keys)
         # SQLite does not guarantee AND short-circuiting, so json_type/json_extract live strictly
@@ -77,8 +111,12 @@ def _json_envelope_preview_sql(alias: str, limit_expr: str) -> str:
             f"WHEN {tname} IN ({', '.join(repr(n) for n in names)}) "
             f"AND substr(ltrim({col}), 1, 1) = '{{' AND json_valid({col}) "
             f"THEN CASE WHEN ({has_body}) THEN json_patch('{{}}', json_object({pairs})) "
-            f"ELSE substr({col}, 1, {limit_expr}) END "
+            f"ELSE {generic_json} END "
         )
+    branches.append(
+        f"WHEN substr(ltrim({col}), 1, 1) = '{{' AND json_valid({col}) "
+        f"THEN {generic_json} "
+    )
     return f"CASE {''.join(branches)}ELSE substr({col}, 1, {limit_expr}) END"
 
 
@@ -113,7 +151,12 @@ def _eligibility_sql(alias: str, limit_expr: str, whole_names_sql: str, generic_
         f"AND substr({col}, 1, 6) != (char(0) || 'json:') "
         # A row with no tool_name may be a card (a legacy patch diff), so it stays whole.
         f"AND COALESCE({alias}.tool_name, '') NOT IN ('', {whole_names_sql}) "
+        f"AND NOT (lower(COALESCE({alias}.tool_name, '')) LIKE '%dannyos%' "
+        f"AND (lower(COALESCE({alias}.tool_name, '')) LIKE '%task%' "
+        f"OR lower(COALESCE({alias}.tool_name, '')) LIKE '%focus%')) "
         f"AND instr({col}, 'MEDIA:') = 0 "
+        f"AND instr({col}, '\"media\"') = 0 "
+        f"AND instr({col}, '\"screenshot_path\"') = 0 "
         f"AND NOT ({alias}.tool_name = 'terminal' AND {alias}.tool_call_id IS NOT NULL AND EXISTS ("
         f"SELECT 1 FROM messages AS _ad "
         f"WHERE _ad.id = (SELECT _ap.id FROM messages AS _ap WHERE _ap.session_id = {alias}.session_id "
