@@ -235,6 +235,7 @@ class TestFreshEyesGuardRegressions:
         "tee poll.sh <<'EOF'\nsleep 300\nEOF",
         "gh pr comment 337 --body-file - <<'EOF'\nRepro:\nsleep 120\nEOF",
         "git commit -F - <<'EOF'\nFix guard\n\nsleep 120 broke\nEOF",
+        "bash scripts/build.sh && cat > poll.sh <<'EOF'\nsleep 300\nEOF",
         "timeout 5 sleep 120",
         "timeout 10s sleep 300",
         "timeout 5 sleep inf",

@@ -504,7 +504,7 @@ _ARITH_COND_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*(<=|>=|<|>|!=)\s*(-?\
 _ARITH_STEP_INC_RE = re.compile(r"(?:\+\+|\+=\s*(\d+))")
 _ARITH_STEP_DEC_RE = re.compile(r"(?:--|-=\s*(\d+))")
 _SHELL_HEREDOC_OPENER_RE = re.compile(
-    r"(?:^|[;&|(\n])\s*(?:(?:env|sudo|command|time)\s+)*(?:/(?:usr/)?(?:local/)?bin/)?(?:ba|da|k|z|a|fi)?sh\b[^\n]*<<"
+    r"(?:^|[;&|(\n])\s*(?:(?:env|sudo|command|time)\s+)*(?:/(?:usr/)?(?:local/)?bin/)?(?:ba|da|k|z|a|fi)?sh\b[^;&|\n]*<<"
 )
 _MAX_EXACT_INT_DIGITS = 15
 _MAX_EXACT_ITERATIONS = 10**9
