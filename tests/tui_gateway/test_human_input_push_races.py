@@ -26,15 +26,27 @@ def test_preview_and_qid_always_describe_same_authoritative_question(enrolled, p
     sid, _, _ = enrolled
     first = ask(sid, "clarify", {"questions": [
         {"qid": "a", "question": "First?"}, {"qid": "b", "question": "Second?"}]})
-    ask(sid, "clarify", {"questions": [{"qid": "c", "question": "Different request?"}]})
-    payload = json.loads(pending_jobs(push_service)[-1]["payload"])
-    assert payload["aps"]["alert"]["body"] == "First?"
-    assert payload["hermex.destination"]["human_input"]["question_id"] == "a"
+    second = ask(sid, "clarify", {"questions": [{"qid": "c", "question": "Different request?"}]})
+    by_req = {
+        json.loads(row["payload"])["hermex.destination"]["human_input"]["request_id"]: (row, json.loads(row["payload"]))
+        for row in pending_jobs(push_service)
+    }
+    assert set(by_req) == {first["id"], second["id"]}
+    assert by_req[first["id"]][1]["aps"]["alert"]["body"] == "First?"
+    assert by_req[first["id"]][1]["hermex.destination"]["human_input"]["question_id"] == "a"
+    assert by_req[second["id"]][1]["aps"]["alert"]["body"] == "Different request?"
+    assert by_req[second["id"]][1]["hermex.destination"]["human_input"]["question_id"] == "c"
+    assert by_req[first["id"]][0]["collapse_id"] != by_req[second["id"]][0]["collapse_id"]
     server_requests.lock_answer(first["id"], "a", "LOCKED_SENTINEL")
-    payload = json.loads(pending_jobs(push_service)[-1]["payload"])
-    assert payload["aps"]["alert"]["body"] == "Second?"
-    assert payload["hermex.destination"]["human_input"]["question_id"] == "b"
-    assert "LOCKED_SENTINEL" not in json.dumps(payload)
+    by_req_after = {
+        json.loads(row["payload"])["hermex.destination"]["human_input"]["request_id"]: json.loads(row["payload"])
+        for row in pending_jobs(push_service)
+    }
+    assert set(by_req_after) == {first["id"], second["id"]}
+    assert by_req_after[first["id"]]["aps"]["alert"]["body"] == "Second?"
+    assert by_req_after[first["id"]]["hermex.destination"]["human_input"]["question_id"] == "b"
+    assert by_req_after[second["id"]]["aps"]["alert"]["body"] == "Different request?"
+    assert "LOCKED_SENTINEL" not in json.dumps(by_req_after)
 
 
 def test_partial_progress_after_settlement_cannot_reopen_request(enrolled, push_service, monkeypatch):

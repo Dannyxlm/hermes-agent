@@ -135,6 +135,10 @@ def _load_mobile_push_config(home: Path) -> tuple[bool, tuple[str, ...], dict[st
         or any(v not in {"production", "sandbox"} for v in environments)
     ):
         raise ValueError("invalid mobile_push.environments configuration")
+    from tui_gateway.mobile_push_store import REMOTE_START_SCOPES
+    remote_start_scope = config.get("remote_start_scope", "continuations")
+    if not isinstance(remote_start_scope, str) or remote_start_scope not in REMOTE_START_SCOPES:
+        raise ValueError("invalid mobile_push.remote_start_scope configuration")
     return True, tuple(environments), config
 
 

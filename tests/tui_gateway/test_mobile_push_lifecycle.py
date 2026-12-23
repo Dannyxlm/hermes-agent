@@ -36,7 +36,7 @@ def test_finished_card_deadline_is_finish_not_dispatch(status, extra):
     assert payload["aps"]["dismissal-date"] == 1800000150
 
 
-def test_done_lights_island_once_then_ends_eight_seconds_later(delivery):
+def test_done_lights_island_once_then_ends_four_seconds_later_while_reply_owns_sound(delivery):
     service, sender, now, ids, scope = delivery
     service.register("p", scope, **ids, token="aa" * 32, environment="production", preview_enabled=True)
     run = service.start_run(scope)
@@ -49,21 +49,20 @@ def test_done_lights_island_once_then_ends_eight_seconds_later(delivery):
     first = activities(sender)[0]["payload"]["aps"]
     assert first["event"] == "update"
     assert first["content-state"]["isFinal"] is True
-    assert first["alert"] == {"title": "Ava · Done", "body": "26m 12s · 3 steps", "sound": "default"}
+    assert "alert" not in first  # reply owns the sound; no generic "Ava · Done" alert
+    assert first["content-state"]["sessionTitle"] == "Private title"
     assert first["content-state"]["responseExcerpt"] == "Private reply"
     completion = next(j for j in sender.jobs if j["kind"] == "alert")["payload"]["aps"]
-    assert completion["interruption-level"] == "passive"
-    assert "sound" not in completion
-    now[0] += 7
+    assert completion["interruption-level"] == "active"
+    assert completion["sound"] == "default"
+    now[0] += 3
     service.drain_once()
     assert len(activities(sender)) == 1
     now[0] += 1
     service.drain_once()
     end = activities(sender)[-1]["payload"]["aps"]
     assert end["event"] == "end" and "alert" not in end
-    assert end["dismissal-date"] == finished + 120
-    assert end["content-state"]["sessionTitle"] == "Private title"
-    assert end["content-state"]["responseExcerpt"] == "Private reply"
+    assert end["dismissal-date"] == finished + 4
     assert end["timestamp"] > first["timestamp"]
 
 
@@ -88,7 +87,8 @@ def test_terminal_survives_worker_restart_beyond_job_and_lease_expiry(tmp_path, 
         service.drain_once()
         ends = [j for j in activities(sender) if j["payload"]["aps"]["event"] == "end"]
         assert len(ends) == 2
-        assert all(j["payload"]["aps"]["dismissal-date"] == finished + 120 for j in ends)
+        expected_dismiss = finished + (900 if status == "complete" else 120)
+        assert all(j["payload"]["aps"]["dismissal-date"] == expected_dismiss for j in ends)
         assert all("alert" not in j["payload"]["aps"] for j in ends)
         service.drain_once()
         assert len(activities(sender)) == 2
@@ -123,7 +123,7 @@ def test_terminal_recorded_after_lease_expiry_still_owns_end(delivery):
     assert jobs[0]["payload"]["aps"]["content-state"].get("status") == "failed"
 
 
-def test_uncertain_done_send_does_not_repeat_visible_alert_and_end_keeps_retrying(delivery):
+def test_uncertain_done_send_never_emits_generic_alert_and_end_keeps_retrying(delivery):
     service, sender, now, ids, scope = delivery
     run = service.start_run(scope)
     register_activity(service, scope, ids, run["run_id"])
@@ -133,7 +133,7 @@ def test_uncertain_done_send_does_not_repeat_visible_alert_and_end_keeps_retryin
     for _ in range(12):
         service.drain_once()
         now[0] += 901
-    assert sum("alert" in j["payload"]["aps"] for j in activities(sender)) == 1
+    assert sum("alert" in j["payload"]["aps"] for j in activities(sender)) == 0
     sender.result = DeliveryResult("accepted")
     service.drain_once()
     assert activities(sender)[-1]["payload"]["aps"]["event"] == "end"
@@ -151,11 +151,12 @@ def test_one_sound_is_scoped_to_device_and_run_even_with_duplicate_activities(de
     service.record(scope, run["run_id"], "done", "complete")
     service.drain_once()
     alerts = {j["token"]: j["payload"]["aps"] for j in sender.jobs if j["kind"] == "alert"}
-    assert alerts.get("aa" * 32, {}).get("interruption-level") == "passive"
+    assert alerts["aa" * 32]["sound"] == "default"
+    assert alerts["aa" * 32]["interruption-level"] == "active"
     assert alerts["bb" * 32]["sound"] == "default"
-    assert "interruption-level" not in alerts["bb" * 32]
-    assert sum("alert" in j["payload"]["aps"] for j in activities(sender)) == 1
-    now[0] += 8
+    assert alerts["bb" * 32]["interruption-level"] == "active"
+    assert sum("alert" in j["payload"]["aps"] for j in activities(sender)) == 0
+    now[0] += 4
     service.drain_once()
     assert sum(j["payload"]["aps"]["event"] == "end" for j in activities(sender)) == 2
 
@@ -265,11 +266,11 @@ def test_quiet_phase_heartbeat_stops_after_four_hours_without_blocking_end(deliv
     finished = now[0]
     service.drain_once()
     assert activities(sender)[-1]["payload"]["aps"]["content-state"]["isFinal"] is True
-    now[0] += 8
+    now[0] += 4
     service.drain_once()
     end = activities(sender)[-1]["payload"]["aps"]
     assert end["event"] == "end" and "alert" not in end
-    assert end["dismissal-date"] == finished + 120
+    assert end["dismissal-date"] == finished + 900
 
 
 @pytest.mark.parametrize("fence", ["terminal", "revoked", "expired", "changed_owner", "orphan", "attention_deadline"])
@@ -343,6 +344,7 @@ def test_shape_audit_is_content_free_and_correlates_each_attempt(delivery, outco
     sender.result = DeliveryResult(outcome, reason)
     service.register("p", scope, **ids, token="aa" * 32, environment="production", preview_enabled=True)
     if event == "start":
+        scope = Scope("native_session", "ops", "root")
         service.store.set_origin(scope, "p", **ids)
         service.register_start_token("p", **ids, token="ee" * 32, environment="production")
     run = service.start_run(scope, continuation=event == "start")
@@ -378,7 +380,7 @@ def test_shape_audit_is_content_free_and_correlates_each_attempt(delivery, outco
     if event in {"update", "end"}:
         expected["act"] = hashlib.sha256(b"live").hexdigest()[:8]
     if event == "end":
-        expected["dismissal_date"] = int(run["started_at"] + 120)
+        expected["dismissal_date"] = int(run["started_at"] + 4)
     assert records[0] == expected
     assert all(value not in text for value in ("PRIVATE_TITLE", "PRIVATE_BODY", "PRIVATE_EVENT", "aa" * 32,
                                                "cc" * 32, "ee" * 32, run["run_id"], ids["installation_id"]))
@@ -414,7 +416,8 @@ def test_shape_audit_allows_only_fixed_provider_reasons(delivery, outcome, reaso
 
 
 def test_registered_push_started_activity_gets_silent_late_end(delivery):
-    service, sender, now, ids, scope = delivery
+    service, sender, now, ids, _scope = delivery
+    scope = Scope("native_session", "ops", "root")
     service.store.set_origin(scope, "p", **ids)
     service.register_start_token("p", **ids, token="ee" * 32, environment="production")
     run = service.start_run(scope, continuation=True)
@@ -443,14 +446,14 @@ def test_end_obligation_recovers_an_expired_outbox_job(delivery):
     assert activities(sender)[0]["payload"]["aps"]["event"] == "end"
 
 
-def test_claim_without_ack_survives_restart_without_another_done_alert(delivery):
+def test_claim_without_ack_survives_restart_and_still_ends_silently(delivery):
     from tui_gateway.mobile_push_store import PushStore
     service, sender, now, ids, scope = delivery
     run = service.start_run(scope)
     register_activity(service, scope, ids, run["run_id"])
     service.record(scope, run["run_id"], "done", "complete")
     claimed = service.store.claim()
-    assert "alert" in claimed["payload"]["aps"]
+    assert claimed is not None and "alert" not in claimed["payload"]["aps"]
     now[0] += 31
     restarted = PushStore(service.store.path, lambda: now[0])
     try:
@@ -515,12 +518,12 @@ def test_end_claim_is_newer_than_heartbeat_and_final_update_across_restart(tmp_p
         final = activities(sender)[-1]["payload"]["aps"]
         assert final["event"] == "update" and final["content-state"]["isFinal"] is True
         assert final["timestamp"] > heartbeat["timestamp"]
-        now[0] += 8
+        now[0] += 4
         assert service.drain_once() == 1
         end = activities(sender)[-1]["payload"]["aps"]
         assert end["event"] == "end" and "alert" not in end
         assert end["timestamp"] > final["timestamp"]
-        assert end["dismissal-date"] == finished + 120
+        assert end["dismissal-date"] == finished + 900
         now[0] += 901
         assert service.drain_once() == 0
         jobs = activities(sender)

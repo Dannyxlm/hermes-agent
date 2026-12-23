@@ -139,8 +139,7 @@ def test_activity_is_permission_independent_scoped_coalesced_and_ended(delivery)
     for step, status in enumerate(["thinking", "usingTool", "responding"]):
         now[0] += 1
         service.record(scope, run["run_id"], str(step), status)
-    assert service.drain_once() == 0
-    now[0] += 10
+    # 3.31.3: zero 10s server hold on the first update (coalesced rapid transitions flush immediately).
     assert service.drain_once() == 1
     payload = sender.jobs[-1]["payload"]["aps"]
     assert payload["event"] == "update"
@@ -152,7 +151,7 @@ def test_activity_is_permission_independent_scoped_coalesced_and_ended(delivery)
     service.drain_once()
     assert sender.jobs[-1]["payload"]["aps"]["event"] == "update"
     assert sender.jobs[-1]["payload"]["aps"]["content-state"]["isFinal"]
-    now[0] += 8
+    now[0] += 4
     service.drain_once()
     assert sender.jobs[-1]["payload"]["aps"]["event"] == "end"
     service.register("p", scope, **ids, token="dd" * 32, environment="production",

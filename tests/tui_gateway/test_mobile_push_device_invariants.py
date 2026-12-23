@@ -4,11 +4,13 @@ import sqlite3
 import uuid
 
 from tests.tui_gateway.test_mobile_push import delivery as delivery  # noqa: PLC0414
+from tui_gateway.mobile_push_payloads import Scope
 from tui_gateway.mobile_push_store import PushStore
 
 
 def test_ignored_principal_key_insert_keeps_existing_start_and_leased_job(delivery):
-    service, _sender, _now, ids, scope = delivery
+    service, _sender, _now, ids, _scope = delivery
+    scope = Scope("native_session", "ops", "root")
     service.register_start_token("p", **ids, token="aa" * 32, environment="production")
     service.store.set_origin(scope, "p", **ids)
     service.start_run(scope, continuation=True)

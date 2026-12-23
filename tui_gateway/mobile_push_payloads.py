@@ -12,10 +12,13 @@ from dataclasses import asdict, dataclass
 
 TOPIC = "co.cloudseed.hermex.ava"
 SWIFT_EPOCH = 978307200
+MAX_COLLAPSE_ID_BYTES = 64
 MAX_INLINE_REPLY_BYTES = 1800
 MAX_APNS_INLINE_PAYLOAD_BYTES = 3800
+MAX_APNS_PAYLOAD_BYTES = 4000
 # Reserve bytes for ``,"event_id":"<64-hex>"`` added at outbox enqueue time.
 _APNS_EVENT_ID_OVERHEAD_BYTES = 80
+QUIET_ORIGIN_KINDS = frozenset({"desktop", "mac", "scheduled"})
 TERMINAL = frozenset({"complete", "failed", "cancelled"})
 ATTENTION = frozenset({"waitingForApproval", "waitingForClarification"})
 LABELS = {
@@ -244,6 +247,13 @@ class AlertPreview:
     alert_summary: str = ""
     reply_row_id: int | None = None
     stored_session_id: str = ""
+    # 3.31.3 strictly optional Live Activity presentation fields (ignored by 3.31.2 Codable).
+    portrait_key: str = ""
+    last_step: str = ""
+    crew: list | tuple | None = None
+    ask_detail: dict | None = None
+    choices: list | tuple | None = None
+    resolved_on: str = ""
 
     def alert(self, status):
         alert = generic_alert(status)
@@ -329,12 +339,75 @@ def tool_verb(name):
     return "working"
 
 
-def alert_payload(subscription, run, scope, preview=None):
+def attention_collapse_id(request_id: str) -> str:
+    """Deterministic <= 64-byte APNs collapse id scoped to one open request."""
+    digest = hashlib.sha256(f"hermex-req:{request_id}".encode("utf-8")).hexdigest()[:48]
+    return f"req-{digest}"
+
+
+def reply_collapse_id(scope_key: str, run_id: str) -> str:
+    """Deterministic <= 64-byte APNs collapse id scoped to one chat run's reply/terminal alert."""
+    digest = hashlib.sha256(f"hermex-run:{scope_key}:{run_id}".encode("utf-8")).hexdigest()[:48]
+    return f"run-{digest}"
+
+
+def dismissal_hint_collapse_id(request_id: str) -> str:
+    """Deterministic <= 64-byte APNs collapse id for a background dismissal hint."""
+    digest = hashlib.sha256(f"hermex-dis:{request_id}".encode("utf-8")).hexdigest()[:48]
+    return f"dis-{digest}"
+
+
+def alert_collapse_id(sub_id: str, scope_key: str, run_id: str, payload: dict, event_id: str) -> str:
+    """Request-specific collapse id for attention alerts; chat+run for replies so replies never overwrite open asks."""
+    dest = payload.get("hermex.destination") if isinstance(payload, dict) else None
+    human_input = dest.get("human_input") if isinstance(dest, dict) else None
+    if isinstance(human_input, dict):
+        ident = human_input.get("request_id") or human_input.get("operation_id")
+        if isinstance(ident, str) and ident:
+            return attention_collapse_id(ident)
+    dismiss_req = payload.get("hermex.dismiss_request_id") if isinstance(payload, dict) else None
+    if isinstance(dismiss_req, str) and dismiss_req:
+        return attention_collapse_id(dismiss_req)
+    if payload.get("hermex.status") in ATTENTION:
+        digest = hashlib.sha256(f"hermex-att:{sub_id}:{run_id}:{event_id}".encode("utf-8")).hexdigest()[:48]
+        return f"att-{digest}"
+    return reply_collapse_id(scope_key, run_id)
+
+
+def _alert_interruption(status: str, *, category: str | None = None, origin_kind: str = "") -> tuple[str, float, bool]:
+    """Return ``(interruption_level, relevance_score, audible)`` for an alert notification."""
+    if status in ATTENTION:
+        return "time-sensitive", 1.0, True
+    if status == "complete" and category == "attention":
+        # Producer/Bot Chat [NEEDS YOU] alert: time-sensitive so it breaks through Focus.
+        return "time-sensitive", 0.95, True
+    if status == "failed":
+        return "active", 0.8, True
+    if status == "complete":
+        if origin_kind in QUIET_ORIGIN_KINDS:
+            return "passive", 0.2, False
+        return "active", 0.7, True
+    return "passive", 0.1, False
+
+
+def alert_payload(subscription, run, scope, preview=None, *, category=None, origin_kind=""):
     alert = preview.alert(run["status"]) if subscription["preview_enabled"] and preview else generic_alert(run["status"])
     if long_completion(run):
         alert["subtitle"] = "Done · " + completion_summary(run, preview)
+    effective_origin = origin_kind or str(run.get("origin_kind") or "")
+    interruption, relevance, audible = _alert_interruption(
+        run["status"], category=category, origin_kind=effective_origin,
+    )
     # thread-id is the opaque scope digest, so one chat stacks as one thread without naming it.
-    aps = {"alert": alert, "sound": "default", "mutable-content": 1, "thread-id": scope.key}
+    aps = {
+        "alert": alert,
+        "interruption-level": interruption,
+        "relevance-score": relevance,
+        "mutable-content": 1,
+        "thread-id": scope.key,
+    }
+    if audible:
+        aps["sound"] = "default"
     dest = destination(subscription, scope, run["run_id"])
     reply_row_id = None
     stored_sid = ""
@@ -379,13 +452,177 @@ def alert_payload(subscription, run, scope, preview=None):
     return payload
 
 
+def resolved_alert_payload(subscription, scope, run_id, request_id, *,
+                           method="", reason="resolved", resolved_on="", preview_title=""):
+    """Passive in-place replacement for a resolved/cancelled ask; strips actionable category & sound."""
+    previews = bool(subscription["preview_enabled"])
+    title = (preview_text(preview_title, 80) if previews and preview_title else "") or GENERIC_TITLE
+    clean_where = preview_text(resolved_on, 40) if previews and resolved_on else ""
+    if not previews:
+        body = "Request handled."
+    elif reason == "timeout":
+        body = "Request expired."
+    elif reason != "resolved":
+        body = "Request cancelled."
+    elif clean_where:
+        verb = "Handled" if method not in {"approval", "clarify"} else (
+            "Resolved" if method == "approval" else "Answered"
+        )
+        body = f"{verb} on {clean_where}."
+    else:
+        body = "Handled."
+    aps = {
+        "alert": {"title": title, "body": body},
+        "interruption-level": "passive",
+        "relevance-score": 0.0,
+        "mutable-content": 1,
+        "thread-id": scope.key,
+    }
+    # Strictly no sound and no actionable category so iOS strips Allow/Deny/Reply buttons on 3.31.2+.
+    payload = {
+        "aps": aps,
+        "hermex.destination": destination(subscription, scope, run_id),
+        "hermex.status": "resolved",
+        "hermex.dismiss_request_id": request_id,
+        "hermex.resolved_reason": reason if reason in {"resolved", "timeout", "interrupted", "cancelled"} else "resolved",
+    }
+    if (ident := agent_id(scope.profile)) is not None:
+        payload["hermex.agent_id"] = ident
+    return payload
+
+
+def dismiss_hint_payload(request_id, collapse_id, *, reason="resolved"):
+    """Content-free priority-5 background hint so 3.31.3 removes the answered alert; 3.31.2 ignores safely."""
+    return {
+        "aps": {"content-available": 1},
+        "hermex.dismiss": {
+            "version": 1,
+            "request_id": request_id,
+            "collapse_id": collapse_id,
+            "reason": reason if reason in {"resolved", "timeout", "interrupted", "cancelled"} else "resolved",
+        },
+    }
+
+
+def _sanitize_crew(raw_crew):
+    """Up to 4 crew members ``[{id, name?, label, done}]``; never invent a helper name."""
+    if not isinstance(raw_crew, (list, tuple)):
+        return []
+    out = []
+    for entry in raw_crew:
+        if not isinstance(entry, dict):
+            continue
+        ident = preview_text(str(entry.get("id") or ""), 40)
+        label = preview_text(str(entry.get("label") or ""), 40)
+        if not ident or not label:
+            continue
+        item = {"id": ident, "label": label, "done": bool(entry.get("done", False))}
+        raw_name = entry.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            clean_name = preview_text(raw_name, 32)
+            if clean_name:
+                item["name"] = clean_name
+        out.append(item)
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _sanitize_ask_detail(raw_ask):
+    """Redacted optional ``{title?, command?, where?, why?}`` card context; never raw secrets."""
+    if not isinstance(raw_ask, dict):
+        return None
+    limits = (("title", 80), ("command", 140), ("where", 64), ("why", 120))
+    out = {}
+    for key, limit in limits:
+        val = raw_ask.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned = preview_text(val, limit)
+            if cleaned:
+                out[key] = cleaned
+    return out or None
+
+
+def _sanitize_choices(raw_choices):
+    """Up to 2 short scrubbed answers, at most 18 characters each."""
+    if not isinstance(raw_choices, (list, tuple)):
+        return []
+    out = []
+    for choice in raw_choices:
+        if not isinstance(choice, str) or not choice.strip():
+            continue
+        cleaned = preview_text(choice, 18)
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+        if len(out) >= 2:
+            break
+    return out
+
+
+def _valid_portrait_key(value, profile):
+    if isinstance(value, str) and value.lower() in AGENT_IDS.values():
+        return value.lower()
+    return agent_id(profile)
+
+
+def enforce_apns_budget(payload: dict, *, status: str, profile: str = "default") -> dict:
+    """Guarantee any APNs payload fits strictly within Apple's 4 KB limit (4000-byte budget including event_id)."""
+    if _apns_payload_wire_bytes(payload) <= MAX_APNS_PAYLOAD_BYTES:
+        return payload
+    aps = payload.get("aps")
+    if not isinstance(aps, dict):
+        return payload
+    content = aps.get("content-state")
+    if isinstance(content, dict):
+        # Shed optional 3.31.3 Live Activity presentation fields first, lowest priority first.
+        if "crew" in content:
+            while content["crew"] and _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES:
+                content["crew"].pop()
+            if not content["crew"] or _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES:
+                content.pop("crew", None)
+        if _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES and isinstance(content.get("ask"), dict):
+            for field in ("why", "where", "command", "title"):
+                content["ask"].pop(field, None)
+                if _apns_payload_wire_bytes(payload) <= MAX_APNS_PAYLOAD_BYTES:
+                    break
+            if not content["ask"] or _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES:
+                content.pop("ask", None)
+        for field in ("choices", "lastStep", "resolvedOn", "alertSummary", "stageLabel"):
+            if _apns_payload_wire_bytes(payload) <= MAX_APNS_PAYLOAD_BYTES:
+                break
+            content.pop(field, None)
+        if _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES and content.get("responseExcerpt"):
+            content["responseExcerpt"] = ""
+        if _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES:
+            if status in LABELS:
+                content["currentActivity"] = generic_activity_line(status, profile)
+            content["sessionTitle"] = GENERIC_TITLE
+        if _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES and aps.get("event") == "start":
+            if isinstance(aps.get("attributes"), dict):
+                aps["attributes"]["sessionTitle"] = GENERIC_TITLE
+            if isinstance(aps.get("alert"), dict):
+                aps["alert"] = {"title": agent_name(profile), "body": generic_activity_line(status, profile)}
+        return payload
+
+    # Alert payload shedding.
+    if "hermex.reply" in payload:
+        payload.pop("hermex.reply", None)
+    if _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES and "alert" in aps:
+        if status == "resolved":
+            aps["alert"] = {"title": GENERIC_TITLE, "body": "Request handled."}
+        elif status in GENERIC_ALERT_BODIES:
+            aps["alert"] = generic_alert(status)
+    return payload
+
+
 def content_state(run, scope, *, preview=None, previews=False):
-    """Content-state v1 keys (decodable by every shipped app) plus optional v2 keys.
+    """Content-state v1 keys (decodable by every shipped app) plus optional v2/3.31.3 keys.
 
     The app's U1 decoder (AgentRunActivityAttributes.ContentState) reads ``agentCount`` and
     ``plan`` {completed, total}; title and step ride the v1 ``sessionTitle``/``currentActivity``.
-    ``contentVersion``, ``previewsEnabled``, ``agentID`` and ``inputKind`` are additive extras
-    that decoder ignores; ``previewsEnabled`` also marks a payload dispatch must redact.
+    ``contentVersion``, ``previewsEnabled``, ``agentID``, ``inputKind``, ``portraitKey``,
+    ``lastStep``, ``crew``, ``ask``, ``choices``, and ``resolvedOn`` are strictly optional
+    additive camelCase keys that 3.31.2's Codable decoder safely ignores.
     """
     status = run["status"]
     final = status in TERMINAL
@@ -401,6 +638,8 @@ def content_state(run, scope, *, preview=None, previews=False):
         content["verb"] = "writing" if status == "responding" else "thinking"
     if (ident := agent_id(scope.profile)) is not None:
         content["agentID"] = ident
+    if (pkey := _valid_portrait_key(preview.portrait_key, scope.profile)) is not None:
+        content["portraitKey"] = pkey
     if status in INPUT_KINDS:
         content["inputKind"] = INPUT_KINDS[status]
     if not final and (agents := _count(preview.agents)):
@@ -430,6 +669,17 @@ def content_state(run, scope, *, preview=None, previews=False):
                 summary_src = preview.alert_summary or (preview.ask if content["alertCategory"] == "approval" else "")
                 if summary := preview_text(summary_src, 64):
                     content["alertSummary"] = summary
+            if last_step := preview_text(preview.last_step, 48):
+                content["lastStep"] = last_step
+            if crew := _sanitize_crew(preview.crew):
+                content["crew"] = crew
+            if resolved_on := preview_text(preview.resolved_on, 32):
+                content["resolvedOn"] = resolved_on
+        if status in ATTENTION and not is_secure:
+            if ask_detail := _sanitize_ask_detail(preview.ask_detail):
+                content["ask"] = ask_detail
+            if choices := _sanitize_choices(preview.choices):
+                content["choices"] = choices
         if status == "complete":
             content["responseExcerpt"] = first_line(preview.reply, 140)
     if preview.attention and status in ATTENTION:
@@ -437,9 +687,8 @@ def content_state(run, scope, *, preview=None, previews=False):
         content["pendingInput"] = preview.attention["primary"]
         content["nearestExpiresAt"] = preview.attention["nearest_expires_at"]
         if is_secure:
-            content.pop("stageLabel", None)
-            content.pop("alertCategory", None)
-            content.pop("alertSummary", None)
+            for field in ("stageLabel", "alertCategory", "alertSummary", "lastStep", "crew", "ask", "choices", "resolvedOn"):
+                content.pop(field, None)
             content.update(sessionTitle=GENERIC_TITLE, currentActivity=generic_activity_line(status, scope.profile),
                            responseExcerpt="", previewsEnabled=False)
     if status == "failed":
@@ -454,47 +703,79 @@ def content_state(run, scope, *, preview=None, previews=False):
 
 
 def redact_content_state(content, profile):
-    """Dispatch-time privacy: a device that turned previews off gets no title, step or excerpt."""
+    """Dispatch-time privacy: a device that turned previews off gets no title, step, crew, ask or excerpt."""
     if not isinstance(content, dict) or not content.get("previewsEnabled"):
         return
     status = content.get("status")
     content.update(sessionTitle=GENERIC_TITLE, responseExcerpt="", previewsEnabled=False)
-    content.pop("stageLabel", None)
-    content.pop("alertSummary", None)
+    for field in ("stageLabel", "alertSummary", "lastStep", "crew", "ask", "choices", "resolvedOn"):
+        content.pop(field, None)
     if status in LABELS and content.get("currentActivity") not in CLOSED_LINES.values():
         content["currentActivity"] = generic_activity_line(status, profile)
 
 
-def activity_payload(run, scope, now, *, preview=None, previews=False):
+def activity_payload(run, scope, now, *, preview=None, previews=False, dismissal_after=120):
     final = run["status"] in TERMINAL
     aps = {"timestamp": int(run["updated_at"]), "event": "end" if final else "update",
            "content-state": content_state(run, scope, preview=preview, previews=previews),
            "relevance-score": 100 if run["status"] in ATTENTION else 0 if final else 10}
     from .mobile_push_attention import freshness
-    aps["dismissal-date" if final else "stale-date"] = int(run["updated_at"] + 120) if final else freshness(aps, now)
-    return {"aps": aps}
+    aps["dismissal-date" if final else "stale-date"] = int(run["updated_at"] + dismissal_after) if final else freshness(aps, now)
+    return enforce_apns_budget({"aps": aps}, status=run["status"], profile=scope.profile)
+
+
+def _start_alert(run, scope, preview, *, previews=False):
+    """Silent push-to-start alert (required by Apple ActivityKit docs); strictly no sound key."""
+    name = agent_name(scope.profile)
+    status = run["status"]
+    is_secure = bool(
+        preview and preview.attention and status in ATTENTION
+        and preview.attention["primary"]["category"] == "HERMEX_SECURE_INPUT_V1"
+    )
+    if not previews or is_secure or preview is None:
+        return {"title": name, "body": generic_activity_line(status, scope.profile)}
+    if status in ATTENTION:
+        ask = preview_text(preview.ask, 120)
+        return {"title": name, "body": ask or generic_activity_line(status, scope.profile)}
+    chat_title = preview_text(preview.title, 60)
+    body = f"Working on {chat_title}" if chat_title else generic_activity_line(status, scope.profile)
+    return {"title": name, "body": body}
 
 
 def start_payload(subscription, run, scope, now, *, preview=None, previews=False):
-    """Push-to-start (iOS 17.2+): attributes decode as AgentRunActivityAttributes."""
+    """Push-to-start (iOS 17.2+): attributes decode as AgentRunActivityAttributes.
+
+    Includes ``input-push-token: 1`` and a silent ``alert`` (no ``sound`` key) per Apple's
+    ActivityKit push-to-start requirements so server-started cards wake reliably and return
+    their rotating per-activity update token.
+    """
     preview = preview or AlertPreview()
     title = (preview_text(preview.title, 80) if previews else "") or GENERIC_TITLE
     attributes = {"sessionID": scope.session_id, "sessionTitle": title,
                   "startedAt": run["started_at"] - SWIFT_EPOCH}
     attributes["nativeDestination" if scope.surface == "native" else "chatsDestination"] = destination(
         subscription, scope, run["run_id"])
-    # No ``alert``: the activity appears silently. A run the user did not start is not worth a banner,
-    # and the "Done" alert follows when it finishes.
+    state = content_state(run, scope, preview=preview, previews=previews)
     aps = {"timestamp": int(now), "event": "start",
-           "content-state": content_state(run, scope, preview=preview, previews=previews),
+           "input-push-token": 1,
+           "alert": _start_alert(run, scope, preview, previews=previews),
+           "content-state": state,
            "attributes-type": "AgentRunActivityAttributes", "attributes": attributes,
-           "relevance-score": 10, "stale-date": int(now + 120)}
-    return {"aps": aps}
+           "relevance-score": 100 if run["status"] in ATTENTION else 10}
+    from .mobile_push_attention import freshness
+    aps["stale-date"] = freshness(aps, now)
+    return enforce_apns_budget({"aps": aps}, status=run["status"], profile=scope.profile)
 
 
 def redact_start(aps, profile):
-    if not isinstance(aps, dict) or not (aps.get("content-state") or {}).get("previewsEnabled"):
+    if not isinstance(aps, dict):
         return
-    redact_content_state(aps["content-state"], profile)
+    content = aps.get("content-state") or {}
+    if not content.get("previewsEnabled"):
+        return
+    status = content.get("status", "starting")
+    redact_content_state(content, profile)
     if isinstance(aps.get("attributes"), dict):
         aps["attributes"]["sessionTitle"] = GENERIC_TITLE
+    if isinstance(aps.get("alert"), dict):
+        aps["alert"] = {"title": agent_name(profile), "body": generic_activity_line(status if status in LABELS else "starting", profile)}

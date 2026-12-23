@@ -14,7 +14,7 @@ from . import mobile_inbox_invalidation
 from .mobile_push_audit import audit_send
 from .mobile_push_payloads import Scope
 from .mobile_push_provider import APNsProvider
-from .mobile_push_store import PushStore
+from .mobile_push_store import REMOTE_START_SCOPES, PushStore
 
 logger = logging.getLogger(__name__)
 
@@ -106,10 +106,12 @@ def _ping_external_wake(sock_path: Path | None) -> None:
 class PushService:
     def __init__(
         self, path, sender, *, clock=time.time, environments=("production",), external_wake_socket=None,
+        remote_start_scope="continuations",
     ):
-        self.store = PushStore(path, clock)
+        self.store = PushStore(path, clock, remote_start_scope=remote_start_scope)
         self.sender = sender
         self.environments = tuple(environments)
+        self.remote_start_scope = self.store.remote_start_scope
         self._external_wake_socket = Path(external_wake_socket) if external_wake_socket is not None else None
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -194,11 +196,21 @@ class PushService:
         run = self.store.current_run(scope)
         return {key: run[key] for key in ("run_id", "status", "started_at", "updated_at")} if run else None
 
-    def record(self, scope, run_id, event_id, status, *, preview=None, category=None):
-        result = self.store.record(scope, run_id, event_id, status, preview=preview, category=category)
+    def record(self, scope, run_id, event_id, status, *, preview=None, category=None,
+               attention_alerts=None, resolved_requests=None):
+        result = self.store.record(
+            scope, run_id, event_id, status, preview=preview, category=category,
+            attention_alerts=attention_alerts, resolved_requests=resolved_requests,
+        )
         self._maintain_dirty = True
         self._notify_wake()
         return result
+
+    def resolve_attention(self, scope, run_id, request_id, **options):
+        count = self.store.resolve_attention(scope, run_id, request_id, **options)
+        self._maintain_dirty = True
+        self._notify_wake()
+        return count
 
     _MAINTAIN_INTERVAL_S = 30.0
 
@@ -357,18 +369,27 @@ def service_for_home(home):
                 if (not isinstance(environments, list) or not environments
                         or any(v not in {"production", "sandbox"} for v in environments)):
                     raise ValueError("invalid environments")
+                remote_start_scope = config.get("remote_start_scope", "continuations")
+                if not isinstance(remote_start_scope, str) or remote_start_scope not in REMOTE_START_SCOPES:
+                    raise ValueError("invalid remote_start_scope")
                 if _external_mobile_push_service_enabled():
                     service = PushService(
                         home / "mobile-push" / "outbox.sqlite3",
                         sender=None,
                         environments=environments,
                         external_wake_socket=wake_socket_path(home),
+                        remote_start_scope=remote_start_scope,
                     )
                     service.start()
                     atexit.register(service.close)
                 else:
                     provider = APNsProvider(config)
-                    service = PushService(home / "mobile-push" / "outbox.sqlite3", provider, environments=environments)
+                    service = PushService(
+                        home / "mobile-push" / "outbox.sqlite3",
+                        provider,
+                        environments=environments,
+                        remote_start_scope=remote_start_scope,
+                    )
                     service.start()
                     atexit.register(service.close)
         except (OSError, ValueError, KeyError, ImportError, TypeError, sqlite3.Error) as error:

@@ -58,8 +58,12 @@ def live_draft(home, stored_id):
     return None
 
 
-def resolve_destination(profile, home, stored_id):
-    """Exact ID only, profile DB only, compression continuations only (never branches)."""
+def resolve_destination(profile, home, stored_id, *, allow_canonical=False):
+    """Exact ID only, profile DB only, compression continuations only (never branches).
+
+    When ``allow_canonical=True`` (Live Activity registration/refresh for Ava's Home chat),
+    a verified unarchived canonical Bot Chat resolves to ``Scope("native", profile, root_id)``.
+    """
     path = Path(home) / "state.db"
     if not path.is_file():
         raise FileNotFoundError("profile state unavailable")
@@ -74,8 +78,17 @@ def resolve_destination(profile, home, stored_id):
         if not chain:
             raise ValueError("unknown lineage")
         root, tip = db.sessions.get(chain[0]), db.sessions.get(chain[-1])
-        if not root or not tip or any(r.title == CANONICAL_BOT_CHAT_TITLE for r in (root, tip)):
-            raise ValueError("Bot Chat requires canonical registration")
+        if not root or not tip:
+            raise ValueError("unknown lineage")
+        is_canonical = any(r.title == CANONICAL_BOT_CHAT_TITLE for r in (root, tip))
+        if is_canonical:
+            if not allow_canonical:
+                raise ValueError("Bot Chat requires canonical registration")
+            if root.title != CANONICAL_BOT_CHAT_TITLE or root.archived or tip.archived:
+                raise ValueError("canonical unavailable")
+            if db.sessions.title_holder(CANONICAL_BOT_CHAT_TITLE, excluding=root.session_id) is not None:
+                raise ValueError("canonical unavailable")
+            return Scope("native", profile, root.session_id), tip.session_id, tip.title or "Hermex Ava"
         return Scope("native_session", profile, root.session_id), tip.session_id, tip.title or "Hermex Ava"
 
 

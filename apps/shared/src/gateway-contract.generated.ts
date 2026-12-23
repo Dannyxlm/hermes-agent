@@ -4028,7 +4028,7 @@ export interface MobileSessionRegistrationResult {
   snapshot_path?: string | null
 }
 export interface MobileSessionDestination {
-  surface: 'native_session'
+  surface: 'native_session' | 'native'
   profile: string
   session_id: string
 }

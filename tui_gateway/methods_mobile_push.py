@@ -177,17 +177,18 @@ def _(rid, params, principal):
     return _mobile_push_unregister(rid, params, principal, "activity")
 
 
-def _mobile_session_destination(params):
+def _mobile_session_destination(params, *, allow_canonical=False):
     from tui_gateway.mobile_session_scope import resolve_destination
     profile, home = _mobile_profile(params)
-    return resolve_destination(profile, home, _mobile_string(params, "stored_session_id"))
+    return resolve_destination(profile, home, _mobile_string(params, "stored_session_id"), allow_canonical=allow_canonical)
 
 
 def _mobile_session_register(rid, params, principal, kind):
     service = _mobile_push_service()
     if service is None:
         return _err(rid, 4405, "mobile notifications are not configured")
-    destination, tip, _title = _mobile_session_destination(params)
+    # Enable Live Activities for Ava's own Home chat (native surface) alongside ordinary chats.
+    destination, tip, _title = _mobile_session_destination(params, allow_canonical=(kind == "activity"))
     token_key = {"alert": "device_token", "activity": "activity_token", "widget": "widget_token"}[kind]
     options = dict(installation_id=params.get("installation_id"), connection_id=params.get("connection_id"),
                    token=params.get(token_key, "" if kind == "widget" else None), environment=params.get("environment"), kind=kind)
@@ -306,6 +307,14 @@ def _mobile_session_refresh(rid, params, principal, kind):
     if service is None:
         return _err(rid, 4405, "mobile notifications are not configured")
     def accepts_scope(scope):
+        if kind == "activity" and scope.surface == "native":
+            try:
+                _profile, home = _mobile_profile({"profile": scope.profile})
+                with _mobile_read_db(home) as db:
+                    _mobile_canonical_identity(db, scope.session_id)
+                return True
+            except (ValueError, FileNotFoundError):
+                return False
         if scope.surface != "native_session":
             return False
         try:
@@ -337,8 +346,10 @@ def _(rid, params, principal):
 
 def _mobile_session_unregister(rid, params, principal, kind):
     from tui_gateway.mobile_push import unregister_for_home
+    # Activities unregister by explicit subscription_id across both ordinary and Ava Home (native) surfaces.
+    surface = None if kind == "activity" else "native_session"
     options = dict(installation_id=params.get("installation_id"), connection_id=params.get("connection_id"),
-                   subscription_id=params.get("subscription_id"), kind=kind, surface="native_session")
+                   subscription_id=params.get("subscription_id"), kind=kind, surface=surface)
     service = _mobile_push_service()
     removed = service.unregister(principal, **options) if service else unregister_for_home(_hermes_home, principal, **options)
     return _ok(rid, {"removed": removed})
@@ -458,6 +469,55 @@ def _mobile_push_agent_count(session):
         return 0
 
 
+def _mobile_push_crew(session):
+    """Up to 4 delegated crew entries ``[{id, name?, label, done}]``; never invent names."""
+    try:
+        from agent.subagents.registry import _active_subagents, _active_subagents_lock
+        home = str(Path(session.get("profile_home") or _hermes_home).resolve())
+        owners = {session.get("session_key"), getattr(session.get("agent"), "session_id", None)} - {None, ""}
+        with _active_subagents_lock:
+            rows = [
+                row for row in _active_subagents.values()
+                if row.get("owner_profile_home") == home and row.get("owner_conversation_id") in owners
+                and row.get("status") in {"running", "queued", "completed", "done"}
+            ]
+        crew = []
+        for idx, row in enumerate(rows[:4]):
+            ident = str(row.get("id") or row.get("task_id") or f"helper-{idx + 1}")
+            label = str(row.get("goal") or row.get("label") or row.get("task") or "Working")
+            item = {"id": ident, "label": label, "done": row.get("status") in {"completed", "done"}}
+            raw_name = row.get("agent_name") or row.get("name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                item["name"] = raw_name.strip()
+            crew.append(item)
+        return crew or None
+    except Exception:
+        return None
+
+
+def _mobile_push_choices(session, sid, attention):
+    """Up to 2 short single-select clarify choices (<= 18 chars); never for secure prompts."""
+    if not attention:
+        return None
+    target = attention["primary"]
+    if target.get("category") == "HERMEX_SECURE_INPUT_V1" or target.get("method") != "clarify":
+        return None
+    from tui_gateway.mobile_push_attention import request_frames, updated_frame
+    frame = request_frames(session, sid).get(target.get("request_id"))
+    if frame is None:
+        return None
+    frame = updated_frame(session, frame)
+    q = next((q for q in frame["params"].get("questions", [])
+              if q.get("qid") == target.get("question_id")), None)
+    if not isinstance(q, dict) or q.get("multi_select"):
+        return None
+    raw = q.get("choices")
+    if not isinstance(raw, list):
+        return None
+    short = [c.strip() for c in raw if isinstance(c, str) and 0 < len(c.strip()) <= 18]
+    return short[:2] if short else None
+
+
 def _mobile_push_plan(session):
     todos = (session.get("todo_state") or {}).get("todos") if isinstance(session.get("todo_state"), dict) else None
     if not isinstance(todos, list):
@@ -466,11 +526,12 @@ def _mobile_push_plan(session):
     return sum(1 for state in states if state == "completed"), len(states)
 
 
-def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attention=None, reply_row_id=None):
-    from tui_gateway.mobile_push_payloads import AlertPreview
+def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attention=None, reply_row_id=None,
+                              choices=None, resolved_on=""):
+    from tui_gateway.mobile_push_payloads import AlertPreview, agent_id
     done, total = session.get("_mobile_push_plan") or (0, 0)
     if attention and attention["primary"]["category"] == "HERMEX_SECURE_INPUT_V1":
-        return AlertPreview(attention=attention)
+        return AlertPreview(attention=attention, portrait_key=agent_id(push_scope.profile) or "")
     step_label = session.get("_mobile_push_step") or ""
     alert_cat = (
         "approval"
@@ -487,7 +548,12 @@ def _mobile_push_presentation(session, push_scope, *, reply="", ask="", attentio
                         alert_category=alert_cat,
                         alert_summary=ask if alert_cat else "",
                         reply_row_id=reply_row_id,
-                        stored_session_id=str(session.get("session_key") or ""))
+                        stored_session_id=str(session.get("session_key") or ""),
+                        portrait_key=agent_id(push_scope.profile) or "",
+                        last_step=session.get("_mobile_push_last_step") or "",
+                        crew=session.get("_mobile_push_crew"),
+                        choices=choices,
+                        resolved_on=resolved_on)
 
 
 def _mobile_push_capture(obj):
@@ -541,8 +607,12 @@ def _mobile_push_frame(obj):
 
 
 def _mobile_push_capture_ordered(obj):
+    from tui_gateway import server_requests
     from tui_gateway.human_input import HUMAN_METHODS
-    from tui_gateway.mobile_push_attention import attention_state, note_connection, note_update, pending_projection, input_preview
+    from tui_gateway.mobile_push_attention import (
+        attention_state, input_preview, input_preview_for_target, note_connection,
+        note_update, pending_projection, status_for, target_id,
+    )
     parsed = _mobile_push_frame(obj)
     if parsed is None:
         return
@@ -577,14 +647,26 @@ def _mobile_push_capture_ordered(obj):
             pending = [t for t in session.get("_mobile_push_human_turns") or () if now - t < _MOBILE_PUSH_HUMAN_MARKER_TTL]
             human = bool(pending)
             session["_mobile_push_human_turns"] = pending[1:]
+            origin_turns = [entry for entry in session.get("_mobile_push_origin_turns") or ()
+                            if now - entry[0] < _MOBILE_PUSH_HUMAN_MARKER_TTL]
+            origin_kind = origin_turns[0][1] if origin_turns else ""
+            session["_mobile_push_origin_turns"] = origin_turns[1:]
             # Continuations announce message.start before _run_prompt_submit announces it again.
             prior = session.get("_mobile_push_run_id") if current == "starting" else None
-            session.update(_mobile_push_step="", _mobile_push_tool="", _mobile_push_step_id="",
-                           _mobile_push_step_started_at=0, _mobile_push_agents=_mobile_push_agent_count(session),
-                           _mobile_push_plan=_mobile_push_plan(session))
+            session.update(_mobile_push_step="", _mobile_push_last_step="", _mobile_push_tool="",
+                           _mobile_push_step_id="", _mobile_push_step_started_at=0,
+                           _mobile_push_agents=_mobile_push_agent_count(session),
+                           _mobile_push_crew=_mobile_push_crew(session),
+                           _mobile_push_plan=_mobile_push_plan(session),
+                           _mobile_push_projected_targets={},
+                           _mobile_push_transition_seq=0)
             preview = _mobile_push_presentation(session, push_scope)
+            # Desktop/Mac-started runs push-to-start after 15s so short replies never flash a card;
+            # phone-originated human turns start locally on the phone.
+            remote_start_delay = 15 if (human and origin_kind == "desktop") else 0
             run = service.start_run(push_scope, reuse_run_id=prior, listed=bool(session.get("_mobile_push_listed")),
-                                    continuation=not human, preview=preview)
+                                    continuation=not human, preview=preview, origin_kind=origin_kind,
+                                    remote_start_delay=remote_start_delay)
             if run["run_id"] != prior:
                 session.update(_mobile_push_run_id=run["run_id"], _mobile_push_status="starting",
                                _mobile_push_sig=preview.to_json())
@@ -592,20 +674,30 @@ def _mobile_push_capture_ordered(obj):
         run_id = session.get("_mobile_push_run_id")
         if not run_id:
             return  # do not bind an old run to an unrelated runtime after restart
-        attention = attention_state(pending_projection(session, params.get("session_id"), time.time()))
+        sid = params.get("session_id")
+        targets = pending_projection(session, sid, time.time())
+        attention = attention_state(targets)
         status = _mobile_push_event_status(session, event, payload, current, attention)
         if status is None:
             return
         if event == "tool.start":
-            session["_mobile_push_step"] = _mobile_push_step(payload)
+            prev_step = session.get("_mobile_push_step") or ""
+            next_step = _mobile_push_step(payload)
+            if prev_step and prev_step != next_step:
+                session["_mobile_push_last_step"] = prev_step
+            session["_mobile_push_step"] = next_step
             session.update(_mobile_push_tool=payload.get("name") or "",
                            _mobile_push_step_id=payload.get("tool_id") or "",
                            _mobile_push_step_started_at=time.time())
         elif event != "todo.updated" and status != "usingTool":
+            prev_step = session.get("_mobile_push_step") or ""
+            if event == "tool.complete" and prev_step:
+                session["_mobile_push_last_step"] = prev_step
             session.update(_mobile_push_step="", _mobile_push_tool="",
                            _mobile_push_step_id="", _mobile_push_step_started_at=0)
         if event in {"tool.start", "tool.complete"}:
             session["_mobile_push_agents"] = _mobile_push_agent_count(session)
+            session["_mobile_push_crew"] = _mobile_push_crew(session)
         persisted_turn = payload.get("persisted_turn") if isinstance(payload.get("persisted_turn"), dict) else None
         raw_reply_row_id = (
             persisted_turn.get("final_assistant_row_id")
@@ -613,17 +705,98 @@ def _mobile_push_capture_ordered(obj):
             else None
         )
         reply_row_id = raw_reply_row_id if type(raw_reply_row_id) is int and raw_reply_row_id > 0 else None
+        resolved_on_card = ""
+        if event == "request.cancel" and payload.get("reason") == "resolved":
+            src = server_requests.resolved_source(str(payload.get("id") or ""))
+            resolved_on_card = "your Mac" if src == "desktop" else ("your phone" if src == "mobile" else "")
         preview = _mobile_push_presentation(
             session, push_scope, reply=payload.get("text", "") if status == "complete" else "",
-            ask=input_preview(session, params.get("session_id"), attention),
-            attention=attention, reply_row_id=reply_row_id)
+            ask=input_preview(session, sid, attention),
+            attention=attention, reply_row_id=reply_row_id,
+            choices=_mobile_push_choices(session, sid, attention),
+            resolved_on=resolved_on_card)
         signature = preview.to_json()
-        if status == current and signature == session.get("_mobile_push_sig"):
+
+        # Multi-request projection & per-request resolution tracking (work on a copy until record() succeeds).
+        import hashlib
+        projected = dict(session.get("_mobile_push_projected_targets") or {})
+        active_ids = {tid for t in targets if (tid := target_id(t))}
+        cancel_id = payload.get("id") if event == "request.cancel" else (
+            payload.get("op_id") if event == "connection.update" and (payload.get("settled") or payload.get("settled_at")) else None
+        )
+        resolved_requests = []
+        preview_title = session.get("_mobile_push_title") or push_scope.profile
+        for old_tid in list(projected):
+            if old_tid not in active_ids:
+                meta = projected.pop(old_tid)
+                reason = payload.get("reason") if event == "request.cancel" and old_tid == cancel_id else "resolved"
+                source = server_requests.resolved_source(old_tid)
+                resolved_on = "your Mac" if source == "desktop" else ("your phone" if source == "mobile" else "")
+                resolved_requests.append({
+                    "request_id": old_tid,
+                    "method": meta.get("method", ""),
+                    "reason": str(reason or "resolved"),
+                    "resolved_on": resolved_on,
+                    "preview_title": preview_title,
+                })
+        if isinstance(cancel_id, str) and cancel_id and cancel_id not in active_ids and all(
+            r["request_id"] != cancel_id for r in resolved_requests
+        ):
+            source = server_requests.resolved_source(cancel_id)
+            resolved_on = "your Mac" if source == "desktop" else ("your phone" if source == "mobile" else "")
+            resolved_requests.append({
+                "request_id": cancel_id,
+                "method": str(payload.get("method") or ""),
+                "reason": str(payload.get("reason") or "resolved"),
+                "resolved_on": resolved_on,
+                "preview_title": preview_title,
+            })
+
+        attention_alerts = None
+        if status in {"waitingForApproval", "waitingForClarification"} and attention:
+            attention_alerts = []
+            for tgt in targets:
+                tid = target_id(tgt)
+                tgt_expires = tgt.get("expires_at")
+                tgt_att = {
+                    "count": attention["count"],
+                    "primary": tgt,
+                    "nearest_expires_at": (
+                        tgt_expires if tgt_expires is not None else attention["nearest_expires_at"]
+                    ),
+                }
+                tgt_ask = input_preview_for_target(session, sid, tgt)
+                tgt_preview = _mobile_push_presentation(
+                    session, push_scope, ask=tgt_ask, attention=tgt_att,
+                )
+                # Key idempotency on this target's own fields (revision, qid, ask, actions), not sibling count.
+                tgt_sig = hashlib.sha256(
+                    json.dumps({"target": tgt, "ask": tgt_ask}, sort_keys=True).encode()
+                ).hexdigest()[:24]
+                if not tid:
+                    attention_alerts.append((f"ask:{tgt_sig}", tgt_preview, status_for(tgt_att)))
+                    continue
+                prior_meta = projected.get(tid)
+                if prior_meta is None or prior_meta.get("sig") != tgt_sig:
+                    rev = tgt.get("request_revision")
+                    rev_tag = f"r{rev}" if isinstance(rev, int) else tgt_sig[:8]
+                    item_eid = f"ask:{tid}:{rev_tag}:{tgt_sig[:12]}"
+                    attention_alerts.append((item_eid, tgt_preview, status_for(tgt_att)))
+                    projected[tid] = {"sig": tgt_sig, "method": str(tgt.get("method") or "")}
+
+        if status == current and signature == session.get("_mobile_push_sig") and not attention_alerts and not resolved_requests:
             return
         request_id = payload.get("id") if event == "request.cancel" else payload.get("request_id")
-        import hashlib
         cut = hashlib.sha256(signature.encode()).hexdigest()[:24]
-        event_id = f"{event}:{request_id or params.get('seq', 0)}:{cut}"
+        # Give genuine follow-up/repeat state transitions a unique event_id while keeping exact replays idempotent.
+        if event in {"message.complete", "human_input.request", "approval.request", "clarify.request"} and request_id:
+            event_id = f"{event}:{request_id}:{cut}"
+        elif event == "message.complete":
+            event_id = f"{event}:{params.get('seq', 0)}:{cut}"
+        else:
+            seq = int(session.get("_mobile_push_transition_seq") or 0) + 1
+            session["_mobile_push_transition_seq"] = seq
+            event_id = f"{event}:{request_id or params.get('seq', 0)}:{seq}:{cut}"
         defer = session.get("_mobile_push_defer_complete")
         if event == "message.complete" and status == "complete" and isinstance(defer, list):
             # Capture immutable run identity & preview now under publication_lock; prompt_turn.py
@@ -631,8 +804,15 @@ def _mobile_push_capture_ordered(obj):
             # and running=False.
             defer.append((push_scope, run_id, event_id, status, preview, signature))
             return
-        service.record(push_scope, run_id, event_id, status, preview=preview)
-        session.update(_mobile_push_status=status, _mobile_push_sig=signature)
+        service.record(
+            push_scope, run_id, event_id, status, preview=preview,
+            attention_alerts=attention_alerts, resolved_requests=resolved_requests,
+        )
+        session.update(
+            _mobile_push_status=status,
+            _mobile_push_sig=signature,
+            _mobile_push_projected_targets=projected,
+        )
     except Exception as error:  # health: allow BLE001 -- projection is best-effort; traceback text can expose private inputs
         # Delivery is a projection. A disk/provider problem must not terminate the turn,
         # and exception messages may contain a path or token, so log only their class.
@@ -710,9 +890,23 @@ def _mobile_push_note_submission(session, params, status="streaming"):
                 service.store.set_origin(push_scope, _principal_digest(identity),
                                          installation_id=origin.get("installation_id"),
                                          connection_id=origin.get("connection_id"))
+                if status in {"streaming", "queued"}:
+                    session["_mobile_push_origin_turns"] = [
+                        *(session.get("_mobile_push_origin_turns") or ()), (time.monotonic(), "phone")
+                    ]
                 return
             except ValueError:
                 pass  # a malformed origin is not a phone: clear rather than keep a stale one
+        if params.get("_mobile_scope_params") is not None:
+            if status in {"streaming", "queued"}:
+                session["_mobile_push_origin_turns"] = [
+                    *(session.get("_mobile_push_origin_turns") or ()), (time.monotonic(), "phone")
+                ]
+            return
+        if status in {"streaming", "queued"}:
+            session["_mobile_push_origin_turns"] = [
+                *(session.get("_mobile_push_origin_turns") or ()), (time.monotonic(), "desktop")
+            ]
         service.store.set_origin(push_scope)
     except Exception as error:
         logger.warning("mobile push origin unavailable (%s)", type(error).__name__)
@@ -749,7 +943,9 @@ def _mobile_push_live_runs():
 
 def register(server):
     bind_module(globals(), server, skip=("_",))
-    server._MOBILE_METHODS += _MOBILE_PUSH_METHODS + ("session.stream.snapshot", "prompt.suggestion.shown")
+    server._MOBILE_METHODS = tuple(dict.fromkeys(
+        (*server._MOBILE_METHODS, *_MOBILE_PUSH_METHODS, "session.stream.snapshot", "prompt.suggestion.shown")
+    ))
     # Resume a persisted outbox when this existing backend starts, before any new events.
     service = server._mobile_push_service()
     if service is not None:

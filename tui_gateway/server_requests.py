@@ -499,25 +499,32 @@ def _decline(rid: str, transport: Any, *, expected_sid: str | None = None,
     return True
 
 
-def _remember_terminal(req: ServerRequest, status: str) -> None:
+def _remember_terminal(req: ServerRequest, status: str, *, source: str = "") -> None:
     _terminal[req.id] = {"status": status, "session_id": req.sid, "method": req.method,
                          "profile_home": req.profile_home, "request_epoch": inbox_epoch(),
-                         "request_revision": req.revision}
+                         "request_revision": req.revision, "source": source}
     while len(_terminal) > _MAX_RECEIPTS:
         _terminal.pop(next(iter(_terminal)))
 
 
-def _consume(req: ServerRequest, result: dict | None, status: str) -> None:
+def resolved_source(rid: str) -> str:
+    """Return 'mobile', 'desktop', or '' for a settled request id (metadata only)."""
+    with _lock:
+        entry = _terminal.get(rid)
+        return str(entry.get("source") or "") if isinstance(entry, dict) else ""
+
+
+def _consume(req: ServerRequest, result: dict | None, status: str, *, source: str = "") -> None:
     # Caller owns _lock. No callback or external IO under the registry lock.
     _open.pop(req.id, None)
     if req.qids is not None and status in ("expired", "cancelled"):
         result = settle_batch(req.locked, ended="timed_out" if status == "expired" else "cancelled")
     req.result = result
     req.answered = status == "accepted" or (req.qids is not None and result is not None)
-    _remember_terminal(req, "outcome_unknown" if status == "accepted" and req.on_result else status)
+    _remember_terminal(req, "outcome_unknown" if status == "accepted" and req.on_result else status, source=source)
 
 
-def _deliver(req: ServerRequest, status: str) -> str:
+def _deliver(req: ServerRequest, status: str, *, source: str = "") -> str:
     _attention_changed(req)
     try:
         if req.on_result is not None:
@@ -531,7 +538,7 @@ def _deliver(req: ServerRequest, status: str) -> str:
     finally:
         req.event.set()
     with _lock:
-        _remember_terminal(req, status)
+        _remember_terminal(req, status, source=source)
     _emit_cancel(req, "resolved" if status in ("accepted", "already_resolved") else
                  "timeout" if status == "expired" else "interrupted")
     return status
@@ -543,6 +550,27 @@ def _answer_result(req: ServerRequest, result: dict) -> dict:
     if req.qids is not None:
         result = settle_batch(req.locked, result)
     return result
+
+
+def _answer_source(transport: Any, *, mobile: bool = False) -> str:
+    """Attribute an accepted answer only when the caller or transport positively identifies it."""
+    if mobile:
+        return "mobile"
+    if transport is None:
+        return ""
+    client = getattr(transport, "client", None)
+    if client == "phone":
+        return "mobile"
+    if client == "desktop" or getattr(transport, "desktop_local", False) is True:
+        return "desktop"
+    identity = getattr(transport, "client_identity", None)
+    if isinstance(identity, dict):
+        kind = identity.get("kind")
+        if kind == "mobile":
+            return "mobile"
+        if kind == "desktop":
+            return "desktop"
+    return ""
 
 
 def resolve_response(frame: dict, transport: Any = None, *, expected_sid: str | None = None,
@@ -575,7 +603,8 @@ def resolve_response(frame: dict, transport: Any = None, *, expected_sid: str | 
                 if req.qids is not None:
                     raise ValueError("question_id required for batch clarification")
             status = "accepted"
-        _consume(req, result, status)
+        answer_source = _answer_source(transport, mobile=mobile)
+        _consume(req, result, status, source=answer_source if status == "accepted" else "")
     if "error" in frame:
         error = frame["error"] if isinstance(frame["error"], dict) else {}
         # Client exception text/data can echo entered credentials; correlation and numeric code suffice.
@@ -584,7 +613,7 @@ def resolve_response(frame: dict, transport: Any = None, *, expected_sid: str | 
                        rid, req.method, code if type(code) is int else None)
     if status == "accepted":
         remember_preview_response(frame, transport)
-    _deliver(req, status)
+    _deliver(req, status, source=answer_source if status == "accepted" else "")
     return status != "expired"
 
 
@@ -777,9 +806,15 @@ def scoped_respond(body: dict, *, scope: tuple) -> dict:
                     raise ValueError('Invalid question answer')
                 remaining = _lock_question(req, body['question_id'], body['result']['answer'])
                 deliver = not remaining
+                if deliver:
+                    _remember_terminal(req, 'outcome_unknown' if req.on_result else 'accepted', source='mobile')
             else:
                 result = _answer_result(req, body['result'])
-                _consume(req, result, 'accepted')
+                if req.method == 'approval' and result.get('choice') == 'once':
+                    from approval.gateway_wait import _consent_kind
+                    if _consent_kind(req.params) == 'payment' and not result.get('auth'):
+                        raise PermissionError('Payment approval requires recognized authentication metadata')
+                _consume(req, result, 'accepted', source='mobile')
                 deliver = True
             status = 'accepted'
         elif req is not None and status == 'expired':
@@ -790,7 +825,7 @@ def scoped_respond(body: dict, *, scope: tuple) -> dict:
         while len(_receipts) > _MAX_RECEIPTS:
             _receipts.pop(next(iter(_receipts)))
     if deliver:
-        status = _deliver(req, status)
+        status = _deliver(req, status, source='mobile' if status == 'accepted' else '')
         with _lock:
             receipt = _receipt(body, status)
             if key in _receipts:

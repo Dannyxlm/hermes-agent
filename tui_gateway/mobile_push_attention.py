@@ -136,11 +136,18 @@ def payment_preview(payment):
     return f"{head} {tail}"
 
 
-def input_preview(session, sid, attention):
-    if not attention:
+def target_id(target):
+    """Canonical selector identifier for an attention descriptor (request_id or operation_id)."""
+    if not isinstance(target, dict):
         return ""
-    target = attention["primary"]
-    if target["category"] == SECURE_CATEGORY:
+    ident = target.get("request_id") or target.get("operation_id")
+    return ident if isinstance(ident, str) else ""
+
+
+def input_preview_for_target(session, sid, target):
+    if not isinstance(target, dict):
+        return ""
+    if target.get("category") == SECURE_CATEGORY:
         return ""
     frame = request_frames(session, sid).get(target.get("request_id"))
     if frame is None:
@@ -158,12 +165,23 @@ def input_preview(session, sid, attention):
                  if q.get("qid") == target.get("question_id")), "")
 
 
+def input_preview(session, sid, attention):
+    if not attention:
+        return ""
+    return input_preview_for_target(session, sid, attention["primary"])
+
+
 def attention_state(targets):
-    """One deterministic oldest descriptor; nearest expiry can belong to a different request."""
+    """Project ALL active open requests while keeping deterministic oldest primary + nearest expiry."""
     if not targets:
         return None
     deadlines = [t["expires_at"] for t in targets if t["expires_at"] is not None]
-    return {"count": len(targets), "primary": targets[0], "nearest_expires_at": min(deadlines) if deadlines else None}
+    return {
+        "count": len(targets),
+        "primary": targets[0],
+        "targets": list(targets),
+        "nearest_expires_at": min(deadlines) if deadlines else None,
+    }
 
 
 def external_attention(sids):
@@ -215,7 +233,8 @@ def project_connection_attention(service):
     with store._lock:
         for profile in list_profiles():
             frames = scoped_pending("", profile_home=str(Path(profile.path).resolve()))
-            attention = attention_state([target for frame in frames if (target := descriptor(frame)) is not None])
+            targets = [target for frame in frames if (target := descriptor(frame)) is not None]
+            attention = attention_state(targets)
             scope = Scope("connection", profile.name, "connection")
             current = store.current_run(scope)
             if not attention:
@@ -227,9 +246,20 @@ def project_connection_attention(service):
             note_profile(profile.name)
             if not current or current["status"] in {"complete", "failed", "cancelled"}:
                 current = service.start_run(scope)
+            prior_preview = AlertPreview.from_json(current.get("presentation"))
+            prior_targets = (prior_preview.attention or {}).get("targets") if prior_preview else None
+            if not prior_targets and prior_preview and prior_preview.attention:
+                prior_targets = [prior_preview.attention["primary"]]
+            active_ids = {target_id(t) for t in targets if target_id(t)}
+            resolved_reqs = [
+                {"request_id": rid, "method": str(t.get("method") or ""), "reason": "resolved"}
+                for t in (prior_targets or ())
+                if (rid := target_id(t)) and rid not in active_ids
+            ]
             preview = AlertPreview(attention=attention)
             event_id = "connection-input:" + hashlib.sha256(json.dumps(attention, sort_keys=True).encode()).hexdigest()
-            if not service.record(scope, current["run_id"], event_id, status_for(attention), preview=preview):
+            if not service.record(scope, current["run_id"], event_id, status_for(attention),
+                                  preview=preview, resolved_requests=resolved_reqs):
                 continue
             run = store.current_run(scope)
             with store.transaction() as db:
@@ -242,7 +272,22 @@ def project_connection_attention(service):
                     if identity in seen:
                         continue
                     seen.add(identity)
-                    store._enqueue(db, sub, run, scope, event_id, preview=preview)
+                    for tgt in targets:
+                        tgt_expires = tgt.get("expires_at")
+                        tgt_att = {
+                            "count": attention["count"],
+                            "primary": tgt,
+                            "nearest_expires_at": (
+                                tgt_expires if tgt_expires is not None else attention["nearest_expires_at"]
+                            ),
+                        }
+                        tgt_preview = AlertPreview(attention=tgt_att)
+                        tgt_eid = (
+                            f"{scope.key}:{run['run_id']}:connection-input:"
+                            + hashlib.sha256(json.dumps(tgt_att, sort_keys=True).encode()).hexdigest()
+                        )
+                        tgt_run = {**dict(run), "status": status_for(tgt_att)}
+                        store._enqueue(db, sub, tgt_run, scope, tgt_eid, preview=tgt_preview, category="attention")
 
 
 def status_for(attention):
@@ -253,9 +298,79 @@ def deadline(preview):
     return (preview.attention or {}).get("nearest_expires_at") if preview else None
 
 
+_MAX_ATTENTION_FRESHNESS_S = 8 * 3600
+_VALID_ALLOWED_ACTIONS = frozenset({"open", "open_securely", "once", "deny", "suggest", "reply", "skip"})
+
+
+def is_payment_approval(params):
+    """True when an approval request involves spending/money/payment (strictly in-app review only)."""
+    if not isinstance(params, dict):
+        return False
+    surface = str(params.get("surface") or "").strip().lower()
+    kind = str(params.get("kind") or "").strip().lower()
+    return (
+        params.get("payment") is not None
+        or kind == "payment"
+        or surface in {"payment", "vault-payment"}
+    )
+
+
+def approval_action_policy(target, *, now, activity_stale=False, params=None):
+    """Server-side approval action policy aligned to the request's real deadline (no 120s cap).
+
+    Preserves exact fresh selectors, excludes stale cards and expired requests, and keeps
+    spending/money approvals strictly in-app only (never advertising quick ``once`` outside the app).
+    """
+    if activity_stale or not isinstance(target, dict) or not _time(now):
+        return {"quick_actions": [], "in_app_only": True, "expired": False}
+    expires_at = _time(target.get("expires_at"))
+    if expires_at is not None and expires_at <= now:
+        return {"quick_actions": [], "in_app_only": True, "expired": True}
+    # Require fresh canonical selectors before permitting any quick action.
+    request_id = target.get("request_id")
+    epoch = target.get("request_epoch")
+    revision = target.get("request_revision")
+    actions = target.get("allowed_actions") or []
+    canonical = (
+        target.get("version") == 1
+        and target.get("method") == "approval"
+        and target.get("category") == CATEGORIES["approval"]
+        and isinstance(request_id, str) and bool(request_id)
+        and isinstance(epoch, str) and bool(epoch)
+        and type(revision) is int and revision >= 1
+        and expires_at is not None
+        and isinstance(actions, list)
+        and all(a in _VALID_ALLOWED_ACTIONS for a in actions)
+        and "open_securely" not in actions
+    )
+    if not canonical:
+        return {"quick_actions": [], "in_app_only": True, "expired": False}
+    # Spending/money/payment approvals are strictly in-app only (never quick-approvable outside the app).
+    if is_payment_approval(params):
+        return {"quick_actions": [], "in_app_only": True, "expired": False}
+    quick = [a for a in ("deny", "once") if a in actions]
+    return {"quick_actions": quick, "in_app_only": not quick, "expired": False}
+
+
 def freshness(aps, now):
-    """Freshness expiry is not human expiry; neither can extend the request deadline."""
+    """Align waiting-state freshness with the server's real request lifetime (no 120s cap).
+
+    Working phases retain the 120-second heartbeat freshness window. Waiting attention phases
+    (approvals and clarifications) set ``stale-date`` directly from the request's real deadline
+    (``nearestExpiresAt`` / ``pendingInput.expires_at``), bounded only by Apple's 8-hour
+    Live Activity ceiling, and never extending past the request deadline.
+    """
     content = aps.get("content-state") or {}
     pending = content.get("pendingInput") or {}
-    expires = _time(content.get("nearestExpiresAt")) or _time(pending.get("expires_at"))
+    status = content.get("status")
+    deadlines = [
+        d for d in (_time(content.get("nearestExpiresAt")), _time(pending.get("expires_at")))
+        if d is not None
+    ]
+    expires = min(deadlines) if deadlines else None
+    if status in {"waitingForApproval", "waitingForClarification"}:
+        if expires is not None:
+            return int(min(expires, now + _MAX_ATTENTION_FRESHNESS_S))
+        from .human_input import human_timeout
+        return int(now + min(_MAX_ATTENTION_FRESHNESS_S, max(120.0, human_timeout())))
     return int(min(now + 120, expires)) if expires is not None else int(now + 120)

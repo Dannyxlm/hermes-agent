@@ -42,18 +42,26 @@ def test_reply_keeps_sound_after_activity_loss(delivery, loss, queued):
     assert not [j for j in activities(sender) if "alert" in j["payload"]["aps"]]
 
 
-def test_claimed_done_remains_reserved_after_unregister(delivery):
+def test_reply_owns_sound_even_when_activity_finishes_first(delivery):
+    """3.31.3: Live Activity completion is visual-only; the reply alert always owns the single sound."""
     service, sender, _now, ids, scope = delivery
     run = service.start_run(scope)
     register_activity(service, scope, ids, run["run_id"])
     service.register("p", scope, **ids, token="aa" * 32, environment="production")
     service.record(scope, run["run_id"], "done", "complete")
-    done = service.store.claim()
-    assert done is not None and done["payload"]["aps"].get("alert", {}).get("sound") == "default"
-    # No acknowledgement: delivery is uncertain, so unregister must not replay sound.
-    service.unregister("p", **ids, kind="activity")
+    first = service.store.claim()
+    assert first is not None
+    # Claiming the reply or visual Done update never attaches a generic "Done" alert to the activity.
+    if first["kind"] == "activity":
+        assert "alert" not in first["payload"]["aps"]
+        service.unregister("p", **ids, kind="activity")
+    else:
+        assert first["payload"]["aps"].get("sound") == "default"
+        assert first["payload"]["aps"].get("interruption-level") == "active"
     service.drain_once()
     alerts = [j["payload"]["aps"] for j in sender.jobs if j["kind"] == "alert"]
-    assert len(alerts) == 1
-    assert alerts[0].get("interruption-level") == "passive"
-    assert "sound" not in alerts[0]
+    if first["kind"] == "activity":
+        assert len(alerts) == 1
+        assert alerts[0].get("sound") == "default"
+        assert alerts[0].get("interruption-level") == "active"
+    assert not [j for j in activities(sender) if "alert" in j["payload"]["aps"]]
