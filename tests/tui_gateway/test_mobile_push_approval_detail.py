@@ -12,7 +12,9 @@ from tui_gateway.mobile_push_attention import (
     ask_detail_for_target, attention_state, input_preview_for_target, pending_projection,
 )
 from tui_gateway.mobile_push_payloads import (
-    MAX_APNS_PAYLOAD_BYTES, AlertPreview, Scope, _apns_payload_wire_bytes, activity_payload,
+    MAX_APNS_PAYLOAD_BYTES, AlertPreview, Scope, _apns_payload_wire_bytes,
+    activity_payload, alert_payload, content_state, enforce_apns_budget,
+    redact_content_state, redact_start, start_payload,
 )
 
 GENERIC = "Needs your approval."
@@ -163,24 +165,66 @@ def test_payment_copy_is_unchanged_and_gains_no_card_detail(enrolled, push_servi
     assert "PRIVATE_SENTINEL" not in stored(push_service)
 
 
-def test_previews_off_sends_only_generic_copy(enrolled, push_service):
+def read_file_approval(**params):
+    return approval(tool_name="read_file", kind="tool", risk="read_only", **params)
+
+
+def test_previews_off_sends_only_generic_copy_and_strips_once(enrolled, push_service):
     sid, scope, ids = enrolled
     watch_activity(push_service, sid, scope, ids)
     refresh = {key: ids[key] for key in ("installation_id", "connection_id", "device_token", "environment")}
-    ask(sid, "approval", approval(reason="PRIVATE_REASON"))  # queued while previews were still on
+    # Queue an actually once-eligible read_file approval while previews are still on.
+    ask(sid, "approval", read_file_approval(reason="PRIVATE_REASON"))
+    queued_activity = activity_state(push_service)
+    queued_alert = json.loads(pending_jobs(push_service)[-1]["payload"])
+    assert "command" not in queued_activity["ask"]
+    assert set(queued_activity["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest", "once"}
+    assert set(queued_alert["hermex.destination"]["human_input"]["allowed_actions"]) == {"open", "deny", "suggest", "once"}
+
+    # Toggling previews off retroactively redacts BOTH the queued alert and queued Live Activity.
     assert rpc("mobile.push.refresh", **refresh, preview_enabled=False)["result"]["updated"] == 1
-    ask(sid, "approval", approval(request_id="queue-2", reason="PRIVATE_REASON"))
-    sent = []
+    queued_sent = []
     while (job := push_service.store.claim()) is not None:
-        sent.append(job)
-    assert {job["kind"] for job in sent} == {"alert", "activity"}
-    for job in sent:
+        queued_sent.append(job)
+    assert {job["kind"] for job in queued_sent} == {"alert", "activity"}
+    for job in queued_sent:
         text = json.dumps(job["payload"])
         assert DESCRIPTION not in text and "PRIVATE_REASON" not in text and COMMAND not in text
         if job["kind"] == "alert":
             assert job["payload"]["aps"]["alert"]["body"] == GENERIC
+            assert set(job["payload"]["hermex.destination"]["human_input"]["allowed_actions"]) == {"open", "deny", "suggest"}
         else:
-            assert not {"ask", "alertSummary"} & set(job["payload"]["aps"]["content-state"])
+            state = job["payload"]["aps"]["content-state"]
+            assert state["previewsEnabled"] is False
+            assert not {"ask", "alertSummary"} & set(state)
+            assert set(state["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    # A new eligible read_file approval constructed while previews are off also strips "once" everywhere.
+    ask(sid, "approval", read_file_approval(request_id="queue-2", reason="PRIVATE_REASON"))
+    # Verify construction-time stripping already occurred before dispatch/claim.
+    fresh_pending_alert = json.loads(pending_jobs(push_service, "alert")[-1]["payload"])
+    fresh_pending_activity = json.loads(pending_jobs(push_service, "activity")[-1]["payload"])
+    assert set(fresh_pending_alert["hermex.destination"]["human_input"]["allowed_actions"]) == {"open", "deny", "suggest"}
+    assert set(fresh_pending_activity["aps"]["content-state"]["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    # Advance past the 1s activity timestamp guard so both fresh jobs are claimed cleanly.
+    base_clock = push_service.store.clock
+    push_service.store.clock = lambda: base_clock() + 2
+    fresh_sent = []
+    while (job := push_service.store.claim()) is not None:
+        fresh_sent.append(job)
+    assert {job["kind"] for job in fresh_sent} == {"alert", "activity"}
+    for job in fresh_sent:
+        text = json.dumps(job["payload"])
+        assert DESCRIPTION not in text and "PRIVATE_REASON" not in text and COMMAND not in text
+        if job["kind"] == "alert":
+            assert job["payload"]["aps"]["alert"]["body"] == GENERIC
+            assert set(job["payload"]["hermex.destination"]["human_input"]["allowed_actions"]) == {"open", "deny", "suggest"}
+        else:
+            state = job["payload"]["aps"]["content-state"]
+            assert state["previewsEnabled"] is False
+            assert not {"ask", "alertSummary"} & set(state)
+            assert set(state["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
 
 
 @pytest.mark.parametrize("params,actions", [
@@ -191,9 +235,178 @@ def test_describing_an_approval_never_changes_its_quick_actions(enrolled, push_s
     sid, scope, ids = enrolled
     watch_activity(push_service, sid, scope, ids)
     ask(sid, "approval", approval(**params))
-    assert set(activity_state(push_service)["pendingInput"]["allowed_actions"]) == actions
+    state = activity_state(push_service)
+    assert "command" not in state["ask"]  # production title-only approvals keep "once" when readable
+    assert set(state["pendingInput"]["allowed_actions"]) == actions
     alert = json.loads(pending_jobs(push_service)[-1]["payload"])
     assert set(alert["hermex.destination"]["human_input"]["allowed_actions"]) == actions
+
+
+def test_blind_once_never_offered_or_mutated_across_payloads_and_redaction():
+    shared_actions = ["open", "deny", "suggest", "once"]
+    target = {
+        "version": 1, "request_id": "srq-read-1", "method": "approval",
+        "session_id": "rt-1", "request_epoch": "ep-1", "request_revision": 1,
+        "category": "HERMEX_APPROVAL_V1", "expires_at": 900,
+        "allowed_actions": shared_actions,
+    }
+    scope = Scope("native", "ops", "root")
+    run = {"run_id": "run-1", "status": "waitingForApproval", "started_at": 50, "updated_at": 100}
+    sub_on = {"installation_id": "inst-1", "connection_id": "conn-1", "preview_enabled": True}
+    sub_off = {"installation_id": "inst-1", "connection_id": "conn-1", "preview_enabled": False}
+    readable_title_only = AlertPreview(
+        title="Release",
+        ask="Read release notes",
+        alert_category="approval",
+        alert_summary="Read release notes",
+        ask_detail={"title": "Read release notes", "where": "RELEASE.md", "why": "Check changelog"},
+        attention={"count": 1, "primary": target, "nearest_expires_at": 900},
+    )
+
+    # Readable title-only read_file approval keeps "once" on both Live Activities and ordinary alerts.
+    act_on = activity_payload(run, scope, 100, preview=readable_title_only, previews=True)
+    start_on = start_payload(sub_on, run, scope, 100, preview=readable_title_only, previews=True)
+    alert_on = alert_payload(sub_on, run, scope, preview=readable_title_only)
+    assert "once" in act_on["aps"]["content-state"]["pendingInput"]["allowed_actions"]
+    assert "once" in start_on["aps"]["content-state"]["pendingInput"]["allowed_actions"]
+    assert "once" in alert_on["hermex.destination"]["human_input"]["allowed_actions"]
+    assert act_on["aps"]["content-state"]["pendingInput"]["allowed_actions"] is not shared_actions
+    assert alert_on["hermex.destination"]["human_input"]["allowed_actions"] is not shared_actions
+
+    # previews=False strips "once" during construction on Live Activities, push-to-start, and ordinary alerts.
+    act_off = activity_payload(run, scope, 100, preview=readable_title_only, previews=False)
+    start_off = start_payload(sub_off, run, scope, 100, preview=readable_title_only, previews=False)
+    alert_off = alert_payload(sub_off, run, scope, preview=readable_title_only)
+    assert set(act_off["aps"]["content-state"]["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+    assert set(start_off["aps"]["content-state"]["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+    assert set(alert_off["hermex.destination"]["human_input"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    # Even with previews=True, missing readable approval text (even alongside a working step) strips "once".
+    blind_preview = AlertPreview(
+        title="Release", step="Reading RELEASE.md",
+        attention={"count": 1, "primary": target, "nearest_expires_at": 900},
+    )
+    blind_act = activity_payload(run, scope, 100, preview=blind_preview, previews=True)
+    blind_alert = alert_payload(sub_on, run, scope, preview=blind_preview)
+    assert set(blind_act["aps"]["content-state"]["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+    assert set(blind_alert["hermex.destination"]["human_input"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    # Queued Live Activity & push-to-start redaction strip "once" without mutating shared inputs.
+    direct_state = content_state(run, scope, preview=readable_title_only, previews=True)
+    direct_state["pendingInput"] = target  # simulate shared reference
+    redact_content_state(direct_state, "ops")
+    assert set(direct_state["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+    assert direct_state["previewsEnabled"] is False
+
+    # Pre-existing previewsEnabled=False queued state also loses "once" during redaction.
+    legacy_state = {"status": "waitingForApproval", "previewsEnabled": False, "pendingInput": target}
+    redact_content_state(legacy_state, "ops")
+    assert set(legacy_state["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    redact_start(start_on["aps"], "ops")
+    assert set(start_on["aps"]["content-state"]["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+    assert shared_actions == ["open", "deny", "suggest", "once"]
+    assert target["allowed_actions"] is shared_actions
+
+
+def test_apns_budget_trimming_strips_once_only_when_readable_text_is_lost():
+    shared_actions = ["open", "deny", "suggest", "once"]
+    target = {
+        "version": 1, "request_id": "srq-" + "r" * 200, "method": "approval",
+        "session_id": "rt-" + "s" * 200, "request_epoch": "ep-" + "e" * 100, "request_revision": 1,
+        "category": "HERMEX_APPROVAL_V1", "expires_at": 900,
+        "allowed_actions": shared_actions,
+    }
+    scope = Scope("native", "ops", "root-" + "x" * 200)
+    run = {"run_id": "run-1", "status": "waitingForApproval", "started_at": 50, "updated_at": 100}
+
+    # 1) When trimming sheds ONLY crew/why and readable title remains, title-only read_file keeps "once".
+    mild = AlertPreview(
+        title="Release notes",
+        ask="Read RELEASE.md",
+        alert_category="approval",
+        alert_summary="Read RELEASE.md",
+        crew=[{"id": f"c{i}", "name": "🌟" * 40, "label": "⚡" * 40, "done": False} for i in range(4)],
+        ask_detail={"title": "Read RELEASE.md", "where": "RELEASE.md", "why": "Check notes"},
+        attention={"count": 1, "primary": target, "nearest_expires_at": 900},
+    )
+    mild_payload = activity_payload(run, scope, 100, preview=mild, previews=True)
+    assert _apns_payload_wire_bytes(mild_payload) <= MAX_APNS_PAYLOAD_BYTES
+    assert len(mild_payload["aps"]["content-state"].get("crew", [])) < 4
+    assert mild_payload["aps"]["content-state"]["ask"]["title"] == "Read RELEASE.md"
+    assert "once" in mild_payload["aps"]["content-state"]["pendingInput"]["allowed_actions"]
+
+    # 2) When trimming sheds ask, alertSummary, AND resets currentActivity to generic, "once" is stripped.
+    sub = {"installation_id": "inst-1", "connection_id": "conn-1", "preview_enabled": True}
+    extreme = AlertPreview(
+        title="🚀" * 80,
+        ask="⚠️" * 64,
+        stage_label="🔥" * 64,
+        last_step="✨" * 48,
+        alert_category="approval",
+        alert_summary="⚠️" * 64,
+        crew=[{"id": f"c{i}", "name": "🌟" * 40, "label": "⚡" * 40, "done": False} for i in range(4)],
+        ask_detail={"title": "🧪" * 80, "where": "📁" * 64, "why": "🔍" * 120},
+        choices=["✅" * 18, "❌" * 18],
+        attention={"count": 1, "primary": target, "nearest_expires_at": 900},
+    )
+    extreme_start = start_payload(sub, run, scope, 100, preview=extreme, previews=True)
+    assert _apns_payload_wire_bytes(extreme_start) <= MAX_APNS_PAYLOAD_BYTES
+    extreme_state = extreme_start["aps"]["content-state"]
+    assert "ask" not in extreme_state and "alertSummary" not in extreme_state
+    assert extreme_state["currentActivity"] == "Ava needs you"
+    assert set(extreme_state["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    # 3) Direct enforce_apns_budget dropping ask.title (when no summary/ask remains) or ask.command strips "once".
+    title_only_state = content_state(
+        run, Scope("native", "ops", "root"),
+        preview=AlertPreview(
+            ask_detail={"title": "Read RELEASE.md"},
+            attention={"count": 1, "primary": target, "nearest_expires_at": 900},
+        ),
+        previews=True,
+    )
+    assert "once" in title_only_state["pendingInput"]["allowed_actions"]
+    title_only_payload = {"aps": {"content-state": title_only_state}, "padding": "p" * 2820}
+    assert _apns_payload_wire_bytes(title_only_payload) > MAX_APNS_PAYLOAD_BYTES
+    enforce_apns_budget(title_only_payload, status="waitingForApproval", profile="ops")
+    assert _apns_payload_wire_bytes(title_only_payload) <= MAX_APNS_PAYLOAD_BYTES
+    assert "ask" not in title_only_payload["aps"]["content-state"]
+    assert set(title_only_payload["aps"]["content-state"]["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    cmd_state = content_state(
+        run, Scope("native", "ops", "root"),
+        preview=AlertPreview(
+            ask="Read a file",
+            ask_detail={"title": "Read a file", "command": "read_file " + "a" * 120},
+            attention={"count": 1, "primary": target, "nearest_expires_at": 900},
+        ),
+        previews=True,
+    )
+    assert "once" in cmd_state["pendingInput"]["allowed_actions"]
+    cmd_payload = {"aps": {"content-state": cmd_state}, "padding": "p" * 2720}
+    assert _apns_payload_wire_bytes(cmd_payload) > MAX_APNS_PAYLOAD_BYTES
+    enforce_apns_budget(cmd_payload, status="waitingForApproval", profile="ops")
+    assert _apns_payload_wire_bytes(cmd_payload) <= MAX_APNS_PAYLOAD_BYTES
+    assert cmd_payload["aps"]["content-state"]["ask"] == {"title": "Read a file"}
+    assert set(cmd_payload["aps"]["content-state"]["pendingInput"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    # 4) Oversized ordinary alert trimmed back to generic copy also strips "once".
+    big_alert = alert_payload(
+        sub, run, Scope("native", "ops", "root"),
+        preview=AlertPreview(ask="🚀" * 240, title="🚀" * 80,
+                             attention={"count": 1, "primary": target, "nearest_expires_at": 900}),
+    )
+    assert "once" in big_alert["hermex.destination"]["human_input"]["allowed_actions"]
+    assert _apns_payload_wire_bytes(big_alert) > MAX_APNS_PAYLOAD_BYTES
+    enforce_apns_budget(big_alert, status="waitingForApproval", profile="ops")
+    assert _apns_payload_wire_bytes(big_alert) <= MAX_APNS_PAYLOAD_BYTES
+    assert big_alert["aps"]["alert"]["body"] == GENERIC
+    assert set(big_alert["hermex.destination"]["human_input"]["allowed_actions"]) == {"open", "deny", "suggest"}
+
+    # Shared input list was NEVER mutated by any trimming path.
+    assert shared_actions == ["open", "deny", "suggest", "once"]
+    assert target["allowed_actions"] is shared_actions
 
 
 @pytest.mark.parametrize("command,once", [

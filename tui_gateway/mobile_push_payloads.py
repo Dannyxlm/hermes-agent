@@ -391,7 +391,8 @@ def _alert_interruption(status: str, *, category: str | None = None, origin_kind
 
 
 def alert_payload(subscription, run, scope, preview=None, *, category=None, origin_kind=""):
-    alert = preview.alert(run["status"]) if subscription["preview_enabled"] and preview else generic_alert(run["status"])
+    previews = bool(subscription["preview_enabled"])
+    alert = preview.alert(run["status"]) if previews and preview else generic_alert(run["status"])
     if long_completion(run):
         alert["subtitle"] = "Done · " + completion_summary(run, preview)
     effective_origin = origin_kind or str(run.get("origin_kind") or "")
@@ -427,11 +428,18 @@ def alert_payload(subscription, run, scope, preview=None, *, category=None, orig
         attention = preview.attention
         target = attention["primary"]
         aps["category"] = target["category"]
-        payload["hermex.destination"]["human_input"] = target
-        payload["hermex.pending_count"] = attention["count"]
-        payload["hermex.nearest_expires_at"] = attention["nearest_expires_at"]
         if target["category"] == "HERMEX_SECURE_INPUT_V1":
             aps["alert"] = generic_alert(run["status"])
+        readable_request = (
+            previews
+            and target["category"] != "HERMEX_SECURE_INPUT_V1"
+            and bool(preview_text(preview.ask, 240))
+        )
+        payload["hermex.destination"]["human_input"] = (
+            _copy_input(target) if readable_request else _strip_once(target)
+        )
+        payload["hermex.pending_count"] = attention["count"]
+        payload["hermex.nearest_expires_at"] = attention["nearest_expires_at"]
     if (ident := agent_id(scope.profile)) is not None:
         payload["hermex.agent_id"] = ident
     if run["status"] in INPUT_KINDS:
@@ -543,13 +551,81 @@ def _sanitize_ask_detail(raw_ask):
     return out or None
 
 
-def _offered_input(preview, shown_ask):
-    """The primary request a card offers; Allow goes when its command was cut or redacted for display."""
-    target = preview.attention["primary"]
-    shown = (shown_ask or {}).get("command")
-    if shown is None or shown == preview.ask_detail["command"]:
+def _nonempty_text(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _copy_input(target):
+    """Return a shallow copy of *target* with a copied ``allowed_actions`` list when present."""
+    if not isinstance(target, dict):
         return target
-    return {**target, "allowed_actions": [a for a in target.get("allowed_actions") or () if a != "once"]}
+    actions = target.get("allowed_actions")
+    if isinstance(actions, (list, tuple)):
+        return {**target, "allowed_actions": list(actions)}
+    return dict(target)
+
+
+def _strip_once(target):
+    """Return a copy of *target* with ``'once'`` removed from a copy of ``allowed_actions``."""
+    if not isinstance(target, dict):
+        return target
+    actions = target.get("allowed_actions")
+    if not isinstance(actions, (list, tuple)) or "once" not in actions:
+        return _copy_input(target)
+    return {**target, "allowed_actions": [a for a in actions if a != "once"]}
+
+
+def strip_alert_once(payload):
+    """Remove ``'once'`` from an alert payload's ``human_input`` without mutating shared inputs."""
+    if not isinstance(payload, dict):
+        return
+    dest = payload.get("hermex.destination")
+    if not isinstance(dest, dict):
+        return
+    hi = dest.get("human_input")
+    if isinstance(hi, dict):
+        actions = hi.get("allowed_actions")
+        if isinstance(actions, (list, tuple)) and "once" in actions:
+            dest["human_input"] = _strip_once(hi)
+
+
+def _has_readable_activity_text(content, *, status: str, profile: str = "default") -> bool:
+    """True when a Live Activity ``content-state`` carries readable approval text (title, command, summary, or ask)."""
+    if not isinstance(content, dict) or not content.get("previewsEnabled"):
+        return False
+    ask = content.get("ask")
+    if isinstance(ask, dict) and (_nonempty_text(ask.get("title")) or _nonempty_text(ask.get("command"))):
+        return True
+    if _nonempty_text(content.get("alertSummary")):
+        return True
+    activity = content.get("currentActivity")
+    if not _nonempty_text(activity):
+        return False
+    if content.get("activityExpired") or content.get("closedReason") in CLOSED_LINES:
+        return False
+    effective_status = content.get("status") if content.get("status") in LABELS else status
+    generic_lines = {
+        "Open the chat for the latest",
+        *CLOSED_LINES.values(),
+        *LABELS.values(),
+    }
+    if effective_status in LABELS:
+        generic_lines.add(generic_activity_line(effective_status, profile))
+        generic_lines.add(generic_activity_line(effective_status, content.get("agentID") or ""))
+    return activity not in generic_lines
+
+
+def _offered_input(preview, shown_ask, *, has_readable_text=False):
+    """The primary request a card offers; Allow goes without readable text or beside an inexact command."""
+    target = preview.attention["primary"]
+    if not has_readable_text:
+        return _strip_once(target)
+    raw_command = preview.ask_detail.get("command") if isinstance(preview.ask_detail, dict) else None
+    if isinstance(raw_command, str) and raw_command.strip():
+        shown = (shown_ask or {}).get("command")
+        if shown != raw_command:
+            return _strip_once(target)
+    return _copy_input(target)
 
 
 def _sanitize_choices(raw_choices):
@@ -583,6 +659,7 @@ def enforce_apns_budget(payload: dict, *, status: str, profile: str = "default")
         return payload
     content = aps.get("content-state")
     if isinstance(content, dict):
+        had_ask_command = isinstance(content.get("ask"), dict) and _nonempty_text(content["ask"].get("command"))
         # Shed optional 3.31.3 Live Activity presentation fields first, lowest priority first.
         if "crew" in content:
             while content["crew"] and _apns_payload_wire_bytes(payload) > MAX_APNS_PAYLOAD_BYTES:
@@ -611,6 +688,13 @@ def enforce_apns_budget(payload: dict, *, status: str, profile: str = "default")
                 aps["attributes"]["sessionTitle"] = GENERIC_TITLE
             if isinstance(aps.get("alert"), dict):
                 aps["alert"] = {"title": agent_name(profile), "body": generic_activity_line(status, profile)}
+        lost_ask_command = had_ask_command and not (
+            isinstance(content.get("ask"), dict) and _nonempty_text(content["ask"].get("command"))
+        )
+        if isinstance(content.get("pendingInput"), dict) and (
+            lost_ask_command or not _has_readable_activity_text(content, status=status, profile=profile)
+        ):
+            content["pendingInput"] = _strip_once(content["pendingInput"])
         return payload
 
     # Alert payload shedding.
@@ -621,6 +705,7 @@ def enforce_apns_budget(payload: dict, *, status: str, profile: str = "default")
             aps["alert"] = {"title": GENERIC_TITLE, "body": "Request handled."}
         elif status in GENERIC_ALERT_BODIES:
             aps["alert"] = generic_alert(status)
+            strip_alert_once(payload)
     return payload
 
 
@@ -664,10 +749,12 @@ def content_state(run, scope, *, preview=None, previews=False):
         raw_alert_cat = preview.alert_category.strip().lower() if isinstance(preview.alert_category, str) else ""
         if raw_alert_cat in BLOCKING_ALERT_CATEGORIES:
             content["alertCategory"] = raw_alert_cat
+    ask_text = ""
     if previews:
         if title := preview_text(preview.title, 80):
             content["sessionTitle"] = title
         if status in ATTENTION and (ask := preview_text(preview.ask, 64)):
+            ask_text = ask
             content["currentActivity"] = ask
         elif not final and (step := preview_text(preview.step, 40)):
             content["currentActivity"] = step
@@ -692,8 +779,20 @@ def content_state(run, scope, *, preview=None, previews=False):
         if status == "complete":
             content["responseExcerpt"] = first_line(preview.reply, 140)
     if preview.attention and status in ATTENTION:
+        shown_ask = content.get("ask")
+        has_readable_text = bool(
+            previews
+            and not is_secure
+            and not run.get("activity_expired")
+            and run.get("closed_reason") not in CLOSED_LINES
+            and (
+                (isinstance(shown_ask, dict) and (_nonempty_text(shown_ask.get("title")) or _nonempty_text(shown_ask.get("command"))))
+                or _nonempty_text(content.get("alertSummary"))
+                or bool(ask_text)
+            )
+        )
         content["pendingCount"] = preview.attention["count"]
-        content["pendingInput"] = _offered_input(preview, content.get("ask"))
+        content["pendingInput"] = _offered_input(preview, shown_ask, has_readable_text=has_readable_text)
         content["nearestExpiresAt"] = preview.attention["nearest_expires_at"]
         if is_secure:
             for field in ("stageLabel", "alertCategory", "alertSummary", "lastStep", "crew", "ask", "choices", "resolvedOn"):
@@ -713,7 +812,11 @@ def content_state(run, scope, *, preview=None, previews=False):
 
 def redact_content_state(content, profile):
     """Dispatch-time privacy: a device that turned previews off gets no title, step, crew, ask or excerpt."""
-    if not isinstance(content, dict) or not content.get("previewsEnabled"):
+    if not isinstance(content, dict):
+        return
+    if isinstance(content.get("pendingInput"), dict):
+        content["pendingInput"] = _strip_once(content["pendingInput"])
+    if not content.get("previewsEnabled"):
         return
     status = content.get("status")
     content.update(sessionTitle=GENERIC_TITLE, responseExcerpt="", previewsEnabled=False)
@@ -779,8 +882,11 @@ def start_payload(subscription, run, scope, now, *, preview=None, previews=False
 def redact_start(aps, profile):
     if not isinstance(aps, dict):
         return
-    content = aps.get("content-state") or {}
+    content = aps.get("content-state")
+    if not isinstance(content, dict):
+        return
     if not content.get("previewsEnabled"):
+        redact_content_state(content, profile)
         return
     status = content.get("status", "starting")
     redact_content_state(content, profile)

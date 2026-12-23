@@ -19,7 +19,7 @@ from .mobile_push_payloads import (
     activity_payload, alert_collapse_id, alert_payload, attention_collapse_id,
     dismiss_hint_payload, dismissal_hint_collapse_id, enforce_apns_budget, generic_alert,
     generic_unified_inbox_alert, redact_content_state, redact_start,
-    resolved_alert_payload, start_payload)
+    resolved_alert_payload, start_payload, strip_alert_once)
 
 _KINDS = frozenset({"alert", "activity", "widget", "activity_start"})
 REMOTE_START_SCOPES = frozenset({"continuations", "all"})
@@ -1125,6 +1125,7 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             # A preference change also governs alerts that were queued earlier.
             if job["kind"] == "alert" and not job["preview_enabled"]:
                 job["payload"].pop("hermex.reply", None)
+                strip_alert_once(job["payload"])
                 if job["payload"].get("hermex.dismiss"):
                     pass  # content-free background dismissal hint carries no aps.alert
                 elif job["payload"].get("hermex.status") == "resolved":
