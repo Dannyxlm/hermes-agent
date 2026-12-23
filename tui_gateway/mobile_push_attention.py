@@ -4,12 +4,25 @@ Descriptors are selectors for a fresh owner-authenticated read. The canonical re
 compute mirrors own srqs; only connector sequence tombstones are retained between events.
 """
 import math
+import re
+import unicodedata
+from pathlib import PurePath
+
+from agent.redact import REDACTION_UNAVAILABLE, redact_for_egress
 
 from .human_input import HUMAN_METHODS, SECURE_METHODS, approval_quick_once
+from .mobile_push_payloads import preview_text
 
 CATEGORIES = {"approval": "HERMEX_APPROVAL_V1", "clarify": "HERMEX_QUESTION_V1",
               "connection.request": "HERMEX_SETUP_V1"}
 SECURE_CATEGORY = "HERMEX_SECURE_INPUT_V1"
+# Producer text that asks for or discusses a credential never reaches a Lock Screen.
+_CREDENTIAL_WORDS = re.compile(
+    r"(?<![a-z])(?:pass(?:word|wd|code|phrase)|credential|secret|token|otp|pin|cvv|cvc|(?:api|private)[ _-]?key"
+    r"|(?:verification|one[ _-]?time|security|2fa|mfa)[ _-]?code)s?(?![a-z])", re.IGNORECASE)
+_APPROVAL_LABELS = {"access": "Open a folder", "network": "Connect to a site",
+                    "mcp_trust": "Use a connected tool", "mcp_elicitation": "Answer a connected tool"}
+_RISK_CLASSES = frozenset({"read_only", "destructive", "sensitive", "unknown"})
 
 
 def _time(value):
@@ -144,25 +157,131 @@ def target_id(target):
     return ident if isinstance(ident, str) else ""
 
 
-def input_preview_for_target(session, sid, target):
-    if not isinstance(target, dict):
+def display_text(value, limit):
+    """Scrubbed, bounded display copy: the only form of request text a run may persist.
+
+    The WHOLE value is redacted before any cut, so a secret straddling the limit cannot survive in
+    part. Hidden characters go first and the flattened copy is redacted again: either could split a
+    credential's name from its value.
+    """
+    if not isinstance(value, str) or not value.strip():
         return ""
-    if target.get("category") == SECURE_CATEGORY:
+    visible = "".join(c for c in value if unicodedata.category(c) not in {"Cc", "Cf"} or c.isspace())
+    clean = redact_for_egress(preview_text(redact_for_egress(visible, urls=True), 8192), urls=True)
+    return "" if REDACTION_UNAVAILABLE in clean else preview_text(clean, limit)
+
+
+def _mentions_credential(*values):
+    return any(isinstance(value, str) and _CREDENTIAL_WORDS.search(value) for value in values)
+
+
+def _approval_text(params, value, limit):
+    """Producer-written approval text for display, or "" when it repeats the command verbatim."""
+    if not isinstance(value, str):
         return ""
+    text, command = " ".join(value.split()), " ".join(str(params.get("command") or "").split())
+    if command and re.search(rf"(?<!\w){re.escape(command)}(?!\w)", text):
+        return ""
+    return display_text(value, limit)
+
+
+def _is_private_approval(params):
+    """Flagged sensitive, or worded like a credential prompt: only the generic copy may leave."""
+    if params.get("sensitive") is True or params.get("risk") == "sensitive":
+        return True
+    description = params.get("description")
+    # The command scanner's own fixed copy ("copy/move file into sensitive credential/... path") names a
+    # risk; its keys ARE its description. Any other wording is a tool's or a connected server's.
+    if description and description == "; ".join(map(str, params.get("pattern_keys") or ())):
+        description = None
+    # An elicitation's "command" is the question a connected server asks.
+    elicitation = params.get("kind") == "mcp_elicitation" or str(params.get("surface") or "").startswith("mcp-elicitation")
+    return _mentions_credential(description, params.get("tool_name"), params.get("command") if elicitation else None)
+
+
+def _approval_label(params):
+    """What kind of thing an undescribed approval allows; never the command itself."""
+    tool = params.get("tool_name")
+    kind = params.get("kind") or ("tool" if tool and tool != "terminal" else "command")
+    if kind == "network" and (host := _approval_text(params, params.get("label") or params.get("host"), 60)):
+        return f"Connect to {host}"
+    if kind == "tool" and isinstance(tool, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", tool):
+        return f"Use {tool.split('__')[-1].replace('_', ' ')}"
+    return _APPROVAL_LABELS.get(kind, "Run a command")
+
+
+def _approval_summary(params, limit=240):
+    """The approval's own description, a plain label without one, or "" to keep the generic copy."""
+    if is_payment_approval(params):
+        payment = params.get("payment")
+        return display_text(payment_preview(payment), limit) if isinstance(payment, dict) else ""
+    if _is_private_approval(params):
+        return ""
+    return _approval_text(params, params.get("description"), limit) or display_text(_approval_label(params), limit)
+
+
+def _matched_frame(session, sid, target):
+    """The open request *target* selects, at its current revision and unanswered question, or None.
+
+    Secure prompts never match: nothing about them may be projected.
+    """
+    if not isinstance(target, dict) or target.get("category") == SECURE_CATEGORY:
+        return None
     frame = request_frames(session, sid).get(target.get("request_id"))
     if frame is None:
-        return ""
+        return None
     frame = updated_frame(session, frame)
-    if descriptor(frame) != target:
+    return frame if descriptor(frame) == target else None
+
+
+def _current_question(frame, target):
+    return next((q for q in frame["params"].get("questions", []) if q.get("qid") == target.get("question_id")), {})
+
+
+def input_preview_for_target(session, sid, target):
+    frame = _matched_frame(session, sid, target)
+    if frame is None:
         return ""
-    params = frame["params"]
     if frame["method"] == "approval":
-        payment = params.get("payment")
-        return payment_preview(payment) if isinstance(payment, dict) else ""
+        return _approval_summary(frame["params"])
     if frame["method"] != "clarify":
         return ""
-    return next((q.get("question", "") for q in params.get("questions", [])
-                 if q.get("qid") == target.get("question_id")), "")
+    return display_text(_current_question(frame, target).get("question"), 240)
+
+
+def ask_detail_for_target(session, sid, target):
+    """Optional Live Activity ``ask`` context ``{title, where, why}`` for one approval, or None.
+
+    ``command`` is deliberately left out. A run persists its preview, and an arbitrary command must
+    never be stored there; the exact words are one tap away in the app. Shipped cards also drop
+    Allow whenever ``ask`` names a command beside an ``approval`` alert category, so sending one
+    would change which requests can be answered from the card.
+    """
+    frame = _matched_frame(session, sid, target)
+    if frame is None or frame["method"] != "approval":
+        return None
+    params = frame["params"]
+    if is_payment_approval(params) or not (title := _approval_summary(params, 80)):
+        return None
+    path, risk = params.get("path"), params.get("risk")
+    where = params.get("mcp_server") or (PurePath(path).name if isinstance(path, str) else None)
+    why = params.get("reason") or (None if risk in _RISK_CLASSES else risk)  # a sandbox card's one risk line
+    where, why = (None if _mentions_credential(text) else text for text in (where, why))
+    where, why = _approval_text(params, where, 64), _approval_text(params, why, 120)
+    return {key: text for key, text in (("title", title), ("where", where), ("why", why)) if text}
+
+
+def choices_for_target(session, sid, target):
+    """Up to 2 short single-select clarify answers (<= 18 characters), or None."""
+    frame = _matched_frame(session, sid, target)
+    if frame is None or frame["method"] != "clarify":
+        return None
+    question = _current_question(frame, target)
+    raw = question.get("choices")
+    if question.get("multi_select") or not isinstance(raw, list):
+        return None
+    short = [display_text(c, 18) for c in raw if isinstance(c, str) and 0 < len(c.strip()) <= 18]
+    return short[:2] or None
 
 
 def input_preview(session, sid, attention):

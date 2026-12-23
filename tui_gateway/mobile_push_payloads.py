@@ -543,6 +543,15 @@ def _sanitize_ask_detail(raw_ask):
     return out or None
 
 
+def _offered_input(preview, shown_ask):
+    """The primary request a card offers; Allow goes when its command was cut or redacted for display."""
+    target = preview.attention["primary"]
+    shown = (shown_ask or {}).get("command")
+    if shown is None or shown == preview.ask_detail["command"]:
+        return target
+    return {**target, "allowed_actions": [a for a in target.get("allowed_actions") or () if a != "once"]}
+
+
 def _sanitize_choices(raw_choices):
     """Up to 2 short scrubbed answers, at most 18 characters each."""
     if not isinstance(raw_choices, (list, tuple)):
@@ -684,7 +693,7 @@ def content_state(run, scope, *, preview=None, previews=False):
             content["responseExcerpt"] = first_line(preview.reply, 140)
     if preview.attention and status in ATTENTION:
         content["pendingCount"] = preview.attention["count"]
-        content["pendingInput"] = preview.attention["primary"]
+        content["pendingInput"] = _offered_input(preview, content.get("ask"))
         content["nearestExpiresAt"] = preview.attention["nearest_expires_at"]
         if is_secure:
             for field in ("stageLabel", "alertCategory", "alertSummary", "lastStep", "crew", "ask", "choices", "resolvedOn"):
