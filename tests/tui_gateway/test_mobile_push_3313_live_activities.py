@@ -124,11 +124,12 @@ def test_ava_home_chat_registers_refreshes_and_unregisters_live_activity_without
 def test_desktop_submission_clears_origin_yet_enrolled_phone_gets_15s_delayed_start_deduped(
     push_service, ordinary, mobile_home, peer
 ):
-    """Astra guard: Desktop erases human_origins, so select enrolled device independently,
-    delay 15s (short replies never flash), and deduplicate per (installation, scope, run)."""
+    """Astra guard: with remote_start_scope='all', Desktop erases human_origins yet selects
+    enrolled device independently, delays 15s (short replies never flash), and dedupes per run."""
     now = [1800000000.0]
     push_service._clock = lambda: now[0]
     push_service.store.clock = lambda: now[0]
+    push_service.store.remote_start_scope = "all"
 
     dev1 = {k: ordinary[k] for k in ("installation_id", "connection_id")}
     dev1_second_conn = {"installation_id": ordinary["installation_id"], "connection_id": str(uuid.uuid4())}
@@ -179,6 +180,7 @@ def test_ava_home_desktop_run_fires_push_to_start_with_native_destination(
     now = [1800000000.0]
     push_service._clock = lambda: now[0]
     push_service.store.clock = lambda: now[0]
+    push_service.store.remote_start_scope = "all"
 
     peer.auth_identity = {"user_id": "test-user", "provider": "test-auth"}
     opened = open_bot()
@@ -200,6 +202,106 @@ def test_ava_home_desktop_run_fires_push_to_start_with_native_destination(
     assert attrs["nativeDestination"]["canonical_root_id"] == opened["canonical_root_id"]
 
 
+def test_default_remote_start_scope_gates_widened_starts_for_3312_safety(
+    push_service, ordinary, mobile_home, peer
+):
+    """P1-2: default remote_start_scope='continuations' keeps the legacy safe rule (continuation +
+    phone origin + native_session only) so shipped 3.31.2 never receives frozen Desktop/Home cards."""
+    now = [1800000000.0]
+    push_service._clock = lambda: now[0]
+    push_service.store.clock = lambda: now[0]
+    assert push_service.remote_start_scope == "continuations"
+    assert push_service.store.remote_start_scope == "continuations"
+
+    dev = {k: ordinary[k] for k in ("installation_id", "connection_id")}
+    assert "result" in rpc("mobile.session_push.register", **ordinary, preview_enabled=True)
+    assert "result" in rpc("mobile.session_push.policy", **dev, policy="all",
+                           device_token="aa" * 32, environment="production", preview_enabled=True)
+    assert "result" in rpc("mobile.session_activity.start_token.register", **dev,
+                           start_token="ee" * 32, environment="production")
+
+    sid = live(mobile_home, peer)
+    # 1) Desktop run > 15s on ordinary chat -> NO push-to-start under default 'continuations' scope!
+    server._mobile_push_note_submission(server._sessions[sid], {"text": "desktop work"})
+    server._emit("message.start", sid)
+    now[0] += 20
+    push_service.drain_once()
+    assert [j for j in push_service.sender.jobs if j["kind"] == "activity_start"] == []
+
+    # 2) Continuation after Desktop run (even with enrolled alert lease + 'all' policy!) -> NO push-to-start!
+    server._emit("message.complete", sid, {"status": "complete", "text": "done"})
+    push_service.drain_once()
+    push_service.sender.jobs.clear()
+    server._emit("message.start", sid)
+    now[0] += 20
+    push_service.drain_once()
+    assert [j for j in push_service.sender.jobs if j["kind"] == "activity_start"] == []
+
+    # 3) Ava Home (native surface) Desktop run > 15s AND continuation with phone origin -> NO push-to-start!
+    peer.auth_identity = {"user_id": "test-user", "provider": "test-auth"}
+    opened = open_bot()
+    home_params = registration(opened)
+    assert "result" in rpc("mobile.push.register", **home_params, preview_enabled=True)
+    home_dev = {k: home_params[k] for k in ("installation_id", "connection_id")}
+    assert "result" in rpc("mobile.session_activity.start_token.register", **home_dev,
+                           start_token="ef" * 32, environment="production")
+    home_sid = opened["session_id"]
+    server._mobile_push_note_submission(server._sessions[home_sid], {"text": "home from mac"})
+    server._emit("message.start", home_sid)
+    now[0] += 20
+    push_service.drain_once()
+    assert [j for j in push_service.sender.jobs if j["kind"] == "activity_start"] == []
+    server._emit("message.complete", home_sid, {"status": "complete", "text": "done"})
+    server._mobile_push_note_submission(server._sessions[home_sid], {"origin": home_dev, "text": "home from phone"})
+    server._emit("message.start", home_sid)
+    server._emit("message.complete", home_sid, {"status": "complete", "text": "done"})
+    server._emit("message.start", home_sid)  # continuation on Ava Home
+    now[0] += 20
+    push_service.drain_once()
+    assert [j for j in push_service.sender.jobs if j["kind"] == "activity_start"] == []
+
+    # 4) Ordinary native_session continuation after phone submission STILL fires push-to-start!
+    peer.auth_identity = {"user_id": "fixture-owner", "provider": "fixture-auth"}
+    push_service.sender.jobs.clear()
+    server._mobile_push_note_submission(server._sessions[sid], {"origin": dev, "text": "phone prompt"})
+    server._emit("message.start", sid)
+    server._emit("message.complete", sid, {"status": "complete", "text": "done"})
+    server._emit("message.start", sid)  # continuation on native_session after phone origin
+    push_service.drain_once()
+    starts = [j for j in push_service.sender.jobs if j["kind"] == "activity_start"]
+    assert len(starts) == 1
+    assert "chatsDestination" in starts[0]["payload"]["aps"]["attributes"]
+
+
+def test_service_for_home_reads_and_validates_remote_start_scope_config(tmp_path, monkeypatch):
+    """P1-2: config.yaml mobile_push.remote_start_scope defaults to 'continuations', accepts 'all', rejects invalid."""
+    from tui_gateway import mobile_push
+
+    monkeypatch.setenv("HERMES_MOBILE_PUSH_EXTERNAL_SERVICE", "1")
+    monkeypatch.delenv("HERMES_DASHBOARD_NO_BACKGROUND_SERVICES", raising=False)
+
+    for name, body, expected in (
+        ("default", "mobile_push:\n  enabled: true\n  environments:\n    - production\n", "continuations"),
+        ("all", "mobile_push:\n  enabled: true\n  environments:\n    - production\n  remote_start_scope: all\n", "all"),
+        ("invalid", "mobile_push:\n  enabled: true\n  remote_start_scope: bogus\n", None),
+    ):
+        home = tmp_path / name
+        home.mkdir()
+        (home / "config.yaml").write_text(body, encoding="utf-8")
+        monkeypatch.setattr(mobile_push, "_services", {})
+        svc = mobile_push.service_for_home(home)
+        try:
+            if expected is None:
+                assert svc is None
+            else:
+                assert svc is not None
+                assert svc.remote_start_scope == expected
+                assert svc.store.remote_start_scope == expected
+        finally:
+            if svc is not None:
+                svc.close()
+
+
 # ── 4. Authenticated HTTPS activity-token return path & token distinction ──────
 
 
@@ -209,6 +311,7 @@ def test_https_activity_token_return_updates_server_started_activity_immediately
     now = [1800000000.0]
     push_service._clock = lambda: now[0]
     push_service.store.clock = lambda: now[0]
+    push_service.store.remote_start_scope = "all"
 
     # Authenticate as the same user over HTTP (no WebSocket required!).
     session_obj = SimpleNamespace(user_id="fixture-owner", provider="fixture-auth", issuer=None)

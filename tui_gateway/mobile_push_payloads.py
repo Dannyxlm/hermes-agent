@@ -470,7 +470,7 @@ def resolved_alert_payload(subscription, scope, run_id, request_id, *,
         )
         body = f"{verb} on {clean_where}."
     else:
-        body = "Answered elsewhere."
+        body = "Handled."
     aps = {
         "alert": {"title": title, "body": body},
         "interruption-level": "passive",

@@ -344,6 +344,7 @@ def test_shape_audit_is_content_free_and_correlates_each_attempt(delivery, outco
     sender.result = DeliveryResult(outcome, reason)
     service.register("p", scope, **ids, token="aa" * 32, environment="production", preview_enabled=True)
     if event == "start":
+        scope = Scope("native_session", "ops", "root")
         service.store.set_origin(scope, "p", **ids)
         service.register_start_token("p", **ids, token="ee" * 32, environment="production")
     run = service.start_run(scope, continuation=event == "start")
@@ -415,7 +416,8 @@ def test_shape_audit_allows_only_fixed_provider_reasons(delivery, outcome, reaso
 
 
 def test_registered_push_started_activity_gets_silent_late_end(delivery):
-    service, sender, now, ids, scope = delivery
+    service, sender, now, ids, _scope = delivery
+    scope = Scope("native_session", "ops", "root")
     service.store.set_origin(scope, "p", **ids)
     service.register_start_token("p", **ids, token="ee" * 32, environment="production")
     run = service.start_run(scope, continuation=True)

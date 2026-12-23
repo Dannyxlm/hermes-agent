@@ -717,9 +717,9 @@ def _mobile_push_capture_ordered(obj):
             resolved_on=resolved_on_card)
         signature = preview.to_json()
 
-        # Multi-request projection & per-request resolution tracking.
+        # Multi-request projection & per-request resolution tracking (work on a copy until record() succeeds).
         import hashlib
-        projected = session.setdefault("_mobile_push_projected_targets", {})
+        projected = dict(session.get("_mobile_push_projected_targets") or {})
         active_ids = {tid for t in targets if (tid := target_id(t))}
         cancel_id = payload.get("id") if event == "request.cancel" else (
             payload.get("op_id") if event == "connection.update" and (payload.get("settled") or payload.get("settled_at")) else None
@@ -757,10 +757,13 @@ def _mobile_push_capture_ordered(obj):
             attention_alerts = []
             for tgt in targets:
                 tid = target_id(tgt)
+                tgt_expires = tgt.get("expires_at")
                 tgt_att = {
                     "count": attention["count"],
                     "primary": tgt,
-                    "nearest_expires_at": attention["nearest_expires_at"],
+                    "nearest_expires_at": (
+                        tgt_expires if tgt_expires is not None else attention["nearest_expires_at"]
+                    ),
                 }
                 tgt_ask = input_preview_for_target(session, sid, tgt)
                 tgt_preview = _mobile_push_presentation(
@@ -805,7 +808,11 @@ def _mobile_push_capture_ordered(obj):
             push_scope, run_id, event_id, status, preview=preview,
             attention_alerts=attention_alerts, resolved_requests=resolved_requests,
         )
-        session.update(_mobile_push_status=status, _mobile_push_sig=signature)
+        session.update(
+            _mobile_push_status=status,
+            _mobile_push_sig=signature,
+            _mobile_push_projected_targets=projected,
+        )
     except Exception as error:  # health: allow BLE001 -- projection is best-effort; traceback text can expose private inputs
         # Delivery is a projection. A disk/provider problem must not terminate the turn,
         # and exception messages may contain a path or token, so log only their class.

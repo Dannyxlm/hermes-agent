@@ -37442,7 +37442,10 @@
         "additionalProperties": false,
         "properties": {
           "surface": {
-            "const": "native_session",
+            "enum": [
+              "native_session",
+              "native"
+            ],
             "title": "Surface",
             "type": "string"
           },

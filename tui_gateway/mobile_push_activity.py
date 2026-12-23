@@ -4,7 +4,8 @@ import json
 import uuid
 
 from .mobile_push_payloads import (
-    ATTENTION, SWIFT_EPOCH, TERMINAL, AlertPreview, Scope, activity_payload, agent_name, completion_summary, content_state, generic_alert,
+    ATTENTION, SWIFT_EPOCH, TERMINAL, AlertPreview, Scope, activity_payload, agent_name,
+    attention_collapse_id, completion_summary, content_state, generic_alert,
 )
 
 ACTIVITY_SCHEMA = """
@@ -130,11 +131,30 @@ class ActivityPushStore:
             (job["principal"], job["installation_id"], job["scope"], job["environment"], now)).fetchone()
         if alert is None or self._foreground(db, alert):
             return
-        covered = db.execute("""SELECT 1 FROM outbox o JOIN subscriptions s ON s.id=o.subscription_id
-            WHERE s.principal=? AND s.installation_id=? AND s.scope=? AND s.kind='alert' AND s.environment=?
-            AND o.event_id=? AND o.state IN ('pending','accepted') AND o.expires_at>? AND s.expires_at>?
-            AND EXISTS (SELECT 1 FROM json_each(s.categories) WHERE value='attention') LIMIT 1""",
-            (job["principal"], job["installation_id"], job["scope"], job["environment"], job["event_id"], now, now)).fetchone()
+        pending_input = (aps.get("content-state") or {}).get("pendingInput")
+        req_id = None
+        if isinstance(pending_input, dict):
+            raw_id = pending_input.get("request_id") or pending_input.get("operation_id")
+            if isinstance(raw_id, str) and raw_id:
+                req_id = raw_id
+        req_collapse_id = attention_collapse_id(req_id) if req_id else None
+        if req_collapse_id is not None:
+            covered = db.execute("""SELECT 1 FROM outbox o JOIN subscriptions s ON s.id=o.subscription_id
+                WHERE s.principal=? AND s.installation_id=? AND s.scope=? AND s.kind='alert' AND s.environment=?
+                AND (o.event_id=? OR (o.collapse_id=?
+                     AND json_extract(o.payload, '$."hermex.dismiss"') IS NULL
+                     AND json_extract(o.payload, '$."hermex.status"') IS NOT 'resolved'))
+                AND o.state IN ('pending','accepted') AND o.expires_at>? AND s.expires_at>?
+                AND EXISTS (SELECT 1 FROM json_each(s.categories) WHERE value='attention') LIMIT 1""",
+                (job["principal"], job["installation_id"], job["scope"], job["environment"],
+                 job["event_id"], req_collapse_id, now, now)).fetchone()
+        else:
+            covered = db.execute("""SELECT 1 FROM outbox o JOIN subscriptions s ON s.id=o.subscription_id
+                WHERE s.principal=? AND s.installation_id=? AND s.scope=? AND s.kind='alert' AND s.environment=?
+                AND o.event_id=? AND o.state IN ('pending','accepted') AND o.expires_at>? AND s.expires_at>?
+                AND EXISTS (SELECT 1 FROM json_each(s.categories) WHERE value='attention') LIMIT 1""",
+                (job["principal"], job["installation_id"], job["scope"], job["environment"],
+                 job["event_id"], now, now)).fetchone()
         # Reserve in the same durable ledger as Done, before any APNs send.
         if covered is None and _reserve_alert(db, job, f"attention:{job['event_id']}", now):
             aps["alert"] = generic_alert(aps["content-state"]["status"])

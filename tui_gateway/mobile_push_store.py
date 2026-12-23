@@ -22,6 +22,7 @@ from .mobile_push_payloads import (
     resolved_alert_payload, start_payload)
 
 _KINDS = frozenset({"alert", "activity", "widget", "activity_start"})
+REMOTE_START_SCOPES = frozenset({"continuations", "all"})
 # A duplicate message.start (pre-announced continuations emit two) reuses the open run.
 _DUPLICATE_START_WINDOW = 120
 # In-process runs no session holds close after this idle grace; held but idle ones after the longer one.
@@ -160,8 +161,11 @@ def _notification_category(status):
 
 
 class PushStore(ActivityPushStore, WidgetPushStore):
-    def __init__(self, path, clock):
+    def __init__(self, path, clock, *, remote_start_scope="continuations"):
+        if not isinstance(remote_start_scope, str) or remote_start_scope not in REMOTE_START_SCOPES:
+            raise ValueError("invalid remote_start_scope")
         self.clock = clock
+        self.remote_start_scope = remote_start_scope
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
@@ -491,13 +495,13 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         return count
 
     def _remote_start_candidates(self, db, scope, now, *, listed=False):
-        """Select enrolled start-token devices independently of ``human_origins`` and deduplicate.
+        """Select start-token candidates for push-to-start according to ``remote_start_scope``.
 
-        1. Latest phone origin for ``scope`` (when present and carrying a valid start token).
-        2. Independently enrolled devices (alert subscription on this scope, including Ava Home
-           and materialized ``all`` policy leases; or active ``all`` policy / profile inbox
-           background lease when ``listed``), so Desktop submissions that clear ``human_origins``
-           and Ava Home runs still reach the user's enrolled phone cleanly.
+        - ``continuations`` (default, safe for shipped 3.31.2): latest phone ``human_origins``
+          for ``scope`` only (continuations on ``native_session``).
+        - ``all`` (opt-in after 3.31.3 token return is verified): phone origin plus independently
+          enrolled devices (alert lease, ``all`` policy, or profile inbox lease when ``listed``),
+          covering Desktop runs > 15 s, continuations, and Ava Home.
         """
         candidates = []
         origin = db.execute("SELECT * FROM human_origins WHERE scope=?", (scope.key,)).fetchone()
@@ -507,6 +511,8 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                 (origin["principal"], origin["installation_id"], origin["connection_id"], now)).fetchone()
             if start is not None:
                 candidates.append(start)
+        if self.remote_start_scope != "all":
+            return candidates
 
         enrolled = db.execute("""SELECT t.* FROM activity_start_tokens t
             WHERE t.expires_at>?
@@ -534,6 +540,8 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         return candidates
 
     def _enqueue_remote_start(self, db, scope, run, preview, *, listed=False, delay=0, exclude_installation_id=None):
+        if self.remote_start_scope != "all" and scope.surface != "native_session":
+            return
         now = self.clock()
         delay_s = max(0.0, float(delay or 0))
         candidates = self._remote_start_candidates(db, scope, now, listed=listed)
@@ -718,7 +726,12 @@ class PushStore(ActivityPushStore, WidgetPushStore):
             if existing is None:
                 if listed:
                     self._materialize_policy(db, scope, now)
-                should_remote_start = bool(continuation or origin_kind in QUIET_ORIGIN_KINDS)
+                if self.remote_start_scope == "all":
+                    should_remote_start = bool(continuation or origin_kind in QUIET_ORIGIN_KINDS)
+                else:
+                    # Legacy safe default ("continuations"): continuation + phone origin +
+                    # native_session only, so shipped 3.31.2 never receives frozen Desktop/Home cards.
+                    should_remote_start = bool(continuation and scope.surface == "native_session")
                 if should_remote_start:
                     effective_delay = remote_start_delay if remote_start_delay else (
                         15 if (not continuation and origin_kind in QUIET_ORIGIN_KINDS) else 0
@@ -742,6 +755,18 @@ class PushStore(ActivityPushStore, WidgetPushStore):
         db.execute("DELETE FROM outbox WHERE run_id=? AND state='pending'", (run["run_id"],))
         closed = {**dict(run), "status": "cancelled", "closed_reason": reason, "updated_at": updated}
         scope = Scope(run["surface"], run["profile"], run["session_id"])
+        # Dismiss any already-delivered attention alerts AFTER deleting pending rows so dismissals survive.
+        dismiss_reason = "resolved" if reason == "resolved" else "cancelled"
+        prior_preview = AlertPreview.from_json(closed.get("presentation"))
+        preview_title = prior_preview.title if prior_preview else ""
+        for delivered in db.execute(
+            "SELECT DISTINCT request_id, method FROM attention_deliveries WHERE run_id=? AND resolved_at=0",
+            (run["run_id"],),
+        ).fetchall():
+            self._resolve_attention_in_tx(
+                db, scope, run["run_id"], delivered["request_id"],
+                method=delivered["method"], reason=dismiss_reason, preview_title=preview_title,
+            )
         event_id = f"{run['scope']}:{run['run_id']}:closed:{reason}"
         db.execute("INSERT OR IGNORE INTO events VALUES (?,?)", (event_id, now))
         for sub in db.execute("""SELECT * FROM subscriptions WHERE scope=? AND expires_at>?
@@ -915,7 +940,11 @@ class PushStore(ActivityPushStore, WidgetPushStore):
                     for rem in remaining_rows:
                         rem_payload = json.loads(rem["payload"])
                         rem_payload["hermex.pending_count"] = preview.attention["count"]
-                        rem_payload["hermex.nearest_expires_at"] = preview.attention["nearest_expires_at"]
+                        hi = (rem_payload.get("hermex.destination") or {}).get("human_input")
+                        own_exp = hi.get("expires_at") if isinstance(hi, dict) else None
+                        rem_payload["hermex.nearest_expires_at"] = (
+                            own_exp if own_exp is not None else preview.attention["nearest_expires_at"]
+                        )
                         db.execute("UPDATE outbox SET payload=? WHERE job_id=?",
                                    (json.dumps(rem_payload, separators=(",", ":")), rem["job_id"]))
             elif run["status"] in ATTENTION and status not in ATTENTION:

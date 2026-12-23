@@ -2,7 +2,9 @@
 event_ids, request-specific collapse IDs, multi-request projection, passive answered-alert
 dismissal + background priority-5 hint, and time-sensitive interruption hierarchy."""
 
+from types import SimpleNamespace
 import json
+import sqlite3
 import uuid
 
 import httpx
@@ -192,9 +194,12 @@ def test_answered_on_desktop_replaces_delivered_alert_passively_and_sends_backgr
     ask2_cid = attention_collapse_id(req2["id"])
     assert {j["collapse_id"] for j in sent_asks} == {ask1_cid, ask2_cid}
 
-    # Answer ONLY req1 on Desktop (mobile=False).
+    # Answer ONLY req1 on Desktop (explicit Desktop transport).
     push_service.sender.jobs.clear()
-    assert server_requests.resolve_response({"id": req1["id"], "result": {"choice": "once"}})
+    assert server_requests.resolve_response(
+        {"id": req1["id"], "result": {"choice": "once"}},
+        SimpleNamespace(client="desktop"),
+    )
 
     # Simulate a separate standalone mobile-push daemon process draining the shared SQLite outbox!
     daemon_sender = Sender()
@@ -307,3 +312,247 @@ def test_repeat_transitions_and_retries_get_unique_event_ids_without_dedup_drops
         events = [row[0] for row in push_service.store._db.execute("SELECT event_id FROM events").fetchall()]
     assert len([e for e in events if ":tool.start:" in e]) == 2
     assert len([e for e in events if ":tool.complete:" in e]) == 2
+
+
+def test_live_activity_does_not_double_alert_when_question_alert_covers_it(enrolled, push_service):
+    """P2-1: one alert lease + one live card + one question -> alert delivers, card carries NO aps.alert."""
+    import time
+    sid, scope, ids = enrolled
+    now = [time.time()]
+    push_service._clock = lambda: now[0]
+    push_service.store.clock = lambda: now[0]
+    run_id = server._sessions[sid]["_mobile_push_run_id"]
+    from gateway.session_identity import authenticated_principal_digest as _principal_digest
+    principal = _principal_digest({"user_id": "test-user", "provider": "test-auth"})
+    push_service.store.register(
+        principal, scope,
+        installation_id=ids["installation_id"], connection_id=ids["connection_id"],
+        token="cc" * 32, environment="production",
+        kind="activity", activity_id="live-no-double-alert", run_id=run_id,
+    )
+    now[0] += 2
+    push_service.drain_once()
+    push_service.sender.jobs.clear()
+
+    # 1) Approval with live card: alert fires once; card update has NO aps.alert.
+    req = ask(sid, "approval", {"request_id": "q-nodup", "choices": ["once", "deny"],
+                                "kind": "tool", "tool_name": "read_file", "risk": "read_only"})
+    now[0] += 2
+    push_service.drain_once()
+    alert_jobs = _alerts(push_service.sender)
+    act_jobs = activities(push_service.sender)
+    assert len(alert_jobs) == 1
+    assert alert_jobs[0]["collapse_id"] == attention_collapse_id(req["id"])
+    assert "alert" in alert_jobs[0]["payload"]["aps"]
+    assert len(act_jobs) == 1
+    assert act_jobs[0]["payload"]["aps"]["content-state"]["pendingInput"]["request_id"] == req["id"]
+    assert "alert" not in act_jobs[0]["payload"]["aps"]
+
+    # 2) Also verify activity claimed BEFORE alert is claimed still suppresses card aps.alert.
+    push_service.sender.jobs.clear()
+    assert server_requests.resolve_response(
+        {"id": req["id"], "result": {"choice": "once"}}, SimpleNamespace(client="desktop"),
+    )
+    now[0] += 2
+    push_service.drain_once()
+    push_service.sender.jobs.clear()
+
+    req2 = ask(sid, "clarify", {"questions": [{"qid": "q1", "question": "Only one banner?"}]})
+    now[0] += 2
+    # Force activity job earlier in priority order so claim() picks activity before alert.
+    with push_service.store.transaction() as db:
+        db.execute("UPDATE outbox SET next_attempt=next_attempt-10 WHERE subscription_id IN (SELECT id FROM subscriptions WHERE kind='activity')")
+    first = push_service.store.claim()
+    assert first is not None and first["kind"] == "activity"
+    assert first["payload"]["aps"]["content-state"]["pendingInput"]["request_id"] == req2["id"]
+    assert "alert" not in first["payload"]["aps"]
+
+
+def test_closing_host_setup_and_superseded_or_orphaned_runs_dismisses_delivered_alerts(
+    enrolled, push_service, delivery
+):
+    """P2-2: _close must dismiss already-delivered attention alerts AFTER deleting pending outbox rows."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    sid, _scope, _ids = enrolled
+    # A) Sessionless host setup (display.install.sudo): delivered alert MUST get passive dismissal + hint on close!
+    token = set_hermes_home_override(server._sessions[sid]["profile_home"])
+    try:
+        sudo_req = ask("", "display.install.sudo", {"profile_key": "host-close-test"})
+    finally:
+        reset_hermes_home_override(token)
+    try:
+        push_service.drain_once()
+        assert len(_alerts(push_service.sender)) == 1
+        push_service.sender.jobs.clear()
+
+        assert server_requests.resolve_response({"id": sudo_req["id"], "result": {"value": ""}})
+        push_service.drain_once()
+        replacements = [j for j in push_service.sender.jobs if j["payload"].get("hermex.status") == "resolved"]
+        hints = _dismiss_hints(push_service.sender)
+        assert len(replacements) == 1
+        assert replacements[0]["collapse_id"] == attention_collapse_id(sudo_req["id"])
+        assert "sound" not in replacements[0]["payload"]["aps"]
+        assert "category" not in replacements[0]["payload"]["aps"]
+        assert len(hints) == 1
+        assert hints[0]["payload"]["hermex.dismiss"]["request_id"] == sudo_req["id"]
+    finally:
+        server_requests.cancel("")
+
+    # B) Superseded run & C) Orphaned run: delivered ask alerts MUST be dismissed on _close!
+    service, sender, now, ids, scope = delivery
+    service.register("p", scope, **ids, token="aa" * 32, environment="production", preview_enabled=True)
+
+    run1 = service.start_run(scope)
+    t1 = {"version": 1, "request_id": "srq-superseded", "method": "approval", "session_id": "rt",
+          "request_epoch": "ep", "request_revision": 1, "created_at": now[0], "expires_at": now[0] + 300,
+          "category": "HERMEX_APPROVAL_V1", "allowed_actions": ["open", "deny", "once"]}
+    p1 = AlertPreview(title="Chat", attention={"count": 1, "primary": t1, "nearest_expires_at": now[0] + 300})
+    service.record(scope, run1["run_id"], "ask-sup", "waitingForApproval", preview=p1)
+    service.drain_once()
+    assert len(_alerts(sender)) == 1
+    sender.jobs.clear()
+
+    # Supersede run1 with run2 -> _close(run1, "superseded") must emit passive cancellation + dismiss hint!
+    run2 = service.start_run(scope)
+    service.drain_once()
+    reps = [j for j in sender.jobs if j["payload"].get("hermex.status") == "resolved"]
+    hints = _dismiss_hints(sender)
+    assert len(reps) == 1
+    assert reps[0]["collapse_id"] == attention_collapse_id("srq-superseded")
+    assert reps[0]["payload"]["hermex.resolved_reason"] == "cancelled"
+    assert reps[0]["payload"]["aps"]["alert"]["body"] == "Request cancelled."
+    assert len(hints) == 1
+    assert hints[0]["payload"]["hermex.dismiss"]["request_id"] == "srq-superseded"
+
+    # Orphan run2 -> _close(run2, "orphaned") must also dismiss its delivered alert!
+    sender.jobs.clear()
+    t2 = {**t1, "request_id": "srq-orphaned", "expires_at": now[0] + 60}
+    p2 = AlertPreview(title="Chat", attention={"count": 1, "primary": t2, "nearest_expires_at": now[0] + 60})
+    service.record(scope, run2["run_id"], "ask-orph", "waitingForApproval", preview=p2)
+    service.drain_once()
+    assert len(_alerts(sender)) == 1
+    sender.jobs.clear()
+
+    now[0] += 300  # past idle grace
+    assert service.store.reconcile_orphans(set(), set()) == 1
+    service.drain_once()
+    reps2 = [j for j in sender.jobs if j["payload"].get("hermex.status") == "resolved"]
+    hints2 = _dismiss_hints(sender)
+    assert len(reps2) == 1
+    assert reps2[0]["collapse_id"] == attention_collapse_id("srq-orphaned")
+    assert reps2[0]["payload"]["hermex.resolved_reason"] == "cancelled"
+    assert len(hints2) == 1
+    assert hints2[0]["payload"]["hermex.dismiss"]["request_id"] == "srq-orphaned"
+
+
+def test_failed_db_record_does_not_mark_question_announced_so_retry_alerts(enrolled, push_service, monkeypatch):
+    """P2-3: a transient SQLite failure in record() must not consume the announced marker."""
+    sid, _scope, _ = enrolled
+    original_record = push_service.store.record
+    attempts = [0]
+
+    def flaky_record(*args, **kwargs):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return original_record(*args, **kwargs)
+
+    monkeypatch.setattr(push_service.store, "record", flaky_record)
+    frame = ask(sid, "clarify", {"questions": [{"qid": "q1", "question": "Survived DB lock?"}]})
+    # First projection failed -> nothing queued AND request NOT marked announced!
+    assert pending_jobs(push_service) == []
+    assert frame["id"] not in server._sessions[sid].get("_mobile_push_projected_targets", {})
+
+    # Retry succeeds -> question alert IS queued and marker is now saved!
+    server._mobile_push_capture(frame)
+    jobs = pending_jobs(push_service)
+    assert len(jobs) == 1
+    payload = json.loads(jobs[0]["payload"])
+    assert payload["hermex.destination"]["human_input"]["request_id"] == frame["id"]
+    assert payload["aps"]["alert"]["body"] == "Survived DB lock?"
+    assert frame["id"] in server._sessions[sid]["_mobile_push_projected_targets"]
+
+
+def test_phone_ws_and_unknown_transport_answers_never_say_resolved_on_your_mac(enrolled, push_service):
+    """P2-4: in-chat phone WS answers and unknown transports never mislabel as 'Resolved on your Mac.'."""
+    sid, _scope, _ = enrolled
+
+    # 1) Unknown transport (e.g. stripped UA or no transport) -> fallback "Handled."
+    req_unknown = ask(sid, "approval", {"request_id": "q-unk", "choices": ["once", "deny"],
+                                        "kind": "tool", "tool_name": "read_file", "risk": "read_only"})
+    push_service.drain_once()
+    push_service.sender.jobs.clear()
+    assert server_requests.resolve_response(
+        {"id": req_unknown["id"], "result": {"choice": "once"}},
+        SimpleNamespace(client="unknown"),
+    )
+    assert server_requests.resolved_source(req_unknown["id"]) == ""
+    push_service.drain_once()
+    rep_unk = next(j for j in push_service.sender.jobs if j["payload"].get("hermex.status") == "resolved")
+    assert rep_unk["payload"]["aps"]["alert"]["body"] == "Handled."
+
+    # 2) Phone WS transport (in-chat iOS answer over WS, mobile=False) -> "Answered on your phone." (never Mac!)
+    push_service.sender.jobs.clear()
+    req_phone = ask(sid, "clarify", {"questions": [{"qid": "q1", "question": "Answered in iOS chat?"}]})
+    push_service.drain_once()
+    push_service.sender.jobs.clear()
+    assert server_requests.resolve_response(
+        {"id": req_phone["id"], "result": {"answers": {"q1": "yes"}}},
+        SimpleNamespace(client="phone"),
+    )
+    assert server_requests.resolved_source(req_phone["id"]) == "mobile"
+    push_service.drain_once()
+    rep_phone = next(j for j in push_service.sender.jobs if j["payload"].get("hermex.status") == "resolved")
+    assert rep_phone["payload"]["aps"]["alert"]["body"] == "Answered on your phone."
+
+    # 3) Explicit Desktop transport -> "Resolved on your Mac."
+    push_service.sender.jobs.clear()
+    req_mac = ask(sid, "approval", {"request_id": "q-mac", "choices": ["once", "deny"],
+                                    "kind": "tool", "tool_name": "read_file", "risk": "read_only"})
+    push_service.drain_once()
+    push_service.sender.jobs.clear()
+    assert server_requests.resolve_response(
+        {"id": req_mac["id"], "result": {"choice": "once"}},
+        SimpleNamespace(desktop_local=True),
+    )
+    assert server_requests.resolved_source(req_mac["id"]) == "desktop"
+    push_service.drain_once()
+    rep_mac = next(j for j in push_service.sender.jobs if j["payload"].get("hermex.status") == "resolved")
+    assert rep_mac["payload"]["aps"]["alert"]["body"] == "Resolved on your Mac."
+
+
+def test_multiple_open_questions_keep_each_questions_own_deadline(enrolled, push_service):
+    """P2-5: a 3000s question queued alongside a 60s question keeps its own 3000s outbox expiry."""
+    sid, _scope, _ = enrolled
+    server_requests.send_async(
+        "clarify", sid, {"questions": [{"qid": "short", "question": "Short 60s?"}]},
+        lambda _r: None, timeout=60,
+    )
+    short_req = server_requests.open_requests(sid)[-1]
+    server_requests.send_async(
+        "approval", sid,
+        {"request_id": "q-long", "choices": ["once", "deny"], "kind": "tool",
+         "tool_name": "read_file", "risk": "read_only"},
+        lambda _r: None, timeout=3000,
+    )
+    long_req = server_requests.open_requests(sid)[-1]
+
+    by_req = {
+        json.loads(r["payload"])["hermex.destination"]["human_input"]["request_id"]: r
+        for r in pending_jobs(push_service)
+    }
+    assert set(by_req) == {short_req["id"], long_req["id"]}
+    short_exp = short_req["params"]["expires_at"]
+    long_exp = long_req["params"]["expires_at"]
+    assert by_req[short_req["id"]]["expires_at"] == pytest.approx(short_exp, abs=1.0)
+    assert by_req[long_req["id"]]["expires_at"] == pytest.approx(long_exp, abs=1.0)
+    assert by_req[long_req["id"]]["expires_at"] > short_exp + 2000
+    assert json.loads(by_req[long_req["id"]]["payload"])["hermex.nearest_expires_at"] == pytest.approx(long_exp, abs=1.0)
+
+    # Settling the 60s question preserves the 3000s question's own deadline in its payload & outbox row.
+    assert server_requests.resolve_response({"id": short_req["id"], "result": {"answers": {"short": "ok"}}})
+    remaining = pending_jobs(push_service)
+    assert len(remaining) == 1
+    assert remaining[0]["expires_at"] == pytest.approx(long_exp, abs=1.0)
+    assert json.loads(remaining[0]["payload"])["hermex.nearest_expires_at"] == pytest.approx(long_exp, abs=1.0)

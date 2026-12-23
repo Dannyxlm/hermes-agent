@@ -239,17 +239,7 @@ def project_connection_attention(service):
             current = store.current_run(scope)
             if not attention:
                 if current and current["status"] not in {"complete", "failed", "cancelled"}:
-                    prior_preview = AlertPreview.from_json(current.get("presentation"))
-                    prior_targets = (prior_preview.attention or {}).get("targets") if prior_preview else None
-                    if not prior_targets and prior_preview and prior_preview.attention:
-                        prior_targets = [prior_preview.attention["primary"]]
                     with store.transaction() as db:
-                        for prev in prior_targets or ():
-                            if rid := target_id(prev):
-                                store._resolve_attention_in_tx(
-                                    db, scope, current["run_id"], rid,
-                                    method=str(prev.get("method") or ""), reason="resolved",
-                                )
                         store._close(db, current, "resolved")
                     note_profile(profile.name)
                 continue
@@ -283,10 +273,13 @@ def project_connection_attention(service):
                         continue
                     seen.add(identity)
                     for tgt in targets:
+                        tgt_expires = tgt.get("expires_at")
                         tgt_att = {
                             "count": attention["count"],
                             "primary": tgt,
-                            "nearest_expires_at": attention["nearest_expires_at"],
+                            "nearest_expires_at": (
+                                tgt_expires if tgt_expires is not None else attention["nearest_expires_at"]
+                            ),
                         }
                         tgt_preview = AlertPreview(attention=tgt_att)
                         tgt_eid = (

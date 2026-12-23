@@ -552,6 +552,27 @@ def _answer_result(req: ServerRequest, result: dict) -> dict:
     return result
 
 
+def _answer_source(transport: Any, *, mobile: bool = False) -> str:
+    """Attribute an accepted answer only when the caller or transport positively identifies it."""
+    if mobile:
+        return "mobile"
+    if transport is None:
+        return ""
+    client = getattr(transport, "client", None)
+    if client == "phone":
+        return "mobile"
+    if client == "desktop" or getattr(transport, "desktop_local", False) is True:
+        return "desktop"
+    identity = getattr(transport, "client_identity", None)
+    if isinstance(identity, dict):
+        kind = identity.get("kind")
+        if kind == "mobile":
+            return "mobile"
+        if kind == "desktop":
+            return "desktop"
+    return ""
+
+
 def resolve_response(frame: dict, transport: Any = None, *, expected_sid: str | None = None,
                      expected_method: str | None = None, mobile: bool = False) -> bool:
     """One validated settlement for Desktop, WS and scoped HTTP. Legacy frames need no new fields."""
@@ -582,7 +603,7 @@ def resolve_response(frame: dict, transport: Any = None, *, expected_sid: str | 
                 if req.qids is not None:
                     raise ValueError("question_id required for batch clarification")
             status = "accepted"
-        answer_source = "mobile" if mobile else "desktop"
+        answer_source = _answer_source(transport, mobile=mobile)
         _consume(req, result, status, source=answer_source if status == "accepted" else "")
     if "error" in frame:
         error = frame["error"] if isinstance(frame["error"], dict) else {}
