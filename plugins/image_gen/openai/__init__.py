@@ -1,4 +1,4 @@
-"""OpenAI GPT Image 2 and 2.5 Flare/Sunburst quality tiers;
+"""OpenAI GPT Image 2.6 and 2.5 Flare/Sunburst quality tiers;
 base64 output → image cache. Selection: ``OPENAI_IMAGE_MODEL`` → ``image_gen.openai.model`` →
 ``image_gen.model`` → :data:`DEFAULT_MODEL`; an id outside the catalog is sent verbatim.
 Endpoint: ``image_gen.openai.base_url`` → the named endpoint ``image_gen.openai.provider`` →
@@ -15,36 +15,35 @@ from typing import Any, Dict, List, Optional, Tuple
 from agent.secret_scope import get_secret, get_secret_str
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, success_response
 from plugins.image_gen._common import (
-    GPT_IMAGE_2_API_MODEL as API_MODEL, GPT_IMAGE_2_DEFAULT as DEFAULT_MODEL, GPT_IMAGE_2_TIERS,
-    StaticImageGenProvider, collect_source_images, error_factory, import_openai, load_image_gen_config,
-    materialize_image, openai_importable, prompt_required_error, record_token_usage, resolve_static_model,
-    size_for)
+    GPT_IMAGE_ALIASES, GPT_IMAGE_DEFAULT as DEFAULT_MODEL, StaticImageGenProvider,
+    collect_source_images, error_factory, import_openai, load_image_gen_config, materialize_image,
+    openai_importable, prompt_required_error, record_token_usage, resolve_static_model, size_for)
 
 logger = logging.getLogger(__name__)
 
 # Keep subscription routing independent: Codex does not verify explicit image model selection.
 MODELS = {
-    **{key: {**meta, "api_model": API_MODEL} for key, meta in GPT_IMAGE_2_TIERS.items()},
-    **{
-        model if quality == "auto" else f"{model}-{quality}": {
-            "display": f"GPT Image 2.5 {name} ({quality.title()})",
-            "speed": speed,
-            "strengths": strengths,
-            "api_model": model,
-            "quality": quality,
-        }
-        for model, name, speed, strengths in (
-            ("gpt-image-2.5-flare", "Flare", "Fast", "Everyday image generation and editing"),
-            ("gpt-image-2.5-sunburst", "Sunburst", "Slower", "Precision generation and editing"),
-        )
-        for quality in ("auto", "low", "medium", "high", "xhigh", "max")
-    },
+    model if quality == "auto" else f"{model}-{quality}": {
+        "display": f"GPT Image {version} {name} ({quality.title()})",
+        "speed": speed,
+        "strengths": strengths,
+        "api_model": model,
+        "quality": quality,
+    }
+    for version in ("2.6", "2.5")
+    for name, speed, strengths in (
+        ("Flare", "Fast", "Everyday image generation and editing"),
+        ("Sunburst", "Slower", "Precision generation and editing"),
+    )
+    for model in (f"gpt-image-{version}-{name.lower()}",)
+    for quality in ("auto", "low", "medium", "high", "xhigh", "max")
 }
 
 
 def _resolve_model() -> tuple[str, dict[str, Any]]:
     return resolve_static_model(
-        MODELS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai", passthrough=True)
+        MODELS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai", passthrough=True,
+        aliases=GPT_IMAGE_ALIASES)
 
 
 def _named_endpoint(name: str) -> tuple[str, str]:
@@ -138,7 +137,7 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
     price = "varies"
     setup = dict(
         name="OpenAI", badge="paid",
-        tag="GPT Image 2 / 2.5 Flare / 2.5 Sunburst — text-to-image & image editing",
+        tag="GPT Image 2.6 / 2.5 Flare and Sunburst — text-to-image & image editing",
         key="OPENAI_API_KEY", prompt="OpenAI API key", url="https://platform.openai.com/api-keys")
 
     def is_available(self) -> bool:
@@ -175,7 +174,7 @@ class OpenAIImageGenProvider(StaticImageGenProvider):
         fail = error_factory("openai", aspect, model=tier_id, prompt=prompt)
         client = _build_client(openai, base_url, api_key)
 
-        # gpt-image-2 returns b64_json unconditionally and REJECTS
+        # GPT Image models return b64_json unconditionally and REJECT
         # ``response_format`` as an unknown parameter. Don't send it.
         # A custom (non-catalog) model id carries no quality tier: gateways reject unknown enum values.
         request: dict[str, Any] = dict(model=meta["api_model"], prompt=prompt, size=size, n=1)

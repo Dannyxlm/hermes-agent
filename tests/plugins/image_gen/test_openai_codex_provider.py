@@ -65,7 +65,7 @@ def codex_backend(monkeypatch):
     def _default(request):
         return httpx.Response(200, json={
             "created": 1, "data": [{"b64_json": _b64_png(), "generation_id": "gen_1"}],
-            "background": "opaque", "output_format": "png", "quality": "low", "size": "1254x1254",
+            "background": "opaque", "model": "gpt-image-2-codex", "output_format": "png", "quality": "low", "size": "1254x1254",
         }, headers={"x-codex-imagegen-request-id": "req_abc"}, request=request)
 
     def _handler(request):
@@ -196,11 +196,12 @@ class TestGenerate:
         result = provider.generate("a cat", aspect_ratio="portrait")
 
         assert result["success"] is True
-        assert result["model"] == "gpt-image-2-medium"
+        assert result["model"] == "gpt-image-2.6-sunburst-medium"
         assert result["provider"] == "openai-codex"
         assert result["quality"] == "medium"
         assert result["pixel_size"] == "1x1"
         # Backend-reported values travel separately from what we asked for (#107233).
+        assert result["reported_model"] == "gpt-image-2-codex"
         assert result["reported_quality"] == "low"
         assert result["reported_size"] == "1254x1254"
         assert result["imagegen_request_id"] == "req_abc"
@@ -214,11 +215,18 @@ class TestGenerate:
         assert request.headers["x-codex-image-turn-id"]
         body = json.loads(request.content)
         assert body == {
-            "prompt": "a cat", "model": "gpt-image-2", "n": 1, "quality": "medium",
+            "prompt": "a cat", "model": "gpt-image-2.6-sunburst", "n": 1, "quality": "medium",
             "size": "1024x1536", "background": "opaque",
         }
         # The whole point of the native route: nothing about a chat model in the request.
         assert not any(key in body for key in ("tools", "input", "instructions"))
+
+    def test_retired_gpt_image_2_selection_keeps_its_quality(self, provider, codex_backend, tmp_path):
+        """A saved ``gpt-image-2-high`` must not drop to the medium default when the id retires."""
+        (tmp_path / "config.yaml").write_text("image_gen:\n  model: gpt-image-2-high\n")
+        assert provider.generate("a cat")["success"] is True
+        body = json.loads(codex_backend["requests"][0].content)
+        assert (body["model"], body["quality"]) == ("gpt-image-2.6-sunburst", "high")
 
     def test_custom_codex_base_receives_the_image_request(self, provider, codex_backend, tmp_path, monkeypatch):
         """With ``HERMES_CODEX_BASE_URL`` set, image requests go to the gateway's base instead of

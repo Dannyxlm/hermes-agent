@@ -126,7 +126,7 @@ def resolve_provider(*, require_references: bool = True, prefer: str | None = No
     raise GenerationError(
         "Pet generation needs an image backend that supports reference images. "
         "Open `hermes tools` → Image Generation and configure Nous Portal, "
-        "OpenRouter, or OpenAI (gpt-image-2) with an API key."
+        "OpenRouter, or OpenAI (GPT Image) with an API key."
     )
 
 
@@ -180,13 +180,13 @@ def generate(
     if reference_images and not sprite.supports_references:
         raise GenerationError(
             f"image backend '{sprite.name}' cannot use reference images; "
-            "configure OpenAI gpt-image-2 or Krea for pet generation"
+            "configure OpenAI GPT Image or Krea for pet generation"
         )
 
     refs = [str(p) for p in (reference_images or [])]
 
     # Providers disagree on the ref kwarg name: our OpenRouter/Nous backends read
-    # ``reference_images``, OpenAI's gpt-image-2 reads ``reference_image_urls``.
+    # ``reference_images``, OpenAI's reads ``reference_image_urls``.
     # Send both; each ignores the other.
     ref_kwargs = {"reference_images": refs, "reference_image_urls": refs} if refs else {}
     model_kwargs = {"model": sprite.model} if sprite.model else {}

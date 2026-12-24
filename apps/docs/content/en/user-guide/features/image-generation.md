@@ -172,35 +172,41 @@ pages. Direct FAL requires a funded `FAL_KEY`; managed-gateway availability
 depends on that gateway's endpoint allowlist and is not implied by FAL availability.
 Existing provider and model defaults are unchanged.
 
-## OpenAI API: GPT Image 2.5
+## OpenAI API: GPT Image 2.6 and 2.5
 
-The **OpenAI** provider supports GPT Image 2.5 Flare (fast everyday creation)
+The **OpenAI** provider supports GPT Image 2.6 and 2.5, each as Flare (fast everyday creation)
 and Sunburst (precision generation and editing), using `OPENAI_API_KEY`.
 Select them through `hermes tools` → Image Generation → OpenAI, or set:
 
 ```bash
 hermes config set image_gen.provider openai
-hermes config set image_gen.openai.model gpt-image-2.5-flare
+hermes config set image_gen.openai.model gpt-image-2.6-flare
 ```
 
-`gpt-image-2.5-flare` and `gpt-image-2.5-sunburst` use automatic quality.
+`gpt-image-2.6-flare` and `gpt-image-2.6-sunburst` use automatic quality.
 Append `-low`, `-medium`, `-high`, `-xhigh`, or `-max` to select a fixed quality,
-for example `gpt-image-2.5-sunburst-high`. Both support generation and editing
-with up to 16 reference images. Existing GPT Image 2 selections and the
-`gpt-image-2-medium` default are unchanged.
+for example `gpt-image-2.6-sunburst-high`. The 2.5 ids work the same way. All support generation and editing
+with up to 16 reference images. The default is
+`gpt-image-2.6-sunburst-medium`.
 
-This is paid API usage, separate from a ChatGPT/Codex subscription. Both models
+OpenAI [shuts down `gpt-image-2`](https://developers.openai.com/api/docs/deprecations) on
+February 10, 2027. A saved `gpt-image-2-low`, `-medium` or `-high` selection now uses
+GPT Image 2.6 Sunburst at the same quality; no config change is needed.
+
+This is paid API usage, separate from a ChatGPT/Codex subscription. All four models
 cost $5 per million text-input tokens, $8 per million image-input tokens, and
 $30 per million image-output tokens (cached input rates are $1.25 and $2,
 respectively). Per-image cost varies with usage; the GPT Image 2 calculator
-does not estimate 2.5 token consumption. See the official
-[Flare](https://developers.openai.com/api/docs/models/gpt-image-2.5-flare) and
-[Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst) docs.
+does not estimate 2.5 or 2.6 token consumption. See the official
+[Flare](https://developers.openai.com/api/docs/models/gpt-image-2.6-flare) and
+[Sunburst](https://developers.openai.com/api/docs/models/gpt-image-2.6-sunburst) docs.
 
-The **OpenAI (Codex auth)** provider does not offer 2.5. The Codex backend
-accepts any `model` value (including nonexistent ids) and generates with its
-own server-managed engine, so a "selected" Flare or Sunburst tier would be a
-label with no effect. Pick the direct OpenAI API provider or FAL for 2.5.
+The **OpenAI (Codex auth)** provider doesn't let you choose the model. It sends
+`gpt-image-2.6-sunburst`, but the Codex backend accepts any `model` value
+(including nonexistent ids) and generates with its own server-managed engine.
+The result's `reported_model` field shows what the backend says it used; in
+December 2026 that was `gpt-image-2-codex`. Pick the direct OpenAI API provider
+or FAL when you need a specific GPT Image version.
 
 ### Custom OpenAI-compatible image endpoint
 
@@ -212,7 +218,7 @@ independently of the chat provider, and take its key from a variable of your cho
 image_gen:
   provider: openai
   openai:
-    model: gpt-image-2-medium
+    model: gpt-image-2.6-sunburst-medium
     base_url: http://localhost:18081/v1   # → OPENAI_BASE_URL → api.openai.com
     key_env: IMAGE_GATEWAY_TOKEN          # → OPENAI_API_KEY
 ```
@@ -227,8 +233,9 @@ The `OpenAI-Project` header is sent blank on image requests: an `OPENAI_PROJECT_
 set for chat otherwise makes the image endpoint return 403 `model_not_found` on
 projects with a model allow-list, while the key itself already carries the project.
 
-**Gateway model names.** Catalog ids are mapped for OpenAI: `gpt-image-2-medium`
-is sent as `model: gpt-image-2` + `quality: medium`. Any other value of
+**Gateway model names.** Catalog ids are mapped for OpenAI: `gpt-image-2.6-sunburst-medium`
+is sent as `model: gpt-image-2.6-sunburst` + `quality: medium`. A gateway that still serves
+only `gpt-image-2` needs `model: gpt-image-2`, which is passed through as is. Any other value of
 `image_gen.openai.model` (or `OPENAI_IMAGE_MODEL`) is sent verbatim as `model`
 with **no** `quality` field, so a gateway that serves its own image model names
 (`custom-image-model`, `grok-imagine-image`, ...) receives exactly that id and
