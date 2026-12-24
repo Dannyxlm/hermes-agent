@@ -201,8 +201,10 @@ def _compute_host_adopt_frame_meta(
     if frame.get("history_version") is not None and boot:
         # Parent-local edits and a respawned child's counter are not one clock.
         # Compare only this incarnation's own publications, not the parent's max.
+        # A generation still draining after a handoff publishes for the sessions it kept.
         active_boot = getattr(_compute_host_supervisor, "boot_id", "")
-        if boot and active_boot and boot != active_boot:
+        known_boots = getattr(_compute_host_supervisor, "known_boot_ids", None)
+        if active_boot and boot != active_boot and not (callable(known_boots) and boot in known_boots()):
             return False  # Includes an ack queued before respawn but adopted later.
         previous_boot = session.get("_compute_host_metadata_boot")
         retired = session.setdefault("_compute_host_retired_metadata_boots", set())
@@ -576,12 +578,12 @@ def _submit_prompt_to_compute_host(
                     except (OSError, RuntimeError, sqlite3.Error):
                         logger.warning('Compute-host receipt projection unavailable', exc_info=True)
 
-    def _complete(done: dict) -> None:
+    def _complete(done: dict) -> threading.Thread | None:
         with session['history_lock']:
             if (session.get('_compute_host_turn_id') != turn_id
                     or done.get('request_id') != turn_id or done.get('sid') != sid
                     or session.get('_compute_host_completing') == turn_id):
-                return
+                return None
             session['_compute_host_completing'] = turn_id
         # This callback runs on the supervisor's sole frame reader. Terminal storage and
         # owner metadata must not stop it from reading controls, answers or other sessions.
@@ -598,6 +600,7 @@ def _submit_prompt_to_compute_host(
 
         worker = spawn_context_thread(target=finish_scoped, name=f'compute-host-complete-{sid}')
         worker.start()
+        return worker  # The supervisor keeps a draining child known until this has adopted its frame.
     from tui_gateway.host_supervisor import TurnDispatchRefused
     try:
         try:
