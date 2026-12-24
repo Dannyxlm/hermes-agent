@@ -1522,8 +1522,16 @@ class Ledger:
             item.update(_open_fields(finding, iso(finding.t)))
             self._set(item, 'open' if finding.severe else 'suspect')
             change = 'opened' if finding.severe else 'suspected'
+        elif item['state'] == 'suspect':
+            distinct_day = any(obs[0] != finding.day for obs in item['seen_observations'])
+            if finding.severe or distinct_day:
+                change = 'confirmed'
+                self._set(item, 'open')
+            else:
+                change = 'suspected'
+            self._extend(item, finding)
         else:
-            change = 'confirmed' if item['state'] == 'suspect' else 'seen_again'
+            change = 'seen_again'
             self._set(item, 'open')
             self._extend(item, finding)
         self._see(item, finding, observation)
@@ -1546,9 +1554,10 @@ class Ledger:
     @staticmethod
     def _extend(item: dict, finding: Finding) -> None:
         """A breach in another bucket must recover too; what the item opened on is never rewritten."""
+        added = item.setdefault('added_criteria', [])
         for verdict in finding.verdicts:
             if verdict.id not in item['baseline_stats']:
-                item['added_criteria'].append(_rounded(verdict.criterion()))
+                added.append(_rounded(verdict.criterion()))
                 item['baseline_stats'][verdict.id] = _rounded(verdict.baseline)
 
     def _see(self, item: dict, finding: Finding, observation: list) -> None:
@@ -1575,14 +1584,27 @@ class Ledger:
     def _stale(self, item: dict) -> bool:
         return item['last_seen_at'][:10] < shift_day(self.day, -self.history_days)
 
+    @staticmethod
+    def _is_native_item(item: dict) -> bool:
+        criteria = item.get('trigger_criteria')
+        if not isinstance(criteria, list) or not criteria:
+            return False
+        added = item.get('added_criteria', ())
+        if not isinstance(added, (list, tuple)):
+            return False
+        if not all(isinstance(item.get(field), str) for field in ('surface', 'signature', 'recorder_mode')):
+            return False
+        return all(isinstance(c, dict) and c.get('check') in _RECOVERY and isinstance(c.get('id'), str)
+                   for c in (*criteria, *added))
+
     def close(self, observations: Observations) -> None:
         """Recover what a newer build has proven, and say what is still missing for the rest."""
         for item_id, item in list(self.items.items()):
-            if item['state'] == 'recovered':
+            if item['state'] == 'recovered' or not self._is_native_item(item):
                 continue
             series = observations.series(Key(item['surface'], item['signature'], item['recorder_mode']))
             proofs, missing = {}, []
-            for criterion in (*item['trigger_criteria'], *item['added_criteria']):
+            for criterion in (*item['trigger_criteria'], *item.get('added_criteria', ())):
                 result = _RECOVERY[criterion['check']](criterion, series, item)
                 if isinstance(result, str):
                     missing.append(f"{criterion['id']}: {result}")

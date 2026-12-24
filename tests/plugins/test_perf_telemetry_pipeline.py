@@ -716,3 +716,63 @@ def test_a_ledger_it_cannot_trust_is_left_alone(world, tmp_path, capsys, content
     assert code == 1 and 'ledger not updated' in capsys.readouterr().err
     assert world.ledger.read_text() == content
     assert '0x8BADF00D' in (tmp_path / 'out' / f'{day(10)}.md').read_text()  # the day's report still arrives
+
+
+def test_foreign_ledger_items_are_preserved_without_crashing(world):
+    """Items filed by CloudSeed's perf_telemetry_ledger CLI lack added_criteria and check keys; keep them intact."""
+    foreign_id = 'wrk:perf:aabbccddeeff'
+    foreign_item = {
+        'schema_version': 'cloudseed-perf-regression.v1',
+        'work_id': foreign_id,
+        'kind': 'perf_regression',
+        'owner': 'perf-telemetry',
+        'source': 'g5-perf-telemetry',
+        'status': 'open',
+        'state': 'open',
+        'expires_at': None,
+        'surface': 'server_route',
+        'signature': 'GET /api/chat',
+        'recorder_mode': 'server',
+        'load_bucket': 'medium',
+        'opened_at': '2026-12-23T00:00:00Z',
+        'opened_build': '2026122301',
+        'last_seen_at': '2026-12-23T00:00:00Z',
+        'last_seen_build': '2026122301',
+        'baseline_build': '2026122201',
+        'baseline_stats': {'median_ms': 100.0},
+        'regressed_stats': {'median_ms': 220.0},
+        'trigger_criteria': [{'metric': 'median_ms', 'op': '<=', 'threshold': 120.0, 'min_samples': 8}],
+        'seen_observations': [['2026-12-23', '2026122301']],
+        'occurrences': 1,
+        'reopen_count': 0,
+        'summary': 'manual CLI regression',
+        'evidence_paths': ['/tmp/evidence.json'],
+        'updated_at': '2026-12-23T00:00:00Z',
+    }
+    world.ledger.parent.mkdir(parents=True, exist_ok=True)
+    world.ledger.write_text(json.dumps({
+        'schema_version': 'cloudseed-perf-telemetry-ledger.v1',
+        'updated_at': '2026-12-23T00:00:00Z',
+        'items': {foreign_id: foreign_item},
+    }))
+    world.latencies(day(10), OLD, around(100, 12))
+    world.latencies(day(11), SLOW, around(200, 10))
+    items = world.run(day(11))
+    assert foreign_id in items
+    assert items[foreign_id] == foreign_item
+    assert len(items) == 2
+
+
+def test_same_day_second_build_keeps_non_severe_suspect_until_distinct_day(world):
+    """Two slow builds on the same single UTC day should not confirm a non-severe suspect until a second day."""
+    world.latencies(day(10), OLD, around(100, 12))
+    world.latencies(day(11), SLOW, around(200, 10), hour=10)
+    world.latencies(day(11), FIXED, around(205, 10), hour=16)
+    [item] = world.run(day(11)).values()
+    assert item['state'] == 'suspect'
+    assert item['occurrences'] == 2
+
+    world.latencies(day(12), FIXED, around(205, 10))
+    [item] = world.run(day(12)).values()
+    assert item['state'] == 'open'
+    assert item['occurrences'] == 3
