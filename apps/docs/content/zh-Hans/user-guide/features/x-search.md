@@ -73,8 +73,8 @@ agent 调用 `x_search` 时使用以下参数：
 | 参数 | 类型 | 说明 |
 |------|------|------|
 | `query` | string（必填） | 在 X 上要查找的内容。 |
-| `allowed_x_handles` | string 数组 | 可选，**仅**包含指定账号的列表（最多 10 个）。前缀 `@` 会被自动去除。 |
-| `excluded_x_handles` | string 数组 | 可选，要排除的账号列表（最多 10 个）。与 `allowed_x_handles` 互斥。 |
+| `allowed_x_handles` | string 数组 | 可选，**仅**包含指定账号的列表（最多 20 个）。前缀 `@` 会被自动去除。 |
+| `excluded_x_handles` | string 数组 | 可选，要排除的账号列表（最多 20 个）。与 `allowed_x_handles` 互斥。 |
 | `from_date` | string | 可选，`YYYY-MM-DD` 格式的起始日期。 |
 | `to_date` | string | 可选，`YYYY-MM-DD` 格式的结束日期。 |
 | `enable_image_understanding` | boolean | 让 xAI 分析匹配帖子中附带的图片。 |

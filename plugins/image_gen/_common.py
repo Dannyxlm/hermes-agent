@@ -17,28 +17,33 @@ logger = logging.getLogger(__name__)
 # OpenAI-style ``size`` per semantic aspect, shared by every OpenAI-compatible backend.
 OPENAI_SIZES: dict[str, str] = {"landscape": "1536x1024", "square": "1024x1024", "portrait": "1024x1536"}
 
-# gpt-image-2 quality tiers as virtual model ids (same API model, different ``quality`` knob).
-GPT_IMAGE_2_API_MODEL = "gpt-image-2"
-GPT_IMAGE_2_DEFAULT = "gpt-image-2-medium"
-GPT_IMAGE_2_TIERS: dict[str, dict[str, Any]] = {
-    "gpt-image-2-low": {
-        "display": "GPT Image 2 (Low)",
-        "speed": "~15s",
+# OpenAI quality tiers as virtual model ids (same API model, different ``quality`` knob).
+GPT_IMAGE_API_MODEL = "gpt-image-2.6-sunburst"
+GPT_IMAGE_DEFAULT = f"{GPT_IMAGE_API_MODEL}-medium"
+GPT_IMAGE_TIERS: dict[str, dict[str, Any]] = {
+    f"{GPT_IMAGE_API_MODEL}-low": {
+        "display": "GPT Image 2.6 Sunburst (Low)",
+        "speed": "Fast",
         "strengths": "Fast iteration, lowest cost",
         "quality": "low",
     },
-    "gpt-image-2-medium": {
-        "display": "GPT Image 2 (Medium)",
-        "speed": "~40s",
+    f"{GPT_IMAGE_API_MODEL}-medium": {
+        "display": "GPT Image 2.6 Sunburst (Medium)",
+        "speed": "Medium",
         "strengths": "Balanced — default",
         "quality": "medium",
     },
-    "gpt-image-2-high": {
-        "display": "GPT Image 2 (High)",
-        "speed": "~2min",
+    f"{GPT_IMAGE_API_MODEL}-high": {
+        "display": "GPT Image 2.6 Sunburst (High)",
+        "speed": "Slower",
         "strengths": "Highest fidelity, strongest prompt adherence",
         "quality": "high",
     },
+}
+# OpenAI shuts gpt-image-2 down on 2027-02-10. Saved tier selections keep their quality on the
+# replacement; without this the ``openai`` provider would send the old tier id verbatim.
+GPT_IMAGE_ALIASES: dict[str, str] = {
+    f"gpt-image-2-{quality}": f"{GPT_IMAGE_API_MODEL}-{quality}" for quality in ("low", "medium", "high")
 }
 
 PROMPT_REQUIRED = "Prompt is required and must be a non-empty string"
@@ -72,6 +77,7 @@ def resolve_static_model(
     models: dict[str, dict[str, Any]], default: str, *, env_var: str, config_key: str,
     explicit: Optional[str] = None, include_top_level: bool = True,
     config: Optional[dict[str, Any]] = None, passthrough: bool = False,
+    aliases: Optional[dict[str, str]] = None,
 ) -> tuple[str, dict[str, Any]]:
     """``(model_id, meta)`` from a fixed catalog; first *known* id wins (unknown ids fall through):
     explicit → ``env_var`` → ``image_gen.<config_key>.model`` → ``image_gen.model`` → ``default``.
@@ -79,17 +85,23 @@ def resolve_static_model(
     ``passthrough``: an unknown id from ``env_var`` or the provider-scoped ``image_gen.<config_key>.model``
     is sent verbatim as the API model with no ``quality`` (OpenAI-compatible gateways serve their own
     image model names and reject unknown enum values, #97928). The shared top-level ``image_gen.model``
-    never passes through — it may hold another provider's id."""
+    never passes through — it may hold another provider's id.
+
+    ``aliases`` maps retired catalog ids to their replacement, wherever the id was set."""
+    def current(value: Any) -> Any:
+        return (aliases or {}).get(value.strip(), value) if isinstance(value, str) else value
+
+    explicit = current(explicit)
     if isinstance(explicit, str) and explicit.strip() in models:
         return explicit.strip(), models[explicit.strip()]
-    env_override = os.environ.get(env_var)
+    env_override = current(os.environ.get(env_var))
     if env_override and env_override in models:
         return env_override, models[env_override]
     cfg = load_image_gen_config() if config is None else config
     scoped = cfg.get(config_key)
-    candidates = [scoped.get("model") if isinstance(scoped, dict) else None]
+    candidates = [current(scoped.get("model")) if isinstance(scoped, dict) else None]
     if include_top_level:
-        candidates.append(cfg.get("model"))
+        candidates.append(current(cfg.get("model")))
     for candidate in candidates:
         if isinstance(candidate, str) and candidate in models:
             return candidate, models[candidate]
@@ -116,7 +128,8 @@ def catalog_rows(
     fields: Iterable[str] = ("display", "speed", "strengths", "price"), *,
     price: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    """Picker rows: ``id`` + ``fields`` (missing ``display`` → id, else ``""``); ``price`` overrides."""
+    """Picker rows: ``id`` + ``fields`` (missing ``display`` → id, else ``""``); ``price`` overrides.
+    ``aliases`` lists retired ids that now mean this row, so pickers can place a saved one."""
     rows = []
     for model_id, meta in models.items():
         row: dict[str, Any] = {"id": model_id}
@@ -124,6 +137,8 @@ def catalog_rows(
             row[field] = meta.get(field, model_id if field == "display" else "")
         if price is not None:
             row["price"] = price
+        if retired := [old for old, new in GPT_IMAGE_ALIASES.items() if new == model_id]:
+            row["aliases"] = retired
         rows.append(row)
     return rows
 

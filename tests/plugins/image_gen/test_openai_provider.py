@@ -1,4 +1,4 @@
-"""Tests for the bundled OpenAI image_gen plugin (gpt-image-2, three tiers)."""
+"""Tests for the bundled OpenAI image_gen plugin (GPT Image 2.6 and 2.5)."""
 
 from __future__ import annotations
 
@@ -79,20 +79,34 @@ class TestAvailability:
 class TestModelResolution:
 
     def test_env_var_override(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-image-2-high")
+        monkeypatch.setenv("OPENAI_IMAGE_MODEL", "gpt-image-2.6-flare-high")
         model_id, meta = openai_plugin._resolve_model()
-        assert model_id == "gpt-image-2-high"
+        assert model_id == "gpt-image-2.6-flare-high"
         assert meta["quality"] == "high"
 
 
     def test_config_openai_model(self, tmp_path):
         import hermes_yaml as yaml
         (tmp_path / "config.yaml").write_text(
-            yaml.safe_dump({"image_gen": {"openai": {"model": "gpt-image-2-low"}}})
+            yaml.safe_dump({"image_gen": {"openai": {"model": "gpt-image-2.5-flare-low"}}})
         )
         model_id, meta = openai_plugin._resolve_model()
-        assert model_id == "gpt-image-2-low"
+        assert model_id == "gpt-image-2.5-flare-low"
         assert meta["quality"] == "low"
+
+    @pytest.mark.parametrize("source", ["env", "scoped", "top_level"])
+    def test_retired_gpt_image_2_tier_moves_to_replacement(self, monkeypatch, tmp_path, source):
+        """OpenAI shuts gpt-image-2 down on 2027-02-10: a saved tier keeps its quality on a live
+        model instead of falling back to the default or being sent verbatim as a gateway id."""
+        import hermes_yaml as yaml
+        retired = "gpt-image-2-high"
+        if source == "env":
+            monkeypatch.setenv("OPENAI_IMAGE_MODEL", retired)
+        else:
+            section = {"model": retired} if source == "top_level" else {"openai": {"model": retired}}
+            (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_gen": section}))
+        _, meta = openai_plugin._resolve_model()
+        assert (meta["api_model"], meta["quality"]) == ("gpt-image-2.6-sunburst", "high")
 
 
 # ── Endpoint / credential routing ───────────────────────────────────────────
@@ -138,7 +152,7 @@ class TestEndpointConfig:
         request = fake_client.images.generate.call_args.kwargs
         assert request["model"] == "custom-image-model" and "quality" not in request
         (tmp_path / "config.yaml").write_text(yaml.safe_dump({"image_gen": {"model": "fal-ai/flux-2/klein/9b"}}))
-        assert openai_plugin._resolve_model()[0] == "gpt-image-2-medium"
+        assert openai_plugin._resolve_model()[0] == "gpt-image-2.6-sunburst-medium"
 
     def test_named_custom_endpoint_supplies_base_url_and_key(self, monkeypatch, tmp_path):
         """``image_gen.openai.provider: <name>`` inherits that ``providers:`` entry's base_url and
@@ -241,7 +255,7 @@ class TestGenerate:
             result = provider.generate("a cat", aspect_ratio="landscape")
 
         assert result["success"] is True
-        assert result["model"] == "gpt-image-2-medium"
+        assert result["model"] == "gpt-image-2.6-sunburst-medium"
         assert result["aspect_ratio"] == "landscape"
         assert result["provider"] == "openai"
         assert result["quality"] == "medium"
@@ -252,11 +266,10 @@ class TestGenerate:
         assert saved.read_bytes() == png_bytes
 
         call_kwargs = fake_client.images.generate.call_args.kwargs
-        # All tiers hit the single underlying API model.
-        assert call_kwargs["model"] == "gpt-image-2"
+        assert call_kwargs["model"] == "gpt-image-2.6-sunburst"
         assert call_kwargs["quality"] == "medium"
         assert call_kwargs["size"] == "1536x1024"
-        # gpt-image-2 rejects response_format — we must NOT send it.
+        # GPT Image models reject response_format — we must NOT send it.
         assert "response_format" not in call_kwargs
 
     @pytest.mark.parametrize("has_image", [True, False])
@@ -290,14 +303,13 @@ class TestGenerate:
             assert result["error_type"] == "empty_response"
         ((session_id, task), kwargs), = recorded
         assert (session_id, task) == ("sess-1", "image_generation")
-        assert (kwargs["model"], kwargs["billing_provider"]) == ("gpt-image-2", "openai")
+        assert (kwargs["model"], kwargs["billing_provider"]) == ("gpt-image-2.6-sunburst", "openai")
         assert (kwargs["input_tokens"], kwargs["output_tokens"]) == (23, 1056)
 
     @pytest.mark.parametrize("api_model,quality", [
-        ("gpt-image-2", quality) for quality in ("low", "medium", "high")
-    ] + [
         (model, quality)
-        for model in ("gpt-image-2.5-flare", "gpt-image-2.5-sunburst")
+        for model in (
+            "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst")
         for quality in ("auto", "low", "medium", "high", "xhigh", "max")
     ])
     @pytest.mark.parametrize("editing", [False, True])
@@ -358,7 +370,7 @@ class TestGenerate:
         """OpenAI URL response (if API ever returns one) is cached locally.
 
         Pre-fix this asserted the bare URL passed through; symmetric to the
-        xAI #26942 fix.  Even though gpt-image-2 returns b64 today, every
+        xAI #26942 fix.  Even though GPT Image returns b64 today, every
         ``image_gen`` provider must guarantee the gateway gets a stable
         file path so ephemeral signed URLs can't expire mid-flight.
         """
@@ -369,7 +381,7 @@ class TestGenerate:
 
         with _patched_openai(fake_client), patch(
             "plugins.image_gen._common.save_url_image",
-            return_value=Path("/tmp/openai_gpt-image-2_20260524_000000_deadbeef.png"),
+            return_value=Path("/tmp/openai_gpt-image-2.6-sunburst_20260524_000000_deadbeef.png"),
         ) as mock_save_url:
             result = provider.generate("a cat")
 

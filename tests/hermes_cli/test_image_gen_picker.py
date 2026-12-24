@@ -127,6 +127,28 @@ class TestConfigWriting:
         assert config["image_gen"]["model"] == "noenv-model-v1"
 
 
+    @pytest.mark.parametrize("saved", ["gpt-image-2-high", "gpt-image-2.6-sunburst-high"])
+    @pytest.mark.parametrize("plugin", ["openai", "openai-codex"])
+    def test_keeping_a_retired_model_keeps_its_quality(self, monkeypatch, plugin, saved):
+        """The cursor starts on the current model, so Enter on a saved ``gpt-image-2-high`` must not
+        write the medium default (generation already maps the retired id)."""
+        import importlib
+
+        from hermes_cli import tools_config
+        from hermes_cli.tools_config_providers import current_catalog_model
+
+        module = importlib.import_module(f"plugins.image_gen.{plugin}")
+        provider = getattr(module, "OpenAIImageGenProvider" if plugin == "openai" else "OpenAICodexImageGenProvider")()
+        image_gen_registry.register_provider(provider)
+        monkeypatch.setattr(tools_config, "_prompt_choice", lambda _q, _rows, default=0: default)
+        config = {"image_gen": {"provider": plugin, "model": saved}}
+
+        catalog, default = tools_config._plugin_image_gen_catalog(plugin)
+        assert current_catalog_model(saved, catalog, default) == "gpt-image-2.6-sunburst-high"
+        tools_config._configure_imagegen_model_for_plugin(plugin, config)
+
+        assert config["image_gen"]["model"] == "gpt-image-2.6-sunburst-high"
+
     def test_plugin_provider_active_overrides_managed_nous_active_label(self, monkeypatch):
         from hermes_cli import tools_config
 

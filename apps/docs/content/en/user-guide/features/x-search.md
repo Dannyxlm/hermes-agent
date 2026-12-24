@@ -94,8 +94,8 @@ The agent calls `x_search` with these arguments:
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `query` | string (required) | What to look up on X. |
-| `allowed_x_handles` | string array | Optional list of handles to include **exclusively** (max 10). Leading `@` is stripped. |
-| `excluded_x_handles` | string array | Optional list of handles to exclude (max 10). Mutually exclusive with `allowed_x_handles`. |
+| `allowed_x_handles` | string array | Optional list of handles to include **exclusively** (max 20). Leading `@` is stripped. |
+| `excluded_x_handles` | string array | Optional list of handles to exclude (max 20). Mutually exclusive with `allowed_x_handles`. |
 | `from_date` | string | Optional `YYYY-MM-DD` start date. |
 | `to_date` | string | Optional `YYYY-MM-DD` end date. |
 | `enable_image_understanding` | boolean | Ask xAI to analyze images attached to matching posts. |

@@ -450,6 +450,8 @@ async def get_toolset_models(
     if section is None:
         return _no_models(name)
 
+    from hermes_cli.tools_config_providers import current_catalog_model
+
     def _read():
         with _profile_scope(profile):
             config = load_config()
@@ -465,8 +467,7 @@ async def get_toolset_models(
                 raw = section_cfg.get("model")
                 if isinstance(raw, str) and raw.strip():
                     current = raw.strip()
-            if current not in catalog:
-                current = default_model if default_model in catalog else None
+            current = current_catalog_model(current, catalog, default_model)
         models = [
             {
                 "id": model_id, "display": meta.get("display", model_id),

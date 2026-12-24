@@ -32,7 +32,7 @@ DEFAULT_X_SEARCH_MODEL = "grok-4.5"
 DEFAULT_X_SEARCH_TIMEOUT_SECONDS = 180
 DEFAULT_X_SEARCH_RETRIES = 2
 X_SEARCH_REASONING_EFFORTS = ("low", "medium", "high", "xhigh")
-MAX_HANDLES = 10
+MAX_HANDLES = 20
 
 
 def _load_x_search_config() -> dict[str, Any]:
@@ -301,12 +301,12 @@ X_SEARCH_SCHEMA = {
             "allowed_x_handles": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional list of X handles to include exclusively (max 10).",
+                "description": "Optional list of X handles to include exclusively (max 20).",
             },
             "excluded_x_handles": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional list of X handles to exclude (max 10).",
+                "description": "Optional list of X handles to exclude (max 20).",
             },
             "from_date": {
                 "type": "string",

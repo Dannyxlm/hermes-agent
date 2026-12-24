@@ -555,6 +555,15 @@ _plugin_image_gen_catalog = partial(_plugin_model_catalog, "agent.image_gen_regi
 _plugin_video_gen_catalog = partial(_plugin_model_catalog, "agent.video_gen_registry")
 
 
+def current_catalog_model(saved, catalog: dict, default_model) -> Optional[str]:
+    """The catalog id a saved ``model`` setting means: itself, the row that lists it as a retired
+    alias, else the default. ``None`` when the default isn't in the catalog either."""
+    if saved in catalog:
+        return saved
+    renamed = next((mid for mid, meta in catalog.items() if saved in meta.get("aliases", ())), None)
+    return renamed or (default_model if default_model in catalog else None)
+
+
 def _pick_model_from_catalog(
     catalog: dict, default_model, cfg_key: str, display: str, config: dict, *, row_indent: str = "",
 ) -> None:
@@ -568,9 +577,7 @@ def _pick_model_from_catalog(
     if not catalog:
         return
     cur_cfg = _cfg_section(config, cfg_key)
-    current_model = cur_cfg.get("model") or default_model
-    if current_model not in catalog:
-        current_model = default_model if default_model in catalog else next(iter(catalog))
+    current_model = current_catalog_model(cur_cfg.get("model"), catalog, default_model) or next(iter(catalog))
 
     model_ids = list(catalog.keys())
     ordered = [current_model] + [m for m in model_ids if m != current_model]

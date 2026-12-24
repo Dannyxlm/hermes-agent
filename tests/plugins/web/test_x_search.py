@@ -11,6 +11,7 @@ Covers:
 
 import json
 
+import pytest
 import requests
 
 class _FakeResponse:
@@ -94,6 +95,26 @@ def test_x_search_rejects_conflicting_handle_filters(monkeypatch):
 
     assert result["error"]
     assert not result.get("success")
+
+@pytest.mark.parametrize("field", ["allowed_x_handles", "excluded_x_handles"])
+def test_x_search_accepts_twenty_handles_and_refuses_more(monkeypatch, field):
+    """xAI documents a 20-handle cap per filter; more is refused before any paid request."""
+    from plugins.web.xai.x_search import x_search_tool
+
+    sent = []
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        sent.append(json["tools"][0])
+        return _FakeResponse({"output_text": "ok", "citations": []})
+
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-key")
+    monkeypatch.setattr("requests.post", _fake_post)
+    handles = [f"user{i}" for i in range(21)]
+
+    assert json.loads(x_search_tool(query="q", **{field: handles[:20]}))["success"] is True
+    assert sent[0][field] == handles[:20]
+    assert json.loads(x_search_tool(query="q", **{field: handles}))["error"]
+    assert len(sent) == 1
 
 def test_x_search_extracts_inline_url_citations(monkeypatch):
     from plugins.web.xai.x_search import x_search_tool

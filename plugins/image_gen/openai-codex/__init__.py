@@ -1,6 +1,6 @@
 """OpenAI image generation — ChatGPT/Codex OAuth variant.
 
-Same catalog/tiers as the ``openai`` plugin (``gpt-image-2`` low/medium/high), posted to the
+Three quality tiers (low/medium/high) of the ``openai`` plugin's default model, posted to the
 Codex backend's native ``images/generations`` and ``images/edits`` endpoints, the same route the
 official Codex client uses (``codex-rs/ext/image-generation``). No ``OPENAI_API_KEY`` is needed.
 
@@ -11,8 +11,10 @@ host model was free to answer in text instead of calling the tool. The native ro
 failure mode.
 
 The backend does not enforce ``model``/``quality``/``size`` — it accepts unknown model ids and
-returns its own quality/size (#107233). We send the catalog values and report what came back
-(``reported_quality``/``reported_size``) so a request that was not honoured is diagnosable.
+returns its own quality/size (#107233). It also picks the engine: a request for
+``gpt-image-2.6-sunburst`` is accepted and answered with ``model: gpt-image-2-codex``. We send the
+catalog values and report what came back (``reported_model``/``reported_quality``/``reported_size``)
+so a request that was not honoured is diagnosable.
 """
 
 from __future__ import annotations
@@ -27,8 +29,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agent.image_gen_provider import DEFAULT_ASPECT_RATIO, resolve_aspect_ratio, save_b64_image, success_response
 from plugins.image_gen._common import (
-    GPT_IMAGE_2_API_MODEL as API_MODEL, GPT_IMAGE_2_DEFAULT as DEFAULT_MODEL, GPT_IMAGE_2_TIERS,
-    StaticImageGenProvider, collect_source_images, error_factory, prompt_required_error,
+    GPT_IMAGE_ALIASES, GPT_IMAGE_API_MODEL as API_MODEL, GPT_IMAGE_DEFAULT as DEFAULT_MODEL,
+    GPT_IMAGE_TIERS, StaticImageGenProvider, collect_source_images, error_factory, prompt_required_error,
     resolve_static_model, size_for)
 
 logger = logging.getLogger(__name__)
@@ -61,7 +63,8 @@ def _summarize_error_body(body: str) -> str:
 
 def _resolve_model() -> tuple[str, dict[str, Any]]:
     return resolve_static_model(
-        GPT_IMAGE_2_TIERS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai-codex")
+        GPT_IMAGE_TIERS, DEFAULT_MODEL, env_var="OPENAI_IMAGE_MODEL", config_key="openai-codex",
+        aliases=GPT_IMAGE_ALIASES)
 
 
 def _read_codex_credential() -> tuple[Optional[str], Optional[str]]:
@@ -233,11 +236,11 @@ def _png_pixel_size(raw: bytes) -> Optional[str]:
 
 
 class OpenAICodexImageGenProvider(StaticImageGenProvider):
-    """gpt-image-2 routed through ChatGPT/Codex OAuth instead of an API key."""
+    """OpenAI image generation routed through ChatGPT/Codex OAuth instead of an API key."""
 
     provider_id = "openai-codex"
     label = "OpenAI (Codex auth)"
-    models = GPT_IMAGE_2_TIERS
+    models = GPT_IMAGE_TIERS
     default_model_id = DEFAULT_MODEL
     price = "varies"
 
@@ -248,7 +251,9 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
         return {
             "name": "OpenAI (Codex auth)",
             "badge": "free",
-            "tag": "gpt-image-2 via ChatGPT/Codex OAuth — no API key required; supports text and image inputs",
+            "tag": (
+                "Image generation via ChatGPT/Codex OAuth, OpenAI picks the model — no API key required; "
+                "supports text and image inputs"),
             "env_vars": [],
             # Empty env_vars means the picker writes the selection without a credential prompt; the shared
             # Codex OAuth bootstrap hook (hermes_cli/tools_config_post_setup.py) starts the sign-in (#102144).
@@ -309,6 +314,7 @@ class OpenAICodexImageGenProvider(StaticImageGenProvider):
             extra={
                 "size": size, "quality": meta["quality"], "input_image_count": len(input_images),
                 "requested_size": size, "pixel_size": pixel_size,
+                "reported_model": payload.get("model"),
                 "reported_quality": payload.get("quality"), "reported_size": payload.get("size"),
                 "imagegen_request_id": payload.get("imagegen_request_id"),
             })
