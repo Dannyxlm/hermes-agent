@@ -9,12 +9,9 @@ from __future__ import annotations
 from persistence.core.errors import AuthorityRefusal
 
 
-def resolve_titled_session(authority, actor, name, *, missing_ok=False):
-    """Exact session id first, then title (latest ``"<title> #N"`` continuation wins over
-    the bare title), projected forward to the compression tip. Only a local session the
-    actor may read is returned, or one a messaging lane took over from a local surface
-    (``handed_off_ref``); a foreign or other non-local match is ``not_found`` so another
-    principal's titles are never confirmed."""
+def titled_tip(authority, name):
+    """Storage half of ``resolve_titled_session``: ``(compression tip or None, handed-off ref or None)``.
+    It authorizes and publishes nothing, so an async caller runs it in a worker."""
     if not isinstance(name, str) or not name.strip():
         raise AuthorityRefusal('invalid_params')
     from gateway.session_persistence import authority_persistence
@@ -26,17 +23,29 @@ def resolve_titled_session(authority, actor, name, *, missing_ok=False):
     sid = row.session_id if row else store.sessions.resolve_by_title(name)
     tip = store.sessions.get(store.lineage.tip(sid)) if sid else None
     if tip is None:
+        return None, None
+    from gateway.session_route_recovery import handed_off_ref
+    return tip.session_id, handed_off_ref(authority, tip.session_id)
+
+
+def resolve_titled_session(authority, actor, name, *, missing_ok=False):
+    """Exact session id first, then title (latest ``"<title> #N"`` continuation wins over
+    the bare title), projected forward to the compression tip. Only a local session the
+    actor may read is returned, or one a messaging lane took over from a local surface
+    (``handed_off_ref``); a foreign or other non-local match is ``not_found`` so another
+    principal's titles are never confirmed. It reads storage and can publish the session it finds: on
+    the owner loop use ``AuthorityConnection._titled_ref``, which keeps the reads in workers."""
+    tip, moved = titled_tip(authority, name)
+    if tip is None:
         if missing_ok:
             return None
         raise AuthorityRefusal('not_found')
-    from gateway.session_route_recovery import handed_off_ref
-    moved = handed_off_ref(authority, tip.session_id)
     try:
         if moved is not None:
             authority.authorize(actor, moved, 'session:read')
             return moved
         from gateway.session_local_migration import resolve_local_target
-        ref = resolve_local_target(authority, actor, tip.session_id)
+        ref = resolve_local_target(authority, actor, tip)
     except AuthorityRefusal as exc:
         if exc.reason == 'permission_denied':
             raise AuthorityRefusal('not_found') from None

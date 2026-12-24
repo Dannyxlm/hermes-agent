@@ -75,6 +75,34 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notic
     return _default_model_if_unset(model, kwargs), kwargs
 
 
+async def _run_runtime_resolution_off_loop(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Await a synchronous runtime resolution (``fn``, normally the bound ``_resolve_session_agent_runtime``)
+    in a worker thread. A pool pick locks, reads and fsyncs ``auth.json`` and may refresh a login over the
+    network: on the event loop that stalls every other chat.
+
+    ``to_thread`` hands the worker a COPY of this context, so home and profile overrides reach the
+    resolver, but the fallback notice and sign-in failure it leaves for the turn would die with the copy.
+    Both are read in the worker and set again here, also when resolution raises: the resolver clears an
+    earlier turn's leftovers first, and that clear has to reach the caller too."""
+    from agent.primary_auth_fallback import (
+        set_pending_fallback, set_pending_primary_auth_failure, take_pending_fallback,
+        take_pending_primary_auth_failure)
+    pending: list[tuple] = []
+
+    def resolve():
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            pending.append((take_pending_fallback(), take_pending_primary_auth_failure()))
+
+    try:
+        return await asyncio.to_thread(resolve)
+    finally:
+        for fallback, auth_failure in pending:  # empty when cancelled before the resolver finished
+            set_pending_fallback(*fallback)
+            set_pending_primary_auth_failure(auth_failure)
+
+
 def _default_model_if_unset(model, runtime_kwargs: dict):
     """Provider resolved but no model.default (`hermes auth add` without `hermes model`): use the
     provider's first catalog model. Returns *model* unchanged when set or when no default resolves."""

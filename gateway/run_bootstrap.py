@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from gateway.config import GatewayConfig
+from gateway.gc_tuning import pause_boot_gc, tune_gateway_gc
 from gateway.run_runtime_listener import exit_on_invalid_api_port
 
 
@@ -954,8 +955,12 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     """Run the gateway without ever turning an inherited daemon TTY (tmux respawn loop, hidden
     Windows console) into a lazy-install ``input()`` prompt that blocks the event loop (#125607)."""
     from pm.extras import suppress_interactive_install_prompts
-    with suppress_interactive_install_prompts():
-        return await _start_gateway_runtime(config, replace, verbosity, force, idle_exit, sessions_only)
+    resume_gc = pause_boot_gc()  # until ``tune_gateway_gc``, or here for a start that never got that far
+    try:
+        with suppress_interactive_install_prompts():
+            return await _start_gateway_runtime(config, replace, verbosity, force, idle_exit, sessions_only)
+    finally:
+        resume_gc()
 
 
 async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace: bool = False,
@@ -1145,8 +1150,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
                 # gateway (chat -q, TUI) only uses the native WebSocket; it mounts on first request.
                 from gateway.run_api import warm_gateway_dashboard
                 warm_gateway_dashboard(runner)
-                from gateway.gc_tuning import tune_gateway_gc
-                tune_gateway_gc(runner)
+            tune_gateway_gc(runner, idle_exit=idle_exit)
             await wait_gateway_runtime(runner)
         finally:
             try:

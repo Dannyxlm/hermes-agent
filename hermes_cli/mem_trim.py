@@ -45,32 +45,45 @@ _gc_lock = threading.Lock()
 # This process keeps its settled heap in the collector's permanent generation (``freeze_heap``). A flag, because
 # ``gc.get_freeze_count()`` walks every frozen object to count it.
 _heap_frozen = False
+# ``refreeze_unfrozen_heap`` hides survivors without collecting, so a cycle that dies afterwards stays until the next
+# full thaw. These two bounds are how much of that may build up before a thawing collection is due.
+MAX_REFREEZES_BEFORE_THAW = 48
+FULL_THAW_RSS_DELTA_KIB = 512 * 1024
+_refreeze_count = 0  # since the last thawing collection
+_full_thaw_rss_kib: int | None = None  # RSS right after that collection; None before the first and off Linux
+_last_refreeze_rss_kib: int | None = None
 
 
-def _collect_garbage_locked() -> int:
-    """Run ``gc.collect()`` with ``_gc_lock`` held, thawing and refreezing atomically."""
+def _collect_garbage_locked(thaw: bool = True) -> int:
+    """Run ``gc.collect()`` with ``_gc_lock`` held; ``thaw`` includes a frozen heap, refrozen atomically."""
+    global _refreeze_count, _full_thaw_rss_kib
     ident = threading.get_ident()
+    thaw = thaw and _heap_frozen
     _collecting_threads.add(ident)
     try:
-        if _heap_frozen:
+        if thaw:
             gc.unfreeze()
         try:
-            return gc.collect()
+            collected = gc.collect()
         finally:
-            if _heap_frozen:
+            if thaw:
                 gc.freeze()
     finally:
         _collecting_threads.discard(ident)
+    if thaw:
+        _refreeze_count, _full_thaw_rss_kib = 0, collect_memory_snapshot()["rss_kib"]
+    return collected
 
 
-def _collect_garbage() -> int:
+def _collect_garbage(*, thaw: bool = True) -> int:
     """``gc.collect()``, attributable: ``collecting_on_this_thread`` is true while it runs.
 
     A frozen heap is thawed for the pass and frozen again after it. Automatic collections skip frozen objects, so
-    this module's full collections are what still frees a cycle that was alive when it was frozen.
+    this module's thawing collections are what still frees a cycle that was alive when it was frozen.
+    ``thaw=False`` leaves the frozen heap out: it costs what was allocated since, not the whole heap.
     """
     with _gc_lock:
-        return _collect_garbage_locked()
+        return _collect_garbage_locked(thaw)
 
 
 def freeze_heap() -> int:
@@ -87,11 +100,65 @@ def freeze_heap() -> int:
 
 def thaw_heap() -> None:
     """Undo ``freeze_heap``: automatic collections see the whole heap again. No-op when nothing is frozen."""
-    global _heap_frozen
+    global _heap_frozen, _refreeze_count, _full_thaw_rss_kib
     with _gc_lock:
         if _heap_frozen:
             _heap_frozen = False
+            _refreeze_count, _full_thaw_rss_kib = 0, None
             gc.unfreeze()
+
+
+def _rss_grown(rss_kib: int | None) -> bool:
+    """Whether RSS grew by ``FULL_THAW_RSS_DELTA_KIB`` since the last thawing collection. Unknown reads as no."""
+    return (rss_kib is not None and _full_thaw_rss_kib is not None
+            and rss_kib - _full_thaw_rss_kib >= FULL_THAW_RSS_DELTA_KIB)
+
+
+def _full_thaw_due() -> bool:
+    """Whether refreezing has hidden enough that only a thawing collection can give the memory back."""
+    return _heap_frozen and (_refreeze_count >= MAX_REFREEZES_BEFORE_THAW
+                             or _rss_grown(collect_memory_snapshot()["rss_kib"]))
+
+
+def _turn_running() -> bool:
+    """Whether an agent turn is executing in this process right now.
+
+    Not ``QUEUE.quiet_period()``: its ``(0.0, None)`` also means "no turn has finished yet", which is every process
+    before its first turn and a process that never runs one (the read plane).
+    """
+    from agent.review_idle_queue import QUEUE
+    return QUEUE._live_turns > 0
+
+
+def refreeze_unfrozen_heap(*, require_quiet: bool = True) -> bool:
+    """Also freeze what survived since the heap was frozen; True when it did.
+
+    ``gc.freeze()`` alone only relinks the generations (about 0.003 ms whatever the heap size), so automatic full
+    collections stay as short as they were right after startup instead of growing with every live session. It hides
+    garbage along with the survivors, hence the bounds above, and ``require_quiet``: a running turn's temporaries
+    are not survivors. False without waiting when the heap is not frozen, a turn runs, a bound is reached or
+    another thread is collecting.
+    """
+    global _refreeze_count, _last_refreeze_rss_kib
+    if not _heap_frozen or _refreeze_count >= MAX_REFREEZES_BEFORE_THAW or (require_quiet and _turn_running()):
+        return False
+    rss_kib = collect_memory_snapshot()["rss_kib"]
+    if _rss_grown(rss_kib) or not _gc_lock.acquire(blocking=False):
+        return False
+    try:
+        if not _heap_frozen:  # thawed for good while this looked at the process
+            return False
+        gc.freeze()
+        _refreeze_count += 1
+        _last_refreeze_rss_kib = rss_kib
+        return True
+    finally:
+        _gc_lock.release()
+
+
+def refreeze_status() -> tuple[int, int | None]:
+    """``(refreezes since the last thawing collection, RSS in KiB at the latest one)``, for the refreeze log line."""
+    return _refreeze_count, _last_refreeze_rss_kib
 
 
 def collecting_on_this_thread() -> bool:
@@ -287,8 +354,11 @@ def note_agent_closed() -> None:
 
 def trim_memory_when_idle(*, reason: str) -> bool:
     """Timer-lane trim: allocator release only, plus ONE full collection per quiet period once no turn has run
-    in this process for ``IDLE_COLLECT_AFTER_SECONDS`` (again only after a later agent close)."""
-    global _idle_collected_for, _agent_closed_since_idle_collect
+    in this process for ``IDLE_COLLECT_AFTER_SECONDS`` (again only after a later agent close).
+
+    That collection leaves a frozen heap frozen (walking a gateway's costs a second or more with every thread
+    stopped) until ``_full_thaw_due``; then this is the moment nobody is waiting to pay for it."""
+    global _idle_collected_for, _agent_closed_since_idle_collect, _full_thaw_rss_kib
     from agent.review_idle_queue import QUEUE
 
     quiet_for, quiet_since = QUEUE.quiet_period()
@@ -299,8 +369,12 @@ def trim_memory_when_idle(*, reason: str) -> bool:
             _idle_collected_for, _agent_closed_since_idle_collect = quiet_since, False
     if not due or not _config_settings()[0]:
         return trim_memory(reason=reason, collect=False)
+    refreezes, thaw = _refreeze_count, _full_thaw_due()
     started = time.perf_counter()
-    freed = _collect_garbage()
-    logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f",
-                reason, quiet_for, freed, (time.perf_counter() - started) * 1000)
-    return trim_memory(force=True, reason=f"{reason} after idle collection", collect=False)
+    freed = _collect_garbage(thaw=thaw)
+    logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f thaw=%s refreezes=%d",
+                reason, quiet_for, freed, (time.perf_counter() - started) * 1000, thaw, refreezes)
+    released = trim_memory(force=True, reason=f"{reason} after idle collection", collect=False)
+    if thaw:  # growth counts from the settled size, not from one that still held the pages just returned
+        _full_thaw_rss_kib = collect_memory_snapshot()["rss_kib"]
+    return released

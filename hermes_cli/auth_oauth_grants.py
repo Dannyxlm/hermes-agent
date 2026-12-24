@@ -6,10 +6,12 @@ inside each function so ``hermes_cli.auth.<name>`` patches still intercept (and 
 
 from __future__ import annotations
 
+import atexit
 import copy
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from hermes_cli.auth_constants import _decode_jwt_claims
@@ -389,6 +391,9 @@ def _persisted_oauth_heal_fingerprint(provider_id: str) -> Optional[list]:
     path = _oauth_heal_clean_mark_path()
     if path is None:
         return None
+    pending = _clean_mark_writer.pending(path, provider_id)
+    if pending is not None:
+        return pending
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
@@ -399,43 +404,121 @@ def _persisted_oauth_heal_fingerprint(provider_id: str) -> Optional[list]:
     return stored if isinstance(stored, list) else None
 
 
-def _persist_oauth_heal_clean_mark(provider_id: str, fingerprint: tuple) -> None:
-    """Record ``provider_id`` as clean for this exact fingerprint.
+def _write_oauth_heal_clean_marks(path: Path, new_marks: dict[str, list]) -> None:
+    """Merge ``new_marks`` into the file at ``path``.
 
     Best-effort by design: a failed write only means the next process re-runs the heal, which is
     what it did before this cache existed.
     """
-    path = _oauth_heal_clean_mark_path()
-    if path is None:
-        return
     try:
-        from utils import atomic_json_write
+        from utils import atomic_json_write, read_json_or_empty
 
-        try:
-            existing = json.loads(path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            existing = {}
-        if not isinstance(existing, dict):
-            existing = {}
-        marks = {
-            key: value for key, value in existing.items()
-            if isinstance(key, str) and isinstance(value, list)
-        }
-        new_mark = _json_shape(fingerprint)
-        if marks.get(provider_id) == new_mark:
+        marks = {key: value for key, value in read_json_or_empty(path).items() if isinstance(value, list)}
+        if new_marks.items() <= marks.items():
             return  # already recorded; skip the rewrite
-        marks[provider_id] = new_mark
         from hermes_constants import mkdir_under_hermes_home
         mkdir_under_hermes_home(path.parent)
         # 0o600 like the MCP schema cache: this names credential-store paths.
-        atomic_json_write(path, marks, mode=0o600)
+        atomic_json_write(path, {**marks, **new_marks}, mode=0o600)
     except Exception:
         logger.debug(
-            "%s: could not persist the forked-OAuth clean mark", provider_id, exc_info=True)
+            "%s: could not persist the forked-OAuth clean mark", ", ".join(new_marks), exc_info=True)
+
+
+class _CleanMarkWriter:
+    """Writes the clean marks on one daemon thread: the stamp happens on the way to a model call, which
+    must not wait for a cache file's fsync. Only the newest mark per file and provider is kept, so marks
+    stamped while a write is in progress become one more write."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        # A mark stays here until its write returned: ``pending`` answers for it meanwhile.
+        self._marks: dict[Path, dict[str, list]] = {}
+        self._thread: Optional[threading.Thread] = None
+        self._exiting = False
+
+    def submit(self, path: Path, provider_id: str, mark: list) -> None:
+        with self._changed:
+            self._marks.setdefault(path, {})[provider_id] = mark
+            self._changed.notify_all()
+            threaded = not self._exiting and self._ensure_thread()
+        if not threaded:
+            self._write_all()
+
+    def pending(self, path: Path, provider_id: str) -> Optional[list]:
+        with self._changed:
+            return self._marks.get(path, {}).get(provider_id)
+
+    def flush(self, timeout: Optional[float] = None) -> bool:
+        """Wait until every mark submitted so far was written; False on timeout."""
+        with self._changed:
+            threaded = not self._marks or self._ensure_thread()
+            if threaded:
+                return self._changed.wait_for(lambda: not self._marks, timeout)
+        self._write_all()
+        return True
+
+    def _ensure_thread(self) -> bool:
+        """Whether the writer runs, started if needed (``_changed`` held)."""
+        if self._thread is not None and self._thread.is_alive():
+            return True
+        # health: allow HX012 -- one writer serves every profile: each caller resolved its own path
+        thread = threading.Thread(target=self._run, name="oauth-heal-marks", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # the interpreter is shutting down, or is out of threads
+            return False
+        if self._thread is None:
+            atexit.register(self._flush_at_exit)
+        self._thread = thread
+        return True
+
+    def _flush_at_exit(self) -> None:
+        with self._changed:
+            self._exiting = True  # a later mark is written by its own caller: nothing waits for the thread
+        self.flush(timeout=5.0)
+
+    def _run(self) -> None:
+        while True:
+            with self._changed:
+                self._changed.wait_for(lambda: self._marks)
+            self._write_all()
+
+    def _write_all(self) -> None:
+        while True:
+            with self._changed:
+                if not self._marks:
+                    return
+                path = next(iter(self._marks))
+                written = dict(self._marks[path])
+            _write_oauth_heal_clean_marks(path, written)
+            with self._changed:
+                marks = self._marks.get(path, {})
+                for provider_id, mark in written.items():
+                    if marks.get(provider_id) is mark:  # not replaced while the write ran
+                        del marks[provider_id]
+                if not marks:
+                    self._marks.pop(path, None)
+                self._changed.notify_all()
+
+
+_clean_mark_writer = _CleanMarkWriter()
+
+
+def flush_oauth_heal_clean_marks(timeout: Optional[float] = None) -> bool:
+    """Wait until every stamped clean mark was written to disk; False when ``timeout`` ran out first."""
+    return _clean_mark_writer.flush(timeout)
+
+
+def _persist_oauth_heal_clean_mark(provider_id: str, fingerprint: tuple) -> None:
+    """Record ``provider_id`` as clean for this exact fingerprint, without waiting for the disk."""
+    path = _oauth_heal_clean_mark_path()  # resolved here: the profile home is bound to this context
+    if path is not None:
+        _clean_mark_writer.submit(path, provider_id, _json_shape(fingerprint))
 
 
 def _mark_oauth_heal_clean(provider_id: str, fingerprint: tuple) -> None:
-    """Stamp the clean mark both in memory and on disk."""
+    """Stamp the clean mark in memory, and on disk soon after."""
     _oauth_heal_clean_marks[provider_id] = fingerprint
     _persist_oauth_heal_clean_mark(provider_id, fingerprint)
 

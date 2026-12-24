@@ -30,8 +30,8 @@ def _agent_returning(monkeypatch, payload):
 def _trim_recorder(monkeypatch, agent):
     seen = []
 
-    def trim(*, reason):
-        seen.append((reason, agent._executing_tools))
+    def trim(*, reason, collect):
+        seen.append((reason, collect, agent._executing_tools))
         return True
 
     monkeypatch.setattr("hermes_cli.mem_trim.trim_memory", trim)
@@ -54,5 +54,6 @@ def test_execute_tool_calls_trims_once_after_every_executor_frame_unwound(monkey
 
     assert [m["role"] for m in messages] == ["tool"]
     # one trim per batch, issued only after the tool-execution scope closed (frames holding the 1 MB str are gone)
-    assert seen == [("large tool result", False)]
+    # and it never runs a full collection: the turn, and every other one, is still going
+    assert seen == [("large tool result", False, False)]
     assert agent._trim_after_tool_batch is False
