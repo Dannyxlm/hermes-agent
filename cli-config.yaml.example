@@ -1971,6 +1971,14 @@ delegation:
   #     model: "deepseek/deepseek-chat"       # unpinned children inherit when unset. [] disables fallback (#65038).
 
 # =============================================================================
+# Threads (chats the `thread` tool opens)
+# =============================================================================
+# threads:
+#   waiting: true                             # A thread may end its turn on a background process and is continued when it
+#                                             # ends (default: true). false = no new waits; open ones still report.
+#   default_option: build                     # delegation option a new thread runs with; "" = the opening chat's model
+
+# =============================================================================
 # Display
 # =============================================================================
 display:

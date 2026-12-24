@@ -197,7 +197,7 @@ class WaitingGateway:
         self.runner._running_agents[chat.route] = chat.agent
         self.runner._agent_cache[chat.route] = (chat.agent, "fixture")
         try:
-            reply = await self._run(chat, entry.session_id, chat.scripts.pop(0)) if chat.scripts else "ok"
+            reply = await self._run(chat, entry.session_id, event, chat.scripts.pop(0)) if chat.scripts else "ok"
         finally:
             self.runner._running_agents.pop(chat.route, None)
         stopped = chat.agent.interrupted.is_set()
@@ -206,9 +206,9 @@ class WaitingGateway:
         return reply
 
     @staticmethod
-    async def _run(chat, session_id, script):
+    async def _run(chat, session_id, event, script):
         tokens = set_session_vars(platform="local", chat_id=chat.id, chat_type="dm", user_id="owner",
-                                  session_key=chat.route, session_id=session_id)
+                                  session_key=chat.route, session_id=session_id, turn_event=event)
         try:
             return await asyncio.to_thread(script) or "ok"
         finally:

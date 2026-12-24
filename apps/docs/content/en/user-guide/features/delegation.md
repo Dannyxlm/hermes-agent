@@ -270,6 +270,30 @@ A subagent's background processes are also **killed when the subagent finishes**
 
 A process that finishes while the child is still running needs no handoff: the child reads it (`poll`/`wait`/`log`) and reports it. If the child never reads it, the exit code and output tail are attached to its result as `unread_completions` and shown to the parent. Whatever is still running and was neither killed nor handed off is named on its result (`orphaned_processes`) and in the parent's delegation notice as terminated, so the parent hears from the runtime, never from the child's prose, that "the watcher is running" is no longer true. For CI watchers the better pattern is still: the child returns the fact (PR number, SHA) and the parent launches its own watcher.
 
+### Threads that wait for a background process
+
+A thread (a chat another chat opened with the `thread` tool) does not have to sit in its turn while a build or a CI run finishes. It starts the command with `background=true, notify=true` and ends its turn. From then on:
+
+- The thread reads `waiting` in `thread(action="list")`, `read` and `wait`, with what it waits on and for how long. Family shows it as working, with "Waiting on 1 background process: …".
+- The chat that opened it hears nothing yet. When the process ends, its result starts one follow-up turn in the thread, and the opening chat gets **one** update with the final answer once nothing is owed any more.
+- The wait survives a gateway restart. A process that ended meanwhile is reported from its saved result. If Hermes can't tell how it ended, the wait closes and the update says so.
+- `thread(action="stop")` ends the wait and stops the process. `when_done` settles the thread after the turn that reports the result.
+
+A message can be owed at most 8 results and follow-up turns together, none for longer than 24 hours. A message a person sends in the thread leaves the wait alone, unless its turn reads the result itself. A subagent's process counts only once it is [handed to the thread](#handing-a-process-to-the-parent).
+
+:::note[Approvals]
+A follow-up turn has nobody present to approve anything, so `approvals.unattended_mode` applies to it like to any other turn Hermes starts by itself: on a profile that asks for approvals, a merge, a release or a push to the default branch is refused there. Let the thread do those in its first turn, or leave them to the chat that opened it.
+:::
+
+Turn it off per profile with:
+
+```yaml
+threads:
+  waiting: false   # default: true
+```
+
+This takes effect with each thread's next turn: background commands in it can no longer notify, and the thread polls them as before. Waits that are already open still report.
+
 ## Model Override
 
 You can configure a different model for subagents via `config.yaml` — useful for delegating simple tasks to cheaper/faster models:

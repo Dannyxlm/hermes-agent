@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.session_identity import authenticated_subject
+from hermes_cli.config import load_config
 from tests.persistence_sqlite.core._fork_store import SessionDB
 from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX, encode_result
 
@@ -1055,6 +1056,7 @@ def test_create_defaults_to_build_and_honors_explicit_deep_and_config_override(h
         "model": "claude-haiku-5-5", "provider": "anthropic", "reasoning": "medium",
     }
     assert call(action="collaborators")["default_option"] == "fast"
+    assert load_config()["threads"] == {"default_option": "fast", "waiting": True}
 
     # 4. Empty or null threads.default_option disables default and inherits caller profile model.
     for disabled in ("''", "null"):
