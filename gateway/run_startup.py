@@ -1207,7 +1207,7 @@ class GatewayStartupMixin:
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
             from agent.subagents.background import restore_undelivered_completions
             from tools.process_registry_delivery import restore_process_completions
-            restore_process_completions(process_registry.completion_queue)
+            restore_process_completions(process_registry.completion_queue, process_registry.awaited_completion_queue)
             restore_undelivered_completions(process_registry.completion_queue)
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.

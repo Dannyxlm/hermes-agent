@@ -9,8 +9,12 @@ import logging
 import re
 from pathlib import Path
 
+from gateway.session_finite import current_continuation
 from hermes_constants import get_hermes_home
 from hermes_cli.active_sessions import _FileLock
+from terminal_backends.process_registry_results import completed_result_record, save_completed_record
+from terminal_backends.teardown_scope import profile_home_scope
+from tools.process_launches import end_process_wait
 from utils import atomic_json_write
 
 
@@ -50,8 +54,10 @@ def completion_event(session, *, durable=False):
         **fields(session), **_completion_output(session),
         **{key: getattr(session, 'watcher_' + key) for key in (
             'platform', 'chat_id', 'user_id', 'user_name', 'thread_id', 'message_id')},
-        '_process_result_home': str(get_hermes_home().resolve()),
+        '_process_result_home': str(Path(session.owner_profile_home or get_hermes_home()).resolve()),
     }
+    if session.awaited:
+        event['awaited'] = True  # a thread's brief waits for it: only the gateway may deliver it
     if session.handoff_note:
         event['handoff_note'] = session.handoff_note
     if session._result_persistence_error and not durable:
@@ -63,6 +69,18 @@ def completion_event(session, *, durable=False):
     else:
         _redact_process_result(event)
     return event
+
+
+def live_event_fields(session):
+    """What ties the event a watcher builds to its process's receipt. A thread's process may have been handed over
+    since the watcher was built, and a receipt in another profile's home is never its own."""
+    fields = {}
+    if error := getattr(session, '_result_persistence_error', ''):
+        fields['_process_result_durability_error'] = error
+    if getattr(session, 'awaited', False):
+        fields.update(awaited=True, session_key=session.session_key, parent_session_id=session.parent_session_id,
+                      _process_result_home=str(Path(session.owner_profile_home).resolve()))
+    return fields
 
 
 def new_notification(session):
@@ -191,6 +209,13 @@ def mark_completion_consumed(registry, session):
     session._notification_consumed = True
     if not session.notify_on_complete:
         return
+    with profile_home_scope(session.owner_profile_home or None) as owned:
+        if owned:  # otherwise the checkpoint files it, consumed, at the next boot
+            _persist_consumption(session)
+    end_process_wait(session, 'consumed', consumer=current_continuation().admission_id)
+
+
+def _persist_consumption(session):
     # A waiter can observe exit before the producer writes its first result. Publish its
     # consumption at the same file-lock boundary now; a stale producer snapshot then merges
     # that terminal fact rather than resurrecting a pending notice after restart.
@@ -198,7 +223,6 @@ def mark_completion_consumed(registry, session):
         event = {'type': 'completion', 'session_id': session.id, 'started_at': session.started_at,
                  'parent_session_id': session.parent_session_id, 'session_key': session.session_key}
         if not settle_notification(event, 'terminal', reason='consumed', expected_status='pending'):
-            from terminal_backends.process_registry_results import completed_result_record, save_completed_record
             save_completed_record(completed_result_record(session))
     except (OSError, ValueError, RuntimeError):
         # The output read succeeded. Keep volatile consumption, but do not claim that
@@ -206,13 +230,17 @@ def mark_completion_consumed(registry, session):
         logger.warning('Could not persist process result consumption for %s', session.id, exc_info=True)
 
 
-def restore_process_completions(target_queue):
-    """Offer pending obligations and unknown receipt reconciliations, never old ambiguous history."""
-    from terminal_backends.process_registry_results import _result_paths
+def _offered(target_queue):
     with target_queue.mutex:
-        offered = {(event.get("_process_result_home"), "completion", event.get("session_id"),
-                    event.get("started_at")) for event in target_queue.queue
-                   if event.get("type") == "completion"}
+        return {(event.get("_process_result_home"), "completion", event.get("session_id"), event.get("started_at"))
+                for event in target_queue.queue if event.get("type") == "completion"}
+
+
+def restore_process_completions(target_queue, awaited_queue=None):
+    """Offer pending obligations and unknown receipt reconciliations, never old ambiguous history. What a thread's
+    brief waits on goes to *awaited_queue*; a caller without one (a CLI, a dashboard) leaves it for the gateway."""
+    from terminal_backends.process_registry_results import _result_paths
+    offered = _offered(target_queue) | (_offered(awaited_queue) if awaited_queue is not None else set())
     count = 0
     for path in _result_paths():
         try:
@@ -228,7 +256,10 @@ def restore_process_completions(target_queue):
         identity = (str(get_hermes_home().resolve()), *notification['identity'])
         if identity in offered or not _matches(notification, event):
             continue
-        target_queue.put({**event, 'restored': True, '_process_completion_recovery': True})
+        queue = awaited_queue if event.get('awaited') else target_queue
+        if queue is None:
+            continue
+        queue.put({**event, 'restored': True, '_process_completion_recovery': True})
         offered.add(identity)
         count += 1
     return count

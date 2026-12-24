@@ -20,9 +20,10 @@ from gateway.session_finite import current_continuation
 from hermes_cli.config import cfg_get
 from hermes_cli.config_effective import load_user_config_effective
 from persistence.core.errors import AuthorityRefusal
+from persistence.core.launches import best_effort
 from persistence_assembly import open_persistence, profile_scope
 from session_rules.launches import MAX_FOLLOW_UPS, is_brief
-from tools.process_launches import launch_record
+from tools.process_launches import end_wait, launch_record
 
 logger = logging.getLogger(__name__)
 
@@ -141,13 +142,10 @@ def _record_wait(session, turn) -> str:
     return ARMED if armed else "held"
 
 
+@best_effort  # the gateway's reconciler releases a wait whose process is gone
 def release_unused(session, turn) -> None:
     """The process ended before its exit could be told to notify: this very turn reads the result."""
-    try:
-        with _owner_store(session) as store:
-            store.sessions.release_wait(session.launch_id, "exited_before_arm", consumer=turn.admission_id)
-    except Exception:  # the gateway's reconciler releases a wait whose process is gone
-        logger.warning("process %s: its unused wait could not be released", session.id, exc_info=True)
+    end_wait(session.owner_profile_home, session.launch_id, "exited_before_arm", consumer=turn.admission_id)
 
 
 def _owner_store(session):

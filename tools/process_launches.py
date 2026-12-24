@@ -1,6 +1,9 @@
 """Launch persistence for terminal process producers and their retained completion receipts."""
-from persistence.core.launches import best_effort
 from pathlib import Path
+
+from gateway.thread_wake import hint
+from persistence.core.launches import best_effort
+from persistence_assembly import open_persistence, profile_scope
 
 
 def fields(session):
@@ -49,3 +52,19 @@ def finish_process_launch(session, cause=None):
             db.finish_launch(session.launch_id, cause)
         finally:
             release_or_close(db)
+
+
+def end_wait(home, launch_id, reason, consumer=None):
+    """End the wait a thread's brief has on this launch, in the store of *home*, and have its lead looked at again.
+    *consumer* is the admission that got the result. No-op when nobody waits."""
+    with open_persistence(profile_scope(home=Path(home))) as store:
+        thread = store.sessions.release_wait(launch_id, reason, consumer=consumer)
+    if thread:
+        hint(str(home), thread)
+
+
+@best_effort
+def end_process_wait(session, reason, consumer=None):
+    """``end_wait`` for a path that must not fail; the gateway's reconciler repairs one that is lost."""
+    if session.awaited:
+        end_wait(session.owner_profile_home, session.launch_id, reason, consumer)

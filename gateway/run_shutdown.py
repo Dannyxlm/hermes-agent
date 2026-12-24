@@ -36,6 +36,7 @@ from gateway.run_shutdown_home_notice import (
     settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
+from gateway.shutdown_waits import close_idle_agents, stop_awaited_processes
 from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
 
 # Log-record parity with the origin module.
@@ -1876,20 +1877,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if self._restart_requested and self._restart_detached:
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
+        with _log_suppressed(logging.ERROR, "Could not stop the processes threads wait on: %s"):
+            await stop_awaited_processes(ctx.budget)
         await self._finalize_shutdown_agents(ctx.active_agents)
-        # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
-        _cache_lock = getattr(self, "_agent_cache_lock", None)
-        _cache = getattr(self, "_agent_cache", None)
-        if _cache_lock is not None and _cache is not None:
-            with _cache_lock:
-                _idle_agents = list(_cache.items())
-                _cache.clear()
-            for _key, _entry in _idle_agents:
-                # Bounded + off-loop: a wedged memory provider here once made SIGTERM hang forever.
-                await self._cleanup_agent_resources_off_loop(
-                    _entry[0] if isinstance(_entry, tuple) else _entry, context="shutdown idle-cache",
-                    session_key=_key,
-                )
+        await close_idle_agents(self)
         # Settle completion flush tasks while adapters are alive so every watcher gets a retryable result.
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:

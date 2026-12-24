@@ -734,6 +734,9 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
     kept process-global) → status.update once, then an agent turn if idle. False = the drain must stop (session
     busy). ``owned`` skips the ownership gates for events a caller already drained through
     ``_session_owns_notification_event`` (the post-turn safety net), so lineage resolves once."""
+    if evt.get("awaited"):  # a thread's brief waits for it: the gateway continues that thread, never a view of it
+        registry.awaited_completion_queue.put({**evt, "_process_completion_recovery": True})
+        return True
     queue = registry.completion_queue
     evt_type, is_delegation = evt.get("type", "completion"), evt.get("type") == "async_delegation"
     from terminal_backends.hosted_scope import event_visible

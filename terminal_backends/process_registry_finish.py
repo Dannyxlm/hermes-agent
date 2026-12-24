@@ -1,0 +1,130 @@
+"""How a background process leaves the registry: its result is filed with the profile that started it, and then its
+waiters and its notice go out.
+
+Whatever ends a process (its own exit, a kill, a stopping gateway, a closed agent) runs in whichever profile called.
+So each finish binds the owner's home itself: one profile's result must never be filed with another's, where nothing
+that delivers it would look.
+"""
+from __future__ import annotations
+
+import logging
+import time
+
+from terminal_backends.hosted_scope import producer_fields
+from terminal_backends.process_registry_results import retain_completed_result
+from terminal_backends.teardown_scope import profile_home_scope
+from tools.process_launches import end_process_wait, finish_process_launch
+from tools.process_registry_delivery import completion_event
+
+logger = logging.getLogger("terminal_backends.process_registry")
+
+#: ``_result_persistence_error`` of a result whose owner's config could not be loaded to file it.
+OWNER_UNAVAILABLE = "OwnerProfileUnavailable"
+
+
+def owner_home_scope(session):
+    """Run a body in the profile that started *session*; yields False when that profile cannot be loaded."""
+    return profile_home_scope(session.owner_profile_home or None)
+
+
+class ProcessFinishMixin:
+    def _move_to_finished(self, session) -> bool:
+        """Move a session from running to finished.
+        Idempotent: kill_process() and the reader thread can both call this; only
+        the FIRST move enqueues the completion notification, so no duplicates.
+        Returns True when this call owns finalization, not a durability guarantee."""
+        with owner_home_scope(session) as owned:  # before the lock: binding a profile reads its config
+            with self._lock:
+                was_running = session.id in self._running
+                if was_running:
+                    session._finish_claimed = True
+                    session.exited_at = time.time()
+                    # Attempt durability before exposing finality. Storage failures keep
+                    # a checkpoint snapshot but must not wedge a finite parent's wait.
+                    if owned:
+                        retain_completed_result(session)
+                    else:
+                        self._keep_result_for_next_boot(session)
+                    self._running.pop(session.id)
+                self._finished[session.id] = session
+            self._release_job_group(session)
+            # Release the retained Popen/PTY handles now: otherwise every
+            # finished-but-unpruned session keeps its stdout pipe (or PTY master)
+            # FD open until FINISHED_TTL_SECONDS elapses, and heavy background
+            # churn can exhaust the gateway's FD limit. On the reader-thread path
+            # the pipe is already at EOF; on the kill/reconcile paths the reader
+            # may still be draining — its next read raises on the closed stream
+            # and the loop exits, dropping at most the unread tail of a process
+            # that was just killed. poll()/wait()/read_log() serve from the
+            # buffered ``output_buffer``, never from the pipe.
+            try:
+                self._publish_finished(session, was_running)
+            finally:
+                # The owner releases waiters only after its notice is queued (or its publish
+                # failed, so a waiter never parks forever). A duplicate leaves the event to it.
+                if was_running or not session._finish_claimed:
+                    session._completion_event.set()
+        return was_running
+
+    @staticmethod
+    def _keep_result_for_next_boot(session) -> None:
+        """The owner's config cannot be loaded, so its results directory is out of reach. The checkpoint keeps the
+        result, as it does for a full disk."""
+        session._result_persistence_error = OWNER_UNAVAILABLE
+        logger.warning("Completed process %s has no durable result (%s)", session.id, OWNER_UNAVAILABLE)
+        finish_process_launch(session)
+
+    def _publish_finished(self, session, was_running: bool) -> None:
+        self._release_finished_handles(session)
+        if not session.sandbox_key:
+            self._write_checkpoint()
+        # An awaited exit has one consumer, the gateway: its watcher delivers it, and its sweep an orphaned receipt.
+        if was_running and session.notify_on_complete and not session.awaited:
+            event = completion_event(session)
+            event.update(producer_fields(session.sandbox_key))
+            if session.sandbox_key:
+                event.pop("_process_result_home", None)
+            self.completion_queue.put(event)
+
+    def _close_reused_detached(self, session) -> None:
+        """Close an entry whose PID was recycled onto another process.
+
+        The stranger is not signalled, and no completion is queued: we never
+        collected an exit status for the process we spawned.
+        """
+        with session._lock:
+            if session.exited:
+                return
+            session._append_locked("", final=True)
+            session.exited = True
+        with self._lock:
+            if session.id in self._running:
+                session.exited_at = time.time()
+                self._running.pop(session.id, None)
+            self._finished[session.id] = session
+        self._close_uncollected(session)
+
+    def _prune_uncollected_detached(self, session):
+        """Drop a recovered entry whose PID is gone, without inventing an exit.
+
+        An owned systemd scope stays reachable so kill can still reap it. A
+        scope-less entry is removed: poll/list must not report a collected exit.
+        """
+        with session._lock:
+            session._append_locked("", final=True)
+            session.exited = True
+        with self._lock:
+            self._running.pop(session.id, None)
+            if session.systemd_unit:
+                self._finished[session.id] = session
+            else:
+                self._finished.pop(session.id, None)
+        self._close_uncollected(session)
+        return session if session.systemd_unit else None
+
+    def _close_uncollected(self, session) -> None:
+        """It ended while no gateway held its handle: there is no result, and a brief waiting for one is told so."""
+        self._write_checkpoint()
+        session._completion_event.set()
+        finish_process_launch(session)
+        end_process_wait(session, "lost")

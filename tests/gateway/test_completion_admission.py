@@ -4,16 +4,19 @@ import logging
 import time
 
 import pytest
+import pytest_asyncio
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
+from gateway.wake import WakeNotAccepted
 from hermes_constants import get_hermes_home
 from persistence_assembly import open_persistence, profile_scope
 from plugins.platforms.discord.adapter import DiscordAdapter
 from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
+from tests.fixtures.waiting_gateway import WaitingGateway
 from agent.subagents import background as delegation
 
 
@@ -127,3 +130,66 @@ async def test_unavailable_raw_route_is_quiet_without_hiding_invalid_routes(tmp_
         assert not api._background_tasks and not caplog.records
     finally:
         api._close_cached_session_dbs()
+
+
+@pytest_asyncio.fixture
+async def thread(tmp_path, monkeypatch):
+    """A thread on a gateway that batches what ends within 0.1 s, as production does."""
+    gateway = await WaitingGateway(tmp_path, monkeypatch).boot()
+    gateway.runner._completion_notification_batch_window = 0.1
+    yield gateway.chat("thread", thread=True)
+    await gateway.close()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason, release", [("wait_released", "stopped"), ("permission_denied", "undeliverable")])
+async def test_a_refused_batch_settles_every_result_it_carried(thread, monkeypatch, reason, release):
+    """Only the first used to be settled: the others were offered, and refused, every 30 seconds for good."""
+    gateway, names = thread.gateway, ("build", "lint", "docs")
+    await thread.brief("three", gateway.starts(*names))
+    for name in names:
+        gateway.finish(name)
+    inject, batches = gateway.runner._inject_watch_notification, []
+
+    async def refuses(text, event, **how):
+        batches.append(event)
+        if reason == "permission_denied":  # the authenticated self-post's answer
+            refusal = WakeNotAccepted(reason, reason=reason)
+            refusal.permanent = True
+            raise refusal
+        return await inject(text, event, **how)
+
+    monkeypatch.setattr(gateway.runner, "_inject_watch_notification", refuses)
+    if reason == "wait_released":
+        for process_id in gateway.process_ids:
+            assert thread.store.sessions.release_wait("process:" + process_id, release)
+
+    await gateway.deliver()
+    gateway.offer_receipts()
+    await gateway.deliver()
+
+    assert len(batches) == 1 and not thread.follow_ups()
+    assert [gateway.disposition(i) for i in gateway.process_ids] == [("terminal", reason)] * 3
+    assert [thread.wait(i).release_reason for i in gateway.process_ids] == [release] * 3
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+async def test_a_threads_result_never_shares_a_turn_with_a_persons(thread):
+    gateway = thread.gateway
+    await thread.brief("build", gateway.starts("build"))
+    await thread.submit("lint too", script=gateway.starts("lint"))
+    await thread.idle()
+    gateway.finish("build")
+    gateway.finish("lint")
+    turns = len(thread.turns)
+
+    await gateway.deliver()
+
+    awaited, own = gateway.process_ids
+    told = [[i for i in gateway.process_ids if i in turn.text] for turn in thread.turns[turns:]]
+    assert sorted(told) == sorted([[awaited], [own]])
+    assert [row.outcome for row in thread.follow_ups()] == ["completed"] * 2
+    assert thread.wait(awaited).continuation_admission_id in {row.admission_id for row in thread.follow_ups()}
+    assert thread.wait(own) is None

@@ -38,14 +38,15 @@ from agent.completion_notices.rendering import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
 from terminal_backends.process_registry_checkpoint import ProcessCheckpointMixin
 from terminal_backends.process_registry_env_scope import ProcessEnvScopeMixin
+from terminal_backends.process_registry_finish import ProcessFinishMixin, owner_home_scope
 from terminal_backends.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
 from terminal_backends.process_registry_termination import ProcessTerminationMixin
-from terminal_backends.process_registry_results import load_completed_results, output_tail, retain_completed_result, save_completed_result
+from terminal_backends.process_registry_results import load_completed_results, output_tail, save_completed_result
 from tools.process_registry_delivery import mark_completion_consumed as _persist_completion_consumed
 from tools.process_registry_activity import new_process_session
 from tools.process_registry_launch import ProcessLaunchMixin
-from tools.process_launches import fields as launch_fields
+from tools.process_launches import fields as launch_fields, finish_process_launch
 from terminal_backends.process_registry_env_log import (
     fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
@@ -188,7 +189,7 @@ _WSL_CHAIN_NOTE = (
 )
 
 
-class ProcessRegistry(ProcessLaunchMixin, ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin,
+class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOutputLogMixin,
                       ProcessOwnershipMixin, ProcessEnvScopeMixin):
     """In-memory registry of running and finished background processes.
     Thread-safe: accessed from executor threads (terminal_tool, process handlers),
@@ -211,6 +212,9 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessTerminationMixin, ProcessCheckp
         # process_loop and the gateway drain it after each agent turn to trigger new turns.
         import queue as _queue_mod
         self.completion_queue: _queue_mod.Queue = _queue_mod.Queue()
+        # Results a thread's brief waits on. Only the gateway reads these: an open view of that chat would take one as
+        # an ordinary notice, and the thread would never be continued.
+        self.awaited_completion_queue: _queue_mod.Queue = _queue_mod.Queue()
         # Durable delegation completions are NOT rehydrated here: this constructor runs at
         # import time in every process that touches the tools graph (cron clients, `hermes
         # sessions list`, workers), and restoring means writing the canonical ledger. The
@@ -531,44 +535,6 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessTerminationMixin, ProcessCheckp
             return self._prune_uncollected_detached(session)
         self._close_reused_detached(session)
         return session
-
-    def _close_reused_detached(self, session: ProcessSession) -> None:
-        """Close an entry whose PID was recycled onto another process.
-
-        The stranger is not signalled, and no completion is queued: we never
-        collected an exit status for the process we spawned.
-        """
-        with session._lock:
-            if session.exited:
-                return
-            session._append_locked("", final=True)
-            session.exited = True
-        with self._lock:
-            if session.id in self._running:
-                session.exited_at = time.time()
-                self._running.pop(session.id, None)
-            self._finished[session.id] = session
-        self._write_checkpoint()
-        session._completion_event.set()
-
-    def _prune_uncollected_detached(self, session: ProcessSession) -> Optional[ProcessSession]:
-        """Drop a recovered entry whose PID is gone, without inventing an exit.
-
-        An owned systemd scope stays reachable so kill can still reap it. A
-        scope-less entry is removed: poll/list must not report a collected exit.
-        """
-        with session._lock:
-            session._append_locked("", final=True)
-            session.exited = True
-        with self._lock:
-            self._running.pop(session.id, None)
-            if session.systemd_unit:
-                self._finished[session.id] = session
-            else:
-                self._finished.pop(session.id, None)
-        self._write_checkpoint()
-        session._completion_event.set()
-        return session if session.systemd_unit else None
 
     def _uncollected_gone(self, session: Optional[ProcessSession]) -> bool:
         """True when a detached entry was closed without a collected exit status
@@ -1081,52 +1047,6 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessTerminationMixin, ProcessCheckp
         self._move_to_finished(session)
         return recorded
 
-    def _move_to_finished(self, session: ProcessSession) -> bool:
-        """Move a session from running to finished.
-        Idempotent: kill_process() and the reader thread can both call this; only
-        the FIRST move enqueues the completion notification, so no duplicates.
-        Returns True when this call owns finalization, not a durability guarantee."""
-        with self._lock:
-            was_running = session.id in self._running
-            if was_running:
-                session._finish_claimed = True
-                session.exited_at = time.time()
-                # Attempt durability before exposing finality. Storage failures keep
-                # a checkpoint snapshot but must not wedge a finite parent's wait.
-                retain_completed_result(session)
-                self._running.pop(session.id)
-            self._finished[session.id] = session
-        self._release_job_group(session)
-        # Release the retained Popen/PTY handles now: otherwise every
-        # finished-but-unpruned session keeps its stdout pipe (or PTY master)
-        # FD open until FINISHED_TTL_SECONDS elapses, and heavy background
-        # churn can exhaust the gateway's FD limit. On the reader-thread path
-        # the pipe is already at EOF; on the kill/reconcile paths the reader
-        # may still be draining — its next read raises on the closed stream
-        # and the loop exits, dropping at most the unread tail of a process
-        # that was just killed. poll()/wait()/read_log() serve from the
-        # buffered ``output_buffer``, never from the pipe.
-        try:
-            self._publish_finished(session, was_running)
-        finally:
-            # The owner releases waiters only after its notice is queued (or its publish
-            # failed, so a waiter never parks forever). A duplicate leaves the event to it.
-            if was_running or not session._finish_claimed:
-                session._completion_event.set()
-        return was_running
-
-    def _publish_finished(self, session: ProcessSession, was_running: bool) -> None:
-        self._release_finished_handles(session)
-        if not session.sandbox_key:
-            self._write_checkpoint()
-        if was_running and session.notify_on_complete:
-            from tools.process_registry_delivery import completion_event
-            event = completion_event(session)
-            event.update(producer_fields(session.sandbox_key))
-            if session.sandbox_key:
-                event.pop("_process_result_home", None)
-            self.completion_queue.put(event)
-
     @staticmethod
     def _exit_fields(session: ProcessSession) -> dict:
         return {
@@ -1312,8 +1232,8 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessTerminationMixin, ProcessCheckp
     def _owns_event(evt: dict, session_key: str, owns_event, is_async_delegation: bool) -> bool:
         """Routing verdict for one drained event (see drain_notifications); False = requeue."""
         from terminal_backends.hosted_scope import event_visible
-        if not event_visible(evt):
-            return False  # another agent's: stays queued for it, whatever the session routing says
+        if evt.get("awaited") or not event_visible(evt):
+            return False  # the gateway's, or another agent's: stays queued for it, whatever the session routing says
         home = evt.get("_process_result_home")
         if home and Path(home).resolve() != get_hermes_home().resolve():
             return False
@@ -1677,6 +1597,10 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessTerminationMixin, ProcessCheckp
         session = self.get(session_id)
         if session is None:
             return _not_found(session_id)
+        with owner_home_scope(session) as owned:
+            return self._kill_session(session, source, consume_output, owned)
+
+    def _kill_session(self, session: ProcessSession, source: str, consume_output: bool, owned: bool) -> dict:
         if session.exited:
             # A double-forked descendant may still be alive in the systemd scope even
             # though the main process exited — stop the scope to reap survivors.
@@ -1760,20 +1684,20 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessTerminationMixin, ProcessCheckp
             # blocks in the SIGKILL grace window: its ``save_completed_result``
             # then persists this kill as a plain ``exited``. Re-write the receipt
             # so the durable record matches what the caller was told.
-            if not self._move_to_finished(session):
+            if not self._move_to_finished(session) and owned:
                 save_completed_result(session)
             self._write_checkpoint()
             return {
                 "status": "killed", "session_id": session.id, "completion_reason": session.completion_reason,
                 "termination_source": session.termination_source, **output}
         except Exception as e:
+            logger.exception("Kill of %s failed", session.id)
             return {"status": "error", "error": str(e)}
         finally:
             with session._lock:
                 session._launch_pending_kills -= 1
                 settled = session.exited and session._launch_pending_kills == 0
             if settled:
-                from tools.process_launches import finish_process_launch
                 finish_process_launch(session)
 
     def _signal_kill(self, session: ProcessSession, consume_output: bool) -> Optional[dict]:
