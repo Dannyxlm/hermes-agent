@@ -28,6 +28,7 @@ from ..authority._settle import (
     _is_canonical_bot_chat_rows,
     _lineage_ids_on_conn,
 )
+from ..conversation._store.launch_waits import open_wait_root_on_conn
 from ..conversation._store.sql_common import _not_pinned_sql, _sql_session_last_active
 
 __all__ = [
@@ -163,7 +164,7 @@ def _is_idle_and_ask_free(holder, conn, check_ids: list[str], has_open_ask: Opti
         require_idle(holder, conn, check_ids)
     except (AuthorityRefusal, SessionTurnLeaseLostError, SessionCompressionInProgressError):
         return False
-    return True
+    return open_wait_root_on_conn(conn, check_ids) is None  # a chat still owed a background result is not idle
 
 
 def _lineage_eligible_for_auto_settle(conn, lineage: list[str], cutoff: float) -> bool:

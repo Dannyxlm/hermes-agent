@@ -20,7 +20,11 @@ from persistence.authority.vocabulary import (
     ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint, retry_input)
 from persistence.authority.admissions import raise_gate
 from persistence.core.errors import AuthorityRefusal
+from session_rules.launches import is_brief
 
+from ..conversation._store.launch_waits import (
+    adopt_waits_on_conn, cancelled_follow_ups_on_conn, clear_stop_fence_on_conn, end_root_on_conn,
+    link_continuation_on_conn, root_of_on_conn)
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._runtime import (
     _CANCEL_QUEUED,
@@ -115,6 +119,11 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
+        # After the insert: an exact replay returned above, and a refusal here takes the insert and the fold with it.
+        link_continuation_on_conn(conn, admission_id=admission_id, principal_id=principal_id, request_id=request_id,
+                                  payload=payload, folded_id=None if fold is None else fold.admission_id)
+        if is_brief(request_id):
+            adopt_waits_on_conn(conn, admission_id, session_id)
         from ._settle import reopen_settled_on_admission_conn
         reopen_settled_on_admission_conn(
             conn, session_id=session_id, principal_id=principal_id, request_id=request_id, payload=payload)
@@ -215,6 +224,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         # tell this turn's own failed-turn boundary from an earlier turn's (#134889 GW-21).
         claimed['transcript_mark'] = conn.execute('SELECT COALESCE(MAX(id), 0) FROM messages').fetchone()[0]
         claimed['queued_owner_epoch'] = row['owner_epoch']
+        claimed['root_admission_id'] = root_of_on_conn(conn, row['admission_id'], row['principal_id'])
         return claimed
     return holder._execute_write(write)
 
@@ -245,6 +255,7 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
         conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=?,generation=NULL "
                      "WHERE admission_id=? AND status='started'", (queued_owner_epoch, admission_id))
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation - 1, row['target_session_id']))
+        clear_stop_fence_on_conn(conn, admission_id)
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
 
@@ -280,13 +291,15 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
         from session_rules.launches import result_cause
         finish_for_session(conn, row['target_session_id'], result_cause(result, outcome=outcome), turn_only=True)
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
+        clear_stop_fence_on_conn(conn, admission_id)
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
+        ended = [] if outcome == 'completed' else end_root_on_conn(conn, admission_id)
         from ._settle import apply_session_settle_on_completion
         apply_session_settle_on_completion(
             holder, conn, session_id=row['target_session_id'], admission_id=admission_id,
             generation=generation, outcome=outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
-        return _row(_admission(conn, admission_id))
+        return {**_row(_admission(conn, admission_id)), 'cancelled_follow_ups': ended}
     return holder._execute_write(write)
 
 
@@ -301,9 +314,10 @@ def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
             raise AuthorityRefusal('stale_generation')
         if row['status'] == 'queued':
             conn.execute(_CANCEL_QUEUED, (admission_id,))
+            end_root_on_conn(conn, admission_id)  # a queued brief can hold waits it took over
             from ._settle import clear_settle_after_run_on_conn
             clear_settle_after_run_on_conn(conn, [row['target_session_id']], unsettle=False)
-        return _row(_admission(conn, admission_id))
+        return {**_row(_admission(conn, admission_id)), 'cancelled_follow_ups': cancelled_follow_ups_on_conn(conn, admission_id)}
     return holder._execute_write(write)
 
 
@@ -475,7 +489,7 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         if (type(generation) is int and row['generation'] == generation and row['status'] == 'terminal'
                 and (row['outcome'] == 'interrupted' or conn.execute(
                     'SELECT 1 FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone())):
-            return _row(row)
+            return {**_row(row), 'cancelled_follow_ups': cancelled_follow_ups_on_conn(conn, admission_id)}
         if type(generation) is not int or row['status'] != 'unknown' or row['generation'] != generation:
             raise AuthorityRefusal('stale_generation')
         outcome = 'interrupted'
@@ -496,9 +510,11 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         _retire_admission_workers(conn, row, row['owner_epoch'])
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                      (outcome, admission_id))
+        clear_stop_fence_on_conn(conn, admission_id)
+        ended = [] if outcome == 'completed' else end_root_on_conn(conn, admission_id)
         from ._settle import clear_settle_after_run_on_conn
         clear_settle_after_run_on_conn(
             conn, [row['target_session_id']], unsettle=(outcome in ('failed', 'interrupted')))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
-        return _row(_admission(conn, admission_id))
+        return {**_row(_admission(conn, admission_id)), 'cancelled_follow_ups': ended}
     return holder._execute_write(write)

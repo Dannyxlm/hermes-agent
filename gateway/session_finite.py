@@ -1,12 +1,105 @@
-"""Admission-scoped finite consumers, independent of viewer or daemon lifetime."""
+"""Admission-scoped finite consumers, independent of viewer or daemon lifetime, and what may still
+reach a turn's chat after the turn ends (:class:`TurnContinuation`)."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
 
 from persistence.core.errors import AuthorityRefusal
+from session_rules.launches import is_brief
 
 _finite_turn = ContextVar('finite_turn', default=None)
 _unattended_turn = ContextVar('unattended_turn', default=False)
 _hermes_launched_turn = ContextVar('hermes_launched_turn', default=False)
+
+
+@dataclass(frozen=True)
+class TurnContinuation:
+    """What may start another turn for this one's work after it ends: nothing, the exit of a background
+    process, or any detached work. Derived from the server's own rows, so no client can ask for it. A
+    subagent inherits its parent's, because it runs in a copy of the parent's context."""
+
+    mode: Literal['none', 'processes', 'all'] = 'none'
+    #: The thread brief this turn works for: itself, or the one whose background result it reports.
+    root_admission_id: str | None = None
+    admission_id: str | None = None
+    #: The chat's own route, for a process a subagent hands over.
+    session_key: str = ''
+
+
+_turn_continuation = ContextVar('turn_continuation', default=None)
+
+
+def current_continuation() -> TurnContinuation:
+    return _turn_continuation.get() or TurnContinuation()
+
+
+@contextmanager
+def continuation_scope(continuation):
+    token = _turn_continuation.set(continuation)
+    try:
+        yield
+    finally:
+        _turn_continuation.reset(token)
+
+
+def row_is_finite(row) -> bool:
+    """Whether an admitted turn is finite: its sender said so, or it reports a background result to a
+    thread brief, which was."""
+    return row['payload'].get('finite') is True or row.get('root_admission_id') is not None
+
+
+def turn_continuation(authority, ref, row) -> TurnContinuation:
+    """The claimed *row*'s :class:`TurnContinuation`. Reads the owning profile's store and config, so
+    call it off the event loop."""
+    plain = TurnContinuation(admission_id=row['admission_id'])
+    home = Path(str(authority.profile_id))
+    root = row.get('root_admission_id')
+    brief = is_brief(row.get('request_id'))
+    if not row_is_finite(row) or not home.is_absolute() or not (root or brief or _is_thread_update(row)):
+        return plain
+    if root is None:
+        in_thread = _is_thread(home, ref.session_id)
+        if brief and in_thread:
+            root = row['admission_id']
+        elif brief or in_thread or not _outlives_its_turn(authority, ref):
+            return plain
+    mode = 'none' if not _waiting_enabled(home) else 'all' if root is None else 'processes'
+    return TurnContinuation(mode, root, row['admission_id'], authority.sessions[ref.session_id].route)
+
+
+def _is_thread_update(row):
+    """The server's own notice that a thread finished. The id alone can be typed by any client; only
+    ``thread_wake.admit_display`` grants the display kind."""
+    from gateway.thread_wake import SUBMISSION_PREFIX
+    return (str(row.get('request_id') or '').startswith(SUBMISSION_PREFIX)
+            and (row['payload'].get('display_v1') or {}).get('kind') == 'internal_notification')
+
+
+def _is_thread(home, session_id):
+    """Whether another chat's ``thread`` tool opened this one. A compressed chat's launch names an
+    earlier id, so the whole lineage is asked."""
+    from tools import thread_state
+    with thread_state.reader(home) as conn:
+        return conn is not None and thread_state.launch_of(
+            conn, thread_state.profile_of(home), thread_state.lineage(conn, session_id)) is not None
+
+
+def _outlives_its_turn(authority, ref):
+    """Whether this chat's agent is there for a later turn: not a one-shot, a scheduled run, a Kanban
+    card or a session that executes out of process."""
+    from gateway.session_managed_worker import policy_if_managed
+    from gateway.session_policy import policy_for_source
+    policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
+    return policy is None or (policy.source not in {'oneshot', 'cron'} and policy_if_managed(policy) is None)
+
+
+def _waiting_enabled(home):
+    """``threads.waiting`` of the profile that owns the chat; its home is not bound yet here."""
+    from gateway.run import _load_gateway_config
+    from hermes_cli.config import cfg_get
+    return cfg_get(_load_gateway_config(home / 'config.yaml'), 'threads', 'waiting', default=True) is not False
 
 
 def finite_turn_required():
@@ -103,10 +196,12 @@ async def execute_finite_admission(authority, ref, row):
     from agent.hosted_room_memory import hosted_room_memory_scope
     from gateway.hosted_room_memory import admission_memory_context
     memory_context = await asyncio.to_thread(admission_memory_context, authority, ref, row)
+    continuation = await asyncio.to_thread(turn_continuation, authority, ref, row)
     with hosted_room_memory_scope(ref.session_id, authority.profile_id, memory_context,
             resolve_session=lambda session_id: authority.logical_owner(session_id)), \
-            finite_turn_scope(row['payload'].get('finite', False), row['payload'].get('unattended') is True,
+            finite_turn_scope(row_is_finite(row), row['payload'].get('unattended') is True,
                               row['payload'].get('hermes_launched') is True), \
+            continuation_scope(continuation), \
             surface_turn_scope(row['payload'].get('surface_v1')), \
             display_turn_scope(row['admission_id'], row['payload'].get('display_v1')), \
             submission_turn_scope(row['admission_id'], row.get('request_id')), \

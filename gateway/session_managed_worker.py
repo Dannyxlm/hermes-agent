@@ -15,6 +15,7 @@ import sys
 import time
 
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
+from gateway.session_finite import row_is_finite
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
 
@@ -77,7 +78,7 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     # its committed payload) and never a person's; a `chat -q` a Hermes turn ran says so itself.
     card = policy.kanban_json is not None
     request = dict(json.loads(policy.request_json), turn_v1={
-        'finite': row['payload'].get('finite', False) or card, 'unattended': row['payload'].get('unattended') is True,
+        'finite': row_is_finite(row) or card, 'unattended': row['payload'].get('unattended') is True,
         'yolo': _session_yolo(authority, live.route, policy),
         **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
@@ -679,7 +680,7 @@ def _unsupported_command_result(row):
         return None
     from agent.i18n import t
     text = t('gateway.moa.managed_session')
-    if row['payload'].get('finite') is not True:
+    if not row_is_finite(row):
         return {'final_response': text, 'messages': []}
     from agent.turn_failure_copy import stamp_failure
     return stamp_failure({'final_response': text, 'messages': [], 'api_calls': 0, 'tools': [],

@@ -16,11 +16,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.delegation_context import delegated_child_context
 from agent.subagents.child_run import _ChildRun
 from agent.subagents.spawn import _register_subagent, _unregister_subagent
 from tools.process_manage_tool import _handle_process
 from terminal_backends.process_registry import ProcessRegistry, process_registry
 from agent.completion_notices.rendering import _process_accounting_lines, format_process_notification
+from tests.fixtures.thread_turns import ROUTE, Thread
+from tests.gateway.fixtures.storage_handles import close_storage_handles
+from tools import process_waits
+from tools.terminal_tool import terminal_tool
 
 
 class _Parent:
@@ -153,3 +158,117 @@ def test_handoff_refuses_exited_foreign_or_non_child_callers(clean_queue):
     finally:
         process_registry.kill_all(source="test")
         _unregister_subagent(sid)
+
+
+# ── a subagent of a thread's brief ──────────────────────────────────────────
+
+@pytest.fixture
+def thread(tmp_path, monkeypatch, clean_queue):
+    """A thread whose brief runs a subagent, after its chat was compressed into ``thread-2``."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    monkeypatch.delenv("HERMES_BACKGROUND_NOTIFICATIONS", raising=False)
+    monkeypatch.setattr(process_registry, "pending_watchers", [])
+    thread = Thread(tmp_path)
+    thread.parent = _Parent()
+    thread.parent.session_id = "thread-2"
+    thread.child = _Child(thread.parent)
+    _register("sa-0-thread", thread.child)
+    yield thread
+    _unregister_subagent("sa-0-thread")
+    thread.end_jobs()
+
+
+def _hand_over(thread, *, before=None):
+    """The subagent starts a job and hands it to the thread's agent: ``(process, reply)``."""
+    with thread.turn(), delegated_child_context():
+        started = json.loads(terminal_tool(thread.job(), background=True, notify_on_complete=True, task_id="sa-0-thread"))
+        assert started["notify_on_complete"] is False
+        if before is not None:
+            before(started["session_id"])
+        reply = json.loads(_handle_process(
+            {"action": "handoff", "session_id": started["session_id"], "data": "the release build"}, task_id="sa-0-thread"))
+    return process_registry.get(started["session_id"]), reply
+
+
+def _flags(process):
+    return process.awaited, process.notify_on_complete
+
+
+def test_a_process_handed_to_a_thread_is_waited_on_and_routed_to_its_chat(thread):
+    process, reply = _hand_over(thread)
+    assert reply["status"] == "handed_off" and "will receive its completion" in reply["note"]
+    wait = thread.wait(process.id)
+    assert (wait.awaited, wait.root_admission_id) == (True, thread.root.admission_id)
+    assert _flags(process) == (True, True)
+    # The route is the chat's own; its raw session id would lead nowhere from another profile or after a compression.
+    assert (process.owner_task_id, process.session_key, process.parent_session_id) == ("parent-turn-1", ROUTE, "thread-2")
+    [watcher] = process_registry.pending_watchers
+    assert (watcher["session_id"], watcher["session_key"], watcher["parent_session_id"]) == (process.id, ROUTE, "thread-2")
+
+
+def test_the_completion_and_its_receipt_agree_whoever_the_watcher_was_built_for(thread):
+    from gateway.run_notifications import GatewayNotificationsMixin
+    from tools.process_registry_delivery import settle_notification
+
+    process, _ = _hand_over(thread)
+    thread.finish(process.id)
+    stale = {"session_id": process.id, "session_key": "sa-route", "parent_session_id": "sa-session", "platform": "local",
+             "chat_id": "thread"}
+    event = GatewayNotificationsMixin._build_process_completion_event(stale, process, process.id)
+    assert (event["session_key"], event["parent_session_id"]) == (ROUTE, "thread-2")
+    assert settle_notification(event, "unknown", expected_status="pending")
+
+
+def test_the_wait_is_written_before_the_process_changes_hands(thread, monkeypatch):
+    seen = []
+    transfer = process_registry.transfer_ownership
+
+    def transfers(session_id, **kwargs):
+        seen.append((thread.wait(session_id).awaited, _flags(process_registry.get(session_id))))
+        return transfer(session_id, **kwargs)
+
+    monkeypatch.setattr(process_registry, "transfer_ownership", transfers)
+    _hand_over(thread)
+    assert seen == [(True, (False, False))]
+
+
+def test_a_handoff_that_could_not_be_recorded_says_the_parent_must_wait(thread, monkeypatch):
+    def down(session):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(process_waits, "_owner_store", down)
+    process, reply = _hand_over(thread)
+    assert reply["status"] == "handed_off" and reply["notify_on_complete"] is False
+    assert "NOT be told" in reply["note"] and process.id == reply["session_id"]
+    assert _flags(process) == (False, False) and process.owner_task_id == "parent-turn-1"
+    assert not process_registry.pending_watchers
+
+
+@pytest.mark.parametrize("when", ["before_the_wait", "after_the_wait"])
+def test_a_process_that_exits_first_is_not_handed_over(thread, monkeypatch, when):
+    transfer = process_registry.transfer_ownership
+
+    def exits_first(session_id, **kwargs):
+        thread.finish(session_id)
+        return transfer(session_id, **kwargs)
+
+    if when == "after_the_wait":
+        monkeypatch.setattr(process_registry, "transfer_ownership", exits_first)
+    process, reply = _hand_over(thread, before=thread.finish if when == "before_the_wait" else None)
+    assert "already exited" in reply["error"] and _flags(process) == (False, False)
+    wait = thread.wait(process.id)
+    assert wait is None if when == "before_the_wait" else wait.release_reason == "exited_before_arm"
+    assert process_registry.completion_queue.empty()
+
+
+def test_a_handoff_to_a_subagent_in_between_leaves_the_brief_alone(thread):
+    """The receiving agent is itself a subagent: its processes end with it, so no later turn could report this one."""
+    top = _Parent()
+    thread.parent._delegate_parent_ref = weakref.ref(top)
+    process, reply = _hand_over(thread)
+    assert reply["status"] == "handed_off" and thread.wait(process.id) is None
+    assert _flags(process) == (False, False)

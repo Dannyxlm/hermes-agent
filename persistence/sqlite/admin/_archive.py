@@ -226,8 +226,10 @@ def select_exportable_sessions(
             ).fetchall()
         )
     if _table_exists(conn, "work_launches"):
+        # A finished process whose result its thread is still owed blocks as an unfinished one does.
+        owed = " OR awaited = 1" if "awaited" in _table_columns(conn, "work_launches") else ""
         for launcher_sid, child_sid in conn.execute(
-            "SELECT launcher_session_id, child_session_id FROM work_launches WHERE finished_at IS NULL"
+            f"SELECT launcher_session_id, child_session_id FROM work_launches WHERE finished_at IS NULL{owed}"
         ).fetchall():
             if launcher_sid:
                 blocked.add(launcher_sid)

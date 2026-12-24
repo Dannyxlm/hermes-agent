@@ -45,7 +45,8 @@ def adapter_supports_push(adapter: Any) -> bool:
 # authority's state proves the pin gone (``refusal_proven_permanent``). Every other refusal
 # (``runtime_draining`` during a restart's after-turn wait or a parked profile, ``queue_full``,
 # ``session_busy``, ``stale_epoch``, ...) clears on its own: back off, never give the notice up.
-PERMANENT_REFUSAL_REASONS = frozenset({'not_found', 'invalid_params'})
+# ``wait_released``: the thread's brief this result was for has already been told, stopped or timed out.
+PERMANENT_REFUSAL_REASONS = frozenset({'not_found', 'invalid_params', 'wait_released'})
 PERMANENT_SELF_POST_ERROR_CODES = frozenset({'permission_denied', 'not_found', 'invalid_params', 'session_deleted'})
 PERMANENT_SELF_POST_HTTP_STATUSES = frozenset({400, 404, 410})
 

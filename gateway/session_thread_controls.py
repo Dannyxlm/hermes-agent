@@ -6,20 +6,28 @@ the read stale and it is taken again, so the fences still hold at the instant th
 """
 import asyncio
 from dataclasses import asdict
+from functools import partial
+from pathlib import Path
 
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
 
 
-def _check_thread(authority, ref, control):
-    from tools.thread_state import LAUNCH_PREFIX, tool_sent
+def _lead_is_behind(authority, ref, row):
+    """The lead's tool sent this turn, or it reports a background result to one the tool sent."""
+    from tools import thread_state
+    if thread_state.tool_sent(row):
+        return True
+    with thread_state.reader(Path(str(authority.profile_id))) as conn:
+        return conn is not None and any(
+            turn['admission_id'] == row['admission_id'] and thread_state.thread_owned(turn)
+            for turn in thread_state.admissions(conn, (row['target_session_id'],)))
 
-    row = next((row for row in authority._pending_rows(ref)
-                if row['admission_id'] == control['admission_id'] and row['status'] == 'started'), None)
-    if row is None:
-        raise AuthorityRefusal('stale_admission')
-    if not (tool_sent(row) or control['force']):
-        raise AuthorityRefusal('permission_denied')
+
+def _check_launch(authority, ref, control):
+    """The caller's chat opened this thread. Returns every session id the thread has had."""
+    from tools.thread_state import LAUNCH_PREFIX
+
     store = authority_persistence(authority)
     launch = store.sessions.thread_launch(control['launch_id'])
     lineage = store.lineage.lineage(ref.session_id) or (ref.session_id,)
@@ -28,7 +36,69 @@ def _check_thread(authority, ref, control):
             or launch['launcher_profile'] != control['launcher_profile']
             or launch['launcher_session_id'] != control['launcher_session_id']):
         raise AuthorityRefusal('permission_denied')
+    return lineage
+
+
+def _check_thread(authority, ref, control):
+    row = next((row for row in authority._pending_rows(ref)
+                if row['admission_id'] == control['admission_id'] and row['status'] == 'started'), None)
+    if row is None:
+        raise AuthorityRefusal('stale_admission')
+    if not (control['force'] or _lead_is_behind(authority, ref, row)):
+        raise AuthorityRefusal('permission_denied')
+    _check_launch(authority, ref, control)
     return row
+
+
+def handlers(connection):
+    return {'thread.release_waits': partial(release_waits, connection)}
+
+
+async def release_waits(connection, ref, params):
+    """``thread.release_waits``: the lead no longer wants what this thread waits for. One tracked task, so a caller
+    that hangs up cannot leave results unwanted and their processes running."""
+    from gateway.session_runtime_workers import track_mutation
+
+    authority = connection.authority
+    authority.authorize(connection.actor, ref, 'session:control')
+    lineage = await asyncio.to_thread(_check_launch, authority, ref, params)
+    return await asyncio.shield(track_mutation(authority, _release_waits(authority, ref, lineage)))
+
+
+async def _release_waits(authority, ref, lineage):
+    from gateway import thread_wake
+
+    sessions = authority_persistence(authority).sessions
+    async with authority.sessions[ref.session_id].claim_gate:  # no follow-up starts while they are taken back
+        ended = await asyncio.to_thread(sessions.release_thread_waits, lineage, epoch=authority.epoch)
+        for admission_id in ended.cancelled_follow_ups:
+            authority._settle_cancelled(ref, admission_id)
+    errors = await asyncio.gather(*(asyncio.to_thread(_kill, sessions, process) for process in ended.processes))
+    thread_wake.hint(authority.profile_id, ref.session_id)
+    return {'released': [{'id': process['process_id'], 'title': process['title'], 'killed': error is None, 'error': error}
+                         for process, error in zip(ended.processes, errors, strict=True)],
+            'cancelled_follow_ups': list(ended.cancelled_follow_ups), 'released_roots': list(ended.roots)}
+
+
+def _kill(sessions, process):
+    """End a process nobody waits for any more, or say why it still runs. It then runs on unwatched, and the next
+    stop finds its launch unfinished and tries again."""
+    from terminal_backends.process_registry import process_registry
+
+    process_id = process['process_id']
+    result = process_registry.kill_process(process_id, source='thread.stop', consume_output=True)
+    if result['status'] == 'not_found':
+        if process_id in process_registry.deferred_ids():
+            return 'Hermes has not reattached to it since the restart'
+        sessions.finish_launch(process['launch_id'], 'unknown')  # it ended while nobody was looking
+        return None
+    if unit := result.get('scope_stop_failed'):
+        process_registry.stop_waiting(process_id)
+        return f'systemd scope {unit} did not stop'
+    if result['status'] == 'error':
+        process_registry.stop_waiting(process_id)
+        return result['error']
+    return None
 
 
 def _still_live(authority, actor, ref, live):

@@ -10,10 +10,12 @@ import logging
 import sys
 from typing import Any, List, Optional
 
+from agent.delegation_context import is_delegated_child_context
 from gateway.session_context import async_delivery_supported, get_session_env
-from gateway.session_display import current_submission_id
+from gateway.session_finite import current_continuation
 from terminal_backends.hosted_scope import hosted_scope
-from tools.thread_state import REQUEST_PREFIX
+from tools.process_waits import ARMED, EXITED, NOT_NEEDED, arm_for_turn, finished_result, refusal_note, thread_owned_turn
+from tools.terminal_tool_result import _cwd_fallback_note
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -61,9 +63,17 @@ _AUTO_BACKGROUND_NOTE = (
 _ASYNC_UNSUPPORTED_NOTE = (
     'notify_on_complete / watch_patterns are not available in this session — it cannot receive '
     'an async completion after the turn ends (a one-shot runner such as `hermes -z`, a /bg '
-    'background task, a cron job, a Kanban worker, a hosted agent, or a stateless HTTP endpoint). The process is running in the '
+    'background task, a cron job, a Kanban worker, a hosted agent, a stateless HTTP endpoint, or a thread that '
+    "cannot be continued: a subagent's turn in one, or threads.waiting: false). The process is running in the "
     "background; retrieve its result with process_manage(action='poll') or process_manage(action='wait')."
 )
+
+# Each would start a turn in the thread that no wait accounts for, so its lead would hear "done" too early.
+_THREAD_WATCH_NOTE = (
+    "watch_patterns do nothing in a thread another chat opened: only a process's exit can continue it. Use "
+    "notify=true, or check the output with process_manage(action='poll')."
+)
+_THREAD_HEARTBEAT_NOTE = "heartbeats do nothing in a thread another chat opened: only a process's exit can continue it"
 
 # proc_session attribute -> HERMES_SESSION_* env var carrying it.
 _ROUTING_FIELDS = (
@@ -111,18 +121,21 @@ def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, 
 
 def session_accepts_notify() -> bool:
     """Whether a spawn in this session keeps its notify request (:func:`_apply_async_support`)."""
-    # A hosted agent's process is invisible outside its scope, and a tool-sent thread turn
-    # (request_id starting with "thread-") must wait/join in-turn rather than ending and
-    # delivering a premature "done" update to its lead while the process is still running.
-    is_thread_turn = (current_submission_id() or "").startswith(REQUEST_PREFIX)
-    return not is_thread_turn and async_delivery_supported() and hosted_scope() is None
+    # A hosted agent's process is invisible outside its scope. A turn that works for a thread's
+    # brief may end early only when the brief can be recorded as waiting (``process_waits``);
+    # otherwise its lead would be told "done" while the process still runs.
+    if not async_delivery_supported() or hosted_scope() is not None:
+        return False
+    return not thread_owned_turn() or (current_continuation().mode == "processes" and not is_delegated_child_context())
 
 
 def _apply_async_support(proc_session, result_data, notify_on_complete, watch_patterns):
-    """Finite sessions (stateless HTTP, one-shot Kanban workers) and tool-sent native thread
-    turns can't route a completion back after the turn ends without ending prematurely or
-    stalling: drop the flags and tell the agent to poll/wait in-turn. Otherwise stamp gateway
-    routing. Returns (notify, watch_patterns)."""
+    """Finite sessions (stateless HTTP, one-shot Kanban workers) and thread turns that cannot be
+    continued can't route a completion back after the turn ends: drop the flags and tell the agent
+    to poll/wait in-turn. Otherwise stamp gateway routing. Returns (notify, watch_patterns)."""
+    if watch_patterns and thread_owned_turn():
+        result_data["watch_patterns_ignored"] = _THREAD_WATCH_NOTE
+        watch_patterns = None
     if not (notify_on_complete or watch_patterns):
         return notify_on_complete, watch_patterns
     if session_accepts_notify():
@@ -133,6 +146,46 @@ def _apply_async_support(proc_session, result_data, notify_on_complete, watch_pa
     logger.info("background proc %s: async delivery unsupported on this "
                 "session; notify_on_complete/watch_patterns disabled", proc_session.id)
     return False, None
+
+
+def _wire_notifications(process_registry, proc_session, result_data, *, notify, watch_patterns, heartbeat_seconds,
+                        session_key) -> None:
+    """Arm what the spawn asked for and this session can deliver, and tell the agent which it got. A process that
+    already ended returns its result here."""
+    state = arm_for_turn(process_registry, proc_session, started_here=True) if notify else NOT_NEEDED
+    if state == EXITED:
+        result_data.update(finished_result(process_registry, proc_session), notify_on_complete=False)
+        return
+    if state not in (NOT_NEEDED, ARMED):
+        result_data.update(notify_on_complete=False, notify_unsupported=refusal_note(state))
+        notify = False
+    if notify:
+        proc_session.notify_on_complete = True
+        result_data["notify_on_complete"] = True
+        if proc_session.watcher_platform:
+            _register_completion_watcher(process_registry, proc_session, session_key)
+        if state == ARMED:
+            process_registry._write_checkpoint()  # a gateway that crashes now still knows whom the result is for
+        if is_delegated_child_context():
+            result_data["notify_on_complete"] = False
+            result_data["subagent_note"] = _SUBAGENT_NOTIFY_NOTE
+    _wire_heartbeat(process_registry, proc_session, result_data, heartbeat_seconds, notify)
+    if watch_patterns:
+        proc_session.watch_patterns = list(watch_patterns)
+        result_data["watch_patterns"] = proc_session.watch_patterns
+
+
+def _wire_heartbeat(process_registry, proc_session, result_data, heartbeat_seconds, notify) -> None:
+    """Heartbeats ride the same delivery path as the completion notice, so they are only armed where
+    that notice can actually reach the agent."""
+    if not heartbeat_seconds:
+        return
+    if thread_owned_turn():
+        result_data["heartbeat_ignored"] = _THREAD_HEARTBEAT_NOTE
+    elif not notify:
+        result_data["heartbeat_ignored"] = "heartbeat needs notify=true delivery, which this session cannot receive"
+    elif not is_delegated_child_context():
+        result_data["heartbeat_seconds"] = process_registry.arm_heartbeat(proc_session, heartbeat_seconds)
 
 
 def _register_completion_watcher(process_registry, proc_session, session_key) -> None:
@@ -202,7 +255,6 @@ def spawn_background_process(
             result_data["persist_on_release"] = True
         if effective_cwd:
             from terminal_backends.local import _msys_to_windows_path
-            from tools.terminal_tool_result import _cwd_fallback_note
             # spawn_local resolves a dead cwd itself; spawn_via_env records where the sandbox fell back.
             used = getattr(proc_session, "cwd", None)
             if used and used not in (effective_cwd, _msys_to_windows_path(effective_cwd)):
@@ -228,26 +280,10 @@ def spawn_background_process(
         if conflict_note:
             logger.warning("background proc %s: %s", proc_session.id, conflict_note)
             result_data["watch_patterns_ignored"] = conflict_note
-        if notify_on_complete:
-            proc_session.notify_on_complete = True
-            result_data["notify_on_complete"] = True
-            if completion_output_chars:
-                proc_session.completion_output_chars = int(completion_output_chars)
-            if proc_session.watcher_platform:
-                _register_completion_watcher(process_registry, proc_session, session_key)
-            from agent.delegation_context import is_delegated_child_context
-            if is_delegated_child_context():
-                result_data["notify_on_complete"] = False
-                result_data["subagent_note"] = _SUBAGENT_NOTIFY_NOTE
-            elif heartbeat_seconds:
-                # Heartbeats ride the same delivery path as the completion notice, so they are
-                # only armed where that notice can actually reach the agent.
-                result_data["heartbeat_seconds"] = process_registry.arm_heartbeat(proc_session, heartbeat_seconds)
-        elif heartbeat_seconds:
-            result_data["heartbeat_ignored"] = "heartbeat needs notify=true delivery, which this session cannot receive"
-        if watch_patterns:
-            proc_session.watch_patterns = list(watch_patterns)
-            result_data["watch_patterns"] = proc_session.watch_patterns
+        if notify_on_complete and completion_output_chars:
+            proc_session.completion_output_chars = int(completion_output_chars)
+        _wire_notifications(process_registry, proc_session, result_data, notify=notify_on_complete,
+                            watch_patterns=watch_patterns, heartbeat_seconds=heartbeat_seconds, session_key=session_key)
         return json.dumps(result_data, ensure_ascii=False)
     except Exception as e:
         return json.dumps({
@@ -269,6 +305,10 @@ _YIELDED_NOTE = (
     "exits (notify_on_complete). Read the user's message and respond to it now; use "
     "process_manage(action='poll'|'wait'|'log', session_id=...) to check on this command."
 )
+_YIELDED_SILENT_NOTE = (
+    "The user sent a message while this command was running, so it was moved to the "
+    "background WITHOUT being killed and is still running. Read the user's message and respond to it now. "
+)
 
 
 def yield_to_background_handler(
@@ -285,16 +325,51 @@ def yield_to_background_handler(
 
     def _handler(proc, output_so_far: str, held_back: str) -> dict:
         from terminal_backends.process_registry import process_registry
+        in_thread = thread_owned_turn()
         session = process_registry.adopt_local(
             proc, command=command, cwd=cwd, task_id=effective_task_id,
             owner_task_id=task_id or effective_task_id, session_key=session_key,
-            output_so_far=output_so_far + held_back)
-        _stamp_routing_if_gateway(process_registry, session, session_key)
+            # A thread's process notifies only once its brief is recorded as waiting for it.
+            output_so_far=output_so_far + held_back, notify_on_complete=not in_thread)
+        note = _YIELDED_NOTE
+        if in_thread:
+            state = _arm_yielded(process_registry, session, session_key)
+            if state == EXITED:  # it ended meanwhile: an ordinary foreground result
+                exit_code = finished_result(process_registry, session).get("exit_code")
+                return {"output": session.output_buffer, "returncode": exit_code}
+            if state != ARMED:
+                note = _YIELDED_SILENT_NOTE + refusal_note(state)
+        else:
+            _stamp_routing_if_gateway(process_registry, session, session_key)
         logger.info("foreground command yielded to background as %s (pid %s)", session.id, session.pid)
         return {
             "output": output_so_far, "returncode": None, "yielded_session_id": session.id, "pid": session.pid,
+            "yielded_note": note,
         }
     return _handler
+
+
+def _arm_yielded(process_registry, session, session_key) -> str:
+    if not session_accepts_notify():
+        return "subagent" if is_delegated_child_context() else "waiting_off"
+    _stamp_gateway_routing(session, get_session_env)
+    state = arm_for_turn(process_registry, session, started_here=True)
+    if state == ARMED:
+        if session.watcher_platform:
+            _register_completion_watcher(process_registry, session, session_key)
+        process_registry._write_checkpoint()
+    return state
+
+
+def yielded_reply(result: dict) -> str:
+    """The tool result of a foreground command handed to the background: it has no exit status yet."""
+    fallback = _cwd_fallback_note(result.get("cwd_fallback"))
+    return json.dumps({
+        "output": result.get("output", ""), "exit_code": None, "error": None,
+        "status": "yielded_to_background", "session_id": result["yielded_session_id"],
+        "pid": result.get("pid"), "notify_on_complete": result["yielded_note"] == _YIELDED_NOTE,
+        "note": result["yielded_note"], **({"cwd_fallback": fallback} if fallback else {}),
+    }, ensure_ascii=False)
 
 
 def _stamp_routing_if_gateway(process_registry, session, session_key) -> None:

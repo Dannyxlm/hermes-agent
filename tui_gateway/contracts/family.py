@@ -31,6 +31,17 @@ class FamilyNeedsYou(Result):
     profile: str
 
 
+class FamilyWait(Result):
+    """One thing a chat waits on: a background process it is owed, or live work under it."""
+    kind: str
+    node_id: str | None
+    profile: str
+    title: str | None
+    started_at: float | None
+    # What that work waits on in turn, ready to show: "waiting on 1 background process".
+    detail: str | None
+
+
 class FamilyNode(Result):
     node_id: str
     parent_node_id: str | None
@@ -62,6 +73,7 @@ class FamilyNode(Result):
     root_session_id: str | None
     root_profile: str | None
     actions: list[Literal["open", "answer", "resume", "stop"]]
+    waiting_on: list[FamilyWait] = []
 
 
 class FamilyBatch(Result):

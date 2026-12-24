@@ -20,6 +20,7 @@ from persistence.authority.admissions import (
     ClaimedAdmission,
     QueuedFold,
     QueuedReplacement,
+    SettledAdmission,
     TranscriptRewrite,
     TurnBoundary,
     UnheldMedia,
@@ -27,6 +28,7 @@ from persistence.authority.admissions import (
 from persistence.core.errors import PermanentStoreError
 
 from .._backend import SQLiteStore, register_repository
+from ..conversation._store.launch_waits import cancelled_follow_ups
 from . import _admission_media as media
 from . import _admission_owner as owner
 from . import _admission_store as store
@@ -60,7 +62,12 @@ def _record(row: Mapping[str, Any] | None) -> AdmissionRecord | None:
 
 def _claimed(row: Mapping[str, Any]) -> ClaimedAdmission:
     return ClaimedAdmission(**{name: row[name] for name in _RECORD_FIELDS}, transcript_mark=row["transcript_mark"],
-                            queued_owner_epoch=row["queued_owner_epoch"])
+                            queued_owner_epoch=row["queued_owner_epoch"], root_admission_id=row["root_admission_id"])
+
+
+def _settled(row: Mapping[str, Any]) -> SettledAdmission:
+    return SettledAdmission(**{name: row[name] for name in _RECORD_FIELDS},
+                            cancelled_follow_ups=tuple(row["cancelled_follow_ups"]))
 
 
 class SQLiteAdmissionRepository:
@@ -99,15 +106,15 @@ class SQLiteAdmissionRepository:
     def settle(self, *, epoch: int, admission_id: str, generation: int,
                outcome: Literal["completed", "interrupted", "rejected", "failed"],
                result: Mapping[str, Any] | None = None, transfers: Mapping[str, bool] | None = None,
-               boundary: TurnBoundary | None = None) -> AdmissionRecord:
+               boundary: TurnBoundary | None = None) -> SettledAdmission:
         with refused():
-            return _record(store.settle_session_input(
+            return _settled(store.settle_session_input(
                 self._store.holder(), epoch=epoch, admission_id=admission_id, generation=generation, outcome=outcome,
                 result=result, _transfers=transfers, boundary=boundary))
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
+    def cancel(self, *, epoch: int, admission_id: str) -> SettledAdmission:
         with refused():
-            return _record(store.cancel_session_input(self._store.holder(), epoch=epoch, admission_id=admission_id))
+            return _settled(store.cancel_session_input(self._store.holder(), epoch=epoch, admission_id=admission_id))
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         with refused():
@@ -143,11 +150,15 @@ class SQLiteAdmissionRepository:
             return store.recover_session_inputs(self._store.holder(), epoch=epoch)
 
     def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None,
-                        captured: CapturedResult | None = None) -> AdmissionRecord:
+                        captured: CapturedResult | None = None) -> SettledAdmission:
         with refused():
-            return _record(store.resolve_unknown_session_input(
+            return _settled(store.resolve_unknown_session_input(
                 self._store.holder(), epoch=epoch, admission_id=admission_id, generation=generation, notice=notice,
                 _captured=None if captured is None else (captured.outcome, dict(captured.result))))
+
+    def cancelled_follow_ups(self, *, admission_id: str) -> tuple[str, ...]:
+        with refused():
+            return cancelled_follow_ups(self._store.holder(), admission_id)
 
     def compact_api_payloads(self, *, admission_ids: Sequence[str]) -> int:
         with refused():

@@ -1299,22 +1299,22 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # openviking, holographic). Empty = built-in only.
         "provider": "",
     },
+    # Chats the `thread` tool opens. waiting: a turn may end on a notify=true process, whose result starts the next one.
+    "threads": {"waiting": True},
     # Subagent delegation: `backend` = task-routing strategy ("default": keys below), `backends.<name>` = its settings.
     "delegation": {
         "backend": "default",
         "backends": {},
         "model": "",  # e.g. "google/gemini-3-flash-preview" (empty = inherit parent)
         "provider": "",  # e.g. "openrouter" (empty = inherit parent provider + credentials)
-        # Fallback chain for delegated children (same entry format as the top-level list).
-        # For an unpinned child, null = inherit the parent chain; [] = disable fallback.
-        # A child pinned by provider, endpoint, or model gets no fallback unless this
-        # setting declares one explicitly.
+        # Fallback chain for delegated children (same entry format as the top-level list). For an unpinned child,
+        # null = inherit the parent chain; [] = disable fallback. A child pinned by provider, endpoint, or model gets
+        # no fallback unless this setting declares one explicitly.
         "fallback_providers": None,
         "base_url": "",  # direct OpenAI-compatible endpoint for subagents
         "api_key": "",  # key for delegation.base_url (empty = the parent's key, or the named provider's own)
-        # Wire protocol for delegation.base_url: "chat_completions" | "codex_responses" |
-        # "anthropic_messages". Empty = auto-detect from URL (e.g. /anthropic suffix); set
-        # explicitly for non-standard endpoints.
+        # Wire protocol for delegation.base_url: "chat_completions" | "codex_responses" | "anthropic_messages".
+        # Empty = auto-detect from URL (e.g. /anthropic suffix); set explicitly for non-standard endpoints.
         "api_mode": "",
         # Per-child request settings on every delegation call (all resolution branches). Top-level
         # keys = API kwargs (e.g. service_tier); "extra_body" sub-dict merges into extra_body, e.g.

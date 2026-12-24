@@ -1,12 +1,14 @@
 """Ordinary-process obligations use the existing session automation FIFO and receipts."""
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from pathlib import Path
 from typing import Optional
 
-from tools.process_registry_delivery import admission_process_events, notification_state, settle_notification
+from tools.process_launches import end_wait
+from tools.process_registry_delivery import UNSETTLED, admission_process_events, notification_state, result_path, settle_notification
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,61 @@ def reconcile_process_admission(runner, event):
     return row
 
 
+async def recover_claimed_receipt(runner, event) -> str:
+    """What became of a receipt claimed for an admission nobody finished: a crash fell between the claim and the
+    commit. The brief's wait settles it. ``admitted``: the FIFO has the turn after all. ``retry``: the wait is still
+    open, so no turn was taken and the receipt is offered again. ``released``: the wait ended, and nothing may run.
+    ``unknown``: nothing proves that no turn was taken: no brief ever waited, or an admission is on its way right now."""
+    from gateway.session_authorities import active_authority
+    from gateway.session_automation import _heartbeat_lock
+    from gateway.session_persistence import authority_persistence
+    admitting = _heartbeat_lock(runner)
+    if admitting.locked():
+        return 'unknown'  # asked again later: waiting here would hold up every other result
+    async with admitting:  # released before a retry, whose admission takes it again
+        if reconcile_process_admission(runner, event) is not None:
+            return 'admitted'
+        authority = active_authority(runner)
+        if authority is None:
+            return 'unknown'
+        wait = await asyncio.to_thread(authority_persistence(authority).sessions.get_wait,
+                                       'process:' + str(event.get('session_id') or ''))
+        if wait is None or not (wait.awaited or wait.continuation_admission_id is None):
+            return 'unknown'
+        status, reason, fate = (('pending', 'wait_still_open', 'retry') if wait.awaited
+                                else ('terminal', 'wait_released', 'released'))
+        return fate if settle_notification(event, status, reason=reason, expected_status='unknown') else 'unknown'
+
+
+def give_up_waits(event, reason='undeliverable') -> None:
+    """No turn will ever carry these results: end the waits on them, so the thread's lead is told instead."""
+    from hermes_constants import get_hermes_home
+    if not event.get('awaited'):
+        return
+    identities = [json.loads(raw) for raw in event.get('_automation_identities') or ()]
+    processes = {event.get('session_id'), *(i[1] for i in identities if i[0] == 'completion')}
+    for process_id in sorted(filter(None, processes)):
+        end_wait(event.get('_process_result_home') or get_hermes_home(), 'process:' + process_id, reason)
+
+
+def drop_refused_completion(event, reason) -> None:
+    """A permanent refusal never succeeds on retry: settle every receipt the batch carries, each on its own."""
+    session_id = str(event.get('session_id') or event.get('parent_session_id') or '?')
+    logger.warning('Dropping completion notification for session %s: permanent refusal (%s)', session_id, reason)
+    try:
+        members = admission_process_events(event) or [event]
+    except ValueError:
+        members = [event]
+    for member in members:
+        try:
+            settle_notification(member, 'terminal', reason=reason)
+        except ValueError:
+            logger.warning('Could not settle process notification receipt for %s after permanent refusal (%s)',
+                           member.get('session_id') or session_id, reason, exc_info=True)
+    if reason != 'wait_released':  # that one has already ended
+        give_up_waits(event)
+
+
 _PROVEN_ADMITTED_REASONS = frozenset({'fifo_accepted', 'fifo_receipt'})
 
 
@@ -51,8 +108,7 @@ def _owning_profile_duplicate_admission_id(runner, event) -> Optional[str]:
     """Return the owning profile's durable FIFO admission id ONLY when producer identity, route,
     and an admitted owning FIFO receipt (``admitted`` + ``fifo_accepted``/``fifo_receipt``) prove
     an exact duplicate of *event*. Runs inside the owning profile's scope."""
-    import json
-    from tools.process_registry_delivery import _matches, result_path
+    from tools.process_registry_delivery import _matches
 
     session_id = str(event.get('session_id') or '')
     if not session_id or event.get('started_at') is None:
@@ -81,7 +137,7 @@ def _owning_profile_duplicate_admission_id(runner, event) -> Optional[str]:
     return None
 
 
-def _reconcile_or_park_cross_home_copy(runner, event, *, copy_home: Path, owner_home: Path) -> None:
+async def _reconcile_or_park_cross_home_copy(runner, event, *, copy_home: Path, owner_home: Path) -> None:
     """Handle a process-completion receipt whose ``_process_result_home`` is another served profile
     home on this gateway than the routed owning profile.
 
@@ -123,6 +179,18 @@ def _reconcile_or_park_cross_home_copy(runner, event, *, copy_home: Path, owner_
             'admitted owning FIFO receipt; preserved on disk without cross-profile delivery)',
             event.get('session_id'), copy_home, owner_home,
         )
+    await asyncio.to_thread(give_up_parked_wait, event, owner_home)
+
+
+def give_up_parked_wait(event, owner_home) -> None:
+    """The result was filed with another profile and stays parked there. Its thread will not get it, unless the
+    owner has a copy of its own that is still on its way. Runs in the owner's scope, with no admission found there."""
+    try:
+        record = json.loads(result_path(str(event.get('session_id') or '')).read_text(encoding='utf-8-sig'))
+    except (FileNotFoundError, ValueError):
+        record = {}
+    if (record.get('notification') or {}).get('status') not in UNSETTLED:
+        end_wait(owner_home, 'process:' + str(event['session_id']), 'undeliverable')
 
 
 async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
@@ -136,7 +204,7 @@ async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
         copy_home = validated_process_result_home(runner, event)
         owner_home = get_hermes_home().resolve()
         if copy_home is not None and copy_home.resolve() != owner_home:
-            return _reconcile_or_park_cross_home_copy(
+            return await _reconcile_or_park_cross_home_copy(
                 runner, event, copy_home=copy_home.resolve(), owner_home=owner_home,
             )
     state = notification_state(event)
@@ -154,18 +222,23 @@ async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
     if reconcile_process_admission(runner, event) is not None:
         return True
     if state['status'] == 'unknown':
-        return False
+        fate = await recover_claimed_receipt(runner, event)
+        if fate != 'retry':
+            return {'admitted': True, 'released': None}.get(fate, False)
     from terminal_backends.process_registry import process_registry
     from agent.completion_notices.rendering import should_surface_notification
-    if (not should_surface_notification(event)
-            or process_registry.is_completion_consumed(event['session_id'])):
+    consumed = process_registry.is_completion_consumed(event['session_id'])
+    if consumed or not should_surface_notification(event):
         settle_notification(event, 'terminal', reason='suppressed_or_consumed')
+        if not consumed:
+            await asyncio.to_thread(give_up_waits, event)
         return None
     parent = str(event.get('parent_session_id') or '')
     if parent:
         verdict = await runner._classify_completion_target(parent, str(event.get('session_key') or ''))
         if verdict == 'terminal':
             settle_notification(event, 'terminal', reason='target_gone')
+            await asyncio.to_thread(give_up_waits, event)
             return None
         if verdict == 'retry':
             return False
@@ -206,6 +279,15 @@ async def drain_recovered_process_completions(runner, target_queue):
             event['_process_next_retry_at'] = time.monotonic() + min(2 ** step, 300)
             retry.append(event)
     return retry
+
+
+async def drain_awaited_completions(runner):
+    """Deliver the results threads wait on that no watcher will: receipts restored after a restart, and exits whose
+    watcher was refused too often."""
+    from terminal_backends.process_registry import process_registry
+    queue = process_registry.awaited_completion_queue
+    for event in await drain_recovered_process_completions(runner, queue):
+        queue.put(event)
 
 
 def validated_process_result_home(runner, evt: dict) -> Optional[Path]:

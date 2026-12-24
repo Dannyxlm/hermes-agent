@@ -29,7 +29,9 @@ from persistence.core.canonical import canonical_json
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CapabilityUnsupported
 from persistence.core.identity import MessageId, SessionId
 from session_rules.automation import folded_payload
+from session_rules.launches import is_brief
 
+from ..conversation import launch_waits
 from . import admissions_rows as rows
 from .admissions_rows import _identity_key, _terminal_key
 
@@ -110,6 +112,9 @@ class AdmitMixin:
                 "lineage": [session_id], "payload": canonical, "digest": digest, "intent": intent, "status": "queued", "outcome": None,
                 "owner_epoch": epoch, "generation": None, "seq": meta["admissions_seq"],
             }
+            launch_waits.link_continuation(self._tables(), row, fold.admission_id if fold is not None else None)
+            if is_brief(request_id):
+                launch_waits.adopt_waits(self._tables(), authority["admissions"], row)
             return rows.record(row), True
 
     def _run_extras(self, authority: dict[str, Any], principal_id: str, session_id: str, request_id: str, replaces: QueuedReplacement | None, supersedes: str | None,
@@ -120,6 +125,7 @@ class AdmitMixin:
                 raise AuthorityRefusal("admission_started")
             replaced.update(status="terminal", outcome="cancelled")
             authority["meta"][_replacement_binding(principal_id, session_id, request_id)] = json.dumps(replaces.admission_id)
+            launch_waits.end_root(self._tables(), authority["admissions"], replaces.admission_id)
         if supersedes is not None:
             # The replaced tick must still be queued on this target.
             row = authority["admissions"].get(supersedes)

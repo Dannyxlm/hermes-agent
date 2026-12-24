@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Mapping, Optional, Protocol
 
 from persistence import JsonValue, ProfileScope, SessionId
@@ -91,6 +92,7 @@ class LaunchReservations:
         row = launches(self._backend).get(launch_id)
         if row is not None and row.get("terminal_cause") in (None, "unknown"):
             row["terminal_cause"] = terminal_cause
+            row.setdefault("finished_at", time.time())
 
     def thread_launch(self: _ReservationHost, launch_id: str) -> Optional[Mapping[str, Optional[str]]]:
         store = self._backend

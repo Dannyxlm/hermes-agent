@@ -193,8 +193,9 @@ class ClientLifecycleMixin:
                     # user can still stop it on purpose via process_manage kill.
                     if process.get("persist_on_release"):
                         continue
+                    # Nobody reads this kill's result. A thread's brief still waits for an awaited one.
                     process_registry.kill_process(
-                        process["session_id"], source="agent_close", consume_output=True,
+                        process["session_id"], source="agent_close", consume_output=not process.get("awaited"),
                     )
 
         def release_computer_use() -> None:

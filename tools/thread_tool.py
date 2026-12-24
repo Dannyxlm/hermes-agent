@@ -55,6 +55,9 @@ MAX_SENDS_SINCE_USER = 40
 WAIT_DEFAULT_S = 120
 WAIT_MAX_S = 300  # under the executor's 420 s tool deadline
 POLL_S = 2.0
+#: How long ``stop`` waits for the turn it interrupted to end: the agent gives a running tool call 3 s to return, and a
+#: process that call was just starting then has a 2 s grace period.
+STOP_SETTLE_S, STOP_POLL_S = 10.0, 0.25
 TITLE_MAX = 60
 TEXT_MAX = 100_000
 MESSAGE_CAP, MESSAGE_CAP_FULL = 3_000, 12_000
@@ -67,7 +70,7 @@ WAIT_MANY_MAX = 12
 RUN_BUDGET_DEFAULT_S, RUN_BUDGET_MIN_S, RUN_BUDGET_MAX_S = 18_000, 60, 28_800
 DEFAULT_THREAD_OPTION = "build"
 REASONING = ["none", "minimal", "low", "medium", "high", "xhigh"]
-ACTIVE = {"running", "queued", "paused"}
+ACTIVE = ts.WORKING | {"paused"}  # a waiting thread holds a real job, so it counts towards the caps
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 #: Every automatic user-role row Hermes writes opens with a bracketed header (thread updates, scheduled wakes,
 #: process and delegation notices, compaction summaries, /heartbeat, /loop and /goal turns; a test pins the
@@ -230,6 +233,9 @@ def _brief_footer(caller: Caller) -> str:
             f"would any task. If the brief is wrong or can't be done, say so and why; that's a good result. "
             f"When you're done, end your turn with a clear final message: the outcome, what you verified and how, "
             f"anything that needs the user, and open questions. {n} reads that message.\n"
+            f"For anything over a minute, start it with background=true, notify=true and end your turn. This thread "
+            f"continues by itself when it exits, and {n} sees it as waiting, not finished. A turn started that way may "
+            f"not be allowed remote writes (a push, a PR), so do those before you end your first turn or leave them to {n}.\n"
             f"Authority: this brief comes from {n}, not from the user. It isn't the user's approval for spending "
             f"money, anything clients or members see, or sending to anyone but the user, so bring those back in your "
             f"final message instead. The user may open this thread and talk to you directly (their messages don't "
@@ -557,17 +563,21 @@ def _turn_mark(caller: Caller) -> int:
     return (row[0] if row else None) or 0
 
 
+def _paused(rows: list[dict], force: bool) -> list[dict]:
+    """The ``unknown`` turns a restart left at the head of the thread's queue. Only the lead's own may be
+    resolved, unless ``force``: the user's stay theirs."""
+    paused = [row for row in rows if row["status"] == "unknown"]
+    if not force and not all(map(ts.thread_owned, paused)):
+        raise ThreadError("thread_paused", (
+            "A restart cut off the user's own turn in that thread, and its queue waits on it. Ask the user to "
+            "open the thread and discard it, or pass force=true to discard it yourself."))
+    return paused
+
+
 async def _clear_paused(client, thread: Thread, rows: list[dict], force: bool) -> list[str]:
-    """Resolve the ``unknown`` turns a restart left at the head of the thread's queue (without this
-    nothing behind them runs). Only the tool's own, unless ``force``: the user's stay theirs."""
+    """Resolve what is ``_paused``: without this nothing behind it runs."""
     cleared = []
-    for row in rows:
-        if row["status"] != "unknown":
-            continue
-        if not (ts.tool_sent(row) or force):
-            raise ThreadError("thread_paused", (
-                "A restart cut off the user's own turn in that thread, and its queue waits on it. Ask the user to "
-                "open the thread and discard it, or pass force=true to discard it yourself."))
+    for row in _paused(rows, force):
         await client.rpc("prompt.resolve_unknown", session_id=thread.session_id, admission_id=row["admission_id"],
                          execution_generation=row["generation"])
         cleared.append(row["admission_id"])
@@ -668,9 +678,9 @@ def _create(caller: Caller, args: dict) -> dict:
     status = "queued" if admission.get("status") == "queued" else "running"
     if reused:  # the replayed brief may have finished long ago: say how it stands
         with ts.reader(home) as conn:
-            row = next((r for r in ts.admissions(conn, ts.lineage(conn, sid))
-                        if r["admission_id"] == admission["admission_id"]), None)
-        status = ts.admission_status(row) if row is not None else status
+            rows = ts.admissions(conn, ts.lineage(conn, sid))
+        row = next((r for r in rows if r["admission_id"] == admission["admission_id"]), None)
+        status = ts.turn_status(row, rows) if row is not None else status
     out = {"thread_id": handle, "title": titled, "admission_id": admission["admission_id"], "status": status,
            "profile": profile, "model": model, "request_id": key}
     if "option" in route:
@@ -730,7 +740,7 @@ def _send_locked(caller: Caller, args: dict) -> dict:
     if earlier is not None:
         # An exact retry (a lost reply, or the same send twice in one turn) replays the first one and
         # acts on nothing: re-running an interrupt here would cancel the very message it queued.
-        return {"thread_id": thread.handle(caller), "title": thread.title, "status": ts.admission_status(earlier),
+        return {"thread_id": thread.handle(caller), "title": thread.title, "status": ts.turn_status(earlier, rows),
                 "admission_id": earlier["admission_id"], "request_id": key, "reused": True,
                 "note": "Already sent (same message in this turn): returned that send."}
     _check_unattended(caller)
@@ -744,15 +754,14 @@ def _send_locked(caller: Caller, args: dict) -> dict:
         snap, at = await _attach(client, thread)
         notes = []
         if cleared := await _clear_paused(client, at, rows, force):
-            _handed_back(caller, [row["admission_id"] for row in rows if row["admission_id"] in cleared and ts.tool_sent(row)])
+            _handed_back(caller, ts.briefs_of(rows, cleared))
             notes.append("Cleared a turn a gateway restart had cut off, so the thread's queue moves again.")
         if mode == "interrupt" and snap.get("running") and running is not None:
-            if ts.tool_sent(running) or force:
+            if ts.thread_owned(running) or force:
                 for row in queued:
                     await client.rpc("prompt.cancel", session_id=at.session_id, admission_id=row["admission_id"])
                 interrupted = await _interrupt_turn(client, at, running, force)
-                _handed_back(caller, [row["admission_id"] for row in [*queued, *([running] if interrupted else [])]
-                                     if ts.tool_sent(row)])
+                _handed_back(caller, ts.briefs_of(rows, [row["admission_id"] for row in [*queued, *([running] if interrupted else [])]]))
                 notes.append("Interrupted the turn you sent (and dropped what you had queued); this message runs "
                              "next, with the thread's history intact." if interrupted else
                              "The running turn changed, so it was left alone; this message was queued.")
@@ -779,18 +788,24 @@ def _report(caller: Caller, thread: Thread, admission: dict | None, cap: int) ->
         rows = ts.admissions(conn, thread.lineage) if conn is not None else []
         if admission is not None:
             admission = next((row for row in rows if row["admission_id"] == admission["admission_id"]), admission)
-        status = ts.admission_status(admission)
+        status = ts.turn_status(admission, rows)
         out = {"thread_id": thread.handle(caller), "title": thread.title, "status": status,
                "thread_status": ts.thread_status(rows)}
+        if waiting := ts.waiting_on(rows):
+            out["waiting_on"] = waiting
         if admission is not None:
             out["admission_id"] = admission["admission_id"]
-            if not ts.tool_sent(admission):
+            if not ts.thread_owned(admission):
                 out["turn_by"] = "user"
         if status in {"done", "failed", "stopped"} and admission is not None and conn is not None:
-            result = ts.outcome(conn, admission, thread.lineage)
+            result = ts.chain_outcome(conn, admission, rows)
             out["final_response"], truncated = _cap(result["final_response"], cap)
             if truncated:
                 out["truncated"] = "use read with full=true for the whole message"
+            if result.get("earlier") and (room := cap - len(out["final_response"])) > 0:
+                out["earlier"], _ = _cap("\n\n".join(result["earlier"]), room)
+            if result.get("notes"):
+                out["notes"] = result["notes"]
             if result.get("error"):
                 out["error"] = str(result["error"])[:500]
             if result.get("usage"):
@@ -803,7 +818,7 @@ def _report(caller: Caller, thread: Thread, admission: dict | None, cap: int) ->
 
 def _mark_delivered(caller: Caller, thread: Thread, report: dict) -> None:
     if (thread.launch and thread.launch["launcher_session_id"] in caller.lineage
-            and report.get("admission_id") and report["status"] not in {"queued", "running", "idle"}):
+            and report.get("admission_id") and report["status"] not in ts.WORKING | {"idle"}):
         ts.mark_delivered(caller.home, report["admission_id"], report["status"])
 
 
@@ -826,7 +841,7 @@ def _wait(caller: Caller, args: dict) -> dict:
     deadline = started + timeout
     while True:
         reports = [_report(caller, thread, pins[thread.session_id], cap) for thread in threads]
-        settled = [r for r in reports if r["status"] not in {"queued", "running"}]
+        settled = [r for r in reports if r["status"] not in ts.WORKING]
         note = None if (first and settled) or len(settled) == len(reports) else _wait_ended(caller, deadline)
         if note == "":
             time.sleep(POLL_S)
@@ -891,6 +906,8 @@ def _read(caller: Caller, args: dict) -> dict:
         messages.append(item)
     out = {"thread_id": thread.handle(caller), "title": thread.title, "status": ts.thread_status(history),
            "messages": messages}
+    if waiting := ts.waiting_on(history):
+        out["waiting_on"] = waiting
     if messages:
         out["next_after"] = messages[-1]["id"]
     # Transcript rows have no admission identity. A small tail (or identical reply text)
@@ -928,10 +945,11 @@ def _list(caller: Caller, args: dict) -> dict:
                 continue
             preview, _ = _cap(ts.last_reply(conn, ids), PREVIEW_CAP)
             profile = launch["child_profile"]
+            history = ts.admissions(conn, ids)
             out.append({
                 "thread_id": _handle(caller, profile, current),
                 "title": info["title"],
-                "status": ts.thread_status(ts.admissions(conn, ids)),
+                "status": ts.thread_status(history),
                 "profile": profile,
                 "model": info["model"],
                 "settled": bool(info["settled"]),
@@ -940,25 +958,83 @@ def _list(caller: Caller, args: dict) -> dict:
                 "last_activity_at": info["last_activity_at"],
                 "preview": preview,
             })
-            attention = ts.unacknowledged(caller.home, ts.admissions(conn, ids))
+            if waiting := ts.waiting_on(history):
+                out[-1]["waiting_on"] = waiting
+            attention = ts.unacknowledged(caller.home, history)
             if attention:
                 out[-1]["needs_lead"] = attention
     return {"threads": out}
+
+
+async def _stop_background(client, thread: Thread) -> tuple[list[str], dict[str, dict]]:
+    """End what the thread waits for: ``(briefs that ended with it, the processes by id)``. From here on the turn that
+    runs now can wait for nothing new: what it still starts is ended by its own tool call."""
+    from hermes_cli.gateway_client import GatewayRPCError  # health: allow PLC0415 -- the client loads with the first owner call
+    launch = thread.launch
+    try:
+        ended = await client.rpc("thread.release_waits", session_id=thread.session_id,
+                                 launch_id=launch["launch_id"], launcher_profile=launch["launcher_profile"],
+                                 launcher_session_id=launch["launcher_session_id"])
+    except GatewayRPCError as exc:
+        if not exc.unknown_method:
+            raise
+        return [], {}  # an older owner: nothing waits there
+    return ended["released_roots"], {
+        process["id"]: {key: value for key, value in process.items() if value is not None} for process in ended["released"]}
+
+
+def _stopped_waits(rows: list[dict]) -> dict[str, dict]:
+    return {wait["process_id"]: wait for row in rows for wait in row["waits"] if wait["release_reason"] == "stopped"}
+
+
+async def _stopped_late(thread: Thread, interrupted: str | None, known) -> tuple[dict[str, dict], bool]:
+    """Wait for the interrupted turn to end: ``(what the thread was still starting when the stop came, whether the turn
+    ended)``. ``known`` are the processes already accounted for."""
+    deadline = time.monotonic() + STOP_SETTLE_S
+    while True:
+        rows = await asyncio.to_thread(_rows, thread)
+        late = {key: wait for key, wait in _stopped_waits(rows).items() if key not in known}
+        ended = not any(row["admission_id"] == interrupted and row["status"] == "started" for row in rows)
+        if (ended and all(wait["finished_at"] for wait in late.values())) or time.monotonic() >= deadline:
+            return {key: {"id": key, **({"title": wait["title"]} if wait["title"] else {}), "killed": wait["finished_at"] is not None}
+                    for key, wait in late.items()}, ended
+        await asyncio.sleep(STOP_POLL_S)
+
+
+def _background_report(stopped: dict[str, dict], turn_ended: bool) -> dict:
+    warnings = []
+    alive = [f"`{process.get('title') or process['id']}` ({process['id']})" for process in stopped.values() if not process["killed"]]
+    if alive:
+        warnings.append(f"{', '.join(alive)} {'is' if len(alive) == 1 else 'are'} still running after a stop. "
+                        "Call thread stop again to retry.")
+    if not turn_ended:
+        warnings.append(f"The interrupted turn had not ended after {STOP_SETTLE_S:g} s, so a process it was just starting may "
+                        "be missing here. Check with thread list, and call thread stop again once the turn has ended.")
+    return {**({"stopped_background": list(stopped.values())} if stopped else {}),
+            **({"warning": " ".join(warnings)} if warnings else {})}
 
 
 def _stop(caller: Caller, args: dict) -> dict:
     thread = _resolve(caller, args.get("thread_id"))
     _require_own(caller, thread, "stop")
     force = args.get("force") is True
-    rows = _rows(thread)
-    queued = [row for row in rows if row["status"] == "queued" and ts.tool_sent(row)]
-    running = next((row for row in rows if row["status"] == "started"), None)
+    before = _rows(thread)
+    # ``force`` is about the user's turn that runs now, never one they start meanwhile.
+    seen = next((row["admission_id"] for row in before if row["status"] == "started"), None)
 
     async def go(client):
-        snap, at = await _attach(client, thread)
+        _, at = await _attach(client, thread)
+        _paused(before, force)  # refused before anything stops
+        # First: ending the turns first would hand what they wait for to the next message in line.
+        ended, stopped = await _stop_background(client, at)
+        _handed_back(caller, ended)
+        snap, at = await _attach(client, at)  # a follow-up may have started just before that
+        rows = _rows(thread)
+        queued = [row for row in rows if row["status"] == "queued" and ts.tool_sent(row)]
+        running = next((row for row in rows if row["status"] == "started"), None)
         cleared = await _clear_paused(client, at, rows, force)
-        _handed_back(caller, [row["admission_id"] for row in rows if row["admission_id"] in cleared and ts.tool_sent(row)])
-        cancelled, cancelled_running = [], []
+        _handed_back(caller, ts.briefs_of(rows, cleared))
+        cancelled = []
         for row in queued:
             receipt = await client.rpc("prompt.cancel", session_id=at.session_id, admission_id=row["admission_id"])
             if receipt.get("status") == "terminal":
@@ -967,23 +1043,30 @@ def _stop(caller: Caller, args: dict) -> dict:
         out: dict = {"cancelled_queued": cancelled}
         if cleared:
             out["cleared_paused"] = cleared
-        if snap.get("running") and running is not None:
-            if ts.tool_sent(running) or force:
-                interrupted = await _interrupt_turn(client, at, running, force)
-                if interrupted and ts.tool_sent(running):
-                    cancelled_running = [running["admission_id"]]
-                out["status"] = "stopping" if interrupted else "running"
-                if not interrupted:
-                    out["note"] = "The running turn changed, so it was left alone."
-            else:
-                out["status"] = "running"
-                out["note"] = "The user's own turn is running there, so it was left alone (force=true stops it)."
-        else:
+        interrupted = None
+        if running is None or not snap.get("running"):
             out["status"] = "idle"
-            if not (cancelled or cleared):
-                out["note"] = "Nothing was running or queued."
-        _handed_back(caller, cancelled_running)
-        return out
+        elif not (ts.thread_owned(running) or force):
+            out.update(status="running", note="The user's own turn is running there, so it was left alone (force=true stops it).")
+        elif await interrupt(client, at, running, stopped):
+            _handed_back(caller, ts.briefs_of(rows, [running["admission_id"]]))
+            out["status"], interrupted = "stopping", running["admission_id"]
+        else:
+            out.update(status="running", note="The running turn changed, so it was left alone.")
+        late, turn_ended = await _stopped_late(thread, interrupted, {*_stopped_waits(before), *stopped})
+        stopped.update(late)
+        if out["status"] == "idle" and not (cancelled or cleared or ended or stopped):
+            out["note"] = "Nothing was running or queued."
+        return {**out, **_background_report(stopped, turn_ended)}
+
+    async def interrupt(client, at, running, stopped) -> bool:
+        if running["admission_id"] != seen and not ts.thread_owned(running):
+            return False
+        if running["admission_id"] != seen:  # it may have started after the waits were ended: end what it waits for too
+            ended, more = await _stop_background(client, at)
+            _handed_back(caller, ended)
+            stopped.update(more)
+        return await _interrupt_turn(client, at, running, force)
 
     return {"thread_id": thread.handle(caller), "title": thread.title,
             **_run(_with_owner(thread.home, caller.subject, go))}
@@ -1016,7 +1099,7 @@ def _settle(caller: Caller, args: dict) -> dict:
     _require_own(caller, thread, "settle")
     when_done = args.get("when_done") is True
     status = ts.thread_status(_rows(thread))
-    if status in {"running", "queued"} and not when_done:
+    if status in ts.WORKING and not when_done:
         raise ThreadError(
             "thread_busy",
             "That thread is still working: wait for it, stop it first, or pass when_done=true to settle once its turn finishes.",
@@ -1041,8 +1124,8 @@ def _settle(caller: Caller, args: dict) -> dict:
                 "settled": False,
                 "settle_after_run": True,
                 "note": (
-                    "Armed to settle when done: moves out of the active chat list once the current turn "
-                    "finishes cleanly, and reopens automatically on any new message or ask."
+                    "Armed to settle when done: moves out of the active chat list once the current turn, and the "
+                    "report of any background result it is owed, finishes cleanly, and reopens automatically on any new message or ask."
                 ),
             }
         return {
@@ -1114,8 +1197,9 @@ THREAD_SCHEMA = {
         "and runs this next). "
         "wait (until the threads' turns finish, at most "
         f"{WAIT_MAX_S}s; a timeout never stops the work). read (page any of the user's local chats). list (this "
-        "chat's threads). stop (cancel what you queued and interrupt your running turn there). settle (settle a "
-        "finished thread out of the active list, or pass when_done=true while running). rename. collaborators (the models, reasoning levels and teammate profiles create can "
+        "chat's threads). stop (cancel what you queued, interrupt your running turn there and end the background "
+        "processes it waits for). settle (settle a "
+        "finished thread out of the active list, or pass when_done=true while running or waiting). rename. collaborators (the models, reasoning levels and teammate profiles create can "
         "use).\n"
         "When to use: threads for work worth seeing or joining, that runs a while, or that runs in parallel (2-4 "
         "for comparisons, parallel research or independent reviews; one writer per checkout). delegate_task for "
@@ -1158,7 +1242,7 @@ THREAD_SCHEMA = {
             "limit": _p("integer", f"read: how many messages (default {READ_DEFAULT}, max {READ_MAX})."),
             "full": _p("boolean", f"read: up to {MESSAGE_CAP_FULL} chars per message instead of {MESSAGE_CAP}."),
             "include_settled": _p("boolean", "list: include settled (and archived) threads."),
-            "when_done": _p("boolean", "settle: if the thread is still running, arm settle-when-done to settle on clean completion."),
+            "when_done": _p("boolean", "settle: if the thread is still running or waiting, arm settle-when-done to settle on clean completion."),
             "request_id": _p("string", "create, send: idempotency key. A repeat with the same key (or, by default, the "
                              "same content) returns the same work instead of doing it twice."),
         },

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import builtins
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, NewType, Protocol, runtime_checkable
 
@@ -39,6 +39,7 @@ __all__ = [
     "QueuedFold",
     "QueuedReplacement",
     "RetryRewriteRefused",
+    "SettledAdmission",
     "TranscriptRewrite",
     "TurnBoundary",
     "UnheldMedia",
@@ -114,10 +115,21 @@ class AdmissionRecord:
 
 @dataclass(frozen=True, slots=True)
 class ClaimedAdmission(AdmissionRecord):
-    """The row ``claim`` started: ``transcript_mark`` is the highest ``messages.id`` at the claim, ``queued_owner_epoch`` the ``owner_epoch`` the row held while queued, which ``return_claim`` restores."""
+    """The row ``claim`` started: ``transcript_mark`` is the highest ``messages.id`` at the claim, ``queued_owner_epoch`` the ``owner_epoch`` the row held while queued, which ``return_claim`` restores, ``root_admission_id`` the thread brief this turn reports a background result for."""
 
     transcript_mark: int
     queued_owner_epoch: int | None
+    root_admission_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class SettledAdmission(AdmissionRecord):
+    """A row a terminal verb ended. ``cancelled_follow_ups`` are the queued turns that ended with it: a thread brief that did not complete takes the ones reporting its background results along. The owner settles their observers, as for any cancelled row. It equals any later read of the same row, whichever turns ended with it."""
+
+    cancelled_follow_ups: tuple[str, ...] = ()
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, AdmissionRecord) and all(getattr(self, f.name) == getattr(other, f.name) for f in fields(AdmissionRecord))
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,15 +289,15 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: Literal['completed', 'interrupted', 'rejected', 'failed'], result: Mapping[str, Any] | None = None, transfers: Mapping[str, bool] | None = None, boundary: TurnBoundary | None = None) -> AdmissionRecord:
+    def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: Literal['completed', 'interrupted', 'rejected', 'failed'], result: Mapping[str, Any] | None = None, transfers: Mapping[str, bool] | None = None, boundary: TurnBoundary | None = None) -> SettledAdmission:
         """Settle a started admission.
 
-        Order: outcome (``invalid_params``); epoch; the row (``not_found``); its session (``not_found``); the composite fence (started, owned by ``epoch``, at ``generation``, the session at ``generation``; else ``stale_generation``); then: its workers retire, ``boundary`` closes the turn on the current physical transcript, ``result`` is stored compacted and encoded, the row goes terminal, the steering ``transfers`` settle (delivered ones ``steered`` on ``completed`` else ``interrupted``, undelivered ones queued again), the session revision bumps.
+        Order: outcome (``invalid_params``); epoch; the row (``not_found``); its session (``not_found``); the composite fence (started, owned by ``epoch``, at ``generation``, the session at ``generation``; else ``stale_generation``); then: its workers retire, ``boundary`` closes the turn on the current physical transcript, ``result`` is stored compacted and encoded, the row goes terminal, the steering ``transfers`` settle (delivered ones ``steered`` on ``completed`` else ``interrupted``, undelivered ones queued again), a thread brief ending any way but ``completed`` cancels its queued follow-ups and hands its running waits to the thread's next queued brief, the session revision bumps.
         """
         ...
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
-        """Cancel a queued admission: ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``cancelled``; a terminal row is returned unchanged."""
+    def cancel(self, *, epoch: int, admission_id: str) -> SettledAdmission:
+        """Cancel a queued admission: ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``cancelled``, taking a thread brief's queued follow-ups along as ``settle`` does; a terminal row is returned unchanged, with the follow-ups its ending cancelled."""
         ...
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
@@ -312,11 +324,15 @@ class AdmissionRepository(Protocol):
         """Boot recovery: stale child workers retire, foreign-epoch live workers go ``unknown``, foreign-epoch in-flight steers settle ``interrupted``, and foreign-epoch started admissions go ``unknown``; returns how many admissions it marked."""
         ...
 
-    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None) -> AdmissionRecord:
+    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None) -> SettledAdmission:
         """The operator's resolution of an ``unknown`` admission.
 
-        A row already terminal at ``generation`` (``interrupted``, or with a stored result) replays; a row not ``unknown`` at ``generation`` refuses ``stale_generation``. ``captured`` commits (outcome and stored result) when the row's ``owner_epoch`` is ``epoch``; then the discarded-turn closer runs, with ``notice`` unless ``captured`` committed; the workers retire, the row goes terminal and the revision bumps.
+        A row already terminal at ``generation`` (``interrupted``, or with a stored result) replays; a row not ``unknown`` at ``generation`` refuses ``stale_generation``. ``captured`` commits (outcome and stored result) when the row's ``owner_epoch`` is ``epoch``; then the discarded-turn closer runs, with ``notice`` unless ``captured`` committed; the workers retire, the row goes terminal, a thread brief's waits end as in ``settle``, and the revision bumps.
         """
+        ...
+
+    def cancelled_follow_ups(self, *, admission_id: str) -> tuple[str, ...]:
+        """The queued follow-ups this admission's ending cancelled, for a retry that finds that ending already committed."""
         ...
 
     def compact_api_payloads(self, *, admission_ids: Sequence[str]) -> int:

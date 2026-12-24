@@ -29,6 +29,7 @@ from gateway.restart import (
 )
 from gateway.run_shutdown import _log_suppressed, _send_error
 from gateway.run_startup_policy import _own_policy_envs
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, loop_heartbeat_forever,
@@ -1178,7 +1179,7 @@ class GatewayStartupMixin:
             try:
                 with _profile_runtime_scope(Path(profile_home)):
                     recovered += process_registry.recover_from_checkpoint()
-            except Exception:
+            except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the other profiles' go on; its waits stay open
                 logger.warning("Process checkpoint recovery for profile %r failed", profile_name, exc_info=True)
         return recovered
 
@@ -1207,7 +1208,7 @@ class GatewayStartupMixin:
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
             from agent.subagents.background import restore_undelivered_completions
             from tools.process_registry_delivery import restore_process_completions
-            restore_process_completions(process_registry.completion_queue)
+            restore_process_completions(process_registry.completion_queue, process_registry.awaited_completion_queue)
             restore_undelivered_completions(process_registry.completion_queue)
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.

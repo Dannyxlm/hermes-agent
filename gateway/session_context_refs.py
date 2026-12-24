@@ -12,6 +12,7 @@ from functools import partial
 from pathlib import Path
 
 from gateway.config import Platform
+from gateway.session_finite import row_is_finite
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +145,6 @@ def _managed_own_home(authority, policy):
 def refused_turn_result(row, refusal):
     """A turn that never ran because its references were refused: the refusal is its answer, and a
     finite (``chat -q`` / ``-z``) prompt fails with it, as ``execute_admission`` settles a notice."""
-    if row['payload'].get('finite') is True:
+    if row_is_finite(row):
         return {'final_response': '', 'messages': [], 'failed': True, 'completed': False, 'error': refusal}
     return {'final_response': refusal, 'messages': []}

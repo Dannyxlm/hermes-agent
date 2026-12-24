@@ -150,8 +150,17 @@ def _populate_report_hints(conn, launches: list[dict], *, since: float | None) -
         row["report_hint"] = hints_by_cid.get(str(row["child_session_id"]))
 
 
+def read_waits(conn):
+    """Open waits by launch id, each with the chat that waits (its brief's session). Never narrowed to the graph being
+    read: a wait is found through its brief, whichever session of the thread started the process."""
+    return {row["launch_id"]: dict(row) for row in conn.execute(
+        "SELECT w.launch_id, w.backend_ref AS process_id, w.title, w.awaited_at, a.target_session_id AS session_id "
+        "FROM work_launches w JOIN session_admissions a ON a.admission_id=w.root_admission_id "
+        "WHERE w.awaited=1 ORDER BY w.awaited_at, w.launch_id")}
+
+
 def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None, walk="descendants",
-                  admission_columns=frozenset()):
+                  admission_columns=frozenset(), launch_columns=frozenset()):
     has_launches = "work_launches" in tables and walk != "lineage"
     walk = "ancestors" if seeds is None and since is not None else walk
     cte, params, where = selection(name, columns, has_launches, seeds, since, walk)
@@ -196,7 +205,8 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
             owners[row[0]] = owners[row[1]] = row[2]
     if "session_turn_leases" in tables and sessions:
         read_turn_leases(conn, sessions, columns)
-    return sessions, launches, aliases, owners
+    waits = read_waits(conn) if {"awaited", "root_admission_id"} <= launch_columns and admission_columns else {}
+    return sessions, launches, aliases, owners, waits
 
 
 def read_turn_leases(conn, sessions, columns):
@@ -260,6 +270,7 @@ def merge_snapshot(snapshot, extra):
     snapshot.launches = list(launches.values())
     snapshot.aliases.update(extra.aliases)
     snapshot.owners.update(extra.owners)
+    snapshot.waits.update(extra.waits)
 
 
 def overview_ancestors(paths, profiles, reader, since, filter_snapshot):

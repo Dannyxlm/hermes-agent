@@ -27,6 +27,7 @@ from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
+from gateway.session_queued_controls import settle_ended_follow_ups
 from gateway.user_device_bridge import note_connection as note_device_connection
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from hermes_cli.route_metrics import rpc_submit_mark, rpc_submit_stage
@@ -229,6 +230,8 @@ class SessionAuthority:
         self.adopted = {}
         # Queued admissions whose cancellation may have committed before its observers settled.
         self.cancel_obligations = set()
+        # The latest cancelled rows whose observers this owner settled, for a retry that finds the cancel committed.
+        self.cancels_settled = collections.deque(maxlen=2048)
         # Set by profile retirement (unserve): the drain claims no successor after its running turn.
         self.retiring = False
         self.retired = False
@@ -1194,6 +1197,7 @@ class SessionAuthority:
             raise
         if (row['status'], row['outcome']) == ('terminal', 'cancelled') and admission_id in self.cancel_obligations:
             self._settle_cancelled(ref, admission_id)
+            settle_ended_follow_ups(self, ref, row)
         else:
             if row['status'] != 'queued':
                 self.cancel_obligations.discard(admission_id)
@@ -1220,6 +1224,7 @@ class SessionAuthority:
                 live.event_stream.execution = running
         # Published once: a later exact retry re-collects media but never repeats the completion.
         self.cancel_obligations.discard(admission_id)
+        self.cancels_settled.append(admission_id)
         self.native_waiters.discard(admission_id)
         drop_producer_turn(self, admission_id)
         waiter = self.waiters.pop(admission_id, None)
@@ -1293,6 +1298,7 @@ class SessionAuthority:
         else:
             from gateway.session_settlement_recovery import hand_collection_to_drain
             hand_collection_to_drain(self, admission_id)
+        settle_ended_follow_ups(self, ref, row)
         self._publish_pending(ref)
         self._schedule(ref)
         return self._receipt(row)
@@ -1670,6 +1676,7 @@ class SessionAuthority:
             if waiter is not None and not waiter.done():
                 waiter.set_exception(AuthorityRefusal(reason))
             self._settle_cancelled(ref, admission_id)
+            settle_ended_follow_ups(self, ref, admission_row(row))
         from gateway.session_ingress_media import release_admission_media
         await asyncio.to_thread(release_admission_media, store, admission_id)
         return True

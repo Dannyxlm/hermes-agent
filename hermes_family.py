@@ -22,6 +22,7 @@ from hermes_family_storage import (
     read_folder_projects,
     read_metadata,
 )
+from session_rules.launches import waiting_count, waiting_phrase
 from utils import mtime_is_racy
 
 
@@ -46,6 +47,7 @@ class Profile:
     launches: list[dict]
     aliases: dict[str, str] = field(default_factory=dict)
     owners: dict[str, str] = field(default_factory=dict)
+    waits: dict[str, dict] = field(default_factory=dict)
 
 
 # Stably keyed by (name, resolved_path, seeds_key, walk) -> (state_sig, projects_sig, since, Profile)
@@ -97,6 +99,7 @@ def _clone_profile(profile: Profile) -> Profile:
         [dict(item) for item in profile.launches],
         dict(profile.aliases),
         dict(profile.owners),
+        {k: dict(v) for k, v in profile.waits.items()},
     )
 
 
@@ -193,17 +196,18 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
         tables = set(schema)
         columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
         fields = ",".join(f's."{field}"' if field in columns else f'NULL AS "{field}"' for field in SESSION_FIELDS)
-        # The ledger's columns from its stored CREATE text (SQLite rewrites it on ADD COLUMN), not a
-        # PRAGMA: the read stays query-bound. A partial ledger simply has no thread status.
-        ledger = re.findall(r"\w+", schema.get("session_admissions") or "")
-        sessions, launches, aliases, owners = read_metadata(
+        # The ledgers' columns from their stored CREATE text (SQLite rewrites it on ADD COLUMN), not a
+        # PRAGMA: the read stays query-bound. A partial ledger simply has no thread status, or no waits.
+        ledger, launch_ledger = (frozenset(re.findall(r"\w+", schema.get(table) or ""))
+                                 for table in ("session_admissions", "work_launches"))
+        sessions, launches, aliases, owners, waits = read_metadata(
             conn, name, tables, columns, fields, seeds=seeds, since=since, walk=walk,
-            admission_columns=frozenset(ledger))
+            admission_columns=ledger, launch_columns=launch_ledger)
         conn.rollback()
     folders = [] if projects_sig == (None, None) else read_folder_projects(projects_path)
     for session in sessions.values():
         session["projectId"] = folder_project_id(session.get("cwd"), folders or ())
-    result = Profile(name, sessions, launches, aliases, owners)
+    result = Profile(name, sessions, launches, aliases, owners, waits)
     # A lease can expire or lose its holder without another database write.
     if cache_key is not None and state_sig is not None and folders is not None and not any(r.get("turn_leased") for r in sessions.values()):
         snapshot = _clone_profile(result)
@@ -272,6 +276,8 @@ class Family:
         self.by_session = {}
         self.by_launch = {}
         self.children = defaultdict(list)
+        self.waits = defaultdict(list)
+        self.awaited_by = {}
         self.root_chats = {}
         self.tips = {p: compression_tips(s.sessions) for p, s in profiles.items()}
         self.owners = {p: compression_owners(s.sessions) for p, s in profiles.items()}
@@ -283,6 +289,7 @@ class Family:
                 merged["running"] = True
             self.live[(profile, tip)] = merged
         self._index()
+        self._index_waits()
 
     def _index(self):
         for profile, snapshot in self.profiles.items():
@@ -322,6 +329,18 @@ class Family:
             if parent and parent != key:
                 self.children[parent].append(key)
 
+    def _index_waits(self):
+        """Open waits by the waiting thread's node, and that node by the node of each process it is owed. The brief keeps
+        the session it was sent to; ``by_session`` leads from there to the node of a compressed chat."""
+        for profile, snapshot in self.profiles.items():
+            for launch_id, wait in snapshot.waits.items():
+                thread = self.by_session.get((profile, wait["session_id"]))
+                if thread is None:
+                    continue
+                self.waits[thread].append(wait)
+                if process := self.by_launch.get((profile, launch_id)):
+                    self.awaited_by[process] = thread
+
     def _root_chat(self, key):
         path = set()
         while key not in self.root_chats and key not in path:
@@ -343,15 +362,30 @@ class Family:
         tip = self.tips.get(profile, {}).get(sid, sid)
         return self.live.get((profile, tip), {})
 
+    def _progress(self, key, live):
+        """A node's status, step and activity text. A thread between turns that is still owed a background result is at
+        work, said with the status and step every shipped app already knows."""
+        row, waits = self.rows[key], self.waits.get(key)
+        status = status_for(row, live, self.now)
+        if waits:
+            # Opened as the root, a thread has no launch row, and once compressed its turns stay with the session the
+            # brief was sent to. There its newest turn says whether it is between turns.
+            briefed = self.profiles[row["profile"]].sessions.get(waits[0]["session_id"], {})
+            over = status if status != "unknown" else THREAD_TURN.get(briefed.get("turn_last"))
+            if over in FINISHED:
+                phrase = waiting_phrase(waits)
+                return "working", "waiting_helpers", phrase[0].upper() + phrase[1:]
+        step = row.get("last_activity_kind") or live.get("step_kind")
+        return status, step if status in LIVE and step in STEPS else None, row.get("last_activity_description")
+
     def _node(self, key, *, root=False, root_ref=None):
         row = self.rows[key]
         profile, sid = row["profile"], row["session_id"]
         live = self._signal(profile, sid) if sid else self.live.get((profile, row.get("backend_ref") or row.get("launch_id")), {})
         cause = terminal_cause_for(row, live)
-        status = status_for(row, live, self.now)
+        status, step, activity = self._progress(key, live)
+        waits = self.waits.get(key, [])
         pending = live.get("pending_kind") if status == "needs_you" else None
-        step = row.get("last_activity_kind") or live.get("step_kind")
-        step = step if status in LIVE and step in STEPS else None
         session = self.profiles[profile].sessions.get(sid, {})
         kind = "chat" if root else row["kind"]
         root_profile, root_session_id = (profile, sid) if root else root_ref or self._root_chat(key)
@@ -365,7 +399,7 @@ class Family:
             actions.append("resume")
         if status in LIVE and kind in {"helper", "process"} and live.get("can_stop"):
             actions.append("stop")
-        if is_thread(row) and cause is None:
+        if waits or is_thread(row) and cause is None:
             ended_at = ((activity_at(row, live) or row.get("finished_at") or row.get("created_at"))
                         if status in FINISHED else None)
         else:
@@ -377,7 +411,10 @@ class Family:
                 "full_title": session.get("title"), "projectId": session.get("projectId"), "workspace": session.get("cwd"),
                 "batch_id": row.get("batch_id"), "status": status,
                 "step_kind": step, "step_tool": (row.get("last_activity_tool") or live.get("step_tool")) if step == "tool" else None,
-                "activity_text": row.get("last_activity_description"),
+                "activity_text": activity,
+                "waiting_on": [{"kind": "process", "node_id": self.by_launch.get((profile, wait["launch_id"])),
+                                "profile": profile, "title": wait["title"], "started_at": wait["awaited_at"],
+                                "detail": None} for wait in waits],
                 "started_at": row.get("created_at", row.get("started_at")),
                 "ended_at": ended_at,
                 "last_activity_at": activity_at(row, live),
@@ -407,6 +444,19 @@ class Family:
                 queue.append((key, depth + 1))
         return out, truncated
 
+    def _add_live_children(self, nodes):
+        """A node also waits on the live work under it, and says what that work waits on in turn."""
+        shown = {node["node_id"]: node for node in nodes}
+        for node in nodes:
+            parent = shown.get(node["parent_node_id"])
+            if parent is None or node["status"] not in LIVE or node["kind"] not in {"helper", "lane", "teammate", "background"}:
+                continue
+            waits = self.waits.get(node["node_id"]) if node["step_kind"] == "waiting_helpers" else None
+            parent["waiting_on"].append({
+                "kind": node["kind"], "node_id": node["node_id"], "profile": node["profile"],
+                "title": node["title"] or node["full_title"], "started_at": node["started_at"],
+                "detail": waiting_count(len(waits)) if waits else None})
+
     def session_family(self, profile, session_id, *, since=None, limit=200):
         root = self.by_session[(profile, session_id)]
         since = self.now - 43200 if since is None else since
@@ -427,7 +477,9 @@ class Family:
                     "parent_node_id": node["parent_node_id"], "created_at": node["started_at"], "size": 0})
                 entry["size"] += 1
                 entry["created_at"] = min(entry["created_at"], node["started_at"])
-        return {"protocol_version": 1, "root": self._node(root, root=True), "nodes": nodes,
+        root_node = self._node(root, root=True)
+        self._add_live_children([root_node, *nodes])
+        return {"protocol_version": 1, "root": root_node, "nodes": nodes,
                 "batches": list(batches.values()), "complete": not self.unavailable_profiles,
                 "unavailable_profiles": self.unavailable_profiles, "truncated": truncated, "generated_at": self.now}
 
@@ -437,9 +489,11 @@ class Family:
         signal = self._signal(profile, sid)
         if signal.get("running") is True or signal.get("pending_kind") in {"approval", "clarify"}:
             return False
+        parent = self.by_session.get((profile, sid))
+        if self.waits.get(parent):
+            return False  # between turns, not done: the result it is owed starts another one
         if signal.get("running") is False:
             return True
-        parent = self.by_session.get((profile, sid))
         if parent and status_for(self.rows[parent], signal, self.now) in FINISHED | {"paused_by_restart"}:
             return True
         snapshot = self.profiles.get(profile)
@@ -462,8 +516,11 @@ class Family:
             live = [n for n in nodes if n["status"] in LIVE]
             failed = sum(n["status"] == "failed" for n in nodes)
             if live:
-                live_parents = {n["parent_node_id"] for n in live}
-                roots.append({"root": root, "live_leaves": [n for n in live if n["node_id"] not in live_parents],
+                # A live thread stands for the processes it waits on, so it is the leaf, not they.
+                shown = {n["node_id"] for n in live}
+                leaves = [n for n in live if self.awaited_by.get(n["node_id"]) not in shown]
+                live_parents = {n["parent_node_id"] for n in leaves}
+                roots.append({"root": root, "live_leaves": [n for n in leaves if n["node_id"] not in live_parents],
                               "live_count": len(live), "total_count": len(nodes) + 1,
                               "needs_you_count": sum(n["status"] == "needs_you" for n in nodes), "failed_count": failed})
             elif nodes and all(n["status"] in FINISHED and n["ended_at"] is not None for n in nodes):

@@ -16,6 +16,8 @@ from process_identity import holder_process_is_dead
 from .._state.errors import SessionCompressionInProgressError, SessionTurnLeaseLostError
 from ..conversation._store.compression import _session_turn_lease_key_on_conn
 from ..conversation._store.core import CANONICAL_BOT_CHAT_TITLE
+from ..conversation._store.launch_waits import (
+    WAIT_FENCE, follows_root_on_conn, format_wait_fence, open_wait_root_on_conn)
 from ..conversation._store.local import local_lineage_owner
 from ..conversation._store.sessions import _LINEAGE_CTE_SQL, _own_profile_name
 from ._local import local_physical_target
@@ -220,7 +222,7 @@ def _cascade_thread_children(
         ):
             continue
         child_check_ids = _idle_check_ids(conn, child_sid, child_lineage)
-        if _has_open_sidecar_human_ask(child_check_ids):
+        if _has_open_sidecar_human_ask(child_check_ids) or open_wait_root_on_conn(conn, child_check_ids) is not None:
             continue
         try:
             require_idle(holder, conn, child_check_ids)
@@ -236,6 +238,29 @@ def _cascade_thread_children(
         cascaded_targets.append(child_sid)
 
     return affected, cascaded_targets, pending_cross
+
+
+def _fence_to_settle_behind(holder, conn, check_ids: list[str], *, later: bool) -> str | None:
+    """The fence of what this chat still has to finish; None when it can settle now. Refused as busy unless the
+    settle may come ``later``, or when nothing running or awaited would ever fire it."""
+    open_root = open_wait_root_on_conn(conn, check_ids)
+    busy = AuthorityRefusal("session_busy")
+    try:
+        require_idle(holder, conn, check_ids)
+        if open_root is None:
+            return None
+    except AuthorityRefusal as exc:
+        if exc.reason == "unknown_execution":
+            raise
+        busy = exc
+    except (SessionTurnLeaseLostError, SessionCompressionInProgressError):
+        pass
+    fence = _find_active_turn_fence(holder, conn, check_ids) if later else None
+    if later and fence is None and open_root is not None:
+        fence = format_wait_fence(open_root)
+    if fence is None:
+        raise busy
+    return fence
 
 
 def apply_settle_in_transaction(
@@ -318,34 +343,15 @@ def apply_settle_in_transaction(
             detail="Answer the pending request before marking this chat done.",
         )
 
-    try:
-        require_idle(holder, conn, check_ids)
-    except AuthorityRefusal as exc:
-        if exc.reason == "unknown_execution":
-            raise
-        if not (when_done or sar_val is True):
-            raise
-        fence = _find_active_turn_fence(holder, conn, check_ids)
-        if fence is None:
-            raise
-        conn.execute(
-            f"UPDATE sessions SET settle_after_run = ? WHERE id IN ({placeholders})",
-            (fence, *lineage),
-        )
-        return set(lineage), {"settled": False, "settle_after_run": True}
-    except (SessionTurnLeaseLostError, SessionCompressionInProgressError):
-        if not (when_done or sar_val is True):
-            raise AuthorityRefusal("session_busy") from None
-        fence = _find_active_turn_fence(holder, conn, check_ids)
-        if fence is None:
-            raise AuthorityRefusal("session_busy") from None
+    fence = _fence_to_settle_behind(holder, conn, check_ids, later=when_done or sar_val is True)
+    if fence is not None:
         conn.execute(
             f"UPDATE sessions SET settle_after_run = ? WHERE id IN ({placeholders})",
             (fence, *lineage),
         )
         return set(lineage), {"settled": False, "settle_after_run": True}
 
-    # Session is idle and ask-free: settle immediately in this transaction.
+    # Session is idle, ask-free and owed nothing: settle immediately in this transaction.
     now = time.time()
     previous_pinned = any(bool(r["pinned"]) for r in lineage_rows)
     previous_last_read_at = target_row["last_read_at"]
@@ -375,6 +381,17 @@ def apply_settle_in_transaction(
     return affected, out
 
 
+def _fence_this_turn_fires(conn, lineage_rows, *, admission_id: str, generation: int) -> str | None:
+    """The armed fence a completed turn acts on: its own, or that of the brief whose background result it reports."""
+    own = (format_admission_fence(generation, admission_id), format_wait_fence(admission_id))
+    for fence in {row["settle_after_run"] for row in lineage_rows} - {None}:
+        if fence in own or (
+            fence.startswith(WAIT_FENCE) and follows_root_on_conn(conn, admission_id, fence.removeprefix(WAIT_FENCE))
+        ):
+            return fence
+    return None
+
+
 def apply_session_settle_on_completion(
     holder, conn, *, session_id: str, admission_id: str, generation: int, outcome: str,
 ) -> bool:
@@ -400,7 +417,6 @@ def apply_session_settle_on_completion(
             )
         return False
 
-    expected_fence = format_admission_fence(generation, admission_id)
     if outcome != "completed":
         conn.execute(
             f"UPDATE sessions SET settle_after_run = NULL WHERE id IN ({placeholders}) AND settle_after_run IS NOT NULL",
@@ -409,15 +425,20 @@ def apply_session_settle_on_completion(
         return False
 
     lineage_rows = conn.execute(f"SELECT * FROM sessions WHERE id IN ({placeholders})", lineage).fetchall()
-    if not any(r["settle_after_run"] == expected_fence for r in lineage_rows):
+    fence = _fence_this_turn_fires(conn, lineage_rows, admission_id=admission_id, generation=generation)
+    if fence is None:
         return False
 
     check_ids = _idle_check_ids(conn, session_id, lineage)
     check_ph = ",".join("?" for _ in check_ids)
+    open_root = open_wait_root_on_conn(conn, check_ids)
     has_other_work = (
+        # A queued turn that reports a brief's background result is that brief's own work, not other work.
         conn.execute(
-            f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({check_ph}) "
-            "AND status IN ('queued','started','unknown') LIMIT 1",
+            f"SELECT 1 FROM session_admissions a WHERE target_session_id IN ({check_ph}) "
+            "AND status IN ('queued','started','unknown') AND NOT (status = 'queued' AND EXISTS ("
+            "SELECT 1 FROM work_launches w WHERE w.continuation_admission_id = a.admission_id "
+            "AND w.release_reason = 'admitted')) LIMIT 1",
             check_ids,
         ).fetchone() is not None
         or conn.execute(
@@ -428,10 +449,12 @@ def apply_session_settle_on_completion(
         or _has_live_turn_lease(holder, conn, check_ids)
         or _has_open_sidecar_human_ask(check_ids)
     )
-    if has_other_work or any(r["archived"] for r in lineage_rows) or _is_canonical_bot_chat_rows(lineage_rows):
+    blocked = has_other_work or any(r["archived"] for r in lineage_rows) or _is_canonical_bot_chat_rows(lineage_rows)
+    if blocked or open_root is not None:
+        # Still owed a background result: the settle waits for the turn that reports it.
         conn.execute(
-            f"UPDATE sessions SET settle_after_run = NULL WHERE id IN ({placeholders}) AND settle_after_run = ?",
-            (*lineage, expected_fence),
+            f"UPDATE sessions SET settle_after_run = ? WHERE id IN ({placeholders}) AND settle_after_run = ?",
+            (None if blocked else format_wait_fence(open_root), *lineage, fence),
         )
         return False
 
@@ -526,6 +549,13 @@ def finalize_sidecar_settle_after_run_on_conn(
     expected_fence = format_lease_fence(lease_holder, acquired_at)
     check_ids = _idle_check_ids(conn, session_id, lineage)
     check_ph = ",".join("?" for _ in check_ids)
+    open_root = open_wait_root_on_conn(conn, check_ids)
+    if open_root is not None:
+        conn.execute(
+            f"UPDATE sessions SET settle_after_run = ? WHERE id IN ({placeholders}) AND settle_after_run = ?",
+            (format_wait_fence(open_root), *lineage, expected_fence),
+        )
+        return False
     now = time.time()
     # One conditional UPDATE joined on the still-held session_turn_leases row + fence + zero pending admissions/workers.
     changed = conn.execute(

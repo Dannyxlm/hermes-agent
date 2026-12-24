@@ -18,6 +18,8 @@ from utils.text import strip_ansi
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
+#: ``_result_persistence_error`` of a result whose owner's config could not be loaded to file it.
+OWNER_UNAVAILABLE = "OwnerProfileUnavailable"
 RESULT_RETENTION_SECONDS = 7 * 24 * 60 * 60
 MAX_RETAINED_RESULTS = 64
 _RESULT_FIELDS = (

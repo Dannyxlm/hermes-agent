@@ -11,7 +11,8 @@ import model_tools
 import tools.terminal_tool as tt
 from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, delegated_child_context
 from gateway.session_context import clear_session_vars, set_session_vars
-from gateway.session_finite import finite_turn_scope
+from gateway.session_display import submission_turn_scope
+from gateway.session_finite import TurnContinuation, continuation_scope, finite_turn_scope
 from tools.file_tools_read_tracking import programmatic_file_read
 from tools.terminal_hints import annotate_failure
 from tools.terminal_tool_background import _SILENT_BACKGROUND_HINT
@@ -182,10 +183,18 @@ class TestExemptSessions:
         finally:
             clear_session_vars(tokens)
 
-    def test_tool_sent_thread_turn(self, chat, monkeypatch):
-        """Its lead gets "done" when the turn ends, so the spawn drops notify and the turn must wait."""
-        monkeypatch.setattr("tools.terminal_tool_background.current_submission_id", lambda: "thread-abc")
-        assert foreground_wait_guidance(LOG_POLL, 400) is None
+    @pytest.mark.parametrize("mode, refused", [("processes", True), ("none", False)], ids=["waiting_on", "waiting_off"])
+    def test_tool_sent_thread_turn(self, chat, mode, refused):
+        """A thread that can wait for a process is continued by its exit. One that cannot is "done" for its lead when
+        the turn ends, so the turn must hold on."""
+        with finite_turn_scope(True), submission_turn_scope("adm", "thread-abc"), \
+                continuation_scope(TurnContinuation(mode, "adm", "adm", "wait-guard")):
+            assert (foreground_wait_guidance(LOG_POLL, 400) is not None) is refused
+
+    def test_thread_update_in_a_lead_chat(self, chat):
+        """Finite, but its chat takes another turn for whatever this one started."""
+        with finite_turn_scope(True), continuation_scope(TurnContinuation("all", None, "adm", "wait-guard")):
+            assert foreground_wait_guidance(LOG_POLL, 400) is not None
 
     def test_execute_code_script(self, chat):
         with programmatic_file_read():

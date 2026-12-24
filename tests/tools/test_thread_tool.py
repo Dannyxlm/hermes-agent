@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.session_identity import authenticated_subject
+from hermes_cli.config import load_config
 from tests.persistence_sqlite.core._fork_store import SessionDB
 from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX, encode_result
 
@@ -394,7 +395,7 @@ class Owner:
     def __init__(self, home, *, refuse_titles=(), running=None):
         self.home, self.calls, self.revision, self.resumed = home, [], 0, []
         self.refuse_titles, self.running = set(refuse_titles), running
-        self.refuse_submit = self.lose_receipt = self.lose_resolve_receipt = False
+        self.refuse_submit = self.lose_receipt = self.lose_resolve_receipt = self.predates_waits = False
         self.update_outcome = "completed"  # how a thread update's turn ends: an outcome, "unknown" or None (running)
         self.attached = set()  # like the real owner, writes are taken only for an id this connection attached
 
@@ -414,7 +415,8 @@ class Owner:
         from hermes_cli.gateway_client import GatewayRPCError
         self.calls.append((method, params))
         self.revision += 1
-        writes = {"prompt.submit", "prompt.cancel", "prompt.resolve_unknown", "session.interrupt", "session.mutate"}
+        writes = {"prompt.submit", "prompt.cancel", "prompt.resolve_unknown", "session.interrupt", "session.mutate",
+                  "thread.release_waits"}
         if method in writes and params["session_id"] not in self.attached:
             raise GatewayRPCError("permission_denied")
         with _db(self.home) as db:
@@ -436,6 +438,10 @@ class Owner:
                 if params["payload"].get("title") in self.refuse_titles:
                     raise GatewayRPCError("title_taken")
                 return {"revision": self.revision}
+            if method == "thread.release_waits":
+                if self.predates_waits:
+                    raise GatewayRPCError("unknown_method", code=-32601)
+                return {"released": [], "cancelled_follow_ups": [], "released_roots": []}
             if method == "prompt.submit":
                 return self._submit(db, params)
             if method == "prompt.cancel":
@@ -489,6 +495,7 @@ def owner(home, monkeypatch):
 
     monkeypatch.setattr(tool, "_run", asyncio.run)
     monkeypatch.setattr(tool, "_with_owner", with_owner)
+    monkeypatch.setattr(tool, "STOP_SETTLE_S", 0)  # the fake owner never ends the turn a stop interrupts
     return fake
 
 
@@ -575,8 +582,10 @@ def test_create_opens_a_marked_thread_and_a_retry_in_the_same_turn_reports_how_i
     assert "reused" not in later and later["thread_id"] != out["thread_id"]  # a later turn is new work
 
 
-def test_stop_cancels_and_interrupts_only_the_tools_turns_and_wakes_no_one_about_it(home, owner):
+@pytest.mark.parametrize("predates_waits", [False, True])
+def test_stop_cancels_and_interrupts_only_the_tools_turns_and_wakes_no_one_about_it(home, owner, predates_waits):
     from gateway.thread_wake import deliver
+    owner.predates_waits = predates_waits
     with _db(home) as db:
         thread(db, "t1")
         admit(db, "t1", "running", "started")
@@ -585,7 +594,8 @@ def test_stop_cancels_and_interrupts_only_the_tools_turns_and_wakes_no_one_about
     owner.running = "running"
     out = call(action="stop", thread_id="t1")
     assert (out["status"], out["cancelled_queued"]) == ("stopping", ["queued1"]), out
-    assert [m for m, _ in owner.calls] == ["session.resume", "prompt.cancel", "session.interrupt"]
+    # What the thread waits for ends first: an ended turn would hand it to the next message in line.
+    assert [m for m, _ in owner.calls if m != "session.resume"] == ["thread.release_waits", "prompt.cancel", "session.interrupt"]
     with _db(home) as db:
         settle(db, "running", "interrupted")
     assert not deliver(home, "default", "parent") and owner.submits() == []  # it stopped them itself: no update
@@ -1047,6 +1057,7 @@ def test_create_defaults_to_build_and_honors_explicit_deep_and_config_override(h
         "model": "claude-haiku-5-5", "provider": "anthropic", "reasoning": "medium",
     }
     assert call(action="collaborators")["default_option"] == "fast"
+    assert load_config()["threads"] == {"default_option": "fast", "waiting": True}
 
     # 4. Empty or null threads.default_option disables default and inherits caller profile model.
     for disabled in ("''", "null"):

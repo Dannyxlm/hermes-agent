@@ -1862,11 +1862,21 @@ export interface FamilyNode {
   root_session_id: string | null
   root_profile: string | null
   actions: ('open' | 'answer' | 'resume' | 'stop')[]
+  waiting_on?: FamilyWait[]
 }
 export interface FamilyNeedsYou {
   kind: 'approval' | 'clarify'
   session_id: string
   profile: string
+}
+/** One thing a chat waits on: a background process it is owed, or live work under it. */
+export interface FamilyWait {
+  kind: string
+  node_id: string | null
+  profile: string
+  title: string | null
+  started_at: number | null
+  detail: string | null
 }
 export interface FamilyBatch {
   batch_id: string
@@ -7577,6 +7587,25 @@ export interface CanonicalReplaceQueuedParams {
   display_kind?: 'hidden' | null
   title_preview?: string | null
 }
+/** The thread, and the launch that proves the calling chat opened it. */
+export interface CanonicalReleaseWaitsParams {
+  profile?: string | null
+  session_id: string
+  launch_id: string
+  launcher_profile: string
+  launcher_session_id: string
+}
+export interface CanonicalReleaseWaitsResult {
+  released: CanonicalReleasedProcess[]
+  cancelled_follow_ups: string[]
+  released_roots: string[]
+}
+export interface CanonicalReleasedProcess {
+  id: string
+  title?: string | null
+  killed: boolean
+  error?: string | null
+}
 export interface SessionWorktreesResult {
   worktrees?: SessionWorktree[]
 }
@@ -9901,6 +9930,8 @@ export interface CanonicalRpcMethods {
   'session.worktrees': { params: CanonicalSessionParams; result: SessionWorktreesResult }
   /** Ink ``!cmd`` / ``{!cmd}`` on the shared owner: one safe command for a local session, in its frozen launch cwd (``gateway/session_shell.py``). */
   'shell.exec': { params: CanonicalShellExecParams; result: ShellExecResult }
+  /** End what a thread waits for: its queued follow-up turns are cancelled and the background processes it is owed a result from are killed. For the chat that opened the thread; a running turn is left to session.interrupt. */
+  'thread.release_waits': { params: CanonicalReleaseWaitsParams; result: CanonicalReleaseWaitsResult }
   /** Adopt a registered execution after verifying the live producer claim. */
   'worker.adopt': { params: WorkerScopeParams; result: WorkerExecution }
   /** Sequence-fenced typed persistence write from an adopted worker. */
@@ -9972,6 +10003,7 @@ export const CANONICAL_RPC_METHODS = [
   'session.transcript',
   'session.worktrees',
   'shell.exec',
+  'thread.release_waits',
   'worker.adopt',
   'worker.persist',
   'worker.register'

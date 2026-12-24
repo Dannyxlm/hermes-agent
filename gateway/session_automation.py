@@ -14,6 +14,7 @@ from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
+from gateway.thread_wake import hint
 from persistence.authority.admissions import GateRefusal
 from persistence.core.errors import AuthorityRefusal
 from session_rules.automation import automation_descriptor as _descriptor
@@ -139,13 +140,18 @@ async def admit_process_notice(runner, authority, adapter, event, evt):
         claim_process_notifications(durable)
         try:
             receipt = await _admit_folded_completion(authority, adapter, event, evt, identity)
-        except AuthorityRefusal:
+        except AuthorityRefusal as exc:
+            # No brief waits for any of these any more: they can never be admitted. Any other refusal may clear.
+            status, reason = (("terminal", exc.reason) if exc.reason == "wait_released"
+                              else ("pending", "admission_refused"))
             for member in durable:
                 if reconcile_process_admission(runner, member) is None:
-                    settle_notification(member, "pending", reason="admission_refused")
+                    settle_notification(member, status, reason=reason)
             raise
         acknowledge_process_admission(evt, receipt)
         await withdraw_process_ticks(runner, evt)
+        if evt.get('awaited'):
+            hint(authority.profile_id, receipt.ref.session_id)
         return receipt
 
 

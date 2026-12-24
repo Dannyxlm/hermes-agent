@@ -28,6 +28,7 @@ from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card
 from gateway.run_notifications_restart import GatewayRestartNoticeMixin
+from tools.process_registry_delivery import live_event_fields
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -1235,7 +1236,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         self, synth_text: str, evt: dict, *, sibling_claims=(),
     ) -> Optional[bool]:
         from gateway.session_local_recovery import restore_completion_route
-        from gateway.wake import WakeNotAccepted
+        from gateway.wake import PERMANENT_REFUSAL_REASONS, WakeNotAccepted
         from agent.completion_notices.rendering import should_surface_notification
         if not should_surface_notification(evt):
             return None  # Suppressed noise is terminal, not a consumed process result.
@@ -1275,25 +1276,14 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     self._mark_completions_delivered_locked((identity,))
             return True
         except WakeNotAccepted as exc:
-            if exc.permanent and exc.reason in {"permission_denied", "session_deleted", "lease_defer_ceiling_exceeded"}:
+            # A thread's lead is told as soon as nothing can carry the result; any other spends its attempts first.
+            final = PERMANENT_REFUSAL_REASONS if evt.get("awaited") else {"wait_released"}
+            if exc.permanent and exc.reason in {"permission_denied", "session_deleted", "lease_defer_ceiling_exceeded", *final}:
                 # Permanent authorization/deletion refusals will never succeed on retry: log once,
                 # drop any durable claim, and return None (terminal) so watchers do not retry 6x.
-                logger.warning(
-                    "Dropping completion notification for session %s: permanent refusal (%s)",
-                    str(evt.get("session_id") or evt.get("parent_session_id") or "?"),
-                    exc.reason,
-                )
                 dropped = True
-                try:
-                    from tools.process_registry_delivery import settle_notification
-                    settle_notification(evt, "terminal", reason=exc.reason)
-                except ValueError:
-                    logger.warning(
-                        "Could not settle process notification receipt for %s after permanent refusal (%s)",
-                        str(evt.get("session_id") or evt.get("parent_session_id") or "?"),
-                        exc.reason,
-                        exc_info=True,
-                    )
+                from gateway.process_completion_delivery import drop_refused_completion
+                await asyncio.to_thread(drop_refused_completion, evt, exc.reason)
                 return None
             # A proven-permanent refusal spends its durable attempt, so the row converges to
             # ``dropped`` across restarts too (#141153); any other (restart wait, full FIFO, an owner
@@ -1467,7 +1457,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         # A route key alone is not ownership: /new can leave old and new pins
         # in the same queue. Never settle one pin on another pin's acceptance.
         key = self._event_route_key(
-            evt, (*self._COMPLETION_BATCH_KEY_FIELDS, "parent_session_id", "origin_session_id"),
+            evt, (*self._COMPLETION_BATCH_KEY_FIELDS, "parent_session_id", "origin_session_id", "awaited"),
         )
         future = asyncio.get_running_loop().create_future()
         self._completion_notification_batches.setdefault(key, []).append((synth_text, evt, future))
@@ -1598,7 +1588,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from terminal_backends.process_registry import process_registry as _pr
         from tools.process_registry_delivery import restore_process_completions
         self._each_secondary_ledger(profile_homes, lambda: (
-            restore_process_completions(_pr.completion_queue)
+            restore_process_completions(_pr.completion_queue, _pr.awaited_completion_queue)
             + restore_undelivered_completions(_pr.completion_queue)), "Restored")
 
     def _sweep_orphaned_completion_ledgers(self) -> None:
@@ -1608,7 +1598,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from agent.subagents.background import sweep_orphaned_completions
         from terminal_backends.process_registry import process_registry as _pr
         from tools.process_registry_delivery import restore_process_completions
-        sweep = lambda: (restore_process_completions(_pr.completion_queue)
+        sweep = lambda: (restore_process_completions(_pr.completion_queue, _pr.awaited_completion_queue)
                          + sweep_orphaned_completions(_pr.completion_queue))
         with _log_suppressed(logging.DEBUG, "Orphaned async completion sweep failed: %s"):
             if count := sweep():
@@ -1640,6 +1630,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         """
         await asyncio.sleep(3)  # let platforms finish connecting
         from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S
+        from gateway.process_completion_delivery import drain_awaited_completions
         from terminal_backends.process_registry import process_registry as _pr
         last_orphan_sweep = None
         while self._running:
@@ -1650,6 +1641,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     await asyncio.to_thread(self._sweep_orphaned_completion_ledgers)
                 # Pattern events also need an idle consumer; foreground turns are optional.
                 await self._drain_watch_notifications(_pr.completion_queue)
+                await drain_awaited_completions(self)
                 # Process completions remain owned by their per-process watchers.
                 requeue = []
                 async_events = []
@@ -1794,6 +1786,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             "parent_session_id": (
                 watcher.get("parent_session_id") or getattr(session, "parent_session_id", "") or ""
             ),
+            **live_event_fields(session),
         }
 
     def _format_process_final_message(self, session_id: str, session, notify_mode: str) -> str:
@@ -1879,7 +1872,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         while True:
             await asyncio.sleep(retry_interval)
             session = process_registry.get(session_id)
-            if session is None:
+            if session is None or getattr(session, "wait_given_up", False):
                 break
             surface = should_surface_notification({
                 "owner_task_id": getattr(session, "owner_task_id", ""),
@@ -1947,7 +1940,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     if notification_state(completion_evt) is not None:
                         # Its durable obligation is recovered by the idle drain; never replace an
                         # uncertain admission with an untracked plain send.
-                        process_registry.completion_queue.put({**completion_evt, "_process_completion_recovery": True})
+                        queue = (process_registry.awaited_completion_queue if completion_evt.get("awaited")
+                                 else process_registry.completion_queue)
+                        queue.put({**completion_evt, "_process_completion_recovery": True})
                         break
                     logger.warning(
                         "Process watcher: completion for %s was refused %d times; falling back to the "

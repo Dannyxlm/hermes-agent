@@ -29,6 +29,7 @@ from pathlib import Path
 
 from hermes_cli.sqlite_safe_read import connect_tracked
 from persistence_assembly import session_file_reads
+from session_rules.launches import WAIT_LIMIT_S
 from sqlite_support import read_only_db_uri
 
 LAUNCH_PREFIX = "thread:"
@@ -44,6 +45,12 @@ MARKER_TTL_S = 7 * 24 * 3600
 CLAIM_STALE_S = 120
 #: Admission outcome -> thread status.
 SETTLED = {"completed": "done", "failed": "failed", "interrupted": "stopped", "cancelled": "stopped"}
+#: No result is due yet. ``waiting``: the turn is over, and a background process it started still owes it another.
+WORKING = frozenset({"queued", "running", "waiting"})
+#: How a launch's terminal cause reads in a note to the lead.
+_ENDED = {"success": "finished (success)", "error": "finished (error)", "owner_restart": "was stopped by a gateway restart",
+          "user_stop": "was stopped", "parent_stop": "was stopped", "failed_start": "failed to start"}
+_FOLLOW_UP = {"cancelled": "did not run", "interrupted": "was cut off", "failed": "failed"}
 
 # The framing ``thread_tool`` puts around a brief or a follow-up: a header naming the launching chat and a
 # fixed footer on the brief. Neither says what the work is about.
@@ -247,15 +254,76 @@ def launch_of(conn, profile: str, ids) -> dict | None:
     return dict(row) if row else None
 
 
+_TURN = ("seq", "admission_id", "request_id", "status", "outcome", "generation", "target_session_id")
+_WAIT = ("process_id", "title", "awaited", "awaited_at", "released_at", "release_reason", "continuation_admission_id",
+         "finished_at", "terminal_cause")
+
+
 def admissions(conn, ids) -> list[dict]:
+    """These chats' turns in queue order. ``waits`` are the background processes a brief is or was owed a result for,
+    and ``root`` is the brief a follow-up reports one to. One statement, so a turn and its waits are one snapshot:
+    read apart, a brief that armed a wait and ended in between would look done."""
     ids = list(ids)
-    return [dict(r) for r in conn.execute(
-        "SELECT seq, admission_id, request_id, status, outcome, generation, target_session_id FROM session_admissions "
-        f"WHERE target_session_id IN ({_marks(ids)}) ORDER BY seq", ids)]
+    turn = ", ".join(f"a.{name}" for name in _TURN)
+    chats = f"FROM session_admissions a {{waits}}WHERE a.target_session_id IN ({_marks(ids)}) ORDER BY a.seq"
+    try:
+        found = conn.execute(
+            f"SELECT {turn}, a.principal_id, w.launch_id, w.backend_ref AS process_id, "
+            + ", ".join(f"w.{name}" for name in _WAIT[1:]) + " "
+            + chats.format(waits="LEFT JOIN work_launches w ON w.root_admission_id=a.admission_id ")
+            + ", w.awaited_at, w.launch_id", ids).fetchall()
+    except sqlite3.OperationalError as exc:
+        if not str(exc).lower().startswith(("no such column", "no such table: work_launches")):
+            raise  # a store from before waits
+        return [{**dict(row), "waits": [], "root": None}
+                for row in conn.execute(f"SELECT {turn} {chats.format(waits='')}", ids)]
+    rows, automatic = {}, set()
+    for row in found:
+        entry = rows.setdefault(row["admission_id"], {**{name: row[name] for name in _TURN}, "waits": [], "root": None})
+        if str(row["principal_id"]).startswith("automation:"):
+            automatic.add(row["admission_id"])
+        if row["launch_id"] is not None:
+            entry["waits"].append({name: row[name] for name in _WAIT})
+    for row in rows.values():
+        for wait in row["waits"]:
+            turn_id = wait["continuation_admission_id"]
+            if wait["release_reason"] == "admitted" and turn_id in automatic:
+                rows[turn_id]["root"] = row["admission_id"]  # the newest one, when it carries several results
+    return list(rows.values())
 
 
 def tool_sent(admission: dict) -> bool:
     return str(admission.get("request_id") or "").startswith(REQUEST_PREFIX)
+
+
+def thread_owned(admission: dict) -> bool:
+    """The lead is behind this turn: its tool sent it, or it reports a background result to one its tool sent."""
+    return tool_sent(admission) or admission.get("root") is not None
+
+
+def follow_ups(row: dict, rows: list[dict]) -> list[dict]:
+    """The turns that got this brief's background results, in queue order: its own, or a person's that read one."""
+    linked = {wait["continuation_admission_id"] for wait in row.get("waits", ())} - {None}
+    return [turn for turn in rows if linked and turn["admission_id"] in linked]
+
+
+def open_waits(rows: list[dict]) -> list[dict]:
+    return [wait for row in rows for wait in row.get("waits", ()) if wait["awaited"]]
+
+
+def waiting_on(rows: list[dict]) -> list[dict]:
+    """What these turns wait on, as the ``thread`` tool shows it."""
+    return [{"kind": "process", "id": wait["process_id"], "title": wait["title"], "since": int(wait["awaited_at"] or 0)}
+            for wait in open_waits(rows)]
+
+
+def briefs_of(rows: list[dict], turn_ids) -> list[str]:
+    """The briefs that are over once these turns are: the turns themselves, or the ones they reported to. A brief
+    still owed another result is not over."""
+    return [row["admission_id"] for row in rows
+            if (tool_sent(row) and row["admission_id"] in turn_ids)
+            or (not open_waits([row]) and any(wait["release_reason"] == "admitted"
+                                              and wait["continuation_admission_id"] in turn_ids for wait in row["waits"]))]
 
 
 def admission_status(admission: dict | None) -> str:
@@ -263,6 +331,24 @@ def admission_status(admission: dict | None) -> str:
         return "idle"
     live = {"queued": "queued", "started": "running", "unknown": "paused"}.get(admission["status"])
     return live or SETTLED.get(str(admission.get("outcome") or ""), "failed")
+
+
+def turn_status(row: dict | None, rows: list[dict]) -> str:
+    """How one turn stands among its chat's ``rows``. A brief is done only when every background result it is owed has
+    been reported, and then reads as its last follow-up ended."""
+    own = admission_status(row)
+    if row is None or own != "done":
+        return own
+    later = follow_ups(row, rows)
+    states = {turn["status"] for turn in later}
+    for state, status in (("unknown", "paused"), ("started", "running"), ("queued", "queued")):
+        if state in states:
+            return status
+    if any(wait["release_reason"] == "stopped" for wait in row.get("waits", ())):
+        return "stopped"
+    if open_waits([row]):
+        return "waiting"
+    return admission_status(later[-1]) if later else own
 
 
 def thread_status(rows: list[dict]) -> str:
@@ -274,7 +360,13 @@ def thread_status(rows: list[dict]) -> str:
         return "paused"  # a restart cut a turn off; the chat's queue waits until it is resolved
     if "queued" in states:
         return "queued"
-    return admission_status(rows[-1]) if rows else "idle"
+    if open_waits(rows):
+        return "waiting"
+    if not rows:
+        return "idle"
+    newest = rows[-1]
+    brief = next((row for row in rows if row["admission_id"] == newest["root"]), newest) if newest.get("root") else newest
+    return turn_status(brief, rows)
 
 
 def pinned(rows: list[dict], admission_id: str | None = None) -> dict | None:
@@ -292,7 +384,7 @@ def last_reply(conn, ids) -> str:
     return row[0] if row else ""
 
 
-def outcome(conn, admission: dict, ids) -> dict:
+def outcome(conn, admission: dict) -> dict:
     """What a settled admission produced: its final reply, error and usage, from the committed result."""
     result = session_file_reads(conn).committed_result(admission["admission_id"])
     out = {"final_response": result.get("final_response") or "", "error": result.get("error")
@@ -303,6 +395,49 @@ def outcome(conn, admission: dict, ids) -> dict:
     if not result:
         out["error"] = "The committed result for this admission is unavailable; read the transcript for context."
     return out
+
+
+def chain_outcome(conn, row: dict, rows: list[dict]) -> dict:
+    """What a brief produced: ``outcome`` over it and its follow-ups. The last reply that says something is the final
+    one and the others are ``earlier``, newest first. ``notes`` say what became of a background process whose result
+    no turn reported."""
+    turns = [row, *(turn for turn in follow_ups(row, rows) if turn["outcome"] != "cancelled")]
+    results = [outcome(conn, turn) for turn in turns]
+    replies = [result["final_response"] for result in reversed(results) if result["final_response"].strip()]
+    out = {"final_response": replies[0] if replies else "", "error": results[-1]["error"]}
+    usage = dict(results[-1].get("usage", {}))
+    for name in ("api_calls", "estimated_cost_usd"):
+        spent = [result["usage"][name] for result in results if name in result.get("usage", {})]
+        if spent:
+            usage[name] = sum(spent)
+    notes = [note for note in (_wait_note(conn, row, wait, rows) for wait in row["waits"]) if note]
+    out.update({name: value for name, value in (("usage", usage), ("earlier", replies[1:]), ("notes", notes)) if value})
+    return out
+
+
+def _wait_note(conn, row: dict, wait: dict, rows: list[dict]) -> str | None:
+    """One line on a background process of this brief whose result no turn reported; None when one did."""
+    name = "`" + " ".join((wait["title"] or wait["process_id"] or "a background process").replace("`", "'").split()) + "`"
+    ended = f"{name} {_ENDED.get(wait['terminal_cause'], 'ended')}"
+    reason = wait["release_reason"]
+    turn = next((turn for turn in rows if turn["admission_id"] == wait["continuation_admission_id"]), None)
+    if turn is not None:
+        missed = _FOLLOW_UP.get(turn["outcome"] or "")
+        return f"{ended}, but its follow-up {missed}. Its output is kept for 7 days." if missed else None
+    if reason in {"root_ended", "stopped"}:
+        if wait["finished_at"] is None:
+            return f"Still running: {name}."
+        return f"{ended}, but its follow-up did not run. Its output is kept for 7 days." if reason == "root_ended" else None
+    if reason == "consumed":
+        # Read inside the brief's own turn, its answer covers it. Only a later release needs a word.
+        settled = session_file_reads(conn).settled_at(row["admission_id"])
+        if settled is None or wait["released_at"] <= settled:
+            return None
+        return (f"{ended}." if ended.endswith("was stopped") else
+                f"{ended}. Another message read its output, so the result is reported there.")
+    return {"lost": f"A restart cut {name} loose, so its exit status and output were not captured.",
+            "ceiling": f"{name} was still running after {WAIT_LIMIT_S // 3600} hours, so the thread stopped waiting for it.",
+            "undeliverable": f"{ended}, but its result could not be delivered to the thread."}.get(reason)
 
 
 # ── delivery markers ─────────────────────────────────────────────────────────────────────────
@@ -348,7 +483,7 @@ def mark_needs_lead(home: Path, admission_id: str, status: str) -> None:
 
 def unacknowledged(home: Path, rows: list[dict]) -> list[str]:
     return [row['admission_id'] for row in rows
-            if tool_sent(row) and needs_lead(home, row['admission_id'], admission_status(row))]
+            if tool_sent(row) and needs_lead(home, row['admission_id'], turn_status(row, rows))]
 
 
 def claim(home: Path, admission_id: str, status: str, now: float | None = None) -> bool:
@@ -386,7 +521,7 @@ def prune_markers(home: Path, now: float | None = None) -> None:
 
 def wake_state(launcher_home: Path, launcher_profile: str, launcher_ids, now: float | None = None,
                launch_rows: list[dict] | None = None, *, readers: WakeReaders | None = None):
-    """The wake's whole read: (results to hand back, how many tool-sent turns are still queued or running)."""
+    """The wake's whole read: (results to hand back, how many tool-sent turns are still being worked on)."""
     now = time.time() if now is None else now
     out, working = [], 0
     by_profile = {}
@@ -415,10 +550,10 @@ def wake_state(launcher_home: Path, launcher_profile: str, launcher_ids, now: fl
                 current = tip(conn, launch["child_session_id"])
                 title = conn.execute("SELECT title FROM sessions WHERE id=?", (current,)).fetchone()
                 for admission in history:
-                    status = admission_status(admission)
                     if not tool_sent(admission):
                         continue
-                    if status in {"queued", "running"}:
+                    status = turn_status(admission, history)
+                    if status in WORKING:
                         working += 1
                         continue
                     if delivered(launcher_home, admission["admission_id"], status):
@@ -427,6 +562,6 @@ def wake_state(launcher_home: Path, launcher_profile: str, launcher_ids, now: fl
                             "admission_id": admission["admission_id"], "status": status,
                             "thread_status": thread_status(history)}
                     if status != "paused":
-                        item.update(outcome(conn, admission, ids))
+                        item.update(chain_outcome(conn, admission, history))
                     out.append(item)
     return out, working

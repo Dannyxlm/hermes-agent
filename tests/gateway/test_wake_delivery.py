@@ -328,7 +328,7 @@ def test_completion_delivery_permanent_refusal_settles_receipt_and_survives_valu
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
     from gateway.wake import WakeNotAccepted
-    from tools import process_registry_delivery
+    from gateway import process_completion_delivery
 
     async def run():
         gw = GatewayRunner(GatewayConfig())
@@ -353,7 +353,7 @@ def test_completion_delivery_permanent_refusal_settles_receipt_and_survives_valu
             receipt_calls.append((ev.get("session_id"), status, reason))
             return True
 
-        monkeypatch.setattr(process_registry_delivery, "settle_notification", ok_settle)
+        monkeypatch.setattr(process_completion_delivery, "settle_notification", ok_settle)
         res = await gw._deliver_completion_notification_scoped("[result]", dict(evt))
         assert res is None
         assert receipt_calls == [("proc_409_r", "terminal", "permission_denied")]
@@ -365,7 +365,7 @@ def test_completion_delivery_permanent_refusal_settles_receipt_and_survives_valu
         def bad_settle(_ev, _status, **_kw):
             raise ValueError("corrupt process result path")
 
-        monkeypatch.setattr(process_registry_delivery, "settle_notification", bad_settle)
+        monkeypatch.setattr(process_completion_delivery, "settle_notification", bad_settle)
         with caplog.at_level(logging.WARNING):
             res_err = await gw._deliver_completion_notification_scoped("[result]", dict(evt))
         assert res_err is None

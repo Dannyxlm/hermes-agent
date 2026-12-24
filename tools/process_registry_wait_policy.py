@@ -21,10 +21,12 @@ from __future__ import annotations
 import logging
 import threading
 
-from agent.delegation_context import is_delegated_child_process_context
-from gateway.session_context import get_session_env
+from agent.delegation_context import is_delegated_child_context, is_delegated_child_process_context
+from gateway.session_context import async_delivery_supported, get_session_env
+from gateway.session_finite import current_continuation, is_finite_turn
 from tools.file_tools_read_tracking import is_programmatic_read
-from tools.terminal_tool_background import session_accepts_notify
+from tools.process_waits import ARMED, EXITED, NOT_NEEDED, arm_for_turn, claim_notify, notifications_start_turns, refusal_note
+from tools.terminal_tool_background import _register_completion_watcher, _stamp_gateway_routing, session_accepts_notify
 from utils import env_var_enabled, is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -84,26 +86,13 @@ def _can_deliver_completion() -> bool:
     """Whether a completion notice for this session can reach the agent that is waiting.
 
     Finite turns (non-interactive ``hermes chat -q`` / ``-z``, as ``delegate_task`` decides inline execution) end
-    the run when the turn ends, so a promised notice would never arrive."""
-    from agent.delegation_context import is_delegated_child_context
-    from gateway.session_context import async_delivery_supported, get_session_env
-    from gateway.session_finite import finite_turn_required
-    finite = finite_turn_required()
-    if finite is True or (finite is None and get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1"):
+    the run when the turn ends, so a promised notice would never arrive, unless the gateway can start another turn
+    for the same work (a thread's brief, a thread update in a lead chat)."""
+    if is_finite_turn() and current_continuation().mode == "none":
         return False
     if not async_delivery_supported() or is_delegated_child_context():
         return False
-    # ``off`` drains the completion but never starts the agent turn (CLI, TUI and gateway alike). The
-    # gateway also honours the HERMES_BACKGROUND_NOTIFICATIONS override; either one saying off is off.
-    from hermes_cli.config import cfg_get
-    try:
-        from gateway.platforms._shared import platform_gate_env
-        modes = (platform_gate_env("HERMES_BACKGROUND_NOTIFICATIONS"),
-                 cfg_get(_effective_config(), "display", "background_process_notifications"))
-    except Exception:
-        logger.debug("background_process_notifications unreadable; assuming on", exc_info=True)
-        return True
-    return not any(m is False or str(m or "").strip().lower() == "off" for m in modes)
+    return notifications_start_turns()
 
 
 def foreground_wait_can_be_handed_off() -> bool:
@@ -149,29 +138,12 @@ def _caller_receives_completion(session) -> bool:
     return ProcessRegistry._owns_event(evt, caller_key, None, False) and should_surface_notification(evt)
 
 
-def _claim_notify_if_running(registry, session) -> bool:
-    """Set ``notify_on_complete`` unless the exit already won; False means it did.
-
-    ``_move_to_finished`` claims the finish under ``registry._lock`` and reads the flag afterwards to
-    decide whether to queue the completion, so flipping it under the same lock while the session is
-    still in ``_running`` guarantees the exit publication sees it."""
-    with registry._lock:
-        if session._finish_claimed or session.id not in registry._running:
-            return False
-        session.notify_on_complete = True
-        return True
-
-
 def _promote(registry, session) -> None:
-    """Wire completion delivery for a process just claimed by ``_claim_notify_if_running``.
+    """Wire completion delivery for a process just claimed by ``claim_notify``.
 
     CLI, TUI/Desktop and ``hermes chat -q`` drain ``completion_queue``, which the exit path fills
     whenever the flag is set. The messaging gateway delivers only through a per-process watcher, so a
-    process started silently also needs the chat routing stamped and a watcher armed."""
-    from tools.terminal_tool_background import _register_completion_watcher, _stamp_gateway_routing
-    from gateway.session_context import get_session_env
-    if not session.watcher_platform:
-        _stamp_gateway_routing(session, get_session_env)
+    process started silently also needs a watcher armed."""
     # watcher_interval is set only by _register_completion_watcher: 0 means no watcher yet.
     if session.watcher_platform and not session.watcher_interval:
         _register_completion_watcher(registry, session, session.session_key)
@@ -205,12 +177,19 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
         return result
     if not _caller_receives_completion(session):
         return result  # the completion would reach its owner, not this caller: keep plain polling
-    if not session.notify_on_complete:
-        if not _claim_notify_if_running(process_registry, session):
-            # Exited between the wait/poll and this check, before the flag was set: no completion
-            # was queued, so hand back the exit itself instead of promising a message.
-            _forget(session.id)
-            return process_registry.poll(session_id) if action == "poll" else process_registry.wait(session_id, timeout=5)
+    was_notifying = session.notify_on_complete
+    if not session.watcher_platform:  # before the flag is set: an exit right after it publishes with this route
+        _stamp_gateway_routing(session, get_session_env)
+    state = arm_for_turn(process_registry, session)
+    if state == EXITED or (state == NOT_NEEDED and not was_notifying and not claim_notify(process_registry, session)):
+        # Exited between the wait/poll and this check, before the flag was set: no completion
+        # was queued, so hand back the exit itself instead of promising a message.
+        _forget(session.id)
+        return process_registry.poll(session_id) if action == "poll" else process_registry.wait(session_id, timeout=5)
+    if state not in (NOT_NEEDED, ARMED):
+        result["notify_unsupported"] = refusal_note(state)
+        return result
+    if state == ARMED or not was_notifying:
         _promote(process_registry, session)
     note = _STOP_NOTE.format(sid=session.id)
     result["notify_on_complete"] = True

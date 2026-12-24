@@ -12,7 +12,7 @@ import sqlite3
 from dataclasses import fields
 from typing import Any, Mapping
 
-from persistence.authority.admissions import AdmissionRecord, ClaimedAdmission
+from persistence.authority.admissions import AdmissionRecord, ClaimedAdmission, SettledAdmission
 from persistence.authority.vocabulary import STEERING, admission_fingerprint, retry_input
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal, FenceStale, StaleFenceKind, UnknownExecution
@@ -105,9 +105,15 @@ def record(row: Mapping[str, Any]) -> AdmissionRecord:
     )
 
 
-def claimed(row: Mapping[str, Any], mark: int, queued_owner_epoch: Any) -> ClaimedAdmission:
+def claimed(row: Mapping[str, Any], mark: int, queued_owner_epoch: Any, root: str | None) -> ClaimedAdmission:
     base = record(row)
-    return ClaimedAdmission(**{f.name: getattr(base, f.name) for f in fields(AdmissionRecord)}, transcript_mark=mark, queued_owner_epoch=queued_owner_epoch)
+    return ClaimedAdmission(**{f.name: getattr(base, f.name) for f in fields(AdmissionRecord)}, transcript_mark=mark,
+                            queued_owner_epoch=queued_owner_epoch, root_admission_id=root)
+
+
+def settled(row: Mapping[str, Any], cancelled_follow_ups: tuple[str, ...]) -> SettledAdmission:
+    base = record(row)
+    return SettledAdmission(**{f.name: getattr(base, f.name) for f in fields(AdmissionRecord)}, cancelled_follow_ups=cancelled_follow_ups)
 
 
 def admission(authority: Mapping[str, Any], admission_id: Any) -> dict[str, Any]:

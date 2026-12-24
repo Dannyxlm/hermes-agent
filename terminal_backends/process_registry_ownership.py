@@ -52,6 +52,30 @@ class ProcessOwnershipMixin:
             own_process_groups([pty_proc.pid])
             session._owned_pgid = pty_proc.pid
 
+    def transfer_ownership(self, session_id: str, *, from_owner: str, to_owner: str, to_task_id: str, to_session_key: str,
+                           note: str = "", parent_session_id: str | None = None, awaited: bool | None = None,
+                           notify_on_complete: bool | None = None) -> Any:
+        """Move a RUNNING process from one owner to another under the registry lock. Ownership is the ``owner_task_id``
+        field: completion notices are stamped from it at exit time and teardown kills by it, so flipping it here is the
+        whole transfer. The routing and notify flags given (None keeps the current one) change in the same step, so an
+        exit sees all of them or none. Returns the session, or None when it is unknown, already exited, or not owned by
+        ``from_owner`` (the caller must not report a transfer that did not happen)."""
+        session = self.get(session_id)
+        given = {"parent_session_id": parent_session_id, "awaited": awaited, "notify_on_complete": notify_on_complete}
+        with self._lock:
+            if session is None or session.exited or session._finish_claimed or session.owner_task_id != from_owner:
+                return None
+            session.owner_task_id = to_owner
+            session.task_id = to_task_id
+            session.session_key = to_session_key
+            session.handoff_note = note
+            for name, value in given.items():
+                if value is not None:
+                    setattr(session, name, value)
+            if awaited:
+                session.wait_given_up = False  # its new brief's watcher must outlive the one that gave it up
+            return session
+
     def _take_handoff_group(self, session: Any, proc: subprocess.Popen) -> None:
         """A foreground command that yields to background hands its supervised group over with the
         pipe (LocalEnvironment._run_bash): the job keeps it, unless jobs here must outlive us.
