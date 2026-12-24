@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import Optional
 
+from gateway.session_context import get_session_env
+from gateway.session_finite import current_continuation
+from tools.process_waits import arm_handoff
+from tools.terminal_tool_background import _register_completion_watcher, _stamp_gateway_routing
+
 _MAX_HANDOFFS_PER_CHILD = 3
 
 
@@ -34,14 +39,42 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
     note = str(args.get("data") or "").strip()
     if not note:
         return {"error": "handoff requires `data`: one sentence saying what the process is for and what the parent should do with its result."}
-    session = process_registry.transfer_ownership(
-        session_id, from_owner=str(task_id or ""), to_owner=parent_owner,
-        to_task_id=_resolve_container_task_id(parent_owner),
-        to_session_key=str(getattr(parent, "session_id", "") or ""), note=note)
+    transfer = {"from_owner": str(task_id or ""), "to_owner": parent_owner,
+                "to_task_id": _resolve_container_task_id(parent_owner), "note": note}
+    parent_session_id = str(getattr(parent, "session_id", "") or "")
+    refusal = ""
+    if _answers_a_brief(parent):
+        session, refusal = _hand_to_thread(process_registry, session_id, parent_session_id, transfer)
+    else:
+        session = process_registry.transfer_ownership(session_id, to_session_key=parent_session_id, **transfer)
     if session is None:
         return {"error": f"cannot hand off {session_id}: not a running process you own (already exited? read its result "
                          "with poll/log and report it instead)."}
     handed.append({"session_id": session.id, "command": session.command, "note": note})
+    if refusal:
+        return {"status": "handed_off", "session_id": session.id, "command": session.command, "notify_on_complete": False,
+                "note": "Your parent now owns this process, but it will NOT be told when it exits: it must wait on it "
+                        "(process_manage wait) before it ends its turn. Say so in your final answer, with the session_id."}
     return {"status": "handed_off", "session_id": session.id, "command": session.command,
             "note": "Your parent now owns this process and will receive its completion; you will not. Mention the handoff "
                     "in your final answer."}
+
+
+def _answers_a_brief(parent) -> bool:
+    """The parent is the agent of a thread's turn, not a subagent in between."""
+    grandparent = getattr(parent, "_delegate_parent_ref", None)
+    return current_continuation().root_admission_id is not None and not (callable(grandparent) and grandparent())
+
+
+def _hand_to_thread(process_registry, session_id: str, parent_session_id: str, transfer: dict):
+    """The thread's turn may end while the process runs: record that its brief waits, and route the exit to the thread's
+    chat. A subagent's own spawn was given no route and no watcher, so both are made here."""
+    session = process_registry.get(session_id)
+    if session is not None and not session.watcher_platform:
+        _stamp_gateway_routing(session, get_session_env)
+    session, refusal = arm_handoff(process_registry, session_id, parent_session_id=parent_session_id, **transfer)
+    if session is not None and not refusal:
+        if session.watcher_platform and not session.watcher_interval:
+            _register_completion_watcher(process_registry, session, session.session_key)
+        process_registry._write_checkpoint()
+    return session, refusal

@@ -1794,6 +1794,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             "parent_session_id": (
                 watcher.get("parent_session_id") or getattr(session, "parent_session_id", "") or ""
             ),
+            # A thread's process may have been handed over since the watcher was built.
+            **({"session_key": session.session_key, "parent_session_id": session.parent_session_id}
+               if getattr(session, "awaited", False) else {}),
         }
 
     def _format_process_final_message(self, session_id: str, session, notify_mode: str) -> str:

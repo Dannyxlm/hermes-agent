@@ -83,19 +83,20 @@ def test_skills_cache_isolates_profiles_and_kanban_and_invalidates_on_write(tmp_
     assert c1 == c2
 
 
-def test_thread_turn_disables_background_notify_while_non_thread_keeps_it():
-    """Tool-sent thread turns (request_id starting with 'thread-') disable post-turn
-    notify_on_complete so threads don't stall at done; non-thread turns (chat -q, lead-chat
-    thread_update) keep normal async delivery."""
+def test_thread_turn_notifies_only_when_its_brief_can_wait():
+    """Tool-sent thread turns (request_id starting with 'thread-') keep notify only when the brief can be recorded as
+    waiting (threads.waiting), so a thread never reads done while its process runs; non-thread turns (chat -q,
+    lead-chat thread_update) keep normal async delivery."""
     from gateway.session_context import clear_session_vars, set_session_vars
     from gateway.session_display import submission_turn_scope
+    from gateway.session_finite import TurnContinuation, continuation_scope
     from tools.terminal_tool_background import _apply_async_support
 
     tokens = set_session_vars(
         platform="local", chat_id="local-1", session_key="local-1", async_delivery=True
     )
     try:
-        # 1. Tool-sent thread turn -> notify disabled
+        # 1. Tool-sent thread turn that cannot wait -> notify disabled
         proc_thread = SimpleNamespace(id="proc_thread", watcher_platform="")
         with submission_turn_scope("adm-1", "thread-create-abc"):
             rd: dict = {"status": "running", "notify_on_complete": True}
@@ -106,7 +107,16 @@ def test_thread_turn_disables_background_notify_while_non_thread_keeps_it():
         assert "poll" in rd.get("notify_unsupported", "").lower()
         assert proc_thread.watcher_platform == ""
 
-        # 2. Lead-chat thread_update turn -> notify preserved
+        # 2. The same turn with waiting on -> notify kept, watch patterns still dropped
+        proc_waiting = SimpleNamespace(id="proc_waiting", watcher_platform="")
+        with submission_turn_scope("adm-1", "thread-create-abc"), \
+                continuation_scope(TurnContinuation("processes", "adm-1", "adm-1", "local-1")):
+            rd = {"status": "running"}
+            assert _apply_async_support(proc_waiting, rd, True, ["READY"]) == (True, None)
+        assert "watch_patterns_ignored" in rd and "notify_unsupported" not in rd
+        assert proc_waiting.watcher_platform == "local"
+
+        # 3. Lead-chat thread_update turn -> notify preserved
         proc_lead = SimpleNamespace(id="proc_lead", watcher_platform="")
         with submission_turn_scope("adm-2", "thread_update:xyz"):
             rd2: dict = {"status": "running", "notify_on_complete": True}
