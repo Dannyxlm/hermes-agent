@@ -29,6 +29,7 @@ from gateway.restart import (
 )
 from gateway.run_shutdown import _log_suppressed, _send_error
 from gateway.run_startup_policy import _own_policy_envs
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, loop_heartbeat_forever,
@@ -1178,7 +1179,7 @@ class GatewayStartupMixin:
             try:
                 with _profile_runtime_scope(Path(profile_home)):
                     recovered += process_registry.recover_from_checkpoint()
-            except Exception:
+            except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the other profiles' go on; its waits stay open
                 logger.warning("Process checkpoint recovery for profile %r failed", profile_name, exc_info=True)
         return recovered
 

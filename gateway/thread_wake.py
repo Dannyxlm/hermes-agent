@@ -555,8 +555,9 @@ class Sweeper:
 
     _DISCOVER_CACHE_TTL_S = 300.0
 
-    def __init__(self, homes):
+    def __init__(self, homes, check_waits=None):
         self._homes = homes  # () -> [Path]: the served profiles' homes
+        self._check_waits = check_waits  # once per interval (``gateway.thread_waits``)
         self._retry: dict[tuple, tuple[float, float]] = {}  # (home, lead) -> (not before, backoff)
         self._pruned = 0.0
         self._last_full_scan: float | None = None
@@ -887,6 +888,12 @@ class Sweeper:
                 except Exception:  # health: allow BLE001 -- the owner's only thread-update loop must outlive a bad read
                     logger.warning("thread update sweep failed", exc_info=True)
                 if periodic:
+                    # Not in ``sweep``: a burst of hints repeats that within a second, and this needs time between looks.
+                    try:
+                        if self._check_waits is not None:
+                            self._check_waits()
+                    except Exception:  # health: allow BLE001 -- the updates go on without it
+                        logger.warning("thread wait check failed", exc_info=True)
                     next_periodic = time.monotonic() + interval
                 try:
                     self.recheck(seen=seen)
@@ -900,7 +907,8 @@ class Sweeper:
 
 def start(stop_event: threading.Event, homes) -> threading.Thread:
     from agent.memory_provider import spawn_context_thread
-    thread = spawn_context_thread(Sweeper(homes).run, args=(stop_event,), name="gateway-thread-wake")
+    from gateway.thread_waits import WaitReconciler  # it reaches the process registry, which imports ``hint`` from here
+    thread = spawn_context_thread(Sweeper(homes, WaitReconciler(homes).look).run, args=(stop_event,), name="gateway-thread-wake")
     thread.start()
     return thread
 

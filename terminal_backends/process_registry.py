@@ -215,6 +215,8 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
         # Results a thread's brief waits on. Only the gateway reads these: an open view of that chat would take one as
         # an ordinary notice, and the thread would never be continued.
         self.awaited_completion_queue: _queue_mod.Queue = _queue_mod.Queue()
+        self._deferred_entries: dict[str, dict] = {}
+        self.recovered_homes: set = set()
         # Durable delegation completions are NOT rehydrated here: this constructor runs at
         # import time in every process that touches the tools graph (cron clients, `hermes
         # sessions list`, workers), and restoring means writing the canonical ledger. The

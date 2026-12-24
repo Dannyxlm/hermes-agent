@@ -34,10 +34,10 @@ def parked_cross_home_notification(state):
     return state.get('status') == 'unknown' and state.get('reason') == PARKED_CROSS_HOME_REASON
 
 
-def result_path(session_id):
+def result_path(session_id, home=None):
     if not re.fullmatch(r'proc_[\w]+', session_id):
         raise ValueError('invalid process result id')
-    return get_hermes_home() / 'logs' / 'process-results' / f'{session_id}.json'
+    return (home or get_hermes_home()) / 'logs' / 'process-results' / f'{session_id}.json'
 
 
 def completion_event(session, *, durable=False):

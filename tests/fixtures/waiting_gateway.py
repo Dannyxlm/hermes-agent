@@ -232,7 +232,7 @@ class WaitingGateway:
         wait_until(process._completion_event.is_set, what=f"{name} ended")
 
     def end_adopted(self, name="job"):
-        """Let a job end that an earlier gateway started. This one holds no handle on it, only its pid."""
+        """Let a job end that an earlier gateway started, or that one which just crashed left behind."""
         [process] = [p for p in process_registry._running.values() if f"echo {name} built" in p.command]
         self._open(name)
         wait_until(lambda: not process_registry._is_host_pid_alive(process.pid), what=f"{name} ended")

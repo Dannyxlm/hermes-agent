@@ -13,6 +13,8 @@ import time
 
 import pytest
 
+from hermes_cli.config_backend import ConfigBackendUnavailable
+from terminal_backends import teardown_scope
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
@@ -216,3 +218,77 @@ class TestCheckpointReadopt:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+
+class TestOwnerOfARecoveredEntry:
+    """Every entry comes back under the profile that started it. The registry is shared, so any profile's file has it."""
+
+    @pytest.fixture
+    def homes(self, tmp_path, monkeypatch):
+        owner = tmp_path / "profiles" / "matisse"
+        owner.mkdir(parents=True)
+        (owner / "config.yaml").write_text("{}\n")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        return tmp_path, owner
+
+    @staticmethod
+    def _entry(owner):
+        return {"session_id": "proc_owned", "command": "build", "pid": 4242, "pid_scope": "host", "started_at": 1.0,
+                "owner_profile_home": str(owner), "task_id": "t1"}
+
+    def test_an_owner_that_cannot_be_loaded_puts_its_entry_off_and_keeps_it(self, registry, homes, monkeypatch):
+        launch, owner = homes
+        checkpoint = launch / "processes.json"
+        checkpoint.write_text(json.dumps([self._entry(owner)]))
+        probed = []
+        monkeypatch.setattr(registry, "_detached_host_fate", lambda pid, start: probed.append(pid) or "running")
+        with monkeypatch.context() as patched:
+            def unavailable(*_args, **_kwargs):
+                raise ConfigBackendUnavailable("synthetic offline backend")
+            patched.setattr(teardown_scope, "bind_profile_scope", unavailable)
+            assert registry.recover_from_checkpoint() == 0
+        assert registry.get("proc_owned") is None and probed == []
+        assert registry.deferred_ids() == {"proc_owned"}
+
+        registry._write_checkpoint()  # any later start or exit rewrites the file
+        assert json.loads(checkpoint.read_text()) == [self._entry(owner)]
+
+        assert registry.recover_from_checkpoint() == 1  # the next boot
+        assert registry.get("proc_owned") is not None and registry.deferred_ids() == set()
+
+    @pytest.mark.parametrize("named_by", ["event", "launcher"])
+    def test_a_saved_result_goes_to_the_profile_it_names(self, registry, homes, monkeypatch, named_by):
+        """A result the full disk kept in the checkpoint has no owner field of its own."""
+        launch, owner = homes
+        monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: launch)
+        event = {"_process_result_home": str(owner)} if named_by == "event" else {}
+        result = {"id": "proc_done", "command": "build", "started_at": 1.0, "output": "ok", "exit_code": 0,
+                  "launcher_profile": "matisse", "notification": {"status": "pending", "event": event}}
+        (launch / "processes.json").write_text(json.dumps([{"session_id": "proc_done", "completed_result": result}]))
+
+        assert registry.recover_from_checkpoint() == 0
+
+        assert (owner / "logs" / "process-results" / "proc_done.json").exists()
+        assert not (launch / "logs").exists() and registry.get("proc_done").exited
+
+    def test_a_result_that_still_cannot_be_saved_waits_for_the_next_boot(self, registry, homes, monkeypatch):
+        launch, _owner = homes
+        entry = {"session_id": "proc_done", "completed_result": {"id": "proc_done", "started_at": 1.0, "output": "ok"}}
+        (launch / "processes.json").write_text(json.dumps([entry]))
+
+        def full(record):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("terminal_backends.process_registry_checkpoint.save_completed_record", full)
+        registry.recover_from_checkpoint()
+        registry._write_checkpoint()
+        assert json.loads((launch / "processes.json").read_text()) == [entry]
+
+    def test_a_file_that_cannot_be_read_is_not_a_recovered_home(self, registry, homes):
+        launch, _owner = homes
+        (launch / "processes.json").write_text("[{")
+        registry.recover_from_checkpoint()
+        assert registry.recovered_homes == set()
+        (launch / "processes.json").write_text("[]")
+        registry.recover_from_checkpoint()
+        assert registry.recovered_homes == {launch}

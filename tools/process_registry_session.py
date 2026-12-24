@@ -65,6 +65,7 @@ class ProcessSession:
     # A thread's brief is owed this result: only the gateway's FIFO may deliver it. Whether it is
     # still owed is the owning profile's ``work_launches`` row, never this flag.
     awaited: bool = False
+    wait_given_up: bool = False  # that brief was told, a day on or on its lead's word, that no result will come
     completion_output_chars: int = 0            # Output chars the completion carries; 0 = COMPLETION_OUTPUT_CHARS
     watch_patterns: list[str] = field(default_factory=list)
     heartbeat_seconds: int = 0                  # 0 = off; else a "heartbeat" event every N s while running

@@ -1871,7 +1871,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         while True:
             await asyncio.sleep(retry_interval)
             session = process_registry.get(session_id)
-            if session is None:
+            if session is None or getattr(session, "wait_given_up", False):
                 break
             surface = should_surface_notification({
                 "owner_task_id": getattr(session, "owner_task_id", ""),

@@ -122,6 +122,17 @@ class ProcessFinishMixin:
         self._close_uncollected(session)
         return session if session.systemd_unit else None
 
+    def stop_waiting(self, session_id: str) -> None:
+        """No brief waits for this process any more, though it may run on. Its watcher ends with that: a watched
+        process holds up every idle restart."""
+        session = self.get(session_id)
+        if session is None:
+            return
+        session.awaited = session.notify_on_complete = False
+        session.wait_given_up = True
+        with owner_home_scope(session):
+            self._write_checkpoint()
+
     def _close_uncollected(self, session) -> None:
         """It ended while no gateway held its handle: there is no result, and a brief waiting for one is told so."""
         self._write_checkpoint()

@@ -161,3 +161,53 @@ def test_served_profile_process_checkpoint_is_recovered_at_startup(served, monke
     assert [w["session_id"] for w in registry.pending_watchers] == ["proc_alpha01"]
     # Idempotent across homes: the process-global registry already tracks it.
     assert runner._recover_secondary_process_checkpoints(registry) == 0
+
+
+def test_a_process_in_every_checkpoint_is_recovered_as_its_owners(served, monkeypatch):
+    """The registry is one for all profiles, so each profile's file lists every process. The launch profile's is read
+    first. What it takes back must still be filed with the profile that started it, where its result is looked for."""
+    from terminal_backends.process_registry import ProcessRegistry
+
+    started = {"started_at": 1.0, "session_key": "agent:alpha:telegram:dm:1001", "parent_session_id": "s",
+               "owner_profile_home": str(served.alpha), "notify_on_complete": True}
+    running = {**started, "session_id": "proc_alpha02", "pid": 4242, "pid_scope": "host", "command": "build",
+               "watcher_interval": 5}
+    done = {**started, "id": "proc_alpha03", "command": "lint", "output": "ok", "exit_code": 0, "notification": {
+        "status": "pending", "event": {"session_id": "proc_alpha03", "_process_result_home": str(served.alpha)}}}
+    for home in (served.root, served.alpha):
+        (home / "processes.json").write_text(json.dumps([
+            running, {"session_id": "proc_alpha03", "completed_result": done}]))
+    registry, homes = ProcessRegistry(), []
+    monkeypatch.setattr(registry, "_host_pid_is_ours", lambda pid, start: True)
+    monkeypatch.setattr(registry, "_detached_host_fate",
+                        lambda pid, start: homes.append(get_hermes_home()) or "running")
+
+    assert served.runner._recover_process_checkpoints(registry) == 1
+
+    assert homes == [served.alpha]
+    saved = {home: [p.stem for p in (home / "logs" / "process-results").glob("*.json")]
+             for home in (served.root, served.alpha)}
+    assert saved == {served.root: [], served.alpha: ["proc_alpha03"]}
+    assert registry.get("proc_alpha03").exited
+
+
+def test_a_profile_that_cannot_be_loaded_does_not_stop_the_recovery_of_the_others(served, monkeypatch):
+    """Its config backend is offline, which ends a CLI command (``SystemExit``) but may not end a gateway's boot."""
+    from gateway import run
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from terminal_backends.process_registry import ProcessRegistry
+
+    beta = served.root / "profiles" / "beta"
+    beta.mkdir()
+    bind = run._profile_runtime_scope
+
+    def scope(home, **how):
+        if home == served.alpha:
+            raise ConfigBackendUnavailable("synthetic offline backend")
+        return bind(home, **how)
+
+    monkeypatch.setattr(run, "_profile_runtime_scope", scope)
+    monkeypatch.setattr(run, "_multiplex_profile_homes", lambda config: [("alpha", served.alpha), ("beta", beta)])
+    registry = ProcessRegistry()
+    served.runner._recover_process_checkpoints(registry)
+    assert registry.recovered_homes == {served.root, beta}
