@@ -810,6 +810,11 @@ def _serve_host(stdin: Any, stdout: Any) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(description="Dashboard compute-host process").parse_args(argv)
+    # Attach agent.log / errors.log file handlers (never stdout, which carries JSONL frames)
+    # so compute-host GC pauses, freeze, and refreeze telemetry reach agent.log.
+    with contextlib.suppress(Exception):
+        from hermes_logging import setup_logging
+        setup_logging()
     run_host()
     return 0
 
