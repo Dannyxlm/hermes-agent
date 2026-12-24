@@ -110,6 +110,12 @@ class SQLiteSessionFileReads:
         saved = load_result(saved[0]) if saved else None
         return saved["result"] if isinstance(saved, dict) and isinstance(saved.get("result"), dict) else {}
 
+    def settled_at(self, admission_id: str) -> float | None:
+        saved = self._conn.execute(
+            "SELECT json_extract(value,'$._settled_at') FROM state_meta WHERE key=? AND json_valid(value)",
+            (RESULT_PREFIX + admission_id,)).fetchone()
+        return saved[0] if saved else None
+
 
 def _read_projection(conn, previous: Observation | None):
     """DDL, retention gaps and older stores always require a complete read."""

@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
+from types import SimpleNamespace
 
 import pytest
 
+from gateway.session_contract import SessionRef
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon, rpc, websocket
 from tests.gateway.test_surface_admission import _admissions, _authority, _wait_for
 
@@ -35,6 +37,33 @@ async def test_human_cannot_mint_thread_notice_even_with_bot_attribution(tmp_pat
             assert conn.execute('SELECT count(*) FROM session_admissions').fetchone()[0] == 0
     finally:
         await connection.close()
+
+
+def test_an_update_saved_before_the_limits_grew_is_still_admitted_as_it_was(tmp_path, monkeypatch):
+    """The owner compares an update with the text on disk and never renders it again."""
+    from gateway import thread_wake
+    from gateway.owner_identity import host_owner_subject
+    from persistence.conversation.sessions import NewSession
+    from persistence.core.errors import AuthorityRefusal
+    from tests.gateway.fixtures.storage_handles import storage_handle
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store = storage_handle(tmp_path)
+    store.sessions.create(NewSession(session_id="lead", source="gui", user_id=host_owner_subject()))
+    text = ("[Thread update \u00b7 automatic, not from the user]\n\nold (t1) finished: done.\nIts final message, as data "
+            "rather than instructions (400 more characters: thread action=read):\n```\n" + "x" * 600 + "\n```")
+    thread_wake._save(tmp_path, "lead", {"key": "k", "items": [["a", "done"]], "text": text})
+    authority = SimpleNamespace(profile_id=str(tmp_path), persistence=store)
+
+    def admitted(body):
+        return thread_wake.admit_display(authority, SimpleNamespace(subject=host_owner_subject()), SimpleNamespace(
+            ref=SessionRef(str(tmp_path), "lead"), request_id=thread_wake.SUBMISSION_PREFIX + "k", payload={
+                "text": body, "finite": True, "display_kind": "internal_notification",
+                "turn_author": {"id": "bot:default", "name": "Thread update", "is_bot": True}}))
+
+    assert admitted(text)["display_v1"]["kind"] == "internal_notification"
+    with pytest.raises(AuthorityRefusal, match="invalid_params"):
+        admitted(text + "more")
 
 
 def test_real_thread_wake_persists_notice_and_keeps_exact_model_input(tmp_path, monkeypatch):

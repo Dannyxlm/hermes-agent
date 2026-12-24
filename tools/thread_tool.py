@@ -67,7 +67,7 @@ WAIT_MANY_MAX = 12
 RUN_BUDGET_DEFAULT_S, RUN_BUDGET_MIN_S, RUN_BUDGET_MAX_S = 18_000, 60, 28_800
 DEFAULT_THREAD_OPTION = "build"
 REASONING = ["none", "minimal", "low", "medium", "high", "xhigh"]
-ACTIVE = {"running", "queued", "paused"}
+ACTIVE = ts.WORKING | {"paused"}  # a waiting thread holds a real job, so it counts towards the caps
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 #: Every automatic user-role row Hermes writes opens with a bracketed header (thread updates, scheduled wakes,
 #: process and delegation notices, compaction summaries, /heartbeat, /loop and /goal turns; a test pins the
@@ -567,7 +567,7 @@ async def _clear_paused(client, thread: Thread, rows: list[dict], force: bool) -
     for row in rows:
         if row["status"] != "unknown":
             continue
-        if not (ts.tool_sent(row) or force):
+        if not (ts.thread_owned(row) or force):
             raise ThreadError("thread_paused", (
                 "A restart cut off the user's own turn in that thread, and its queue waits on it. Ask the user to "
                 "open the thread and discard it, or pass force=true to discard it yourself."))
@@ -671,9 +671,9 @@ def _create(caller: Caller, args: dict) -> dict:
     status = "queued" if admission.get("status") == "queued" else "running"
     if reused:  # the replayed brief may have finished long ago: say how it stands
         with ts.reader(home) as conn:
-            row = next((r for r in ts.admissions(conn, ts.lineage(conn, sid))
-                        if r["admission_id"] == admission["admission_id"]), None)
-        status = ts.admission_status(row) if row is not None else status
+            rows = ts.admissions(conn, ts.lineage(conn, sid))
+        row = next((r for r in rows if r["admission_id"] == admission["admission_id"]), None)
+        status = ts.turn_status(row, rows) if row is not None else status
     out = {"thread_id": handle, "title": titled, "admission_id": admission["admission_id"], "status": status,
            "profile": profile, "model": model, "request_id": key}
     if "option" in route:
@@ -733,7 +733,7 @@ def _send_locked(caller: Caller, args: dict) -> dict:
     if earlier is not None:
         # An exact retry (a lost reply, or the same send twice in one turn) replays the first one and
         # acts on nothing: re-running an interrupt here would cancel the very message it queued.
-        return {"thread_id": thread.handle(caller), "title": thread.title, "status": ts.admission_status(earlier),
+        return {"thread_id": thread.handle(caller), "title": thread.title, "status": ts.turn_status(earlier, rows),
                 "admission_id": earlier["admission_id"], "request_id": key, "reused": True,
                 "note": "Already sent (same message in this turn): returned that send."}
     _check_unattended(caller)
@@ -747,15 +747,14 @@ def _send_locked(caller: Caller, args: dict) -> dict:
         snap, at = await _attach(client, thread)
         notes = []
         if cleared := await _clear_paused(client, at, rows, force):
-            _handed_back(caller, [row["admission_id"] for row in rows if row["admission_id"] in cleared and ts.tool_sent(row)])
+            _handed_back(caller, ts.briefs_of(rows, cleared))
             notes.append("Cleared a turn a gateway restart had cut off, so the thread's queue moves again.")
         if mode == "interrupt" and snap.get("running") and running is not None:
-            if ts.tool_sent(running) or force:
+            if ts.thread_owned(running) or force:
                 for row in queued:
                     await client.rpc("prompt.cancel", session_id=at.session_id, admission_id=row["admission_id"])
                 interrupted = await _interrupt_turn(client, at, running, force)
-                _handed_back(caller, [row["admission_id"] for row in [*queued, *([running] if interrupted else [])]
-                                     if ts.tool_sent(row)])
+                _handed_back(caller, ts.briefs_of(rows, [row["admission_id"] for row in [*queued, *([running] if interrupted else [])]]))
                 notes.append("Interrupted the turn you sent (and dropped what you had queued); this message runs "
                              "next, with the thread's history intact." if interrupted else
                              "The running turn changed, so it was left alone; this message was queued.")
@@ -782,18 +781,24 @@ def _report(caller: Caller, thread: Thread, admission: dict | None, cap: int) ->
         rows = ts.admissions(conn, thread.lineage) if conn is not None else []
         if admission is not None:
             admission = next((row for row in rows if row["admission_id"] == admission["admission_id"]), admission)
-        status = ts.admission_status(admission)
+        status = ts.turn_status(admission, rows)
         out = {"thread_id": thread.handle(caller), "title": thread.title, "status": status,
                "thread_status": ts.thread_status(rows)}
+        if waiting := ts.waiting_on(rows):
+            out["waiting_on"] = waiting
         if admission is not None:
             out["admission_id"] = admission["admission_id"]
-            if not ts.tool_sent(admission):
+            if not ts.thread_owned(admission):
                 out["turn_by"] = "user"
         if status in {"done", "failed", "stopped"} and admission is not None and conn is not None:
-            result = ts.outcome(conn, admission, thread.lineage)
+            result = ts.chain_outcome(conn, admission, rows)
             out["final_response"], truncated = _cap(result["final_response"], cap)
             if truncated:
                 out["truncated"] = "use read with full=true for the whole message"
+            if result.get("earlier") and (room := cap - len(out["final_response"])) > 0:
+                out["earlier"], _ = _cap("\n\n".join(result["earlier"]), room)
+            if result.get("notes"):
+                out["notes"] = result["notes"]
             if result.get("error"):
                 out["error"] = str(result["error"])[:500]
             if result.get("usage"):
@@ -806,7 +811,7 @@ def _report(caller: Caller, thread: Thread, admission: dict | None, cap: int) ->
 
 def _mark_delivered(caller: Caller, thread: Thread, report: dict) -> None:
     if (thread.launch and thread.launch["launcher_session_id"] in caller.lineage
-            and report.get("admission_id") and report["status"] not in {"queued", "running", "idle"}):
+            and report.get("admission_id") and report["status"] not in ts.WORKING | {"idle"}):
         ts.mark_delivered(caller.home, report["admission_id"], report["status"])
 
 
@@ -829,7 +834,7 @@ def _wait(caller: Caller, args: dict) -> dict:
     deadline = started + timeout
     while True:
         reports = [_report(caller, thread, pins[thread.session_id], cap) for thread in threads]
-        settled = [r for r in reports if r["status"] not in {"queued", "running"}]
+        settled = [r for r in reports if r["status"] not in ts.WORKING]
         note = None if (first and settled) or len(settled) == len(reports) else _wait_ended(caller, deadline)
         if note == "":
             time.sleep(POLL_S)
@@ -894,6 +899,8 @@ def _read(caller: Caller, args: dict) -> dict:
         messages.append(item)
     out = {"thread_id": thread.handle(caller), "title": thread.title, "status": ts.thread_status(history),
            "messages": messages}
+    if waiting := ts.waiting_on(history):
+        out["waiting_on"] = waiting
     if messages:
         out["next_after"] = messages[-1]["id"]
     # Transcript rows have no admission identity. A small tail (or identical reply text)
@@ -931,10 +938,11 @@ def _list(caller: Caller, args: dict) -> dict:
                 continue
             preview, _ = _cap(ts.last_reply(conn, ids), PREVIEW_CAP)
             profile = launch["child_profile"]
+            history = ts.admissions(conn, ids)
             out.append({
                 "thread_id": _handle(caller, profile, current),
                 "title": info["title"],
-                "status": ts.thread_status(ts.admissions(conn, ids)),
+                "status": ts.thread_status(history),
                 "profile": profile,
                 "model": info["model"],
                 "settled": bool(info["settled"]),
@@ -943,7 +951,9 @@ def _list(caller: Caller, args: dict) -> dict:
                 "last_activity_at": info["last_activity_at"],
                 "preview": preview,
             })
-            attention = ts.unacknowledged(caller.home, ts.admissions(conn, ids))
+            if waiting := ts.waiting_on(history):
+                out[-1]["waiting_on"] = waiting
+            attention = ts.unacknowledged(caller.home, history)
             if attention:
                 out[-1]["needs_lead"] = attention
     return {"threads": out}
@@ -1019,7 +1029,7 @@ def _settle(caller: Caller, args: dict) -> dict:
     _require_own(caller, thread, "settle")
     when_done = args.get("when_done") is True
     status = ts.thread_status(_rows(thread))
-    if status in {"running", "queued"} and not when_done:
+    if status in ts.WORKING and not when_done:
         raise ThreadError(
             "thread_busy",
             "That thread is still working: wait for it, stop it first, or pass when_done=true to settle once its turn finishes.",

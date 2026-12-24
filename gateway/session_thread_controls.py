@@ -6,19 +6,31 @@ the read stale and it is taken again, so the fences still hold at the instant th
 """
 import asyncio
 from dataclasses import asdict
+from pathlib import Path
 
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
 
 
+def _lead_is_behind(authority, ref, row):
+    """The lead's tool sent this turn, or it reports a background result to one the tool sent."""
+    from tools import thread_state
+    if thread_state.tool_sent(row):
+        return True
+    with thread_state.reader(Path(str(authority.profile_id))) as conn:
+        return conn is not None and any(
+            turn['admission_id'] == row['admission_id'] and thread_state.thread_owned(turn)
+            for turn in thread_state.admissions(conn, (row['target_session_id'],)))
+
+
 def _check_thread(authority, ref, control):
-    from tools.thread_state import LAUNCH_PREFIX, tool_sent
+    from tools.thread_state import LAUNCH_PREFIX
 
     row = next((row for row in authority._pending_rows(ref)
                 if row['admission_id'] == control['admission_id'] and row['status'] == 'started'), None)
     if row is None:
         raise AuthorityRefusal('stale_admission')
-    if not (tool_sent(row) or control['force']):
+    if not (control['force'] or _lead_is_behind(authority, ref, row)):
         raise AuthorityRefusal('permission_denied')
     store = authority_persistence(authority)
     launch = store.sessions.thread_launch(control['launch_id'])

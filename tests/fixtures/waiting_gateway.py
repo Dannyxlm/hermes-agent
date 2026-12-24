@@ -1,34 +1,41 @@
 """A gateway serving one or more profiles over their real stores, with a scripted model.
 
 Real: the runner, the session authorities and their queues, the process registry, its watchers, receipts and
-checkpoints, delivery, and the stop and boot phases. Replaced: the agent's turn, which runs the next script of its chat
-with the same turn scopes bound, and the wait between a watcher's polls.
+checkpoints, delivery, the lead's ``thread`` tool and thread updates, and the stop and boot phases. Replaced: the agent's
+turn, which runs the next script of its chat with the same turn scopes bound, the socket between a tool and the gateway,
+and the wait between a watcher's polls.
 """
 import asyncio
 import contextlib
 import json
 import os
 import shlex
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 from agent.client_lifecycle import ClientLifecycleMixin
-from gateway import run, systemd_scope
+from gateway import run, systemd_scope, thread_wake
 from gateway.config import GatewayConfig
+from gateway.owner_identity import host_owner_subject
 from gateway.run import GatewayRunner, _profile_runtime_scope
 from gateway.session_authorities import SessionAuthorities
 from gateway.session_authority import initialize_session_authority
-from gateway.session_contract import SessionActor, SessionRef, Submission
 from gateway.session_context import clear_session_vars, get_session_env, set_session_vars
+from gateway.session_contract import SessionActor, SessionRef, Submission
+from gateway.session_controls import AuthorityConnection
 from gateway.session_finite import current_continuation
 from gateway.session_local import create_local_session
 from gateway.session_local_recovery import recover_local_sessions
 from gateway.session_results import execution_result
+from hermes_cli.gateway_client import GatewayRPCError
 from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import NewMessage
 from persistence_assembly import open_persistence, profile_scope
 from terminal_backends.process_registry import ProcessRegistry, process_registry
 from tests.waiting import async_wait_until, wait_until
+from tools import thread_tool
+from tools.process_manage_tool import _handle_process
 from tools.process_registry_delivery import restore_process_completions
 from tools.terminal_tool import terminal_tool
 
@@ -41,9 +48,10 @@ class _Agent(ClientLifecycleMixin):
     def __init__(self, session_id):
         self.session_id = session_id
         self._process_owner_task_ids = {session_id}
+        self.interrupted = threading.Event()
 
     def interrupt(self, *_reason):
-        pass
+        self.interrupted.set()
 
     def close(self):
         self._close_task_resources(self.session_id)
@@ -76,7 +84,7 @@ class Chat:
     async def submit(self, text, *, request_id=None, finite=False, script=None):
         if script is not None:
             self.scripts.append(script)
-        actor = SessionActor("owner", self.authority.profile_id, _CAPABILITIES, "fixture")
+        actor = SessionActor(host_owner_subject(), self.authority.profile_id, _CAPABILITIES, "fixture")
         return await self.authority.submit(actor, Submission(
             request_id or text, self.ref, {"text": text, **({"finite": True} if finite else {})}, "queue"))
 
@@ -125,6 +133,7 @@ class WaitingGateway:
         for home in self.homes.values():
             home.mkdir(parents=True, exist_ok=True)
             (home / "config.yaml").write_text('database:\n  synchronous: "OFF"\n', encoding="utf-8")
+        monkeypatch.setattr(thread_tool, "_with_owner", self._with_owner)
         self.chats, self.jobs, self.runner = {}, [], None
         self._gates = self.root / "gates"
         self._gates.mkdir()
@@ -133,6 +142,7 @@ class WaitingGateway:
         """Start a gateway over whatever the last one left, as production does: authorities, then processes, then
         receipts, then the chats' queues."""
         ProcessRegistry.__init__(process_registry)
+        self.loop = asyncio.get_running_loop()
         multiplexed = len(self.homes) > 1
         self.runner = GatewayRunner(GatewayConfig(multiplex_profiles=multiplexed, sessions_dir=self.root / "sessions"))
         self.runner._handle_message = self._turn
@@ -161,16 +171,18 @@ class WaitingGateway:
             yield
 
     def chat(self, name, profile="default", *, thread=False):
-        """A new local chat; ``thread`` makes it one another chat's ``thread`` tool started."""
+        """A new local chat; ``thread`` makes it one another chat's ``thread`` tool started, or that of the given lead."""
         authority = self.authorities[profile]
-        actor = SessionActor("owner", authority.profile_id, _CAPABILITIES, "fixture")
+        actor = SessionActor(host_owner_subject(), authority.profile_id, _CAPABILITIES, "fixture")
         with self.scope(profile):
             ref = create_local_session(authority, actor, {
                 "request_id": name, "source": "gui", "model": "fixture", "toolsets": []})
         if thread:
             launch = "thread:" + ref.session_id
+            lead = thread if isinstance(thread, Chat) else SimpleNamespace(profile="default", id="lead")
             authority.persistence.sessions.record_launch(
-                launch, kind="lane", launcher_profile="default", launcher_session_id="lead", child_profile=profile)
+                launch, kind="lane", launcher_profile=lead.profile, launcher_session_id=lead.id, child_profile=profile,
+                title=name)
             authority.persistence.sessions.bind_launch(launch, child_session_id=ref.session_id)
         self.chats[ref.session_id] = chat = Chat(self, profile, ref.session_id)
         return chat
@@ -181,13 +193,16 @@ class WaitingGateway:
                     if key == c.route or event.source is c.authority.sessions[c.id].source)
         entry = self.runner.session_store.lookup_by_session_key(chat.route)
         chat.turns.append(SimpleNamespace(text=event.text, continuation=current_continuation()))
+        chat.agent.interrupted.clear()
         self.runner._running_agents[chat.route] = chat.agent
         self.runner._agent_cache[chat.route] = (chat.agent, "fixture")
         try:
             reply = await self._run(chat, entry.session_id, chat.scripts.pop(0)) if chat.scripts else "ok"
         finally:
             self.runner._running_agents.pop(chat.route, None)
-        execution_result.get()["result"] = {"final_response": reply, "messages": [], "completed": True}
+        stopped = chat.agent.interrupted.is_set()
+        execution_result.get()["result"] = {
+            "final_response": "" if stopped else reply, "messages": [], "completed": not stopped, "interrupted": stopped}
         return reply
 
     @staticmethod
@@ -198,6 +213,56 @@ class WaitingGateway:
             return await asyncio.to_thread(script) or "ok"
         finally:
             clear_session_vars(tokens)
+
+    # ── the lead ────────────────────────────────────────────────────────────
+
+    async def tool(self, lead, **args):
+        """The lead calls its ``thread`` tool."""
+        def call():
+            with self.scope(lead.profile):
+                return json.loads(thread_tool.thread_tool(args, parent_agent=SimpleNamespace(session_id=lead.id)))
+        return await asyncio.to_thread(call)
+
+    async def status(self, lead):
+        """What ``thread list`` says of the lead's only thread."""
+        [thread] = (await self.tool(lead, action="list"))["threads"]
+        return thread["status"]
+
+    async def update(self, lead):
+        """One look of the sweeper at this lead: the text of the update its turn got, or None when there was none."""
+        def look():
+            return thread_wake.deliver(self.homes[lead.profile].resolve(), lead.profile, lead.id)
+        if not await asyncio.to_thread(look):
+            return None
+        await lead.idle()
+        await asyncio.to_thread(look)  # the next look acknowledges it
+        return lead.turns[-1].text
+
+    async def _with_owner(self, home, subject, fn):
+        """``thread_tool._with_owner`` without the socket: the same frames, dispatched on the gateway's own loop."""
+        profile = next(name for name, path in self.homes.items() if path.resolve() == Path(home).resolve())
+        authority = self.authorities[profile]
+        connection = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {  # a native local grant
+            "provider": "local", "user_id": subject, "profile_id": authority.profile_id,
+            "instance_id": authority.instance_id, "capabilities": _CAPABILITIES})
+
+        async def dispatch(method, params):
+            with self.scope(profile):
+                return await connection.dispatch({"id": 1, "method": method, "params": params})
+
+        async def rpc(method, **params):
+            reply = await self._on_loop(dispatch(method, params))
+            if "error" in reply:
+                raise GatewayRPCError(reply["error"]["message"], code=reply["error"]["code"], data=reply["error"].get("data"))
+            return reply["result"]
+
+        try:
+            return await fn(SimpleNamespace(rpc=rpc))
+        finally:
+            await self._on_loop(connection.close())
+
+    async def _on_loop(self, coro):
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, self.loop))
 
     # ── processes ───────────────────────────────────────────────────────────
 
@@ -215,6 +280,24 @@ class WaitingGateway:
                 self.jobs.append(json.loads(terminal_tool(
                     self.job(name), background=True, task_id=get_session_env("HERMES_SESSION_CHAT_ID"), **args)))
             return "started, I will report when it is done"
+        return script
+
+    def works_until_stopped(self, chat, *first):
+        """A turn script: do ``first``, then work on until somebody interrupts the turn."""
+        def script():
+            for step in first:
+                step()
+            assert chat.agent.interrupted.wait(20), "nobody stopped the turn"
+        return script
+
+    @staticmethod
+    def reads(job, reply):
+        """A turn script: read the output of a job (``jobs[...]``, looked up when the turn runs) and answer."""
+        def script():
+            read = json.loads(_handle_process({"action": "wait", "session_id": job()["session_id"], "timeout": 20},
+                                              task_id=get_session_env("HERMES_SESSION_CHAT_ID")))
+            assert read["status"] == "exited" and "built" in read["output"], read
+            return reply
         return script
 
     @property
@@ -247,11 +330,13 @@ class WaitingGateway:
         self.runner._restore_secondary_completion_ledgers(self.homes.items())
 
     async def deliver(self, settle=True):
-        """What the gateway's watchers and its idle loop do once a process has ended, and the turns that start."""
+        """What the gateway's watchers and its idle loop do once a process has ended, and the turns that start. The
+        watcher of a job that still runs would never return, so it is left for later."""
         from gateway.process_completion_delivery import drain_awaited_completions
-        watchers = [{**w, "check_interval": 0} for w in process_registry.pending_watchers]
-        process_registry.pending_watchers.clear()
-        await asyncio.gather(*(self.runner._run_process_watcher(w) for w in watchers))
+        runs = {p.id for p in process_registry._running.values() if not p.detached}
+        ended = [w for w in process_registry.pending_watchers if w["session_id"] not in runs]
+        process_registry.pending_watchers[:] = [w for w in process_registry.pending_watchers if w["session_id"] in runs]
+        await asyncio.gather(*(self.runner._run_process_watcher({**w, "check_interval": 0}) for w in ended))
         await drain_awaited_completions(self.runner)
         await self.runner._drain_watch_notifications(process_registry.completion_queue)
         for chat in self.chats.values() if settle else ():

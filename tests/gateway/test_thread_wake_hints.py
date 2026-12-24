@@ -16,6 +16,7 @@ from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_contract import SessionRef
 from gateway.session_settlement_recovery import commit_and_publish
 from persistence.sqlite.authority._admission_store import admit_session_input, claim_session_input
+from tests.fixtures.thread_waits import ThreadLedger
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
 from tests.tools.test_thread_tool import DANNY, _db, call, thread
@@ -380,6 +381,71 @@ def test_running_sibling_title_survives_same_id_in_another_profile(home, owner):
     assert wake.Sweeper(lambda: [home]).sweep() == 1
     (update,) = owner.submits()
     assert 'finished here' in update['text'] and 'Still working: Iris sibling.' in update['text']
+
+
+def _item(name, final, **extra):
+    return {"thread_id": name, "profile": "default", "title": name, "status": "done", "final_response": final, **extra}
+
+
+def _quotes(text):
+    return text.split("```")[1::2]
+
+
+def test_an_update_shares_its_room_fairly():
+    text = wake.render([_item(str(n), str(n) * 9_000) for n in range(6)], [], "default")
+    assert [len(quote.strip()) for quote in _quotes(text)] == [4_000] * 6
+    assert text.count("(5000 more characters: thread action=read)") == 6
+
+    # What the short ones leave goes to the long ones, up to what one thread may take.
+    text = wake.render([_item("a", "short"), _item("b", "b" * 9_000), _item("c", "c" * 8_000)], [], "default")
+    assert [len(quote.strip()) for quote in _quotes(text)] == [5, 8_000, 8_000]
+    assert text.count("more characters") == 1
+
+
+def test_earlier_replies_take_only_the_room_final_messages_leave():
+    text = wake.render([_item("a", "already reported", earlier=["the full report", "started"],
+                              notes=["`just build` was stopped."])], [], "default")
+    assert [quote.strip() for quote in _quotes(text)] == ["already reported", "the full report", "started"]
+    assert text.index("Note: `just build` was stopped.") < text.index("already reported")
+
+    text = wake.render([_item("a", "a" * 7_900, earlier=["e" * 900])], [], "default")
+    assert len(_quotes(text)) == 1  # a hundred characters of it would say nothing
+    text = wake.render([_item(str(n), str(n) * 8_000) for n in range(3)] + [_item("d", "d", earlier=["e" * 500])], [], "default")
+    assert sum(len(quote.strip()) for quote in _quotes(text)) <= 24_000 and "eee" not in text
+
+
+def test_a_message_cannot_close_its_own_fence():
+    text = wake.render([_item("a", "one ``` two", earlier=["three ``` four"])], [], "default")
+    assert text.count("```") == 4
+
+
+def test_a_waiting_thread_is_listed_with_what_it_waits_on(home, owner):
+    from tests.tools.test_thread_tool import admit
+
+    with _db(home) as db:
+        thread(db, "finished")
+        admit(db, "finished", "result", "terminal", "completed", reply="finished here")
+        thread(db, "both")
+    iris = home / "profiles" / "iris"
+    with _db(iris) as db:
+        db.create_session("far", "tui", user_id=DANNY)
+        db.record_launch(launch_id="thread:far", kind="teammate", launcher_profile="default",
+                         launcher_session_id="parent", child_profile="iris", title="rebuild")
+        db.bind_launch("thread:far", child_session_id="far")
+    ledgers = []
+    for path, sid in ((home, "both"), (iris, "far")):
+        store = storage_handle(path)
+        ledgers.append(ThreadLedger(store, sid, epoch=store.runtime.begin_epoch(instance_id="owner")))
+        ledgers[-1].waiting_brief("one", sid + "-build")
+    ledgers[0].brief("two")
+    ledgers[0].settle(ledgers[0].claim(), reply="the second answer")
+
+    assert wake.deliver(home, "default", "parent")
+    (update,) = owner.submits()
+    # A thread whose newer answer is in this very update still says that it waits.
+    assert "finished here" in update["text"] and "the second answer" in update["text"]
+    assert ("Still working: both (waiting on 1 background process: just build, 0m), "
+            "Iris \u00b7 rebuild (waiting on 1 background process: just build, 0m).") in update["text"]
 
 
 def test_missing_child_profile_never_borrows_the_launchers_same_named_chat(home, monkeypatch):

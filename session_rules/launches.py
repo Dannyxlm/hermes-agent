@@ -38,6 +38,25 @@ def short_title(title):
     return title if title is None or len(title) <= 40 else title[:39] + '…'
 
 
+def waiting_phrase(waits, *, now=None):
+    """What a thread waits on, the one wording every surface uses: ``waiting on 2 background processes: just build;
+    npm test``. ``now`` adds how long each has been awaited."""
+    waits = list(waits)
+    named = [' '.join(str(wait['title'] or wait['process_id']).split())
+             + ('' if now is None else f', {_age(now - (wait["awaited_at"] or now))}') for wait in waits[:3]]
+    more = [f'{len(waits) - 3} more'] if len(waits) > 3 else []
+    return f'{waiting_count(len(waits))}: {"; ".join(named + more)}'
+
+
+def waiting_count(count):
+    return f'waiting on {count} background process{"" if count == 1 else "es"}'
+
+
+def _age(seconds):
+    minutes = max(0, int(seconds // 60))
+    return f'{minutes}m' if minutes < 60 else f'{minutes // 60}h {minutes % 60}m'
+
+
 def process_cause(session):
     if session.completion_reason == 'failed_start' or session.termination_source == 'failed_start':
         return 'failed_start'
