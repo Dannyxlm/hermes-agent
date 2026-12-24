@@ -128,7 +128,8 @@ def catalog_rows(
     fields: Iterable[str] = ("display", "speed", "strengths", "price"), *,
     price: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    """Picker rows: ``id`` + ``fields`` (missing ``display`` → id, else ``""``); ``price`` overrides."""
+    """Picker rows: ``id`` + ``fields`` (missing ``display`` → id, else ``""``); ``price`` overrides.
+    ``aliases`` lists retired ids that now mean this row, so pickers can place a saved one."""
     rows = []
     for model_id, meta in models.items():
         row: dict[str, Any] = {"id": model_id}
@@ -136,6 +137,8 @@ def catalog_rows(
             row[field] = meta.get(field, model_id if field == "display" else "")
         if price is not None:
             row["price"] = price
+        if retired := [old for old, new in GPT_IMAGE_ALIASES.items() if new == model_id]:
+            row["aliases"] = retired
         rows.append(row)
     return rows
 
