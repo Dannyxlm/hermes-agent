@@ -776,3 +776,32 @@ def test_same_day_second_build_keeps_non_severe_suspect_until_distinct_day(world
     [item] = world.run(day(12)).values()
     assert item['state'] == 'open'
     assert item['occurrences'] == 3
+
+
+def test_malformed_or_status_only_foreign_items_and_compute_host_gc_are_handled(world):
+    """Foreign items lacking state (or non-dict) never crash close(); compute_host GC and :None frames parse."""
+    world.ledger.parent.mkdir(parents=True, exist_ok=True)
+    world.ledger.write_text(json.dumps({
+        'schema_version': 'cloudseed-perf-telemetry-ledger.v1',
+        'updated_at': '2026-12-23T00:00:00Z',
+        'items': {
+            'wrk:perf:statusonly01': {'status': 'open', 'surface': 'other'},
+            'wrk:perf:nondict00001': 'opaque-third-party-marker',
+        },
+    }))
+    ts = engine.day_start(day(11)) + 600
+    world.line(ts, 'INFO', 'tui_gateway.compute_host',
+               'gc pause role=compute_host pid=4242 trigger=auto generation=2 duration_ms=142.5 collected=10 uncollectable=0')
+    world.line(ts + 5, 'WARNING', 'hermes_cli.web_server',
+               'event loop watchdog (gateway) blocked 0.6s: stack=foo.py:None(helper) -> bar.py:12(run) gc_overlap=false')
+    items = world.run(day(11))
+    assert items['wrk:perf:statusonly01'] == {'status': 'open', 'surface': 'other'}
+    assert items['wrk:perf:nondict00001'] == 'opaque-third-party-marker'
+    signals = engine.load_server_signals([engine.LogSource(world.logs / 'agent.log', 'gateway')],
+                                         engine.day_start(day(11)), engine.day_start(day(12)))
+    assert any(p.role == 'compute_host' and p.duration_ms == 142.5 for p in signals.gc)
+    assert any('foo.py:helper' in b.signature and 'bar.py:run' in b.signature for b in signals.blocks)
+    # Also ensure as_json() handles status-only and non-dict foreign items cleanly.
+    analysis = engine.analyze(world.root, day(11), [engine.LogSource(world.logs / 'agent.log', 'gateway')])
+    engine.update_ledger(world.ledger, analysis, engine.day_start(day(12)))
+    assert isinstance(analysis.as_json()['ledger']['states'], dict)

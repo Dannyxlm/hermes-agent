@@ -565,7 +565,7 @@ def parse_metrickit(batches) -> tuple[list[dict], list[Diagnostic], int]:
 # Anchored, so a log line quoted inside tool output is not taken for one. journald puts "host unit[pid]: " first.
 LOG_LINE = re.compile(r'(?:[^\[]{0,80}\[\d+\]: )?'
                       r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{3}) ([A-Z]+) (?:\[[^\]]*\] )?([\w.\-]+): ?(.*)')
-_SIGNAL_LOGGER = 'hermes_cli.web_server'
+_SIGNAL_LOGGER = ('hermes_cli.web_server', 'tui_gateway.compute_host')
 _GC = re.compile(r'gc pause role=(\w+) pid=(\d+) trigger=(\w+) generation=(\d) duration_ms=([\d.]+)'
                  r'.*? collected=(\d+) uncollectable=(\d+)')
 _LAG = re.compile(r'event loop lag ([\d.]+)s \(.*?; (\d+) events in last [\d.]+s, max ([\d.]+)s\)')
@@ -573,7 +573,7 @@ _STALL = re.compile(r'event loop stalled ([\d.]+)s')
 _WATCHDOG = re.compile(r'event loop watchdog \((\w+)\) blocked ([\d.]+)s')
 _GC_TAG = re.compile(r'\bgc_overlap=(true|false)\b')
 _STACK = re.compile(r'\bstack=(.*?)(?: gc_overlap=\w+)?\s*$')
-_FRAME = re.compile(r'(\S+?):\d+\((.*)\)$')
+_FRAME = re.compile(r'(\S+?):(?:\d+|None)\((.*)\)$')
 _ROTATION = re.compile(r'\.(\d+)$')
 GC_MATCH_S = 2.0
 
@@ -1441,6 +1441,12 @@ def write_private(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
+        if hasattr(os, 'O_DIRECTORY'):
+            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
     except BaseException:
         os.unlink(temporary)
         raise
@@ -1585,7 +1591,9 @@ class Ledger:
         return item['last_seen_at'][:10] < shift_day(self.day, -self.history_days)
 
     @staticmethod
-    def _is_native_item(item: dict) -> bool:
+    def _is_native_item(item: object) -> bool:
+        if not isinstance(item, dict) or item.get('state') not in ('suspect', 'open', 'recovered'):
+            return False
         criteria = item.get('trigger_criteria')
         if not isinstance(criteria, list) or not criteria:
             return False
@@ -1600,7 +1608,7 @@ class Ledger:
     def close(self, observations: Observations) -> None:
         """Recover what a newer build has proven, and say what is still missing for the rest."""
         for item_id, item in list(self.items.items()):
-            if item['state'] == 'recovered' or not self._is_native_item(item):
+            if not self._is_native_item(item) or item['state'] == 'recovered':
                 continue
             series = observations.series(Key(item['surface'], item['signature'], item['recorder_mode']))
             proofs, missing = {}, []
@@ -1665,6 +1673,8 @@ class Analysis:
             builds = {s.build for s in series.samples if s.day == self.day}
             for build in sorted(builds, key=build_key):
                 item = items.get(work_id(key))
+                if not Ledger._is_native_item(item):
+                    item = None
                 if item is None or item['state'] == 'recovered':
                     item = self._sighted_today(key) or item
                 if item and newer(item['opened_build'], build):
@@ -1714,7 +1724,9 @@ class Analysis:
                           'recorder_mode': f.key.mode, 'build': f.build, 'severe': f.severe,
                           'summary': _describe(f)} for f in self.findings],
             'ledger': None if self.ledger is None else {
-                'states': dict(Counter(item['state'] for item in self.ledger.items.values())),
+                'states': dict(Counter(
+                    item.get('state') or item.get('status') or 'foreign'
+                    for item in self.ledger.items.values() if isinstance(item, dict))),
                 'transitions': self.ledger.transitions, 'pending_recovery': self.ledger.pending}})
 
 
