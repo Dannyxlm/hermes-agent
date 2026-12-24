@@ -1,30 +1,52 @@
 #!/usr/bin/env python3
 """Nightly flight-recorder triage for Hermex (round 9 U37; flight recorder plan U6, R10-R11).
 
-Reads one UTC day of the owner-private flight recorder (``events/<day>.jsonl`` and
-``flags/<day>/*/flag.json``) plus the server's own logs, and writes a Markdown report:
+Reads one UTC day of the owner-private flight recorder (by event time: a batch is stored under the
+day it *arrived*, so the neighbouring files are read too) plus the server's own logs and their
+rotations, and writes a Markdown report:
 
-- error signatures, grouped (an error, a failed RPC or a failed REST call);
+- error signatures, grouped (an error, a failed RPC or a failed REST call); memory and voice
+  beacons travel as error events but are measurements, and get their own tables;
 - smoothness spans against the round 9 Success Criteria budgets, by budget key;
 - every flag, joined to server WARNING/ERROR lines within two minutes;
 - the phone's server route timings from ``route_metrics`` (client label ``phone``);
+- each build against earlier builds, MetricKit and the server's GC and event-loop signals
+  (``perf_telemetry.py``);
 - proposed fix items: any signature seen twice or more, any flag, any span key over budget.
 
 A window that no server log covers reports ``unknown``, never zero. Read-only: it opens the
-recorder and the logs for reading and writes only the report. Scheduled by R9-REL after
-activation, e.g. ``flight_recorder_report.py --out-dir <CloudSeed>/outputs/hermex-flight-recorder``.
+recorder and the logs for reading and writes only the report, plus the files named by ``--json-out``
+and ``--ledger-path``. Scheduled by R9-REL after activation, e.g.
+``flight_recorder_report.py --out-dir <CloudSeed>/outputs/hermex-flight-recorder``.
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import importlib.util
 import json
-import math
 import os
 import re
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
+
+
+def _load_engine():
+    """``perf_telemetry.py`` beside this file. The folder's hyphen rules out a package import."""
+    name = 'cloudseed_mobile_perf_telemetry'
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name('perf_telemetry.py'))
+    if spec is None or spec.loader is None:
+        raise ImportError('perf_telemetry.py is missing beside this script')
+    module = sys.modules[name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+engine = _load_engine()
 
 JOIN_WINDOW_S = 120
 REPEAT_THRESHOLD = 2
@@ -62,74 +84,71 @@ BUDGETS = {
 }
 TIMED_OUTCOMES = frozenset({'ok'})
 DEFAULT_LOGS = ('gui.log', 'errors.log', 'agent.log')
-_LOG_LINE = re.compile(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{3}) ([A-Z]+) (?:\[[^\]]*\] )?([\w.\-]+): ?(.*)')
+READ_PLANE_LOG = 'read-plane-metrics.log'
+RELEASE_RECEIPTS = 'gateway-exit-diag.log'
 _SERIOUS = frozenset({'WARNING', 'ERROR', 'CRITICAL'})
 
 
 # ------------------------------------------------------------------ inputs
 
 def load_day(root: Path, day: str):
-    """``(batches, flags, unreadable_lines)`` for one UTC day of the recorder."""
-    batches, unreadable = [], 0
-    path = root / 'events' / f'{day}.jsonl'
-    if path.is_file() and not path.is_symlink():
-        with open(path, 'rb') as handle:
-            for line in handle:
-                try:
-                    batch = json.loads(line)
-                except ValueError:
-                    batch = None
-                if isinstance(batch, dict):
-                    batches.append(batch)
-                else:
-                    unreadable += 1
-    flags = []
-    folder = root / 'flags' / day
-    if folder.is_dir() and not folder.is_symlink():
-        for entry in sorted(folder.iterdir()):
-            record = entry / 'flag.json'
-            if entry.is_dir() and not entry.is_symlink() and record.is_file():
-                try:
-                    flag = json.loads(record.read_text(encoding="utf-8-sig"))
-                except (OSError, ValueError):
-                    flag = None
-                if isinstance(flag, dict):
-                    flags.append(flag | {'_dir': str(entry)})
-                else:
-                    unreadable += 1
-    return batches, flags, unreadable
+    """``(batches, flags, unreadable_lines)`` for one UTC day of the recorder, by event time."""
+    stored, unreadable_by_file = engine.read_batches(root, day, day)
+    engine.assign_modes(stored)
+    unreadable, flags = unreadable_by_file[day], []
+    start = engine.day_start(day) * 1000
+    for folder_day in (engine.shift_day(day, -1), day, engine.shift_day(day, 1)):
+        for entry, flag in _stored_flags(root / 'flags' / folder_day):
+            if flag is None:
+                unreadable += folder_day == day
+            elif start <= flag.get('t', start if folder_day == day else 0) < start + engine.DAY_S * 1000:
+                flags.append(flag | {'_dir': str(entry)})
+    return engine.batches_on(stored, day), flags, unreadable
 
 
-def parse_log_time(stamp: str, millis: str) -> float:
-    """Server logs carry the box's local wall time."""
-    return dt.datetime.strptime(stamp, '%Y-%m-%d %H:%M:%S').timestamp() + int(millis) / 1000
+def _stored_flags(folder: Path):
+    """``(folder, flag)`` for each stored flag; the flag is None when its record cannot be read."""
+    if not folder.is_dir() or folder.is_symlink():
+        return
+    for entry in sorted(folder.iterdir()):
+        record = entry / 'flag.json'
+        if entry.is_dir() and not entry.is_symlink() and record.is_file():
+            try:
+                flag = json.loads(record.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                flag = None
+            yield entry, flag if isinstance(flag, dict) else None
 
 
 def load_logs(paths):
-    """``[(path, first_ts, last_ts, lines)]`` for readable logs.
+    """``[(path, first_ts, last_ts, lines)]`` for readable logs; a log and its rotations are one entry.
 
     ``lines`` keeps only what the report joins (WARNING and above, ``route_metrics``
     summaries); the first/last timestamps still cover every line, so coverage is honest.
     """
-    logs = []
+    families = defaultdict(list)
     for path in paths:
-        try:
-            handle = open(path, encoding='utf-8-sig', errors='replace')
-        except OSError:
-            continue
-        lines, first, last = [], None, None
-        with handle:
-            for raw in handle:
-                match = _LOG_LINE.match(raw)
-                if not match:
-                    continue
-                ts = parse_log_time(match[1], match[2])
-                first = ts if first is None else min(first, ts)
-                last = ts if last is None else max(last, ts)
-                if match[3] in _SERIOUS or match[4].endswith('route_metrics'):
-                    lines.append((ts, match[3], match[4], match[5].rstrip('\n')))
-        if first is not None:
-            logs.append((str(path), first, last, lines))
+        families[re.sub(r'\.\d+$', '', str(path))].append(path)
+    logs = []
+    for name, members in families.items():
+        lines, times = [], []
+        for path in members:
+            try:
+                handle = open(path, encoding='utf-8-sig', errors='replace')
+            except OSError:
+                continue
+            with handle:
+                for raw in handle:
+                    match = engine.LOG_LINE.match(raw)
+                    if not match:
+                        continue
+                    ts = engine.log_time(match[1], match[2])
+                    times = [min(ts, *times[:1]), max(ts, *times[1:])] if times else [ts, ts]
+                    if match[3] in _SERIOUS or match[4].endswith('route_metrics'):
+                        lines.append((ts, match[3], match[4], match[5]))
+        if times:
+            rotations = len(members) - 1
+            logs.append((f'{name} (+{rotations} rotated)' if rotations else str(members[0]), *times, lines))
     return logs
 
 
@@ -147,15 +166,8 @@ def signatures(batches):
     groups = defaultdict(lambda: {'count': 0, 'installs': set(), 'first': None, 'last': None})
     for batch in batches:
         for event in batch.get('events', ()):
-            kind = event.get('kind')
-            if kind == 'error':
-                key = ('error', event.get('domain'), event.get('code'), event.get('context') or '-',
-                       event.get('screen') or '-')
-            elif kind == 'rpc' and event.get('outcome') in ('error', 'timeout'):
-                key = ('rpc', event.get('method'), event.get('outcome'), event.get('code', '-'))
-            elif kind == 'http' and event.get('outcome') in ('error', 'timeout'):
-                key = ('http', event.get('verb'), event.get('route'), event.get('outcome'), event.get('status', '-'))
-            else:
+            key = engine.event_signature(event)
+            if key is None:
                 continue
             group = groups[key]
             group['count'] += 1
@@ -164,11 +176,6 @@ def signatures(batches):
             group['first'] = t if group['first'] is None else min(group['first'], t)
             group['last'] = t if group['last'] is None else max(group['last'], t)
     return dict(groups)
-
-
-def _nearest_rank(values, fraction):
-    ordered = sorted(values)
-    return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
 
 
 def span_budgets(batches):
@@ -187,7 +194,7 @@ def span_budgets(batches):
         values = timed.get(name, [])
         row = {'key': key, 'budget_ms': budget, 'count': len(values), 'other_outcomes': dict(others.get(name, {}))}
         if values:
-            row.update(p50=_nearest_rank(values, .5), p90=_nearest_rank(values, .9), max=max(values),
+            row.update(p50=engine.quantile(values, .5), p90=engine.quantile(values, .9), max=max(values),
                        over_budget=sum(v > budget for v in values) if budget is not None else None)
             row['verdict'] = ('not gated' if budget is None else 'over' if row['p90'] > budget else 'within')
         else:
@@ -253,7 +260,88 @@ def _drop_totals(records):
             for key in ('dropped_invalid_events', 'dropped_unknown_spans')}
 
 
-def build_report(root: Path, day: str, log_paths) -> str:
+def _table(headings, rows):
+    return [f"| {' | '.join(headings)} |", '|' + '---|' * len(headings),
+            *(f"| {' | '.join('-' if cell is None else str(cell) for cell in row)} |" for row in rows)]
+
+
+def _spread(stats):
+    return f"{stats['p50']} / {stats['p95']} / {stats['max']}" if stats else None
+
+
+def _client_sections(batches):
+    """What the phone measured: memory, voice stages, sessions and hitches, MetricKit."""
+    out = ['', '## Client memory by build (MB)', '']
+    memory = engine.client_memory(batches)
+    out += _table(['build', 'samples', 'p50 / p95 / max', '0 photos', '1-5 photos', '6+ photos'], [
+        [build, row['n'], _spread(row), *(_spread(row['photos'].get(bucket)) for bucket in ('0', '1-5', '6+'))]
+        for build, row in memory.items()]) if memory else ['None recorded.']
+    voice = engine.voice_memory(batches)
+    if voice:
+        out += ['', '## Voice memory stages (MB)', '', *_table(['stage', 'samples', 'footprint', 'change'], [
+            [stage, row['footprint_mb']['n'], _spread(row['footprint_mb']), _spread(row['delta_mb'])]
+            for stage, row in voice.items()])]
+    out += ['', '## Sessions, memory jumps and hitches', '', *_table(
+        ['build', 'recorder', 'sessions', 'launch warm-up jumps', 'in-session jumps (per session)',
+         'hitch ratio ms/s p50 / p95 / max', 'hitches'],
+        [[build, '+'.join(row['modes']), row['sessions'], row['launch_warmup_jumps'],
+          f"{row['in_session_jumps']} ({row['in_session_jumps_per_session']})", _spread(row['hitch_ratio_ms_per_s']),
+          ', '.join(f'{name} {count}' for name, count in row['hitches'].items()) or None]
+         for build, row in engine.session_health(batches).items()])]
+    metrics, diagnostics, empty = engine.parse_metrickit(batches)
+    out += ['', '## MetricKit', '', f'- Payloads with data {len(metrics)}, diagnostics {len(diagnostics)}, '
+            f'empty payloads skipped {empty}.']
+    for row in metrics:
+        exits = ', '.join(f'{name} {count}' for name, count in row['exits'].items()) or 'none'
+        out.append(f"- {row['period']} build {row['build']}: peak memory {row['peak_memory_mib']} MiB, "
+                   f"hitch ratio {row['hitch_ratio_ms_per_s']} ms/s, logical writes {row['logical_writes_mib']} MiB, "
+                   f'kills: {exits}.')
+    for item in diagnostics:
+        amounts = ', '.join(f'{name} {value:g}' for name, value in item.amounts.items())
+        out.append(f"- {_utc(item.t * 1000)} build {item.build}: `{item.signature}`{f' ({amounts})' if amounts else ''}"
+                   f"{', Low Power Mode' if item.low_power else ''}.")
+    return out
+
+
+def _server_sections(server):
+    load = server['load']
+    windows = ', '.join(f'{name} {count}' for name, count in sorted(load['windows'].items())) or 'none'
+    taken = '; '.join(f"{Path(name).name}: " + (', '.join(f'{k} {v}' for k, v in sorted(streams.items())) or 'none')
+                      for name, streams in server['files'].items()) or 'none'
+    out = ['', '## Server runtime', '', f'- Signal lines read, history included: {taken}.',
+           f"- Demand in 5-minute windows: {windows}; {load['uncovered_windows']} uncovered. "
+           f"Peak {load['peak_rpm']} requests/min over {load['peak_active_routes']} routes."]
+    if server['gc_pauses']:
+        out += ['', *_table(['role', 'gc generation', 'trigger', 'pauses over 50 ms', 'p50 / p95 / max ms'], [
+            [row['role'], row['generation'], row['trigger'], row['n'], _spread(row)] for row in server['gc_pauses']])]
+    out += [f"\n- Event-loop lag, {row['role']}: {row['warnings']} warnings, {row['over_1s']} over 1 s, "
+            f"worst {row['max_s']} s." for row in server['loop_lag']]
+    if server['loop_blocks']:
+        out += ['', *_table(['blocked by', 'role', 'code', 'count', 'worst s'], [
+            [row['cause'], row['role'], f"`{row['signature']}`", row['count'], row['max_s']]
+            for row in server['loop_blocks']])]
+    return out
+
+
+def _regression_sections(summary):
+    compared = [row for row in summary['comparisons'] if row['check'] == 'median_shift' and 'median' in row['observed']]
+    out = ['', '## Build-over-build', '',
+           f"- Latency comparisons with enough matched samples: {len(compared)}. "
+           f"Signatures over a threshold today: {len(summary['findings'])}."]
+    out += [f"- {'SEVERE ' if row['severe'] else ''}`{row['work_id']}` {row['summary']}" for row in summary['findings']]
+    ledger = summary['ledger']
+    if ledger is None:
+        return out
+    states = ', '.join(f'{state} {count}' for state, count in sorted(ledger['states'].items())) or 'empty'
+    out += ['', '## Regression ledger', '', f'- Items: {states}.']
+    out += [f"- {row['change'].replace('_', ' ')}: `{row['work_id']}` {row['summary']}"
+            for row in ledger['transitions']]
+    out += [f'- still waiting: `{item}` {reason}' for item, reason in ledger['pending_recovery'].items()]
+    return out
+
+
+def build_report(root: Path, day: str, log_paths, summary=None) -> str:
+    """The day's Markdown. ``summary`` is the engine's JSON, for the sections that need history."""
     batches, flags, unreadable = load_day(root, day)
     logs = load_logs(log_paths)
     day_start = dt.datetime.strptime(day, '%Y-%m-%d').replace(tzinfo=dt.UTC).timestamp()
@@ -279,6 +367,7 @@ def build_report(root: Path, day: str, log_paths) -> str:
                        f"| {_utc(group['first'])} | {_utc(group['last'])} |")
     else:
         out.append('None recorded.')
+    out += _client_sections(batches)
     out += ['', '## Smoothness spans against the budgets', '',
             '| span | key | budget p90 | count | p50 | p90 | max | over budget | verdict | other outcomes |',
             '|---|---|---|---|---|---|---|---|---|---|']
@@ -316,8 +405,11 @@ def build_report(root: Path, day: str, log_paths) -> str:
         out += ['| route | status | count | worst p95 | worst p99 |', '|---|---|---|---|---|']
         for (kind, template, status), row in sorted(routes.items(), key=lambda item: -item[1]['count'])[:25]:
             out.append(f"| {kind} {template} | {status} | {row['count']} | {row['p95_ms']} | {row['p99_ms']} |")
+    if summary is not None:
+        out += _server_sections(summary['server']) + _regression_sections(summary)
+    # Hitches are judged by their share of a session, above; a count only says the phone was used.
     proposals = [f"Fix signature `{' · '.join(str(p) for p in key)}` ({group['count']}×)"
-                 for key, group in sigs.items() if group['count'] >= REPEAT_THRESHOLD]
+                 for key, group in sigs.items() if group['count'] >= REPEAT_THRESHOLD and engine.HITCH not in key]
     proposals += [f"Investigate flag at {_utc(flag.get('t'))} on `{flag.get('screen')}`" for flag in flags]
     proposals += [f"{name} ({row['key']}) p90 {row['p90']} ms is over its {row['budget_ms']} ms budget"
                   for name, row in spans.items() if row['verdict'] == 'over']
@@ -331,30 +423,85 @@ def _hermes_root() -> Path:
     return get_default_hermes_root()
 
 
-def main(argv=None) -> int:
+def _default_logs(since: float) -> list[Path]:
+    root = _hermes_root()
+    names = [root / 'logs' / name for name in DEFAULT_LOGS] + [root / 'cache' / READ_PLANE_LOG]
+    return [path for name in names for path in engine.rotated(name, since)]
+
+
+def _sources(logs, journals):
+    """Every log with the process that wrote it, in the order repeated lines are credited.
+
+    ``gui.log`` is the dashboard's own copy of lines that also reach ``agent.log``, and the only sign
+    that they are not the gateway's: until release c60a826 the dashboard's loop was the only one
+    watched, so read as the gateway's its few warnings made the first day of measuring look like a
+    hundredfold regression. ``errors.log`` only repeats ``agent.log``.
+    """
+    roles = {'gui.log': 'dashboard', 'agent.log': 'gateway', 'errors.log': 'gateway', READ_PLANE_LOG: 'read_plane'}
+    families = {path: re.sub(r'\.\d+$', '', path.name) for path in logs}
+    ordered = sorted(logs, key=lambda path: [*roles, families[path]].index(families[path]))
+    return ([engine.LogSource(path, roles.get(families[path], 'gateway')) for path in ordered]
+            + [engine.LogSource(path, 'read_plane') for path in journals])
+
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--root', type=Path, help='flight recorder root (default: <Hermes root>/mobile/flight-recorder)')
     parser.add_argument('--day', help='UTC day YYYY-MM-DD (default: yesterday)')
     parser.add_argument('--log', action='append', dest='logs', type=Path,
-                        help='server log to join (repeatable; default: gui.log, errors.log, agent.log)')
+                        help='server log to join, read as given (repeatable; default: gui.log, errors.log, agent.log '
+                             'and cache/read-plane-metrics.log, each with its rotations)')
+    parser.add_argument('--journal-file', action='append', dest='journals', type=Path, default=[],
+                        help='saved journalctl output of the read plane (repeatable)')
     parser.add_argument('--out-dir', type=Path, help='write <day>.md here (0600); default prints to stdout')
+    parser.add_argument('--json-out', type=Path, help='also write the full analysis as JSON (0600)')
+    parser.add_argument('--ledger-path', type=Path,
+                        help='file, confirm and close regressions in this ledger (default: none, nothing is filed)')
+    parser.add_argument('--history-days', type=int, default=engine.HISTORY_DAYS,
+                        help='days of earlier builds to compare with (default: %(default)s)')
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = _parser()
     args = parser.parse_args(argv)
     root = args.root or _hermes_root() / 'mobile' / 'flight-recorder'
     day = args.day or (dt.datetime.now(dt.UTC) - dt.timedelta(days=1)).strftime('%Y-%m-%d')
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', day):
         parser.error('--day must be YYYY-MM-DD')
-    logs = args.logs or [_hermes_root() / 'logs' / name for name in DEFAULT_LOGS]
-    report = build_report(root, day, logs)
+    if args.history_days < 1:
+        parser.error('--history-days must be at least 1')
+    start = engine.day_start(day)
+    logs = args.logs or _default_logs(start - args.history_days * engine.DAY_S)
+    receipts = sorted({path.parent / RELEASE_RECEIPTS for path in logs})
+    analysis = engine.analyze(root, day, _sources(logs, args.journals), receipts, args.history_days)
+    failure = None
+    if args.ledger_path is None:
+        analysis.judge({})
+    else:
+        try:
+            engine.update_ledger(args.ledger_path, analysis, time.time())
+        except (engine.LedgerError, OSError) as error:  # the day's report is still worth having
+            failure = f'regression ledger not updated: {error}'
+            analysis.judge({})
+    summary = analysis.as_json()
+    joined = args.logs or [path for path in logs if path.stat().st_mtime >= start - JOIN_WINDOW_S]
+    report = build_report(root, day, joined, summary)
+    if failure:
+        print(failure, file=sys.stderr)
+        report += f'\n{failure}\n'
+    if args.json_out is not None:
+        engine.write_private(args.json_out, json.dumps(summary, indent=1, ensure_ascii=False) + '\n')
     if args.out_dir is None:
         sys.stdout.write(report)
-        return 0
+        return 1 if failure else 0
     args.out_dir.mkdir(parents=True, exist_ok=True)
     target = args.out_dir / f'{day}.md'
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w', encoding='utf-8') as handle:
         handle.write(report)
     print(target)
-    return 0
+    return 1 if failure else 0
 
 
 if __name__ == '__main__':
