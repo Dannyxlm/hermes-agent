@@ -237,6 +237,36 @@ def test_a_wait_an_ended_brief_left_is_taken_up_by_the_next_poll(thread):
     assert (wait.awaited, wait.root_admission_id) == (True, thread.root.admission_id)
 
 
+@pytest.mark.parametrize("ended", [True, False], ids=["the brief failed", "the brief still waits"])
+def test_a_person_is_promised_only_a_result_that_can_still_come(thread, ended):
+    with thread.turn():
+        session_id = _start(thread.job(), notify_on_complete=True)["session_id"]
+    thread.ledger.settle(thread.root, "failed" if ended else "completed")
+    with thread.turn(mode="none", root=False):
+        _poll(session_id)
+        reply = _poll(session_id)
+    if ended:
+        assert "that message has ended" in reply["notify_unsupported"] and not {"note", "notify_on_complete"} & set(reply)
+    else:
+        assert "Do NOT call process_manage" in reply["note"] and "notify_unsupported" not in reply
+
+
+def test_a_promoted_process_knows_its_chat_before_it_may_notify(thread, monkeypatch):
+    """An exit right after the flag is set publishes with the route the process has then."""
+    seen, claim = [], process_waits.claim_notify
+
+    def claims(registry, session, **kwargs):
+        seen.append((session.watcher_platform, session.watcher_chat_id))
+        return claim(registry, session, **kwargs)
+
+    monkeypatch.setattr(process_waits, "claim_notify", claims)
+    with thread.turn():
+        session_id = _start(thread.job())["session_id"]
+        _poll(session_id)
+        _poll(session_id)
+    assert seen == [("local", "thread")]
+
+
 def test_a_second_brief_does_not_take_the_first_ones_wait(thread):
     first = thread.root
     with thread.turn():

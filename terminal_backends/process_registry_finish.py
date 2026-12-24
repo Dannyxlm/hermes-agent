@@ -11,15 +11,12 @@ import logging
 import time
 
 from terminal_backends.hosted_scope import producer_fields
-from terminal_backends.process_registry_results import retain_completed_result
+from terminal_backends.process_registry_results import OWNER_UNAVAILABLE, retain_completed_result
 from terminal_backends.teardown_scope import profile_home_scope
 from tools.process_launches import end_process_wait, finish_process_launch
 from tools.process_registry_delivery import completion_event
 
 logger = logging.getLogger("terminal_backends.process_registry")
-
-#: ``_result_persistence_error`` of a result whose owner's config could not be loaded to file it.
-OWNER_UNAVAILABLE = "OwnerProfileUnavailable"
 
 
 def owner_home_scope(session):
@@ -129,7 +126,7 @@ class ProcessFinishMixin:
         if session is None:
             return
         session.awaited = session.notify_on_complete = False
-        session.wait_given_up = True
+        session.wait_given_up, session.watcher_interval = True, 0  # a later brief that waits for it gets its own watcher
         with owner_home_scope(session):
             self._write_checkpoint()
 

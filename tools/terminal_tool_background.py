@@ -152,7 +152,7 @@ def _wire_notifications(process_registry, proc_session, result_data, *, notify, 
                         session_key) -> None:
     """Arm what the spawn asked for and this session can deliver, and tell the agent which it got. A process that
     already ended returns its result here."""
-    state = arm_for_turn(process_registry, proc_session) if notify else NOT_NEEDED
+    state = arm_for_turn(process_registry, proc_session, started_here=True) if notify else NOT_NEEDED
     if state == EXITED:
         result_data.update(finished_result(process_registry, proc_session), notify_on_complete=False)
         return
@@ -353,7 +353,7 @@ def _arm_yielded(process_registry, session, session_key) -> str:
     if not session_accepts_notify():
         return "subagent" if is_delegated_child_context() else "waiting_off"
     _stamp_gateway_routing(session, get_session_env)
-    state = arm_for_turn(process_registry, session)
+    state = arm_for_turn(process_registry, session, started_here=True)
     if state == ARMED:
         if session.watcher_platform:
             _register_completion_watcher(process_registry, session, session_key)

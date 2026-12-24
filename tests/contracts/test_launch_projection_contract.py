@@ -157,3 +157,76 @@ def test_a_stop_releases_waits_and_cancels_queued_follow_ups(backend, scope_a):
     assert _wait_facts(thread, "p3")[:2] == (False, "stopped")
     again = thread.stop()
     assert ([process["process_id"] for process in again.processes], list(again.roots)) == (["p3"], [])
+
+
+def _refused(call):
+    with pytest.raises(AuthorityRefusal) as refused:
+        call()
+    return refused.value.reason, refused.value.detail
+
+
+@pytest.mark.parametrize("in_follow_up", [False, True], ids=["brief", "follow-up"])
+def test_a_turn_running_at_a_stop_can_wait_for_nothing_more(backend, scope_a, in_follow_up):
+    thread = ThreadLedger(backend.open(scope_a))
+    thread.brief("one")
+    root = running = thread.claim()
+    if in_follow_up:
+        thread.arm("first", root)
+        thread.settle(root)
+        thread.completion("first")
+        running = thread.claim()
+    assert list(thread.stop().processes) == []
+
+    assert [_refused(lambda: thread.arm("late", root)) for _ in range(2)] == [("turn_ended", "stopped")] * 2
+    assert _wait_facts(thread, "late") == (False, "stopped", root.admission_id, None, "thread")
+    assert [process["process_id"] for process in thread.stop().processes] == ["late"]  # until it has ended
+
+    thread.settle(running, "interrupted")
+    assert _refused(lambda: thread.arm("later", root)) == ("turn_ended", None) and thread.wait("later") is None
+    thread.brief("two")
+    assert thread.wait("late").release_reason == "stopped"
+    assert thread.arm("fresh", thread.claim()) and thread.is_waiting("fresh")
+
+
+@pytest.mark.parametrize("ending", ["settled", "returned", "resolved"])
+def test_what_a_stop_holds_against_a_turn_goes_with_the_turn(backend, scope_a, ending):
+    thread = ThreadLedger(backend.open(scope_a))
+    thread.brief("one")
+    turn, admissions = thread.claim(), thread.store.admissions
+    before = set(thread.store.state_meta.list_prefix("thread."))
+    thread.stop()
+    assert set(thread.store.state_meta.list_prefix("thread.")) != before
+    key = {"epoch": thread.epoch, "admission_id": turn.admission_id, "generation": turn.generation}
+    if ending == "settled":
+        thread.settle(turn)
+    elif ending == "returned":
+        admissions.return_claim(**key, queued_owner_epoch=turn.queued_owner_epoch)
+        assert thread.arm("p1", thread.claim())
+    else:
+        assert admissions.mark_unknown(**key) == "unknown"
+        admissions.resolve_unknown(**key)
+    assert set(thread.store.state_meta.list_prefix("thread.")) == before
+
+
+def test_a_stop_ends_what_a_failed_brief_left_running(backend, scope_a):
+    thread = ThreadLedger(backend.open(scope_a))
+    thread.brief("one")
+    root = thread.claim()
+    for process_id in ("ended", "running"):
+        thread.arm(process_id, root)
+    thread.exit("ended")
+    thread.settle(root, "failed")
+    released = thread.stop()
+    assert ([process["process_id"] for process in released.processes], list(released.roots)) == (["running"], [])
+    thread.brief("two")
+    assert [thread.wait(process_id).release_reason for process_id in ("ended", "running")] == ["root_ended", "stopped"]
+
+
+def test_a_turn_that_only_read_a_result_cannot_wait_for_its_brief(backend, scope_a):
+    thread = ThreadLedger(backend.open(scope_a))
+    root = thread.waiting_brief("one", "p1")
+    thread.admit("hello")
+    person = thread.claim()
+    thread.release("p1", "consumed", person)
+    assert thread.wait("p1").continuation_admission_id == person.admission_id
+    assert _refused(lambda: thread.arm("p2", root)) == ("turn_ended", None)

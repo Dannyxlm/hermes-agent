@@ -28,6 +28,8 @@ from tools.process_launches import end_wait, launch_record
 logger = logging.getLogger(__name__)
 
 NOT_NEEDED, ARMED, EXITED = "not_needed", "armed", "exited"
+#: The turn was over before the wait was recorded: its thread was stopped, or the turn itself cut off.
+STOPPED, INTERRUPTED = "stopped", "interrupted"
 
 #: Why an exit will not start a turn, as the agent reads it.
 _REASONS = {
@@ -38,6 +40,9 @@ _REASONS = {
     "held": "an earlier message in this thread is already waiting for this process, and its next turn will report it",
     "follow_up_cap": f"this message already has {MAX_FOLLOW_UPS} background results, the most one message may have",
     "turn_ended": "this turn was already ended",
+    STOPPED: "this thread was stopped",
+    INTERRUPTED: "this turn was already ended",
+    "wait_released": "an earlier message in this thread had its result coming, and that message has ended",
 }
 
 
@@ -77,22 +82,51 @@ def claim_notify(registry, session, *, awaited: bool = False) -> bool:
         if session._finish_claimed or session.id not in registry._running:
             return False
         session.notify_on_complete = True
-        session.awaited = session.awaited or awaited
+        if awaited:
+            session.awaited, session.wait_given_up = True, False  # an earlier brief may have given it up
         return True
 
 
-def arm_for_turn(registry, session) -> str:
-    """Make this process's exit start the next turn of the brief the running turn works for."""
+def arm_for_turn(registry, session, *, started_here: bool = False) -> str:
+    """Make this process's exit start the next turn of the brief the running turn works for. ``started_here``: this
+    call started the process, so nobody else knows of it yet."""
     turn = current_continuation()
     if turn.root_admission_id is None:
-        return NOT_NEEDED
+        return NOT_NEEDED if started_here else _for_a_person(session)
     if is_delegated_child_context():
         return "subagent"
     state = _record_wait(session, turn)
+    if state == STOPPED or (started_here and state == INTERRUPTED):
+        return _end_unwanted(registry, session, state)
     if state != ARMED or claim_notify(registry, session, awaited=True):
         return state
     release_unused(session, turn)
     return EXITED
+
+
+def _for_a_person(session) -> str:
+    """A person's turn needs no wait, but a process some brief waited on has one result to give. Once that brief was
+    told, stopped or failed, the store refuses the completion, so nobody may be promised it."""
+    if not session.launch_id or not session.owner_profile_home or session.sandbox_key:
+        return NOT_NEEDED
+    try:
+        with _owner_store(session) as store:
+            wait = store.sessions.get_wait(session.launch_id)
+    except Exception:
+        logger.warning("process %s: whether a brief waited on it could not be read", session.id, exc_info=True)
+        return "storage_unavailable"
+    return NOT_NEEDED if wait is None or wait.awaited else "wait_released"
+
+
+def _end_unwanted(registry, session, state: str) -> str:
+    """The thread was stopped, or its turn cut off, while this tool call was starting the process. The agent has left
+    the call behind, so nobody would ever read the result, and the stop came too early to see the process. ``EXITED``
+    once it has ended; otherwise *state*, and it stays listed for the next stop."""
+    killed = registry.kill_process(session.id, source="thread.stop", consume_output=True)
+    if error := killed.get("error") or killed.get("scope_stop_failed"):
+        logger.warning("process %s outlived the stop of its thread: %s", session.id, error)
+        registry.stop_waiting(session.id)
+    return EXITED if session.exited else state
 
 
 class Handoff(NamedTuple):
@@ -109,6 +143,8 @@ def arm_handoff(registry, session_id: str, *, from_owner: str, parent_session_id
     if session is None or session.exited or session.owner_task_id != from_owner:
         return Handoff(None)
     state = _record_wait(session, turn)
+    if state in (STOPPED, INTERRUPTED):
+        state = _end_unwanted(registry, session, state)
     if state == EXITED:
         return Handoff(None)
     armed = state == ARMED
@@ -129,8 +165,7 @@ def _record_wait(session, turn) -> str:
         return "not_recorded"
     try:
         with _owner_store(session) as store:
-            armed = store.sessions.arm_wait(
-                launch_record(session), root_admission_id=turn.root_admission_id, cap=MAX_FOLLOW_UPS)
+            return _arm(store, session, turn)
     except AuthorityRefusal as exc:
         if exc.reason != "already_finished":
             logger.info("process %s: not waited on (%s)", session.id, exc.reason)
@@ -139,6 +174,19 @@ def _record_wait(session, turn) -> str:
     except Exception:
         logger.warning("process %s: the wait could not be recorded", session.id, exc_info=True)
         return "storage_unavailable"
+
+
+def _arm(store, session, turn) -> str:
+    try:
+        armed = store.sessions.arm_wait(launch_record(session), root_admission_id=turn.root_admission_id, cap=MAX_FOLLOW_UPS)
+    except AuthorityRefusal as exc:
+        if exc.detail == STOPPED:
+            return STOPPED
+        if exc.reason == "turn_ended":  # a tool call the agent left behind when it was interrupted
+            own = store.admissions.get(admission_id=turn.admission_id)
+            if own is not None and own.outcome == INTERRUPTED:
+                return INTERRUPTED
+        raise
     return ARMED if armed else "held"
 
 

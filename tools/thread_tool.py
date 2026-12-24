@@ -55,6 +55,9 @@ MAX_SENDS_SINCE_USER = 40
 WAIT_DEFAULT_S = 120
 WAIT_MAX_S = 300  # under the executor's 420 s tool deadline
 POLL_S = 2.0
+#: How long ``stop`` waits for the turn it interrupted to end: the agent gives a running tool call 3 s to return, and a
+#: process that call was just starting then has a 2 s grace period.
+STOP_SETTLE_S, STOP_POLL_S = 10.0, 0.25
 TITLE_MAX = 60
 TEXT_MAX = 100_000
 MESSAGE_CAP, MESSAGE_CAP_FULL = 3_000, 12_000
@@ -963,8 +966,9 @@ def _list(caller: Caller, args: dict) -> dict:
     return {"threads": out}
 
 
-async def _stop_background(client, thread: Thread) -> tuple[list[str], dict]:
-    """End what the thread waits for: ``(briefs that ended with it, what to report)``."""
+async def _stop_background(client, thread: Thread) -> tuple[list[str], dict[str, dict]]:
+    """End what the thread waits for: ``(briefs that ended with it, the processes by id)``. From here on the turn that
+    runs now can wait for nothing new: what it still starts is ended by its own tool call."""
     from hermes_cli.gateway_client import GatewayRPCError  # health: allow PLC0415 -- the client loads with the first owner call
     launch = thread.launch
     try:
@@ -975,13 +979,39 @@ async def _stop_background(client, thread: Thread) -> tuple[list[str], dict]:
         if not exc.unknown_method:
             raise
         return [], {}  # an older owner: nothing waits there
-    released = [{key: value for key, value in process.items() if value is not None} for process in ended["released"]]
-    out: dict = {"stopped_background": released} if released else {}
-    alive = [f"`{process.get('title') or process['id']}` ({process['id']})" for process in released if not process["killed"]]
+    return ended["released_roots"], {
+        process["id"]: {key: value for key, value in process.items() if value is not None} for process in ended["released"]}
+
+
+def _stopped_waits(rows: list[dict]) -> dict[str, dict]:
+    return {wait["process_id"]: wait for row in rows for wait in row["waits"] if wait["release_reason"] == "stopped"}
+
+
+async def _stopped_late(thread: Thread, interrupted: str | None, known) -> tuple[dict[str, dict], bool]:
+    """Wait for the interrupted turn to end: ``(what the thread was still starting when the stop came, whether the turn
+    ended)``. ``known`` are the processes already accounted for."""
+    deadline = time.monotonic() + STOP_SETTLE_S
+    while True:
+        rows = await asyncio.to_thread(_rows, thread)
+        late = {key: wait for key, wait in _stopped_waits(rows).items() if key not in known}
+        ended = not any(row["admission_id"] == interrupted and row["status"] == "started" for row in rows)
+        if (ended and all(wait["finished_at"] for wait in late.values())) or time.monotonic() >= deadline:
+            return {key: {"id": key, **({"title": wait["title"]} if wait["title"] else {}), "killed": wait["finished_at"] is not None}
+                    for key, wait in late.items()}, ended
+        await asyncio.sleep(STOP_POLL_S)
+
+
+def _background_report(stopped: dict[str, dict], turn_ended: bool) -> dict:
+    warnings = []
+    alive = [f"`{process.get('title') or process['id']}` ({process['id']})" for process in stopped.values() if not process["killed"]]
     if alive:
-        out["warning"] = (f"{', '.join(alive)} {'is' if len(alive) == 1 else 'are'} still running after a stop. "
-                          "Call thread stop again to retry.")
-    return ended["released_roots"], out
+        warnings.append(f"{', '.join(alive)} {'is' if len(alive) == 1 else 'are'} still running after a stop. "
+                        "Call thread stop again to retry.")
+    if not turn_ended:
+        warnings.append(f"The interrupted turn had not ended after {STOP_SETTLE_S:g} s, so a process it was just starting may "
+                        "be missing here. Check with thread list, and call thread stop again once the turn has ended.")
+    return {**({"stopped_background": list(stopped.values())} if stopped else {}),
+            **({"warning": " ".join(warnings)} if warnings else {})}
 
 
 def _stop(caller: Caller, args: dict) -> dict:
@@ -996,7 +1026,7 @@ def _stop(caller: Caller, args: dict) -> dict:
         _, at = await _attach(client, thread)
         _paused(before, force)  # refused before anything stops
         # First: ending the turns first would hand what they wait for to the next message in line.
-        ended, background = await _stop_background(client, at)
+        ended, stopped = await _stop_background(client, at)
         _handed_back(caller, ended)
         snap, at = await _attach(client, at)  # a follow-up may have started just before that
         rows = _rows(thread)
@@ -1010,24 +1040,33 @@ def _stop(caller: Caller, args: dict) -> dict:
             if receipt.get("status") == "terminal":
                 cancelled.append(row["admission_id"])
         _handed_back(caller, cancelled)
-        out: dict = {"cancelled_queued": cancelled, **background}
+        out: dict = {"cancelled_queued": cancelled}
         if cleared:
             out["cleared_paused"] = cleared
+        interrupted = None
         if running is None or not snap.get("running"):
             out["status"] = "idle"
-            if not (cancelled or cleared or ended or background):
-                out["note"] = "Nothing was running or queued."
-            return out
-        owned = ts.thread_owned(running)
-        out["status"] = "running"
-        if not (owned or force):
-            out["note"] = "The user's own turn is running there, so it was left alone (force=true stops it)."
-        elif (owned or running["admission_id"] == seen) and await _interrupt_turn(client, at, running, force):
+        elif not (ts.thread_owned(running) or force):
+            out.update(status="running", note="The user's own turn is running there, so it was left alone (force=true stops it).")
+        elif await interrupt(client, at, running, stopped):
             _handed_back(caller, ts.briefs_of(rows, [running["admission_id"]]))
-            out["status"] = "stopping"
+            out["status"], interrupted = "stopping", running["admission_id"]
         else:
-            out["note"] = "The running turn changed, so it was left alone."
-        return out
+            out.update(status="running", note="The running turn changed, so it was left alone.")
+        late, turn_ended = await _stopped_late(thread, interrupted, {*_stopped_waits(before), *stopped})
+        stopped.update(late)
+        if out["status"] == "idle" and not (cancelled or cleared or ended or stopped):
+            out["note"] = "Nothing was running or queued."
+        return {**out, **_background_report(stopped, turn_ended)}
+
+    async def interrupt(client, at, running, stopped) -> bool:
+        if running["admission_id"] != seen and not ts.thread_owned(running):
+            return False
+        if running["admission_id"] != seen:  # it may have started after the waits were ended: end what it waits for too
+            ended, more = await _stop_background(client, at)
+            _handed_back(caller, ended)
+            stopped.update(more)
+        return await _interrupt_turn(client, at, running, force)
 
     return {"thread_id": thread.handle(caller), "title": thread.title,
             **_run(_with_owner(thread.home, caller.subject, go))}

@@ -72,6 +72,7 @@ class AdmissionWritesMixin:
                 raise rows.stale("admission", admission_id)
             row.update(status="queued", owner_epoch=queued_owner_epoch, generation=None)
             session_runtime(authority, target)["generation"] = generation - 1
+            launch_waits.clear_stop_fence(staged.scope, admission_id)
             return rows.record(row)
 
     def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: str, result: Mapping[str, Any] | None = None,
@@ -96,6 +97,7 @@ class AdmissionWritesMixin:
             if result is not None:
                 self._store_result(authority, row, result)
             row.update(status="terminal", outcome=str(outcome))
+            launch_waits.clear_stop_fence(staged.scope, admission_id)
             rows.settle_transfers(authority, epoch=epoch, generation=generation, transfers=transfers, outcome=outcome)
             ended = () if outcome == "completed" else launch_waits.end_root(staged.scope, authority["admissions"], admission_id)
             rows.bump_revision(authority, target)
@@ -256,6 +258,7 @@ class AdmissionWritesMixin:
             rows.retire_workers(authority, row, row["owner_epoch"])
             state.failpoints.hit(SETTLE_FAILPOINT)
             row.update(status="terminal", outcome=outcome)
+            launch_waits.clear_stop_fence(staged.scope, admission_id)
             ended = () if outcome == "completed" else launch_waits.end_root(staged.scope, authority["admissions"], admission_id)
             rows.bump_revision(authority, target)
             return rows.settled(row, ended)

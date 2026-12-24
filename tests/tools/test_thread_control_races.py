@@ -42,6 +42,7 @@ def owner_env(tmp_path, monkeypatch):
     monkeypatch.setattr(tool.ts, 'homes', lambda: {'default': home})
     monkeypatch.setattr(tool.ts, 'profile_of', lambda path: 'default')
     monkeypatch.setattr(tool, '_config', dict)
+    monkeypatch.setattr(tool, 'STOP_SETTLE_S', 0)  # nothing here ends the turn a stop interrupts
     db = SessionDB(home / 'state.db')
     subject = host_owner_subject()
     db.create_session('parent', 'tui', user_id=subject)
@@ -162,7 +163,7 @@ def test_normal_tool_turn_can_still_be_stopped(owner_env, action):
     assert out['success'], out
     assert agent.interrupted
     if action == 'stop':
-        assert out['status'] == 'stopping'
+        assert out['status'] == 'stopping' and 'had not ended' in out['warning']
     else:
         assert out['note'].startswith('Interrupted')
 

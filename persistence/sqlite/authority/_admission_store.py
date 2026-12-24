@@ -23,7 +23,8 @@ from persistence.core.errors import AuthorityRefusal
 from session_rules.launches import is_brief
 
 from ..conversation._store.launch_waits import (
-    adopt_waits_on_conn, cancelled_follow_ups_on_conn, end_root_on_conn, link_continuation_on_conn, root_of_on_conn)
+    adopt_waits_on_conn, cancelled_follow_ups_on_conn, clear_stop_fence_on_conn, end_root_on_conn,
+    link_continuation_on_conn, root_of_on_conn)
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._runtime import (
     _CANCEL_QUEUED,
@@ -254,6 +255,7 @@ def return_session_claim(holder, *, epoch: int, admission_id: str, generation: i
         conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=?,generation=NULL "
                      "WHERE admission_id=? AND status='started'", (queued_owner_epoch, admission_id))
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation - 1, row['target_session_id']))
+        clear_stop_fence_on_conn(conn, admission_id)
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
 
@@ -289,6 +291,7 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
         from session_rules.launches import result_cause
         finish_for_session(conn, row['target_session_id'], result_cause(result, outcome=outcome), turn_only=True)
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
+        clear_stop_fence_on_conn(conn, admission_id)
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
         ended = [] if outcome == 'completed' else end_root_on_conn(conn, admission_id)
         from ._settle import apply_session_settle_on_completion
@@ -507,6 +510,7 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         _retire_admission_workers(conn, row, row['owner_epoch'])
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                      (outcome, admission_id))
+        clear_stop_fence_on_conn(conn, admission_id)
         ended = [] if outcome == 'completed' else end_root_on_conn(conn, admission_id)
         from ._settle import clear_settle_after_run_on_conn
         clear_settle_after_run_on_conn(

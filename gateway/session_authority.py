@@ -230,7 +230,8 @@ class SessionAuthority:
         self.adopted = {}
         # Queued admissions whose cancellation may have committed before its observers settled.
         self.cancel_obligations = set()
-        self.cancels_settled = set()  # cancelled rows whose observers this owner settled
+        # The latest cancelled rows whose observers this owner settled, for a retry that finds the cancel committed.
+        self.cancels_settled = collections.deque(maxlen=2048)
         # Set by profile retirement (unserve): the drain claims no successor after its running turn.
         self.retiring = False
         self.retired = False
@@ -1223,7 +1224,7 @@ class SessionAuthority:
                 live.event_stream.execution = running
         # Published once: a later exact retry re-collects media but never repeats the completion.
         self.cancel_obligations.discard(admission_id)
-        self.cancels_settled.add(admission_id)
+        self.cancels_settled.append(admission_id)
         self.native_waiters.discard(admission_id)
         drop_producer_turn(self, admission_id)
         waiter = self.waiters.pop(admission_id, None)

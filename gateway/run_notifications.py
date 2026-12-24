@@ -1236,7 +1236,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         self, synth_text: str, evt: dict, *, sibling_claims=(),
     ) -> Optional[bool]:
         from gateway.session_local_recovery import restore_completion_route
-        from gateway.wake import WakeNotAccepted
+        from gateway.wake import PERMANENT_REFUSAL_REASONS, WakeNotAccepted
         from agent.completion_notices.rendering import should_surface_notification
         if not should_surface_notification(evt):
             return None  # Suppressed noise is terminal, not a consumed process result.
@@ -1276,8 +1276,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                     self._mark_completions_delivered_locked((identity,))
             return True
         except WakeNotAccepted as exc:
-            if exc.permanent and exc.reason in {"permission_denied", "session_deleted", "lease_defer_ceiling_exceeded",
-                                                "wait_released"}:
+            # A thread's lead is told as soon as nothing can carry the result; any other spends its attempts first.
+            final = PERMANENT_REFUSAL_REASONS if evt.get("awaited") else {"wait_released"}
+            if exc.permanent and exc.reason in {"permission_denied", "session_deleted", "lease_defer_ceiling_exceeded", *final}:
                 # Permanent authorization/deletion refusals will never succeed on retry: log once,
                 # drop any durable claim, and return None (terminal) so watchers do not retry 6x.
                 dropped = True

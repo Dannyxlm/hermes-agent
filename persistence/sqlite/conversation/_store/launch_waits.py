@@ -20,6 +20,8 @@ from .sessions import _LINEAGE_CTE_SQL
 
 #: Prefix of the fence in ``sessions.settle_after_run`` while a brief's background results are owed.
 WAIT_FENCE = 'wait:'
+#: ``state_meta`` key prefix of a running turn whose thread was stopped: from then on it may not wait for anything.
+_STOP_FENCE = 'thread.stop_fence.'
 _AUTOMATION = 'automation:'
 _PROCESS = 'process:'
 
@@ -30,7 +32,8 @@ def format_wait_fence(root_admission_id: str) -> str:
 
 def arm_wait(holder, launch: Mapping[str, Any], *, root_admission_id: str, cap: int) -> bool:
     """Record that ``root_admission_id`` is owed this process's result. True once armed for it; False when an earlier
-    brief already waits on it, and keeps it. Strict: a refusal, or any storage error, means nothing is owed."""
+    brief already waits on it, and keeps it. Strict: a refusal, or any storage error, means nothing is owed. One that
+    loses to a stop is recorded as if the stop had ended it, so the stop can name the process."""
     launch_id = launch['launch_id']
 
     def write(conn):
@@ -39,10 +42,10 @@ def arm_wait(holder, launch: Mapping[str, Any], *, root_admission_id: str, cap: 
         if root is None:
             raise AuthorityRefusal('root_not_here')  # another profile's store: the wait could never be released
         # Only a running turn of the brief can arm. An abandoned tool thread must not, after a stop or a settle.
-        if root['status'] != 'started' and conn.execute(
-                "SELECT 1 FROM work_launches w JOIN session_admissions c ON c.admission_id=w.continuation_admission_id "
-                "WHERE w.root_admission_id=? AND w.release_reason='admitted' AND c.status='started' LIMIT 1",
-                (root_admission_id,)).fetchone() is None:
+        running = [root_admission_id] if root['status'] == 'started' else [row[0] for row in conn.execute(
+            "SELECT c.admission_id FROM work_launches w JOIN session_admissions c ON c.admission_id=w.continuation_admission_id "
+            "WHERE w.root_admission_id=? AND w.release_reason='admitted' AND c.status='started'", (root_admission_id,))]
+        if not running:
             raise AuthorityRefusal('turn_ended')
         try:
             record_launch(conn, **launch)  # idempotent: repairs a dropped best-effort write
@@ -53,6 +56,13 @@ def arm_wait(holder, launch: Mapping[str, Any], *, root_admission_id: str, cap: 
                            (launch_id,)).fetchone()
         if row['finished_at'] is not None:
             raise AuthorityRefusal('already_finished')
+        if conn.execute(f'SELECT 1 FROM state_meta WHERE key IN ({_marks(running)}) LIMIT 1',
+                        [_STOP_FENCE + turn for turn in running]).fetchone() is not None:
+            now = time.time()
+            conn.execute("UPDATE work_launches SET awaited=0, root_admission_id=?, awaited_at=?, released_at=?, "
+                         "continuation_admission_id=NULL, release_reason='stopped' WHERE launch_id=?",
+                         (root_admission_id, now, now, launch_id))
+            return None
         if row['awaited']:
             return row['root_admission_id'] == root_admission_id
         used = conn.execute('SELECT COALESCE(SUM(awaited),0) + COUNT(DISTINCT continuation_admission_id) '
@@ -64,7 +74,10 @@ def arm_wait(holder, launch: Mapping[str, Any], *, root_admission_id: str, cap: 
                      (root_admission_id, time.time(), launch_id))
         return True
 
-    return holder._execute_write(write)
+    armed = holder._execute_write(write)
+    if armed is None:  # refused only now: raising inside the write would roll the record back
+        raise AuthorityRefusal('turn_ended', detail='stopped')
+    return armed
 
 
 def completion_launch_ids(principal_id: str, request_id: str, payload: Mapping[str, Any]) -> list[str]:
@@ -162,8 +175,8 @@ def release_wait(holder, launch_id: str, reason: str, consumer: str | None = Non
         link, own = _consumer(conn, row, reason, consumer)
         conn.execute('UPDATE work_launches SET awaited=0, released_at=?, release_reason=?, '
                      'continuation_admission_id=? WHERE launch_id=? AND awaited=1', (time.time(), reason, link, launch_id))
-        if not own and row['session_id']:
-            _clear_fence(conn, row['session_id'], format_wait_fence(row['root']))
+        if not own and row['session_id']:  # whichever brief it was armed on: a thread that lost a result stays listed
+            _clear_fence(conn, row['session_id'], WAIT_FENCE + '*')
         return row['session_id'] or ''
 
     return holder._execute_write(write)
@@ -186,27 +199,31 @@ def _consumer(conn, row, reason, consumer) -> tuple[str | None, bool]:
     return (consumer if linked else None), own
 
 
-def _clear_fence(conn, session_id: str, fence: str | None = None) -> None:
-    """Clear an armed settle across the chat's compression lineage: ``fence`` only, or whichever is armed."""
+def _clear_fence(conn, session_id: str, fence: str = '*') -> None:
+    """Clear an armed settle that matches the glob ``fence`` across the chat's compression lineage."""
     conn.execute(
         _LINEAGE_CTE_SQL + 'UPDATE sessions SET settle_after_run=NULL, runtime_revision=runtime_revision+1 '
-        'WHERE id IN (SELECT id FROM lineage) AND settle_after_run IS NOT NULL AND settle_after_run=COALESCE(?,settle_after_run)',
+        'WHERE id IN (SELECT id FROM lineage) AND settle_after_run GLOB ?',
         (session_id, session_id, fence))
 
 
 def release_thread_waits(holder, session_ids: Iterable[str], *, epoch: int) -> dict[str, list]:
-    """The stop cascade, one transaction: these chats' waits are ``stopped``, their queued follow-ups cancelled and
-    any armed settle cleared. ``processes`` also lists what an earlier stop released but could not kill; ``roots``
-    are the briefs this call ended."""
+    """The stop cascade, one transaction: these chats' waits are ``stopped``, their queued follow-ups cancelled, any
+    armed settle cleared, and the turn that runs now fenced: it is interrupted only after this, and until it has ended
+    ``arm_wait`` refuses it. ``processes`` also lists what still runs of a brief that had already ended, and what an
+    earlier stop released but could not kill; ``roots`` are the briefs this call ended."""
     ids = list(session_ids)
     marks = _marks(ids)
 
     def write(conn):
         _epoch(conn, epoch)
+        conn.execute(f"INSERT OR REPLACE INTO state_meta(key,value) SELECT '{_STOP_FENCE}'||admission_id,'1' "
+                     f"FROM session_admissions WHERE target_session_id IN ({marks}) AND status='started'", ids)
         owed = conn.execute(
             'SELECT w.launch_id, w.backend_ref, w.title, w.awaited, w.root_admission_id FROM session_admissions r '
             'CROSS JOIN work_launches w ON w.root_admission_id=r.admission_id '
-            f"WHERE r.target_session_id IN ({marks}) AND (w.awaited=1 OR (w.release_reason='stopped' AND w.finished_at IS NULL)) "
+            f"WHERE r.target_session_id IN ({marks}) AND (w.awaited=1 "
+            "OR (w.release_reason IN ('stopped','root_ended') AND w.finished_at IS NULL)) "
             'ORDER BY w.created_at, w.launch_id', ids).fetchall()
         queued = conn.execute(
             'SELECT DISTINCT c.admission_id, w.root_admission_id FROM session_admissions c '
@@ -214,7 +231,8 @@ def release_thread_waits(holder, session_ids: Iterable[str], *, epoch: int) -> d
             f"WHERE c.target_session_id IN ({marks}) AND c.status='queued' AND w.release_reason='admitted' "
             f"AND substr(c.principal_id,1,{len(_AUTOMATION)})='{_AUTOMATION}' ORDER BY c.seq", ids).fetchall()
         conn.executemany("UPDATE work_launches SET awaited=0, released_at=?, release_reason='stopped' "
-                         'WHERE launch_id=? AND awaited=1', [(time.time(), row['launch_id']) for row in owed if row['awaited']])
+                         "WHERE launch_id=? AND (awaited=1 OR release_reason='root_ended')",
+                         [(time.time(), row['launch_id']) for row in owed])
         cancelled = list(dict.fromkeys(row['admission_id'] for row in queued))
         _cancel_queued(conn, cancelled)
         for session_id in ids:
@@ -227,6 +245,11 @@ def release_thread_waits(holder, session_ids: Iterable[str], *, epoch: int) -> d
         }
 
     return holder._execute_write(write)
+
+
+def clear_stop_fence_on_conn(conn, admission_id: str) -> None:
+    """The turn a stop fenced no longer runs, so it can arm nothing."""
+    conn.execute('DELETE FROM state_meta WHERE key=?', (_STOP_FENCE + admission_id,))
 
 
 def end_root_on_conn(conn, admission_id: str) -> list[str]:

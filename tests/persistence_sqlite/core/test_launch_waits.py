@@ -171,7 +171,16 @@ def test_a_release_keeps_the_armed_settle_only_when_the_briefs_own_chain_has_the
     assert _marker(thread) == ((fence, revision) if kept else (None, revision + 1))
 
 
-@pytest.mark.parametrize("marker", ["adm:3:other", "lease:pid=1:1.0", "wait:another-brief", None])
+@pytest.mark.parametrize("reason,consumer,kept", [("lost", None, False), ("consumed", "root", True)])
+def test_a_lost_result_keeps_the_thread_listed_whichever_brief_the_settle_is_armed_on(thread, reason, consumer, kept):
+    root = thread.waiting_brief("one", "p1")
+    other = launch_waits.format_wait_fence(thread.waiting_brief("two", "p2").admission_id)
+    _set_marker(thread, other)
+    thread.release("p1", reason, consumer and root)
+    assert _marker(thread)[0] == (other if kept else None)
+
+
+@pytest.mark.parametrize("marker", ["adm:3:other", "lease:pid=1:1.0", None])
 def test_a_release_never_touches_another_settle_marker(thread, marker):
     thread.waiting_brief("one", "p1")
     _set_marker(thread, marker)

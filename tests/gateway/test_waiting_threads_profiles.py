@@ -12,6 +12,7 @@ import pytest_asyncio
 
 from agent.delegation_context import delegated_child_context
 from agent.subagents.spawn import _register_subagent, _unregister_subagent
+from gateway import process_completion_delivery
 from hermes_cli import config_backend
 from terminal_backends import teardown_scope
 from terminal_backends.process_registry import process_registry
@@ -119,9 +120,38 @@ async def test_a_config_that_cannot_be_read_files_the_result_nowhere_and_keeps_i
     [kept] = json.loads((gateway.root / "processes.json").read_text(encoding="utf-8"))
     assert (kept["session_id"], kept["completed_result"]["exit_code"]) == (process.id, -15)
 
+    process_registry.pending_watchers.clear()  # the gateway stops before anything delivers it
+    await gateway.stop()
+    await gateway.boot()
+    await _one_follow_up(gateway, thread)
+    assert _receipts(gateway) == {"matisse"}
+
+
+@pytest.mark.parametrize("told_live", [False, True], ids=["stopped first", "told first"])
+async def test_a_result_a_full_disk_could_not_file_is_told_once(gateway, thread, monkeypatch, told_live):
+    """Only the checkpoint kept it. After a restart the brief's wait says whether anybody was told."""
+    await thread.brief("build", gateway.starts())
+
+    def full(_session):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("terminal_backends.process_registry.save_completed_result", full)
+        gateway.finish()
+    assert _receipts(gateway) == set()
+    if told_live:
+        await _one_follow_up(gateway, thread)
+    process_registry.pending_watchers.clear()
+
+    await gateway.stop()
+    await gateway.boot()
+    await _one_follow_up(gateway, thread)
+    assert len(thread.turns) == 2
+
 
 @pytest.mark.parametrize("own_receipt", [True, False], ids=["its own is on the way", "it has none"])
-async def test_a_copy_filed_with_another_profile_ends_the_wait_only_if_the_thread_has_no_other(gateway, thread, own_receipt):
+async def test_a_copy_filed_with_another_profile_ends_the_wait_only_if_the_thread_has_no_other(
+        gateway, thread, monkeypatch, own_receipt):
     """The shape an older gateway left behind: the result in the lead's profile, where it can only be parked."""
     await thread.brief("build", gateway.starts())
     process_id = gateway.process_id
@@ -137,12 +167,20 @@ async def test_a_copy_filed_with_another_profile_ends_the_wait_only_if_the_threa
     if not own_receipt:
         theirs.unlink()
     gateway.offer_receipts()
+    end_wait, enders = process_completion_delivery.end_wait, []
+
+    def ends(*args):
+        enders.append(threading.current_thread())
+        return end_wait(*args)
+
+    monkeypatch.setattr(process_completion_delivery, "end_wait", ends)
 
     if own_receipt:
         await _one_follow_up(gateway, thread)
     else:
         await gateway.deliver()
         assert thread.wait(process_id).release_reason == "undeliverable" and not thread.follow_ups()
+        assert enders and threading.current_thread() not in enders  # the gateway's loop never waits for a store
     assert gateway.disposition(process_id) == ("unknown", PARKED_CROSS_HOME_REASON)  # kept, never delivered from there
 
 

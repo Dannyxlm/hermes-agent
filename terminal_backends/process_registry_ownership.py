@@ -72,6 +72,8 @@ class ProcessOwnershipMixin:
             for name, value in given.items():
                 if value is not None:
                     setattr(session, name, value)
+            if awaited:
+                session.wait_given_up = False  # its new brief's watcher must outlive the one that gave it up
             return session
 
     def _take_handoff_group(self, session: Any, proc: subprocess.Popen) -> None:

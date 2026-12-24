@@ -137,7 +137,7 @@ def _owning_profile_duplicate_admission_id(runner, event) -> Optional[str]:
     return None
 
 
-def _reconcile_or_park_cross_home_copy(runner, event, *, copy_home: Path, owner_home: Path) -> None:
+async def _reconcile_or_park_cross_home_copy(runner, event, *, copy_home: Path, owner_home: Path) -> None:
     """Handle a process-completion receipt whose ``_process_result_home`` is another served profile
     home on this gateway than the routed owning profile.
 
@@ -179,7 +179,7 @@ def _reconcile_or_park_cross_home_copy(runner, event, *, copy_home: Path, owner_
             'admitted owning FIFO receipt; preserved on disk without cross-profile delivery)',
             event.get('session_id'), copy_home, owner_home,
         )
-    give_up_parked_wait(event, owner_home)
+    await asyncio.to_thread(give_up_parked_wait, event, owner_home)
 
 
 def give_up_parked_wait(event, owner_home) -> None:
@@ -204,7 +204,7 @@ async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
         copy_home = validated_process_result_home(runner, event)
         owner_home = get_hermes_home().resolve()
         if copy_home is not None and copy_home.resolve() != owner_home:
-            return _reconcile_or_park_cross_home_copy(
+            return await _reconcile_or_park_cross_home_copy(
                 runner, event, copy_home=copy_home.resolve(), owner_home=owner_home,
             )
     state = notification_state(event)

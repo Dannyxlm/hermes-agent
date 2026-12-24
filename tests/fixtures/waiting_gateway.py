@@ -301,11 +301,16 @@ class WaitingGateway:
     def reads(job, reply):
         """A turn script: read the output of a job (``jobs[...]``, looked up when the turn runs) and answer."""
         def script():
-            read = json.loads(_handle_process({"action": "wait", "session_id": job()["session_id"], "timeout": 20},
-                                              task_id=get_session_env("HERMES_SESSION_CHAT_ID")))
+            read = WaitingGateway.manage("wait", job()["session_id"], timeout=20)
             assert read["status"] == "exited" and "built" in read["output"], read
             return reply
         return script
+
+    @staticmethod
+    def manage(action, process_id, **args):
+        """The running turn's own ``process_manage`` call."""
+        return json.loads(_handle_process({"action": action, "session_id": process_id, **args},
+                                          task_id=get_session_env("HERMES_SESSION_CHAT_ID")))
 
     @property
     def process_ids(self):

@@ -861,7 +861,7 @@ class LaunchWait:
 
 @dataclass(frozen=True, slots=True)
 class ReleasedWaits:
-    """What ``release_thread_waits`` ended. ``processes`` (``launch_id``, ``process_id``, ``title``) also lists what an earlier stop released and that has not ended since; ``roots`` are the briefs this call ended."""
+    """What ``release_thread_waits`` ended. ``processes`` (``launch_id``, ``process_id``, ``title``) also lists what still runs of a brief that had ended, and what an earlier stop released and that has not ended since; ``roots`` are the briefs this call ended."""
 
     processes: Sequence[Mapping[str, Optional[str]]]
     cancelled_follow_ups: Sequence[str]
@@ -1210,7 +1210,7 @@ class SessionRepository(Protocol):
         ...
 
     def arm_wait(self, launch: Mapping[str, JsonValue], *, root_admission_id: str, cap: int) -> bool:
-        """Record that a running thread brief is owed this process launch's result; the launch row is recorded first when it is missing. True once armed for the brief, False when an earlier brief keeps the wait. Refuses ``root_not_here`` (the brief is not in this store), ``turn_ended`` (neither it nor a follow-up of it is running), ``launch_conflict``, ``already_finished`` and ``follow_up_cap``."""
+        """Record that a running thread brief is owed this process launch's result; the launch row is recorded first when it is missing. True once armed for the brief, False when an earlier brief keeps the wait. Refuses ``root_not_here`` (the brief is not in this store), ``turn_ended`` (neither it nor a follow-up of it is running; or, with ``detail='stopped'``, ``release_thread_waits`` ran during this turn, and the launch is recorded as a wait that stop released), ``launch_conflict``, ``already_finished`` and ``follow_up_cap``."""
         ...
 
     def release_wait(self, launch_id: str, reason: str, *, consumer: Optional[str] = None) -> Optional[str]:
@@ -1218,7 +1218,7 @@ class SessionRepository(Protocol):
         ...
 
     def release_thread_waits(self, session_ids: Sequence[SessionId], *, epoch: int) -> ReleasedWaits:
-        """The stop cascade over a thread's sessions, in one write: open waits go ``stopped``, queued follow-ups are cancelled and an armed settle is cleared."""
+        """The stop cascade over a thread's sessions, in one write: open waits go ``stopped``, and so does what still runs of a brief that ended; queued follow-ups are cancelled, an armed settle is cleared, and the running turn can arm no wait until it has ended."""
         ...
 
     def open_waits(self) -> Sequence[LaunchWait]:

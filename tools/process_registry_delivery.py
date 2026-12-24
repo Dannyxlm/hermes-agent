@@ -12,7 +12,7 @@ from pathlib import Path
 from gateway.session_finite import current_continuation
 from hermes_constants import get_hermes_home
 from hermes_cli.active_sessions import _FileLock
-from terminal_backends.process_registry_results import completed_result_record, save_completed_record
+from terminal_backends.process_registry_results import OWNER_UNAVAILABLE, completed_result_record, save_completed_record
 from terminal_backends.teardown_scope import profile_home_scope
 from tools.process_launches import end_process_wait
 from utils import atomic_json_write
@@ -84,13 +84,20 @@ def live_event_fields(session):
 
 
 def new_notification(session):
-    event = completion_event(session, durable=True)
-    consumed = session._notification_consumed
-    uncertain = bool(session._result_persistence_error) and not consumed
-    return {'identity': ['completion', session.id, session.started_at],
-            'status': 'terminal' if consumed else 'unknown' if uncertain else 'pending', 'event': event,
-            'admission_id': None, 'reason': 'consumed' if consumed else (
-                'volatile_delivery_after_persistence_failure' if uncertain else None)}
+    status, reason = _first_disposition(session)
+    return {'identity': ['completion', session.id, session.started_at], 'status': status,
+            'event': completion_event(session, durable=True), 'admission_id': None, 'reason': reason}
+
+
+def _first_disposition(session):
+    if session._notification_consumed:
+        return 'terminal', 'consumed'
+    error = session._result_persistence_error
+    if not error or error == OWNER_UNAVAILABLE:  # a turn starts in the owner's scope, which could not be entered
+        return 'pending', None
+    if session.awaited:  # delivered live or not, the brief's wait proves it (``recover_claimed_receipt``)
+        return 'unknown', 'admission_in_progress'
+    return 'unknown', 'volatile_delivery_after_persistence_failure'
 
 
 def _matches(notification, event):

@@ -495,6 +495,7 @@ def owner(home, monkeypatch):
 
     monkeypatch.setattr(tool, "_run", asyncio.run)
     monkeypatch.setattr(tool, "_with_owner", with_owner)
+    monkeypatch.setattr(tool, "STOP_SETTLE_S", 0)  # the fake owner never ends the turn a stop interrupts
     return fake
 
 

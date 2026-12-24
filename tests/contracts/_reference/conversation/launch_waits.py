@@ -14,6 +14,7 @@ from session_rules.launches import WAIT_LIMIT_S, is_brief, short_title
 from .._authority import authority_state
 from ..backend import InMemoryStore
 
+_STOP_FENCE = "thread.stop_fence."
 _WAIT_FIELDS = ("root_admission_id", "continuation_admission_id", "awaited_at", "released_at", "release_reason")
 
 
@@ -108,6 +109,10 @@ def adopt_waits(tables: Mapping[str, Any], admissions: Mapping[str, Any], row: M
             wait.update(awaited=True, root_admission_id=row["admission_id"], released_at=None, release_reason=None)
 
 
+def clear_stop_fence(tables: Mapping[str, Any], admission_id: str) -> None:
+    tables.get("state_meta", {}).pop(_STOP_FENCE + admission_id, None)
+
+
 def cancelled_follow_ups(tables: Mapping[str, Any], admissions: Mapping[str, Any], root_id: str) -> tuple[str, ...]:
     if root_id not in admissions or _alive(admissions[root_id]):
         return ()
@@ -136,7 +141,9 @@ class LaunchWaits:
                 raise AuthorityRefusal("root_not_here")
             under = _under(staged.scope, root_admission_id)
             linked = {wait["continuation_admission_id"] for wait in under} - {None}
-            if root["status"] != "started" and not any(admissions[turn]["status"] == "started" for turn in linked if turn in admissions):
+            follow_ups = {wait["continuation_admission_id"] for wait in under if wait["release_reason"] == "admitted"}
+            running = [turn for turn in (root_admission_id, *follow_ups) if turn in admissions and admissions[turn]["status"] == "started"]
+            if not running:
                 raise AuthorityRefusal("turn_ended")
             launches = staged.scope.setdefault("work_launches", {})
             fields = {**launch, "title": short_title(launch.get("title"))}
@@ -145,12 +152,19 @@ class LaunchWaits:
                 raise AuthorityRefusal("launch_conflict")
             if row.get("terminal_cause") is not None:
                 raise AuthorityRefusal("already_finished")
-            if row["awaited"]:
+            stopped = any(_STOP_FENCE + turn in staged.scope.get("state_meta", {}) for turn in running)
+            if stopped:
+                row.update(root_admission_id=root_admission_id, awaited_at=time.time())
+                _release(row, "stopped")
+            elif row["awaited"]:
                 return row["root_admission_id"] == root_admission_id
-            if sum(wait["awaited"] for wait in under) + len(linked) >= cap:
+            elif sum(wait["awaited"] for wait in under) + len(linked) >= cap:
                 raise AuthorityRefusal("follow_up_cap")
-            row.update(dict.fromkeys(_WAIT_FIELDS), awaited=True, root_admission_id=root_admission_id, awaited_at=time.time())
-            return True
+            else:
+                row.update(dict.fromkeys(_WAIT_FIELDS), awaited=True, root_admission_id=root_admission_id, awaited_at=time.time())
+        if stopped:
+            raise AuthorityRefusal("turn_ended", detail="stopped")
+        return True
 
     def release_wait(self: _Host, launch_id: str, reason: str, *, consumer: Optional[str] = None) -> Optional[str]:
         with authority_state(self._backend, self._backend.scope).transaction() as staged:
@@ -170,7 +184,10 @@ class LaunchWaits:
             state.require_epoch(staged.authority, epoch)
             admissions, ids = staged.authority["admissions"], set(session_ids)
             mine = [wait for wait in waits(staged.scope) if admissions.get(wait["root_admission_id"], {}).get("target_session_id") in ids]
-            owed = [wait for wait in mine if wait["awaited"] or (wait["release_reason"] == "stopped" and wait.get("terminal_cause") is None)]
+            owed = [wait for wait in mine if wait["awaited"] or (
+                wait["release_reason"] in ("stopped", "root_ended") and wait.get("terminal_cause") is None)]
+            fences = staged.scope.setdefault("state_meta", {})
+            fences.update({_STOP_FENCE + key: "1" for key, turn in admissions.items() if turn["target_session_id"] in ids and turn["status"] == "started"})
             roots = {wait["root_admission_id"]: None for wait in owed if wait["awaited"]}
             queued = {}
             for wait in mine:
@@ -181,7 +198,7 @@ class LaunchWaits:
             for turn in queued.values():
                 turn.update(status="terminal", outcome="cancelled")
             for wait in owed:
-                if wait["awaited"]:
+                if wait["release_reason"] != "stopped":
                     _release(wait, "stopped")
             return ReleasedWaits(
                 processes=[{"launch_id": wait["launch_id"], "process_id": wait.get("backend_ref"), "title": wait.get("title")} for wait in owed],

@@ -26,7 +26,7 @@ from gateway.session_context import async_delivery_supported, get_session_env
 from gateway.session_finite import current_continuation, is_finite_turn
 from tools.file_tools_read_tracking import is_programmatic_read
 from tools.process_waits import ARMED, EXITED, NOT_NEEDED, arm_for_turn, claim_notify, notifications_start_turns, refusal_note
-from tools.terminal_tool_background import session_accepts_notify
+from tools.terminal_tool_background import _register_completion_watcher, _stamp_gateway_routing, session_accepts_notify
 from utils import env_var_enabled, is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -143,11 +143,7 @@ def _promote(registry, session) -> None:
 
     CLI, TUI/Desktop and ``hermes chat -q`` drain ``completion_queue``, which the exit path fills
     whenever the flag is set. The messaging gateway delivers only through a per-process watcher, so a
-    process started silently also needs the chat routing stamped and a watcher armed."""
-    from tools.terminal_tool_background import _register_completion_watcher, _stamp_gateway_routing
-    from gateway.session_context import get_session_env
-    if not session.watcher_platform:
-        _stamp_gateway_routing(session, get_session_env)
+    process started silently also needs a watcher armed."""
     # watcher_interval is set only by _register_completion_watcher: 0 means no watcher yet.
     if session.watcher_platform and not session.watcher_interval:
         _register_completion_watcher(registry, session, session.session_key)
@@ -182,6 +178,8 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
     if not _caller_receives_completion(session):
         return result  # the completion would reach its owner, not this caller: keep plain polling
     was_notifying = session.notify_on_complete
+    if not session.watcher_platform:  # before the flag is set: an exit right after it publishes with this route
+        _stamp_gateway_routing(session, get_session_env)
     state = arm_for_turn(process_registry, session)
     if state == EXITED or (state == NOT_NEEDED and not was_notifying and not claim_notify(process_registry, session)):
         # Exited between the wait/poll and this check, before the flag was set: no completion

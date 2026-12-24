@@ -143,7 +143,8 @@ async def thread(tmp_path, monkeypatch):
 
 @pytest.mark.platforms("posix")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reason, release", [("wait_released", "stopped"), ("permission_denied", "undeliverable")])
+@pytest.mark.parametrize("reason, release", [("wait_released", "stopped"), ("permission_denied", "undeliverable"),
+                                             ("not_found", "undeliverable"), ("invalid_params", "undeliverable")])
 async def test_a_refused_batch_settles_every_result_it_carried(thread, monkeypatch, reason, release):
     """Only the first used to be settled: the others were offered, and refused, every 30 seconds for good."""
     gateway, names = thread.gateway, ("build", "lint", "docs")
@@ -154,7 +155,7 @@ async def test_a_refused_batch_settles_every_result_it_carried(thread, monkeypat
 
     async def refuses(text, event, **how):
         batches.append(event)
-        if reason == "permission_denied":  # the authenticated self-post's answer
+        if reason != "wait_released":  # what the authority, or the authenticated self-post, answers
             refusal = WakeNotAccepted(reason, reason=reason)
             refusal.permanent = True
             raise refusal
@@ -165,7 +166,7 @@ async def test_a_refused_batch_settles_every_result_it_carried(thread, monkeypat
         for process_id in gateway.process_ids:
             assert thread.store.sessions.release_wait("process:" + process_id, release)
 
-    await gateway.deliver()
+    await asyncio.wait_for(gateway.deliver(), 20)  # a watcher that retries the refusal never returns
     gateway.offer_receipts()
     await gateway.deliver()
 
