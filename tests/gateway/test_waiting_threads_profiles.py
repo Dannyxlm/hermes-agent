@@ -60,6 +60,20 @@ async def test_the_wait_and_its_follow_up_stay_in_the_threads_profile(gateway, t
     assert not lead.store.admissions.list(session_id=thread.id, pending_only=False)
 
 
+async def test_a_lead_stops_a_teammates_build_in_the_teammates_profile(gateway):
+    lead = gateway.chat("lead")
+    thread = gateway.chat("thread", "matisse", thread=lead)
+    await thread.brief("build", gateway.starts())
+    [listed] = (await gateway.tool(lead, action="list"))["threads"]
+    assert listed["status"] == "waiting"
+
+    out = await gateway.tool(lead, action="stop", thread_id=listed["thread_id"])
+    assert [p["killed"] for p in out["stopped_background"]] == [True], out
+    assert thread.wait(gateway.process_id).release_reason == "stopped" and _receipts(gateway) == {"matisse"}
+    await gateway.deliver()
+    assert not thread.follow_ups() and await gateway.update(lead) is None
+
+
 def _finishes_first(patched, first):
     """The kill and the reader thread both file a killed process's end: let *first* go first."""
     move, order = process_registry._move_to_finished, []

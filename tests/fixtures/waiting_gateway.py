@@ -238,6 +238,13 @@ class WaitingGateway:
         await asyncio.to_thread(look)  # the next look acknowledges it
         return lead.turns[-1].text
 
+    async def frame(self, chat, method, **params):
+        """A window with that chat open sends one request, as a person's click does."""
+        async def send(client):
+            await client.rpc("session.resume", session_id=chat.id)
+            return await client.rpc(method, session_id=chat.id, **params)
+        return await self._with_owner(self.homes[chat.profile], host_owner_subject(), send)
+
     async def _with_owner(self, home, subject, fn):
         """``thread_tool._with_owner`` without the socket: the same frames, dispatched on the gateway's own loop."""
         profile = next(name for name, path in self.homes.items() if path.resolve() == Path(home).resolve())

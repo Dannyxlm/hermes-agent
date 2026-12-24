@@ -339,6 +339,29 @@ class CanonicalControlParams(CanonicalSessionParams):
     execution_generation: int
 
 
+class CanonicalReleaseWaitsParams(CanonicalSessionParams):
+    """The thread, and the launch that proves the calling chat opened it."""
+
+    launch_id: str
+    launcher_profile: str
+    launcher_session_id: str
+
+
+class CanonicalReleasedProcess(Result):
+    id: str
+    title: str | None = None
+    #: False: it is still running, ``error`` says why. Calling again retries it.
+    killed: bool
+    error: str | None = None
+
+
+class CanonicalReleaseWaitsResult(Result):
+    released: list[CanonicalReleasedProcess]
+    cancelled_follow_ups: list[str]
+    #: The messages of the calling chat that this ended.
+    released_roots: list[str]
+
+
 class CanonicalThreadControl(Params):
     admission_id: str
     launch_id: str
@@ -440,6 +463,12 @@ canonical_method('prompt.replace_queued', params=CanonicalReplaceQueuedParams, r
                      "at the back of the FIFO, in one write bound to the replaced admission. "
                      "Refusals: admission_started, admission_conflict (the submission_id replaced "
                      "another admission), queue_full, unsupported_control, not_found.")
+
+
+canonical_method('thread.release_waits', params=CanonicalReleaseWaitsParams, result=CanonicalReleaseWaitsResult,
+                 doc="End what a thread waits for: its queued follow-up turns are cancelled and the background "
+                     "processes it is owed a result from are killed. For the chat that opened the thread; a running "
+                     "turn is left to session.interrupt.")
 
 
 class SessionWorktree(Result):

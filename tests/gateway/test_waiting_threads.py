@@ -3,8 +3,10 @@ the one update it gets. The queues, the processes, the tool and the sweeper are 
 import pytest
 import pytest_asyncio
 
+from terminal_backends.process_registry import process_registry
 from tests.fixtures.waiting_gateway import WaitingGateway
 from tests.waiting import async_wait_until
+from tools.process_launches import end_wait
 
 pytestmark = [pytest.mark.platforms("posix"), pytest.mark.asyncio]
 STARTED = "started, I will report when it is done"
@@ -212,3 +214,111 @@ async def test_a_build_that_ends_while_another_is_queued_joins_its_turn(gateway,
     await thread.idle()
     assert await gateway.status(lead) == "done" and len(thread.turns) == 3
     assert "Both built." in await gateway.update(lead)
+
+
+async def _stop(gateway, lead, thread):
+    out = await gateway.tool(lead, action="stop", thread_id=thread.id)
+    assert out["success"], out
+    return out
+
+
+def _process(gateway):
+    return process_registry.get(gateway.process_id)
+
+
+async def test_stopping_a_waiting_thread_ends_its_build_and_nothing_follows(gateway, lead, thread):
+    await thread.brief("build", gateway.starts())
+    await gateway.tool(lead, action="settle", thread_id=thread.id, when_done=True)
+
+    out = await _stop(gateway, lead, thread)
+    [stopped] = out["stopped_background"]
+    assert (stopped["id"], stopped["killed"]) == (gateway.process_id, True) and not {"note", "warning"} & set(out)
+    assert _process(gateway).exited and _process(gateway).termination_source == "thread.stop"
+    [listed] = (await gateway.tool(lead, action="list"))["threads"]
+    assert (listed["status"], listed["settle_after_run"]) == ("stopped", False)
+
+    await gateway.deliver()
+    assert not thread.follow_ups() and await gateway.update(lead) is None  # the lead did this itself
+    assert (await _stop(gateway, lead, thread))["note"] == "Nothing was running or queued."
+
+
+async def test_stopping_ends_a_running_follow_up_and_the_other_build(gateway, lead, thread):
+    await thread.brief("build", gateway.starts("front", "back"))
+    gateway.finish("front")
+    thread.scripts.append(gateway.works_until_stopped(thread))
+    await gateway.deliver(settle=False)
+    await async_wait_until(lambda: len(thread.turns) == 2, what="the follow-up to start")
+
+    out = await _stop(gateway, lead, thread)
+    await thread.idle()
+    assert out["status"] == "stopping" and [p["killed"] for p in out["stopped_background"]] == [True]
+    assert [row.outcome for row in thread.follow_ups()] == ["interrupted"]
+    await gateway.deliver()
+    assert len(thread.turns) == 2 and await gateway.status(lead) == "stopped" and await gateway.update(lead) is None
+
+
+async def test_stopping_takes_back_a_queued_follow_up_but_not_a_persons_turn(gateway, lead, thread):
+    await thread.brief("build", gateway.starts())
+    await thread.submit("how's it going?", script=gateway.works_until_stopped(thread))
+    await async_wait_until(lambda: not thread.scripts, what="the person's turn to start")
+    gateway.finish()
+    await gateway.deliver(settle=False)
+
+    out = await _stop(gateway, lead, thread)
+    assert out["status"] == "running" and "The user's own turn" in out["note"] and "stopped_background" not in out
+    assert [row.outcome for row in thread.follow_ups()] == ["cancelled"] and not thread.agent.interrupted.is_set()
+    thread.agent.interrupt()
+    await thread.idle()
+    assert len(thread.turns) == 2 and await gateway.update(lead) is None
+
+
+async def test_stopping_leaves_a_persons_own_job_alone(gateway, lead, thread):
+    await thread.brief("build", gateway.starts("theirs"))
+    await thread.submit("start mine", script=gateway.starts("mine"))
+    await thread.idle()
+    out = await _stop(gateway, lead, thread)
+    assert [p["id"] for p in out["stopped_background"]] == gateway.process_ids[:1]
+    assert not _process(gateway).exited
+
+
+async def test_a_build_that_survives_a_stop_is_named_and_the_next_stop_ends_it(gateway, lead, thread, monkeypatch):
+    await thread.brief("build", gateway.starts())
+    with monkeypatch.context() as patched:
+        patched.setattr(process_registry, "_terminate_host_pid", lambda *_: None)
+        patched.setattr(process_registry, "_KILL_SETTLE_SECONDS", 0)
+        out = await _stop(gateway, lead, thread)
+    [stopped] = out["stopped_background"]
+    assert stopped["killed"] is False and "still alive" in stopped["error"]
+    assert gateway.process_id in out["warning"] and "Call thread stop again" in out["warning"]
+    assert await gateway.status(lead) == "stopped" and not _process(gateway).exited
+    assert not _process(gateway).notify_on_complete  # its watcher ends, so it cannot hold up an idle restart
+
+    out = await _stop(gateway, lead, thread)
+    assert out["stopped_background"][0]["killed"] is True and "warning" not in out
+    await gateway.deliver()
+    assert _process(gateway).exited and not thread.follow_ups() and await gateway.update(lead) is None
+
+
+async def test_settling_when_done_waits_for_the_follow_up(gateway, lead, thread):
+    async def settled():
+        [listed] = (await gateway.tool(lead, action="list", include_settled=True))["threads"]
+        return listed.get("settled", False)
+
+    await thread.brief("build", gateway.starts())
+    refused = await gateway.tool(lead, action="settle", thread_id=thread.id)
+    assert refused["error"] == "thread_busy"
+    armed = await gateway.tool(lead, action="settle", thread_id=thread.id, when_done=True)
+    assert (armed["settled"], armed["settle_after_run"]) == (False, True) and not await settled()
+
+    gateway.finish()
+    await gateway.deliver()
+    assert await settled()
+    assert "started, I will" in await gateway.update(lead)  # settled is not silent: the lead still hears back
+
+
+async def test_a_lost_build_leaves_the_thread_in_the_list(gateway, lead, thread):
+    await thread.brief("build", gateway.starts())
+    await gateway.tool(lead, action="settle", thread_id=thread.id, when_done=True)
+    end_wait(gateway.homes["default"], "process:" + gateway.process_id, "lost")
+    [listed] = (await gateway.tool(lead, action="list"))["threads"]
+    assert listed["status"] == "done"

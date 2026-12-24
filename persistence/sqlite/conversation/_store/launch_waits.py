@@ -18,13 +18,14 @@ from ...authority._runtime import _epoch
 from .launches import bind_launch, record_launch
 from .sessions import _LINEAGE_CTE_SQL
 
+#: Prefix of the fence in ``sessions.settle_after_run`` while a brief's background results are owed.
+WAIT_FENCE = 'wait:'
 _AUTOMATION = 'automation:'
 _PROCESS = 'process:'
 
 
 def format_wait_fence(root_admission_id: str) -> str:
-    """Fence stored in ``sessions.settle_after_run`` while a brief's background results are owed."""
-    return f'wait:{root_admission_id}'
+    return WAIT_FENCE + root_admission_id
 
 
 def arm_wait(holder, launch: Mapping[str, Any], *, root_admission_id: str, cap: int) -> bool:

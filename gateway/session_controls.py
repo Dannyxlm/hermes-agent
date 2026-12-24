@@ -144,7 +144,7 @@ _PROFILE_IMPLICIT = frozenset({'session.create', 'session.list', 'session.info',
                                'prompt.submit', 'prompt.receipt', 'prompt.cancel', 'prompt.resolve_unknown',
                                'prompt.steer_queued', 'prompt.replace_queued', 'prompt.resume_queue',
                                'session.interrupt', 'session.events.since', 'session.mutate', 'session.stats',
-                               'session.account_usage',
+                               'session.account_usage', 'thread.release_waits',
                                'approval.respond', 'clarify.respond'}) | _BOT_RELAY_IMPLICIT
 
 
@@ -335,6 +335,8 @@ class AuthorityConnection:
         handlers.update(busy_handlers(self))
         from gateway.session_queued_controls import handlers as queued_handlers
         handlers.update(queued_handlers(self))
+        from gateway.session_thread_controls import handlers as thread_handlers
+        handlers.update(thread_handlers(self))
         from gateway.session_config import handlers as config_handlers
         handlers.update(config_handlers(self))
         from gateway.session_tui_config import handlers as tui_config_handlers

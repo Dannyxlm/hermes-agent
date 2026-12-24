@@ -13175,6 +13175,124 @@
         "title": "CanonicalProfilesResult",
         "type": "object"
       },
+      "CanonicalReleaseWaitsParams": {
+        "additionalProperties": false,
+        "description": "The thread, and the launch that proves the calling chat opened it.",
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "launch_id": {
+            "title": "Launch Id",
+            "type": "string"
+          },
+          "launcher_profile": {
+            "title": "Launcher Profile",
+            "type": "string"
+          },
+          "launcher_session_id": {
+            "title": "Launcher Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "launch_id",
+          "launcher_profile",
+          "launcher_session_id"
+        ],
+        "title": "CanonicalReleaseWaitsParams",
+        "type": "object"
+      },
+      "CanonicalReleaseWaitsResult": {
+        "additionalProperties": false,
+        "properties": {
+          "released": {
+            "items": {
+              "$ref": "#/components/schemas/CanonicalReleasedProcess"
+            },
+            "title": "Released",
+            "type": "array"
+          },
+          "cancelled_follow_ups": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cancelled Follow Ups",
+            "type": "array"
+          },
+          "released_roots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Released Roots",
+            "type": "array"
+          }
+        },
+        "required": [
+          "released",
+          "cancelled_follow_ups",
+          "released_roots"
+        ],
+        "title": "CanonicalReleaseWaitsResult",
+        "type": "object"
+      },
+      "CanonicalReleasedProcess": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title"
+          },
+          "killed": {
+            "title": "Killed",
+            "type": "boolean"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error"
+          }
+        },
+        "required": [
+          "id",
+          "killed"
+        ],
+        "title": "CanonicalReleasedProcess",
+        "type": "object"
+      },
       "CanonicalReplaceQueuedParams": {
         "additionalProperties": false,
         "description": "The edited prompt: admitted as a NEW admission (``submission_id``) at the FIFO tail.",
@@ -71374,6 +71492,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/ShellExecResult"
+        }
+      }
+    },
+    {
+      "name": "thread.release_waits",
+      "summary": "End what a thread waits for: its queued follow-up turns are cancelled and the background processes it is owed a result from are killed. For the chat that opened the thread; a running turn is left to session.interrupt.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/CanonicalReleaseWaitsParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/CanonicalReleaseWaitsResult"
         }
       }
     },

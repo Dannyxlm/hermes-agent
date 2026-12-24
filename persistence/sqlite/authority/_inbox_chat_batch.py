@@ -15,6 +15,7 @@ from persistence.sqlite._state.errors import (
 )
 from persistence.sqlite.conversation._store.compression import _compression_family_on
 from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
+from persistence.sqlite.conversation._store.launch_waits import open_wait_root_on_conn
 from persistence.sqlite.conversation._store.sql_common import _placeholders
 
 from ._runtime_guards import require_idle
@@ -179,6 +180,8 @@ def _settle_single_chat_on_conn(
         require_idle(holder, conn, check_ids)
     except _BUSY_GUARD_ERRORS as exc:
         raise AuthorityRefusal("session_busy") from exc
+    if open_wait_root_on_conn(conn, check_ids) is not None:
+        raise AuthorityRefusal("session_busy")  # a brief there is still owed a background result
     reply_ts = _latest_reply_ts(conn, family)
     was_unread = _chat_is_unread(_effective_read_watermark(rows), reply_ts)
     was_pinned = any(bool(r.get("pinned")) for r in rows)
@@ -222,6 +225,8 @@ def _try_settle_batch_chat_on_conn(
     try:
         require_idle(holder, conn, check_ids)
     except (AuthorityRefusal, *_BUSY_GUARD_ERRORS):
+        return None, sid, False
+    if open_wait_root_on_conn(conn, check_ids) is not None:
         return None, sid, False
     stamp = max(now, _lineage_max_activity(rows, reply_ts))
     marks = _placeholders(family)
