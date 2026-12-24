@@ -119,6 +119,8 @@ def test_28_node_night(night):
     assert result["root"]["status"] == "unknown"
     assert sorted(b["size"] for b in result["batches"]) == [5, 6]
     assert "unlinked" not in {n["session_id"] for n in result["nodes"]}
+    # This store predates waits: only live work is waited on.
+    assert {wait["title"] for wait in result["root"]["waiting_on"]} == {*(f"lane-{i}" for i in range(1, 8)), "thread", "approval"}
     for node in [result["root"], *result["nodes"]]:
         assert node.get("root_session_id") == "root"
         assert node.get("root_profile") == "default"
@@ -319,7 +321,7 @@ def test_query_bound_with_real_schema_and_hundreds_of_launches(tmp_path):
         db._conn.commit()
     statements = []
     snapshot = read_profile("default", path, trace=statements.append)
-    assert len(statements) <= 9
+    assert len(statements) <= 10
     result = Family({"default": snapshot}, now=NOW).session_family("default", "root", limit=500)
     assert len(result["nodes"]) == 300 and not result["truncated"]
     assert all(n["status"] == "unknown" for n in result["nodes"])

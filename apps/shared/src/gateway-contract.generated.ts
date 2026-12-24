@@ -1862,11 +1862,21 @@ export interface FamilyNode {
   root_session_id: string | null
   root_profile: string | null
   actions: ('open' | 'answer' | 'resume' | 'stop')[]
+  waiting_on?: FamilyWait[]
 }
 export interface FamilyNeedsYou {
   kind: 'approval' | 'clarify'
   session_id: string
   profile: string
+}
+/** One thing a chat waits on: a background process it is owed, or live work under it. */
+export interface FamilyWait {
+  kind: string
+  node_id: string | null
+  profile: string
+  title: string | null
+  started_at: number | null
+  detail: string | null
 }
 export interface FamilyBatch {
   batch_id: string

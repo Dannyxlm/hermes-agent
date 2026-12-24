@@ -61,6 +61,23 @@ async def test_a_long_build_is_reported_once_when_it_is_done(gateway, lead, thre
     assert await gateway.update(lead) is None and len(lead.turns) == 1
 
 
+async def test_the_family_tree_shows_the_wait_to_whoever_opens_the_lead(gateway, lead, thread):
+    async def look():
+        family = await gateway.frame(lead, "session.family", profile="default")
+        return family["root"], next(node for node in family["nodes"] if node["session_id"] == thread.id)
+
+    await thread.brief("build", gateway.starts())
+    root, node = await look()
+    assert (node["status"], node["step_kind"]) == ("working", "waiting_helpers")
+    assert [(wait["node_id"], wait["detail"]) for wait in root["waiting_on"]] == [
+        (node["node_id"], "waiting on 1 background process")]
+    gateway.finish()
+    thread.scripts.append(_says("Build passed."))
+    await gateway.deliver()
+    root, node = await look()
+    assert node["status"] == "done" and root["waiting_on"] == node["waiting_on"] == []
+
+
 async def test_a_result_read_inside_the_same_turn_starts_no_other(gateway, lead, thread):
     def build_and_read():
         gateway.starts()()

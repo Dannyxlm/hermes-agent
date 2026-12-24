@@ -25799,6 +25799,14 @@
             },
             "title": "Actions",
             "type": "array"
+          },
+          "waiting_on": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/FamilyWait"
+            },
+            "title": "Waiting On",
+            "type": "array"
           }
         },
         "required": [
@@ -26129,6 +26137,74 @@
           "live_count"
         ],
         "title": "FamilyTeamMember",
+        "type": "object"
+      },
+      "FamilyWait": {
+        "additionalProperties": false,
+        "description": "One thing a chat waits on: a background process it is owed, or live work under it.",
+        "properties": {
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "node_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Node Id"
+          },
+          "profile": {
+            "title": "Profile",
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          }
+        },
+        "required": [
+          "kind",
+          "node_id",
+          "profile",
+          "title",
+          "started_at",
+          "detail"
+        ],
+        "title": "FamilyWait",
         "type": "object"
       },
       "FileAttachParams": {

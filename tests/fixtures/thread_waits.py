@@ -59,7 +59,7 @@ class ThreadLedger:
 
     def arm(self, process_id, root, *, cap=MAX_FOLLOW_UPS, **launch):
         return self.store.sessions.arm_wait(
-            process_launch(process_id, session_id=self.session_id, **launch),
+            process_launch(process_id, **{"session_id": self.session_id, **launch}),
             root_admission_id=root.admission_id, cap=cap)
 
     def exit(self, process_id, cause="success"):
