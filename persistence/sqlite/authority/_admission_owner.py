@@ -14,6 +14,7 @@ from persistence.core.errors import AuthorityRefusal
 from session_rules.api_payloads import compacted_api_payload
 from session_rules.automation import folded_payload
 
+from ..conversation._store.launch_waits import end_root_on_conn
 from ._runtime import (
     ADMISSION_PREFIX,
     RESULT_PREFIX,
@@ -53,6 +54,7 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
     """The typed extras of one admission, inside its write after the queue cap and gate and before the insert."""
     if replaces is not None:
         retire_replaced_input(conn, replaces.admission_id, replacement_binding(principal_id, session_id, request_id))
+        end_root_on_conn(conn, replaces.admission_id)
     if supersedes is not None:
         _replace_queued(conn, supersedes, session_id)
     if api_target is not None:

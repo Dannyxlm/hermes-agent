@@ -293,7 +293,13 @@ CREATE TABLE IF NOT EXISTS work_launches (
     bound_at REAL,
     finished_at REAL,
     terminal_cause TEXT,
-    next_run_at REAL
+    next_run_at REAL,
+    awaited INTEGER NOT NULL DEFAULT 0,
+    root_admission_id TEXT,
+    continuation_admission_id TEXT,
+    awaited_at REAL,
+    released_at REAL,
+    release_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_work_launches_launcher ON work_launches(launcher_profile, launcher_session_id);
 CREATE INDEX IF NOT EXISTS idx_work_launches_child ON work_launches(child_session_id);
@@ -841,6 +847,13 @@ CREATE INDEX IF NOT EXISTS idx_work_launches_thread_child
     ON work_launches(child_profile, child_session_id)
     WHERE launch_id GLOB 'thread:*' AND child_session_id IS NOT NULL
       AND length(trim(launcher_session_id)) > 0;
+-- A thread's waits (_store/launch_waits.py). Here, not in SCHEMA_SQL: these columns are reconciled onto
+-- older stores after it runs. The first holds only the rows waiting now.
+CREATE INDEX IF NOT EXISTS idx_work_launches_awaited ON work_launches(awaited_at) WHERE awaited = 1;
+CREATE INDEX IF NOT EXISTS idx_work_launches_root
+    ON work_launches(root_admission_id) WHERE root_admission_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_work_launches_continuation
+    ON work_launches(continuation_admission_id) WHERE continuation_admission_id IS NOT NULL;
 -- The one-message floor also admits empty compression roots with a populated tip.
 -- A message_count predicate would make this index unusable for that listing.
 CREATE INDEX IF NOT EXISTS idx_sessions_visible_msg1_source

@@ -1,9 +1,12 @@
 """Cross-backend checks for launch binding, session reads and delegation retention."""
 
-from persistence import SessionId
+import pytest
+
+from persistence import AuthorityRefusal, SessionId
 from persistence.authority.coordination import DeliveryState, OwnerStamp
 from persistence.conversation.messages import ConversationRequest, NewMessage
 from persistence.conversation.sessions import NewSession, SessionCountQuery, SessionQuery, SessionWindow
+from tests.fixtures.thread_waits import ThreadLedger
 
 
 def test_launch_reservations_keep_bound_profile_and_distinguish_detached_work(backend, scope_a, scope_b):
@@ -95,3 +98,62 @@ def test_receipt_metadata_omits_payload_and_retention_marks_dropped_results(back
     dropped = ledger.get_delegation(delegation_id="id")
     assert dropped.delivery_state == DeliveryState.DROPPED
     assert dropped.result == {"ok": True}
+
+
+def _wait_facts(thread, process_id):
+    wait = thread.wait(process_id)
+    return wait.awaited, wait.release_reason, wait.root_admission_id, wait.continuation_admission_id, wait.session_id
+
+
+def test_a_wait_is_armed_linked_and_claimed_with_its_brief(backend, scope_a, scope_b):
+    thread, elsewhere = ThreadLedger(backend.open(scope_a)), ThreadLedger(backend.open(scope_b))
+    root = thread.waiting_brief("one", "p1", "p2")
+    assert [wait.process_id for wait in thread.store.sessions.open_waits()] == ["p1", "p2"]
+    assert elsewhere.store.sessions.open_waits() == [] and elsewhere.wait("p1") is None
+    follow_up = thread.completion("p1")
+    assert _wait_facts(thread, "p1") == (False, "admitted", root.admission_id, follow_up.admission_id, "thread")
+    claimed = thread.claim()
+    assert claimed.root_admission_id == root.admission_id
+    assert thread.release("p2", "consumed", claimed) == "thread"
+    assert _wait_facts(thread, "p2") == (False, "consumed", root.admission_id, follow_up.admission_id, "thread")
+    assert thread.release("p2", "lost") is None
+    thread.brief("two")
+    for call, reason in ((lambda: elsewhere.arm("p3", root), "root_not_here"), (lambda: thread.arm("p3", thread.brief("three")), "turn_ended"),
+                         (lambda: thread.completion("p2"), "wait_released")):
+        with pytest.raises(AuthorityRefusal) as refused:
+            call()
+        assert refused.value.reason == reason
+
+
+def test_a_failed_brief_cancels_its_follow_up_and_hands_running_work_on(backend, scope_a):
+    thread = ThreadLedger(backend.open(scope_a))
+    thread.brief("one")
+    root = thread.claim()
+    for process_id in ("ended", "running"):
+        thread.arm(process_id, root)
+    follow_up, heir = thread.completion("ended"), thread.brief("two")
+    assert thread.settle(root, "failed").cancelled_follow_ups == (follow_up.admission_id,)
+    assert thread.store.admissions.cancelled_follow_ups(admission_id=root.admission_id) == (follow_up.admission_id,)
+    assert thread.row(follow_up).outcome == "cancelled"
+    assert _wait_facts(thread, "running") == (True, None, heir.admission_id, None, "thread")
+    assert thread.cancel(heir).cancelled_follow_ups == ()
+    assert thread.wait("running").release_reason == "root_ended"
+    new = thread.brief("three")
+    assert _wait_facts(thread, "running") == (True, None, new.admission_id, None, "thread")
+
+
+def test_a_stop_releases_waits_and_cancels_queued_follow_ups(backend, scope_a):
+    thread = ThreadLedger(backend.open(scope_a))
+    root = thread.waiting_brief("one", "p1", "p2")
+    first = thread.completion("p1")
+    both = thread.completion("p1", "p2", fold=first)
+    thread.brief("two")
+    released = thread.stop()
+    assert (list(released.processes), list(released.cancelled_follow_ups), list(released.roots)) == ([], [both.admission_id], [root.admission_id])
+    assert thread.row(both).outcome == "cancelled"
+    second = thread.claim()
+    thread.arm("p3", second)
+    assert [process["process_id"] for process in thread.stop().processes] == ["p3"]
+    assert _wait_facts(thread, "p3")[:2] == (False, "stopped")
+    again = thread.stop()
+    assert ([process["process_id"] for process in again.processes], list(again.roots)) == (["p3"], [])

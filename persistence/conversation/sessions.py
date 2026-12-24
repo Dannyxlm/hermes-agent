@@ -52,6 +52,7 @@ __all__ = [
     "DeclaredScopeIdentity",
     "DeleteManyOutcome",
     "InboxSessionRow",
+    "LaunchWait",
     "LiveListingFacts",
     "LiveListingRow",
     "NewSession",
@@ -65,6 +66,7 @@ __all__ = [
     "RecentBrowseQuery",
     "RecentBrowseTimeout",
     "RecentSessionEntry",
+    "ReleasedWaits",
     "ReplaceSessionConfig",
     "RosterSession",
     "RosterSessions",
@@ -838,6 +840,35 @@ class ReplaceSessionConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class LaunchWait:
+    """One background process launch a thread brief is (``awaited``) or was owed a result for. ``root_admission_id`` is the brief, ``session_id`` its session (None when the brief is gone), ``continuation_admission_id`` the turn that got the result."""
+
+    launch_id: str
+    process_id: Optional[str]
+    title: Optional[str]
+    awaited: bool
+    awaited_at: Optional[float]
+    released_at: Optional[float]
+    release_reason: Optional[str]
+    root_admission_id: str
+    continuation_admission_id: Optional[str]
+    finished_at: Optional[float]
+    session_id: Optional[str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "awaited", bool(self.awaited))
+
+
+@dataclass(frozen=True, slots=True)
+class ReleasedWaits:
+    """What ``release_thread_waits`` ended. ``processes`` (``launch_id``, ``process_id``, ``title``) also lists what an earlier stop released and that has not ended since; ``roots`` are the briefs this call ended."""
+
+    processes: Sequence[Mapping[str, Optional[str]]]
+    cancelled_follow_ups: Sequence[str]
+    roots: Sequence[str]
+
+
+@dataclass(frozen=True, slots=True)
 class LiveListingRow:
     """The live listing's columns of one row, with the ``ended_at`` of its local receipt's current target."""
 
@@ -1176,6 +1207,30 @@ class SessionRepository(Protocol):
 
     def finish_launch(self, launch_id: str, terminal_cause: str) -> None:
         """Record the terminal cause once, allowing a later known cause to refine an unknown one."""
+        ...
+
+    def arm_wait(self, launch: Mapping[str, JsonValue], *, root_admission_id: str, cap: int) -> bool:
+        """Record that a running thread brief is owed this process launch's result; the launch row is recorded first when it is missing. True once armed for the brief, False when an earlier brief keeps the wait. Refuses ``root_not_here`` (the brief is not in this store), ``turn_ended`` (neither it nor a follow-up of it is running), ``launch_conflict``, ``already_finished`` and ``follow_up_cap``."""
+        ...
+
+    def release_wait(self, launch_id: str, reason: str, *, consumer: Optional[str] = None) -> Optional[str]:
+        """End an open wait: the brief's session id (empty when the brief is gone), None when the launch is not awaited. ``consumer`` is the admission that got the result. A settle armed on the wait is disarmed unless the brief's own chain got it."""
+        ...
+
+    def release_thread_waits(self, session_ids: Sequence[SessionId], *, epoch: int) -> ReleasedWaits:
+        """The stop cascade over a thread's sessions, in one write: open waits go ``stopped``, queued follow-ups are cancelled and an armed settle is cleared."""
+        ...
+
+    def open_waits(self) -> Sequence[LaunchWait]:
+        """Every open wait of this store, oldest first."""
+        ...
+
+    def get_wait(self, launch_id: str) -> Optional[LaunchWait]:
+        """The launch's wait, open or released; None when no brief ever waited on it."""
+        ...
+
+    def stale_process_launches(self, *, before: float) -> Sequence[str]:
+        """Process launches created before ``before`` that are still open and that nobody waits on."""
         ...
 
     def thread_launch(self, launch_id: str) -> Optional[Mapping[str, Optional[str]]]:

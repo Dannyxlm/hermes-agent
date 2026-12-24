@@ -48,6 +48,7 @@ from ..backend import InMemoryBackend, register_repository
 from ..housekeeping.maintenance import newest_imported_timestamp
 from .transcript_store import _messages_namespace, advance_conversation_generation, newest_transcript_timestamp
 from .sessions_delete import SessionDeleteMixin
+from .launch_waits import LaunchWaits
 from .launches import LaunchReservations
 from .sessions_listing import SessionListingMixin
 from .sessions_titles_config import MARKER_BY_KIND as _MARKER_BY_KIND
@@ -215,7 +216,7 @@ def _cooldown_columns(cooldown: Any) -> dict[str, Any]:
     return {"compression_failure_cooldown_until": cooldown.until, "compression_failure_error": cooldown.error}
 
 
-class InMemorySessionRepository(LaunchReservations, SessionTitlesConfigMixin, SessionDeleteMixin, SessionListingMixin):
+class InMemorySessionRepository(LaunchReservations, LaunchWaits, SessionTitlesConfigMixin, SessionDeleteMixin, SessionListingMixin):
     """See module docstring; semantics follow persistence/conversation/sessions.py exactly."""
 
     def __init__(self, backend: InMemoryBackend) -> None:

@@ -7,11 +7,12 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Literal, Mapping
 
-from persistence.authority.admissions import ANY_HEAD, AdmissionRecord, CapturedResult, AdmissionGate, ClaimedAdmission, TurnBoundary, raise_gate, steer_replayed
+from persistence.authority.admissions import ANY_HEAD, AdmissionRecord, CapturedResult, AdmissionGate, ClaimedAdmission, SettledAdmission, TurnBoundary, raise_gate, steer_replayed
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
 
 from .._authority import session_runtime
+from ..conversation import launch_waits
 from . import admissions_rows as rows
 from .admissions_results import close_discarded_turn, compact_result, encode_result
 
@@ -50,7 +51,8 @@ class AdmissionWritesMixin:
             entry["generation"] += 1
             state.failpoints.hit(CLAIM_FAILPOINT)
             first.update(status="started", owner_epoch=epoch, generation=entry["generation"])
-            return rows.claimed(first, rows.max_message_id(staged.scope), queued_owner_epoch)
+            return rows.claimed(first, rows.max_message_id(staged.scope), queued_owner_epoch,
+                                launch_waits.root_of(staged.scope, authority["admissions"], first))
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None) -> AdmissionRecord:
         state = self._state()
@@ -73,7 +75,7 @@ class AdmissionWritesMixin:
             return rows.record(row)
 
     def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: str, result: Mapping[str, Any] | None = None,
-               transfers: Mapping[str, bool] | None = None, boundary: TurnBoundary | None = None) -> AdmissionRecord:
+               transfers: Mapping[str, bool] | None = None, boundary: TurnBoundary | None = None) -> SettledAdmission:
         if outcome not in ("completed", "interrupted", "rejected", "failed"):
             raise AuthorityRefusal("invalid_params")
         state = self._state()
@@ -95,15 +97,16 @@ class AdmissionWritesMixin:
                 self._store_result(authority, row, result)
             row.update(status="terminal", outcome=str(outcome))
             rows.settle_transfers(authority, epoch=epoch, generation=generation, transfers=transfers, outcome=outcome)
+            ended = () if outcome == "completed" else launch_waits.end_root(staged.scope, authority["admissions"], admission_id)
             rows.bump_revision(authority, target)
-            return rows.record(row)
+            return rows.settled(row, ended)
 
     @staticmethod
     def _store_result(authority: dict[str, Any], row: Mapping[str, Any], result: Any) -> None:
         user_message = row["payload"].get("text") if isinstance(row["payload"], dict) else None
         authority["meta"][rows._result_key(row["admission_id"])] = rows.encode(encode_result(compact_result(result, user_message=user_message)))
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
+    def cancel(self, *, epoch: int, admission_id: str) -> SettledAdmission:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
@@ -115,7 +118,8 @@ class AdmissionWritesMixin:
                 raise rows.stale("admission", admission_id)
             if row["status"] == "queued":
                 row.update(status="terminal", outcome="cancelled")
-            return rows.record(row)
+                launch_waits.end_root(staged.scope, authority["admissions"], admission_id)
+            return rows.settled(row, launch_waits.cancelled_follow_ups(staged.scope, authority["admissions"], admission_id))
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         state = self._state()
@@ -229,7 +233,7 @@ class AdmissionWritesMixin:
                     marked += 1
             return marked
 
-    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None) -> AdmissionRecord:
+    def resolve_unknown(self, *, epoch: int, admission_id: str, generation: int, notice: str | None = None, captured: CapturedResult | None = None) -> SettledAdmission:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
@@ -237,7 +241,7 @@ class AdmissionWritesMixin:
             row = rows.admission(authority, admission_id)
             if (type(generation) is int and row["generation"] == generation and row["status"] == "terminal"
                     and (row["outcome"] == "interrupted" or rows._result_key(admission_id) in authority["meta"])):
-                return rows.record(row)
+                return rows.settled(row, launch_waits.cancelled_follow_ups(staged.scope, authority["admissions"], admission_id))
             if type(generation) is not int or row["status"] != "unknown" or row["generation"] != generation:
                 raise rows.stale("admission", admission_id)
             outcome = "interrupted"
@@ -252,8 +256,12 @@ class AdmissionWritesMixin:
             rows.retire_workers(authority, row, row["owner_epoch"])
             state.failpoints.hit(SETTLE_FAILPOINT)
             row.update(status="terminal", outcome=outcome)
+            ended = () if outcome == "completed" else launch_waits.end_root(staged.scope, authority["admissions"], admission_id)
             rows.bump_revision(authority, target)
-            return rows.record(row)
+            return rows.settled(row, ended)
+
+    def cancelled_follow_ups(self, *, admission_id: str) -> tuple[str, ...]:
+        return launch_waits.cancelled_follow_ups(self._tables(), self._state().snapshot["admissions"], admission_id)
 
     # Shared lookups
 

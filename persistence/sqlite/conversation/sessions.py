@@ -17,9 +17,9 @@ from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
 from persistence.conversation.sessions import (
     END_REASON_SESSION_RESET, ArchiveChange, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
-    InboxSessionRow, ONBOARDING_RUN_KEY, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
+    InboxSessionRow, ONBOARDING_RUN_KEY, LaunchWait, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
     PickerRoot, PickerSegment, RecentBrowseQuery, RecentBrowseTimeout,
-    RecentSessionEntry, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
+    RecentSessionEntry, ReleasedWaits, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
     SessionCountQuery, SessionCwdUsage, SessionEdge, SessionExists, SessionFacetEntry, SessionLifecycleStatus,
     SessionLineageKind, SessionListEntry, SessionListRow, SessionOrder, SessionQuery, SessionRecencyEntry,
     SessionRecord, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
@@ -32,7 +32,7 @@ from .._holder import StoreHolder
 from .._schema import TITLE_SOURCE_USER
 from .._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from .._state.common import _shape_preview
-from ._store import stored_reads
+from ._store import launch_waits, stored_reads
 from ._store.listing_counts import listing_counts, listing_counts_with_settled
 from ._store.session_list import hydrate_listing_rows
 from ._store.compression import _compression_tip_on, get_compression_family, reopen_if_explicitly_closed
@@ -767,6 +767,37 @@ class SQLiteSessionRepository:
     def finish_launch(self, *args, **kwargs):
         from ._store.launches import finish_stored_launch
         return finish_stored_launch(self._store.holder(), *args, **kwargs)
+
+    def arm_wait(self, launch: Mapping[str, Any], *, root_admission_id: str, cap: int) -> bool:
+        holder = self._store.holder()
+        with refusals(holder):
+            return launch_waits.arm_wait(holder, launch, root_admission_id=root_admission_id, cap=cap)
+
+    def release_wait(self, launch_id: str, reason: str, *, consumer: Optional[str] = None) -> Optional[str]:
+        holder = self._store.holder()
+        with refusals(holder):
+            return launch_waits.release_wait(holder, launch_id, reason, consumer)
+
+    def release_thread_waits(self, session_ids: Sequence[SessionId], *, epoch: int) -> ReleasedWaits:
+        holder = self._store.holder()
+        with refusals(holder):
+            return ReleasedWaits(**launch_waits.release_thread_waits(holder, session_ids, epoch=epoch))
+
+    def open_waits(self) -> Sequence[LaunchWait]:
+        holder = self._store.holder()
+        with refusals(holder):
+            return [LaunchWait(**row) for row in launch_waits.open_waits(holder)]
+
+    def get_wait(self, launch_id: str) -> Optional[LaunchWait]:
+        holder = self._store.holder()
+        with refusals(holder):
+            row = launch_waits.get_wait(holder, launch_id)
+        return LaunchWait(**row) if row is not None else None
+
+    def stale_process_launches(self, *, before: float) -> Sequence[str]:
+        holder = self._store.holder()
+        with refusals(holder):
+            return launch_waits.stale_process_launches(holder, before)
 
     def schedule_launch(self, *args, **kwargs):
         from ._store.launches import schedule_launch

@@ -410,8 +410,10 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             authority.pending_stop_causes.pop(ref.session_id, None)
             authority.pending_steers.pop(ref.session_id, None)
             authority.adopted.pop(ref.session_id, None)
-            from gateway.session_queued_controls import publish_transfers
+            from gateway.session_queued_controls import publish_transfers, settle_ended_follow_ups
             publish_transfers(authority, ref, row['generation'])
+            if settled is not None and not discarded and authority.sessions.get(ref.session_id) is live:
+                settle_ended_follow_ups(authority, ref, settled)
             if settled is None or discarded:
                 # Uncommitted (unknown or discarded): the user is not told an answer the FIFO lost.
                 authority.pending_deliveries.pop(admission_id, None)

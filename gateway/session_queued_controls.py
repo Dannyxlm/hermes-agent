@@ -222,11 +222,26 @@ def publish_transfers(authority, ref, generation):
     authority._publish_pending(ref)  # an undelivered transfer is queued again
 
 
+def settle_ended_follow_ups(authority, ref, settled):
+    """A thread brief that ended without completing cancelled its queued follow-ups in the same write
+    (``launch_waits.end_root_on_conn``): settle their observers too, once each. A ``settled`` row
+    without the list was re-read, after a commit that reported failure or an earlier owner's."""
+    if (settled['status'], settled['outcome']) == ('terminal', 'completed'):
+        return
+    follow_ups = settled.get('cancelled_follow_ups')
+    if follow_ups is None:
+        follow_ups = authority_persistence(authority).admissions.cancelled_follow_ups(admission_id=settled['admission_id'])
+    for admission_id in follow_ups:
+        if admission_id not in authority.cancels_settled:
+            authority._settle_cancelled(ref, admission_id)
+
+
 async def replace_queued(connection, ref, params):
     """Cancel the queued admission and admit the edit at the FIFO tail under a new identity, in one
     write. The replacement is bound to the admission it retired: an exact retry (same old admission,
     same new ``submission_id``) answers the same new admission; any other old admission under that
     ``submission_id`` is ``admission_conflict``, decided inside the admission's own transaction."""
+    from gateway.session_authority import admission_row
     authority, actor, old_id = connection.authority, connection.actor, params['admission_id']
     # Editing a text-only queued prompt must not sweep in or consume unrelated composer-staged images.
     request = connection.submission(
@@ -255,6 +270,7 @@ async def replace_queued(connection, ref, params):
         old = store.admissions.get(admission_id=old_id)
         if old_id in authority.cancel_obligations and (old.status, old.outcome) == ('terminal', 'cancelled'):
             authority._settle_cancelled(ref, old_id)
+            settle_ended_follow_ups(authority, ref, admission_row(old))
         elif old.status == 'queued':
             authority.cancel_obligations.discard(old_id)  # refused: nothing committed
     from gateway.session_ingress_media import release_admission_media

@@ -5,6 +5,16 @@ GATEWAY_SHUTDOWN = 'Gateway shutting down'
 GATEWAY_RESTART = 'Gateway restarting'
 RESTART_END_REASONS = frozenset({'startup_orphan_reap', 'owner_restart'})
 CONTINUATION_END_REASONS = frozenset({'compression', 'compression_in_place'})
+#: A thread brief's request id: a message another chat's ``thread`` tool sent.
+BRIEF_PREFIX = 'thread-'
+#: How long a brief may be owed a background result.
+WAIT_LIMIT_S = 24 * 3600
+#: Open waits plus follow-up turns one brief may have.
+MAX_FOLLOW_UPS = 8
+
+
+def is_brief(request_id):
+    return str(request_id or '').startswith(BRIEF_PREFIX)
 
 
 def result_cause(result, *, stop_cause=None, outcome=None):
