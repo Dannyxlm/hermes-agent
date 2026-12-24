@@ -211,7 +211,8 @@ class _Cycle:
 
 @pytest.mark.parametrize("collect", ["pressure", "idle"])
 def test_full_collections_free_garbage_that_was_frozen_alive_and_keep_the_heap_frozen(monkeypatch, collect):
-    """An automatic collection never sees a frozen cycle again, so these two passes must."""
+    """An automatic collection never sees a frozen cycle again, so these two passes must (the idle one once enough
+    was refrozen)."""
     import gc
     import weakref
 
@@ -231,6 +232,7 @@ def test_full_collections_free_garbage_that_was_frozen_alive_and_keep_the_heap_f
             mem_trim._last_trim_monotonic = 0.0
             mem_trim.trim_memory(force=True, reason="cache pressure")
         else:
+            monkeypatch.setattr(mem_trim, "_refreeze_count", mem_trim.MAX_REFREEZES_BEFORE_THAW)
             mem_trim.trim_memory_when_idle(reason="idle")
         assert closed() is None
         assert not any(o is settled for o in gc.get_objects()), "the survivors are frozen again"

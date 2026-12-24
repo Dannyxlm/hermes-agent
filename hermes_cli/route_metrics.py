@@ -8,6 +8,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import deque
 from contextlib import contextmanager
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 import asyncio
 import functools
@@ -21,9 +22,8 @@ import re
 import sys
 import threading
 import time
-import traceback
 
-from hermes_cli.mem_trim import collecting_on_this_thread
+from hermes_cli.mem_trim import MAX_REFREEZES_BEFORE_THAW, collecting_on_this_thread, refreeze_status
 
 _LOG = logging.getLogger("hermes_cli.web_server.route_metrics")
 # Leading product token only; whatever follows the first space is never read.
@@ -177,6 +177,8 @@ EVENT_LOOP_LAG_WATCHDOG_WARN_S = 0.25
 EVENT_LOOP_LAG_STACK_COOLDOWN_S = 300.0
 GC_PAUSE_LOG_S = 0.05
 _MAX_GC_PAUSES = 256  # at 50 ms or more each, about 13 s of solid collection between two drains
+_STACK_SIGNATURE_FRAMES = 6
+_MAX_STACK_SIGNATURES = 64
 _RPC: ContextVar[_RPCObservation | None] = ContextVar("route_metrics_rpc", default=None)
 _HTTP: ContextVar[_HTTPObservation | None] = ContextVar("route_metrics_http", default=None)
 _CONNECTION: ContextVar[tuple[RouteMetrics, tuple[str, str]] | None] = ContextVar("route_metrics_connection", default=None)
@@ -444,15 +446,44 @@ def _instrument_route_list(routes) -> None:
             _instrument_route_list(sub_routes)
 
 
-def _format_thread_stack(thread_id: int, *, max_frames: int = 12) -> str | None:
-    """Content-free stack trace (file basename, line, function) for *thread_id*."""
-    frame = sys._current_frames().get(thread_id)
-    if frame is None:
-        return None
-    extracted = traceback.extract_stack(frame, limit=max_frames)
-    if not extracted:
-        return None
-    return " -> ".join(f"{os.path.basename(item.filename)}:{item.lineno}({item.name})" for item in extracted)
+def _thread_frames(thread_id: int, *, max_frames: int = 24) -> list[tuple[str, int | None, str]]:
+    """The innermost frames of *thread_id*, outermost first: content-free ``(file basename, line, function)``.
+
+    Walks the frames itself: ``traceback`` would also stat and read their source files."""
+    frame, frames = sys._current_frames().get(thread_id), []
+    while frame is not None and len(frames) < max_frames:
+        frames.append((os.path.basename(frame.f_code.co_filename), frame.f_lineno, frame.f_code.co_name))
+        frame = frame.f_back
+    return frames[::-1]
+
+
+def _format_frames(frames: list[tuple[str, int | None, str]]) -> str:
+    return " -> ".join(f"{name}:{line}({function})" for name, line, function in frames) or "unavailable"
+
+
+class _StackCooldowns:
+    """When each blocking stack was last logged, so one that repeats cannot hide a different one.
+
+    A stack is known by its innermost frames without line numbers: the same call blocking on another line, or
+    reached another way, is the same finding. A stall under a garbage collection counts separately, because its
+    stack only shows where the loop happened to be.
+    """
+
+    def __init__(self, cooldown_s: float):
+        self._cooldown_s = cooldown_s
+        self._logged_at: dict[tuple, float] = {}  # oldest first
+
+    def claim(self, frames: Sequence[tuple[str, int | None, str]], gc_overlap: bool, now: float) -> bool:
+        """True when this stack is due for a log line, which starts its cooldown."""
+        signature = (gc_overlap, *((name, function) for name, _line, function in frames[-_STACK_SIGNATURE_FRAMES:]))
+        last = self._logged_at.get(signature)
+        if last is not None and now - last < self._cooldown_s:
+            return False
+        self._logged_at.pop(signature, None)
+        if len(self._logged_at) >= _MAX_STACK_SIGNATURES:
+            del self._logged_at[next(iter(self._logged_at))]
+        self._logged_at[signature] = now
+        return True
 
 
 class GCPauseMonitor:
@@ -465,6 +496,9 @@ class GCPauseMonitor:
     def __init__(self):
         self._open: dict[int, float] = {}
         self._pauses = deque(maxlen=_MAX_GC_PAUSES)
+        self._latest: tuple | None = None  # the newest entry of ``_pauses``, kept after it is logged
+        self._after_full: Callable[[], bool] | None = None
+        self._after_full_due = False
         self._installs = 0
         self._install_lock = threading.Lock()  # never taken by the callback
 
@@ -480,8 +514,10 @@ class GCPauseMonitor:
             return
         stopped = time.monotonic()
         if stopped - started >= GC_PAUSE_LOG_S:
-            self._pauses.append((started, stopped, generation, info["collected"], info["uncollectable"],
-                                 collecting_on_this_thread()))
+            pause = (started, stopped, generation, info["collected"], info["uncollectable"],
+                     collecting_on_this_thread())
+            self._latest = pause
+            self._pauses.append(pause)
 
     def install(self):
         """Register once per process, however many lifespans ask; returns this caller's undo."""
@@ -505,19 +541,57 @@ class GCPauseMonitor:
 
         return _remove
 
+    def overlaps(self, since: float, until: float) -> bool:
+        """Whether a recorded pause touches ``[since, until]`` (``time.monotonic()`` stamps).
+
+        One still open counts: the collector lets other threads run around its Python callbacks and finalizers, so
+        the watchdog often reports a stall just before the collection behind it has been recorded.
+        """
+        latest = self._latest
+        if latest is not None and latest[0] <= until and latest[1] >= since:
+            return True
+        return any(until - started >= GC_PAUSE_LOG_S for started in list(self._open.values()))
+
+    def after_full_collection(self, hook: Callable[[], bool]) -> Callable[[], None]:
+        """Have ``hook`` called from ``log_pauses``, never inside the collector, once an automatic full collection
+        was slow enough to be recorded. While it returns False it is called again on every drain. One hook per
+        process; returns the undo."""
+        self._after_full, self._after_full_due = hook, False
+
+        def _remove() -> None:
+            if self._after_full is hook:
+                self._after_full = None
+
+        return _remove
+
+    def _run_after_full(self, logger: logging.Logger, role: str) -> None:
+        # Collections run on allocation, so mostly inside a turn, where the hook declines: it stays due until a
+        # quiet moment, which on a busy gateway may be a short one, instead of being dropped.
+        hook = self._after_full
+        if hook is None or not self._after_full_due or not hook():
+            return
+        self._after_full_due = False
+        count, rss_kib = refreeze_status()
+        logger.info("gc refreeze: count=%d/%d rss_kib=%s role=%s pid=%d",
+                    count, MAX_REFREEZES_BEFORE_THAW, rss_kib, role, os.getpid())
+
     def log_pauses(self, logger: logging.Logger, role: str) -> None:
-        """Log and forget the pauses recorded so far. Numbers and fixed words only."""
+        """Log and forget the pauses recorded so far, then run a due ``after_full_collection`` hook. Numbers and
+        fixed words only."""
         while self._pauses:
             try:
                 started, stopped, generation, collected, uncollectable, trimming = self._pauses.popleft()
             except IndexError:  # another listener's watchdog took the last one
-                return
+                break
+            if generation == 2 and not trimming:
+                self._after_full_due = True
             logger.info(
                 "gc pause role=%s pid=%d trigger=%s generation=%d duration_ms=%.1f start_mono=%.3f "
                 "stop_mono=%.3f collected=%d uncollectable=%d",
                 role, os.getpid(), "mem_trim" if trimming else "auto", generation, (stopped - started) * 1000,
                 started, stopped, collected, uncollectable,
             )
+        self._run_after_full(logger, role)
 
 
 GC_PAUSES = GCPauseMonitor()
@@ -543,8 +617,9 @@ def install_event_loop_lag_monitor(
     strictly at ``stall_threshold_s`` (5.0 s), and emits a distinct rate-limited
     ``event loop lag`` warning (at most once per ``log_window_s`` with an event count)
     at ``warn_threshold_s``. When ``capture_stack=True``, a lightweight daemon helper thread
-    captures the event-loop thread's content-free Python frame chain while the loop is blocked, and
-    logs the collections ``GC_PAUSES`` timed.
+    captures the event-loop thread's content-free Python frame chain while the loop is blocked (each
+    distinct stack at most once per ``stack_cooldown_s``, tagged with whether a garbage collection
+    overlapped the block), and logs the collections ``GC_PAUSES`` timed.
     """
     cancelled = False
     handle = None
@@ -598,25 +673,29 @@ def install_event_loop_lag_monitor(
                 _LOG.debug("GC pause logging failed", exc_info=True)
 
         def _watchdog_loop() -> None:
-            last_stack_at = -stack_cooldown_s
+            cooldowns = _StackCooldowns(stack_cooldown_s)
             last_dumped_beat = -1.0
             while not stop_event.wait(poll_s):
-                # Before every early exit below: one stack per cooldown must not hide the pauses behind it.
+                # Before every early exit below: a stack in its cooldown must not hide the pauses behind it.
                 _log_gc_pauses()
                 beat = heartbeat[0]
                 now_mono = time.monotonic()
                 blocked_s = now_mono - beat
                 if blocked_s < block_threshold_s:
                     continue
-                if beat == last_dumped_beat or (now_mono - last_stack_at) < stack_cooldown_s:
+                if beat == last_dumped_beat:
+                    continue
+                frames = _thread_frames(loop_thread_id)
+                gc_overlap = GC_PAUSES.overlaps(beat, now_mono)
+                # A stack in its cooldown leaves the block open: it may still move on to one not seen yet.
+                if not cooldowns.claim(frames, gc_overlap, now_mono):
                     continue
                 last_dumped_beat = beat
-                last_stack_at = now_mono
-                stack = _format_thread_stack(loop_thread_id)
                 try:
                     logger.warning(
-                        "event loop watchdog (%s) blocked %.2fs (threshold %.2fs) stack=%s",
-                        role_label, blocked_s, warn_threshold_s, stack or "unavailable",
+                        "event loop watchdog (%s) blocked %.2fs (threshold %.2fs) stack=%s gc_overlap=%s",
+                        role_label, blocked_s, warn_threshold_s, _format_frames(frames),
+                        "true" if gc_overlap else "false",
                     )
                 except Exception:  # health: allow BLE001 -- watchdog helper must never crash on logger failure
                     pass

@@ -108,7 +108,7 @@ from browser.session_lifecycle import cleanup_browser
 from tools.connectors.turn import agent_connection_surface, scoped_connection_surface
 
 from agent.memory_provider import is_trivial_prompt
-from agent.client_lifecycle import ClientLifecycleMixin
+from agent.client_lifecycle import _OPENAI_SLOT, ClientLifecycleMixin
 from agent.stream_delivery import StreamDeliveryMixin
 from agent.status_output import StatusOutputMixin
 from agent.api_request_hooks import ApiRequestHooksMixin
@@ -1017,6 +1017,26 @@ class AIAgent(
         from agent.conversation_compression import close_context_engine_session_db
         _quietly(close_context_engine_session_db, self)
         _quietly(self._finalize_owned_session_row)
+        _quietly(self.drop_turn_references)
+
+    def drop_turn_references(self) -> None:
+        """Let go of what turns left on an agent that will not run another one, so reference counting frees it.
+
+        Per-turn callbacks close over the turn, which holds the agent, and the cache warmer holds it directly: each is
+        a cycle that otherwise keeps every closed agent for a full collection to find. ``close()`` calls this, and so
+        does the gateway for an agent it evicts from its cache (``release_clients`` alone does not: its callers may
+        still have children reporting through the agent).
+        """
+        from agent.agent_init_params import _CALLBACK_PARAMS
+        for name in (*_CALLBACK_PARAMS, "clarify_context_callback", "prompt_cache_callback", "_stream_callback",
+                     "_on_session_title", "_title_failure_callback", "_prompt_cache_warmer"):
+            if getattr(self, name, None) is not None:
+                setattr(self, name, None)
+        # A background review outlives the turn and delivers its summary through this one.
+        from agent.review_idle_queue import QUEUE
+        if (getattr(self, "_background_review_run", None) is None
+                and not any(item.agent is self for item in list(QUEUE._pending.values()))):
+            self.background_review_callback = None
 
     # -- close()/release_clients() phases -------------------------------------------------------------
 
@@ -1047,11 +1067,22 @@ class AIAgent(
         client = getattr(self, "client", None)
         if client is not None:
             close_fn(client)
+            self._unhook_client(client)
             self.client = None
+
+    @staticmethod
+    def _unhook_client(client: Any) -> None:
+        """Take the response hooks off a client this agent is done with. A used SDK client is a reference cycle of its
+        own (its cached resource objects point back at it), so the served-model hook would keep the agent with it."""
+        http_client: Any = getattr(client, "_client", None)
+        if http_client is not None and isinstance(getattr(http_client, "event_hooks", None), dict):
+            http_client.event_hooks = {}
 
     def _close_request_clients(self, reason: str) -> None:
         """Drop the cached per-request wire clients (reused across sequential LLM calls)."""
+        request_client = (getattr(self, _OPENAI_SLOT, None) or {}).get("client")
         _quietly(self._close_cached_request_openai_client, reason=reason)
+        _quietly(self._unhook_client, request_client)
         _quietly(self._close_cached_request_anthropic_client, reason=reason)
 
     def _close_codex_session(self) -> None:
@@ -1400,7 +1431,7 @@ class AIAgent(
             # next completed batch (agent/tool_executor.py, #70684).
             self._trim_after_tool_batch = False
             from hermes_cli.mem_trim import trim_memory
-            trim_memory(reason="large tool result")
+            trim_memory(reason="large tool result", collect=False)  # mid-turn: a full GC freezes every thread
 
     def _dispatch_delegate_task(self, function_args: dict) -> str:
         """Single call site for delegate_task dispatch; new DELEGATE_TASK_SCHEMA fields are added only here."""

@@ -15,7 +15,8 @@ Security invariants:
 - Full auth parity with :9120 (OAuth/password/session-token gate when public/gated, loopback
   session token + provisioned ``HERMES_DASHBOARD_SESSION_TOKEN`` + stat-guarded disk
   ``webapp/session-token`` and ``webapp/native-sign-in-tokens.json``).
-- Zero disk writes: never creates DBs, directories, ``webapp/session-token``, or runs DDL.
+- Never creates DBs, directories, ``webapp/session-token``, or runs DDL. The one file it writes is its own
+  content-free metrics log, and only where that is possible (``_metrics_log_path``).
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from functools import partial
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sqlite3
 import sys
@@ -34,6 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.routing import Route
 
+from gateway.gc_tuning import pause_boot_gc, tune_child_gc
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
 from hermes_cli.read_plane_mode import is_read_plane_only, is_read_plane_wal_readonly_error
 from hermes_cli.route_metrics import (
@@ -184,7 +187,7 @@ def _configure_read_plane_auth(app: FastAPI, *, bound_host: str, webapp_home: Pa
 
 @asynccontextmanager
 async def _read_plane_lifespan(app: FastAPI):
-    """Minimal read-only lifespan: zero disk writes; installs the 250 ms event-loop lag watchdog and GC pause timing."""
+    """Minimal read-only lifespan: installs the 250 ms event-loop lag watchdog and GC pause timing."""
     metrics = getattr(app.state, "route_metrics", None) or METRICS
     remove_gc_monitor = None
     cancel_lag_monitor = None
@@ -211,12 +214,45 @@ async def _read_plane_lifespan(app: FastAPI):
             undo()
 
 
-def _configure_read_plane_logging(stream=None) -> tuple[logging.Logger, logging.Logger]:
-    """Emit ``route_metrics`` INFO and read-plane watchdog WARNINGs to stderr/journald.
+class _MetricsLogHandler(RotatingFileHandler):
+    """Owner-only rotating copy of lines that also go to stderr, so losing one here is never an error."""
 
-    Never opens any log file under HOME / HERMES_HOME because the systemd unit runs under
-    ``ProtectHome=read-only``.
-    """
+    def _open(self):
+        # Also what a rollover calls: every new file is private from its first byte.
+        return open(self.baseFilename, self.mode, encoding=self.encoding,
+                    opener=lambda path, flags: os.open(path, flags, 0o600))
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        """The default prints a traceback to stderr for every line, which a full disk would turn into a flood."""
+
+
+def _metrics_log_path() -> Path:
+    """``HERMES_READ_PLANE_METRICS_LOG``, else ``cache/read-plane-metrics.log`` under the Hermes root, the one
+    directory there that the systemd unit (``ProtectHome=read-only``) leaves writable."""
+    override = os.environ.get("HERMES_READ_PLANE_METRICS_LOG", "").strip()  # health: allow HX002 -- per-unit path: :9121 shares config.yaml with gateway :9120, which must not write it
+    return Path(override) if override else get_default_hermes_root() / "cache" / "read-plane-metrics.log"
+
+
+def _attach_metrics_log(logs: tuple[logging.Logger, ...], formatter: logging.Formatter) -> None:
+    """Copy ``logs`` to the metrics log for readers without journal access. Fails open to stderr alone; a missing
+    directory counts as "not writable" because the gateway owns creating them."""
+    for log in logs:
+        for handler in [h for h in log.handlers if isinstance(h, _MetricsLogHandler)]:
+            log.removeHandler(handler)
+            handler.close()
+    try:
+        handler = _MetricsLogHandler(_metrics_log_path(), maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+    except OSError as exc:
+        _log.info("read plane metrics log is off: %s", exc.strerror)
+        return
+    handler.setFormatter(formatter)
+    for log in logs:
+        log.addHandler(handler)
+
+
+def _configure_read_plane_logging(stream=None) -> tuple[logging.Logger, logging.Logger]:
+    """Emit ``route_metrics`` INFO and read-plane watchdog WARNINGs to stderr/journald, and to the metrics log where
+    that can be written."""
     target_stream = sys.stderr if stream is None else stream
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -239,6 +275,7 @@ def _configure_read_plane_logging(stream=None) -> tuple[logging.Logger, logging.
 
     metrics_log = _attach("hermes_cli.web_server.route_metrics", logging.INFO)
     rp_log = _attach("hermes_cli.web_server_read_plane", logging.INFO)
+    _attach_metrics_log((metrics_log, rp_log), formatter)
     return metrics_log, rp_log
 
 
@@ -461,6 +498,14 @@ def create_read_plane_app(
 
 def run_read_plane(host: str = "127.0.0.1", port: int = 9121) -> None:
     """Start the dedicated strictly read-only read-plane HTTP listener (single worker)."""
+    resume_gc = pause_boot_gc()  # until ``tune_child_gc``, or here for a start that never got that far
+    try:
+        _serve_read_plane(host, port)
+    finally:
+        resume_gc()
+
+
+def _serve_read_plane(host: str, port: int) -> None:
     os.environ["HERMES_READ_PLANE_ONLY"] = "1"  # health: allow HX002 -- per-unit systemd flag (:9121 shares config.yaml with gateway :9120)
     os.environ["HERMES_DASHBOARD_NO_BACKGROUND_SERVICES"] = "1"  # health: allow HX002 -- per-unit systemd flag (:9121 shares config.yaml with gateway :9120)
 
@@ -481,15 +526,19 @@ def run_read_plane(host: str = "127.0.0.1", port: int = 9121) -> None:
 
     import uvicorn
 
-    uvicorn.run(
-        app,
-        host=host,
-        port=port,
-        workers=1,
-        timeout_keep_alive=65,
-        proxy_headers=bool(getattr(app.state, "auth_required", False)),
-        log_level="warning",
-    )
+    undo_gc_tuning = tune_child_gc(_log)
+    try:
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            workers=1,
+            timeout_keep_alive=65,
+            proxy_headers=bool(getattr(app.state, "auth_required", False)),
+            log_level="warning",
+        )
+    finally:
+        undo_gc_tuning()
 
 
 def cmd_read_plane(args) -> int:

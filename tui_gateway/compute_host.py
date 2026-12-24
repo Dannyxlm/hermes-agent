@@ -25,9 +25,13 @@ from pathlib import Path
 from typing import Any, Callable, Collection
 
 from agent.deadline import poll_until
+from gateway.gc_tuning import pause_boot_gc, tune_child_gc
 from hermes_cli.config_backend import ConfigBackendUnavailable
+from hermes_cli.route_metrics import GC_PAUSES
 from tui_gateway.cards_capability import CLIENT_DRAWS_CARDS
 from tui_gateway.host_supervisor import MUTATOR_ROUTE_TABLE, _build_sha
+
+logger = logging.getLogger(__name__)
 
 
 def now_ns() -> int:
@@ -696,6 +700,10 @@ class ComputeHost:
             self.emit({
                 "type": "hb", "active_turns": active_turns, "progress_counter": counter,
                 "rss_mb": _rss_mb(os.getpid())})
+            # No event loop here, so no watchdog drains these. A failed log write must not stop the heartbeat: the
+            # supervisor would kill a healthy host.
+            with contextlib.suppress(Exception):
+                GC_PAUSES.log_pauses(logger, "compute_host")
             # Keep slow provider cleanup off the heartbeat and stdin threads.
             if not active_turns and (self._eviction_pass is None or self._eviction_pass.done()):
                 self._eviction_pass = self._executor.submit(self.evict_idle_agents)
@@ -736,6 +744,15 @@ def _default_workers() -> int:
 
 
 def run_host(stdin: Any = None, stdout: Any = None) -> None:
+    stop_timing_gc, resume_gc = GC_PAUSES.install(), pause_boot_gc()  # paused until ``tune_child_gc``
+    try:
+        _serve_host(stdin, stdout)
+    finally:
+        resume_gc()
+        stop_timing_gc()
+
+
+def _serve_host(stdin: Any, stdout: Any) -> None:
     os.environ["HERMES_COMPUTE_HOST_CHILD"] = "1"
     # JSONL framing is byte-oriented; avoid text-stream read-ahead on Windows pipes.
     stdin = stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin)
@@ -756,6 +773,7 @@ def run_host(stdin: Any = None, stdout: Any = None) -> None:
     with contextlib.suppress(Exception):
         signal.signal(signal.SIGTERM, _signal_handler)
         signal.signal(signal.SIGINT, _signal_handler)
+    undo_gc_tuning = tune_child_gc(logger)  # before ``hello``, which tells the parent that frames get answered now
     host.emit({
         "type": "hello", "host_pid": os.getpid(), "boot_id": host._boot_id,
         "build_sha": _build_sha(), "cwd": os.getcwd(),
@@ -787,6 +805,7 @@ def run_host(stdin: Any = None, stdout: Any = None) -> None:
     finally:
         server.unregister_live_transport(host._transport)
         host.shutdown(reason="stdin_closed", wait=2.0)
+        undo_gc_tuning()
 
 
 def main(argv: list[str] | None = None) -> int:

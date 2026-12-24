@@ -984,6 +984,7 @@ def test_persisted_mark_still_re_heals_when_the_root_store_gains_a_grant(fleet):
     fleet["use"](kid)
     assert auth_mod.heal_forked_single_use_oauth_grants("anthropic") is None
     assert fleet["rows"](kid), "the only surviving copy must not be stripped"
+    assert grants.flush_oauth_heal_clean_marks(timeout=10)
     marked = grants._oauth_heal_clean_mark_path().read_text()
 
     store["credential_pool"]["anthropic"] = [dict(fork)]
@@ -998,6 +999,7 @@ def test_persisted_mark_still_re_heals_when_the_root_store_gains_a_grant(fleet):
     # next process re-checks, finds the store clean, and re-stamps.
     _new_process(auth_mod)
     assert auth_mod.heal_forked_single_use_oauth_grants("anthropic") is None
+    assert grants.flush_oauth_heal_clean_marks(timeout=10)
     assert grants._oauth_heal_clean_mark_path().read_text() != marked
 
 

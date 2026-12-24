@@ -1006,6 +1006,10 @@ class GatewayAgentCacheMixin:
         # this eviction frees. Pressure-evictable agents have flushed by definition, so it's populated.
         if hasattr(agent, "_db_flush_scan_prefix"):
             agent._db_flush_scan_prefix = None
+        # The evicted instance never runs another turn: a rebuilt agent serves the session from here on.
+        if hasattr(agent, "drop_turn_references"):
+            with suppress(Exception):
+                agent.drop_turn_references()
 
     def _agent_cache_bounds(self):
         """Operator-configured agent-cache bounds, resolved once per process (lazily, not in
@@ -1113,7 +1117,7 @@ class GatewayAgentCacheMixin:
     def _release_pressure_batch(self, plan: list[tuple]) -> None:
         """Release a pressure-evicted batch sequentially on one daemon thread, then ``malloc_trim`` so
         RSS actually falls. The plan is drained (``pop`` + ``del``), not iterated, so no local
-        reference pins evicted agents during ``gc.collect`` + trim (else the valve over-evicts)."""
+        reference pins evicted agents during the trim (else the valve over-evicts)."""
         while plan:
             key, agent = plan.pop(0)  # FIFO — evict LRU-first order preserved
             try:
@@ -1123,8 +1127,14 @@ class GatewayAgentCacheMixin:
                 logger.debug("Pressure release failed for %s: %s", key, _e)
             del agent
         with suppress(Exception):
+            from gateway.agent_cache_pressure import read_anon_rss_mb
             from hermes_cli.mem_trim import trim_memory
-            trim_memory(force=True, reason="agent_cache_pressure")
+            # Evicted agents are freed as they are released, so handing their pages back is usually enough. Turns
+            # run through a pressure sweep: stop every one of them for a full collection only if it was not.
+            trim_memory(force=True, reason="agent_cache_pressure", collect=False)
+            rss_mb, budget_mb = read_anon_rss_mb(), self._agent_cache_bounds().memory_high_mb
+            if rss_mb is None or not budget_mb or rss_mb >= budget_mb:
+                trim_memory(force=True, reason="agent_cache_pressure")
 
     def _enforce_agent_cache_cap(self) -> None:
         """Evict oldest cached agents past the LRU cap (requires _agent_cache_lock); cleanup on a

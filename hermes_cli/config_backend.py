@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import copy
 import importlib
 import os
 import re
@@ -225,9 +226,19 @@ class FileBackend:
 
     @staticmethod
     def read_path(path: Path) -> Any:
-        from utils import fast_safe_load
+        # A copy of the parse ``read_path_readonly`` shares costs about 1 ms, where parsing a large config
+        # again costs 20 ms to 450 ms, on the event loop for some callers. The file is opened on a hit too:
+        # one that stopped being readable must raise, not be answered from memory.
+        from utils import fast_safe_load, file_cache_version
+        from utils.files import _YAML_FILE_CACHE, _YAML_FILE_CACHE_LOCK
         with open(path, encoding="utf-8-sig") as f:
-            return fast_safe_load(f)
+            version = file_cache_version(path, os.fstat(f.fileno()))
+            cached = _YAML_FILE_CACHE.get(str(path))
+            if cached is None or cached[0] != version:
+                cached = (version, fast_safe_load(f))
+                with _YAML_FILE_CACHE_LOCK:
+                    _YAML_FILE_CACHE[str(path)] = cached
+        return copy.deepcopy(cached[1])
 
     @staticmethod
     def read_path_readonly(path: Path) -> Any:

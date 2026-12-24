@@ -418,7 +418,8 @@ class AuthorityConnection:
         profile = params.get('profile')
         if isinstance(profile, str) and profile:
             try:
-                routed = self._sibling_for(profile)
+                # Resolving a profile's home reads the disk (``realpath``).
+                routed = await asyncio.to_thread(self._sibling_for, profile)
             except AuthorityRefusal as exc:
                 _log_refusal(getattr(self.actor, 'profile_id', None), method, exc)
                 return {'jsonrpc': '2.0', 'id': rid, 'error': {
@@ -640,7 +641,7 @@ class AuthorityConnection:
     async def _create(self, params, title):
         from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
         from gateway.session_local_recovery import restore_local_session
-        from gateway.session_local_title import resolve_titled_session, title_new_session
+        from gateway.session_local_title import title_new_session
         from gateway.session_policy import BYPASS_FIELDS
         from gateway.session_runtime_workers import tracked_write
         store = authority_persistence(self.authority)
@@ -651,10 +652,9 @@ class AuthorityConnection:
             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
         held = None
         try:
-            ref = title and resolve_titled_session(self.authority, self.actor, title, missing_ok=True)
+            ref = title and await self._titled_ref(title)
         except AuthorityRefusal as exc:
-            from gateway.session_bot import unadoptable_bot_chat
-            if exc.reason != 'not_found' or (held := unadoptable_bot_chat(self.authority, self.actor, title)) is None:
+            if exc.reason != 'not_found' or (held := await self._unadoptable_bot_chat(title)) is None:
                 raise
             ref = None  # moved aside below, once the replacement request has been validated
         if (not ref and title == 'Bot Chat'
@@ -769,19 +769,15 @@ class AuthorityConnection:
             # instead of being re-minted. Never confirms another principal's titles.
             # A deliberately archived Bot Chat is skipped inside sessions.get_by_title /
             # resolve_by_title (#139779); recoverable auto-archives still resolve.
-            from gateway.session_local_title import resolve_titled_session
             try:
-                found = resolve_titled_session(self.authority, self.actor, params['title'], missing_ok=True)
+                found = await self._titled_ref(params['title'])
             except AuthorityRefusal as exc:
-                from gateway.session_bot import unadoptable_bot_chat
-                if exc.reason != 'not_found' or unadoptable_bot_chat(self.authority, self.actor, params['title']) is None:
+                if exc.reason != 'not_found' or await self._unadoptable_bot_chat(params['title']) is None:
                     raise
                 found = None  # its titled create moves the holder aside and mints the bound Bot Chat
             if found is None:
                 return {'sessions': [], 'scope': 'stored'}
-            store = authority_persistence(self.authority)
-            row = store.sessions.get(found.session_id)
-            root = store.sessions.get(store.sessions.resolve_by_title(params['title']) or found.session_id) or row
+            row, root = await asyncio.to_thread(self._titled_rows, found, params['title'])
             return {'sessions': [{'session_id': found.session_id,
                                   'id': (root.session_id if root is not None else None) or found.session_id,
                                   'resolved_id': found.session_id, 'title': (row.title if row is not None else None) or '',
@@ -885,7 +881,8 @@ class AuthorityConnection:
         raise AuthorityRefusal('stale_generation')
 
     async def _resume_tip(self, tip):
-        from gateway.session_local_recovery import prepare_local_session, publish_local_session
+        from gateway.session_local_adoption import adopt_before_restore
+        from gateway.session_local_recovery import _CatchUpPending, prepare_local_session, publish_local_session
         authority = self.authority
         ref = SessionRef(authority.profile_id, tip)
         owner = await self._resume_read(ref, self._local_owner, tip)
@@ -893,7 +890,12 @@ class AuthorityConnection:
             return await self._resume_legacy(ref)
         if owner.session_id in authority.sessions or 'session:read' not in self.actor.capabilities:
             authority.authorize(self.actor, owner, 'session:read')
-        prepared = await self._resume_read(owner, prepare_local_session, authority, owner.session_id, catch_up=False)
+        prepare = partial(self._resume_read, owner, prepare_local_session, authority, owner.session_id, catch_up=False)
+        try:
+            prepared = await prepare()
+        except _CatchUpPending:  # found by title, so ``dispatch`` could not commit its catch-up by id
+            await adopt_before_restore(authority, owner.session_id)
+            prepared = await prepare()
         return publish_local_session(authority, owner.session_id, prepared)
 
     async def _resume_legacy(self, ref):
@@ -940,17 +942,41 @@ class AuthorityConnection:
             check_resume(authority, ref, stamp)
         return result
 
-    def _title_target(self, name):
-        from gateway.session_route_recovery import handed_off_ref
-        if not isinstance(name, str) or not name.strip():
-            raise AuthorityRefusal('invalid_params')
-        store = authority_persistence(self.authority)
-        row = store.sessions.get(name)
-        sid = row.session_id if row else store.sessions.resolve_by_title(name)
-        tip = store.lineage.tip(sid) if sid else None
-        if not tip:
-            raise AuthorityRefusal('not_found')
-        return tip, handed_off_ref(self.authority, tip)
+    async def _titled_ref(self, title):
+        """``resolve_titled_session`` with its reads in workers; None when no session holds *title*.
+        A lookup overtaken by a turn or by another viewer mounting the same session reads again: it opens
+        no stream, so nothing but the answer depends on the read (an attach has to refuse instead)."""
+        from gateway.session_local_title import titled_tip
+        for attempt in range(3):
+            tip, moved = await asyncio.to_thread(titled_tip, self.authority, title)
+            if tip is None:
+                return None
+            try:
+                return await self._open_titled(tip, moved)
+            except AuthorityRefusal as exc:
+                if exc.reason != 'stale_generation' or attempt == 2:
+                    raise
+
+    async def _open_titled(self, tip, moved):
+        """The session a title names, mounted; another principal's is ``not_found``, never confirmed."""
+        try:
+            target = moved or await self._resume_tip(tip)
+            self.authority.authorize(self.actor, target, 'session:read')
+            return target
+        except AuthorityRefusal as exc:
+            if exc.reason == 'permission_denied':
+                raise AuthorityRefusal('not_found') from None
+            raise
+
+    async def _unadoptable_bot_chat(self, title):
+        from gateway.session_bot import unadoptable_bot_chat
+        return await asyncio.to_thread(unadoptable_bot_chat, self.authority, self.actor, title)
+
+    def _titled_rows(self, found, title):
+        """Worker: ``(row, root)`` of a titled lookup: the resolved session, and the one holding the title."""
+        sessions = authority_persistence(self.authority).sessions
+        row = sessions.get(found.session_id)
+        return row, sessions.get(sessions.resolve_by_title(title) or found.session_id) or row
 
     async def _resume_named(self, ref, params):
         """Select candidates in storage order, keeping authorization and mount publication on the loop."""
@@ -958,15 +984,11 @@ class AuthorityConnection:
         from persistence.conversation.sessions import SessionWindow
         authority = self.authority
         if 'latest' not in params:
-            tip, moved = await self._resume_read(ref, self._title_target, params['title'])
-            try:
-                target = moved or await self._resume_tip(tip)
-                authority.authorize(self.actor, target, 'session:read')
-                return target
-            except AuthorityRefusal as exc:
-                if exc.reason == 'permission_denied':
-                    raise AuthorityRefusal('not_found') from None
-                raise
+            from gateway.session_local_title import titled_tip
+            tip, moved = await self._resume_read(ref, titled_tip, authority, params['title'])
+            if tip is None:
+                raise AuthorityRefusal('not_found')
+            return await self._open_titled(tip, moved)
         family, workspace = params['latest'], params.get('workspace')
         families = {'cli': sorted(CLI_FAMILY_SOURCES), 'tui': ['tui']}
         if family not in families or (workspace is not None and (not isinstance(workspace, str) or not workspace)):
