@@ -303,11 +303,10 @@ def _resolve_async_wake_sid(
     list/steer/stop) for the whole session, so a later interactive turn (``chat -q`` then ``--resume``) joins too."""
     from gateway.session_context import get_session_env
 
-    # Finite consumers need the result in this tool round. Owner admission scope
-    # wins over legacy standalone launch markers, without changing terminal delivery.
-    from gateway.session_finite import finite_turn_required
-    finite = finite_turn_required()
-    if oneshot_session or finite is True or (finite is None and get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1"):
+    # Finite consumers need the result in this tool round, except a thread update in a chat that
+    # stays: its agent is there for the later turn a detached result starts.
+    from gateway.session_finite import current_continuation, is_finite_turn
+    if oneshot_session or (is_finite_turn() and current_continuation().mode != "all"):
         return None
 
     try:
