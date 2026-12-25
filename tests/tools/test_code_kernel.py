@@ -2,7 +2,7 @@
 """Tests for execute_code's session kernel.
 
 Session kernels are always on (the ``code_execution.kernel_mode`` key is
-retired): each (task, mode, interpreter, cwd, tool-set) owner keeps one
+retired): each (owner, mode, interpreter, tool-set) keeps one
 Python child alive so state survives across calls. These tests pin the
 contract:
 
