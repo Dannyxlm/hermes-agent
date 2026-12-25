@@ -1551,6 +1551,9 @@ platform_toolsets:
 #         # reply policy. Failures remain visible.
 #         # Restart the gateway after changing room overrides.
 #         allow_silence: true
+#         # This room's reasoning level, in place of agent.reasoning_overrides and
+#         # agent.reasoning_effort. /reasoning in the chat still wins for that session.
+#         reasoning_effort: medium
 #   slack:
 #     extra:
 #       # Render live tool calls as Slack-native plan/task cards. This explicit
