@@ -8,6 +8,7 @@ import contextvars
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -38,13 +39,16 @@ logger = logging.getLogger(__name__)
 # Per-session discovery cache: {cache_key: (signature, timestamp, skills_list)}. Signature =
 # every catalog directory's mtime and child-dir names, walked like the catalog itself (an install
 # under an existing category such as ``mlops/training/`` moves only that dir's mtime) + the disabled
-# set (config-only change, no mtime) + platform; the TTL bounds staleness from in-place SKILL.md
-# edits, which no directory signature can see.
+# set (config-only change, no mtime) + platform; the TTL bounds staleness of what no signature sees
+# (whether a skill's apps, environment or platform match). Parsed files are kept under ``_root`` keys.
 _SKILLS_CACHE: dict = {}
+# One catalog scan at a time: on a busy gateway each concurrent scan waits on the GIL thousands of times, so
+# ten callers scanning together all wait far longer than ten callers sharing the first one's result.
+_SCAN_LOCK = threading.RLock()
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SKILLS_REVALIDATE_MIN_S = 5.0
 # Deepest directory the signature descends to below a root (a skill sits at <cat>/<sub>/<skill>/).
-_SIGNATURE_MAX_DEPTH = 6
+_SIGNATURE_MAX_DEPTH = 12
 
 
 def clear_skills_cache() -> None:
@@ -335,8 +339,6 @@ def _skill_catalog(
     load_name / tier / path), visible ones only unless *include_hidden*; cached per session.
     Resolution runs over ALL files first — skill_view ignores platform/disabled gates when
     collecting candidates, so it asks for hidden rows too."""
-    from agent.skill_utils import (
-        TIER_PROJECT, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
     from tools.kanban_toolset_context import kanban_toolset_requested
     disabled = set() if skip_disabled else _get_disabled_skill_names()
     roots, active_skills_dir = skill_search_dirs()
@@ -350,22 +352,34 @@ def _skill_catalog(
     )
     platform = getattr(getattr(_skill_utils, "sys", None), "platform", "")
     fast_meta = (tuple((tier, str(scan_dir)) for tier, scan_dir in roots), frozenset(disabled), platform)
+    if not force_refresh and (skills := _validated_catalog(cache_key, fast_meta)) is not None:
+        return skills
+    with _SCAN_LOCK:
+        if not force_refresh and (skills := _validated_catalog(cache_key, fast_meta)) is not None:
+            return skills  # another caller scanned while this one waited
+        return _scan_skill_catalog(cache_key, roots, disabled, fast_meta,
+                                   include_hidden=include_hidden, force_refresh=force_refresh)
+
+
+def _validated_catalog(cache_key, fast_meta) -> Optional[list[dict[str, Any]]]:
+    """The cached catalog while it was checked against the disk recently enough, else None."""
     now = time.monotonic()
     cached = _SKILLS_CACHE.get(cache_key)
-    validated_at = cached[4] if (cached is not None and len(cached) >= 5) else (cached[1] if cached is not None else 0.0)
-    if (
-        not force_refresh
-        and cached is not None
-        and len(cached) >= 4
-        and cached[3] == fast_meta
-        and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS
-        and (now - validated_at) < min(_SKILLS_REVALIDATE_MIN_S, _SKILLS_CACHE_TTL_SECONDS)
-    ):
+    if (cached is not None and cached[3] == fast_meta
+            and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS
+            and (now - cached[4]) < min(_SKILLS_REVALIDATE_MIN_S, _SKILLS_CACHE_TTL_SECONDS)):
         return [dict(s) for s in cached[2]]
+    return None
+
+
+def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden, force_refresh):
+    tier_project = _skill_utils.TIER_PROJECT
+    now = time.monotonic()
+    cached = _SKILLS_CACHE.get(cache_key)
     signature = _skills_scan_signature([d for _t, d in roots], disabled)
     if not force_refresh and cached is not None and cached[0] == signature and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS:
         # Preserve original scan time (cached[1]) so the 30s TTL still expires for in-place SKILL.md edits;
-        # advance only validated_at so unchanged roots skip the depth-6 walk for the revalidation window.
+        # advance only validated_at so unchanged roots skip the walk for the revalidation window.
         _SKILLS_CACHE[cache_key] = (signature, cached[1], cached[2], fast_meta, now)
         # Shallow copies: callers mutate the returned dicts (web_server annotates
         # s["enabled"]/s["usage"]); handing out cached objects would poison the cache.
@@ -378,17 +392,20 @@ def _skill_catalog(
     )
     scanned = []
     for idx, (tier, scan_dir) in enumerate(roots):  # project dirs go through the quarantine chokepoint
-        root_sig = root_sigs[idx] if (root_sigs is not None and tier != TIER_PROJECT) else None
+        root_sig = root_sigs[idx] if (root_sigs is not None and tier != tier_project) else None
         root_key = ("_root", tier, str(scan_dir)) if root_sig is not None else None
         cached_root = _SKILLS_CACHE.get(root_key) if root_key is not None else None
-        if not force_refresh and cached_root is not None and cached_root[0] == root_sig and (now - cached_root[1]) < _SKILLS_CACHE_TTL_SECONDS:
+        if not force_refresh and cached_root is not None and cached_root[0] == root_sig and (
+                cached_root[3] or (now - cached_root[1]) < _SKILLS_CACHE_TTL_SECONDS):
             rows = cached_root[2]
         else:
             rows = []
-            _iter = iter_project_skill_files if tier == TIER_PROJECT else lambda d: iter_skill_index_files(d, "SKILL.md")
+            settled, found = True, 0  # the signature vouches for every row, so they hold until it changes
+            _iter = _skill_utils.iter_project_skill_files if tier == tier_project else lambda d: _skill_utils.iter_skill_index_files(d, "SKILL.md")
             for skill_md in _iter(scan_dir):
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
+                found += 1
                 try:
                     frontmatter, body = _parse_frontmatter(_read_skill_text(skill_md)[:4000])
                     description = frontmatter.get("description", "")
@@ -400,13 +417,19 @@ def _skill_catalog(
                         frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH],
                         _truncate_description(description),
                     ))
-                except (UnicodeDecodeError, PermissionError) as e:
+                except (UnicodeDecodeError, OSError) as e:
                     logger.debug("Failed to read skill file %s: %s", skill_md, e)
+                    settled = settled and not isinstance(e, OSError)  # may read fine next time
                 except Exception as e:
                     logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
-            if root_key is not None:
+            if root_key is not None and root_sig is not None:
+                # Folders below the depth the signature reaches could gain a skill unseen.
+                settled = settled and not any(
+                    names and rel.count("/") == _SIGNATURE_MAX_DEPTH - 1 for rel, _stamp, names in root_sig[1])
+                # A folder the walk could not list is skipped without an error; the signature still saw its skill.
+                settled = settled and found >= sum(stamp is not None for _rel, stamp, _names in root_sig[1])
                 _SKILLS_CACHE.pop(root_key, None)
-                _SKILLS_CACHE[root_key] = (root_sig, now, rows)
+                _SKILLS_CACHE[root_key] = (root_sig, now, rows, settled)
                 root_keys = [k for k in list(_SKILLS_CACHE) if isinstance(k, tuple) and k and k[0] == "_root"]
                 for stale_key in root_keys[:-512]:
                     _SKILLS_CACHE.pop(stale_key, None)
@@ -418,8 +441,8 @@ def _skill_catalog(
                 "path": skill_md, "visible": bool(skill_matches_platform(frontmatter)
                                                   and skill_matches_environment(frontmatter)
                                                   and skill_matches_apps(frontmatter))})
-    skills = [s for s in resolve_skill_catalog(scanned)
-              if (s.pop("visible") or include_hidden) and not is_disabled_entry(s, disabled)]
+    skills = [s for s in _skill_utils.resolve_skill_catalog(scanned)
+              if (s.pop("visible") or include_hidden) and not _skill_utils.is_disabled_entry(s, disabled)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
     _SKILLS_CACHE[cache_key] = (signature, now, skills, fast_meta, now)

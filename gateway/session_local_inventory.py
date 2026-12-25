@@ -346,12 +346,14 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
     return copy.deepcopy(await asyncio.shield(task)), False
 
 
-async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False):
+async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False,
+                        session_only: bool = False):
     """``local_session_info`` plus main's inventory, every read off the owner loop. The inventory is
     cached and single-flight (:func:`_cached_session_inventory`); a cache hit still overlays fresh
     :func:`volatile_inventory`. *live_reconnect*: a live same-epoch WS reconnect, which reuses the
     inventory for the longer reconnect window (#165070). *resume*: never wait on a rebuild when an
-    expired inventory for the same key exists (#166279).
+    expired inventory for the same key exists (#166279). *session_only*: just the session's own fields
+    (title, model, warnings), for a caller that shows no banner. Its skill scan took 30 s on a busy gateway.
 
     A delete or prune can retire *ref* between the caller's ``authorize`` and the off-loop read; that
     answers ``not_found`` (a ``KeyError`` here would escape the RPC)."""
@@ -366,13 +368,16 @@ async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume:
 
     def _read_local_and_usage():
         try:
-            return local_session_info(authority, ref), snapshot_usage(authority, ref, agent)
+            return (local_session_info(authority, ref),
+                    None if session_only else snapshot_usage(authority, ref, agent))
         except KeyError:
             if ref.session_id not in authority.sessions:
                 raise AuthorityRefusal('not_found') from None
             raise
 
     info, usage = await asyncio.to_thread(_read_local_and_usage)
+    if session_only:
+        return info
     cwd = info.get("cwd")
     max_age_s = _RECONNECT_INVENTORY_TTL_S if live_reconnect else _FRESH_INVENTORY_TTL_S
     inventory, from_cache = await _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s,

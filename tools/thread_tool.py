@@ -287,7 +287,10 @@ def _run(coro):
 async def _with_owner(home: Path, subject: str, fn):
     from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError, connect_gateway
     from hermes_cli.gateway_runtime import discover_gateway_endpoint
-    found = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=5)
+    found = await asyncio.to_thread(discover_gateway_endpoint, home, timeout=15)
+    if getattr(found, "reason_code", None) == "control_timeout":
+        raise ThreadError("owner_busy", "The Hermes gateway is running but too busy to answer. Nothing was sent; try "
+                          "again shortly.")
     if found.state != "ready" or found.endpoint is None:
         raise ThreadError("owner_unavailable", "The Hermes gateway that hosts these chats isn't running; try again shortly.")
     try:
@@ -301,6 +304,21 @@ async def _with_owner(home: Path, subject: str, fn):
         raise ThreadError("owner_refused", f"The gateway refused the request: {exc}{f' ({check})' if check else ''}") from exc
     except GatewayClientError as exc:
         raise ThreadError("owner_unavailable", str(exc)) from exc
+    except TimeoutError as exc:
+        raise ThreadError("owner_timeout", "The gateway is too busy to answer yet, so this may still go "
+                          "through.") from exc
+
+
+@contextlib.contextmanager
+def _retry_named(key: str):
+    """A lost answer names the key that replays the call: the default one changes with the caller's next turn."""
+    try:
+        yield
+    except ThreadError as exc:
+        if exc.code != "owner_timeout":
+            raise
+        raise ThreadError(exc.code, f"{exc} Repeat this call with the same arguments and request_id \"{key}\": it "
+                          "finishes the same work and never does it twice.") from exc
 
 
 async def _resume_lightweight(client, session_id: str) -> dict:
@@ -316,6 +334,17 @@ async def _resume_lightweight(client, session_id: str) -> dict:
         ):
             return await client.rpc("session.resume", session_id=session_id, omit_messages=True, defer_history=True)
         raise
+
+
+async def _create_lightweight(client, params: dict) -> dict:
+    """Open a session without its banner inventory; an older owner refuses the field before it opens anything."""
+    from hermes_cli.gateway_client import GatewayRPCError  # health: allow PLC0415 -- the client loads with the first owner call
+    try:
+        return await client.rpc("session.create", omit_inventory=True, **params)
+    except GatewayRPCError as exc:
+        if "omit_inventory" not in (exc.data.get("fields") or ()):
+            raise
+        return await client.rpc("session.create", **params)
 
 
 async def _attach(client, thread: Thread) -> tuple[dict, Thread]:
@@ -446,10 +475,11 @@ def _validate_model(route: dict, home: Path) -> None:
 # ── guards ─────────────────────────────────────────────────────────────────────────────────────
 
 def _active(conn, launch_rows) -> int:
-    """Working threads. A waiting one holds a real job, so it counts; a paused one runs nothing (a restart cut its
-    turn off, and only its own chat can clear it), so counting it would lose the slot for good."""
-    return sum(1 for row in launch_rows
-               if ts.thread_status(ts.admissions(conn, ts.lineage(conn, row["child_session_id"]))) in ts.WORKING)
+    """Working threads. One with a background job still running counts, even paused; any other paused one runs
+    nothing (a restart cut its turn off, and only its own chat can clear it), so counting it would lose the slot
+    for good."""
+    threads = (ts.admissions(conn, ts.lineage(conn, row["child_session_id"])) for row in launch_rows)
+    return sum(1 for rows in threads if ts.thread_status(rows) in ts.WORKING or ts.open_waits(rows))
 
 
 def _thread_limit(cfg: dict, key: str, default: int) -> int:
@@ -666,7 +696,7 @@ def _create(caller: Caller, args: dict) -> dict:
 
     async def go(client):
         # Untitled on purpose: a titled session.create attaches to any existing chat with that title.
-        snap = await client.rpc("session.create", **params)
+        snap = await _create_lightweight(client, params)
         sid = snap["session_id"]
         bound = await asyncio.to_thread(_bound_child, home, launch_id)
         if bound not in (sid, snap.get("stored_session_id")):
@@ -686,7 +716,11 @@ def _create(caller: Caller, args: dict) -> dict:
         if not reused:  # an exact retry of an earlier create always finishes
             _check_caps(caller)
             _check_unattended(caller)
-        sid, titled, admission, model = _run(_with_owner(home, caller.subject, go))
+        # A retry whose brief already went in only reports: this chat's own title or id may have changed since,
+        # and the owner would refuse that as a different request.
+        done = _finished_create(caller, home, launch_id, create_id + ":brief", text) if reused else None
+        with _retry_named(key):
+            sid, titled, admission, model = done or _run(_with_owner(home, caller.subject, go))
     handle = _handle(caller, profile, sid)
     status = "queued" if admission.get("status") == "queued" else "running"
     if reused:  # the replayed brief may have finished long ago: say how it stands
@@ -707,6 +741,22 @@ def _create(caller: Caller, args: dict) -> dict:
     else:
         out["next"] = _wake_hint(caller)
     return out
+
+
+def _finished_create(caller: Caller, home: Path, launch_id: str, submission_id: str, text: str):
+    """``(session id, title, brief admission, model)`` of this chat's earlier create that got this same brief in,
+    else None. Only the header line may differ: a reused key with other work goes on to the owner, which refuses it."""
+    with ts.reader(home) as conn:
+        row = conn and conn.execute(
+            "SELECT s.id, s.title, s.model, a.admission_id, a.status, a.payload_json, w.launcher_profile, "
+            "w.launcher_session_id FROM work_launches w "
+            "JOIN sessions s ON s.id=w.child_session_id JOIN session_admissions a ON a.target_session_id=s.id "
+            "WHERE w.launch_id=? AND a.request_id=?", (launch_id, submission_id)).fetchone()
+    if row and (row["launcher_profile"] != caller.profile or row["launcher_session_id"] not in caller.lineage
+                or json.loads(row["payload_json"]).get("text", "").partition("\n\n")[2] != text.partition("\n\n")[2]):
+        return None
+    return (row["id"], row["title"] or "", {"admission_id": row["admission_id"], "status": row["status"]},
+            row["model"]) if row else None
 
 
 def _bound_child(home: Path, launch_id: str):
@@ -757,7 +807,7 @@ def _send_locked(caller: Caller, args: dict) -> dict:
                 "admission_id": earlier["admission_id"], "request_id": key, "reused": True,
                 "note": "Already sent (same message in this turn): returned that send."}
     _check_unattended(caller)
-    if ts.thread_status(rows) not in ts.WORKING:
+    if ts.thread_status(rows) not in ts.WORKING and not ts.open_waits(rows):  # else it already holds its slot
         _check_caps(caller, creating=False)
     text = f"{_header(caller)}\n\n{message}"
     running = next((row for row in rows if row["status"] == "started"), None)
@@ -791,8 +841,9 @@ def _send_locked(caller: Caller, args: dict) -> dict:
             out["note"] = " ".join(notes)
         return out
 
-    return {"thread_id": thread.handle(caller), "title": thread.title,
-            **_run(_with_owner(thread.home, caller.subject, go)), "request_id": key}
+    with _retry_named(key):
+        sent = _run(_with_owner(thread.home, caller.subject, go))
+    return {"thread_id": thread.handle(caller), "title": thread.title, **sent, "request_id": key}
 
 
 def _report(caller: Caller, thread: Thread, admission: dict | None, cap: int) -> dict:

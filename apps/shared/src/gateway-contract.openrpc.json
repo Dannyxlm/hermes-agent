@@ -12192,6 +12192,11 @@
             "title": "Hidden",
             "type": "boolean"
           },
+          "omit_inventory": {
+            "default": false,
+            "title": "Omit Inventory",
+            "type": "boolean"
+          },
           "follow_profile_config": {
             "anyOf": [
               {

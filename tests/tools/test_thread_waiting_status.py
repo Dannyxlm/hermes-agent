@@ -247,6 +247,18 @@ def test_a_waiting_thread_counts_towards_the_caps_and_is_too_busy_to_settle(ledg
     assert call(action="settle", thread_id="t1")["error"] == "thread_busy"
 
 
+def test_a_thread_a_restart_cut_off_keeps_its_slot_while_its_job_runs(home, ledger, monkeypatch):
+    from tools import thread_tool as tool
+    monkeypatch.setattr(tool, "MAX_ACTIVE_PER_CHAT", 1)
+    ledger.waiting_brief("one", "p1")
+    with _db(home) as db:
+        db._write_sql("UPDATE session_admissions SET status='unknown'")
+    assert _listed()["status"] == "paused"
+    assert call(action="create", title="extra", brief="work")["error"] == "fanout_limit"
+    with pytest.raises(BaseException, match="reach the owner"):  # its own lead can still send to it: no new slot
+        call(action="send", thread_id="t1", message="carry on")
+
+
 def test_reading_a_thread_shows_what_it_waits_on_and_acknowledges_nothing(home, ledger):
     root = ledger.waiting_brief("one", "p1")
     read = call(action="read", thread_id="t1", admission_id=root.admission_id)
