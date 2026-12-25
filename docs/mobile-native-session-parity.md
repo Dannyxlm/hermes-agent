@@ -198,6 +198,31 @@ An unstarted selected session has no run and is omitted. Unregistering the last
 widget selection revokes the read capability. Widget push remains the existing
 coalesced WidgetKit reload hint, not a second conversation producer.
 
+## Identified submissions and their receipts
+
+`mobile.capabilities` answers `submission_id_receipt: true`. A phone then sends
+`prompt.submit` with a `submission_id` it generated (1 to 128 printable characters)
+and, after a lost connection, resends the same message under the same id or asks
+`prompt.submission_receipt {submission_id, session_id?, profile?}`.
+
+- An identified submit is answered within 15 seconds of its arrival. When the outcome
+  is not known by then, the answer is `{status:"pending", submission_id}` and the
+  work goes on; the receipt has the outcome. Without an id, nothing changes.
+- A resend never starts a second turn. An accepted message answers with the first
+  answer; one still being decided answers `pending`; an id reused with other text or
+  uploads answers error 4020 with `data.reason:"refused_conflict"`.
+- A refusal answered in time frees the id: fix the cause and send it again.
+- `status` in the receipt is `accepted`, `pending`, `refused`, `interrupted` or
+  `not_found`. Receipts also return `input_id` when a submission was queued on an
+  in-process turn, and transition that receipt from `accepted` to `interrupted` if
+  the backend restarts before the queued input dispatches. `interrupted` means the
+  outcome cannot be proven (for example after a crash or lost owner); a lost-owner
+  `interrupted` receipt can still transition to `accepted` if the owner's admission
+  finishes late, so clients should re-poll before offering a manual resend under a
+  new id. The backend never reruns an `interrupted` message automatically.
+- Receipts belong to the signed-in sender and profile, outlive a restart and are kept
+  for 30 days.
+
 ## Atomic event-published stream cut
 
 `session.resume` now optionally returns `stream_snapshot`. Existing messages,

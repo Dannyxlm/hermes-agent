@@ -82,9 +82,9 @@ def test_legacy_submit_observes_persist_without_changing_receipt(monkeypatch, tm
     monkeypatch.setattr(route_metrics, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
     original = server._persist_session_row_for_submit
 
-    def persist(*args):
+    def persist(*args, **kwargs):
         clock[0] += 1.5
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(server, "_persist_session_row_for_submit", persist)
     monkeypatch.setattr(server, "_start_agent_build", lambda *args: None)

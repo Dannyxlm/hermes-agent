@@ -9,6 +9,8 @@ import contextlib
 
 from hermes_cli.route_metrics import rpc_submit_mark as _submit_mark, rpc_submit_stage as _submit_stage
 from tui_gateway import user_device_sidecar
+from tui_gateway.submission_gate import after_ack as _after_submit_ack, mark as _mark_submission
+from tui_gateway.submission_receipts import dispatched as _submission_dispatched, note_dispatch as _note_submission_dispatch
 
 from .method_ctx import HandlerRegistry, bind_module
 from .methods_session import _invalidate_gateway_caches
@@ -816,10 +818,7 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
                         session.get("session_key") or sid, exc, exc_info=True)
             why = str(exc) if isinstance(exc, owner_forward.OwnerUnavailable) else "the gateway refused it"
         else:
-            if receipt.get("voice_stopped") is True:
-                return _ok(rid, {"voice_stopped": True})  # the owner ended its voice chat; nothing queued
-            return _ok(rid, {"status": "queued", "admission_id": receipt.get("admission_id"),
-                             "forwarded": True})
+            return _ok(rid, owner_forward.forwarded_result(receipt))
     return _err(rid, 4090, "The gateway is running a turn in this chat and " + why
                 + ". Nothing was sent. Send it again when the current turn ends.",
                 {"reason": SESSION_OWNER_BUSY})
@@ -899,8 +898,7 @@ def _claim_submit_turn(
 from gateway.session_surface import SURFACES as _CLIENT_SURFACES
 
 
-@method("prompt.submit")
-def _(rid, params: dict) -> dict:
+def _accept_submit(rid, params: dict) -> dict:  # ``prompt.submit``, past ``methods_submission``'s receipts
     if params.get("image_paths") is None and params.get("attachment_operation_ids") is None:
         return _submit_prompt(rid, params)
     session, err = _sess_nowait(params, rid)
@@ -926,6 +924,7 @@ def _(rid, params: dict) -> dict:
 
 
 def _submit_selected_attachments(rid, params, session, store, receipts, raw_paths):
+    _mark_submission("attachments")
     with session["history_lock"]:
         queued = session.get("attached_images", [])
         if any(path not in queued for path in raw_paths):
@@ -940,7 +939,7 @@ def _submit_selected_attachments(rid, params, session, store, receipts, raw_path
     try:
         response = _submit_prompt(rid, params, image_paths=images, operations=store, receipts=receipts,
                                   expected_session=session, attachment_admission=admission)
-        if admission["dispatch_started"] and "result" in response and response["result"].get("status"):
+        if admission["dispatch_started"] and _submission_dispatched(response):
             store.accepted(receipts, response["result"])
         return response
     finally:
@@ -1246,11 +1245,13 @@ def _dispatch_admitted_submit(
     session["_run_thread"] = run_thread
     if attachment_admission is not None:
         attachment_admission["dispatch_started"] = True
+    result = {"status": "streaming", **survivor_fields}
+    _note_submission_dispatch(result)  # the durable receipt, before anything runs
     run_thread.start()
     _submit_mark("inline_start", starting)
     with _submit_stage("invalidate"):
-        _invalidate_gateway_caches(session.get("profile_home"))
-    return _ok(rid, {"status": "streaming", **survivor_fields})
+        _after_submit_ack(lambda: _invalidate_gateway_caches(session.get("profile_home")))
+    return _ok(rid, result)
 
 
 @method("clipboard.paste")

@@ -189,6 +189,11 @@ class SQLiteAdmissionRepository:
             return _record(store.find_session_admission(self._store.holder(), principal_id=principal_id,
                                                         session_id=session_id, request_id=request_id))
 
+    def find_in_lineage(self, *, principal_id: str, session_id: str, request_id: str) -> AdmissionRecord | None:
+        with refused():
+            return _record(store.find_lineage_admission(self._store.holder(), principal_id=principal_id,
+                                                        session_id=session_id, request_id=request_id))
+
     def match(self, *, request_id: str | None = None, admission_id: str | None = None, principal_id: str | None = None,
               session_id: str | None = None, include_retired: bool = False) -> builtins.list[AdmissionRecord]:
         with refused():

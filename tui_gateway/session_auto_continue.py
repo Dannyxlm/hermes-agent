@@ -7,6 +7,8 @@ from __future__ import annotations
 import contextlib
 import os
 
+from tui_gateway.submission_receipts import name_queued as _name_queued_submission
+
 from .method_ctx import bind_module
 
 # A concluded turn (success, handled error, interrupt) clears its durable marker (turn_marker.py) in _run_prompt_submit's
@@ -482,6 +484,7 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
         # Durable AT ACCEPT (not when the turn runs): a cold resume sees the queued message and a
         # backend restart cannot lose it. Lives on the envelope, never the shared session slot.
         if envelope is not None:
+            _name_queued_submission(envelope)
             try:
                 _accept_local_queue_receipt(session, envelope)
             except (OSError, RuntimeError, sqlite3.Error) as exc:

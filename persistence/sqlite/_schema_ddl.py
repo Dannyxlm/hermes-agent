@@ -424,6 +424,28 @@ CREATE INDEX IF NOT EXISTS idx_session_admissions_target_seq
 -- The WHERE is built from CRON_PRINCIPAL_ID, the literal the run queries inline, so they cannot drift.
 CREATE INDEX IF NOT EXISTS idx_session_admissions_cron_request
     ON session_admissions(principal_id, request_id, target_session_id) WHERE principal_id = '{CRON_PRINCIPAL_ID}';
+-- What became of each identified ``prompt.submit``, so a client that lost the answer can ask or resend without a
+-- second turn. Keyed by who sent it, never by session: a session's id changes when it is compressed.
+CREATE TABLE IF NOT EXISTS submission_receipts (
+    principal TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    submission_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    lineage_root_id TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    staged_op_ids_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('accepting','forwarded','accepted','refused','interrupted')),
+    route_owner_id TEXT,
+    route_target_session_id TEXT,
+    writer_boot_id TEXT NOT NULL,
+    admission_id TEXT,
+    user_message_id INTEGER,
+    result_json TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE (principal, profile, submission_id)
+);
+CREATE INDEX IF NOT EXISTS idx_submission_receipts_updated ON submission_receipts(updated_at);
 CREATE TABLE IF NOT EXISTS worker_executions (
     execution_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,

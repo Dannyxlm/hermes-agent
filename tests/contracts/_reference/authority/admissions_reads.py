@@ -52,6 +52,12 @@ class AdmissionReadsMixin:
         row = next((r for r in rows.rows_by_seq(self._committed()) if (r["principal_id"], r["target_session_id"], r["request_id"]) == key), None)
         return rows.record(row) if row is not None else None
 
+    def find_in_lineage(self, *, principal_id: str, session_id: str, request_id: str) -> AdmissionRecord | None:
+        family = self._backend.lineage.lineage(session_id) or [session_id]
+        found = [record for member in family
+                 if (record := self.find(principal_id=principal_id, session_id=member, request_id=request_id)) is not None]
+        return max(found, key=lambda record: record.seq, default=None)
+
     def match(self, *, request_id: str | None = None, admission_id: str | None = None, principal_id: str | None = None, session_id: str | None = None,
               include_retired: bool = False) -> list[AdmissionRecord]:
         given = [(name, value) for name, value in (("request_id", request_id), ("admission_id", admission_id), ("principal_id", principal_id), ("target_session_id", session_id)) if value is not None]

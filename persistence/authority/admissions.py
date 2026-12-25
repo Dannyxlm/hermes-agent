@@ -357,6 +357,10 @@ class AdmissionRepository(Protocol):
         """The live row at its exact (principal, target, request) identity."""
         ...
 
+    def find_in_lineage(self, *, principal_id: str, session_id: str, request_id: str) -> AdmissionRecord | None:
+        """``find`` over every session of ``session_id``'s compression lineage, the newest admission first: a conversation compressed after the admission carries another id than the row does."""
+        ...
+
     def match(self, *, request_id: str | None = None, admission_id: str | None = None, principal_id: str | None = None, session_id: str | None = None, include_retired: bool = False) -> builtins.list[AdmissionRecord]:
         """Live rows matching every given filter, in ``seq`` order; ``include_retired`` appends the API tombstones carrying ``request_id`` that match the other filters."""
         ...

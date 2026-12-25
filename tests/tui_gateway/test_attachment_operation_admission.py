@@ -46,7 +46,7 @@ def admission(session, monkeypatch):
     monkeypatch.setattr(server, "_ensure_active_session_slot", lambda *_: None)
     monkeypatch.setattr(server, "_reattach_refusal", lambda *_: None)
     monkeypatch.setattr(server, "_session_uses_compute_host", lambda *_: False)
-    monkeypatch.setattr(server, "_persist_session_row_for_submit", lambda *_: None)
+    monkeypatch.setattr(server, "_persist_session_row_for_submit", lambda *_, **__: None)
     monkeypatch.setattr(server, "_persist_queued_user_row", lambda *_: None)
     monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "queue")
     monkeypatch.setattr(server, "_load_cfg", dict)

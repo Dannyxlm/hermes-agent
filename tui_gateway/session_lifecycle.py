@@ -1045,7 +1045,7 @@ def _session_control_info(session):
     import sqlite3
     from hermes_cli.route_metrics import rpc_info_mark, rpc_info_stage
     from persistence.core.errors import STORE_FAILURES
-    from tui_gateway.local_queue_receipts import snapshot
+    from tui_gateway.local_queue_receipts import PRIVATE_FIELDS, snapshot
     from tui_gateway.owner_forward import blocking_unknown, pending_submissions
     from tui_gateway.store_handles import borrow_persistence
 
@@ -1072,7 +1072,7 @@ def _session_control_info(session):
     if unresolved:
         pending = {row['input_id']: row for row in info.get('queue_receipts', [])}
         pending.update({row['input_id']: {k: v for k, v in row.items()
-                       if k not in ('runtime_id', 'writer_pid', 'writer_start_time')} for row in unresolved
+                       if k not in PRIVATE_FIELDS} for row in unresolved
                        if pending.get(row['input_id'], {}).get('status') not in {'terminal', 'unknown'}})
         info['queue_receipts'] = list(pending.values())
     return info

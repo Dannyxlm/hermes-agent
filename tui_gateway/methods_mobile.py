@@ -113,6 +113,7 @@ def _(rid, params):
     from .human_input import HUMAN_METHODS, SECURE_METHODS
     mounted_features = getattr(current_transport(), "mobile_features", ())
     return _ok(rid, {"protocol_version": 1, "family": {"protocol_version": 1}, "methods": list(_MOBILE_METHODS),
+        "submission_id_receipt": True,
         "human_input": {"protocol_version": 1, "methods": sorted(HUMAN_METHODS),
                         "secure_methods": sorted(SECURE_METHODS),
                         "destinations": ["chat", "bot", "connection"],

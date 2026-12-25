@@ -8,7 +8,10 @@ Reference limits: ``mutate`` with ``Reset``, ``Branch`` or ``Compress`` runs its
 from __future__ import annotations
 
 import copy
+import time
 from typing import Any, Mapping
+
+from persistence.authority.runtime import SUBMISSION_FIELDS
 
 from .._authority import AuthorityState, authority_state, record_retirement
 from ..backend import register_repository
@@ -64,6 +67,42 @@ class InMemorySessionRuntimeRepository(MutationMixin, RuntimeMetaMixin):
                     view = copy.deepcopy(row)
                 result.append(view)
             return result
+
+    def claim_submission(self, key, fields):
+        with self._state().transaction() as staged:
+            receipts = staged.scope.setdefault("submission_receipts", {})
+            now = time.time()
+            for old in [k for k, row in receipts.items() if row["updated_at"] < now - 30 * 24 * 3600]:
+                del receipts[old]
+            stored = receipts.get(key)
+            if stored is not None and not (
+                    stored["state"] == "refused" and stored["content_digest"] == fields["content_digest"]):
+                return copy.deepcopy(stored), False
+            names = [name.removesuffix("_json") for name in SUBMISSION_FIELDS]
+            receipts[key] = {**key._asdict(), **dict.fromkeys(names), "staged_op_ids": [], **copy.deepcopy(dict(fields)),
+                             "created_at": stored["created_at"] if stored else now, "updated_at": now}
+            return copy.deepcopy(receipts[key]), True
+
+    def update_submission(self, key, changes, *, expected, writer_boot_id=None):
+        with self._state().transaction() as staged:
+            stored = staged.scope.get("submission_receipts", {}).get(key)
+            if (stored is not None and stored["state"] in expected
+                    and writer_boot_id in (None, stored["writer_boot_id"])):
+                stored.update(copy.deepcopy(dict(changes)), updated_at=time.time())
+            return copy.deepcopy(stored)
+
+    def release_submission(self, key, *, writer_boot_id):
+        with self._state().transaction() as staged:
+            receipts = staged.scope.get("submission_receipts", {})
+            stored = receipts.get(key)
+            held = (stored is not None and stored["state"] in ("accepting", "forwarded")
+                    and stored["writer_boot_id"] == writer_boot_id)
+            if held:
+                del receipts[key]
+            return held
+
+    def submission(self, key):
+        return copy.deepcopy(self._tables().get("submission_receipts", {}).get(key))
 
     def blocking_ledger_entry(self, session_key):
         state = self._state().snapshot
