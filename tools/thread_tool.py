@@ -47,8 +47,9 @@ from tools import thread_state as ts
 from tools.registry import registry
 
 MARK = ts.MARK
-MAX_ACTIVE_PER_CHAT = 6
-MAX_ACTIVE_BOX = 12
+# Defaults for threads.max_active_per_chat / threads.max_active_box.
+MAX_ACTIVE_PER_CHAT = 12
+MAX_ACTIVE_BOX = 24
 MAX_CREATES_PER_HOUR = 20
 #: Creates and messages one chat sends into its threads before the user writes there again.
 MAX_SENDS_SINCE_USER = 40
@@ -70,7 +71,6 @@ WAIT_MANY_MAX = 12
 RUN_BUDGET_DEFAULT_S, RUN_BUDGET_MIN_S, RUN_BUDGET_MAX_S = 18_000, 60, 28_800
 DEFAULT_THREAD_OPTION = "build"
 REASONING = ["none", "minimal", "low", "medium", "high", "xhigh"]
-ACTIVE = ts.WORKING | {"paused"}  # a waiting thread holds a real job, so it counts towards the caps
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 #: Every automatic user-role row Hermes writes opens with a bracketed header (thread updates, scheduled wakes,
 #: process and delegation notices, compaction summaries, /heartbeat, /loop and /goal turns; a test pins the
@@ -446,8 +446,16 @@ def _validate_model(route: dict, home: Path) -> None:
 # ── guards ─────────────────────────────────────────────────────────────────────────────────────
 
 def _active(conn, launch_rows) -> int:
+    """Working threads. A waiting one holds a real job, so it counts; a paused one runs nothing (a restart cut its
+    turn off, and only its own chat can clear it), so counting it would lose the slot for good."""
     return sum(1 for row in launch_rows
-               if ts.thread_status(ts.admissions(conn, ts.lineage(conn, row["child_session_id"]))) in ACTIVE)
+               if ts.thread_status(ts.admissions(conn, ts.lineage(conn, row["child_session_id"]))) in ts.WORKING)
+
+
+def _thread_limit(cfg: dict, key: str, default: int) -> int:
+    threads_cfg = cfg.get("threads")
+    value = threads_cfg.get(key) if isinstance(threads_cfg, dict) else None
+    return value if type(value) is int and value > 0 else default
 
 
 def _check_caps(caller: Caller, *, creating: bool = True) -> None:
@@ -471,11 +479,14 @@ def _check_caps(caller: Caller, *, creating: bool = True) -> None:
                                        and r["launcher_session_id"] in caller.lineage])
             except sqlite3.Error:  # a store from before the launch ledger runs no threads
                 continue
-    if mine >= MAX_ACTIVE_PER_CHAT:
-        raise ThreadError("fanout_limit", f"{mine} of this chat's threads are still working (max {MAX_ACTIVE_PER_CHAT}). "
+    cfg = _config()
+    chat_cap = _thread_limit(cfg, "max_active_per_chat", MAX_ACTIVE_PER_CHAT)
+    box_cap = _thread_limit(cfg, "max_active_box", MAX_ACTIVE_BOX)
+    if mine >= chat_cap:
+        raise ThreadError("fanout_limit", f"{mine} of this chat's threads are still working (max {chat_cap}). "
                           "Wait on one, settle or stop one first.")
-    if box >= MAX_ACTIVE_BOX:
-        raise ThreadError("fanout_limit", f"{box} threads are working across the box (max {MAX_ACTIVE_BOX}). "
+    if box >= box_cap:
+        raise ThreadError("fanout_limit", f"{box} threads are working across the box (max {box_cap}). "
                           "Wait for some to finish first.")
 
 
@@ -746,7 +757,7 @@ def _send_locked(caller: Caller, args: dict) -> dict:
                 "admission_id": earlier["admission_id"], "request_id": key, "reused": True,
                 "note": "Already sent (same message in this turn): returned that send."}
     _check_unattended(caller)
-    if ts.thread_status(rows) not in ACTIVE:
+    if ts.thread_status(rows) not in ts.WORKING:
         _check_caps(caller, creating=False)
     text = f"{_header(caller)}\n\n{message}"
     running = next((row for row in rows if row["status"] == "started"), None)
