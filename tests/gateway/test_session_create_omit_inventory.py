@@ -14,8 +14,11 @@ from tests.gateway.test_reconnect_inventory_reuse import _make_authority, _rpc
 async def test_a_create_without_the_banner_skips_only_the_banner(tmp_path, monkeypatch):
     from gateway import session_local_inventory, session_policy
     from gateway.session_controls import AuthorityConnection
+    from tools import skills_tool
 
     scans, hooks = [], []
+    real_catalog = skills_tool._skill_catalog
+    monkeypatch.setattr(skills_tool, "_skill_catalog", lambda **k: (scans.append(1), real_catalog(**k))[1])
     real_inventory, real_hooks = session_local_inventory.session_inventory, session_policy.refresh_profile_hooks
     monkeypatch.setattr(session_local_inventory, "session_inventory",
                         lambda *a, **k: (scans.append(1), real_inventory(*a, **k))[1])

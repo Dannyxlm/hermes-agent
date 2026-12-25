@@ -401,11 +401,12 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden
             rows = cached_root[2]
         else:
             rows = []
-            settled = True  # the signature vouches for every row, so they hold until it changes
+            settled, found = True, 0  # the signature vouches for every row, so they hold until it changes
             _iter = iter_project_skill_files if tier == TIER_PROJECT else lambda d: iter_skill_index_files(d, "SKILL.md")
             for skill_md in _iter(scan_dir):
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
+                found += 1
                 if len(skill_md.relative_to(scan_dir).parts) - 1 > _SIGNATURE_MAX_DEPTH:
                     settled = False
                 try:
@@ -424,7 +425,9 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden
                     settled = settled and not isinstance(e, OSError)  # may read fine next time
                 except Exception as e:
                     logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
-            if root_key is not None:
+            if root_key is not None and root_sig is not None:
+                # A folder the walk could not list is skipped without an error; the signature still saw its skill.
+                settled = settled and found >= sum(stamp is not None for _rel, stamp, _names in root_sig[1])
                 _SKILLS_CACHE.pop(root_key, None)
                 _SKILLS_CACHE[root_key] = (root_sig, now, rows, settled)
                 root_keys = [k for k in list(_SKILLS_CACHE) if isinstance(k, tuple) and k and k[0] == "_root"]

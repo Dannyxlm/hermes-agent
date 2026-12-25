@@ -126,6 +126,17 @@ def test_a_skill_that_could_not_be_read_is_tried_again(tmp_path, monkeypatch):
     assert [s["name"] for s in st.find_all_skills()] == ["skill-one"]
 
 
+def test_a_folder_that_could_not_be_listed_is_tried_again(tmp_path, monkeypatch):
+    from agent import skill_utils
+    _write_skill(tmp_path, "cat-a", "skill-one")
+    real = skill_utils.iter_skill_index_files
+    monkeypatch.setattr(skill_utils, "iter_skill_index_files", lambda *a: iter(()))  # os.walk skips it silently
+    assert st.find_all_skills() == []
+    monkeypatch.setattr(skill_utils, "iter_skill_index_files", real)
+    _expire(monkeypatch)
+    assert [s["name"] for s in st.find_all_skills()] == ["skill-one"]
+
+
 def test_callers_arriving_together_share_one_scan(tmp_path, monkeypatch):
     _write_skill(tmp_path, "cat-a", "skill-one")
     reads, real = [], st._read_skill_text

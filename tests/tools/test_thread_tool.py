@@ -673,6 +673,8 @@ def test_a_create_the_gateway_answers_too_late_is_finished_once_by_the_named_ret
     owner.rpc = answer
     with _db(home) as db:
         db.append_message("parent", "user", "Danny: did it open?")  # a new turn, so the default key has changed
+        if lost == "prompt.submit":  # the lead chat was named meanwhile, which rewords the brief's header
+            db._write_sql("UPDATE sessions SET title='Named since' WHERE id='parent'")
     again = call(**asked, request_id=key)
     assert again["success"] is True, again
     with ts_reader(home) as conn:

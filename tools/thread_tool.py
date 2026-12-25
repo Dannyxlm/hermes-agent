@@ -716,8 +716,11 @@ def _create(caller: Caller, args: dict) -> dict:
         if not reused:  # an exact retry of an earlier create always finishes
             _check_caps(caller)
             _check_unattended(caller)
+        # A retry whose brief already went in only reports: this chat's own title or id may have changed since,
+        # and the owner would refuse that as a different request.
+        done = _finished_create(home, launch_id, create_id + ":brief") if reused else None
         with _retry_named(key):
-            sid, titled, admission, model = _run(_with_owner(home, caller.subject, go))
+            sid, titled, admission, model = done or _run(_with_owner(home, caller.subject, go))
     handle = _handle(caller, profile, sid)
     status = "queued" if admission.get("status") == "queued" else "running"
     if reused:  # the replayed brief may have finished long ago: say how it stands
@@ -738,6 +741,17 @@ def _create(caller: Caller, args: dict) -> dict:
     else:
         out["next"] = _wake_hint(caller)
     return out
+
+
+def _finished_create(home: Path, launch_id: str, submission_id: str):
+    """``(session id, title, brief admission, model)`` of an earlier create that got its brief in, else None."""
+    with ts.reader(home) as conn:
+        row = conn and conn.execute(
+            "SELECT s.id, s.title, s.model, a.admission_id, a.status FROM work_launches w "
+            "JOIN sessions s ON s.id=w.child_session_id JOIN session_admissions a ON a.target_session_id=s.id "
+            "WHERE w.launch_id=? AND a.request_id=?", (launch_id, submission_id)).fetchone()
+    return (row["id"], row["title"] or "", {"admission_id": row["admission_id"], "status": row["status"]},
+            row["model"]) if row else None
 
 
 def _bound_child(home: Path, launch_id: str):
@@ -788,7 +802,7 @@ def _send_locked(caller: Caller, args: dict) -> dict:
                 "admission_id": earlier["admission_id"], "request_id": key, "reused": True,
                 "note": "Already sent (same message in this turn): returned that send."}
     _check_unattended(caller)
-    if ts.thread_status(rows) not in ts.WORKING:
+    if ts.thread_status(rows) not in ts.WORKING and not ts.open_waits(rows):  # else it already holds its slot
         _check_caps(caller, creating=False)
     text = f"{_header(caller)}\n\n{message}"
     running = next((row for row in rows if row["status"] == "started"), None)
