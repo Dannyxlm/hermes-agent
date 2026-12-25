@@ -746,7 +746,10 @@ untouched for older clients.
 - `POST /unified-inbox/approve` — enter 5s send-hold and mark done (`item_id`, optional `hold_seconds`).
 - `POST /unified-inbox/undo` — cancel an active send-hold (`item_id`, `undo_token`).
 - `POST /unified-inbox/done` — mark single (`item_id`) or bulk (`item_ids`) done without sending drafts.
-- `POST /unified-inbox/dismiss` — dismiss a single item without sending drafts (`item_id`).
+- `POST /unified-inbox/dismiss` — dismiss a single item without sending drafts (`item_id`). On an approval, optional
+  `reason: "discarded"` is stored and returned as `approval.dismiss_reason`; the list advertises it as
+  `feature_versions.dismiss_reason = 1`. `/done` never records a reason, an approved or sent draft never takes one,
+  and `/undo` (`action: "done"`) removes it. During the send-hold a discard still wins, as an undo would.
 - `POST /unified-inbox/snooze` — snooze an item (`item_id`, `snoozed_until` or `snooze_seconds`).
 - `POST /unified-inbox/watchdog/report` — report watchdog check health (`check_id`, `ok`, optional metrics/fix action/tier).
 - `POST /unified-inbox/watchdog/liveness` — run watchdog-of-watchdogs staleness check (`max_silence_seconds`).

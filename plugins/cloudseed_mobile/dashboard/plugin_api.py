@@ -788,7 +788,7 @@ def unified_inbox_done(body: dict = Depends(payload)):
 def unified_inbox_dismiss(body: dict = Depends(payload)):
     def run():
         profile = unified_inbox_profile(body.get('profile'))
-        return unified_inbox_store().dismiss_item(profile, body.get('item_id'))
+        return unified_inbox_store().dismiss_item(profile, body.get('item_id'), reason=body.get('reason'))
 
     return unified_guarded(run)
 

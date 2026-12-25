@@ -37,13 +37,15 @@ logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 SCHEMA_VERSION = 1
-FEATURE_VERSIONS = {"unified_inbox": 1}
+# ``dismiss_reason``: /dismiss stores ``reason`` on the approval. Clients offer Discarded only when they see it.
+FEATURE_VERSIONS = {"unified_inbox": 1, "dismiss_reason": 1}
 
 VALID_KINDS = frozenset({"approve", "fix", "scheduled", "reply"})
 VALID_SOURCES = frozenset({"saige", "watchdog", "cron", "heartbeat", "teammate"})
 VALID_TIERS = frozenset({"time_sensitive", "active", "passive", "silent"})
 VALID_APPROVAL_STATES = frozenset({"pending", "holding", "approved", "sent", "undone", "dismissed"})
 VALID_WATCHDOG_STATUSES = frozenset({"degraded", "resolved"})
+VALID_DISMISS_REASONS = frozenset({"discarded"})
 
 DEFAULT_HOLD_SECONDS = 5.0
 MAX_HOLD_SECONDS = 300.0
@@ -536,6 +538,10 @@ class UnifiedInboxStore:
             logger.warning("Approval hold finalization failed for %s/%s", profile, item_id, exc_info=True)
 
     # ── Serialization helpers ──────────────────────────────────────────────
+
+    @staticmethod
+    def _fetch_row(db: sqlite3.Connection, profile: str, item_id: str) -> Any:
+        return db.execute("SELECT * FROM inbox_items WHERE profile=? AND id=?", (profile, item_id)).fetchone()
 
     def _row_to_item(
         self,
@@ -1344,10 +1350,7 @@ class UnifiedInboxStore:
 
         now = float(self.clock())
         with self.connection() as db:
-            row = db.execute(
-                "SELECT * FROM inbox_items WHERE profile=? AND id=?",
-                (profile, item_id),
-            ).fetchone()
+            row = self._fetch_row(db, profile, item_id)
             if row is None:
                 raise UnifiedInboxNotFound("Inbox item not found")
             if row["kind"] != "approve":
@@ -1388,10 +1391,7 @@ class UnifiedInboxStore:
                 """,
                 (now, _json_dumps(payload), undo_token, hold_until, profile, item_id),
             )
-            updated = db.execute(
-                "SELECT * FROM inbox_items WHERE profile=? AND id=?",
-                (profile, item_id),
-            ).fetchone()
+            updated = self._fetch_row(db, profile, item_id)
             item = self._row_to_item(updated, now=now)
 
         if effective_hold == 0:
@@ -1418,10 +1418,7 @@ class UnifiedInboxStore:
 
         now = float(self.clock())
         with self.connection() as db:
-            row = db.execute(
-                "SELECT * FROM inbox_items WHERE profile=? AND id=?",
-                (profile, item_id),
-            ).fetchone()
+            row = self._fetch_row(db, profile, item_id)
             if row is None:
                 raise UnifiedInboxNotFound("Inbox item not found")
             if row["kind"] != "approve":
@@ -1452,10 +1449,7 @@ class UnifiedInboxStore:
                 """,
                 (now, _json_dumps(payload), profile, item_id),
             )
-            updated = db.execute(
-                "SELECT * FROM inbox_items WHERE profile=? AND id=?",
-                (profile, item_id),
-            ).fetchone()
+            updated = self._fetch_row(db, profile, item_id)
             item = self._row_to_item(updated, now=now)
 
         # Cancel hold timer only after undo has been validated and committed so a wrong or
@@ -1594,6 +1588,7 @@ class UnifiedInboxStore:
         now: float,
         *,
         reason: str,
+        dismiss_reason: str | None = None,
     ) -> tuple[dict[str, Any] | None, list[str]]:
         """Mark an item done/dismissed WITHOUT EVER dispatching an approval draft."""
         retracted: list[str] = []
@@ -1612,10 +1607,7 @@ class UnifiedInboxStore:
             )
             return None, retracted
 
-        row = db.execute(
-            "SELECT * FROM inbox_items WHERE profile=? AND id=?",
-            (profile, item_id),
-        ).fetchone()
+        row = self._fetch_row(db, profile, item_id)
         if row is None:
             raise UnifiedInboxNotFound(f"Inbox item not found: {item_id}")
 
@@ -1628,6 +1620,8 @@ class UnifiedInboxStore:
                 approval["state"] = "dismissed"
                 approval.pop("undo_token", None)
                 approval.pop("hold_until", None)
+                if dismiss_reason is not None:
+                    approval["dismiss_reason"] = dismiss_reason
                 payload["approval"] = approval
                 approval_state = "dismissed"
             db.execute(
@@ -1658,21 +1652,28 @@ class UnifiedInboxStore:
                         (profile, check_id),
                     )
 
-        updated = db.execute(
-            "SELECT * FROM inbox_items WHERE profile=? AND id=?",
-            (profile, item_id),
-        ).fetchone()
+        updated = self._fetch_row(db, profile, item_id)
         summary = self._compute_systems_summary(db, profile) if row["source"] == "watchdog" else None
         return self._row_to_item(updated, summary=summary, now=now), retracted
 
-    def dismiss_item(self, profile: str, item_id: str) -> dict[str, Any]:
-        """Dismiss an item without ever dispatching an approval draft."""
+    def dismiss_item(self, profile: str, item_id: str, *, reason: str | None = None) -> dict[str, Any]:
+        """Dismiss an item without ever dispatching an approval draft.
+
+        ``reason="discarded"`` records what Danny did with the draft as ``approval.dismiss_reason``. An already
+        approved or sent draft keeps its state and gets no reason; ``undo_done`` removes it.
+        """
         profile = _validate_profile(profile)
         item_id = _validate_id(item_id, "item_id")
+        if reason is not None and (not isinstance(reason, str) or reason not in VALID_DISMISS_REASONS):
+            raise UnifiedInboxError(f"Unsupported dismiss reason: {reason!r}")
         now = float(self.clock())
         self._cancel_timer(profile, item_id)
         with self.connection() as db:
-            item, retracted = self._clear_item_in_tx(db, profile, item_id, now, reason="dismissed")
+            item, retracted = self._clear_item_in_tx(
+                db, profile, item_id, now, reason="dismissed", dismiss_reason=reason
+            )
+            if reason is not None and (item is None or item["kind"] != "approve"):
+                raise UnifiedInboxError("Only approval items take a dismiss reason")
         _notify_inbox_change(profile)
         if retracted:
             wd_id = item_id[len(WATCHDOG_ITEM_PREFIX):] if item_id.startswith(WATCHDOG_ITEM_PREFIX) else None
@@ -1755,10 +1756,7 @@ class UnifiedInboxStore:
                     restored_ids.append(item_id)
                     continue
 
-                row = db.execute(
-                    "SELECT * FROM inbox_items WHERE profile=? AND id=?",
-                    (profile, item_id),
-                ).fetchone()
+                row = self._fetch_row(db, profile, item_id)
                 if row is None:
                     raise UnifiedInboxNotFound("Inbox item not found")
                 if row["kind"] == "approve" and row["approval_state"] in ("holding", "approved", "sent"):
@@ -1768,6 +1766,7 @@ class UnifiedInboxStore:
                     payload = _json_loads(row["payload_json"]) or {}
                     approval = dict(payload.get("approval") or {})
                     approval["state"] = "pending"
+                    approval.pop("dismiss_reason", None)
                     payload["approval"] = approval
                     db.execute(
                         """
@@ -1783,10 +1782,7 @@ class UnifiedInboxStore:
                         "UPDATE inbox_items SET done=0, snoozed_until=NULL, updated_at=? WHERE profile=? AND id=?",
                         (now, profile, item_id),
                     )
-                updated = db.execute(
-                    "SELECT * FROM inbox_items WHERE profile=? AND id=?",
-                    (profile, item_id),
-                ).fetchone()
+                updated = self._fetch_row(db, profile, item_id)
                 restored_ids.append(item_id)
                 if updated is not None:
                     summary = self._compute_systems_summary(db, profile) if updated["source"] == "watchdog" else None
@@ -2628,11 +2624,12 @@ def undo_approve(
 def dismiss_item(
     item_id: str,
     *,
+    reason: str | None = None,
     profile: str | None = None,
     store: UnifiedInboxStore | None = None,
 ) -> dict[str, Any]:
     s, p = _resolve_store_and_profile(store, profile)
-    return s.dismiss_item(p, item_id)
+    return s.dismiss_item(p, item_id, reason=reason)
 
 
 def bulk_done(
