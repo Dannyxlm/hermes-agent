@@ -9,6 +9,7 @@ same rows the real one does, for the paths that must reach it (create, send, sto
 import contextlib
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -631,6 +632,73 @@ def test_create_opens_a_marked_thread_and_a_retry_in_the_same_turn_reports_how_i
         db.append_message("parent", "user", "Danny: once more")
     later = call(action="create", title="Research", brief="Find the facts.", option="fast")
     assert "reused" not in later and later["thread_id"] != out["thread_id"]  # a later turn is new work
+
+
+def _served_by(monkeypatch, owner, *, state="ready", reason=None):
+    """Put the fake owner behind the tool's real connection code."""
+    import asyncio
+    from hermes_cli import gateway_client, gateway_runtime
+    from tools import thread_tool as tool
+
+    @contextlib.asynccontextmanager
+    async def connect(**kwargs):
+        yield owner
+
+    monkeypatch.setattr(tool, "_run", asyncio.run)
+    monkeypatch.setattr(gateway_runtime, "discover_gateway_endpoint", lambda *a, **k: SimpleNamespace(
+        state=state, endpoint=object() if state == "ready" else None, reason_code=reason))
+    monkeypatch.setattr(gateway_client, "connect_gateway", connect)
+
+
+@pytest.mark.parametrize("lost", ["session.create", "prompt.submit"])
+def test_a_create_the_gateway_answers_too_late_is_finished_once_by_the_named_retry(home, monkeypatch, lost):
+    """Dec 25 2026: the timeout escaped the tool as an API error, took down the tool call running beside it and
+    left an empty chat; a repeat on the next turn opened another."""
+    owner = Owner(home)
+    _served_by(monkeypatch, owner)
+    answer = owner.rpc
+
+    async def late(method, **params):
+        result = await answer(method, **params)
+        if method == lost:
+            raise TimeoutError
+        return result
+
+    owner.rpc = late
+    asked = dict(action="create", title="Research", brief="Find the facts.")
+    out = call(**asked)
+    assert (out["success"], out["error"]) == (False, "owner_timeout")
+    [key] = re.findall(r'request_id "([^"]+)"', out["message"])
+
+    owner.rpc = answer
+    with _db(home) as db:
+        db.append_message("parent", "user", "Danny: did it open?")  # a new turn, so the default key has changed
+    again = call(**asked, request_id=key)
+    assert again["success"] is True, again
+    with ts_reader(home) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM work_launches").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM session_admissions").fetchone()[0] == 1
+
+
+def test_a_gateway_too_busy_to_identify_itself_is_not_called_stopped(home, monkeypatch):
+    _served_by(monkeypatch, Owner(home), state="inaccessible", reason="control_timeout")
+    out = call(action="create", title="Research", brief="Find the facts.")
+    assert out["error"] == "owner_busy" and "isn't running" not in out["message"]
+
+
+def test_a_create_skips_the_banner_and_still_opens_on_an_owner_that_predates_that(home, owner):
+    from hermes_cli.gateway_client import GatewayRPCError
+    assert call(action="create", title="New owner", brief="b")["success"] is True
+    assert owner.calls[0][1]["omit_inventory"] is True
+    answer = owner.rpc
+
+    async def older(method, **params):
+        if "omit_inventory" in params:
+            raise GatewayRPCError("invalid_params", 4001, {"fields": ["omit_inventory"]})
+        return await answer(method, **params)
+
+    owner.rpc = older
+    assert call(action="create", title="Old owner", brief="b")["success"] is True
 
 
 @pytest.mark.parametrize("predates_waits", [False, True])

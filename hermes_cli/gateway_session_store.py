@@ -46,6 +46,8 @@ _GATEWAY_OWNED = frozenset({
 })
 # Mutations the owner refuses without the execution generation they were read at.
 _GENERATION_FENCED = frozenset({"delete", "rewind", "reset", "branch", "model", "compress", "workspace"})
+# A busy gateway can take over 30 s to open a chat, and giving up then lost the run that asked for it.
+CREATE_TIMEOUT_S = 120
 _COUNTED_REPAIRS = frozenset({"prune_empty_ghost_sessions", "finalize_orphaned_compression_sessions"})
 # Launch options main's ``cli.main`` takes that are creation policy on the gateway session.
 _LAUNCH_POLICY = ("model", "provider", "toolsets", "reasoning", "api_key", "base_url", "max_turns",
@@ -203,7 +205,7 @@ class GatewaySessionStore:
             params = self._create_params(launch, title, record_cwd)
             if prepared is not None:
                 prepared["params"] = params
-        snapshot = self._call("session.create", abandon, **params)
+        snapshot = self._call("session.create", abandon, timeout=CREATE_TIMEOUT_S, **params)
         warning = (snapshot.get("info") or {}).get("config_warning")
         if warning:
             print(f"Warning: {warning}", file=sys.stderr)

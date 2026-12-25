@@ -650,6 +650,10 @@ class AuthorityConnection:
         hidden = params.pop('hidden', False)
         if type(hidden) is not bool:
             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
+        # How this caller wants the answer, never part of the frozen request an exact retry must match.
+        omit_inventory = params.pop('omit_inventory', False)
+        if type(omit_inventory) is not bool:
+            raise AuthorityRefusal('invalid_params', field='omit_inventory', detail='must be a boolean')
         held = None
         try:
             ref = title and await self._titled_ref(title)
@@ -702,7 +706,7 @@ class AuthorityConnection:
                 await tracked_write(self.authority, partial(title_new_session, self.authority, ref, title))
             if hidden:
                 await tracked_write(self.authority, partial(store.sessions.set_hidden, ref.session_id, True))
-        snapshot = await self.resume(ref, {})
+        snapshot = await self.resume(ref, {}, inventory=not omit_inventory)
         snapshot['info']['created'] = created
         return snapshot
 
@@ -726,7 +730,7 @@ class AuthorityConnection:
                                  'acp-session-mcp-v1', 'clarify-batch-v1', 'plugin-rpc-v1', 'session-client-v1', 'session-transcript-v1', 'session-list-picker-v1',
                                  'session-list-cursor-v1', 'client-identity-v1', 'client-activity-v1'],
                 'session_create': {'sources': sorted(SURFACES),
-                                   'parameters': sorted(CREATE_FIELDS | {'title'})},
+                                   'parameters': sorted(CREATE_FIELDS | {'title', 'omit_inventory'})},
                 # Main's ``gateway.ready.skin``: the canonical client's own ready carries it.
                 'skin': await asyncio.to_thread(resolved_skin)}
 
@@ -807,7 +811,8 @@ class AuthorityConnection:
         return {'sessions': await asyncio.to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker),
                 'scope': 'live'}
 
-    async def _resume_local_info(self, ref, live, opening, *, live_reconnect: bool, omit_info: bool):
+    async def _resume_local_info(self, ref, live, opening, *, live_reconnect: bool, omit_info: bool,
+                                 inventory: bool = True):
         if live.source is None or live.source.platform != Platform.LOCAL:
             return {'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL}
         from gateway.session_policy import policy_for_source, refresh_profile_hooks
@@ -821,7 +826,8 @@ class AuthorityConnection:
         if omit_info:
             return {'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL}
         from gateway.session_local_inventory import snapshot_info
-        return await snapshot_info(self.authority, ref, live_reconnect=live_reconnect, resume=True)
+        return await snapshot_info(self.authority, ref, live_reconnect=live_reconnect, resume=True,
+                                   session_only=not inventory)
 
     def _resume_target(self, ref):
         """Storage half of explicit-id resolution. No live publication from this worker."""
@@ -1010,7 +1016,7 @@ class AuthorityConnection:
                         raise
         raise AuthorityRefusal('not_found')
 
-    async def resume(self, ref, params):
+    async def resume(self, ref, params, *, inventory=True):
         requested = ref.session_id
         replay_from = self.replay_cursors.get(requested)
         reconnect = requested in self.reconnects
@@ -1072,7 +1078,8 @@ class AuthorityConnection:
             snapshot = await self.authority.attach(self.actor, ref, history=not omit, replay_from=replay_from)
             check_resume(self.authority, ref, stamp)
             info = await self._resume_local_info(
-                snapshot.handle.ref, live, opening, live_reconnect=live_reconnect, omit_info=omit_info)
+                snapshot.handle.ref, live, opening, live_reconnect=live_reconnect, omit_info=omit_info,
+                inventory=inventory)
             check_resume(self.authority, ref, stamp)
             history = list(snapshot.history)
             transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)

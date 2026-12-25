@@ -9,7 +9,10 @@ hermes_cli/profiles.py::_count_skills) plus the disabled-set, with a short
 TTL bounding in-place SKILL.md edit staleness.
 """
 
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,3 +69,74 @@ def test_disabled_and_full_views_cached_separately(tmp_path, monkeypatch):
     everything = sorted(s["name"] for s in st.find_all_skills(skip_disabled=True))
     assert filtered == ["skill-one"]
     assert everything == ["skill-one", "skill-two"]
+
+
+def _count_reads(monkeypatch):
+    reads, real = [], st._read_skill_text
+    monkeypatch.setattr(st, "_read_skill_text", lambda path, *a, **k: (reads.append(path.parent.name), real(path, *a, **k))[1])
+    return reads
+
+
+def _expire(monkeypatch):
+    """Every cached entry is now past its time limit."""
+    now = time.monotonic() + st._SKILLS_CACHE_TTL_SECONDS + 1
+    monkeypatch.setattr(st, "time", SimpleNamespace(monotonic=lambda: now))
+
+
+def test_an_unchanged_folder_is_not_reread_when_the_catalog_expires(tmp_path, monkeypatch):
+    """Rereading 350 unchanged files every 30 s made loading one skill take 16 s on a busy gateway."""
+    skill = _write_skill(tmp_path, "cat-a", "skill-one", "before")
+    _write_skill(tmp_path, "cat-a", "skill-two")
+    st.find_all_skills()
+    reads = _count_reads(monkeypatch)
+    _expire(monkeypatch)
+    assert len(st.find_all_skills()) == 2
+    assert reads == []
+
+    stat = (skill / "SKILL.md").stat()
+    (skill / "SKILL.md").write_text((skill / "SKILL.md").read_text().replace("before", "after!"))  # same size
+    os.utime(skill / "SKILL.md", ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    _write_skill(tmp_path, "cat-a", "skill-three")
+    monkeypatch.setattr(st, "_SKILLS_REVALIDATE_MIN_S", 0)
+    assert {s["name"]: s["description"] for s in st.find_all_skills()} == {
+        "skill-one": "after!", "skill-two": "a skill", "skill-three": "a skill"}
+
+
+def test_whether_a_skill_applies_here_is_still_rechecked(tmp_path, monkeypatch):
+    """Installing an app changes no SKILL.md."""
+    _write_skill(tmp_path, "cat-a", "skill-one")
+    monkeypatch.setattr(st, "skill_matches_apps", lambda frontmatter: False)
+    assert st.find_all_skills() == []
+    monkeypatch.setattr(st, "skill_matches_apps", lambda frontmatter: True)
+    _expire(monkeypatch)
+    assert [s["name"] for s in st.find_all_skills()] == ["skill-one"]
+
+
+def test_a_skill_that_could_not_be_read_is_tried_again(tmp_path, monkeypatch):
+    _write_skill(tmp_path, "cat-a", "skill-one")
+    real = st._read_skill_text
+
+    def unreadable(path, *a, **k):
+        raise OSError("too many open files")
+
+    monkeypatch.setattr(st, "_read_skill_text", unreadable)
+    assert st.find_all_skills() == []
+    monkeypatch.setattr(st, "_read_skill_text", real)
+    _expire(monkeypatch)
+    assert [s["name"] for s in st.find_all_skills()] == ["skill-one"]
+
+
+def test_callers_arriving_together_share_one_scan(tmp_path, monkeypatch):
+    _write_skill(tmp_path, "cat-a", "skill-one")
+    reads, real = [], st._read_skill_text
+
+    def slow(path, *a, **k):
+        reads.append(path)
+        time.sleep(0.2)
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(st, "_read_skill_text", slow)
+    with ThreadPoolExecutor(10) as pool:
+        answers = list(pool.map(lambda _: st.find_all_skills(), range(10)))
+    assert all([s["name"] for s in answer] == ["skill-one"] for answer in answers)
+    assert len(reads) == 1
