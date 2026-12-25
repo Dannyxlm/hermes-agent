@@ -487,6 +487,8 @@ class ChannelOverride:
     allow_silence: Optional[bool] = None
     # This channel's ``compression.idle_compact_after_seconds`` (0 turns it off here); None = the global value.
     idle_compact_after_seconds: Optional[int] = None
+    # This channel's reasoning level, as ``agent.reasoning_effort`` (YAML False = off); None = the configured level.
+    reasoning_effort: Any = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in asdict(self).items() if v is not None}

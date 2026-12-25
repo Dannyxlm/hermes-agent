@@ -109,7 +109,7 @@ async def apply_chat_pick(authority, ref, owner, live, params, *, principal_id):
 def messaging_route_info(runner, live):
     """``model`` and the effort fields a messaging chat's next turn resolves, without building an agent
     or resolving credentials: session ``/model`` > ``channel_overrides`` > config.yaml, and the session
-    ``/reasoning`` > per-model > global level (``_resolve_session_reasoning_config``)."""
+    ``/reasoning`` > ``channel_overrides`` > per-model > global level (``_resolve_session_reasoning_config``)."""
     from gateway.run import _load_gateway_config, _resolve_gateway_model
     from gateway.session_local import _resolved_provider_identity, effort_fields
     config = _load_gateway_config()

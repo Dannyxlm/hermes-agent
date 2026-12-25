@@ -356,7 +356,8 @@ class GatewayConfigLoadersMixin:
         self, *, source: Optional[SessionSource] = None, session_key: Optional[str] = None,
         model: str = "",
     ) -> dict | None:
-        """Session ``/reasoning --session`` > per-model ``agent.reasoning_overrides`` > global.
+        """Session ``/reasoning --session`` > the chat's ``channel_overrides`` entry > per-model
+        ``agent.reasoning_overrides`` > global.
 
         ``model`` must be the session's *effective* model (session ``/model`` override included);
         empty uses ``model.default``.
@@ -370,7 +371,22 @@ class GatewayConfigLoadersMixin:
         if (policy := local_policy(self, source)) is not None:
             # A local session runs its frozen (or followed) level, not the profile's.
             return policy.current_reasoning_config(self, resolved_session_key)
+        if (channel := self._channel_reasoning_config(source)) is not None:
+            return channel
         return self._load_reasoning_config(model)
+
+    def _channel_reasoning_config(self, source: Optional[SessionSource]) -> dict | None:
+        """The parsed ``reasoning_effort`` of *source*'s ``channel_overrides`` entry; None when unset or unknown."""
+        if source is None:
+            return None
+        from hermes_constants import parse_reasoning_effort
+        override = self._channel_override(source.platform, source.chat_id or "", source.thread_id,
+                                          source.parent_chat_id, source)
+        effort = getattr(override, "reasoning_effort", None)
+        parsed = None if effort is None else parse_reasoning_effort(effort)
+        if parsed is None and effort not in (None, ""):
+            logger.warning("Unknown channel_overrides reasoning_effort %r; using the configured level", effort)
+        return parsed
 
     def _set_session_reasoning_override(self, session_key: str, reasoning_config: Optional[dict]) -> None:
         """Set or clear the session-scoped reasoning override."""
