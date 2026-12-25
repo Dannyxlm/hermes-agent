@@ -193,6 +193,56 @@ def give_up_parked_wait(event, owner_home) -> None:
         end_wait(owner_home, 'process:' + str(event['session_id']), 'undeliverable')
 
 
+def _stored_local_chat(authority, sid):
+    """``(owner id, route, leased)`` of the local chat whose stored segment *sid* is; None for an API, messaging or
+    unknown session. The route is empty without a receipt this gateway can mount. ``leased``: a backend has the chat
+    open (an unreadable registry proves nothing, so it counts as leased)."""
+    from gateway.session_local_recovery import owned_receipt
+    from gateway.session_persistence import authority_persistence
+    from hermes_cli.active_sessions import ActiveSessionRegistryError, active_session_registry_snapshot
+    from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
+    store = authority_persistence(authority)
+    row = store.sessions.get(sid)
+    if row is None or row.source not in LEGACY_LOCAL_SOURCES | {'local'}:
+        return None
+    lineage = store.lineage.lineage(sid) or (sid,)
+    segments = store.bindings.conversation_ids(lineage[0])
+    try:
+        route = owned_receipt(authority, segments[0])[2]
+    except (KeyError, TypeError, ValueError, AttributeError):  # the refusals ``prepare_local_session`` names
+        route = ''
+    try:
+        leases = active_session_registry_snapshot(store.scope.profile_dir)
+    except (ActiveSessionRegistryError, OSError):
+        return segments[0], route, True
+    return segments[0], route, not {sid, *lineage, *segments}.isdisjoint(lease['session_id'] for lease in leases)
+
+
+async def follow_local_chat(runner, event):
+    """``(event, ready)``: a process event under a bare session id, on the route of the local chat that id names.
+
+    A dashboard/Desktop backend keys its chat's processes by the bare session id, exactly as the API server does, so
+    the stored session decides which it is, never the shape of the key. ``ready`` is False while only that backend
+    can deliver: it has the chat open and its own poller hands the result over once the running turn ends, or the
+    chat was never adopted here. The event then stays pending, and the receipt's claim keeps the two from both
+    delivering it. Runs in the owning profile's scope, so another profile's id names no chat here."""
+    from gateway.run_notifications import _raw_process_event_session_id
+    from gateway.session_authorities import active_authority
+    from gateway.session_local_recovery import restore_completion_route
+    sid, authority = _raw_process_event_session_id(event), active_authority(runner)
+    if not sid or authority is None or event.get('type') == 'async_delegation':  # those have their own ledger
+        return event, True
+    chat = await asyncio.to_thread(_stored_local_chat, authority, sid)
+    if chat is None:
+        return event, True
+    owner, route, leased = chat
+    if not route:
+        return event, False
+    if not leased:
+        restore_completion_route(runner, route)
+    return {**event, 'session_key': route}, not leased and owner in authority.sessions
+
+
 async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
     """Reconcile before target classification: even /new cannot undo an accepted FIFO input.
 
@@ -219,6 +269,7 @@ async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
     restore_completion_route(runner, str(event.get('session_key') or ''))
     from gateway.session_detached import follow_detached_pin
     event = await follow_detached_pin(runner, event)
+    event, ready = await follow_local_chat(runner, event)
     if reconcile_process_admission(runner, event) is not None:
         return True
     if state['status'] == 'unknown':
@@ -233,6 +284,8 @@ async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
         if not consumed:
             await asyncio.to_thread(give_up_waits, event)
         return None
+    if not ready:
+        return False
     parent = str(event.get('parent_session_id') or '')
     if parent:
         verdict = await runner._classify_completion_target(parent, str(event.get('session_key') or ''))

@@ -990,6 +990,11 @@ while it stops, drained at startup and post-turn. Agent-notify watchers send no 
 receipt (the agent's next turn is the report) unless the launching turn is still running at exit
 — then the injection only queues a follow-up, so the concise receipt goes out immediately.
 
+A chat a dashboard/Desktop backend runs keys its processes by the bare session id, as the API server
+does, so the stored session's source picks the route (`process_completion_delivery.py::
+follow_local_chat`). While that backend holds the chat's lease the receipt stays `pending` for its own
+poller; once the lease is gone the gateway admits the result into the chat's local FIFO.
+
 The idle completion watcher also drains `watch_match` / `watch_disabled`; no user follow-up is
 required. Notify-off drains these without waking. Transport failures are retried; unavailable
 durable completion owners/transports do not spend delivery attempts. Agent-namespaced process
