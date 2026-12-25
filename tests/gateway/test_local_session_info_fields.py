@@ -400,6 +400,7 @@ async def test_title_republish_racing_a_model_pick_never_repaints_the_old_model(
             'payload': {'model': 'switched-model', 'provider': 'claude-code'},
             'expected_revision': handle.revision, 'expected_generation': handle.execution_generation,
         })
+        before_release = len(calls)
         release.set()
         await asyncio.to_thread(titler.join, 10)
         stream = authority.sessions[ref.session_id].event_stream
@@ -408,7 +409,10 @@ async def test_title_republish_racing_a_model_pick_never_repaints_the_old_model(
             return [e['payload'] for e in stream.since(stream.watermark()[0], 0)['events']
                     if e.get('type') == 'session.info' and 'probe_call' in e.get('payload', {})]
 
-        await async_wait_until(lambda: any(p['probe_call'] == 1 for p in probed()), what='the title republish')
+        # The read the pick overtook is dropped, and the title still republishes from a fresh one.
+        await async_wait_until(lambda: any(p['probe_call'] > before_release for p in probed()),
+                               what='the title republish')
+        assert all(p['probe_call'] != 1 for p in probed())
         assert probed()[-1]['model'] == 'switched-model'
     finally:
         release.set()

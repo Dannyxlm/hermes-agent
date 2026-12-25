@@ -290,9 +290,38 @@ def hermes_home_key(path: str | Path | None = None) -> str:
     return key
 
 
+# Resolved paths of homes that exist, by the absolute path handed in (``resolved_hermes_home``).
+_RESOLVED_HOME_CACHE: dict[str, Path] = {}
+_RESOLVED_HOME_CACHE_MAX = 1024
+
+
+def resolved_hermes_home(path: str | Path | None = None) -> Path:
+    """``path.resolve()`` of a Hermes home (default: the active one), remembered like
+    :func:`hermes_home_key` but with the path's own casing: it runs per log record and per turn.
+
+    Only an absolute path that exists is remembered: a missing one can still turn out to be a symlink,
+    and a relative one moves with the working directory.
+    """
+    candidate = (Path(path) if path is not None else get_hermes_home()).expanduser()
+    raw = str(candidate)
+    cached = _RESOLVED_HOME_CACHE.get(raw)
+    if cached is not None:
+        return cached
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return candidate.resolve(strict=False)
+    if candidate.is_absolute():
+        if len(_RESOLVED_HOME_CACHE) >= _RESOLVED_HOME_CACHE_MAX:
+            _RESOLVED_HOME_CACHE.clear()
+        _RESOLVED_HOME_CACHE[raw] = resolved
+    return resolved
+
+
 def reset_hermes_home_key_cache() -> None:
-    """Forget every remembered home key (for tests that move a home dir on disk)."""
+    """Forget every remembered home key and resolved home (for tests that move a home dir on disk)."""
     _HOME_KEY_CACHE.clear()
+    _RESOLVED_HOME_CACHE.clear()
 
 
 def get_process_hermes_home() -> Path:
@@ -428,8 +457,9 @@ def profile_name_for_home(path: str | Path | None) -> str | None:
         if os.pardir in current.parts:  # x/../w is w, never x: the walk below reads parents lexically
             current = Path(_apply_pardir(str(current)))
         default_root = get_default_hermes_root()
-        for candidate in (current, current.resolve(strict=False)):
-            if candidate == default_root or candidate == default_root.resolve(strict=False):
+        for resolve in (False, True):  # the text alone usually answers, with no filesystem call for the path
+            candidate = resolved_hermes_home(current) if resolve else current
+            if candidate == default_root or candidate == resolved_hermes_home(default_root):
                 return "default"
             named = named_profile_home(candidate)
             if named is not None:

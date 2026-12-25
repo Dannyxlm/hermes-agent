@@ -123,13 +123,13 @@ async def test_post_commit_cleanup_error_still_publishes_the_committed_completio
             raise OSError('post-commit cleanup temporarily unavailable')
         monkeypatch.setattr(session_ingress_media, 'release_admission_media', unavailable_once)
     else:
-        original = authority._publish_pending
-        def unavailable_after_completion(ref):
+        original = authority._publish_pending_async
+        async def unavailable_after_completion(ref):
             if any(frame['params']['type'] == 'message.complete' for frame in frames):
-                monkeypatch.setattr(authority, '_publish_pending', original)
+                monkeypatch.setattr(authority, '_publish_pending_async', original)
                 raise OSError('idle publication temporarily unavailable')
-            return original(ref)
-        monkeypatch.setattr(authority, '_publish_pending', unavailable_after_completion)
+            return await original(ref)
+        monkeypatch.setattr(authority, '_publish_pending_async', unavailable_after_completion)
     with db:
         receipt = await authority.submit(ACTOR, Submission('cleanup', REF, {'text': 'work'}, 'queue'))
         await asyncio.wait_for(authority.sessions['s'].task, 5)

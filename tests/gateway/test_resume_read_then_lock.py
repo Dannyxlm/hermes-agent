@@ -9,6 +9,7 @@ chunks do not move.
 Real store, authority, local session and ``AuthorityConnection.resume`` (tests/gateway/test_resume_omit_messages).
 """
 import asyncio
+from dataclasses import replace
 import threading
 import time
 
@@ -114,15 +115,16 @@ async def test_concurrent_pending_publishes_never_paint_an_older_read_over_a_new
     authority, _, ref, _ = await _local_session(tmp_path, monkeypatch)
     live = authority.sessions[ref.session_id]
     frames, revisions = [], iter(['old', 'new'])
-    handle, slow_started, release = authority._handle, threading.Event(), threading.Event()
+    read, slow_started, release = authority._handle_and_pending, threading.Event(), threading.Event()
 
     def handle_with(ref_arg):
         revision = next(revisions)
         if revision == 'old':
             slow_started.set()
             release.wait(5)
-        return handle(ref_arg).__class__(**{**handle(ref_arg).__dict__, 'revision': revision})
-    monkeypatch.setattr(authority, '_handle', handle_with)
+        handle, pending = read(ref_arg)
+        return replace(handle, revision=revision), pending
+    monkeypatch.setattr(authority, '_handle_and_pending', handle_with)
     monkeypatch.setattr(live.event_stream, 'publish', lambda sid, payload, **k: frames.append(payload['revision']))
     older = threading.Thread(target=authority._publish_pending, args=(ref,))
     older.start()
@@ -151,7 +153,7 @@ async def test_publish_pending_never_emits_an_overtaken_stale_snapshot(tmp_path,
         return real_publish(sid, payload, **kwargs)
 
     monkeypatch.setattr(live.event_stream, 'publish', record_publish)
-    real_handle = authority._handle
+    real_handle = authority._handle_and_pending
 
     overtaking = True
 
@@ -161,7 +163,7 @@ async def test_publish_pending_never_emits_an_overtaken_stale_snapshot(tmp_path,
             real_publish(ref.session_id, {'text': 'durable'})  # advances durable_sequence mid-read
         return h
 
-    monkeypatch.setattr(authority, '_handle', overtake_while_busy)
+    monkeypatch.setattr(authority, '_handle_and_pending', overtake_while_busy)
     authority._publish_pending(ref)
     assert info_frames == []  # never emits a known-stale snapshot
     overtaking = False
@@ -187,7 +189,7 @@ async def test_pending_retry_wakes_bot_receipts_on_event_loop(tmp_path, monkeypa
 
     monkeypatch.setattr(session_bot, 'refresh_receipt', fake_refresh)
 
-    real_handle = authority._handle
+    real_handle = authority._handle_and_pending
     overtaking = True
 
     def overtake_then_clear(ref_arg):
@@ -196,7 +198,7 @@ async def test_pending_retry_wakes_bot_receipts_on_event_loop(tmp_path, monkeypa
             live.event_stream.publish(ref.session_id, {'text': 'durable'})
         return h
 
-    monkeypatch.setattr(authority, '_handle', overtake_then_clear)
+    monkeypatch.setattr(authority, '_handle_and_pending', overtake_then_clear)
     authority._publish_pending(ref)
     # Register the bot receipt AFTER the initial loop-side publish so only the worker-thread retry can wake it.
     authority._bot_receipt_index = {'k1': ('home1', ref.session_id)}

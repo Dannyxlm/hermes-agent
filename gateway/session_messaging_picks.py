@@ -100,9 +100,9 @@ async def apply_chat_pick(authority, ref, owner, live, params, *, principal_id):
     result = {'session_id': ref.session_id, 'operation': operation, 'revision': row.revision,
               'execution_generation': row.generation, **fields}
     result = await asyncio.to_thread(runtime.commit_chat_pick, authority.epoch, **fenced, result=result)
-    from gateway.session_local import publish_local_session_info
+    from gateway.session_local import publish_local_session_info_async
     # Every viewer repaints its model and reasoning pill, as after a LOCAL pick.
-    publish_local_session_info(authority, owner, live=live)
+    await publish_local_session_info_async(authority, owner, live=live)
     return result
 
 

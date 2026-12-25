@@ -21,6 +21,7 @@ from typing import Optional
 # Same profile-aware / fleet-root resolvers the file-safety guards use (fail-open to ~/.hermes).
 from agent.file_safety import _hermes_home_path as _hermes_home, _hermes_root_path as _canonical_root
 from agent.i18n import t
+from hermes_constants import resolved_hermes_home
 
 SENTINEL_NAME = "ESTOP"
 
@@ -42,11 +43,12 @@ def _candidate_sentinel_paths() -> list:
         root = _canonical_root() / SENTINEL_NAME
     except Exception:
         return [primary]
+    if root == primary:
+        return [primary]
     try:
-        distinct = root.resolve() != primary.resolve()
+        distinct = resolved_hermes_home(root.parent) != resolved_hermes_home(primary.parent)
     except Exception:
-        # Non-Path test doubles fail .resolve(); plain equality still dedupes.
-        distinct = root != primary
+        distinct = True  # non-Path test doubles have no directory to resolve; they already differ
     return [primary, root] if distinct else [primary]
 
 

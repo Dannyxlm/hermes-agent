@@ -10,13 +10,19 @@ Usage: PYTHONPATH=<worktree> <release python> scripts/bench_wave1a_gc_and_loop.p
 Both run the same workload, each round in a fresh process: build a start-up heap, then run turns on a worker thread
 while an event loop ticks on the main one. A turn leaves messages behind (the live sessions), drops others, closes the
 oldest session, and leaves a few reference cycles that die with it. The default live sessions stay below the growth
-at which refreezing stops until an idle thaw (``mem_trim.FULL_THAW_RSS_DELTA_KIB``); ``--live-turns 15`` crosses it. Pauses are given in wall time, which is what stalls
-the loop and grows with the machine's load, and in CPU time of the collecting thread, which compares runs made under
-different loads. Touches no Hermes home, database or network.
+at which refreezing stops until a thaw (``mem_trim.FULL_THAW_RSS_DELTA_KIB``). Pauses are given in wall time, which is
+what stalls the loop and grows with the machine's load, and in CPU time of the collecting thread, which compares runs
+made under different loads. Touches no Hermes home, database or network.
+
+``--busy-saturation`` runs another workload, about a minute long: turns that overlap without a pause for
+``--busy-seconds`` while what they keep grows past that bound, a 20 s gap (skipped on the turn clock, not waited for),
+then turns again. Both modes there are the shipped code, run at the same time so that they share one load; ``before``
+has no refreeze under running turns and thaws only after ``IDLE_COLLECT_AFTER_SECONDS``.
 """
 import argparse
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import json
 import logging
@@ -31,6 +37,9 @@ import time
 THRESHOLDS = (2000, 10, 50)
 MODES = ("before", "after")
 TICK_S = 0.005
+BUSY_LIVE_TURNS = 60  # about 925 MiB of messages: past the soft growth bound, short of the hard one
+BUSY_TURN_S = 0.4
+BUSY_AFTER_GAP_S = 10.0
 
 
 def percentile(values: list[float], share: float) -> float:
@@ -74,6 +83,20 @@ def rss_mb() -> float:
     return (collect_memory_snapshot()["rss_kib"] or 0) / 1024
 
 
+def work(args, sessions: deque) -> None:
+    """What one turn allocates: some of it kept, a cycle that dies with its session, the rest dropped."""
+    sessions.append((messages(args.turn_objects), Cycle(messages(args.turn_objects // 50))))
+    for _ in range(4):
+        messages(args.turn_objects // 4)
+
+
+async def tick(lags: list[float]) -> None:
+    while True:
+        due = time.perf_counter() + TICK_S
+        await asyncio.sleep(TICK_S)
+        lags.append((time.perf_counter() - due) * 1000)
+
+
 async def serve(args, lags: list[float]) -> None:
     """Ticks the event loop while the turns run on another thread, as gateway turns do."""
     from agent.review_idle_queue import QUEUE
@@ -83,19 +106,11 @@ async def serve(args, lags: list[float]) -> None:
     def turn():
         QUEUE.note_turn_started()
         try:
-            sessions.append((messages(args.turn_objects), Cycle(messages(args.turn_objects // 50))))
-            for _ in range(4):
-                messages(args.turn_objects // 4)
+            work(args, sessions)
         finally:
             QUEUE.note_turn_finished()
 
-    async def tick():
-        while True:
-            due = time.perf_counter() + TICK_S
-            await asyncio.sleep(TICK_S)
-            lags.append((time.perf_counter() - due) * 1000)
-
-    ticker = asyncio.create_task(tick())
+    ticker = asyncio.create_task(tick(lags))
     for _ in range(args.turns):
         await asyncio.to_thread(turn)
         await asyncio.sleep(args.gap)
@@ -103,12 +118,48 @@ async def serve(args, lags: list[float]) -> None:
     args.kept = sessions  # still alive for the idle collection
 
 
+async def serve_busy(args, lags: list[float], full: FullCollections) -> dict:
+    """Overlapping turns, one short gap, overlapping turns again; the full collections of each part."""
+    from agent.review_idle_queue import QUEUE
+    from hermes_cli import mem_trim
+
+    sessions: deque = deque(maxlen=args.live_turns)
+    baseline_mb = rss_mb()
+
+    def overlapping_turns(seconds):
+        QUEUE.note_turn_started()
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            QUEUE.note_turn_started()  # the next one starts before the last one ends
+            QUEUE.note_turn_finished()
+            began = time.monotonic()
+            work(args, sessions)
+            time.sleep(max(0.0, BUSY_TURN_S - (time.monotonic() - began)))
+        QUEUE.note_turn_finished()
+
+    ticker = asyncio.create_task(tick(lags))
+    await asyncio.to_thread(overlapping_turns, args.busy_seconds)
+    found = {"busy": full.take(), "refreezes": mem_trim.refreeze_status()[0], "rss_busy_mb": rss_mb(),
+             "baseline_mb": baseline_mb, "thaw_due": mem_trim._full_thaw_due()}
+    QUEUE._now = lambda: time.monotonic() + 20.0
+    await asyncio.sleep(2.5)  # the watchdog looks once a second
+    await asyncio.to_thread(mem_trim.trim_memory_when_idle, reason="bench")
+    QUEUE._now = time.monotonic
+    found.update(gap=full.take(), rss_gap_mb=rss_mb(), still_due=mem_trim._full_thaw_due())
+    await asyncio.to_thread(overlapping_turns, BUSY_AFTER_GAP_S)
+    ticker.cancel()
+    return {**found, "again": full.take()}
+
+
 def run_mode(args) -> dict:
     from agent.review_idle_queue import QUEUE
     from gateway.gc_tuning import GCSettings, pause_boot_gc, start_gc_tuning
     from hermes_cli import mem_trim, route_metrics
 
-    tuned, full, lags = args.mode == "after", FullCollections(), []
+    tuned, full, lags = args.busy_saturation or args.mode == "after", FullCollections(), []
+    if args.busy_saturation and args.mode == "before":
+        route_metrics.BUSY_REFREEZE_WAIT_S = float("inf")
+        mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS = mem_trim.IDLE_COLLECT_AFTER_SECONDS
     quiet_log = logging.getLogger("bench")
     quiet_log.disabled = True
     if tuned:
@@ -130,12 +181,14 @@ def run_mode(args) -> dict:
             warn_threshold_s=route_metrics.EVENT_LOOP_LAG_WATCHDOG_WARN_S, logger=quiet_log, capture_stack=True,
             metrics=route_metrics.RouteMetrics(role="bench"), role="bench")
         try:
-            await serve(args, lags)
+            return await (serve_busy(args, lags, full) if args.busy_saturation else serve(args, lags))
         finally:
             stop_watchdog()
             stop_timing()
 
-    asyncio.run(main())
+    busy = asyncio.run(main())
+    if args.busy_saturation:
+        return {**busy, "lags": lags, "heap": len(heap)}
     turns, rss_turns, refreezes = full.take(), rss_mb(), mem_trim.refreeze_status()[0]
     QUEUE._now = lambda: time.monotonic() + mem_trim.IDLE_COLLECT_AFTER_SECONDS  # the quiet period, without the wait
     if tuned:
@@ -153,6 +206,30 @@ def spawn(mode: str, home: str) -> dict:
     done = subprocess.run(command, env={**os.environ, "HERMES_HOME": home}, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, text=True, check=True, timeout=600)
     return json.loads(done.stdout.splitlines()[-1])
+
+
+def report_busy(runs: dict[str, dict]) -> None:
+    def row(label, pick, unit="ms"):
+        print(f"{label:<44}{pick(runs['before']):>12.1f}{pick(runs['after']):>12.1f}  {unit}")
+
+    def pauses(part, clock):
+        return [pause[clock] for pause in part] or [0.0]
+
+    print(f"{'':<44}{'before':>12}{'after':>12}")
+    for part, label in (("busy", "overlapping turns"), ("gap", "20 s gap"), ("again", "turns after the gap")):
+        row(f"{label}: full collections", lambda r, key=part: len(r[key]), "")
+        for clock, name in enumerate(("wall", "cpu")):
+            row(f"{label}: gen-2 pause max ({name})", lambda r, k=part, c=clock: max(pauses(r[k], c)))
+            row(f"{label}: gen-2 pause last ({name})", lambda r, k=part, c=clock: pauses(r[k], c)[-1])
+    row("overlapping turns: refreezes", lambda r: r["refreezes"], "")
+    row("overlapping turns: RSS growth", lambda r: r["rss_busy_mb"] - r["baseline_mb"], "MiB")
+    row("thaw due after the turns (1 = yes)", lambda r: r["thaw_due"], "")
+    row("thaw still due after the gap (1 = yes)", lambda r: r["still_due"], "")
+    row("event loop: tick late by p99", lambda r: percentile(r["lags"], 0.99))
+    row("event loop: tick late by max", lambda r: max(r["lags"]))
+    for mode in MODES:
+        print(f"{mode}: gen-2 pauses under overlapping turns (cpu ms): "
+              + " ".join(f"{cpu:.0f}" for _wall, cpu in runs[mode]["busy"]))
 
 
 def summary(runs: list[dict]) -> dict:
@@ -203,13 +280,26 @@ def main() -> None:
     parser.add_argument("--boot-objects", type=int, default=1_200_000)
     parser.add_argument("--turns", type=int, default=80)
     parser.add_argument("--turn-objects", type=int, default=100_000, help="kept by each turn")
-    parser.add_argument("--live-turns", type=int, default=10, help="turns whose messages stay alive")
+    parser.add_argument("--live-turns", type=int, help="turns whose messages stay alive "
+                        f"(10; {BUSY_LIVE_TURNS} with --busy-saturation)")
+    parser.add_argument("--busy-saturation", action="store_true", help="overlapping turns that outgrow the soft bound")
+    parser.add_argument("--busy-seconds", type=float, default=40.0)
     parser.add_argument("--gap", type=float, default=0.12, help="seconds between two turns")
     parser.add_argument("--json", type=Path, help="also write settings and results here")
     parser.add_argument("--mode", choices=MODES, help=argparse.SUPPRESS)  # one round, in this process
     args = parser.parse_args()
+    if args.live_turns is None:
+        args.live_turns = BUSY_LIVE_TURNS if args.busy_saturation else 10
     if args.mode:
         print(json.dumps(run_mode(args)))
+        return
+    if args.busy_saturation:
+        with tempfile.TemporaryDirectory() as home, ThreadPoolExecutor(len(MODES)) as pool:
+            result = dict(zip(MODES, pool.map(lambda mode: spawn(mode, home), MODES)))
+        print(f"Python {platform.python_version()}, {os.cpu_count()} CPUs, load {os.getloadavg()[0]:.0f}")
+        report_busy(result)
+        if args.json:
+            args.json.write_text(json.dumps(result) + "\n", encoding="utf-8")
         return
     runs: dict[str, list[dict]] = {mode: [] for mode in MODES}
     with tempfile.TemporaryDirectory() as home:

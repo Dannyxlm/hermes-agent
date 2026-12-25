@@ -39,6 +39,7 @@ from persistence.sqlite._state import readpool as readpool_module
 import queue
 import sqlite3
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -590,6 +591,83 @@ def test_no_read_connection_is_opened_without_descriptor_headroom(db, monkeypatc
     conn = db._get_read_conn()
     assert conn is not None, "headroom returned but the read path stayed degraded"
     db._close_read_conn(conn)
+
+
+@pytest.fixture
+def fd_probe(monkeypatch):
+    """The descriptor count, its clock and how often it was listed."""
+    probe = SimpleNamespace(used=800, now=1000.0, listed=0)
+
+    def count():
+        probe.listed += 1
+        return probe.used
+    monkeypatch.setattr(readpool_module, "_fd_soft_limit", lambda: 4096)
+    monkeypatch.setattr(readpool_module, "_open_fd_count", count)
+    monkeypatch.setattr(readpool_module, "_fd_usage_cache", (0.0, None))
+    monkeypatch.setattr(readpool_module, "_fd_usage_refreshing", False)
+    monkeypatch.setattr(readpool_module, "time", SimpleNamespace(monotonic=lambda: probe.now))
+    return probe
+
+
+def test_ample_fd_headroom_is_recounted_rarely_and_tight_headroom_at_once(fd_probe):
+    ok = readpool_module._fd_headroom_ok
+    assert ok()
+    fd_probe.now += readpool_module._FD_USAGE_CACHE_SECONDS * 4
+    assert ok() and fd_probe.listed == 1, "ample headroom was recounted within its longer lifetime"
+    assert ok(fresh=True) and fd_probe.listed == 2, "fresh answered from the cache"
+    fd_probe.now += readpool_module._FD_AMPLE_CACHE_MAX_SECONDS
+    fd_probe.used = 4096 - readpool_module._FD_HEADROOM_RESERVE - 1  # room for exactly one more
+    assert ok() and fd_probe.listed == 3
+    fd_probe.used += 1
+    fd_probe.now += readpool_module._FD_USAGE_CACHE_SECONDS
+    assert not ok() and fd_probe.listed == 4, "tight headroom answered from an old count"
+    fd_probe.used = -1  # a starved probe is not ample either
+    fd_probe.now += readpool_module._FD_USAGE_CACHE_SECONDS
+    assert not ok()
+    fd_probe.used = 800
+    fd_probe.now += readpool_module._FD_USAGE_CACHE_SECONDS
+    assert ok() and fd_probe.listed == 6
+
+
+def test_a_zero_fd_cache_lifetime_still_disables_caching(fd_probe, monkeypatch):
+    monkeypatch.setattr(readpool_module, "_FD_USAGE_CACHE_SECONDS", 0.0)
+    assert [readpool_module._fd_headroom_ok() for _ in range(3)] == [True] * 3
+    assert fd_probe.listed == 3
+
+
+def test_one_reader_recounts_ample_headroom_while_the_others_keep_the_last_count(fd_probe, monkeypatch):
+    assert readpool_module._fd_headroom_ok()
+    fd_probe.now += readpool_module._FD_AMPLE_CACHE_MAX_SECONDS
+    counting, release = threading.Event(), threading.Event()
+
+    def slow_count():
+        fd_probe.listed += 1
+        counting.set()
+        assert release.wait(10)
+        return 800
+    monkeypatch.setattr(readpool_module, "_open_fd_count", slow_count)
+    refresher = threading.Thread(target=readpool_module._fd_headroom_ok)
+    refresher.start()
+    try:
+        assert counting.wait(10)
+        assert all(readpool_module._fd_headroom_ok() for _ in range(5)) and fd_probe.listed == 2
+        release.set()
+        fd_probe.now += readpool_module._FD_AMPLE_CACHE_MAX_SECONDS
+        assert readpool_module._fd_headroom_ok() and fd_probe.listed == 3, "a stuck recount pinned an old count"
+    finally:
+        release.set()
+        refresher.join(10)
+    assert readpool_module._fd_usage_refreshing is False
+
+
+def test_a_failed_fd_recount_leaves_the_next_reader_to_recount(fd_probe, monkeypatch):
+    def broken():
+        raise MemoryError
+    with monkeypatch.context() as probe:
+        probe.setattr(readpool_module, "_open_fd_count", broken)
+        with pytest.raises(MemoryError):
+            readpool_module._fd_headroom_ok()
+    assert readpool_module._fd_headroom_ok() and readpool_module._fd_usage_refreshing is False
 
 
 def test_fd_headroom_guard_fails_open_where_it_cannot_measure(monkeypatch):
