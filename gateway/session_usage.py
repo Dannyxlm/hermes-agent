@@ -499,10 +499,12 @@ async def stats(connection, ref, params):
     await connection.authority.resolve(connection.actor, ref)
     agent = connection.authority.agent(ref)
     live = connection.authority.sessions.get(ref.session_id)
-    result = usage_stats(agent) | await asyncio.to_thread(compacted_context, connection.authority, ref, live, agent)
+
+    def read():  # the stored cost, the prompt-cache clock and the compaction mark all read the store
+        found = usage_stats(agent) | compacted_context(connection.authority, ref, live, agent)
+        return found, stored_warm_until(connection.authority, ref) if agent is None else None
+    result, warm_until = await asyncio.to_thread(read)
     result["compression_count"] = carried_compression_count(live, agent)
-    if agent is None:
-        warm_until = await asyncio.to_thread(stored_warm_until, connection.authority, ref)
-        if warm_until is not None:
-            result["prompt_cache_warm_until"] = warm_until
+    if warm_until is not None:
+        result["prompt_cache_warm_until"] = warm_until
     return result

@@ -268,9 +268,10 @@ def test_results_history_and_info_read_storage_off_the_loop(room, slow_storage):
     assert [row['content'] for row in room.rpc.history(**room.coords) if 'task_id' in row] == ['first', 'second']
     assert room.rpc.info(**room.coords)['status'] == 'idle'
     slow_storage.check(at_least=7)
-    # The newest is read first; each turn is delivered once, on the loop its driver expects.
+    # The newest is read first; each turn is delivered once, and settling its room task (SQLite) never
+    # runs on the loop.
     assert room.tasks() == [('two', 'second'), ('one', 'first')]
-    assert {ident for *_, ident in room.delivered} == {room.on_loop(_ident())}
+    assert room.on_loop(_ident()) not in {ident for *_, ident in room.delivered}
     assert first != second
 
 
@@ -355,6 +356,56 @@ def test_an_unreadable_old_answer_does_not_hold_back_a_newer_one(room, monkeypat
     monkeypatch.setattr(session_results, 'admission_result', read)
     room.rpc.results(**room.coords)
     assert room.tasks() == [('two', 'new'), ('one', 'old')]  # still owed after the refusal
+
+
+@pytest.fixture
+def held_delivery(room):
+    """A settled turn whose terminal callback, once started, waits for ``release``."""
+    held = SimpleNamespace(started=threading.Event(), release=threading.Event(), done=[])
+
+    def on_terminal(receipt):
+        held.started.set()
+        assert held.release.wait(WAIT)
+        held.done.append(receipt['text'])
+    held.admission_id = room.turn('one', 1, 'answer')
+    room.rpc.callbacks[held.admission_id] = on_terminal
+    yield held
+    held.release.set()
+
+
+@pytest.mark.parametrize('verb', ['info', 'results', 'history'])
+def test_a_poll_never_answers_before_a_delivery_in_flight_settles_the_task(room, held_delivery, verb):
+    """The driver reads an idle member without a settled task as a lost turn."""
+    async def two_polls():
+        first = asyncio.ensure_future(room.rpc._dispatch('results', dict(room.coords)))
+        assert await asyncio.to_thread(held_delivery.started.wait, WAIT)
+        second = asyncio.ensure_future(room.rpc._dispatch(verb, dict(room.coords)))
+        early, _ = await asyncio.wait({second}, timeout=0.3)
+        held_delivery.release.set()
+        await second
+        settled = list(held_delivery.done)
+        await first
+        return early, settled
+    early, settled = room.on_loop(two_polls())
+    assert not early and settled == ['answer']
+    assert held_delivery.done == ['answer'] and not room.rpc.delivering
+
+
+def test_a_cancelled_poll_does_not_lose_the_delivery_it_started(room, held_delivery):
+    from gateway.session_runtime_workers import mutation_tasks
+
+    async def cancelled_poll():
+        poll = asyncio.ensure_future(room.rpc._dispatch('results', dict(room.coords)))
+        assert await asyncio.to_thread(held_delivery.started.wait, WAIT)
+        poll.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await poll
+        owed = mutation_tasks(room.authority)  # retirement waits for it
+        held_delivery.release.set()
+        await asyncio.wait(owed)
+        return len(owed)
+    assert room.on_loop(cancelled_poll()) == 1
+    assert held_delivery.done == ['answer']
 
 
 def _discard(room):
@@ -470,6 +521,315 @@ async def test_routing_a_frame_to_its_profile_reads_the_disk_off_the_loop(titled
     gate.check()
     refused = await _by_title(conn, profile='elsewhere')
     assert refused['error']['message'] == 'profile_mismatch'
+
+
+# ── session reads and publications ──────────────────────────────────────
+
+@pytest.fixture
+def loop_reads():
+    """The ``(module, function)`` of every store call made on an event-loop thread."""
+    import hermes_state_loop_guard as guard
+    guard.install('record')
+    guard.clear()
+    yield lambda: [(record['site'], record['function']) for record in guard.recorded()]
+    guard.uninstall()
+
+
+def _frames(live):
+    frames = []
+    live.event_stream.observers.add(lambda frame: frames.append(frame['params']))
+    return frames
+
+
+@pytest.mark.asyncio
+async def test_resolve_and_stats_read_storage_off_the_loop(titled, loop_reads):
+    from gateway.session_contract import SessionRef
+    from gateway.session_usage import stats, stored_warm_until, usage_stats
+    conn, authority, sid = titled
+    ref = SessionRef(authority.profile_id, sid)
+    expected = authority._handle(ref)
+    from hermes_state_loop_guard import clear
+    clear()
+    assert await authority.resolve(conn.actor, ref) == expected
+    # An agent whose stored cost and prompt-cache clock are read from the session store.
+    agent = SimpleNamespace(_session_db=authority.persistence, session_id=sid, session_api_calls=1, model='m')
+    authority.agent = lambda ref: agent
+    with_agent = await stats(conn, ref, {})
+    authority.agent = lambda ref: None
+    without = await stats(conn, ref, {})
+    assert loop_reads() == []
+    assert with_agent == usage_stats(agent) | {'compression_count': 0}
+    assert without == usage_stats(None) | {'compression_count': 0}
+    assert stored_warm_until(authority, ref) is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_refuses_a_foreign_reader_and_a_session_deleted_during_the_read(titled, monkeypatch):
+    from dataclasses import replace
+    from gateway.session_contract import SessionRef
+    conn, authority, sid = titled
+    ref = SessionRef(authority.profile_id, sid)
+    with pytest.raises(AuthorityRefusal, match='permission_denied'):
+        await authority.resolve(replace(conn.actor, capabilities=frozenset()), ref)
+    monkeypatch.setattr(authority.persistence.sessions, 'get', lambda *args: None)
+    with pytest.raises(AuthorityRefusal, match='not_found'):
+        await authority.resolve(conn.actor, ref)
+
+
+@pytest.mark.asyncio
+async def test_a_pending_publish_reads_once_off_the_loop_and_paints_what_the_sync_one_does(titled, loop_reads, monkeypatch):
+    from gateway.session_contract import SessionRef
+    from hermes_state_loop_guard import clear
+    _, authority, sid = titled
+    ref, live = SessionRef(authority.profile_id, sid), authority.sessions[sid]
+    authority.persistence.admissions.admit(epoch=authority.epoch, principal_id='owner', session_id=sid,
+                                           request_id='one', payload={'text': 'hello'})
+    frames, reads, rows = _frames(live), [], authority._pending_rows
+    authority._publish_pending(ref)
+    monkeypatch.setattr(authority, '_pending_rows', lambda ref: reads.append(ref) or rows(ref))
+    clear()
+    await authority._publish_pending_async(ref)
+    assert loop_reads() == [] and len(reads) == 1
+    sync, offloaded = (frame['payload'] for frame in frames)
+    assert offloaded == sync and [row['text'] for row in sync['pending']] == ['hello']
+    assert live.pending_published == live.pending_ticket == 2
+
+
+@pytest.mark.asyncio
+async def test_an_offloaded_pending_publish_never_paints_over_a_newer_one_or_a_durable_frame(titled, monkeypatch):
+    from gateway.session_contract import SessionRef
+    _, authority, sid = titled
+    ref, live = SessionRef(authority.profile_id, sid), authority.sessions[sid]
+    read, reading, release, held = authority._read_pending, threading.Event(), threading.Event(), []
+
+    def first_read_is_slow(ref):
+        facts = read(ref)
+        if not held:
+            held.append(1)
+            reading.set()
+            assert release.wait(WAIT)
+        return facts
+    monkeypatch.setattr(authority, '_read_pending', first_read_is_slow)
+    frames = _frames(live)
+    older = asyncio.ensure_future(authority._publish_pending_async(ref))
+    assert await asyncio.to_thread(reading.wait, WAIT)
+    await authority._publish_pending_async(ref)
+    release.set()
+    await older
+    assert len(frames) == 1  # the older read finished last and stayed silent
+
+    def always_overtaken(ref):
+        facts = read(ref)
+        live.event_stream.publish(sid, {'text': 'durable'})
+        return facts
+    retries = []
+    monkeypatch.setattr(authority, '_read_pending', always_overtaken)
+    monkeypatch.setattr(authority, '_schedule_pending_retry', lambda live, ref: retries.append(ref))
+    await authority._publish_pending_async(ref)
+    assert retries == [ref] and [f['type'] for f in frames if f['type'] == 'session.info'] == ['session.info']
+
+
+@pytest.mark.asyncio
+async def test_admission_and_claim_publish_off_the_loop(titled, loop_reads):
+    from gateway.session_contract import SessionRef, Submission
+    conn, authority, sid = titled
+    ref, live = SessionRef(authority.profile_id, sid), authority.sessions[sid]
+    frames = _frames(live)
+    await authority.submit(conn.actor, Submission('one', ref, {'text': 'hello'}, 'queue'))
+    row, _ = await authority._claim_next(ref, live)
+    assert row['status'] == 'started'
+    assert [f['type'] for f in frames] == ['session.info', 'message.start', 'session.info']
+    assert [f['payload']['running'] for f in frames if f['type'] == 'session.info'] == [False, True]
+    published = {'_handle', '_handle_and_pending', '_pending_rows', '_read_pending', '_interactive'}
+    assert not [site for site in loop_reads() if site[1] in published]
+
+
+@pytest.mark.asyncio
+async def test_session_info_publishes_off_the_loop_with_the_sync_frame(titled, loop_reads, monkeypatch):
+    from gateway import session_local
+    from gateway.session_contract import SessionRef
+    from gateway.session_events import READ_THEN_LOCK_READS
+    from hermes_state_loop_guard import clear
+    _, authority, sid = titled
+    ref, live = SessionRef(authority.profile_id, sid), authority.sessions[sid]
+    frames = _frames(live)
+    session_local.publish_local_session_info(authority, ref)
+    clear()
+    await session_local.publish_local_session_info_async(authority, ref)
+    assert loop_reads() == []
+    assert frames[0]['payload'] == frames[1]['payload'] and frames[1]['payload']['title'] == 'Bot Chat'
+    # Every read overtaken: nothing stale is painted, one fresh publish is scheduled instead.
+    info, reads, retries = session_local.local_session_info, [], []
+
+    def overtaken(authority, ref):
+        reads.append(1)
+        live.event_stream.publish(sid, {'text': 'durable'})
+        return info(authority, ref)
+    monkeypatch.setattr(session_local, 'local_session_info', overtaken)
+    monkeypatch.setattr(authority, '_schedule_pending_retry', lambda *args, **kwargs: retries.append(kwargs))
+    assert await session_local.publish_local_session_info_async(authority, ref) is None
+    assert len(reads) == READ_THEN_LOCK_READS and retries == [{'include_local_info': True}]
+    assert [f['type'] for f in frames].count('session.info') == 2
+
+
+@pytest.mark.asyncio
+async def test_session_info_on_a_minimal_stream_still_publishes_from_a_worker(monkeypatch):
+    from gateway import session_local
+    from gateway.session_contract import SessionRef
+    published = []
+    stream = SimpleNamespace(publish=lambda sid, info, event_type: published.append((sid, info, _on_a_loop())))
+    authority = SimpleNamespace(sessions={'s': SimpleNamespace(event_stream=stream)})
+    await session_local.publish_local_session_info_async(authority, SessionRef('p', 's'), {'title': 'x'})
+    assert published == [('s', {'title': 'x'}, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_validates_its_receipt_off_the_loop(titled, loop_reads):
+    conn, authority, _ = titled
+    from hermes_state_loop_guard import clear
+    clear()
+    reply = await conn.dispatch({'id': 1, 'method': 'session.create', 'params': {
+        'request_id': 'fresh', 'source': 'cli', 'cwd': str(authority.persistence.scope.profile_dir)}})
+    assert reply['result']['stored_session_id'] in authority.sessions
+    restore = {'owned_receipt', '_stored_receipt', '_checked_entry', 'prepare_local_session', 'restore_local_session'}
+    assert not [site for site in loop_reads() if site[1] in restore]
+
+
+# ── media delivery checks ───────────────────────────────────────────────
+
+@pytest.fixture
+def media(tmp_path, monkeypatch):
+    """``(adapter, real file, homes)``: each delivery check records the profile home it ran under."""
+    from gateway.platforms import base
+    from gateway.session_local import LocalSessionAdapter
+    from hermes_constants import get_hermes_home
+    report, check, homes = tmp_path / 'report.pdf', base.validate_media_delivery_path, []
+    report.write_bytes(b'%PDF')
+
+    def checked(path, *args, **kwargs):
+        assert not _on_a_loop(), 'a delivery check resolved paths on the event loop'
+        homes.append(get_hermes_home())
+        return check(path, *args, **kwargs)
+    monkeypatch.setattr(base, 'validate_media_delivery_path', checked)
+    monkeypatch.setattr('gateway.media_policy.media_delivery_strict', lambda: False)
+    return LocalSessionAdapter(SimpleNamespace(runner=None, sessions={})), report, homes
+
+
+@pytest.mark.asyncio
+async def test_media_paths_are_checked_off_the_loop_in_the_turns_profile(media, tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    adapter, report, homes = media
+    env, link = tmp_path / '.env', tmp_path / 'innocent.pdf'
+    env.write_text('KEY=secret')
+    link.symlink_to(env)  # a harmless name whose target is a credential
+    event = SimpleNamespace(source=SOURCE)
+    token = set_hermes_home_override(tmp_path / 'profile')
+    try:
+        tagged = await adapter._extract_response_content(
+            f'Here:\nMEDIA:{report}\nMEDIA:{link}', event, '', is_ephemeral_response=False)
+        bare = await adapter._extract_response_content(f'Saved to {report}', event, '', is_ephemeral_response=False)
+        sent = await adapter.send_document('c', str(report))
+        denied = await adapter.send_document('c', str(link))
+    finally:
+        reset_hermes_home_override(token)
+    assert [path for path, _ in tagged.media_files] == [str(report.resolve())]
+    assert bare.local_files == [str(report.resolve())]
+    assert (sent.error_kind, denied.error_kind) == ('unsupported', 'forbidden')
+    assert set(homes) == {tmp_path / 'profile'}
+
+
+# ── the remaining runtime-resolution callers ────────────────────────────
+
+def _one_message_session(runner):
+    runner.session_store = SimpleNamespace(
+        get_or_create_session=lambda source: SimpleNamespace(session_id='s'),
+        load_transcript=lambda sid: [{'role': 'user', 'content': 'x'}])
+
+
+async def _btw(runner, resolved):
+    _one_message_session(runner)
+    event = SimpleNamespace(source=SOURCE, get_command_args=lambda: 'why?')
+    from agent.i18n import t
+    assert await runner._handle_btw_command(event) == t('gateway.btw.no_provider')
+    assert resolved == [{'source': SOURCE}]
+
+
+async def _footer(runner, resolved):
+    runner._display_config_target = lambda event: (None, 'telegram')
+    event = SimpleNamespace(source=SOURCE, get_command_args=lambda: 'on')
+    assert 'resolved-model' in await runner._handle_footer_command(event)
+    assert resolved == [{'source': SOURCE, 'user_config': {'model': {'default': 'primary-model'}}}]
+
+
+async def _manual_compression(runner, resolved):
+    from agent.i18n import t
+    runner._session_key_for_source = lambda source: 'key'
+    reply = await runner._run_manual_compression(SOURCE, SimpleNamespace(session_id='s'), [], None)
+    assert reply == t('gateway.compress.no_provider')
+    assert resolved == [{'source': SOURCE, 'session_key': 'key'}]
+
+
+async def _canonical_compression(runner, resolved):
+    from gateway.session_mutation_compress import prepare_compress
+    with pytest.raises(AuthorityRefusal, match='runtime_coordination_required'):
+        await prepare_compress(SimpleNamespace(runner=runner), SimpleNamespace(source=SOURCE, route='key'), {},
+                               {'snapshot': {'receipt': {'policy': None}}})
+    assert resolved == [{'source': SOURCE, 'session_key': 'key'}]
+
+
+async def _background(runner, resolved):
+    from agent.i18n import t
+    sent = []
+
+    async def send(chat_id, text, metadata=None):
+        sent.append(text)
+    runner._delivery_adapter_for = lambda source: SimpleNamespace(send=send)
+    runner._thread_metadata_for_source = lambda source, anchor: None
+    await runner._run_background_task_inner('look', SOURCE, 'bg')
+    assert sent == [t('gateway.background.no_credentials')]
+    assert resolved == [{'source': SOURCE, 'user_config': {'model': {'default': 'primary-model'}}}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('caller', [_btw, _footer, _manual_compression, _canonical_compression, _background])
+async def test_every_async_runtime_resolution_runs_in_a_worker_of_its_profile(runner, monkeypatch, tmp_path, caller):
+    from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
+    gate, resolved, homes = LoopGate(asyncio.get_running_loop()), [], []
+
+    def resolve(**kwargs):
+        gate.hold()
+        resolved.append(kwargs)
+        homes.append(get_hermes_home())
+        set_pending_fallback('running on the backup', ROUTE)
+        # No key: each caller stops right after it resolved (the canonical one at its api_mode check).
+        return 'resolved-model', {'api_mode': 'codex_app_server' if caller is _canonical_compression else ''}
+    monkeypatch.setattr(runner, '_resolve_session_agent_runtime', resolve)
+    monkeypatch.setattr('gateway.slash_commands._write_raw_config_leaf', lambda *args: None, raising=False)
+    monkeypatch.setattr('gateway.session_policy.restore_policy', lambda saved: SimpleNamespace(config=lambda authority: {}))
+    token = set_hermes_home_override(tmp_path)
+    try:
+        await caller(runner, resolved)
+    finally:
+        reset_hermes_home_override(token)
+    gate.check()
+    assert homes == [tmp_path]
+    assert take_pending_fallback() == ('running on the backup', ROUTE)
+
+
+@pytest.mark.asyncio
+async def test_a_resolver_error_still_reaches_each_callers_own_handling(runner, monkeypatch):
+    from agent.i18n import t
+
+    def broken(**kwargs):
+        raise RuntimeError('no route')
+    monkeypatch.setattr(runner, '_resolve_session_agent_runtime', broken)
+    runner._session_key_for_source = lambda source: 'key'
+    with pytest.raises(RuntimeError, match='no route'):
+        await runner._run_manual_compression(SOURCE, SimpleNamespace(session_id='s'), [], None)
+
+    _one_message_session(runner)
+    event = SimpleNamespace(source=SOURCE, get_command_args=lambda: 'why?')
+    assert await runner._handle_btw_command(event) == t('gateway.btw.no_provider')
 
 
 # ── the OAuth heal's clean mark ─────────────────────────────────────────

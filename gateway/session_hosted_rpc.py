@@ -40,6 +40,7 @@ class HostedRoomAuthorityRPC:
         self.principal, self.authorizer, self.timeout = principal, authorize, timeout
         self.hosted_guard = hosted_guard  # (task, generation) -> the admission's hosted member check
         self.callbacks = {}
+        self.delivering = {}  # admission id -> the task running its popped callback in a worker
         binding = json.dumps([room_id, member_id, profile], separators=(',', ':'))
         self.creation_id = 'hosted:' + hashlib.sha256(binding.encode()).hexdigest()
         from persistence.authority.bindings import local_session_id
@@ -95,7 +96,7 @@ class HostedRoomAuthorityRPC:
         from gateway.run import _load_gateway_config, _resolve_gateway_model
         from gateway.session_policy import build_policy
         from gateway.session_local import commit_local_session, stage_local_session
-        from gateway.session_local_recovery import restore_local_session
+        from gateway.session_local_recovery import restore_created_session
         from gateway.session_runtime_workers import tracked_write
         from agent.skill_utils import parse_config_string_list
         private = {}
@@ -116,7 +117,7 @@ class HostedRoomAuthorityRPC:
         if isinstance(staged, dict):
             await tracked_write(self.authority, partial(
                 commit_local_session, store, epoch=self.authority.epoch, receipt=staged))
-            restore_local_session(self.authority, staged['session_id'])
+            await restore_created_session(self.authority, staged['session_id'])
         await tracked_write(self.authority, partial(
             store.hosted_rooms.label_room_session, epoch=self.authority.epoch, session_id=self.ref.session_id,
             title=f'Group: {self.room_id}'))
@@ -167,13 +168,12 @@ class HostedRoomAuthorityRPC:
         answers, failure = await asyncio.to_thread(self._read_answers, [row['admission_id']])
         if failure is not None:
             raise failure
-        return self._receipt(answers[0], row, task, generation)
+        return await self._receipt(answers[0], row, task, generation)
 
-    def _receipt(self, answer, row, task, generation, *, pruned_ok=False):
+    async def _receipt(self, answer, row, task, generation, *, pruned_ok=False):
         """The receipt of one terminal admission, handed to its terminal callback if one is still owed. Loop
-        only: the pop and the call share one step, so concurrent reads deliver a turn once. ``pruned_ok``:
-        return None for a settled row whose stored result is gone instead of refusing the whole read (see
-        ``_settled_receipts``)."""
+        only: the pop is one loop step, so concurrent reads deliver a turn once. ``pruned_ok``: return None for a settled row whose
+        stored result is gone instead of refusing the whole read (see ``_settled_receipts``)."""
         # Unknown discard and queued cancellation never ran: no result exists to recover.
         if answer is None and row['outcome'] not in _RESULTLESS_OUTCOMES:
             if pruned_ok and row['admission_id'] not in self.callbacks:
@@ -189,10 +189,24 @@ class HostedRoomAuthorityRPC:
             receipt['tools'] = tools  # display-only: the room shows them under the reply, never to a model
             if omitted:
                 receipt['tools_omitted'] = omitted
-        callback = self.callbacks.pop(row['admission_id'], None)
-        if callback is not None:
-            callback(receipt)
+        await self._deliver_receipt(row['admission_id'], receipt)
         return receipt
+
+    async def _deliver_receipt(self, admission_id, receipt):
+        """Run the terminal callback owed for this turn, if any, in a worker: it settles the room task and
+        prepares the room, all storage. A read that finds another one delivering waits for it, so no poll
+        reports the turn over before its task is settled. Tracked and shielded: a cancelled reader never
+        loses a callback it popped, and retirement waits for it."""
+        while (running := self.delivering.get(admission_id)) is not None:
+            await asyncio.wait({running})  # its failure is its own reader's to raise
+        callback = self.callbacks.pop(admission_id, None)
+        if callback is None:
+            return
+        from gateway.session_runtime_workers import track_mutation
+        task = self.delivering[admission_id] = track_mutation(
+            self.authority, asyncio.to_thread(callback, receipt))
+        task.add_done_callback(lambda _: self.delivering.pop(admission_id, None))
+        await asyncio.shield(task)
 
     async def _submit(self, params):
         task, generation = params['task'], params['execution_generation']
@@ -266,7 +280,7 @@ class HostedRoomAuthorityRPC:
             batch = settled[start:start + _ANSWERS_PER_READ]
             answers, failure = await asyncio.to_thread(self._read_answers, [row['admission_id'] for row, _, _ in batch])
             for (row, task, generation), answer in zip(batch, answers):
-                receipt = self._receipt(answer, row, task, generation, pruned_ok=True)
+                receipt = await self._receipt(answer, row, task, generation, pruned_ok=True)
                 if receipt is not None:
                     yield row, receipt
             if failure is not None:
@@ -341,8 +355,9 @@ class HostedRoomAuthorityRPC:
 
     async def _info(self, params):
         rows = await self._rows()
-        async for _ in self._settled_receipts([entry for entry in rows if entry[0]['admission_id'] in self.callbacks]):
-            pass  # delivers any terminal callback still owed
+        async for _ in self._settled_receipts([entry for entry in rows
+                                               if entry[0]['admission_id'] in {*self.callbacks, *self.delivering}]):
+            pass  # delivers any terminal callback still owed, and waits for one being delivered
         current = next(((row, task, generation) for row, task, generation in rows if row['status'] in {'started', 'unknown', 'queued'}), None)
         result = {'active': current is not None and current[0]['status'] != 'unknown',
                   'task_id': current[1].task_id if current else None,

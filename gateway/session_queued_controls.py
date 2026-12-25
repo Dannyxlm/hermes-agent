@@ -14,6 +14,8 @@ import asyncio
 from dataclasses import asdict
 from functools import partial
 
+from gateway.session_contract import CANONICAL_GATEWAY_PROTOCOL
+from gateway.session_events import READ_THEN_LOCK_READS
 from gateway.session_persistence import authority_persistence
 from persistence.authority.admissions import QueuedReplacement, steer_replayed
 from persistence.authority.vocabulary import STEERING
@@ -65,13 +67,14 @@ def queued_controls(authority, row):
     return ['steer', 'replace']
 
 
-def pending_rows(authority, ref):
+def pending_rows(authority, ref, base=None):
     """The pending rows a viewer is shown, plus each queued admission in transfer to the running
     claim: listed ``started`` and ``steering``, because it may still go back to its queue place, and a
     client must not retire an admission it no longer sees. Callers do NOT hold the stream lock:
-    transfer IDs are snapshotted under a brief lock, then all storage reads run outside it."""
+    transfer IDs are snapshotted under a brief lock, then all storage reads run outside it. ``base``: the
+    ``_pending_rows`` the caller already read."""
     from gateway.session_authority import admission_row
-    rows = {row['admission_id']: row for row in authority._pending_rows(ref)}
+    rows = {row['admission_id']: row for row in (authority._pending_rows(ref) if base is None else base)}
     live = authority.sessions.get(ref.session_id)
     if live is not None:
         with live.event_stream.lock:
@@ -85,6 +88,48 @@ def pending_rows(authority, ref):
         if row is not None and row.status == 'terminal' and row.outcome == STEERING:
             rows[admission_id] = admission_row(row)
     return sorted(rows.values(), key=lambda row: row['seq'])
+
+
+def pending_publication(authority, ref):
+    """The steps both publishes share: each ``yield`` asks its driver for a fresh ``_read_pending``."""
+    from gateway.session_retirement import restore_retired
+    restore_retired(authority, ref.session_id)  # input committed after its conversation retired
+    live = authority.sessions[ref.session_id]
+    events = live.event_stream
+    from gateway.session_queue_hold import queue_held
+    # The rows are read with no lock (``persistence.core.io_guard``), then published under it. A
+    # ticket orders the publishes: one whose read started before another's never paints over it.
+    with events.lock:
+        live.pending_ticket += 1
+        ticket = live.pending_ticket
+    for _ in range(READ_THEN_LOCK_READS):
+        fence = events.durable_watermark()
+        handle, pending = yield
+        with events.lock:
+            if live.pending_published > ticket:
+                break  # a read that started later already published newer state
+            if events.durable_watermark() != fence:
+                continue  # a durable frame landed during the read: never publish a stale snapshot
+            live.pending_published = ticket
+            # Turns bump runtime_revision without any session.updated event, so
+            # this is the only place a viewer learns the CAS revision a later
+            # prepared mutation must present.
+            events.publish(ref.session_id, {
+                'stored_session_id': ref.session_id, 'pending': pending, 'authority_epoch': authority.epoch,
+                'queue_held': queue_held(live, pending),
+                'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
+                'running': handle.execution_state == 'running',
+                'execution_generation': handle.execution_generation,
+                'revision': handle.revision,
+            }, event_type='session.info')
+            break
+    else:
+        authority._schedule_pending_retry(live, ref)
+    from gateway.session_bot_mailbox import wake_bot_receipts
+    wake_bot_receipts(authority, ref.session_id)
+    if handle.execution_state != 'running' and not pending:
+        from gateway.thread_wake import hint
+        hint(authority.profile_id, ref.session_id)  # advisory: the sweeper still checks durable admissions and leases
 
 
 async def _queued(connection, ref, admission_id):

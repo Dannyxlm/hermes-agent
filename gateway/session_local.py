@@ -4,6 +4,7 @@ Source and supported launch settings are frozen per route, never process env.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
@@ -104,7 +105,8 @@ class LocalSessionAdapter(BasePlatformAdapter):
         from gateway.platforms.base import validate_media_delivery_path
 
         session_key = str((metadata or {}).get("session_key") or "")
-        safe_path = validate_media_delivery_path(str(file_path or ""), session_key=session_key)
+        safe_path = await asyncio.to_thread(
+            validate_media_delivery_path, str(file_path or ""), session_key=session_key)
         if safe_path is None:
             error = "File path is not permitted by media delivery security policy."
             return SendResult(
@@ -516,39 +518,42 @@ def _session_provider(authority, agent, policy):
         )
 
 
-def publish_local_session_info(authority, ref, payload=None, *, live=None):
+def _info_snapshot(authority, ref, payload, stream):
+    """``(read, publish)`` for ``SessionEvents.read_then_lock``: one fenced ``session.info`` frame."""
     # Stamp idle session.info at publish time rather than inside local_session_info so
     # CanonicalSnapshotInfo (extra='forbid') stays valid on session.create/resume.
+    def read():
+        return dict(local_session_info(authority, ref) if payload is None else payload), authority._handle(ref)
+
+    def publish(snapshot):
+        frame, handle = snapshot
+        frame.setdefault('execution_generation', handle.execution_generation)
+        frame.setdefault('revision', handle.revision)
+        return stream.publish(ref.session_id, frame, event_type='session.info')
+    return read, publish
+
+
+def _info_overtaken(authority, ref, target):
+    # Already-committed caller mutations (e.g. service_tier_config) must not fail, and we
+    # must never emit an unfenced stale revision: schedule a coalesced fresh publish instead.
+    logger.warning('publish_local_session_info overtaken by durable frames for %s; scheduling fresh publish',
+                   ref.session_id)
+    schedule_retry = getattr(authority, '_schedule_pending_retry', None)
+    if callable(schedule_retry):
+        schedule_retry(target, ref, include_local_info=True)
+
+
+def publish_local_session_info(authority, ref, payload=None, *, live=None):
     target = authority.sessions[ref.session_id] if live is None else live
     handle_fn = getattr(authority, '_handle', None)
     stream = target.event_stream
     read_then_lock = getattr(stream, 'read_then_lock', None)
     if callable(handle_fn) and callable(read_then_lock):
         from gateway.session_events import Overtaken
-
-        def read_snapshot():
-            frame = dict(local_session_info(authority, ref) if payload is None else payload)
-            return frame, handle_fn(ref)
-
-        def publish(snapshot):
-            frame, handle = snapshot
-            frame.setdefault('execution_generation', handle.execution_generation)
-            frame.setdefault('revision', handle.revision)
-            return stream.publish(ref.session_id, frame, event_type='session.info')
-
         try:
-            return read_then_lock(read_snapshot, publish)
+            return read_then_lock(*_info_snapshot(authority, ref, payload, stream))
         except Overtaken:
-            # Already-committed caller mutations (e.g. service_tier_config) must not fail, and we
-            # must never emit an unfenced stale revision: schedule a coalesced fresh publish instead.
-            import logging
-            logging.getLogger(__name__).warning(
-                'publish_local_session_info overtaken by durable frames for %s; scheduling fresh publish',
-                ref.session_id)
-            schedule_retry = getattr(authority, '_schedule_pending_retry', None)
-            if callable(schedule_retry):
-                schedule_retry(target, ref, include_local_info=True)
-            return None
+            return _info_overtaken(authority, ref, target)
     info = dict(local_session_info(authority, ref) if payload is None else payload)
     if callable(handle_fn):
         handle = handle_fn(ref)  # reads storage: before stream.lock (persistence.core.io_guard)
@@ -557,6 +562,27 @@ def publish_local_session_info(authority, ref, payload=None, *, live=None):
     lock = getattr(stream, 'lock', None)
     with lock if lock is not None else nullcontext():
         return stream.publish(ref.session_id, info, event_type='session.info')
+
+
+async def publish_local_session_info_async(authority, ref, payload=None, *, live=None):
+    """``publish_local_session_info`` from the owner loop: the storage reads run in a worker, the fenced
+    publish on the loop. A stream without the fenced read (a minimal owner) publishes from the worker."""
+    target = authority.sessions.get(ref.session_id) if live is None else live
+    if target is None:
+        return None  # retired before the read started
+    stream = target.event_stream
+    read_then_lock = getattr(stream, 'read_then_lock_async', None)
+    if not (callable(getattr(authority, '_handle', None)) and callable(read_then_lock)):
+        return await asyncio.to_thread(publish_local_session_info, authority, ref, payload, live=target)
+    from gateway.session_events import Overtaken
+    try:
+        return await read_then_lock(*_info_snapshot(authority, ref, payload, stream))
+    except Overtaken:
+        return _info_overtaken(authority, ref, target)
+    except KeyError:
+        if authority.sessions.get(ref.session_id) is target:
+            raise
+        return None  # retired during the read: a remount reads its own snapshot
 
 
 def _resolve_session_effort_fields(

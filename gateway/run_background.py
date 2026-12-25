@@ -8,6 +8,7 @@ from typing import Optional
 from agent.i18n import t
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
+from gateway.run_turn_prepare import _run_runtime_resolution_off_loop
 from gateway.session import SessionSource
 
 logger = logging.getLogger("gateway.run")
@@ -52,7 +53,8 @@ class GatewayBackgroundMixin:
 
         try:
             user_config = _load_gateway_config()
-            model, runtime_kwargs = self._resolve_session_agent_runtime(source=source, user_config=user_config)
+            model, runtime_kwargs = await _run_runtime_resolution_off_loop(
+                self._resolve_session_agent_runtime, source=source, user_config=user_config)
             if not runtime_kwargs.get("api_key"):
                 await adapter.send(source.chat_id, t("gateway.background.no_credentials"), metadata=_thread_metadata)
                 return
