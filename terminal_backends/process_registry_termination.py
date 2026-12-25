@@ -89,9 +89,22 @@ class ProcessTerminationMixin:
 
         # Let self-managing parents (notably Chromium/Electron) shut down their
         # tree before touching children. Killing their zygotes first can turn a
-        # graceful browser shutdown into a crash dump.
+        # graceful browser shutdown into a crash dump. When the root is our own
+        # interactive bash FD launcher (which ignores SIGTERM and never execs
+        # in place), direct the first SIGTERM window to its direct children so
+        # single-command jobs exit promptly and preserve parent-before-child
+        # graceful shutdown ordering.
+        from terminal_backends.shell_launch import is_fd_launcher_cmdline
+
+        leaders = [parent]
         with suppress(gone):
-            parent.terminate()
+            if is_fd_launcher_cmdline(parent.cmdline()):
+                leaders = parent.children() or [parent]
+        leader_pids = {proc.pid for proc in leaders}
+
+        for proc in leaders:
+            with suppress(gone):
+                proc.terminate()
 
         grace = cls._daemon_term_grace_seconds()
 
@@ -102,14 +115,17 @@ class ProcessTerminationMixin:
             while time.monotonic() < deadline and any(cls._proc_alive(p) for p in targets):
                 time.sleep(0.05)
 
-        # Preserve descendants during the parent's configured shutdown window.
-        _wait_for_exit([parent])
+        # Preserve descendants during the leader's configured shutdown window.
+        _wait_for_exit(leaders)
 
         # The snapshot is an anti-orphan guarantee: only descendants still alive
-        # after the parent had its chance are asked to terminate themselves.
+        # after the leader had its chance are asked to terminate themselves.
         remaining = descendants if grace <= 0 else [
-            proc for proc in descendants if cls._proc_alive(proc)
+            proc for proc in descendants if proc.pid not in leader_pids and cls._proc_alive(proc)
         ]
+        if parent.pid not in leader_pids and cls._proc_alive(parent):
+            with suppress(gone):
+                parent.terminate()
         for proc in remaining:
             with suppress(gone):
                 proc.terminate()
@@ -117,7 +133,7 @@ class ProcessTerminationMixin:
         # Preserve the existing SIGKILL escalation semantics for every owned
         # process that remains after its SIGTERM grace window. The parent is
         # included in case it ignored the first signal.
-        targets = [parent, *remaining]
+        targets = [parent, *(proc for proc in leaders if proc.pid != parent.pid), *remaining]
         # Escalate to SIGKILL for anything that ignored SIGTERM within the grace window.
         # ``psutil.wait_procs``' gone/alive partition is deliberately NOT trusted: it
         # reaps via ``Process.wait()`` and mis-partitions across zombie transitions in a

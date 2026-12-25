@@ -2,6 +2,7 @@
 kill, the shell that is running it."""
 
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -120,7 +121,7 @@ def test_a_foreground_script_larger_than_one_argument_runs(local_env):
     pytest.param("shopt -s expand_aliases\nalias zz='echo aliased'\nzz", id="alias"),
     pytest.param("printf %s '\x01\x7f\udcff\u00e9\u96ea\\' | od -An -c", id="raw-bytes"),
     pytest.param("cat; echo; exit 7", id="stdin-and-status"),
-    pytest.param('echo "${__hermes_cmd-unset}"; declare -p | grep -c __hermes', id="no-leaked-variable"),
+    pytest.param('echo "${__cmd_fd_src-unset}"; declare -p | grep -c __cmd_fd_src', id="no-leaked-variable"),
 ])
 def test_a_script_behaves_as_under_dash_c(script):
     ran, expected = _run(script, input=b"from stdin"), _run_c(script, input=b"from stdin")
@@ -253,3 +254,88 @@ def test_other_shells_keep_the_script_in_argv(registry, monkeypatch, shell):
 def test_only_bash_reads_its_script_from_an_fd(shell):
     assert launch_module.reads_script_from_fd("/opt/homebrew/bin/bash")
     assert not launch_module.reads_script_from_fd(shell)
+
+
+# --- Fable review hardening (background termination + bootstrap resilience) ----------------------
+
+def test_truncated_fd_reports_distinct_status_and_stderr():
+    with shell_launch(_BASH, ("-c",), "echo ran") as launch:
+        os.ftruncate(launch.pass_fds[0], len("echo ran"))
+        ran = subprocess.run(launch.argv, pass_fds=launch.pass_fds, capture_output=True, timeout=30, check=False)
+    assert ran.returncode == 126
+    assert b"failed to read script fd" in ran.stderr
+    assert ran.stdout == b""
+
+
+def test_trailing_incomplete_utf8_and_shadowed_read_builtin_succeed():
+    # Incomplete multibyte UTF-8 tail must not swallow the closing NUL under UTF-8 locales.
+    ran = _run("echo ok #\udce2")
+    assert (ran.returncode, ran.stdout) == (0, b"ok\n")
+
+    # Exported bash function named `read` must not shadow the bootstrap's `builtin read`.
+    env = {**os.environ, "BASH_FUNC_read%%": "() { return 0; }"}
+    ran_shadow = _run("echo survived", env=env)
+    assert (ran_shadow.returncode, ran_shadow.stdout) == (0, b"survived\n")
+
+
+def test_oserror_during_fd_setup_falls_back_to_dash_c(monkeypatch):
+    def boom():
+        raise OSError("memfd blocked")
+
+    monkeypatch.setattr(launch_module, "_script_file", boom)
+    with shell_launch(_BASH, ("-c",), "echo fallback") as launch:
+        assert launch.argv == [_BASH, "-c", "echo fallback"]
+        assert launch.pass_fds == ()
+        ran = subprocess.run(launch.argv, capture_output=True, timeout=30, check=False)
+    assert (ran.returncode, ran.stdout) == (0, b"fallback\n")
+
+
+def test_background_kill_simple_command_finishes_under_one_second(registry):
+    import time
+
+    session = registry.spawn_local("sleep 300", use_pty=False)
+    wait_until(lambda: not session.exited and session.pid is not None, timeout=10)
+    # Wait briefly for bash -lic to spawn sleep.
+    import psutil
+    wait_until(lambda: bool(psutil.Process(session.pid).children()), timeout=10)
+    started = time.monotonic()
+    registry.kill_process(session.id)
+    wait_until(lambda: session.exited, timeout=10)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"expected prompt kill < 1.0s, took {elapsed:.2f}s"
+
+
+def test_background_kill_gives_leader_sigterm_before_child(registry, tmp_path):
+    import psutil
+
+    log_file = tmp_path / "order.log"
+    child_code = (
+        "import signal, sys, time\n"
+        f"log = {str(log_file)!r}\n"
+        "def on_term(*_):\n"
+        "    open(log, 'a').write('child\\n')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "time.sleep(60)\n"
+    )
+    parent_code = (
+        "import signal, subprocess, sys, time\n"
+        f"log = {str(log_file)!r}\n"
+        f"child = subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+        "def on_term(*_):\n"
+        "    open(log, 'a').write('parent\\n')\n"
+        "    child.terminate()\n"
+        "    child.wait(timeout=5)\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "print('READY', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    cmd = f"{sys.executable} -c {shlex.quote(parent_code)}"
+    session = registry.spawn_local(cmd, use_pty=False)
+    wait_until(lambda: "READY" in session.output_buffer, timeout=15)
+    wait_until(lambda: len(psutil.Process(session.pid).children(recursive=True)) >= 2, timeout=10)
+    registry.kill_process(session.id)
+    wait_until(lambda: session.exited, timeout=10)
+    lines = log_file.read_text().splitlines()
+    assert lines == ["parent", "child"], f"unexpected termination order: {lines}"
