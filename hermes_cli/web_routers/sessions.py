@@ -25,9 +25,10 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 
-from tui_gateway import git_probe
+from tui_gateway import git_probe, inbox_summaries, session_change_cursor as changes
 
 from hermes_cli.session_listing import subagent_listing_scope
+from hermes_cli.sqlite_safe_read import sqlite_data_version_token
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_gateway import _strip_session_list_rows
 from hermes_cli.web_server_sessions import _listing_filters, _session_latest_descendant
@@ -43,7 +44,7 @@ from persistence.core.errors import AuthorityRefusal, CorruptStoreError, Persist
 from persistence.core.health import StorageState
 from persistence.core.identity import MessageId
 from persistence.housekeeping.maintenance import PruneCriteria
-from persistence_assembly import profile_scope, storage_health, store_location
+from persistence_assembly import mobile_reads, profile_scope, storage_health, store_location
 from storage_errors import is_malformed_db_error
 
 list_router = APIRouter()
@@ -392,7 +393,7 @@ def _list_scope(
 # (store, filters) -> (journal cursor, total, archived_count, settled_count, settled_counts_by_workspace) of the last answer.
 # A list's totals move only when a journaled session row does, so an empty ``changed_since`` read at that same cursor can
 # answer from here without opening the store.
-_LIST_TOTALS: dict[tuple, tuple[str, int, int, int, dict[str, int]]] = {}
+_LIST_TOTALS: dict[tuple, tuple[str, int, int, int, dict[str, int], tuple]] = {}
 
 
 def _totals_key(db_path, scope: dict) -> tuple:
@@ -401,70 +402,95 @@ def _totals_key(db_path, scope: dict) -> tuple:
 
 def _list_payload(
     db_path, row_profile, sessions, total, archived_count, limit, offset, extra,
-    *, settled_count: int = 0, settled_counts_by_workspace: Optional[dict[str, int]] = None,
+    *, snapshot=None, settled_count: int = 0, settled_counts_by_workspace: Optional[dict[str, int]] = None,
 ):
     # ``storage`` tells an empty page apart from an unreadable store (#72046); same
     # ``{profile: "corrupt"}`` shape as the /api/profiles/sessions* lists.
     health = storage_health(profile_scope(home=Path(db_path).parent))
     storage = {row_profile: StorageState.CORRUPT.value} if health.storage_state() is StorageState.CORRUPT else {}
-    from tui_gateway.inbox_summaries import summary_scope
+    if snapshot is None:
+        coverage = inbox_summaries.summary_scope(row_profile, replies_complete=not storage)
+    else:
+        coverage = {"profile": row_profile, "pending_scope": "process", "pending_complete": True,
+                    "pending_epoch": snapshot["boot_id"], "replies_complete": not storage}
     return {"sessions": sessions, "total": total, "limit": limit, "offset": offset,
             "archived_count": archived_count, "settled_count": settled_count,
             "settled_counts_by_workspace": dict(settled_counts_by_workspace or {}),
             "storage": storage,
-            "inbox_summary_scope": summary_scope(row_profile, replies_complete=not storage), **extra}
+            "inbox_summary_scope": coverage, **extra}
 
 
-def _unchanged_delta(db_path, scope: dict, changed_since: str, limit: int, row_profile: str):
-    """The answer to a ``changed_since`` read when nothing changed, or None to read the store."""
-    from tui_gateway import session_change_cursor as changes
-    if not changes.listing_is_tracked(source=scope["source"], sources=scope["sources"],
-                                      exclude_sources=scope["exclude_sources"],
-                                      include_subagents=scope["include_subagents"]):
-        return None
-    cursor = changes.unchanged_cursor(db_path, changed_since)
+def _unchanged_delta(db_path, scope, changed_since, limit, row_profile, snapshot, version, order, full):
+    """Only the primary may reuse a previously pinned answer at an unchanged data version."""
     last = _LIST_TOTALS.get(_totals_key(db_path, scope))
-    if cursor is None or last is None or last[0] != cursor:
+    cursor = changes.ListCursor.parse(changed_since)
+    if (version is None or not last or last[5] != version or last[0] != changed_since
+            or not cursor or not cursor.matches_attention(snapshot)
+            or cursor.filter_tag != changes.filter_tag(scope, order, full) or not _tracked(scope)):
         return None
     return _list_payload(
         db_path, row_profile, [], last[1], last[2], limit, 0,
-        {"delta": True, "repair": False, "tombstones": [], "change_cursor": cursor},
-        settled_count=last[3], settled_counts_by_workspace=last[4],
+        {"delta": True, "repair": False, "tombstones": [], "change_cursor": changed_since},
+        snapshot=snapshot, settled_count=last[3], settled_counts_by_workspace=last[4],
     )
 
 
+def _tracked(scope):
+    return changes.listing_is_tracked(source=scope["source"], sources=scope["sources"],
+                                      exclude_sources=scope["exclude_sources"],
+                                      include_subagents=scope["include_subagents"])
+
+
+@contextlib.contextmanager
+def _list_snapshot(state, with_cursor):
+    if not getattr(state, "read_plane_only", False):
+        yield inbox_summaries.gateway_attention_snapshot(with_cursor=with_cursor)
+        return
+    try:
+        before = inbox_summaries.read_widget_attention_sidecar(state.attention_home)
+        yield before
+        after = inbox_summaries.read_widget_attention_sidecar(state.attention_home)
+    except inbox_summaries.WidgetAttentionSidecarUnavailable as exc:
+        raise HTTPException(503, "Session attention requires primary gateway") from exc
+    if (before["boot_id"], before["publish_seq"]) != (after["boot_id"], after["publish_seq"]):
+        raise HTTPException(503, "Attention changed while reading, retry on primary gateway")
+
+
 def _remember_listing_totals(
-    db_path, scope, cursor_fields, total, archived_count,
+    db_path, scope, cursor_fields, total, archived_count, version,
     settled_count: int = 0, settled_counts_by_workspace: Optional[dict[str, int]] = None,
 ):
     """Only reuse counts under a cursor captured before reading this page."""
     cursor = cursor_fields.get("change_cursor")
-    if isinstance(cursor, str) and cursor:
+    if version is not None and isinstance(cursor, str) and cursor:
         if len(_LIST_TOTALS) >= 64:
             _LIST_TOTALS.clear()
         _LIST_TOTALS[_totals_key(db_path, scope)] = (
-            cursor, total, archived_count, settled_count, dict(settled_counts_by_workspace or {}),
+            cursor, total, archived_count, settled_count, dict(settled_counts_by_workspace or {}), version,
         )
 
 
 def _fetch_sessions_window(
     store, db_path, scope: dict, *, limit: int, offset: int, order: str, settled: str, full: bool,
-    changed_since: Optional[str], change_cursor: bool, parsed_settled_cursor: Optional[tuple[float, str]],
+    changed_since: Optional[str], change_cursor: bool, snapshot, read_plane: bool,
+    parsed_settled_cursor: Optional[tuple[float, str]],
 ) -> tuple[Optional[list[dict]], int, dict, Optional[dict]]:
     """Fetch either a delta window or a full/keyset session page; returns ``(sessions, offset, cursor_fields, repair_resp)``."""
     cursor_fields: dict = {}
+    previous = changes.ListCursor.parse(changed_since)
+    current = None
+    if read_plane or change_cursor or changed_since is not None:
+        journal = mobile_reads(store).list_journal(previous.journal_seq if previous else None)
+        if read_plane and journal is None:
+            raise HTTPException(503, "Session journal requires primary gateway")
+        current = changes.list_cursor(db_path, journal, snapshot, scope, order, full)
     if changed_since is not None:
-        from tui_gateway import session_change_cursor as changes
-        if changes.listing_is_tracked(source=scope["source"], sources=scope["sources"],
-                                      exclude_sources=scope["exclude_sources"],
-                                      include_subagents=scope["include_subagents"]):
-            from types import SimpleNamespace
-            cursor_store = SimpleNamespace(db_path=db_path, get_compression_lineage=store.lineage.lineage)
-            answer = changes.delta(cursor_store, changed_since, lambda ids: _listing_rows(store,
+        touched = changes.list_changes(db_path.parent, previous, current, journal, snapshot) if _tracked(scope) else None
+        answer = None
+        if touched is not None and current is not None:
+            answer = changes.project_delta(store.lineage.lineage, touched, current.encode(), lambda ids: _listing_rows(store,
                 limit=len(ids), offset=0, order_by_last_active=order == "recent", order=order,
                 compact_rows=not full, include_pinned=settled != "only", root_ids=ids, **scope))
-        else:  # the filter lists sessions the journal never tracks: a delta could miss them
-            answer = None
         if answer is None or answer["repair"]:
             return None, 0, {}, {"sessions": [], "tombstones": [], "delta": True, "repair": True,
                                  "change_cursor": None, "limit": limit, "offset": 0}
@@ -473,9 +499,7 @@ def _fetch_sessions_window(
             "change_cursor": answer["change_cursor"],
         }, None
     if change_cursor:
-        from tui_gateway import session_change_cursor as changes
-        changes.refresh(db_path)  # the cursor must not be newer than these rows
-        cursor_fields = {"change_cursor": changes.current_cursor(db_path)}
+        cursor_fields = {"change_cursor": current.encode() if current else None}
     use_keyset = order == "settled" and limit > 0
     fetch_limit = limit + 1 if use_keyset else limit
     fetch_offset = 0 if parsed_settled_cursor is not None else offset
@@ -493,12 +517,12 @@ def _fetch_sessions_window(
     return sessions, offset, cursor_fields, None
 
 
-def _decorate_session_list_rows(store, db_path, sessions: list[dict], row_profile: str, *, full: bool) -> None:
+def _decorate_session_list_rows(store, db_path, sessions: list[dict], row_profile: str, *, full: bool, snapshot) -> None:
     """Attach replies, attention, active flag, profile ownership and JSON booleans in place."""
     now = time.time()
-    from tui_gateway.inbox_summaries import page_attention, page_replies
-    attention = page_attention(sessions, db_path.parent)
-    replies = page_replies(store, sessions)
+    attention = (inbox_summaries.sidecar_page_attention(sessions, db_path.parent, snapshot)
+                 if snapshot is not None else inbox_summaries.page_attention(sessions, db_path.parent))
+    replies = inbox_summaries.page_replies(store, sessions)
     for s in sessions:
         if s["id"] in replies:
             s["last_assistant_reply"] = replies[s["id"]]
@@ -564,35 +588,45 @@ def get_sessions(
         )
 
     try:
-        scope = None
-        if changed_since is not None:
-            db_path = _session_db_path_for_profile(profile)
-            scope = _build_scope(db_path.parent)
-            unchanged = _unchanged_delta(db_path, scope, changed_since, limit, profile_name or _cron_default_profile())
-            if unchanged is not None:
-                return unchanged
-        store = _open_session_db_for_profile(profile, read_only=True)
-        with closing(store):
+        state = getattr(request.scope.get("app"), "state", None) if request is not None else None
+        read_plane = getattr(state, "read_plane_only", False)
+        with_cursor = changed_since is not None or change_cursor
+        version = None
+        row_profile = profile_name or _cron_default_profile()
+        with contextlib.ExitStack() as stack:
+            snapshot = stack.enter_context(_list_snapshot(state, with_cursor))
+            scope = None
+            if with_cursor and not read_plane:
+                db_path = _session_db_path_for_profile(profile)
+                version = sqlite_data_version_token(db_path)
+                if changed_since is not None:
+                    scope = _build_scope(db_path.parent)
+                    unchanged = _unchanged_delta(db_path, scope, changed_since, limit, row_profile,
+                                                 snapshot, version, order, full)
+                    if unchanged is not None:
+                        return _conditional_list_response(request, unchanged)
+            store = stack.enter_context(closing(_open_session_db_for_profile(profile, read_only=True)))
             db_path = store_location(store.scope)
             if db_path is None:
                 raise HTTPException(status_code=503, detail="Session store location is unavailable.")
             scope = scope or _build_scope(db_path.parent)
+            if read_plane or with_cursor:
+                stack.enter_context(mobile_reads(store).widget_snapshot())
             sessions, offset, cursor_fields, repair_resp = _fetch_sessions_window(
                 store, db_path, scope, limit=limit, offset=offset, order=order, settled=settled, full=full,
-                changed_since=changed_since, change_cursor=change_cursor,
+                changed_since=changed_since, change_cursor=change_cursor, snapshot=snapshot, read_plane=read_plane,
                 parsed_settled_cursor=parsed_settled_cursor,
             )
             if repair_resp is not None or sessions is None:
                 return repair_resp
             total, archived_count, settled_count, settled_by_ws = _listing_counts_with_settled(store, **scope)
             _remember_listing_totals(
-                db_path, scope, cursor_fields, total, archived_count, settled_count, settled_by_ws,
+                db_path, scope, cursor_fields, total, archived_count, version, settled_count, settled_by_ws,
             )
-            row_profile = profile_name or _cron_default_profile()
-            _decorate_session_list_rows(store, db_path, sessions, row_profile, full=full)
+            _decorate_session_list_rows(store, db_path, sessions, row_profile, full=full, snapshot=snapshot)
             return _conditional_list_response(request, _list_payload(
                 db_path, row_profile, sessions, total, archived_count, limit, offset, cursor_fields,
-                settled_count=settled_count, settled_counts_by_workspace=settled_by_ws))
+                snapshot=snapshot, settled_count=settled_count, settled_counts_by_workspace=settled_by_ws))
     except HTTPException:
         raise
     except StoreReplaced as exc:

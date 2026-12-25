@@ -13,7 +13,7 @@ import pytest
 
 from hermes_cli import sqlite_safe_read
 from tests.persistence_sqlite.core._fork_store import SessionDB
-from tests.tui_gateway.test_inbox_summaries import inbox, mobile_home  # fixtures
+from tests.tui_gateway.test_inbox_summaries import inbox as inbox, mobile_home as mobile_home  # noqa: PLC0414 - imported pytest fixtures
 from tests.tui_gateway.test_session_change_cursor import PHONE_EXCLUDES
 from tui_gateway import server, session_change_cursor
 
@@ -128,7 +128,7 @@ def _list(client, **params):
     return response.json()
 
 
-def test_list_request_trusts_a_live_watcher_for_250ms_and_loses_nothing(inbox, mobile_home, scans, live_watcher):
+def test_list_request_sees_commits_even_before_the_next_watcher_pass(inbox, mobile_home, scans, live_watcher):
     db_path = mobile_home / "profiles" / "ops" / "state.db"
     cursor = _list(inbox, change_cursor=1)["change_cursor"]
     server._session_db_content_sig(db_path)  # the watcher's own pass: the store is now vouched for
@@ -136,7 +136,7 @@ def test_list_request_trusts_a_live_watcher_for_250ms_and_loses_nothing(inbox, m
         db.set_session_title("same", "Renamed")
     scans.clear()
 
-    assert _list(inbox, changed_since=cursor)["sessions"] == []
+    assert _list(inbox, changed_since=cursor)["sessions"][0]["title"] == "Renamed"
     assert scans == []  # the request did not rescan every session
 
     server._session_db_content_sig(db_path)  # the watcher's next pass
@@ -148,18 +148,20 @@ def test_list_request_observes_inline_when_the_watcher_stalled(inbox, mobile_hom
     db_path = mobile_home / "profiles" / "ops" / "state.db"
     cursor = _list(inbox, change_cursor=1)["change_cursor"]
     server._session_db_content_sig(db_path)
+    scans.clear()
     server._session_observed_at[os.path.realpath(db_path)] -= 1.0  # alive, but silent for a second
     with SessionDB(db_path=db_path) as db:
         db.set_session_title("same", "Renamed")
 
     assert [row["id"] for row in _list(inbox, changed_since=cursor)["sessions"]] == ["same"]
-    assert scans
+    assert not scans  # durable list reads do not refresh the watcher
 
 
 def test_list_request_observes_inline_when_the_watcher_thread_is_dead(inbox, mobile_home, scans, live_watcher, monkeypatch):
     db_path = mobile_home / "profiles" / "ops" / "state.db"
     cursor = _list(inbox, change_cursor=1)["change_cursor"]
     server._session_db_content_sig(db_path)  # the watcher's pass...
+    scans.clear()
     dead = threading.Thread(target=lambda: None)
     dead.start()
     dead.join()
@@ -168,7 +170,7 @@ def test_list_request_observes_inline_when_the_watcher_thread_is_dead(inbox, mob
         db.set_session_title("same", "Renamed")
 
     assert [row["id"] for row in _list(inbox, changed_since=cursor)["sessions"]] == ["same"]
-    assert scans
+    assert not scans  # durable list reads do not refresh the watcher
 
 
 def test_an_inline_read_never_vouches_for_the_next_one(inbox, mobile_home, scans, live_watcher):

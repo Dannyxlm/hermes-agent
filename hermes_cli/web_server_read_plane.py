@@ -132,6 +132,7 @@ def _configure_read_plane_auth(app: FastAPI, *, bound_host: str, webapp_home: Pa
     from hermes_cli.web_server_session_token import resolve_session_token
 
     app.state.read_plane_only = True
+    app.state.attention_home = webapp_home
     app.state.bound_host = bound_host
     app.state.withhold_session_token = True
     app.state.loopback_companion = None
@@ -347,6 +348,7 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
     mount("/api/auth/me", api_auth_me)
     # Batch and list-membership must precede the parameterized detail route. REST cursor
     # witnesses come from the same durable SQLite snapshot as the returned rows.
+    mount("/api/sessions", sessions.get_sessions, _prepare_profile_read)
     mount("/api/sessions/batch", sessions.get_sessions_batch)
     mount("/api/sessions/list-membership", sessions.get_session_list_membership)
     mount("/api/sessions/{session_id}", sessions.get_session_detail)

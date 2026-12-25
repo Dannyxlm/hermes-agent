@@ -69,7 +69,7 @@ def test_totals_follow_every_change_and_never_outlive_it(inbox, mobile_home):
     for change in (
         lambda db: (db.create_session("fresh", "desktop"), db.set_session_title("fresh", "Fresh")),
         lambda db: db.set_session_archived("same", True),
-        lambda db: db.delete_session("fresh"),
+        lambda db: db.set_session_archived("fresh", True),
     ):
         _write(mobile_home, change)
         moved = _list(inbox, changed_since=cursor)
@@ -86,4 +86,4 @@ def test_a_filter_that_was_never_read_is_read_from_the_store(inbox, mobile_home,
     cursor = _list(inbox, change_cursor=1)["change_cursor"]
     opened.clear()
     archived = _list(inbox, changed_since=cursor, archived="only")
-    assert opened and archived["archived_count"] == _list(inbox, archived="only")["archived_count"]
+    assert opened and archived["repair"]

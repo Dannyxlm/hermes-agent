@@ -176,6 +176,13 @@ def test_read_plane_cannot_write_sidecar_and_erofs_is_enforced(
         inbox_summaries.publish_widget_attention_sidecar(mobile_home)
     assert exc_info.value.errno == errno.EROFS
 
+    # A failed primary publication invalidates the old file. Recover before
+    # simulating the read-only process, which must never attempt a write.
+    assert not sidecar_path.exists()
+    monkeypatch.setattr(os, "open", real_open)
+    inbox_summaries.publish_widget_attention_sidecar(mobile_home)
+    monkeypatch.setattr(os, "open", erofs_on_runtime)
+
     # Read-plane mode never starts a publisher and serves v2 purely read-only.
     monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
     inbox_summaries.start_widget_attention_publisher(mobile_home)

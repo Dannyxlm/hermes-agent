@@ -84,6 +84,16 @@ class HistoryPageCache(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class ListJournal:
+    """Session projection bounds and the classification of surviving changed rows."""
+    identity: tuple[int, int]
+    low: int
+    high: int
+    # None means the journal no longer covers the cursor or a deleted id lost its lineage.
+    changes: Mapping[str, tuple[str, bool, bool]] | None
+
+
 class MobileReads(Protocol):
     """A borrowed view whose lifetime is bounded by the caller's persistence handle."""
 
@@ -115,6 +125,10 @@ class MobileReads(Protocol):
 
     def widget_signature(self) -> tuple[tuple[Any, ...], ...]:
         """Inbox metadata and final reply coordinates, ordered by stored id."""
+        ...
+
+    def list_journal(self, after: int | None) -> ListJournal | None:
+        """Read within widget_snapshot. None if the producer contract is unavailable."""
         ...
 
     def widget_snapshot(self) -> ContextManager[None]:

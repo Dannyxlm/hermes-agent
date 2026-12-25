@@ -8,12 +8,13 @@ import os
 import shutil
 import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 
 from hermes_state import SessionDB
-from tests.tui_gateway.test_inbox_summaries import inbox
-from tests.tui_gateway.test_methods_mobile import mobile_home, rpc
+from tests.tui_gateway.test_inbox_summaries import inbox as inbox  # noqa: PLC0414 - imported pytest fixtures
+from tests.tui_gateway.test_methods_mobile import mobile_home as mobile_home, rpc  # noqa: PLC0414 - imported pytest fixtures
 from tui_gateway import server, server_requests, session_change_cursor
 
 PHONE_EXCLUDES = "acp,cron,kanban,oneshot,subagent,tool,telegram"
@@ -210,7 +211,7 @@ def test_desktop_list_response_is_unchanged_without_new_arguments(inbox):
     assert set(rpc("session.list", profile="ops")["result"]) == {"sessions"}
 
 
-def test_changed_since_returns_only_changed_rows_plus_tombstones(inbox, mobile_home):
+def test_changed_since_returns_only_changed_rows_plus_archive_tombstones(inbox, mobile_home):
     db_path = _ops_db(mobile_home)
     _write(db_path, lambda db: (db.create_session("quiet", "desktop"), db.set_session_title("quiet", "Quiet")))
     full = _list(inbox, change_cursor=1)
@@ -232,7 +233,8 @@ def test_changed_since_returns_only_changed_rows_plus_tombstones(inbox, mobile_h
     assert second != first
 
     assert _list(inbox, changed_since=second)["sessions"] == []  # nothing new: empty delta
-    _write(db_path, lambda db: db.delete_session("fresh"))
+    included = _list(inbox, change_cursor=1, archived="include")["change_cursor"]
+
     def _archive(_db):
         conn = sqlite3.connect(str(db_path))
         try:
@@ -242,10 +244,13 @@ def test_changed_since_returns_only_changed_rows_plus_tombstones(inbox, mobile_h
             conn.close()
     _write(db_path, _archive)
     gone = _list(inbox, changed_since=second)
-    assert gone["sessions"] == [] and gone["tombstones"] == ["fresh", "same"]
-    # The same cursor under a filter that still lists archived rows returns the row instead.
-    kept = _list(inbox, changed_since=second, archived="include")
-    assert [row["id"] for row in kept["sessions"]] == ["same"] and kept["tombstones"] == ["fresh"]
+    assert gone["sessions"] == [] and gone["tombstones"] == ["same"]
+    # Each filter owns its checkpoint.
+    assert _list(inbox, changed_since=second, archived="include")["repair"]
+    kept = _list(inbox, changed_since=included, archived="include")
+    assert [row["id"] for row in kept["sessions"]] == ["same"] and kept["tombstones"] == []
+    _write(db_path, lambda db: db.delete_session("fresh"))
+    assert _list(inbox, changed_since=kept["change_cursor"], archived="include")["repair"]
 
 
 def test_compression_returns_the_new_tip_and_tombstones_the_old_row(inbox, mobile_home):
@@ -288,11 +293,10 @@ def test_deleting_only_the_tip_brings_the_root_row_back(inbox, mobile_home):
     assert "lineage-2" in {row["id"] for row in full["sessions"]}
     _write(db_path, lambda db: db.delete_session("lineage-2"))
     delta = _list(inbox, changed_since=full["change_cursor"])
-    # Same answer a full read gives: the root is a list row again, the tip is gone.
+    # The durable journal has no parent metadata for a missing tip. Repair recovers the root.
     listed = {row["id"] for row in _list(inbox)["sessions"]}
     assert "lineage" in listed and "lineage-2" not in listed
-    assert [row["id"] for row in delta["sessions"]] == ["lineage"]
-    assert delta["tombstones"] == ["lineage-2"]
+    assert delta["repair"] and delta["sessions"] == [] and delta["tombstones"] == []
 
 
 def test_unreadable_lineage_answers_repair_not_a_tombstone(inbox, mobile_home, monkeypatch):
@@ -325,13 +329,16 @@ def test_lost_expired_foreign_or_oversized_cursors_answer_repair(inbox, mobile_h
     default_cursor = _list(inbox, profile="default", change_cursor=1)["change_cursor"]
     assert _list(inbox, changed_since=default_cursor)["repair"] is True
 
-    # Expired: the log no longer reaches back to the cursor.
+    # Losing the WS hint log does not invalidate a durable REST cursor.
     monkeypatch.setattr(session_change_cursor, "_RETAIN_ENTRIES", 2)
     for title in ("a", "b", "c"):
         _write(db_path, lambda db, t=title: db.set_session_title("same", t))
         session_change_cursor.refresh(db_path)
+    assert _list(inbox, changed_since=cursor)["sessions"][0]["title"] == "c"
+    # Pruning the durable journal does require a full read.
+    with closing(sqlite3.connect(db_path)) as sql, sql:
+        sql.execute("DELETE FROM session_projection_changes WHERE seq < (SELECT MAX(seq) FROM session_projection_changes)")
     assert _list(inbox, changed_since=cursor)["repair"] is True
-    # ...and the full read that follows hands out a working cursor again.
     fresh = _list(inbox, change_cursor=1)["change_cursor"]
     _write(db_path, lambda db: db.set_session_title("same", "d"))
     assert [row["id"] for row in _list(inbox, changed_since=fresh)["sessions"]] == ["same"]
@@ -355,7 +362,9 @@ def test_filters_that_list_untracked_sources_answer_repair(inbox):
     cursor = _list(inbox, change_cursor=1)["change_cursor"]
     for params in ({"exclude_sources": ""}, {"exclude_sources": "cron"}, {"source": "kanban"}):
         assert _list(inbox, changed_since=cursor, **params)["repair"] is True
-    assert _list(inbox, changed_since=cursor, source="desktop")["repair"] is False
+    assert _list(inbox, changed_since=cursor, source="desktop")["repair"]
+    desktop = _list(inbox, source="desktop", change_cursor=1)["change_cursor"]
+    assert _list(inbox, changed_since=desktop, source="desktop")["repair"] is False
 
 
 def test_pending_only_and_foreign_profile_changes_reach_their_scope_only(inbox, mobile_home):

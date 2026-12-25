@@ -1,5 +1,11 @@
 """Per-scope session change journal behind the ``sessions.changed`` cursor (Hermex R9 KTD5).
 
+REST list reads use sc2: a SQLite projection sequence pinned with the rows,
+plus the primary gateway's published attention sequence. Both HTTP processes
+can answer it. WS hints carry the same checkpoint for all tracked filters
+when the publisher and durable journal are available. The session.list RPC
+keeps its private sc1 observations.
+
 The change watcher seeds a full ``sessions`` snapshot, then consumes the store's bounded
 projection journal (``change_watcher._session_db_content_sig``). Legacy stores and retention
 gaps still use full snapshots. This module diffs those observations to keep, per scope
@@ -22,19 +28,21 @@ read whose filter would list them answers ``repair`` instead of a delta that cou
 Cron runs are journaled (Desktop lists them) but quiet: a cron-only change rides along with the
 next frame instead of waking the phone, whose lists exclude cron.
 
-In-process pending requests (approval, clarify, input) are not in the session table, so
-``server_requests`` notifies :func:`note_runtime_session` when one opens or closes.
+Pending requests are published before the watcher is woken, including clears
+detected by the heartbeat after a runtime disappears.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import secrets
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -66,6 +74,10 @@ _EVENT_ID_LIMIT = 50
 _RETAIN_ENTRIES = 4096
 _RETAIN_S = 6 * 3600.0
 _CURSOR_PREFIX = "sc1"
+
+
+def _tracked(source, parent, delegated):
+    return source not in UNTRACKED_SOURCES and not (parent and (source in _CHILD_RUN_SOURCES or delegated))
 
 
 def _norm_source(value: Any) -> str:
@@ -107,11 +119,13 @@ class _Scope:
     __slots__ = (
         "epoch",
         "identity",
+        "journal_seq",
         "key",
         "list_revision",
         "log",
         "profile",
         "replaced",
+        "retry_ids",
         "rows",
         "sent_at",
         "sent_seq",
@@ -137,6 +151,8 @@ class _Scope:
     def reset(self) -> None:
         self.epoch = secrets.token_hex(6)
         self.seq = 0
+        self.journal_seq: int | None = None
+        self.retry_ids: set[str] | None = None
         self.rows: dict[str, _Row] | None = None
         # (seq, changed ids, removed ids, monotonic time, loud): loud = wakes cursor subscribers
         self.log: deque = deque()
@@ -147,6 +163,14 @@ class _Scope:
 
     def cursor(self) -> str:
         return f"{_CURSOR_PREFIX}.{self.epoch}.{self.tag}.{self.seq}"
+
+    def event_cursor(self) -> str:
+        # Desktop starts HTTP discovery from the preceding WS frame. The
+        # watcher saw all tracked sources, before any HTTP filters were applied.
+        if self.journal_seq is None or self.identity is None or _publication is None:
+            return self.cursor()
+        boot, seq = _publication
+        return ListCursor(_tag((self.key, self.identity)), "all", self.journal_seq, boot, seq).encode()
 
     def append(self, changed: frozenset, removed: frozenset, now: float, loud: bool = True) -> None:
         self.seq += 1
@@ -184,6 +208,7 @@ def _root_in(rows: dict, sid: str) -> str:
 _lock = threading.RLock()
 _scopes: dict[str, _Scope] = {}
 _subscribers: set = set()
+_publication: tuple[str, int] | None = None
 _listeners: list[Callable[[Change], None]] = []
 
 
@@ -246,7 +271,7 @@ def _update_scope_revisions(
 def observe(db_path, fields: tuple, observed: dict, *, delegate_ids: Callable[[list], set] | None = None,
             now: float | None = None, removed_ids: set | None = None,
             list_revision: int | None = None, structure_revision: int | None = None,
-            store_schema_cookie: int | None = None) -> Change | None:
+            store_schema_cookie: int | None = None, journal_seq: int | None = None) -> Change | None:
     """Diff a full snapshot, or an indexed delta with explicit ``removed_ids``.
 
     ``observed`` maps session id → (row digest, row values in ``fields`` order). The first
@@ -294,8 +319,7 @@ def observe(db_path, fields: tuple, observed: dict, *, delegate_ids: Callable[[l
         if old is not None:
             tracked = old.tracked
         else:
-            tracked = (source not in UNTRACKED_SOURCES
-                       and not (parent and source in _CHILD_RUN_SOURCES) and sid not in delegates)
+            tracked = _tracked(source, parent, sid in delegates)
         rows[sid] = _Row(full, hash(tuple(values[i] for i in inbox_at)), source, parent,
                          value(values, "end_reason"), tracked)
     with _lock:
@@ -303,6 +327,7 @@ def observe(db_path, fields: tuple, observed: dict, *, delegate_ids: Callable[[l
             # A concurrent observation landed first; diff against it so nothing is lost.
             previous = scope.rows
         scope.rows = _merge_observation(previous, rows, removed_ids)
+        scope.journal_seq = journal_seq
         _update_scope_revisions(scope, list_revision, structure_revision, store_schema_cookie)
         if previous is None:
             if scope.replaced:
@@ -353,6 +378,30 @@ def note(db_path, session_ids: Iterable[str], *, now: float | None = None) -> No
         if scope is None or scope.rows is None:
             return  # no cursor was ever issued for this scope; a first read is full anyway
         scope.append(ids, frozenset(), time.monotonic() if now is None else now)
+
+
+def attention_publication(changed: dict, publication: tuple[str, int] | None) -> None:
+    """Queue WS invalidation even on failure, without advancing a failed checkpoint."""
+    from tui_gateway.change_watcher import wake_change_watcher
+
+    global _publication
+    with _lock:
+        if publication is not None:
+            _publication = publication
+            if not changed:
+                return
+        elif not changed:
+            # Even an unsuccessful heartbeat must prompt fallback reads.
+            for scope in _scopes.values():
+                if scope.retry_ids is None:
+                    scope.retry_ids = set()
+        for home, ids in changed.items():
+            scope = _scope(scope_key(Path(home) / "state.db"))
+            if publication is None:
+                scope.retry_ids = (scope.retry_ids or set()) | ids
+            else:
+                scope.append(frozenset(ids), frozenset(), time.monotonic())
+    wake_change_watcher()
 
 
 def note_runtime_session(sid: str) -> None:
@@ -433,15 +482,66 @@ def changes_since(db_path, cursor) -> tuple[set | None, str | None]:
         return touched, current
 
 
-def unchanged_cursor(db_path, cursor) -> str | None:
-    """The scope's current cursor when ``cursor`` is valid and nothing has changed since it, else None
-    (a change to deliver, or a cursor to repair): the whole answer to an empty ``changed_since`` read."""
-    refresh(db_path)
-    touched, current = changes_since(db_path, cursor)
-    return current if touched == set() else None
+@dataclass(frozen=True)
+class ListCursor:
+    store_id: str
+    filter_tag: str
+    journal_seq: int
+    boot_id: str
+    publish_seq: int
+
+    def encode(self) -> str:
+        return f"sc2.{self.store_id}.{self.filter_tag}.{self.journal_seq}.{self.boot_id}.{self.publish_seq}"
+
+    @classmethod
+    def parse(cls, raw):
+        if not isinstance(raw, str) or len(raw) > 160:
+            return None
+        fields = raw.split(".")
+        if len(fields) != 6 or fields[0] != "sc2":
+            return None
+        if not all(n.isascii() and n.isdigit() and len(n) <= 19 for n in (fields[3], fields[5])):
+            return None
+        return cls(fields[1], fields[2], int(fields[3]), fields[4], int(fields[5]))
+
+    def matches_attention(self, snapshot):
+        return (snapshot is not None and self.boot_id == snapshot["boot_id"]
+                and self.publish_seq == snapshot["publish_seq"])
 
 
-def lineage_candidates(db, session_ids: Iterable[str]) -> set | None:
+def _tag(value) -> str:
+    return hashlib.blake2b(json.dumps(value, sort_keys=True).encode(), digest_size=10).hexdigest()
+
+
+def filter_tag(scope, order, full):
+    return _tag((scope, order, full))
+
+
+def list_cursor(db_path, journal, snapshot, scope, order, full):
+    if journal is None or snapshot is None:
+        return None
+    return ListCursor(_tag((scope_key(db_path), journal.identity)), filter_tag(scope, order, full),
+                      journal.high, snapshot["boot_id"], snapshot["publish_seq"])
+
+
+def list_changes(home, previous, current, journal, snapshot) -> set[str] | None:
+    """None requires full repair. Never cap raw journal ids before source classification."""
+    if previous is None or current is None or journal.changes is None:
+        return None
+    key = str(Path(home).resolve())
+    if (previous.store_id != current.store_id or previous.filter_tag not in ("all", current.filter_tag)
+            or previous.boot_id != current.boot_id
+            or not snapshot["oldest_covered_seq"].get(key, 0) <= previous.publish_seq <= current.publish_seq):
+        return None
+    touched = {sid for sid, seq in snapshot["recent_changed"].get(key, {}).items()
+               if seq > previous.publish_seq}
+    for sid, (source, parent, delegated) in journal.changes.items():
+        if _tracked(_norm_source(source), parent, delegated):
+            touched.add(sid)
+    return touched if len(touched) <= MAX_DELTA_IDS else None
+
+
+def lineage_candidates(lineage: Callable[[str], list], session_ids: Iterable[str]) -> set | None:
     """Every id of every compression lineage touching ``session_ids`` (the canonical edge rule),
     so a delta returns the lineage's projected row and tombstones every other id of it. None when
     a lineage cannot be read: a partial set would turn a live row into a tombstone."""
@@ -451,7 +551,7 @@ def lineage_candidates(db, session_ids: Iterable[str]) -> set | None:
             continue  # already on an expanded lineage's selected path
         candidates.add(sid)
         try:
-            candidates.update(db.get_compression_lineage(sid) or ())
+            candidates.update(lineage(sid) or ())
         except Exception:
             logger.debug("lineage expansion failed", exc_info=True)
             return None
@@ -470,7 +570,7 @@ def listing_is_tracked(*, source=None, sources=None, exclude_sources=None, inclu
 
 
 def delta(db, cursor, read_rows: Callable[[list], list]) -> dict:
-    """The shared ``changed_since`` answer for the REST and RPC list reads.
+    """The process-local ``changed_since`` answer for RPC list reads.
 
     ``read_rows(candidate_ids)`` lists the current rows admitted by the caller's filters among
     those ids (each lineage's root is among them, so a compressed chat comes back as its projected
@@ -483,7 +583,11 @@ def delta(db, cursor, read_rows: Callable[[list], list]) -> dict:
     touched, current = changes_since(db.db_path, cursor)
     if touched is None:
         return {"repair": True, "change_cursor": None}
-    candidates = lineage_candidates(db, sorted(touched)) if touched else set()
+    return project_delta(db.get_compression_lineage, touched, current, read_rows)
+
+
+def project_delta(lineage, touched, current, read_rows):
+    candidates = lineage_candidates(lineage, sorted(touched))
     if candidates is None:
         return {"repair": True, "change_cursor": None}
     rows = read_rows(sorted(candidates)) if candidates else []
@@ -536,18 +640,20 @@ def pump(send: Callable[[list, dict], None], live: Iterable | None = None, now: 
             _subscribers.intersection_update(set(live))
         if not _subscribers:
             for scope in _scopes.values():
+                scope.retry_ids = None
                 scope.sent_seq = scope.seq  # nobody listening: nothing to replay later
             return 0
         targets = list(_subscribers)
         for scope in _scopes.values():
-            if scope.rows is None or scope.seq <= scope.sent_seq:
+            if scope.retry_ids is None and scope.seq <= scope.sent_seq:
                 continue
             if now - scope.sent_at < CURSOR_COALESCE_S:
                 continue
             pending = scope.entries_after(scope.sent_seq)
-            if not any(entry[4] for entry in pending):
+            if scope.retry_ids is None and not any(entry[4] for entry in pending):
                 continue  # quiet (cron-only) changes wait for the next loud one or a delta read
-            changed, removed = set(), set()
+            changed, removed = scope.retry_ids or set(), set()
+            scope.retry_ids = None
             for _seq, entry_changed, entry_removed, _at, _loud in pending:
                 changed |= entry_changed
                 removed |= entry_removed
@@ -555,7 +661,7 @@ def pump(send: Callable[[list, dict], None], live: Iterable | None = None, now: 
             tombstoned = sorted(removed)
             payload: dict[str, Any] = {
                 "profile": scope.profile,
-                "cursor": scope.cursor(),
+                "cursor": scope.event_cursor(),
                 "changed": roots[:_EVENT_ID_LIMIT],
                 "tombstoned": tombstoned[:_EVENT_ID_LIMIT],
             }
@@ -578,14 +684,8 @@ def pump(send: Callable[[list, dict], None], live: Iterable | None = None, now: 
 
 
 def reset_for_tests() -> None:
+    global _publication
     with _lock:
+        _publication = None
         _scopes.clear()
         _subscribers.clear()
-
-
-def _arm_attention_listener() -> None:
-    from tui_gateway import server_requests
-    server_requests.add_attention_listener(note_runtime_session)
-
-
-_arm_attention_listener()

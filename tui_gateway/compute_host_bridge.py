@@ -306,7 +306,7 @@ def _relay_compute_host_rpc(message: dict) -> bool:
             # The owning window disappeared. Let the child time out: answering synchronously
             # here would wait for an acknowledgement on this same stdout reader thread.
             return False
-        if session is not None:
+        if session is not None and isinstance(params, dict):
             replayable = server_requests.can_replay_request(message["method"], params)
             with _history_lock(session):
                 mirrored = {
@@ -314,15 +314,13 @@ def _relay_compute_host_rpc(message: dict) -> bool:
                     **({"params": dict(params)} if replayable else {"replayable": False})}
                 session.setdefault("_compute_host_open_requests", {})[message["id"]] = mirrored
                 session["_compute_host_open_request"] = mirrored
-            server_requests.bump_attention_generation()
+            server_requests.notify_attention_changed(str(params["session_id"]))
     elif isinstance(params, dict) and params.get("type") == "request.cancel":
         session = _sessions.get(str(params.get("session_id") or ""))
         payload = params.get("payload")
         if session is not None and isinstance(payload, dict):
             pinned = server_requests.forget_preview_request(payload.get("id"))
-            with _history_lock(session):
-                if _open_request_matches(session, payload.get("id")):
-                    _forget_compute_request(session, payload.get("id"))
+            _forget_compute_request(session, payload.get("id"), sid=str(params["session_id"]))
     return pinned.write(message) if pinned is not None else write_json(message)
 
 
@@ -330,7 +328,15 @@ def _history_lock(session: dict):
     return session.get("history_lock", threading.Lock())
 
 
-def _forget_compute_request(session: dict, request_id) -> None:
+def _forget_compute_request(session: dict, request_id, *, sid: str) -> None:
+    from tui_gateway import server_requests
+    with _history_lock(session):
+        removed = _forget_compute_request_locked(session, request_id)
+    if removed:
+        server_requests.notify_attention_changed(sid)
+
+
+def _forget_compute_request_locked(session: dict, request_id) -> bool:
     mirrors = session.get("_compute_host_open_requests", {})
     removed = mirrors.pop(request_id, None) is not None
     if (session.get("_compute_host_open_request") or {}).get("id") == request_id:
@@ -338,9 +344,7 @@ def _forget_compute_request(session: dict, request_id) -> None:
         removed = True
         if mirrors:
             session["_compute_host_open_request"] = next(iter(mirrors.values()))
-    if removed:
-        from tui_gateway import server_requests
-        server_requests.bump_attention_generation()
+    return removed
 
 
 def _open_request_matches(session: dict, request_id) -> bool:
@@ -386,8 +390,7 @@ def _relay_compute_host_response(frame: dict) -> bool:
     try:
         ack = _get_compute_host_supervisor().respond(sid, {"frame": dict(forwarded)}, start_if_missing=False)
         if ack.get("type") == "respond.ack" and (ack.get("response") or {}).get("result", {}).get("status") in ("ok", "expired"):
-            with _history_lock(session):
-                _forget_compute_request(session, frame.get("id"))
+            _forget_compute_request(session, frame.get("id"), sid=sid)
     except Exception:
         logger.debug("compute-host response relay failed sid=%s", sid, exc_info=True)
     return True
@@ -451,13 +454,17 @@ def _lock_compute_host_clarify(rid: str, request_id: str, question_id: str, answ
         error = response["error"] if isinstance(response["error"], dict) else {}
         return _err(rid, int(error.get("code") or 5000), str(error.get("message") or "clarify lock failed"))
     result = response.get("result") if isinstance(response.get("result"), dict) else {}
+    removed = False
     with _history_lock(session):
         if _open_request_matches(session, request_id):
             mirrored = session.get("_compute_host_open_requests", {}).get(request_id) or session["_compute_host_open_request"]
             if result.get("status") == "expired" or result.get("remaining") == []:
-                _forget_compute_request(session, request_id)
+                removed = _forget_compute_request_locked(session, request_id)
             else:
                 mirrored["params"]["answers"] = {**(mirrored["params"].get("answers") or {}), question_id: answer}
+    if removed:
+        from tui_gateway import server_requests
+        server_requests.notify_attention_changed(sid)
     return _ok(rid, result)
 
 
@@ -505,7 +512,7 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict, *
             session.pop("pending_model_switch", None)
     if had_open_request or had_open_requests:
         from tui_gateway import server_requests
-        server_requests.bump_attention_generation()
+        server_requests.notify_attention_changed(sid)
     if frame.get("type") == "turn.error":
         message = str(frame.get("message") or "compute host turn failed")
         _emit("message.complete", sid, {"text": f"Error: {message}", "status": "error"})

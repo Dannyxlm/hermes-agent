@@ -280,6 +280,10 @@ async def http_lifespan(app: FastAPI):
         threading.Thread(target=contextvars.copy_context().run, args=(_prewarm_compute_host_at_boot,),
                          name="compute-host-prewarm-boot", daemon=True).start()
         async with AsyncExitStack() as surface:
+            # The primary owns attention even before the first widget request.
+            from tui_gateway import inbox_summaries
+            await asyncio.to_thread(inbox_summaries.ensure_widget_attention_publisher)
+            surface.push_async_callback(asyncio.to_thread, inbox_summaries.stop_widget_attention_publisher)
             if policy(app.state).host_terminal:
                 from hermes_cli.web_host_terminal_sessions import host_terminal_lifespan
                 await surface.enter_async_context(host_terminal_lifespan(app))

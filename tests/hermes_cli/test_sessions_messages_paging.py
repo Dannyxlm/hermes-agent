@@ -102,7 +102,10 @@ def test_rest_page_and_default_detail(lineage, monkeypatch, tmp_path):
     assert [(row['id'], row['content']) for row in page['messages']] == expected[-200:-100]
     detail = asyncio.run(sessions.get_session_detail('tip'))
     original = db.get_session('tip')
-    original.update(profile='default', is_default_profile=True, thread_parent_id=None)
+    # REST exposes a boolean, never the internal settle fence.
+    original.update(profile='default', is_default_profile=True, thread_parent_id=None,
+                    settle_after_run=bool(original['settle_after_run']))
+    assert detail['settle_after_run'] is False
     assert {k: v for k, v in detail.items() if k in original} == original
     assert {'last_active', 'preview', 'unread', 'is_active'} <= detail.keys()
 
@@ -115,7 +118,9 @@ def test_compact_detail_omits_blobs_and_preserves_metadata(lineage, monkeypatch,
     monkeypatch.setattr(sessions, '_with_db', _with_persistence(tmp_path))
     full = asyncio.run(sessions.get_session_detail('tip'))
     compact = asyncio.run(sessions.get_session_detail('tip', compact=True))
-    assert compact == {k: v for k, v in full.items() if k not in {'system_prompt', 'model_config', 'tool_names'}}
+    omitted = {'system_prompt', 'model_config', 'tool_names', 'system_prompt_hash', 'git_metadata_generation'}
+    assert omitted <= full.keys()
+    assert compact == {k: v for k, v in full.items() if k not in omitted}
     assert compact['cwd'] == '/fixture'
     assert compact['model'] == 'fixture-model'
     assert compact['parent_session_id'] == 'middle'
