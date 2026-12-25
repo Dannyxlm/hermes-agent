@@ -48,7 +48,7 @@ _SCAN_LOCK = threading.RLock()
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SKILLS_REVALIDATE_MIN_S = 5.0
 # Deepest directory the signature descends to below a root (a skill sits at <cat>/<sub>/<skill>/).
-_SIGNATURE_MAX_DEPTH = 6
+_SIGNATURE_MAX_DEPTH = 12
 
 
 def clear_skills_cache() -> None:
@@ -379,7 +379,7 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden
     signature = _skills_scan_signature([d for _t, d in roots], disabled)
     if not force_refresh and cached is not None and cached[0] == signature and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS:
         # Preserve original scan time (cached[1]) so the 30s TTL still expires for in-place SKILL.md edits;
-        # advance only validated_at so unchanged roots skip the depth-6 walk for the revalidation window.
+        # advance only validated_at so unchanged roots skip the walk for the revalidation window.
         _SKILLS_CACHE[cache_key] = (signature, cached[1], cached[2], fast_meta, now)
         # Shallow copies: callers mutate the returned dicts (web_server annotates
         # s["enabled"]/s["usage"]); handing out cached objects would poison the cache.
@@ -406,8 +406,6 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
                 found += 1
-                if len(skill_md.relative_to(scan_dir).parts) - 1 > _SIGNATURE_MAX_DEPTH:
-                    settled = False
                 try:
                     frontmatter, body = _parse_frontmatter(_read_skill_text(skill_md)[:4000])
                     description = frontmatter.get("description", "")
@@ -425,6 +423,9 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden
                 except Exception as e:
                     logger.debug("Skipping skill at %s: failed to parse: %s", skill_md, e, exc_info=True)
             if root_key is not None and root_sig is not None:
+                # Folders below the depth the signature reaches could gain a skill unseen.
+                settled = settled and not any(
+                    names and rel.count("/") == _SIGNATURE_MAX_DEPTH - 1 for rel, _stamp, names in root_sig[1])
                 # A folder the walk could not list is skipped without an error; the signature still saw its skill.
                 settled = settled and found >= sum(stamp is not None for _rel, stamp, _names in root_sig[1])
                 _SKILLS_CACHE.pop(root_key, None)

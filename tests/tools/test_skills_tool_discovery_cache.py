@@ -138,6 +138,16 @@ def test_a_folder_that_could_not_be_listed_is_tried_again(tmp_path, monkeypatch)
     assert [s["name"] for s in st.find_all_skills()] == ["skill-one"]
 
 
+def test_a_skill_added_deeper_than_the_signature_reaches_is_found(tmp_path, monkeypatch):
+    _write_skill(tmp_path, "cat-a", "skill-one")
+    deep = (tmp_path / "skills").joinpath(*["d"] * (st._SIGNATURE_MAX_DEPTH + 1))
+    deep.mkdir(parents=True)
+    assert len(st.find_all_skills()) == 1
+    _write_skill(deep, "cat-b", "skill-deep")
+    _expire(monkeypatch)
+    assert {s["name"] for s in st.find_all_skills()} == {"skill-one", "skill-deep"}
+
+
 def test_callers_arriving_together_share_one_scan(tmp_path, monkeypatch):
     _write_skill(tmp_path, "cat-a", "skill-one")
     reads, real = [], st._read_skill_text
