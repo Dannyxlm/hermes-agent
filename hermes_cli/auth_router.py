@@ -20,6 +20,27 @@ def _entries(provider):
     return sorted(entries, key=lambda e: e.priority)
 
 
+def _claude_code_meter_entry(entry):
+    """Resolve only the saved reference, without seeding, rotating or persisting a login."""
+    from dataclasses import replace
+
+    from agent.anthropic_credentials import read_claude_code_credentials
+    from agent.credential_persistence import fingerprint_secret_value
+    from agent.credential_pool import anthropic_api_key_only
+    from hermes_cli.auth import is_provider_explicitly_configured, is_source_suppressed
+
+    if (not entry.secret_fingerprint or entry.auth_type != "oauth"
+            or not is_provider_explicitly_configured("anthropic")
+            or is_source_suppressed("anthropic", "claude_code") or anthropic_api_key_only()):
+        raise ValueError("Claude Code meter unavailable")
+    # The reader honours auth.adopt_external_logins. A different CLI login must
+    # never receive this saved row's ID or affect its ranking.
+    token = (read_claude_code_credentials() or {}).get("accessToken")
+    if not token or fingerprint_secret_value(token) != entry.secret_fingerprint:
+        raise ValueError("Claude Code meter reference no longer matches")
+    return replace(entry, access_token=token)
+
+
 def _fetch(entry):
     # Late imports keep status usable without provider-specific dependencies.
     from agent.account_router import meters_anthropic, meters_codex, meters_xai
@@ -27,6 +48,8 @@ def _fetch(entry):
                 "xai-oauth": meters_xai.fetch}
     if entry.provider not in fetchers:
         raise ValueError("No meter fetcher for this provider")
+    if entry.provider == "anthropic" and entry.source == "claude_code":
+        entry = _claude_code_meter_entry(entry)
     return fetchers[entry.provider](entry)
 
 

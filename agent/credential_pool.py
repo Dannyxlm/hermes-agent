@@ -2406,17 +2406,7 @@ class _Seeder:
         return self.changed, self.active_sources
 
 
-def _seed_anthropic_singletons(seed: _Seeder) -> None:
-    # Only auto-discover external credentials (Claude Code, Hermes PKCE) when
-    # the user explicitly configured anthropic; otherwise auxiliary fallback
-    # chains would read ~/.claude/.credentials.json without consent (PR #4210).
-    try:
-        from hermes_cli.auth import is_provider_explicitly_configured
-        if not is_provider_explicitly_configured("anthropic"):
-            return
-    except ImportError:
-        pass
-
+def anthropic_api_key_only() -> bool:
     # API-key vs OAuth is a user-visible choice at `hermes setup`. The API-key
     # signal is ANTHROPIC_API_KEY set AND no OAuth env vars (the save_* helpers
     # zero the other side). Then we MUST NOT seed autodiscovered OAuth tokens:
@@ -2430,7 +2420,21 @@ def _seed_anthropic_singletons(seed: _Seeder) -> None:
         return (_env_file.get(key) or _get_secret(key, "") or "").strip()
 
     anthropic_oauth_env = _env_val("ANTHROPIC_TOKEN") or _env_val("CLAUDE_CODE_OAUTH_TOKEN")
-    if _env_val("ANTHROPIC_API_KEY") and not anthropic_oauth_env:
+    return bool(_env_val("ANTHROPIC_API_KEY")) and not anthropic_oauth_env
+
+
+def _seed_anthropic_singletons(seed: _Seeder) -> None:
+    # Only auto-discover external credentials (Claude Code, Hermes PKCE) when
+    # the user explicitly configured anthropic; otherwise auxiliary fallback
+    # chains would read ~/.claude/.credentials.json without consent (PR #4210).
+    try:
+        from hermes_cli.auth import is_provider_explicitly_configured
+        if not is_provider_explicitly_configured("anthropic"):
+            return
+    except ImportError:
+        pass
+
+    if anthropic_api_key_only():
         # Prune stale autodiscovered OAuth entries from a previous OAuth
         # session so a transient 401 cannot revive them.
         seed.changed |= _retain_sources_not_in(seed.entries, {"hermes_pkce", "claude_code"})

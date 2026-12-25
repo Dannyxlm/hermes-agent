@@ -72,6 +72,51 @@ def test_refresh_integrates_codex_and_grok_fetchers(tmp_path, monkeypatch):
     assert all(row["order"][0]["score"] > 0 for row in auth_router.status(["openai-codex", "xai-oauth"]))
 
 
+def test_meter_only_uses_matching_saved_claude_code_reference(tmp_path, monkeypatch):
+    from agent import account_usage, anthropic_credentials, credential_pool
+    from agent.credential_persistence import sanitize_borrowed_credential_payload
+    from hermes_cli import auth
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    saved = sanitize_borrowed_credential_payload({
+        "id": "ref", "source": "claude_code", "auth_type": "oauth", "access_token": "fixture-ref",
+    }, "anthropic")
+    store = tmp_path / "auth.json"
+    before = json.dumps({"active_provider": "anthropic", "credential_pool": {"anthropic": [saved]}})
+    store.write_text(before)
+    assert "fixture-ref" not in before
+    calls = []
+    reads = []
+    current = {"accessToken": "fixture-ref"}
+
+    def read():
+        reads.append(True)
+        return current
+
+    def get(url, headers, *, timeout):
+        calls.append(headers["Authorization"])
+        return {"seven_day": {"utilization": 12, "resets_at": 2000000000}}
+
+    monkeypatch.setattr(anthropic_credentials, "read_claude_code_credentials", read)
+    monkeypatch.setattr(account_usage, "_get_json", get)
+    monkeypatch.setattr(credential_pool, "load_pool", lambda *a: reads.append("pool"))
+    auth_router.status(["anthropic"])
+    assert not reads and not calls
+    assert auth_router.refresh(["anthropic"]) == [{"provider": "anthropic", "updated": 1, "unknown": 0}]
+    assert calls and set(calls) == {"Bearer fixture-ref"}
+    snapshot = read_snapshot(snapshot_path("anthropic"))
+    assert "fixture-ref" not in json.dumps(snapshot)
+    calls.clear()
+    current["accessToken"] = "different-account"
+    assert auth_router.refresh(["anthropic"])[0]["unknown"] == 1
+    assert reads == [True, True]
+    monkeypatch.setattr(auth, "is_source_suppressed", lambda *a: True)
+    assert auth_router.refresh(["anthropic"])[0]["unknown"] == 1
+    assert reads == [True, True] and not calls
+    assert read_snapshot(snapshot_path("anthropic"))["meters"] == snapshot["meters"]
+    assert store.read_text() == before
+
+
 def test_priority_zero_pins_even_existing_primary(tmp_path, monkeypatch):
     from hermes_cli import auth_commands
     from agent.credential_pool import CredentialPool, PooledCredential
