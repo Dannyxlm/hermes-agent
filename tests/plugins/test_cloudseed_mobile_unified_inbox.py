@@ -713,7 +713,7 @@ def test_rest_api_full_lifecycle_and_fences(api_client):
     assert listed.headers["cache-control"] == "private, no-store"
     body = listed.json()
     assert body["protocol_version"] == 1
-    assert body["feature_versions"] == {"unified_inbox": 1}
+    assert body["feature_versions"]["unified_inbox"] == 1
     assert [it["id"] for it in body["items"]] == [
         "watchdog:disk_root",
         "approve:rest-1",
@@ -1515,6 +1515,82 @@ def test_rest_undo_supports_bulk_done_and_snooze_without_resurrecting_sent_appro
         json={"action": "done", "item_ids": ["approve:undo-done-1"]},
     )
     assert bad.status_code == 409
+
+
+def _saige_draft(store, item_id: str) -> None:
+    store.create_approval_item(
+        "default",
+        item_id=item_id,
+        recipient="General",
+        channel="Kajabi",
+        draft_text="Hi Mara, it's live now.",
+        context_summary="Where is the replay?",
+        send_action={"type": "kajabi_publish_draft", "staged_id": "1"},
+        review_url="https://app.kajabi.com/admin/communities/v2/1/staged_actions?open=1",
+    )
+
+
+def test_discard_reason_is_advertised_stored_and_removed_by_undo(api_client):
+    client, _home, store, _clock, sent = api_client
+    _saige_draft(store, "saige-draft-1")
+    before = client.get(f"{P}/unified-inbox").json()
+    assert before["feature_versions"]["dismiss_reason"] == 1
+    assert "dismiss_reason" not in before["items"][0]["approval"]
+
+    res = client.post(f"{P}/unified-inbox/dismiss", json={"item_id": "saige-draft-1", "reason": "discarded"})
+    assert res.status_code == 200
+    assert res.json()["item"]["approval"]["dismiss_reason"] == "discarded"
+    assert client.get(f"{P}/unified-inbox").json()["items"] == []
+    stored = client.get(f"{P}/unified-inbox", params={"include_done": True}).json()["items"][0]
+    assert (stored["approval"]["state"], stored["approval"]["dismiss_reason"]) == ("dismissed", "discarded")
+
+    undo = client.post(f"{P}/unified-inbox/undo", json={"action": "done", "item_ids": ["saige-draft-1"]})
+    assert undo.status_code == 200
+    back = client.get(f"{P}/unified-inbox").json()["items"][0]
+    assert back["approval"]["state"] == "pending"
+    assert "dismiss_reason" not in back["approval"]
+    # After Undo, Done is only Done: the earlier discard must not come back with it.
+    assert store.bulk_done("default", ["saige-draft-1"])["items"][0]["approval"].get("dismiss_reason") is None
+    assert sent == []
+
+
+def test_done_clear_all_and_plain_dismiss_never_record_a_discard(api_client):
+    client, _home, store, _clock, _sent = api_client
+    ids = ["saige-draft-1", "saige-draft-2", "saige-draft-3"]
+    for item_id in ids:
+        _saige_draft(store, item_id)
+    # A reason on /done is not a discard either.
+    client.post(f"{P}/unified-inbox/done", json={"item_ids": ids[:2], "reason": "discarded"})
+    client.post(f"{P}/unified-inbox/dismiss", json={"item_id": ids[2]})
+    items = client.get(f"{P}/unified-inbox", params={"include_done": True}).json()["items"]
+    assert {it["id"]: it["approval"]["state"] for it in items} == dict.fromkeys(ids, "dismissed")
+    assert not any("dismiss_reason" in it["approval"] for it in items)
+
+
+def test_a_posted_draft_wins_over_a_later_discard(store_and_clock):
+    store, clock, _sent = store_and_clock
+    store.set_dispatch_callback(None)
+    _saige_draft(store, "saige-draft-1")
+    store.approve_item("default", "saige-draft-1", hold_seconds=1)
+    clock.advance(2)
+    store.flush_due_holds("default")
+    item = store.dismiss_item("default", "saige-draft-1", reason="discarded")["item"]
+    assert item["approval"]["state"] == "approved"
+    assert "dismiss_reason" not in item["approval"]
+
+
+def test_dismiss_reason_rejects_unknown_values_and_other_kinds_without_clearing(api_client):
+    client, _home, store, _clock, _sent = api_client
+    _saige_draft(store, "saige-draft-1")
+    store.upsert_item("default", item_id="reply:1", kind="reply", source="teammate", title="Deck is ready")
+    for body in (
+        {"item_id": "saige-draft-1", "reason": "posted"},
+        {"item_id": "saige-draft-1", "reason": ["discarded"]},
+        {"item_id": "reply:1", "reason": "discarded"},
+        {"item_id": "cron:s1", "reason": "discarded"},
+    ):
+        assert client.post(f"{P}/unified-inbox/dismiss", json=body).status_code == 400
+    assert {it["id"] for it in client.get(f"{P}/unified-inbox").json()["items"]} == {"saige-draft-1", "reply:1"}
 
 
 def test_push_executor_uses_single_worker_fifo_and_dannyos_ui_lifecycle():
