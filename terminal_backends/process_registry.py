@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional
 
 from hermes_cli.config import get_hermes_home
 from agent.redaction.exact_stream import ExactValueStreamScrubber
+from terminal_backends.environment_foreground import _unregister_foreground_spawn
 from terminal_backends.host_stop_guard import guard_shell_command
 
 from gateway.systemd_scope import (
@@ -143,6 +144,8 @@ def _completion_output(session: "ProcessSession") -> dict:
 class ProcessSession(_ProcessSession):
     """Fork session data with the registry's hosted-sandbox, stream scrubber, and exit contract."""
 
+    expires_at: float = 0  # Absolute timeout-adoption deadline, unchanged by transfer or restart.
+    _adoption_sentinel: Path | None = None
     sandbox_key: str = ""  # Empty for local activity; otherwise only that sandbox can see it.
     # Readers cut ``output_buffer``; a cut through a registered secret leaves a fragment no exact scrub
     # matches, so values are masked on the way in. Built in the spawning tool's profile, not the reader's.
@@ -159,6 +162,8 @@ class ProcessSession(_ProcessSession):
         """Record the first observed exit; the caller holds the session lock."""
         if self.exited:
             return False
+        if self.termination_source == "max_lifetime":
+            reason = "expired"  # the reader may observe SIGTERM before kill_process commits
         self._append_locked("", final=True)
         self.exited, self.exit_code, self.completion_reason = True, exit_code, reason
         self.termination_source = source or self.termination_source
@@ -174,7 +179,7 @@ _CHECKPOINT_FIELDS = (
     *(f"watcher_{k}" for k in _WATCHER_ROUTE_KEYS), "watcher_interval",
     "launch_id", "launcher_session_id", "launcher_profile", "title", "batch_id", "batch_name",
     "parent_session_id", "notify_on_complete", "completion_output_chars", "watch_patterns",
-    "heartbeat_seconds", "persist_on_release", "output_log", "awaited")
+    "heartbeat_seconds", "persist_on_release", "output_log", "awaited", "expires_at")
 _CHECKPOINT_DEFAULTS = {
     f.name: ([] if f.name == "watch_patterns" else f.default)
     for f in ProcessSession.__dataclass_fields__.values()
@@ -206,6 +211,8 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
         self._running: dict[str, ProcessSession] = {}
         self._finished: dict[str, ProcessSession] = {}
         self._lock = threading.Lock()
+        self._expiry_changed = threading.Condition(self._lock)
+        self._expiry_thread = None
         # Side-channel for check_interval watchers (gateway reads after agent run)
         self.pending_watchers: list[dict[str, Any]] = []
         # Unified queue for all background events (distinguished by "type"); the CLI
@@ -629,7 +636,8 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
-    def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=()) -> None:
+    def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=(), *,
+                       handoff=None, receipt=None) -> None:
         """Register before the reader can publish completion, even for an exited child."""
         from contextvars import copy_context
 
@@ -639,10 +647,17 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
         session._reader_thread = reader
         with self._lock:
             self._prune_if_needed()
+            if handoff or (session.expires_at and not session.detached):
+                self._reserve_adoption(session, handoff)
+            if session.expires_at:
+                self._arm_expiry_locked()
             # Completion takes this lock too. Starting here also leaves no
             # ghost entry if the interpreter cannot start another thread.
             reader.start()
             self._running[session.id] = session
+            if handoff:
+                handoff.result = {**(receipt or {}), "yielded_session_id": session.id, "pid": session.pid}
+                _unregister_foreground_spawn(session.process)
         self._write_checkpoint()
 
     def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:
@@ -746,34 +761,6 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
         except Exception:
             self._reap_untracked(session, proc)
             raise
-        return session
-
-    def adopt_local(
-        self, proc: subprocess.Popen, *, command: str, cwd: Optional[str], task_id: str = "",
-        session_key: str = "", owner_task_id: str = "", output_so_far: str = "",
-        notify_on_complete: bool = True) -> ProcessSession:
-        """Take over a still-running foreground Popen as a tracked background session
-        (yield-to-background: the user sent a message while the command was running).
-        The caller has stopped its own drain thread; the registry's reader continues from
-        the pipe's current position and ``output_so_far`` seeds the buffer so nothing
-        already captured is lost."""
-        session = self._new_session(command, task_id, owner_task_id, session_key, cwd)
-        session.process = proc
-        session.pid = proc.pid
-        session.host_start_time = self._safe_host_start_time(session.pid)
-        session.notify_on_complete = notify_on_complete
-        handed_pgid = getattr(proc, "_hermes_owned_pgid", None)
-        self._take_handoff_group(session, proc)
-        if output_so_far:
-            session.append_output(output_so_far)
-        try:
-            self._track_started(session, self._reader_loop, f"proc-reader-{session.id}")
-        except Exception:
-            # The caller resumes its foreground wait: give it back its group, still covered.
-            self._return_handoff_group(session, proc, handed_pgid)
-            raise
-        from tools.process_launches import record_process_launch
-        record_process_launch(session)
         return session
 
     def spawn_via_env(
@@ -1625,6 +1612,8 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
             return result
         with session._lock:
             session._launch_pending_kills += 1
+            if source == "max_lifetime":
+                session.termination_source = source
         try:
             early = self._signal_kill(session, consume_output)
             if early is not None:
@@ -1677,7 +1666,7 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
                     session._notification_consumed = True
                 session.exited = True
                 session.exit_code = -15  # SIGTERM
-                session.completion_reason = "killed"
+                session.completion_reason = "expired" if source == "max_lifetime" else "killed"
                 session.termination_source = source
             # Result publication snapshots the same non-reentrant lock.
             if consume_output:

@@ -1,5 +1,5 @@
 """A foreground command that would sleep a minute or more is refused, unrun, with the background + notify
-call that replaces it, but only in a session whose next turn that notification really starts."""
+call that replaces it. Helpers instead get wait or handoff guidance."""
 
 import json
 import re
@@ -136,16 +136,19 @@ def test_classic_cli_is_refused_too(monkeypatch):
     assert foreground_wait_guidance(LOG_POLL, 400)
 
 
+def test_subagent_wait_guidance(chat):
+    with delegated_child_context("child"):
+        guidance = foreground_wait_guidance(LOG_POLL, 400)
+        assert "handoff" in guidance and "process_manage" in guidance and "notify=true" not in guidance
+
+
+def test_process_started_by_a_subagent(chat, monkeypatch):
+    monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, "1")
+    assert "handoff" in foreground_wait_guidance(LOG_POLL, 400)
+
+
 class TestExemptSessions:
     """Where no later turn is coming, or the script may not start a background process, the wait runs."""
-
-    def test_subagent(self, chat):
-        with delegated_child_context("child"):
-            assert foreground_wait_guidance(LOG_POLL, 400) is None
-
-    def test_process_started_by_a_subagent(self, chat, monkeypatch):
-        monkeypatch.setenv(DELEGATED_CHILD_ENV_MARKER, "1")
-        assert foreground_wait_guidance(LOG_POLL, 400) is None
 
     def test_cron(self, monkeypatch):
         tokens = set_session_vars(platform="slack", session_key="cron", cron_session="1")
@@ -222,7 +225,7 @@ class TestExemptSessions:
     def test_exempt_session_really_sleeps(self, chat, monkeypatch):
         monkeypatch.setattr("tools.terminal_tool_guards._FOREGROUND_WAIT_LIMIT_S", 0.1)
         assert "Not run" in _terminal(command="sleep 0.2; echo woke")["error"]
-        with delegated_child_context("child"):
+        with finite_turn_scope(True):
             assert "woke" in _terminal(command="sleep 0.2; echo woke")["output"]
 
 

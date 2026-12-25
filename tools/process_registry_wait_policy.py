@@ -26,8 +26,9 @@ from gateway.session_context import async_delivery_supported, get_session_env
 from gateway.session_finite import current_continuation, is_finite_turn
 from tools.file_tools_read_tracking import is_programmatic_read
 from tools.process_waits import ARMED, EXITED, NOT_NEEDED, arm_for_turn, claim_notify, notifications_start_turns, refusal_note
-from tools.terminal_tool_background import _register_completion_watcher, _stamp_gateway_routing, session_accepts_notify
-from utils import env_var_enabled, is_truthy_value
+from tools.terminal_tool_background import (
+    _register_completion_watcher, _stamp_gateway_routing, has_interactive_surface, session_accepts_notify)
+from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,11 @@ def _can_deliver_completion() -> bool:
     return notifications_start_turns()
 
 
+def helper_wait_guidance_enabled() -> bool:
+    """Helpers can hand a job to their parent, but cannot promise themselves another turn."""
+    return is_delegated_child_process_context() and not is_programmatic_read() and _enabled()
+
+
 def foreground_wait_can_be_handed_off() -> bool:
     """Whether ``background=true, notify=true`` can replace a long foreground wait for this caller, so refusing
     the wait costs nothing. Fails open: the wait stays allowed unless a later turn is certain.
@@ -105,18 +111,7 @@ def foreground_wait_can_be_handed_off() -> bool:
     if (is_delegated_child_process_context() or is_programmatic_read()
             or is_truthy_value(get_session_env("HERMES_CRON_SESSION", ""))):
         return False
-    # A NUL sentinel distinguishes "never bound in this task" (classic CLI) from "" (explicitly
-    # cleared or bound without a chat surface, e.g. standalone ACP), so ambient HERMES_INTERACTIVE=1
-    # cannot override an explicit empty-surface binding.
-    platform = get_session_env("HERMES_SESSION_PLATFORM", "\x00")
-    source = get_session_env("HERMES_SESSION_SOURCE", "\x00")
-    unbound = platform == "\x00" and source == "\x00"
-    has_surface = (
-        (platform if platform != "\x00" else "")
-        or (source if source != "\x00" else "")
-        or (unbound and env_var_enabled("HERMES_INTERACTIVE"))
-    )
-    return bool(has_surface) and session_accepts_notify() and _can_deliver_completion() and _enabled()
+    return has_interactive_surface() and session_accepts_notify() and _can_deliver_completion() and _enabled()
 
 
 def _caller_receives_completion(session) -> bool:

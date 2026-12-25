@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from approval.detection.shell_heredoc import heredoc_body_spans, strip_inert_heredoc_bodies
-from tools.process_registry_wait_policy import foreground_wait_can_be_handed_off
+from tools.process_registry_wait_policy import foreground_wait_can_be_handed_off, helper_wait_guidance_enabled
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -758,12 +758,17 @@ def _foreground_wait_seconds(command: str) -> float:
 
 def foreground_wait_guidance(command: str, timeout: float) -> str | None:
     """Refusal text for a foreground command that would sleep a minute or more of this turn away
-    (*timeout* ends the call, so it caps the wait), else None. Only where background + notify can
-    replace the wait: see ``process_registry_wait_policy.foreground_wait_can_be_handed_off``."""
+    (*timeout* caps the wait), else None. Helpers wait for a tracked job or hand it off."""
     if "sleep" not in command:
         return None
     held = min(_foreground_wait_seconds(command), timeout)
-    if held < _FOREGROUND_WAIT_LIMIT_S or not foreground_wait_can_be_handed_off():
+    if held < _FOREGROUND_WAIT_LIMIT_S:
+        return None
+    if helper_wait_guidance_enabled():
+        return (f"Not run: this foreground command can sleep for {held:.0f}s. Do not sleep-poll. "
+                "Start the job with background=true and use process_manage wait or handoff to your "
+                "parent before you finish. A subagent cannot receive a later completion notice.")
+    if not foreground_wait_can_be_handed_off():
         return None
     quoted = json.dumps(command, ensure_ascii=False) if len(command) <= 300 else '"<the same command>"'
     return (

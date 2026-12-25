@@ -1532,7 +1532,7 @@ def _run_foreground(
     command: str, env: Any, plan: _ExecPlan, *,
     task_id: Optional[str], session_id: Optional[str], session_key: str, cwd_key: str,
     workdir: Optional[str], approval_note: Optional[str], clear_interrupt: bool,
-    metered: bool = True,
+    metered: bool = True, on_timeout: str = "background",
 ) -> str:
     """Execute in the foreground with retry on transient errors, then finalize. ``metered``
     is False for Hermes' own control-plane commands (``_host_local``)."""
@@ -1565,7 +1565,7 @@ def _run_foreground(
                     command, timeout=effective_timeout, cwd=command_cwd, bounded_capture=True,
                     allow_cwd_fallback=not workdir,
                     **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
-                                    task_id=task_id, session_key=session_key),
+                                    task_id=task_id, session_key=session_key, on_timeout=on_timeout),
                 )
             break
         except Exception as e:
@@ -1689,13 +1689,14 @@ def terminal_tool(
     _completion_output_chars: int = 0,
     heartbeat: int = 0,
     persist_on_release: bool = False,
+    on_timeout: str = "background",
 ) -> str:
     """Execute *command* in the configured terminal environment; returns a JSON string.
 
     ``force`` (internal, not in the model schema) marks a command its caller already
     vetted: it skips the approval layers, never the floor.
-    ``workdir`` is per-command and never
-    recorded as the session cwd. ``pty`` applies to the local backend only.
+    ``on_timeout="kill"`` disables the local foreground handoff at the wait deadline.
+    ``workdir`` is per-command and never recorded as the session cwd. ``pty`` applies locally.
     ``notify_on_complete`` and ``watch_patterns`` are mutually exclusive
     background-only flags: on conflict watch_patterns is dropped. watch_patterns
     is hard rate-limited (1 notification / 15s / process) and auto-disabled
@@ -1715,6 +1716,8 @@ def terminal_tool(
     from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _metered
     plan = None
     try:
+        if on_timeout not in ("background", "kill"):
+            return tool_error("on_timeout must be background or kill.")
         plan = _plan_execution(
             command, task_id=task_id, timeout=timeout, background=background, _host_local=_host_local,
         )
@@ -1794,7 +1797,7 @@ def terminal_tool(
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
                 workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
-                metered=not _host_local,
+                metered=not _host_local, on_timeout="kill" if _host_local else on_timeout,
             ))
     except _Rejected as r:
         return r.result_json
@@ -1835,6 +1838,10 @@ TERMINAL_SCHEMA = {
                 "type": "integer",
                 "description": f"Max seconds (default 180, foreground max {FOREGROUND_MAX_TIMEOUT}). Finishing early returns at once, so set it generously. Above {FOREGROUND_MAX_TIMEOUT}s the command runs as a tracked background process with notify=true (the result says so; do not re-run it).",
                 "minimum": 1
+            },
+            "on_timeout": {
+                "type": "string", "enum": ["background", "kill"], "default": "background",
+                "description": "On a local foreground timeout, keep the process running for up to 2h (chats and helpers, 4 per session) or kill it. Other callers and backends kill.",
             },
             "workdir": {
                 "type": "string",
@@ -1938,6 +1945,7 @@ def _handle_terminal(args, **kw):
         command=args.get("command"),
         background=args.get("background", False),
         timeout=args.get("timeout"),
+        on_timeout=args.get("on_timeout", "background"),
         task_id=kw.get("task_id"),
         session_id=kw.get("session_id"),
         workdir=args.get("workdir"),
