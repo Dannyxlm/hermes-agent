@@ -1,16 +1,21 @@
-"""Exact-session scheduled wakes over the existing durable chat delivery lanes."""
+"""Exact-session scheduled wakes, and local-chat results, over the existing durable chat delivery lanes."""
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
 import re
+import sqlite3
 import uuid
 from pathlib import Path
 
 from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
+
+# How long a finished run waits for the gateway to take its local-chat result, as the in-process
+# lane waits for the owner loop (``gateway.session_cron.deliver_to_local_chat``).
+LOCAL_CHAT_HANDOFF_SECONDS = 60.0
 
 
 def session_target(token: str) -> str | None:
@@ -299,3 +304,44 @@ def deliver_chat_turn(job, content, target, *, for_failure, delivery_errors, unv
         if receipt and receipt["status"] == "ambiguous":
             unverified_targets.append(error)
     return int(suppressed)
+
+
+def deliver_to_local_session(job: dict, content: str, text: str, chat_id: str, *, for_failure: bool) -> str | None:
+    """Write job output into local chat ``chat_id`` as a note; None once its owner admitted it.
+
+    The owner is the gateway serving this profile. Fired in that process, the rendered ``text`` goes
+    straight to it. Fired elsewhere (``hermes cron daemon``, ``hermes cron run``), the raw ``content``
+    goes through ``cron.delivery_queue``, whose drain delivers it under this profile's own scope: the
+    lane agent runs already use. ``session:`` wakes go over ``prompt.submit`` instead, which would
+    spend a model turn on a finished result."""
+    from gateway.session_cron import deliver_to_local_chat, owner_for_home
+    from hermes_cli.gateway_runtime import discover_gateway_endpoint
+
+    home = get_hermes_home()
+    if (owner_for_home(home) is None and not job.get("_from_delivery_queue")
+            and discover_gateway_endpoint(home, timeout=5).state == "ready"):
+        error = _queue_for_local_owner(job, content, chat_id, for_failure=for_failure)
+    else:
+        error = deliver_to_local_chat(home, chat_id, text, diagnostic=for_failure)
+    if error:
+        logger.warning("Job '%s': %s", job.get("id"), error)
+    return error
+
+
+def _queue_for_local_owner(job: dict, content: str, chat_id: str, *, for_failure: bool) -> str | None:
+    """Hand one local-chat result to the running gateway, at most once per execution and target."""
+    from cron.delivery_queue import enqueue_and_wait, get_status
+
+    run_id = job.get("execution_id") or job.setdefault("_session_run_id", uuid.uuid4().hex)
+    # Not the bare execution id: that row belongs to the run's own redelivery (Photon scripts).
+    key = f"{run_id}:local:{chat_id}" + (":failure" if for_failure else "")
+    # Pinned to this one chat. The firing run reports a failure itself, so the drain sends no notice.
+    queued = dict(job, deliver="origin", failure_deliver=None, origin={"platform": "local", "chat_id": chat_id})
+    try:
+        error = enqueue_and_wait(key, queued, content, for_failure=for_failure, timeout=LOCAL_CHAT_HANDOFF_SECONDS)
+        row = get_status(key) or {}
+    except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+        return f"local chat {chat_id}: delivery not confirmed: {exc!r}"
+    if not error and row.get("status") == "pending":
+        return f"local chat {chat_id}: delivery not confirmed: queued, but the gateway has not taken it yet"
+    return f"local chat {chat_id}: {error}" if error and chat_id not in error else error
