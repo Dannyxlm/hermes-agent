@@ -453,6 +453,15 @@ def test_read_plane_cross_process_webapp_auth_parity_and_rotation(tmp_path, monk
 
             # Next request on :9121 IMMEDIATELY accepts native-at without restart!
             assert client.get("/api/profiles/sessions", headers=bearer_hdr).status_code == 200
+
+            # 6. The identity probe follows the same bearer rules: a recorded native token names its
+            # principal; a browser login's token, a bad one and no credential are each a plain 401.
+            me = client.get("/api/auth/me", headers=bearer_hdr)
+            assert me.status_code == 200, me.text
+            assert (me.json()["user_id"], me.json()["provider"]) == ("alice", "stub")
+            for refused in ("Bearer browser-at", "Bearer nope", None):
+                sent = {**host_hdr, **({"Authorization": refused} if refused else {})}
+                assert client.get("/api/auth/me", headers=sent).status_code == 401, refused
     finally:
         clear_providers()
         _reset_for_tests()
@@ -593,6 +602,13 @@ def test_read_plane_delegates_expired_cookie_refresh_to_primary_with_503(tmp_pat
             r2 = client.get("/api/profiles/sessions", headers=host_hdr)
             assert r2.status_code == 503
             assert refresh_calls == []
+
+            # 3. The identity probe nginx uses delegates the same way, so it can fail over to :9120.
+            me = client.get("/api/auth/me", headers=host_hdr)
+            assert me.status_code == 503
+            assert me.json() == {"detail": "Read plane delegates token refresh to primary gateway"}
+            assert refresh_calls == []
+
     finally:
         clear_providers()
         _reset_for_tests()
@@ -747,6 +763,7 @@ def test_isolated_read_plane_matches_gateway_under_readonly_home(tmp_path, monke
     cron_session = "cron_job-rp-1_20261201_000000"
     with SessionDB(db_path=root / "state.db") as db:
         db.create_session(cron_session, source="cron")
+    _seed_lineage(root)
     plugins = root / "desktop-plugins"
     plugin = plugins / "demo" / "plugin.js"
     plugin.parent.mkdir(parents=True)
@@ -769,6 +786,8 @@ def test_isolated_read_plane_matches_gateway_under_readonly_home(tmp_path, monke
         f"/api/fs/stat?path={local}", f"/api/fs/stat?path={local}&session_id=sess-rp-1",
         f"/api/desktop-plugins/list?path={plugins}",
         f"/api/desktop-plugins/read?path={plugin}", "/api/cron/jobs",
+        "/api/auth/me", "/api/sessions/parent-rp/latest-descendant",
+        "/api/sessions/list-membership?profile=default&ids=%5B%22thread-rp%22%2C%22sess-rp-1%22%5D",
     ]
     with closing(PushStore(root / "mobile-push/outbox.sqlite3", time.time)) as store, \
             closing(sqlite3.connect(root / "cron/executions.db")) as ledger:
@@ -809,6 +828,75 @@ def test_isolated_read_plane_matches_gateway_under_readonly_home(tmp_path, monke
 
         publish_widget_attention_sidecar(root, now=1)
         assert _locked_reads(root, [widget])[widget][0] == 503
+
+
+def _seed_lineage(root):
+    """A parent with a newer child, and a thread launched from ``sess-rp-1``."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
+
+    with open_persistence(profile_scope(home=root)) as store:
+        seed_session(store, "parent-rp", "desktop")
+        store.sessions.end("parent-rp", "compression")
+        seed_session(store, "child-rp", "desktop", parent_session_id="parent-rp")
+        seed_session(store, "thread-rp", "desktop")
+        store.sessions.record_launch(
+            "thread:thread-rp", kind="lane", launcher_profile="default",
+            launcher_session_id="sess-rp-1", child_profile="default")
+        store.sessions.bind_launch("thread:thread-rp", child_session_id="thread-rp")
+
+
+def test_read_plane_serves_membership_descendant_and_identity(tmp_path, monkeypatch):
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    _seed_lineage(root)
+    monkeypatch.setenv("HERMES_READ_PLANE_ONLY", "1")
+    monkeypatch.setenv("HERMES_DASHBOARD_SESSION_TOKEN", "rp-token")
+    app = create_read_plane_app(bound_host="127.0.0.1", bound_port=9121, webapp_home=root)
+    host = {"Host": "127.0.0.1"}
+    headers = {**host, "X-Hermes-Session-Token": "rp-token"}
+    with TestClient(app) as client:
+        # The literal path reaches its own handler, not ``/api/sessions/{session_id}``.
+        member = client.get("/api/sessions/list-membership", headers=headers, params={
+            "profile": "default", "ids": json.dumps(["thread-rp", "sess-rp-1", "missing"])})
+        assert member.status_code == 200, member.text
+        assert member.json() == {"profile": "default", "thread_session_ids": ["thread-rp"]}
+        assert client.get("/api/sessions/list-membership", headers=headers).status_code == 422
+
+        latest = client.get("/api/sessions/parent-rp/latest-descendant", headers=headers)
+        assert latest.status_code == 200, latest.text
+        assert latest.json() == {"requested_session_id": "parent-rp", "session_id": "child-rp",
+                                 "path": ["parent-rp", "child-rp"], "changed": True}
+        assert client.get("/api/sessions/nope/latest-descendant", headers=headers).status_code == 404
+
+        for good in (headers, {**host, "Authorization": "Bearer rp-token"}):
+            me = client.get("/api/auth/me", headers=good)
+            assert me.status_code == 200, me.text
+            assert (me.json()["user_id"], me.json()["provider"]) == ("local", "loopback")
+        for path in ("/api/auth/me", "/api/sessions/list-membership", "/api/sessions/parent-rp/latest-descendant"):
+            assert client.get(path, headers=host).status_code == 401, path
+
+
+def test_read_plane_identity_never_imports_the_gateway_app(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    root = _seed_profile_env(tmp_path, monkeypatch)
+    child = """
+import os, sys
+from pathlib import Path
+from starlette.testclient import TestClient
+from hermes_cli.web_server_read_plane import create_read_plane_app
+app = create_read_plane_app(webapp_home=Path(os.environ["HERMES_HOME"]))
+client = TestClient(app, base_url="http://127.0.0.1")
+me = client.get("/api/auth/me", headers={"X-Hermes-Session-Token": "isolated-test"})
+assert me.status_code == 200, me.text
+assert "hermes_cli.web_server" not in sys.modules
+"""
+    env = dict(os.environ, HOME=str(tmp_path / "machine"), HERMES_HOME=str(root), HERMES_READ_PLANE_ONLY="1",
+               HERMES_DASHBOARD_SESSION_TOKEN="isolated-test")
+    run = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True, text=True,
+                         timeout=45, check=False)
+    assert run.returncode == 0, run.stderr[-1800:]
 
 
 def test_read_plane_delegates_ssh_and_uncertain_cron_ownership(tmp_path, monkeypatch):

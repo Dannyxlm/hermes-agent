@@ -71,7 +71,7 @@ READ_PLANE_ALLOWED_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"
 READ_PLANE_UNSERVED_STATUS: int = 503
 READ_PLANE_MESSAGES_UNSUPPORTED_QUERY_PARAMS: tuple[str, ...] = ()
 _GATEWAY_SESSION_LITERALS = frozenset({
-    "/api/sessions/search", "/api/sessions/stats", "/api/sessions/list-membership",
+    "/api/sessions/search", "/api/sessions/stats",
 })
 _SESSION_HEADER_NAME = "x-hermes-session-token"
 
@@ -302,6 +302,7 @@ def _check_stat_backend(profile: str | None = None, session_id: str | None = Non
 
 def _mount_allowlisted_routes(app: FastAPI) -> None:
     """Mount only explicit reads. Keep the gateway's query validation and surface policies."""
+    from hermes_cli.dashboard_auth.routes import api_auth_me
     from hermes_cli.web_routers import (
         config_env,
         cron,
@@ -342,10 +343,14 @@ def _mount_allowlisted_routes(app: FastAPI) -> None:
             path, endpoint, methods=["GET", "HEAD"], dependencies=[Depends(check) for check in checks],
         )
 
-    # Batch must precede the parameterized detail route. REST cursor witnesses
-    # come from the same durable SQLite snapshot as the returned rows.
+    # This one handler only: the auth router also holds the login, callback and refresh routes.
+    mount("/api/auth/me", api_auth_me)
+    # Batch and list-membership must precede the parameterized detail route. REST cursor
+    # witnesses come from the same durable SQLite snapshot as the returned rows.
     mount("/api/sessions/batch", sessions.get_sessions_batch)
+    mount("/api/sessions/list-membership", sessions.get_session_list_membership)
     mount("/api/sessions/{session_id}", sessions.get_session_detail)
+    mount("/api/sessions/{session_id}/latest-descendant", sessions.get_session_latest_descendant)
     mount("/api/sessions/{session_id}/messages", sessions.get_session_messages)
     mount("/api/sessions/{session_id}/messages/{message_id}", sessions.get_session_message)
     mount("/api/sessions/{session_id}/timeline", sessions.get_session_timeline)
@@ -429,9 +434,10 @@ def create_read_plane_app(
             and not getattr(request.app.state, "auth_required", False)
             and path.startswith("/api/")
             and path not in PUBLIC_API_PATHS
-            and not _has_valid_read_plane_session_token(request)
         ):
-            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+            if not _has_valid_read_plane_session_token(request):
+                return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+            request.state.loopback_token_verified = True  # read by dashboard_auth.routes.api_auth_me
         return await call_next(request)
 
     @app.middleware("http")
