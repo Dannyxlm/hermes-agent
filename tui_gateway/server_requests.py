@@ -255,14 +255,23 @@ def remove_attention_listener(listener: Callable[[str], None]) -> None:
 def _attention_changed(req: ServerRequest) -> None:
     if req.method not in _INBOX_KINDS:
         return
+    notify_attention_changed(req.sid)
+
+
+def notify_attention_changed(sid: str) -> None:
+    """Local and mirrored requests share one publication barrier, outside registry locks."""
+    from tui_gateway import inbox_summaries
+
     with _lock:
         global _attention_generation
         _attention_generation += 1
-    for listener in list(_attention_listeners):  # noqa: PERF101 - listeners may mutate registration
+        listeners = tuple(_attention_listeners)
+    inbox_summaries.attention_changed(sid)
+    for listener in listeners:
         try:
-            listener(req.sid)
+            listener(sid)
         except Exception:
-            logger.debug("attention listener failed for %s", req.method, exc_info=True)
+            logger.debug("attention listener failed", exc_info=True)
 
 
 def bind_sinks(write_json: Callable[[dict], Any], emit: Callable[[str, str, dict], Any],
@@ -867,14 +876,6 @@ def inbox_epoch() -> str:
 def attention_generation() -> int:
     """Monotonic counter incremented on every pending Inbox attention state change."""
     with _lock:
-        return _attention_generation
-
-
-def bump_attention_generation() -> int:
-    """Increment and return the monotonic pending attention generation."""
-    with _lock:
-        global _attention_generation
-        _attention_generation += 1
         return _attention_generation
 
 

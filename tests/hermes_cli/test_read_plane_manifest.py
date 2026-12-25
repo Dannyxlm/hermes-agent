@@ -98,6 +98,7 @@ def test_manifest_includes_gateway_read_write_middleware_and_read_plane_routes()
         "/api/gateway-connections",
         "/api/ui-preferences",
         "/api/auth/me",
+        "/api/sessions",
         "/api/sessions/batch",
         "/api/sessions/list-membership",
         "/api/sessions/{session_id}",
@@ -173,7 +174,6 @@ def test_read_plane_returns_503_for_unserved_routes_while_preserving_real_404(
         # 2. Non-allowlisted routes (e.g. deploy skew / rollback) return 503 (never 404 or 400)
         for unserved in (
             "/api/status",
-            "/api/sessions?changed_since=cursor",
             "/api/sessions/search",
             "/api/sessions/stats",
             "/api/desktop-plugins/root",

@@ -175,7 +175,6 @@ def test_read_plane_health_allowlist_method_and_host_gates(tmp_path, monkeypatch
             "/api/status",
             "/api/desktop-plugins/root",
             "/api/files/read",
-            "/api/sessions",
             "/api/sessions/search",
             "/api/cron/jobs/job-rp-1",
             "/api/cron/jobs/job-rp-1/runs",
@@ -694,6 +693,10 @@ else:
     app.state.auth_required = False
     app.state.provisioned_session_token = os.environ["HERMES_DASHBOARD_SESSION_TOKEN"]
 
+# The roster returns the last known count while a background scan runs.
+# Seed the same fixture count in each child before comparing the entire body.
+from hermes_cli.profiles import _count_skills
+_count_skills(home)
 client = TestClient(app, base_url="http://127.0.0.1")
 results = {}
 for path in json.load(sys.stdin):

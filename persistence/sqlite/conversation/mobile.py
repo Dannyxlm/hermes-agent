@@ -9,17 +9,18 @@ from pathlib import Path
 import threading
 from typing import Any, ContextManager, Generator, Mapping, Sequence
 
-from persistence.conversation.mobile import HistoryPageCache, HistorySnapshot, MobileHistoryRow
+from persistence.conversation.mobile import HistoryPageCache, HistorySnapshot, ListJournal, MobileHistoryRow
 
 from . import mobile_pages
 from ._store.timeline import _snapshot
 from .._backend import SQLiteStore
+from .. import _session_changes as journal
 from .._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from ._errors import refusals
 from .mobile_history import history_snapshot
 from ._store import compression
 from ._store.launches import thread_parents
-from ._store.sessions import _own_profile_name, _session_filter_where
+from ._store.sessions import _delegate_from_json, _own_profile_name, _session_filter_where
 from ._store.sql_common import _SQL_IN_WINDOW
 
 _WIDGET_SIG_MAX_ENTRIES = 32
@@ -203,6 +204,30 @@ class SQLiteMobileReads:
                     with holder._read_ctx() as conn:
                         if conn.in_transaction:
                             conn.execute("ROLLBACK")
+
+    def list_journal(self, after: int | None) -> ListJournal | None:
+        holder = self._store.holder()
+        with refusals(holder), holder._read_ctx() as conn:
+            identity = holder._db_file_identity
+            if not identity or not journal.journal_available(conn):
+                return None
+            low, high = journal.journal_window(conn)
+            changes = None
+            if after is not None and low - 1 <= after <= high:
+                changes = {}
+                # The journal contains ids only. A deleted id could have been a
+                # compression tip whose untouched root must become visible again.
+                for sid, source, parent, delegated, missing in conn.execute(f"""
+                    SELECT j.session_id, s.source, s.parent_session_id,
+                           {_delegate_from_json('s.model_config')} IS NOT NULL, s.id IS NULL
+                    FROM (SELECT DISTINCT session_id FROM {journal.TABLE} WHERE seq > ?) j
+                    LEFT JOIN sessions s ON s.id = j.session_id
+                """, (after,)):
+                    if missing:
+                        changes = None
+                        break
+                    changes[sid] = (source, bool(parent), bool(delegated))
+            return ListJournal(identity, low, high, changes)
 
     def widget_signature(self) -> tuple[tuple[Any, ...], ...]:
         holder = self._store.holder()

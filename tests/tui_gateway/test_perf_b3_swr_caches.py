@@ -230,7 +230,7 @@ def test_inbox_list_cache_immediately_reflects_compute_host_open_requests_and_bu
     assert gen1 > gen0
 
     # Site 2: _forget_compute_request clears a mirrored request
-    server._forget_compute_request(bridge_session, "srq-bridge-1")
+    server._forget_compute_request(bridge_session, "srq-bridge-1", sid=mirror_sid)
     gen2 = server_requests.attention_generation()
     assert gen2 > gen1
 

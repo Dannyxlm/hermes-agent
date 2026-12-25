@@ -21,6 +21,11 @@ SIDECAR_HEARTBEAT_SECONDS = 5.0
 
 _ATTENTION_PRIORITY = {"approval": 0, "clarify": 1, "input": 2}
 _SIDECAR_PUBLISH_LOCK = Lock()
+_RECENT_LIMIT = 512
+# Replaced, never mutated. Keep the last successful cut through transient failures.
+_published: dict | None = None
+_published_target: Path | None = None
+_failed = False
 _PUBLISHER_LOCK = Lock()
 _PUBLISHER: "_WidgetAttentionPublisher | None" = None
 
@@ -309,29 +314,137 @@ def build_widget_attention_sidecar_payload(*, now: float | None = None) -> dict:
     }
 
 
+def _next_publication(previous, *, now=None):
+    payload = build_widget_attention_sidecar_payload(now=now)
+    if previous is None or previous["boot_id"] != payload["boot_id"]:
+        previous = {}
+    old, new = previous.get("by_home", {}), payload["by_home"]
+    seq = previous.get("publish_seq", 0) + int(old != new)
+    recent = previous.get("recent_changed", {}).copy()
+    floors = previous.get("oldest_covered_seq", {}).copy()
+    changed = {}
+    for home in old.keys() | new.keys():
+        before, after = old.get(home, {}), new.get(home, {})
+        ids = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+        if not ids:
+            continue
+        changed[home] = ids
+        # Reinsert an updated key at the end, preserving sequence order even
+        # when several ids change in the same publication.
+        history = {sid: n for sid, n in recent.get(home, {}).items() if sid not in ids}
+        history.update(dict.fromkeys(sorted(ids), seq))
+        floor = floors.get(home, 0)
+        for sid in list(history)[:max(0, len(history) - _RECENT_LIMIT)]:
+            floor = history.pop(sid)
+        recent[home], floors[home] = history, floor
+    payload.update(publish_seq=seq, recent_changed=recent, oldest_covered_seq=floors)
+    return payload, changed
+
+
+def _write_sidecar(target, payload):
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = target.parent / f".widget-attention.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, sort_keys=True, separators=(",", ":"))
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _unlink_sidecar(target):
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        logging.getLogger(__name__).warning("Could not invalidate widget attention sidecar")
+
+
 def publish_widget_attention_sidecar(hermes_home=None, *, now: float | None = None) -> Path:
-    """Atomically publish ``runtime/widget-attention.json`` from the primary gateway (:9120)."""
+    """Serialize collection, atomic replacement, cursor commit and subscriber wake in that order."""
     target = widget_attention_sidecar_path(hermes_home)
     with _SIDECAR_PUBLISH_LOCK:
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        payload = build_widget_attention_sidecar_payload(now=now)
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        tmp_path = target.parent / f".widget-attention.{os.getpid()}.{threading.get_ident()}.tmp"
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, encoded)
-            os.close(fd)
-            fd = -1
-            os.replace(tmp_path, target)
-        except BaseException:
-            if fd >= 0:
-                os.close(fd)
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-            raise
+        _publish_locked(target, now=now)
     return target
+
+
+def _publish_locked(target, *, now=None):
+    from . import session_change_cursor
+
+    global _published, _published_target, _failed
+    if target != _published_target:
+        _published, _published_target = None, target
+    changed = {}
+    try:
+        payload, changed = _next_publication(_published, now=now)
+        _write_sidecar(target, payload)
+    except Exception:
+        _failed = True
+        _unlink_sidecar(target)
+        session_change_cursor.attention_publication(changed, None)
+        raise
+    _published, _failed = payload, False
+    session_change_cursor.attention_publication(changed, (payload["boot_id"], payload["publish_seq"]))
+
+
+def gateway_attention_snapshot(*, with_cursor: bool):
+    """A failed publisher has no usable cursor. Standalone dashboards have no sidecar owner."""
+    global _published, _published_target, _failed
+    with _SIDECAR_PUBLISH_LOCK:
+        if _PUBLISHER is None:
+            if not with_cursor or sys.modules.get("tui_gateway.server") is None:
+                return None
+            target = widget_attention_sidecar_path()
+            if target != _published_target:
+                _published, _published_target, _failed = None, target, False
+            if not _failed:
+                _published, _ = _next_publication(_published)
+        if _failed or _published is None or time.time() - _published["published_at"] > SIDECAR_MAX_AGE_SECONDS:
+            # Fall back to live evidence without certifying a delta checkpoint.
+            return None
+        return _published
+
+
+def attention_changed(sid: str) -> None:
+    publisher = _PUBLISHER
+    if publisher is not None:
+        publisher._publish_safe()
+    else:
+        # The RPC-only supervisor has no HTTP publisher.
+        from .session_change_cursor import note_runtime_session
+        note_runtime_session(sid)
+
+
+def _valid_history(data):
+    seq = data.get("publish_seq")
+    recent, floors = data.get("recent_changed"), data.get("oldest_covered_seq")
+    if type(seq) is not int or seq < 0 or not isinstance(recent, dict) or not isinstance(floors, dict):
+        return False
+    if recent.keys() != floors.keys() or not data["by_home"].keys() <= recent.keys():
+        return False
+    for home, ids in recent.items():
+        floor = floors[home]
+        if not home or type(floor) is not int or not 0 <= floor <= seq:
+            return False
+        if not isinstance(ids, dict) or not 0 < len(ids) <= _RECENT_LIMIT:
+            return False
+        if any(not sid or type(n) is not int or not floor <= n <= seq or n == 0 for sid, n in ids.items()):
+            return False
+    return True
+
+
+def _valid_summaries(by_home):
+    for home, entries in by_home.items():
+        if not home or not isinstance(entries, dict):
+            return False
+        for sid, item in entries.items():
+            if not sid or not isinstance(item, dict) or set(item) != {"kind", "count", "revision"}:
+                return False
+            if not isinstance(item["kind"], str) or item["kind"] not in _ATTENTION_PRIORITY:
+                return False
+            if (type(item["count"]) is not int or item["count"] < 1
+                    or not isinstance(item["revision"], str) or not item["revision"]):
+                return False
+    return True
 
 
 def read_widget_attention_sidecar(
@@ -348,7 +461,7 @@ def read_widget_attention_sidecar(
     try:
         raw = target.read_bytes()
         data = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ValueError, TypeError, RecursionError) as error:
         raise WidgetAttentionSidecarUnavailable(f"widget attention sidecar unavailable: {error}") from error
     if not isinstance(data, dict) or data.get("schema_version") != 1:
         raise WidgetAttentionSidecarUnavailable("widget attention sidecar schema invalid")
@@ -357,11 +470,11 @@ def read_widget_attention_sidecar(
     published_at = data.get("published_at")
     by_home = data.get("by_home")
     if (
-        not isinstance(boot, str) or not boot
+        not isinstance(boot, str) or not boot or "." in boot or len(boot) > 48
         or type(gen) is not int or gen < 0
         or isinstance(published_at, bool) or not isinstance(published_at, (int, float))
-        or not math.isfinite(published_at)
-        or not isinstance(by_home, dict)
+        or not -1e20 < published_at < 1e20
+        or not isinstance(by_home, dict) or not _valid_summaries(by_home) or not _valid_history(data)
     ):
         raise WidgetAttentionSidecarUnavailable("widget attention sidecar fields invalid")
     current = time.time() if now is None else float(now)
@@ -386,42 +499,35 @@ class _WidgetAttentionPublisher:
     def __init__(self, hermes_home=None, *, interval: float = SIDECAR_HEARTBEAT_SECONDS) -> None:
         from agent.memory_provider import spawn_context_thread
 
-        self._hermes_home = hermes_home
+        self._target = widget_attention_sidecar_path(hermes_home)
         self._interval = max(0.05, float(interval))
         self._stop = threading.Event()
-        self._wake = threading.Event()
         self._thread = spawn_context_thread(
             self._run, name="widget-attention-sidecar", daemon=True
         )
 
     def start(self) -> None:
-        server_requests.add_attention_listener(self._on_attention_change)
         self._publish_safe()
         self._thread.start()
 
     def stop(self) -> None:
-        server_requests.remove_attention_listener(self._on_attention_change)
         self._stop.set()
-        self._wake.set()
+        with _SIDECAR_PUBLISH_LOCK:
+            _unlink_sidecar(self._target)
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)
 
-    def _on_attention_change(self, _sid: str) -> None:
-        self._publish_safe()
-        self._wake.set()
-
     def _publish_safe(self) -> None:
-        try:
-            publish_widget_attention_sidecar(self._hermes_home)
-        except OSError as error:
-            logging.getLogger(__name__).debug("widget attention sidecar publish skipped: %s", error)
+        with _SIDECAR_PUBLISH_LOCK:
+            if self._stop.is_set():
+                return
+            try:
+                _publish_locked(self._target)
+            except Exception:  # health: allow BLE001 -- invalidate, then retry on the next heartbeat
+                logging.getLogger(__name__).warning("Widget attention publication failed")
 
     def _run(self) -> None:
-        while not self._stop.is_set():
-            self._wake.wait(self._interval)
-            self._wake.clear()
-            if self._stop.is_set():
-                break
+        while not self._stop.wait(self._interval):
             self._publish_safe()
 
 
@@ -436,8 +542,8 @@ def start_widget_attention_publisher(hermes_home=None, *, interval: float = SIDE
         if _PUBLISHER is not None:
             _PUBLISHER.stop()
         publisher = _WidgetAttentionPublisher(hermes_home=hermes_home, interval=interval)
-        publisher.start()
         _PUBLISHER = publisher
+        publisher.start()
 
 
 def ensure_widget_attention_publisher(hermes_home=None) -> None:
@@ -451,8 +557,8 @@ def ensure_widget_attention_publisher(hermes_home=None) -> None:
         if _PUBLISHER is not None and _PUBLISHER._thread.is_alive():
             return
         publisher = _WidgetAttentionPublisher(hermes_home=hermes_home)
-        publisher.start()
         _PUBLISHER = publisher
+        publisher.start()
 
 
 def stop_widget_attention_publisher() -> None:

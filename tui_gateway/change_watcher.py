@@ -603,7 +603,7 @@ def _read_session_db_content_sig(db_path: Path):
                     from tui_gateway.change_notice_log import read_store_revisions_from_conn
                     list_rev, struct_rev, schema_cookie = read_store_revisions_from_conn(conn)
                     session_change_cursor.observe(
-                        db_path, observation.fields, observed, removed_ids=removed,
+                        db_path, observation.fields, observed, removed_ids=removed, journal_seq=observation.through,
                         delegate_ids=lambda ids: reader.delegate_session_ids(ids, available),
                         list_revision=list_rev, structure_revision=struct_rev,
                         store_schema_cookie=schema_cookie)
