@@ -1466,7 +1466,7 @@ class CheckpointManager:
                 restore_paths = None
             else:
                 unreadable = sorted({*unreadable, *plan["unreadable"]})
-                restore_paths = [p for p in plan["restore"] if not unborn.contains_path(kept, p)]
+                restore_paths = staging.without(plan["restore"], kept)
                 skipped_user_edits = plan["skipped"]
                 if not restore_paths:
                     return {
@@ -1490,12 +1490,20 @@ class CheckpointManager:
         # Bypass the read-only/immutable skip check here: restoring is already
         # modifying files in a previously checkpointed tree, and the snapshot
         # writes only to the shadow store so rollback stays reversible.
+        late_gaps: list[str] = []
         self._take(
             abs_dir,
             f"pre-rollback snapshot (restoring to {commit_hash[:8]})",
             prune=False,
             check_readonly=False,
+            gaps=late_gaps,
         )
+        # Git may refuse a file that access() called readable. The snapshot just taken does not hold
+        # its content either, so leave it alone like the gaps known beforehand.
+        late = staging.late_gaps(tree_out, late_gaps, restore_paths)
+        unreadable, kept = sorted({*unreadable, *late}), sorted({*kept, *late})
+        selected_paths = unborn.filter_selection(selected_paths, late)
+        restore_paths = staging.without(restore_paths, late)
 
         dir_hash = _project_hash(abs_dir)
         index_file = _index_path(store, dir_hash)
@@ -1551,37 +1559,24 @@ class CheckpointManager:
             # restaged the project index, and attribute pathspecs read
             # .gitattributes from it. A NUL-separated literal pathspec file
             # keeps long selections off the command line.
-            with tempfile.TemporaryDirectory(prefix="restore-select-", dir=store) as scratch:
-                spec_file = Path(scratch) / "pathspec"
-                spec_file.write_bytes(b"".join(os.fsencode(p) + b"\0" for p in selected_paths))
-                ok, _stdout, err = _run_git(
-                    ["checkout", commit_hash, f"--pathspec-from-file={spec_file}",
-                     "--pathspec-file-nul"],
-                    store, abs_dir, timeout=_GIT_TIMEOUT * 2,
-                    index_file=index_file,
-                    extra_env={"GIT_LITERAL_PATHSPECS": "1"},
-                )
+            ok, err = staging.checkout_from_file(_run_git, store, abs_dir, index_file, commit_hash,
+                                                 selected_paths, timeout=_GIT_TIMEOUT * 2, literal=True)
         else:
+            assets.require_restorable(tree_out, kept)  # again: ``late`` may have been all of it
             # A checkpoint taken before the store was excluded holds a copy of it: never check
             # that out over the live store (it would rewind refs to the captured ones). Nor an
             # asset the pre-rollback snapshot above could not capture (``assets``).
-            store_excludes = _exclude_store_args(store.parent, abs_dir)[1:]
-            ok, _stdout, err = _run_git(
-                ["checkout", commit_hash, "--", ".", *store_excludes,
-                 *unborn.exclusion_args(kept), *assets.PATHSPEC_EXCLUDES],
-                store, abs_dir, timeout=_GIT_TIMEOUT * 2,
-                index_file=index_file,
-            )
+            # From a file, like a named selection: ``kept`` can outgrow the command line.
+            pathspecs = [".", *_exclude_store_args(store.parent, abs_dir)[1:],
+                         *unborn.exclusion_args(kept), *assets.PATHSPEC_EXCLUDES]
+            ok, err = staging.checkout_from_file(_run_git, store, abs_dir, index_file, commit_hash,
+                                                 pathspecs, timeout=_GIT_TIMEOUT * 2)
 
         if not ok:
             return {"success": False, "error": f"Restore failed: {err}",
                     "debug": err or None}
 
-        ok2, reason_out, _ = _run_git(
-            ["log", "--format=%s", "-1", commit_hash], store, abs_dir,
-        )
-        reason = reason_out if ok2 else "unknown"
-
+        reason = staging.restored_reason(_run_git, store, abs_dir, commit_hash, restore_paths)
         result = {
             "success": True,
             "restored_to": commit_hash[:8],
@@ -1598,9 +1593,7 @@ class CheckpointManager:
             # silent: the user was told "Restored" for a file that had just
             # been unlinked.
             not_restored = set(kept_oversize) | set(failed_deletes)
-            result["restored_files"] = [
-                rel for rel in restore_paths if rel not in not_restored
-            ]
+            result["restored_files"] = staging.without(restore_paths, not_restored)
             result["skipped_user_edits"] = skipped_user_edits
             result["skipped_oversize"] = kept_oversize
             if failed_deletes:
@@ -1816,9 +1809,9 @@ class CheckpointManager:
                     break
         ok, err, unreadable = _stage(store, working_dir, index_file, excluded, self._exceeds_size_cap)
         if not ok:
-            return False, err, []
+            return False, err, unreadable
         if self.max_file_size_mb > 0 and not self._drop_oversize_from_index(store, working_dir, index_file):
-            return False, "oversize index cleanup failed", []
+            return False, "oversize index cleanup failed", unreadable
         if use_chunked_seed:
             valid, _remaining, v_err = validate_seed_complete(
                 _run_git_result, store, working_dir, index_file,
@@ -1827,7 +1820,7 @@ class CheckpointManager:
                 max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
             )
             if not valid:
-                return False, v_err, []
+                return False, v_err, unreadable
         return True, "", unreadable
 
     def _take(
@@ -1837,8 +1830,12 @@ class CheckpointManager:
         *,
         prune: bool = True,
         check_readonly: bool = True,
+        gaps: Optional[list[str]] = None,
     ) -> bool:
-        """Take a snapshot.  Returns True on success."""
+        """Take a snapshot.  Returns True on success.
+
+        ``gaps`` receives the unreadable paths staging left out, also when nothing was committed.
+        """
         if check_readonly and self._skip_if_immutable_or_readonly(working_dir, str(_normalize_path(working_dir))):
             return False
         store = _store_path()
@@ -1880,6 +1877,8 @@ class CheckpointManager:
         ok, err, unreadable = self._seed_and_stage_all(
             store, working_dir, index_file, dir_hash, reason, excluded, use_chunked_seed=use_chunked,
         )
+        if gaps is not None:
+            gaps.extend(unreadable)
         if not ok:
             logger.debug("Checkpoint git-add failed: %s", err)
             self._record_status(working_dir, "error", error=err)

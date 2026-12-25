@@ -92,7 +92,7 @@ def stage_all(
         absent = {path for path in blamed - gone if not os.path.lexists(root / path)}
         if not blamed:
             logger.error("Git command failed: git add in %s: %s", working_dir, err)
-            return False, err, []
+            return False, err, _outermost(gaps)
         gone |= absent
         gaps = gaps + sorted(blamed - absent)
     if gone:
@@ -118,6 +118,53 @@ def warn_once(warned: set, working_dir: str, gaps: list[str]) -> None:
         logger.warning("Checkpoint of %s leaves out %d unreadable path(s): %s", working_dir, len(gaps), _shown(gaps))
 
 
+def out_of_reach(tree_ls_z: str, gaps: Iterable[str]) -> set[str]:
+    """``gaps`` a restore of this tree would touch: those that are, hold or lie below an entry of it,
+    plus any entry now replaced by a directory with a gap inside (writing it takes that directory)."""
+    entries = {record.split("\t", 1)[1] for record in tree_ls_z.split("\0") if "\t" in record}
+    entry_dirs = {parent for entry in entries for parent in _parents(entry)}
+    found = {path for path in gaps
+             if path in entries or path in entry_dirs or not entries.isdisjoint(_parents(path))}
+    return found | {parent for path in found for parent in _parents(path) if parent in entries}
+
+
+def without(paths: Optional[list[str]], left_out: Iterable[str]) -> Optional[list[str]]:
+    """``paths`` that neither are nor lie below one of ``left_out``; ``None`` (no selection) stays ``None``."""
+    out = set(left_out)
+    return None if paths is None else [path for path in paths if path not in out and out.isdisjoint(_parents(path))]
+
+
+def late_gaps(tree_ls_z: str, gaps: list[str], restore_paths: Optional[list[str]]) -> list[str]:
+    """What a restore must also leave alone, given the ``gaps`` of the pre-rollback snapshot: checkpoint
+    entries, and later files (``restore_paths`` of a safe restore) it would delete."""
+    planned = set(restore_paths or ()).difference(without(restore_paths, gaps) or ())
+    return sorted(planned | out_of_reach(tree_ls_z, gaps))
+
+
+def checkout_from_file(
+    run_git: Callable, store: Path, working_dir: str, index_file: Path, commit_hash: str,
+    pathspecs: list[str], *, timeout: float, literal: bool = False,
+) -> tuple[bool, str]:
+    """``git checkout`` of ``pathspecs``, however many, off the command line: ``(ok, error)``."""
+    with tempfile.TemporaryDirectory(prefix="restore-select-", dir=store) as scratch:
+        spec_file = Path(scratch) / "pathspec"
+        spec_file.write_bytes(b"".join(os.fsencode(spec) + b"\0" for spec in pathspecs))
+        ok, _, err = run_git(
+            ["checkout", commit_hash, f"--pathspec-from-file={spec_file}", "--pathspec-file-nul"],
+            store, working_dir, timeout=timeout, index_file=index_file,
+            extra_env={"GIT_LITERAL_PATHSPECS": "1"} if literal else None)
+    return ok, err
+
+
+def restored_reason(
+    run_git: Callable, store: Path, working_dir: str, commit_hash: str, restore_paths: Optional[list[str]],
+) -> str:
+    if restore_paths == []:
+        return "nothing to restore among captured files"
+    ok, reason, _ = run_git(["log", "--format=%s", "-1", commit_hash], store, working_dir)
+    return reason if ok else "unknown"
+
+
 def restore_gaps(
     run_git: Callable, store: Path, working_dir: str, tree_ls_z: str, recorded: list[str], exclude_args: list[str],
 ) -> list[str]:
@@ -131,8 +178,4 @@ def restore_gaps(
     if listing is None:
         raise OSError("Could not inspect unreadable files")
     now = _outermost([*listing[1], *(entry for entry in entries if is_unreadable(root / entry))])
-    entry_dirs = {parent for entry in entries for parent in _parents(entry)}
-    gaps = {*recorded, *(path for path in now
-                         if path in entries or path in entry_dirs or not entries.isdisjoint(_parents(path)))}
-    # An entry now replaced by a directory with a gap inside would take that directory with it.
-    return sorted(gaps | {parent for path in gaps for parent in _parents(path) if parent in entries})
+    return sorted({*recorded, *out_of_reach(tree_ls_z, [*recorded, *now])})

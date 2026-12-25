@@ -87,6 +87,27 @@ def test_a_gap_list_longer_than_one_argument_still_commits(work, mgr):
     assert result["skipped_unreadable"] == names
 
 
+def test_a_long_gap_list_never_rides_on_the_rollback_command_line(work, mgr, monkeypatch):
+    names = [f"{'n' * 150}-{i:04}" for i in range(1000)]
+    for name in names:
+        (work / name).write_text("")
+        (work / name).chmod(0)
+    assert _take(mgr, work, "first")
+    (work / "main.py").write_text("two\n")
+    real, longest = cm._run_git_result, []
+
+    def run(args, *rest, **kwargs):
+        if args[0] == "checkout":
+            longest.append(sum(map(len, args)))
+        return real(args, *rest, **kwargs)
+
+    monkeypatch.setattr(cm, "_run_git_result", run)
+    result = mgr.restore(str(work), _tip(mgr, work)["hash"])
+    assert result["success"], result
+    assert (work / "main.py").read_text() == "one\n"
+    assert longest and max(longest) < 50_000
+
+
 @pytest.mark.parametrize("safe", [False, True])
 def test_rollback_keeps_a_file_that_became_unreadable(work, mgr, safe):
     data = work / "data.txt"
@@ -156,6 +177,72 @@ def test_safe_rollback_keeps_a_later_file_that_is_unreadable_now(work, mgr):
     result = mgr.restore(str(work), before, safe=True)
     assert result["success"], result
     assert created.exists() and result["skipped_unreadable"] == ["created.txt"]
+
+
+@pytest.fixture
+def access_lies(monkeypatch):
+    """``access()`` grants what ``open()`` refuses (ACLs, network mounts): only ``git add`` finds out."""
+    monkeypatch.setattr("agent.checkpoints.scope.os.access", lambda *_args, **_kwargs: True)
+
+
+@pytest.mark.parametrize("mode", ["full", "safe", "named"])
+@pytest.mark.parametrize("other_change", [True, False])
+def test_rollback_keeps_what_only_the_pre_rollback_snapshot_found_unreadable(
+    work, mgr, access_lies, mode, other_change,
+):
+    (work / "sub").mkdir()
+    data, sibling = work / "sub" / "data.txt", work / "sub" / "sibling.txt"
+    data.write_text("v1\n")
+    sibling.write_text("one\n")
+    assert _take(mgr, work, "before")
+    before = _tip(mgr, work)["hash"]
+    data.write_text("v2\n")
+    mgr.record_agent_write(str(data))
+    assert _take(mgr, work, "after")
+    data.write_text("v3, never captured\n")
+    data.chmod(0)
+    if other_change:  # without it the pre-rollback snapshot has nothing to commit, and still a gap
+        sibling.write_text("two\n")
+        mgr.record_agent_write(str(sibling))
+
+    result = mgr.restore(str(work), before, safe=mode == "safe", file_path="sub" if mode == "named" else None)
+    data.chmod(0o644)
+    assert data.read_text() == "v3, never captured\n"
+    assert result["success"], result
+    assert sibling.read_text() == "one\n"
+    assert result["skipped_unreadable"] == ["sub/data.txt"] and "sub/data.txt" in result["reason"]
+    assert "sub/data.txt" not in result.get("restored_files", [])
+
+
+def test_safe_rollback_never_deletes_what_only_the_pre_rollback_snapshot_found_unreadable(work, mgr, access_lies):
+    assert _take(mgr, work, "before")
+    before = _tip(mgr, work)["hash"]
+    created = work / "created.txt"
+    created.write_text("v1\n")
+    mgr.record_agent_write(str(created))
+    assert _take(mgr, work, "after")
+    created.write_text("v2, never captured\n")
+    created.chmod(0)
+    result = mgr.restore(str(work), before, safe=True)
+    assert result["success"], result
+    assert created.exists()
+    assert result["skipped_unreadable"] == ["created.txt"] and result["restored_files"] == []
+
+
+def test_rollback_keeps_a_directory_holding_what_only_the_snapshot_found_unreadable(work, mgr, access_lies):
+    entry = work / "entry"
+    entry.write_text("once a file\n")
+    assert _take(mgr, work, "before")
+    before = _tip(mgr, work)["hash"]
+    entry.unlink()
+    entry.mkdir()
+    (entry / "private.txt").write_text("never captured\n")
+    (entry / "private.txt").chmod(0)
+    (work / "main.py").write_text("two\n")
+    result = mgr.restore(str(work), before)
+    assert result["success"], result
+    assert (entry / "private.txt").exists() and (work / "main.py").read_text() == "one\n"
+    assert "entry" in result["skipped_unreadable"]
 
 
 def _vanish_before_add(monkeypatch, path, *, times=1):
