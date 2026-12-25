@@ -227,6 +227,30 @@ def test_caps_refuse_before_anything_is_opened(home):
     assert (out["error"], "across the box" in out["message"]) == ("fanout_limit", True)
 
 
+@pytest.mark.parametrize("scope", ["max_active_per_chat", "max_active_box"])
+def test_configured_caps_count_live_work_and_not_threads_a_restart_cut_off(home, owner, scope):
+    from hermes_cli.config import _validate_config_key
+    from hermes_cli.config import load_config
+
+    path = home / "config.yaml"
+    path.write_text((path.read_text() if path.exists() else "") + f"\nthreads:\n  {scope}: 1\n")
+    assert load_config()["threads"][scope] == 1 and _validate_config_key(f"threads.{scope}") == (True, None)
+    with _db(home) as db:
+        db.create_session("other", "tui", user_id=DANNY)
+        thread(db, "cut", launcher="parent" if scope == "max_active_per_chat" else "other")
+        admit(db, "cut", "a0", "unknown")
+    first = call(action="create", title="fits", brief="b")
+    assert first["success"] is True, first
+    with _db(home) as db:
+        thread(db, "live")
+        admit(db, "live", "a1", "started")
+        thread(db, "mine-cut")
+        admit(db, "mine-cut", "a2", "unknown")
+    assert call(action="create", title="one more", brief="b")["error"] == "fanout_limit"
+    # Waking a cut-off thread takes a slot, so it is checked like any other start.
+    assert call(action="send", thread_id="mine-cut", message="go on")["error"] == "fanout_limit"
+
+
 def test_route_comes_from_the_delegation_menu(home):
     from tools.thread_tool import ThreadError, _caller, _route
     caller = _caller(SimpleNamespace(session_id="parent"))
