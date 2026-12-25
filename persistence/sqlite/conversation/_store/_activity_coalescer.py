@@ -72,14 +72,28 @@ def _reset_coalesced_entry(state: _ActivityCoalesceEntry, *, prune: bool = False
     return pending_ts
 
 
-def _arm_flusher(holder: StoreHolder, interval_s: float) -> None:
-    """Start the database's flush timer unless one is already waiting. Caller holds the condition."""
+def _arm_flusher(holder: StoreHolder, interval_s: float) -> Optional[threading.Timer]:
+    """Register the database's flush timer unless one is already waiting. Caller holds the condition.
+    Caller must start the returned timer outside the condition via :func:`_start_flusher`."""
     if holder._activity_flush_timer is not None or holder._activity_coalesce_closed:
-        return
+        return None
     timer = threading.Timer(interval_s, _flush_dirty_touches, args=(weakref.ref(holder), interval_s))
     timer.name, timer.daemon = "activity-heartbeat-flush", True
     holder._activity_flush_timer = timer
-    timer.start()
+    return timer
+
+
+def _start_flusher(holder: StoreHolder, cond: threading.Condition, timer: Optional[threading.Timer]) -> None:
+    """Start *timer* outside *cond*, clearing the slot if spawning the thread fails."""
+    if timer is None or timer.finished.is_set():
+        return
+    try:
+        timer.start()
+    except BaseException:
+        with cond:
+            if holder._activity_flush_timer is timer:
+                holder._activity_flush_timer = None
+        raise
 
 
 def _disarm_flusher_if_clean(holder, entries: dict[str, _ActivityCoalesceEntry]) -> None:
@@ -170,10 +184,11 @@ def _write_dirty_touches(holder: StoreHolder, conn: sqlite3.Connection, batch: l
     from ...workers._lifecycle import worker_activity
 
     cond, _entries = _activity_coalesce_state(holder)
-    for touch in batch:
-        with cond:
-            if touch.state.generation != touch.generation or holder._activity_coalesce_closed:
-                continue
+    with cond:
+        if holder._activity_coalesce_closed:
+            return
+        valid = [touch for touch in batch if touch.state.generation == touch.generation]
+    for touch in valid:
         conn.execute("SAVEPOINT activity_touch")
         try:
             # Compression and other processes end a row without passing this process's coalescer.
@@ -199,6 +214,7 @@ def _flush_dirty_touches(holder_ref: "weakref.ref[StoreHolder]", interval_s: flo
             return
         holder._activity_flush_timer = None
         batch = _take_dirty_touches(entries)
+    next_timer: Optional[threading.Timer] = None
     try:
         if batch:
             holder._execute_write(
@@ -214,8 +230,9 @@ def _flush_dirty_touches(holder_ref: "weakref.ref[StoreHolder]", interval_s: flo
                         and entries.get(touch.session_id) is state):
                     entries.pop(touch.session_id)
             if any(state.pending_payload is not None for state in entries.values()):
-                _arm_flusher(holder, interval_s)
+                next_timer = _arm_flusher(holder, interval_s)
             cond.notify_all()
+        _start_flusher(holder, cond, next_timer)
 
 
 def _valid_coalesce_args(
@@ -241,10 +258,10 @@ def _valid_coalesce_args(
 
 def _queue_heartbeat(
     holder: StoreHolder, state: _ActivityCoalesceEntry, payload: dict[str, Any], when: float, interval_s: float,
-) -> None:
+) -> Optional[threading.Timer]:
     state.pending_ts = payload["ts"] = when if state.pending_ts is None else max(state.pending_ts, when)
     state.pending_payload = payload
-    _arm_flusher(holder, interval_s)
+    return _arm_flusher(holder, interval_s)
 
 
 def _prepare_immediate_write(
@@ -294,13 +311,19 @@ def touch_session_activity_coalesced(
         "step_kind": step_kind, "step_tool": step_tool,
     }
 
+    queued = False
+    queued_timer: Optional[threading.Timer] = None
     with cond:
         state = entries.setdefault(session_id, _ActivityCoalesceEntry())
         state.prune_after_flush = False
         if state.last_shape == shape and not holder._activity_coalesce_closed:
-            _queue_heartbeat(holder, state, payload, when, interval_s)
-            return
-        write_gen = _prepare_immediate_write(holder, cond, entries, state)
+            queued_timer = _queue_heartbeat(holder, state, payload, when, interval_s)
+            queued = True
+        else:
+            write_gen = _prepare_immediate_write(holder, cond, entries, state)
+    if queued:
+        _start_flusher(holder, cond, queued_timer)
+        return
 
     holder._execute_write(
         lambda conn: worker_activity(holder, conn, session_id, payload),
