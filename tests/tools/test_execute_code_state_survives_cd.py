@@ -106,6 +106,56 @@ def test_a_cell_never_runs_in_the_old_folder_when_the_new_one_cannot_be_entered(
     assert os.path.samefile(cwd, locked)
 
 
+def _helper(directory):
+    directory.mkdir()
+    (directory / "helper.py").write_text(f"WHERE = {directory.name!r}")
+    return directory
+
+
+@pytest.mark.parametrize("through_subfolder", [False, True])
+def test_a_module_kept_from_the_old_folder_is_named_once_and_the_advice_works(config, tmp_path, through_subfolder):
+    one, two = _helper(tmp_path / "one"), _helper(tmp_path / "two")
+    _cd(tmp_path)  # a chat often starts above both folders
+    _cell("pass")
+    _cd(one)
+    use = "import sys, os; sys.path.insert(0, os.getcwd()); import helper; print(helper.WHERE)"
+    assert _cell(use)["output"].strip() == "one"
+    if through_subfolder:
+        _cd(one / "sub")
+        assert "warning" not in _cell("pass")
+
+    _cd(two)
+    moved = _cell(use)
+    assert moved["output"].strip() == "one"
+    assert str(one) in moved["warning"] and "helper" in moved["warning"]
+    assert "hermes_tools" not in moved["warning"]
+    assert "warning" not in _cell("pass")
+    # The advice, as written: the new folder is first on sys.path, then reload.
+    assert "sys.path" in moved["warning"] and "importlib.reload" in moved["warning"]
+    assert _cell("import importlib; importlib.reload(helper); print(helper.WHERE)")["output"].strip() == "two"
+    assert "reset=true" in moved["warning"]
+    assert _cell(use, reset=True)["output"].strip() == "two"
+
+
+def test_moving_within_one_project_gives_no_warning(config, tmp_path):
+    project = _helper(tmp_path / "project")
+    _cd(project)
+    _cell("import sys, os; sys.path.insert(0, os.getcwd()); import helper")
+    for folder in (project / "sub", project):
+        _cd(folder)
+        result = _cell("print(helper.WHERE)")
+        assert result["output"].strip() == "project"
+        assert "warning" not in result
+
+
+def test_a_relative_terminal_cwd_works_on_every_cell(config, tmp_path, monkeypatch):
+    (tmp_path / "relative").mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TERMINAL_CWD", "relative")
+    for _ in range(2):
+        assert os.path.samefile(_cwd(), tmp_path / "relative")
+
+
 def test_two_chats_in_one_folder_never_share_state(config, tmp_path):
     for chat in ("chat-a", "chat-b"):
         _cd(tmp_path / f"{chat}-start", chat)

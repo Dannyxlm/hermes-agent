@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 
 from agent import deadline as agent_deadline
+from agent.redact import redact_sensitive_text
 from tools.code_execution_rpc import dispatch_sandbox_call
 from tools.context import prompt_callback_accessors
 from tools.terminal_tool_result import _cwd_fallback_note
@@ -77,6 +78,7 @@ def _clip(text):
 
 
 _SESSION_FOLDER = ""
+_FOLDERS_LEFT = set()  # earlier session folders whose modules were not named yet
 _MODULE_RECORDS = {}
 _STDLIB_PREFIX = os.path.dirname(os.__file__) + os.sep
 _INSTALLED_MARKERS = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
@@ -114,6 +116,28 @@ def _scan_edited_modules(report):
         return []
 
 
+def _modules_left_behind(old, new):
+    """The session moved from *old* to *new*: name the loaded modules that came from a folder it
+    left. A move into a subfolder stays quiet, but the parent is remembered for the next move."""
+    new = os.path.join(os.path.realpath(new), "")
+    _FOLDERS_LEFT.add(os.path.join(os.path.realpath(old), ""))
+    left = [folder for folder in _FOLDERS_LEFT if not new.startswith(folder)]
+    _FOLDERS_LEFT.difference_update(left)
+    names, folders = [], set()
+    for name, (_, spec) in _MODULE_RECORDS.items():
+        if name not in sys.modules or name == "hermes_tools":  # ours: it lives in the staging dir
+            continue
+        try:
+            path = os.path.realpath(spec.origin)
+        except Exception:  # anything may sit in sys.modules
+            continue
+        source = max((folder for folder in left if path.startswith(folder)), key=len, default="")
+        if source and not path.startswith(new):
+            names.append(name)
+            folders.add(source)
+    return {"names": sorted(names), "folders": sorted(folders)}
+
+
 def _starting_directory():
     """Where this cell's relative paths resolve: an earlier cell may have moved or removed it."""
     try:
@@ -131,11 +155,14 @@ def run_cell(request, execution_count):
     # An imported module keeps the code it was loaded with: name the ones edited on disk since
     # the last cell, so a fix that "still fails" is not mistaken for a wrong fix.
     stale_modules = _scan_edited_modules(True)
+    left_behind = {}
     try:
         # Follow the session's folder only when it moved: a cell's own os.chdir() stays otherwise.
         folder = request.get("cwd", "")
         if folder != _SESSION_FOLDER:
             os.chdir(folder)
+            if _SESSION_FOLDER:
+                left_behind = _modules_left_behind(_SESSION_FOLDER, folder)
             _SESSION_FOLDER = folder
             started_in = _starting_directory()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -148,7 +175,7 @@ def run_cell(request, execution_count):
     stdout_text, stdout_clipped = _clip(out.getvalue())
     stderr_text, stderr_clipped = _clip(err.getvalue())
     return {
-        "stale_modules": stale_modules,
+        "stale_modules": stale_modules, "left_behind": left_behind,
         "id": request.get("id", ""), "status": status,
         "stdout": stdout_text, "stderr": stderr_text,
         "stdout_clipped": stdout_clipped, "stderr_clipped": stderr_clipped,
@@ -896,21 +923,40 @@ def _await_cell(kernel: SessionKernel, timeout: int, is_interrupted) -> tuple[st
         return "success", payload
 
 
-def stale_modules_warning(payload: dict[str, Any]) -> str:
-    """Tell the model which modules this kernel imported before they were edited on disk."""
-    reported = payload.get("stale_modules")
+def _shown_module_names(reported: Any) -> str:
     # The list comes from the cell process: keep only dotted identifiers.
     names = [name for name in (reported if isinstance(reported, list) else [])
              if isinstance(name, str) and len(name) <= 200 and all(part.isidentifier() for part in name.split("."))]
     if not names:
         return ""
-    from agent.redact import redact_sensitive_text
     # Redacted like the cell's stdout: a module name is cell-chosen text.
-    shown = redact_sensitive_text(", ".join(names[:8]), code_file=True) + (
+    return redact_sensitive_text(", ".join(names[:8]), code_file=True) + (
         f" and {len(names) - 8} more" if len(names) > 8 else "")
+
+
+def stale_modules_warning(payload: dict[str, Any]) -> str:
+    """Tell the model which modules this kernel imported before they were edited on disk."""
+    shown = _shown_module_names(payload.get("stale_modules"))
+    if not shown:
+        return ""
     return (f"Edited on disk after this kernel imported it: {shown}. If this cell used it without "
             "reloading, it ran the OLD code. Run importlib.reload(<module>) (and re-import any names "
             "taken from it), or call again with reset=true to start from fresh imports.")
+
+
+def _left_behind_warning(payload: dict[str, Any]) -> str:
+    """Tell the model which modules still come from the folder the session just left."""
+    reported = payload.get("left_behind")
+    if not isinstance(reported, dict):  # it comes from the cell process: its shape is not trusted
+        return ""
+    shown, folders = _shown_module_names(reported.get("names")), reported.get("folders")
+    if not shown or not isinstance(folders, list):
+        return ""
+    came_from = redact_sensitive_text(", ".join(map(str, folders)), code_file=True)
+    # sys.path first: a cell that added the old folder's absolute path would reload the old file.
+    return (f"The working directory changed, but this kernel still has modules imported from {came_from}: "
+            f"{shown}; to use the new folder's versions, put it first on sys.path and run "
+            "importlib.reload(<module>), or call again with reset=true.")
 
 
 def _with_stderr(stdout_text: str, stderr_text: str) -> str:
@@ -1035,9 +1081,8 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
                 "Cell stdout exceeded the inline cap; head shown. "
                 "Re-run with a narrower output slice for the omitted middle."
             )
-    stale_warning = stale_modules_warning(payload)
-    if stale_warning:
-        result["warning"] = " ".join(filter(None, [result.get("warning"), stale_warning]))
+    for module_warning in filter(None, (stale_modules_warning(payload), _left_behind_warning(payload))):
+        result["warning"] = " ".join(filter(None, [result.get("warning"), module_warning]))
     if status == "timeout":
         message = (f"Cell timed out after {timeout}s; the session kernel was killed and its "
                    "state was lost. The next execute_code call starts a fresh kernel.")
@@ -1131,8 +1176,10 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             kernel.cell_log_start = len(kernel.tool_call_log)
             kernel.raw.drain(), kernel.stderr.drain()  # raw output leaked between cells belongs to no cell
             kernel.cell_authority = authority
+            # Absolute: the runner would resolve a relative terminal.cwd from its own folder.
+            folder = os.path.abspath(child_cwd) if child_cwd else staging_dir
             kernel.proc.stdin.write((json.dumps(
-                {"id": uuid.uuid4().hex, "code": code, "cwd": child_cwd or staging_dir}) + "\n").encode("utf-8"))
+                {"id": uuid.uuid4().hex, "code": code, "cwd": folder}) + "\n").encode("utf-8"))
             kernel.proc.stdin.flush()
             status, payload = _await_cell(kernel, timeout, is_interrupted)
             result = _cell_result(
