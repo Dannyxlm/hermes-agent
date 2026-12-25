@@ -296,7 +296,8 @@ async def _with_owner(home: Path, subject: str, fn):
                                    subject=None if subject == host_owner_subject() else subject) as client:
             return await fn(client)
     except GatewayRPCError as exc:
-        check = exc.data.get("detail") or exc.data.get("field")  # which check fired: the code alone names none
+        # Which check fired: the code alone names none.
+        check = exc.data.get("detail") or exc.data.get("field") or ", ".join(map(str, exc.data.get("fields") or ()))
         raise ThreadError("owner_refused", f"The gateway refused the request: {exc}{f' ({check})' if check else ''}") from exc
     except GatewayClientError as exc:
         raise ThreadError("owner_unavailable", str(exc)) from exc
@@ -1046,7 +1047,11 @@ def _stop(caller: Caller, args: dict) -> dict:
         if cleared:
             out["cleared_paused"] = cleared
         interrupted = None
-        if running is None or not snap.get("running"):
+        left = sum(row["status"] == "queued" and not ts.tool_sent(row) for row in rows) if cleared else 0
+        if left:
+            out.update(status="queued", note=f"{left} queued turn{'' if left == 1 else 's'} you didn't send stayed in "
+                       "the queue and will run now that it moves again.")
+        elif running is None or not snap.get("running"):
             out["status"] = "idle"
         elif not (ts.thread_owned(running) or force):
             out.update(status="running", note="The user's own turn is running there, so it was left alone (force=true stops it).")
@@ -1101,6 +1106,8 @@ def _settle(caller: Caller, args: dict) -> dict:
     _require_own(caller, thread, "settle")
     when_done = args.get("when_done") is True
     status = ts.thread_status(_rows(thread))
+    if status in ts.WORKING and thread.archived:  # the owner can't arm a settle on it, and its turn may unarchive it
+        raise ThreadError("thread_busy", "That thread is archived but still working: wait for it or stop it first.")
     if status in ts.WORKING and not when_done:
         raise ThreadError(
             "thread_busy",

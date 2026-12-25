@@ -266,7 +266,8 @@ def test_thread_settle_when_done_on_idle_thread_settles_immediately(owner_env):
 @pytest.mark.parametrize("when_done", [False, True])
 def test_settling_an_archived_thread_succeeds_without_asking_the_owner(owner_env, when_done):
     """Archived is already out of the chat list, and the owner refuses to settle an archived chat, so the tool
-    says so instead of failing. An archived thread that still works stays busy."""
+    says so instead of failing. One that still works stays busy, ``when_done`` or not: nothing could be armed, and
+    its turn may bring it back into the list."""
     env = owner_env
     _add_thread(env, "worker-gone")
     with open_persistence(profile_scope(home=env.home)) as store:
@@ -292,21 +293,25 @@ def test_settling_an_archived_thread_succeeds_without_asking_the_owner(owner_env
         payload={"text": "still going"},
         intent="queue",
     )
-    assert _call(action="settle", thread_id="worker-gone")["error"] == "thread_busy"
+    busy = _call(action="settle", thread_id="worker-gone", when_done=when_done)
+    assert busy["error"] == "thread_busy" and "archived" in busy["message"], busy
+    assert env.calls == []
 
 
-def test_stopping_a_paused_thread_runs_nothing_it_had_queued_so_it_settles_at_once(owner_env, monkeypatch):
+@pytest.mark.parametrize("others", [(), ("wake",), ("wake", "dannys")])
+def test_stopping_a_paused_thread_never_runs_what_the_lead_queued_and_says_what_else_will(owner_env, monkeypatch, others):
     """Clearing the turn a restart cut off lets the queue move, so the lead's queued messages are withdrawn first:
-    otherwise the oldest one starts, days late, in a thread the lead was told is idle."""
+    otherwise the oldest one starts, days late. Turns the lead didn't send are not its to withdraw; they run next,
+    so the thread is not reported idle."""
     env = owner_env
     _add_thread(env, "worker-cut")
-    for name in ("cut", "stale-1", "stale-2"):
+    for name in ("thread-cut", "thread-stale-1", *others, "thread-stale-2"):
         admit_session_input(
             env.db,
             epoch=env.authority.epoch,
             principal_id=env.subject,
             session_id="worker-cut",
-            request_id="thread-" + name,
+            request_id=name,
             payload={"text": name},
             intent="queue",
         )
@@ -328,10 +333,14 @@ def test_stopping_a_paused_thread_runs_nothing_it_had_queued_so_it_settles_at_on
     monkeypatch.setattr(env.authority, "_schedule", drain)
     stopped = _call(action="stop", thread_id="worker-cut")
     assert stopped["success"] is True, stopped
-    assert ran == []
+    assert ran == list(others[:1])
     assert stopped["cleared_paused"] == [cut["admission_id"]]
     assert len(stopped["cancelled_queued"]) == 2
-    assert stopped["status"] == "idle"
 
     settled = _call(action="settle", thread_id="worker-cut")
-    assert settled["success"] is True and settled["settled"] is True, settled
+    if others:
+        assert stopped["status"] == "queued" and stopped["note"].startswith(f"{len(others)} queued turn"), stopped
+        assert settled["error"] == "thread_busy", settled
+    else:
+        assert stopped["status"] == "idle" and "note" not in stopped, stopped
+        assert settled["success"] is True and settled["settled"] is True, settled

@@ -89,6 +89,7 @@ def test_owner_transport_error_keeps_its_delivery_uncertainty(home, monkeypatch,
     ({'field': 'settled', 'detail': 'cannot settle an archived session'},
      'The gateway refused the request: invalid_params (cannot settle an archived session)'),
     ({'field': 'cwd'}, 'The gateway refused the request: invalid_params (cwd)'),
+    ({'fields': ['cwd', 'model']}, 'The gateway refused the request: invalid_params (cwd, model)'),
     ({}, 'The gateway refused the request: invalid_params'),
 ])
 def test_owner_refusal_says_which_check_fired(home, monkeypatch, data, expected):
