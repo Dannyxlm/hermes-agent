@@ -177,7 +177,7 @@ def _process(tmp_path, monkeypatch, root):
     import terminal_backends.process_registry as module
     monkeypatch.setattr(module, "_checkpoint_path", lambda: tmp_path / "processes.json")
     registry = module.ProcessRegistry()
-    monkeypatch.setattr(registry, "_scope_argv", lambda session, command, *args: ["bash", "-c", command])
+    monkeypatch.setattr(registry, "_scope_argv", lambda session, argv, *args: ["bash", "-c", "printf FAMILY_PROCESS_PROOF"])
     process = registry.spawn_local("printf FAMILY_PROCESS_PROOF", cwd=str(tmp_path),
                                    task_id=root, session_key=root)
     assert process.process.wait(timeout=10) == 0

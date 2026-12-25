@@ -29,11 +29,11 @@ from hermes_cli.config import get_hermes_home
 from agent.redaction.exact_stream import ExactValueStreamScrubber
 from terminal_backends.environment_foreground import _unregister_foreground_spawn
 from terminal_backends.host_stop_guard import guard_shell_command
+from terminal_backends.shell_launch import shell_launch
 
 from gateway.systemd_scope import (
     _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
-    _systemd_run_user_scope_available, restart_safe_gateway_child_argv, systemd_user_bus_env,
-    _systemd_run_user_scope_available, systemd_user_bus_env)
+    _systemd_run_user_scope_available, restart_safe_gateway_child_argv, systemd_user_bus_env)
 
 from agent.completion_notices.rendering import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
@@ -606,12 +606,9 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
                 logger.debug("Could not resolve environment temp dir: %s", exc)
         return tempfile.gettempdir()
 
-    def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str) -> list[str]:
-        """Login-shell argv for *safe_command* (parity with LocalEnvironment: rc files
-        sourced, user tools on PATH), wrapped in a transient systemd scope when we are
-        the supervised gateway. Main-chat executors keep their own cgroup but
-        deliberately have no per-command memory cap."""
-        argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
+    def _scope_argv(self, session: ProcessSession, argv: list[str], unit_suffix: str, label: str) -> list[str]:
+        """*argv* wrapped in a transient systemd scope when we are the supervised gateway. Main-chat
+        executors keep their own cgroup but deliberately have no per-command memory cap."""
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
         if in_supervised_gateway and _systemd_run_user_scope_available():
@@ -668,15 +665,17 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
             from winpty import PtyProcess as _PtyProcessCls
         else:
             from ptyprocess import PtyProcess as _PtyProcessCls
-        pty_argv = self._scope_argv(session, safe_command, session.id, "PTY")
         pty_env = self._spawn_env(env_vars)
-        if session.systemd_unit:
-            pty_env = systemd_user_bus_env(pty_env)
         # A PTY is a real TTY, so pager-happy tools (git log/diff, man) WILL page and
         # hang waiting for `q` — default them to cat, honoring any pager the user set.
         pty_env.setdefault("GIT_PAGER", "cat")
         pty_env.setdefault("PAGER", "cat")
-        pty_proc = _PtyProcessCls.spawn(pty_argv, cwd=session.cwd, env=pty_env, dimensions=(30, 120))
+        # Login shell (parity with LocalEnvironment): rc files sourced, user tools on PATH.
+        with shell_launch(_find_shell(), ("-lic",), f"set +m; {safe_command}") as launch:
+            pty_argv = self._scope_argv(session, launch.argv, session.id, "PTY")
+            if session.systemd_unit:
+                pty_env = systemd_user_bus_env(pty_env)
+            pty_proc = _PtyProcessCls.spawn(pty_argv, cwd=session.cwd, env=pty_env, dimensions=(30, 120), **launch.pty_kwargs())
         self._own_pty_job(session, pty_proc)
         session.pid = pty_proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
@@ -734,25 +733,26 @@ class ProcessRegistry(ProcessLaunchMixin, ProcessFinishMixin, ProcessTermination
         # Pipe path (non-PTY or PTY fallback).
         _popen_kwargs = {"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}
         unit_suffix = f"{session.id}-pipe-fallback" if pty_scope_attempted else session.id
-        spawn_argv = self._scope_argv(session, record_exit_command(log, safe_command) if log else safe_command,
-                                      unit_suffix, "Local")
         spawn_env = self._spawn_env(env_vars)
-        if session.systemd_unit:
-            spawn_env = systemd_user_bus_env(spawn_env)
-        # start_new_session is REQUIRED with systemd-run --scope too: the scope does not
-        # give the worker a new session, so from an interactive TUI the worker would
-        # share the foreground process group and background spawns would stop the whole
-        # session (observed as dead TUIs in state T). Cgroup isolation is unaffected —
-        # the scope attaches to the invoked process, not the spawning session.
-        output = open_output_log(log) if log else subprocess.PIPE
-        try:
-            proc = self._spawn_job(
-                session, spawn_argv, persist_on_release, text=True, cwd=session.cwd, env=spawn_env,
-                encoding="utf-8", errors="replace", stdout=output, stderr=subprocess.STDOUT,
-                **_popen_kwargs)
-        finally:
-            if log:
-                os.close(output)
+        script = f"set +m; {record_exit_command(log, safe_command) if log else safe_command}"
+        with shell_launch(_find_shell(), ("-lic",), script) as launch:
+            spawn_argv = self._scope_argv(session, launch.argv, unit_suffix, "Local")
+            if session.systemd_unit:
+                spawn_env = systemd_user_bus_env(spawn_env)
+            # start_new_session is REQUIRED with systemd-run --scope too: the scope does not
+            # give the worker a new session, so from an interactive TUI the worker would
+            # share the foreground process group and background spawns would stop the whole
+            # session (observed as dead TUIs in state T). Cgroup isolation is unaffected —
+            # the scope attaches to the invoked process, not the spawning session.
+            output = open_output_log(log) if log else subprocess.PIPE
+            try:
+                proc = self._spawn_job(
+                    session, spawn_argv, persist_on_release, text=True, cwd=session.cwd, env=spawn_env,
+                    encoding="utf-8", errors="replace", stdout=output, stderr=subprocess.STDOUT,
+                    pass_fds=launch.pass_fds, **_popen_kwargs)
+            finally:
+                if log:
+                    os.close(output)
         session.process, session.output_log = proc, str(log or "")
         session.pid = proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)

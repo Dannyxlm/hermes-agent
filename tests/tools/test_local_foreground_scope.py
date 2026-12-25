@@ -21,6 +21,7 @@ import pytest
 from gateway import systemd_scope
 from terminal_backends import process_registry
 from terminal_backends import local as local_env
+from tests.tools._shell_launch_fixtures import launched_script
 
 # systemd transient scopes only exist on Linux (the code is gated on that host fact).
 pytestmark = pytest.mark.platforms("linux")
@@ -51,7 +52,8 @@ class _FakeProc:
 def test_gateway_command_is_wrapped_recorded_and_given_the_bus_env(monkeypatch, caplog, case):
     seen: dict = {}
     monkeypatch.setattr(local_env.subprocess, "Popen",
-                        lambda args, **kw: (seen.update(argv=list(args), kwargs=kw), _FakeProc())[1])
+                        lambda args, **kw: (seen.update(argv=list(args), kwargs=kw,
+                                                        script=launched_script(args, kw["pass_fds"])), _FakeProc())[1])
     monkeypatch.setattr(local_env, "_find_bash", lambda: "/bin/bash")
     probed: list[int] = []
     monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process",
@@ -86,9 +88,10 @@ def test_gateway_command_is_wrapped_recorded_and_given_the_bus_env(monkeypatch, 
 
     proc = env._run_bash("true")
 
-    argv, kwargs = seen["argv"], seen["kwargs"]
+    argv, kwargs = seen["argv"][:-1], seen["kwargs"]
+    assert seen["script"] == "true"
     if case not in ("scoped", "private_bus"):
-        assert argv == ["/bin/bash", "-c", "true"]
+        assert argv == ["/bin/bash", "-c"]
         assert getattr(proc, "_hermes_scope_unit", None) is None
         assert kwargs["env"] == local_env._make_run_env(env.env)
         assert local_env._foreground_scope_issued is False  # nothing for the host-exit sweep
@@ -101,7 +104,7 @@ def test_gateway_command_is_wrapped_recorded_and_given_the_bus_env(monkeypatch, 
     assert argv[0].endswith("systemd-run")
     # systemd-run reaches the user manager, but the command keeps the bus it was given.
     own_bus = ["env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/xfce-bus"] if case == "private_bus" else []
-    assert argv[argv.index("--") + 1:] == [*own_bus, "/bin/bash", "-c", "true"]
+    assert argv[argv.index("--") + 1:] == [*own_bus, "/bin/bash", "-c"]
     properties = [argv[i + 1] for i, token in enumerate(argv) if token == "--property"]
     assert "MemoryAccounting=yes" in properties
     # Own cgroup, but no background-worker cap: a big foreground build must not be OOM-killed.
