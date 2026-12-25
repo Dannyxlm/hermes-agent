@@ -2123,10 +2123,9 @@ def _deliver_result(
             reached += not store_error
             continue
         if target["platform"] == "local":
-            from gateway.session_cron import deliver_to_local_chat
-            from hermes_constants import get_hermes_home
-            local_error = deliver_to_local_chat(get_hermes_home(), target["chat_id"],
-                                                cleaned_delivery_content, diagnostic=for_failure)
+            from cron.session_delivery import deliver_to_local_session
+            local_error = deliver_to_local_session(
+                job, content, cleaned_delivery_content, target["chat_id"], for_failure=for_failure)
             delivery_errors.extend([local_error] if local_error else [])
             reached += not local_error
             continue
