@@ -348,6 +348,48 @@ def test_web_search_cap_blocks_after_limit_regardless_of_hard_stop():
     assert decision.should_halt is True
 
 
+def _launch(c, goal, *, failed=False):
+    """One delegate_task call as the executor runs it; returns the decision that ended or refused it."""
+    before = c.before_call("delegate_task", {"goal": goal})
+    if not before.allows_execution:
+        return before
+    result = '{"error": "boom"}' if failed else '{"results": [{"summary": "done"}]}'
+    return c.after_call("delegate_task", {"goal": goal}, result, failed=failed)
+
+
+def test_a_productive_helper_clears_the_stuck_count():
+    """Scattered failures across a long productive turn never add up to a halt."""
+    c = ToolCallGuardrailController()
+    for i in range(20):
+        for n in range(4):
+            _launch(c, f"bad {i}.{n}", failed=True)
+        assert _launch(c, f"good {i}").action == "allow"
+    assert c.halt_decision is None
+
+
+def test_the_same_helper_after_landed_work_is_not_a_repeat():
+    c = ToolCallGuardrailController()
+    for _ in range(20):
+        assert _launch(c, "review the diff").allows_execution
+        c.after_call("write_file", {"path": "a.py"}, '{"bytes_written": 3}', failed=False)
+    assert c.halt_decision is None
+
+
+def test_alternating_repeats_of_two_helpers_halt():
+    c = ToolCallGuardrailController()
+    decisions = [_launch(c, "ab"[i % 2]) for i in range(10)]
+    assert [d.action for d in decisions[:9]] == ["allow"] * 9
+    assert (decisions[9].action, decisions[9].code) == ("halt", "helper_no_progress_halt")
+
+
+def test_stuck_helper_threshold_follows_config_and_spares_other_tools():
+    c = ToolCallGuardrailController(ToolCallGuardrailConfig.from_mapping({"hard_stop_after": {"same_tool_failure": 3}}))
+    for i in range(10):
+        c.after_call("mcp_gh_search", {"q": i}, '{"error": "boom"}', failed=True)
+    assert c.halt_decision is None  # hard stops are off for every tool but the helper launcher
+    assert [_launch(c, str(i), failed=True).action for i in range(3)][-1] == "halt"
+
+
 
 
 

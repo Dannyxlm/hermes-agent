@@ -2381,7 +2381,7 @@ The gate is independent of `tool_use_enforcement` — either can be on without t
 
 Hermes detects when the agent is stuck in an unproductive tool-calling loop — the same tool call failing repeatedly, the same tool failing over and over, or an idempotent call returning the same result with no progress. It first injects a **warning** into the tool result so the model self-corrects.
 
-A repeated **identical** call (same tool, same arguments) past its `hard_stop_after` threshold is **steered**, never stopped, on every surface (CLI, TUI, Desktop, ACP, gateway, cron, subagents): the call is not run again and its tool result tells the model how many times it made that exact call with the same result and that it must change approach or answer. The turn keeps going, so the model can recover on its own; the iteration budget (`agent.max_turns`) is the backstop for a model that ignores the steer. Hard stops (`hard_stop_enabled`) now govern only the `same_tool_failure` halt (the same tool failing with *different* arguments): interactive CLI, TUI, Desktop, and ACP sessions keep it off because a person can intervene; unattended gateway and cron sessions enable it by default.
+A repeated **identical** call (same tool, same arguments) past its `hard_stop_after` threshold is **steered**, never stopped, on every surface (CLI, TUI, Desktop, ACP, gateway, cron, subagents; `delegate_task` is the one exception, see below): the call is not run again and its tool result tells the model how many times it made that exact call with the same result and that it must change approach or answer. The turn keeps going, so the model can recover on its own; the iteration budget (`agent.max_turns`) is the backstop for a model that ignores the steer. Hard stops (`hard_stop_enabled`) now govern only the `same_tool_failure` halt (the same tool failing with *different* arguments): interactive CLI, TUI, Desktop, and ACP sessions keep it off because a person can intervene; unattended gateway and cron sessions enable it by default.
 
 The platform-aware default can be disabled for an unattended deployment, or hard stops can be explicitly enabled on every platform:
 
@@ -2400,7 +2400,7 @@ tool_loop_guardrails:
     idempotent_no_progress: 5  # identical call, same result: steer, every platform
   loop_caps:
     max_web_searches: 50       # max web_search calls per turn (0 = unlimited)
-    max_subagents: 50          # max subagents spawned per turn (0 = unlimited)
+    max_subagents: 200         # max subagents spawned per turn (0 = unlimited)
 ```
 
 `hard_stop_enabled` explicitly enables hard stops on every platform. When it remains `false`, `non_interactive_hard_stop_enabled` still enables them for unattended gateway/cron-style platforms while preserving warning-only behavior for CLI, TUI, Desktop, ACP, subagents, and `api_server` runs (supervised task loops with a live parent or client). Set `non_interactive_hard_stop_enabled: false` to opt an unattended deployment out. See also [Docker / unattended deployments](docker.md).
@@ -2413,15 +2413,16 @@ Steers and hard stops are designed to catch **replays** — the same call, uncha
 - **Deferred-tool lookups count as read-only.** `tool_search` and `tool_describe` are covered by `idempotent_no_progress`, so a bridge query re-issued with an unchanged answer is warned from its 2nd repeat and steered (not run again) past the threshold, even when other searches run between the repeats.
 - **A steer keeps the turn going.** Each further identical attempt is refused again with a rising count, so the model sees how often it has ignored the steer.
 - **Identical failures never feed the halt.** `same_tool_failure` counts *distinct* argument sets that failed on one tool, so repeats of one failing call (rate-limited retries included: a `429`/throttled result skips the warning but is steered past `hard_stop_after.exact_failure` like any identical failure) and a model following the steer with new arguments never end the turn.
-- **A halt ends the turn, not the session.** The `same_tool_failure` halt (and a per-turn loop cap below) replies with which guardrail fired and why; replying "continue" resumes with fresh per-turn counters.
+- **Stuck helper launches halt on every surface.** `delegate_task` launches that fail, or repeat an earlier launch with nothing changed in between, are counted in a row; at `hard_stop_after.same_tool_failure` (default 8) the turn halts, even with hard stops off, because each launch costs a whole agent run. A successful launch of a new helper resets the count, so any number of distinct productive helpers never trips it.
+- **A halt ends the turn, not the session.** The `same_tool_failure` halt, the stuck-helper halt and the web search cap below each end the turn with a reply saying why it stopped; replying "continue" resumes with fresh per-turn counters.
 
 ### Per-turn runaway-loop caps
 
-Separate from the failure-based thresholds above, `loop_caps` sets hard ceilings on how many `web_search` calls and subagent spawns a single agent loop (turn) may make. The counters reset at the start of every turn, so a legitimate multi-turn session is never starved — but a single turn that spirals into an unbounded search or delegation loop is stopped. These are always on and fire regardless of `hard_stop_enabled`. A single turn issuing dozens of web searches or spawning dozens of subagents is already pathological, so the defaults are low. When a cap is reached, the offending tool call is blocked with an explanatory message and the turn stops cleanly instead of burning the rest of the budget. Set either value to `0` to disable that cap entirely.
+Separate from the failure-based thresholds above, `loop_caps` sets hard ceilings on how many `web_search` calls and subagent spawns a single agent loop (turn) may make. The counters reset at the start of every turn, so a legitimate multi-turn session is never starved — but a single turn cannot search or delegate without bound. These are always on and fire regardless of `hard_stop_enabled`. At `max_web_searches` the offending call is blocked and the turn stops. At `max_subagents` only the new launch is refused: its tool result says the helper limit was reached, and the turn continues so the model can write up the finished helpers. Set either value to `0` to disable that cap entirely.
 
 A single `delegate_task` batch counts each task toward `max_subagents` (a batch of 3 spends 3), so the cap tracks real subagents spawned rather than `delegate_task` invocations.
 
-This mirrors Claude Code's per-session WebSearch and subagent caps (v2.1.212), which also default to 200 and reset on `/clear`.
+This mirrors Claude Code's per-session WebSearch and subagent caps (v2.1.212), which default to 200 and reset on `/clear`.
 
 ### Runtime anti-stall guards
 

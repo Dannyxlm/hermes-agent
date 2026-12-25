@@ -136,7 +136,8 @@ from agent.codex_responses_adapter import (
     _summarize_user_message_for_log,
 )
 from agent.tool_guardrails import (
-    ToolGuardrailDecision, append_tool_result_note, append_toolguard_guidance, toolguard_synthetic_result)
+    ToolGuardrailDecision, append_tool_result_note, append_toolguard_guidance, loop_cap_stop_text,
+    toolguard_synthetic_result)
 from hermes_cli.observability.shared_metrics_harness import record_guardrail_decision, record_guardrail_warnings
 from utils import base_url_host_matches, base_url_hostname, env_float
 
@@ -1350,6 +1351,8 @@ class AIAgent(
 
     def _toolguard_controlled_halt_response(self, decision: ToolGuardrailDecision) -> str:
         # Shown to the user as the reply, so no decision codes; the code stays in result["guardrail"].
+        if cap_text := loop_cap_stop_text(decision):
+            return f"{cap_text} Send `continue` and I'll pick up from here."
         return (
             f"I stopped retrying because I kept running {decision.tool_name or 'the same tool'} "
             f"{decision.count} times without making progress. The last result above shows what "

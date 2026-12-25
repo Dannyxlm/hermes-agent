@@ -315,7 +315,7 @@ def _active(agent: Any) -> bool:
 _GUARD_DETECTORS = {
     **dict.fromkeys(("repeated_exact_failure_steer", "repeated_exact_failure_warning"), "exact_failure"),
     **dict.fromkeys(("idempotent_no_progress_steer", "idempotent_no_progress_warning"), "idempotent_no_progress"),
-    **dict.fromkeys(("same_tool_failure_halt", "same_tool_failure_warning"), "same_tool_failure"),
+    **dict.fromkeys(("same_tool_failure_halt", "same_tool_failure_warning", "helper_no_progress_halt"), "same_tool_failure"),
     "identical_call_streak_steer": "identical_call_streak", "identical_call_streak": "identical_call_streak",
     "identical_cycle_steer": "identical_cycle", "identical_cycle": "identical_cycle",
     "loop_web_search_cap": "web_search_cap", "loop_subagent_cap": "subagent_cap",
