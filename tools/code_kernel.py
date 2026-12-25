@@ -1,14 +1,16 @@
 """Session-persistent Python kernels for execute_code: one child per (owner, mode,
-interpreter, cwd, tool-set), one code cell per call, state survives across calls.
+interpreter, tool-set), one code cell per call, state survives across calls. The session's
+folder is not part of that identity: it travels with each cell and the kernel follows it.
 
 Constraints, in order: (1) SAME security envelope as per-call (``_build_child_env``
 scrubbing, ``_rpc_server_loop`` token + per-cell tool budget, ANSI strip + secret
 redaction) — only lifetime widens. (2) A wedged kernel dies, never hangs the agent:
 timeout/interrupt kills the process tree and drops the registry entry; state loss is
-deliberate (a cell cannot be interrupted in place safely). (3) Env frozen at spawn:
-later passthrough is invisible until ``reset=true`` (the result names the kernel).
+deliberate (a cell cannot be interrupted in place safely) and the owner's next reply
+names it. (3) Env frozen at spawn: later passthrough is invisible until ``reset=true``
+(the result names the kernel).
 
-Wire protocol: one JSON request per stdin line ``{"id", "code"}``; replies framed on
+Wire protocol: one JSON request per stdin line ``{"id", "code", "cwd"}``; replies framed on
 stdout as ``<SENTINEL> <byte-length>\\n<json>`` with a per-kernel random SENTINEL from
 the env. Bytes outside frames are raw fd output attributed to the running cell (calls
 are serialized per kernel). A forged frame can only fake its own cell result.
@@ -38,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
 
 from agent import deadline as agent_deadline
+from agent.redact import redact_sensitive_text
 from tools.code_execution_rpc import dispatch_sandbox_call
 from tools.context import prompt_callback_accessors
 from tools.terminal_tool_result import _cwd_fallback_note
@@ -74,6 +77,8 @@ def _clip(text):
     return (text, False) if len(text) <= _CAPTURE_LIMIT else (text[:_CAPTURE_LIMIT], True)
 
 
+_SESSION_FOLDER = ""
+_FOLDERS_LEFT = set()  # earlier session folders whose modules were not named yet
 _MODULE_RECORDS = {}
 _STDLIB_PREFIX = os.path.dirname(os.__file__) + os.sep
 _INSTALLED_MARKERS = (os.sep + "site-packages" + os.sep, os.sep + "dist-packages" + os.sep)
@@ -111,6 +116,29 @@ def _scan_edited_modules(report):
         return []
 
 
+def _modules_left_behind(old, new):
+    """The session moved from *old* to *new*: name the loaded modules that came from a folder it
+    left. A move into a subfolder stays quiet, but the parent is remembered for the next move."""
+    new = os.path.join(os.path.realpath(new), "")
+    _FOLDERS_LEFT.add(os.path.join(os.path.realpath(old), ""))
+    left = [folder for folder in _FOLDERS_LEFT if not new.startswith(folder)]
+    # A folder under the new one is not behind us yet: its modules still count on the next move out.
+    _FOLDERS_LEFT.difference_update(folder for folder in left if not folder.startswith(new))
+    names, folders = [], set()
+    for name, (_, spec) in _MODULE_RECORDS.items():
+        if name not in sys.modules or name == "hermes_tools":  # ours: it lives in the staging dir
+            continue
+        try:
+            path = os.path.realpath(spec.origin)
+        except Exception:  # anything may sit in sys.modules
+            continue
+        source = max((folder for folder in left if path.startswith(folder)), key=len, default="")
+        if source and not path.startswith(new):
+            names.append(name)
+            folders.add(source)
+    return {"names": sorted(names), "folders": sorted(folders)}
+
+
 def _starting_directory():
     """Where this cell's relative paths resolve: an earlier cell may have moved or removed it."""
     try:
@@ -121,13 +149,23 @@ def _starting_directory():
 
 def run_cell(request, execution_count):
     """Exec one cell; returns (response payload, FULL stdout text)."""
+    global _SESSION_FOLDER
     started_in = _starting_directory()
     out, err = io.StringIO(), io.StringIO()
     status, trace = "ok", ""
     # An imported module keeps the code it was loaded with: name the ones edited on disk since
     # the last cell, so a fix that "still fails" is not mistaken for a wrong fix.
     stale_modules = _scan_edited_modules(True)
+    left_behind = {}
     try:
+        # Follow the session's folder only when it moved: a cell's own os.chdir() stays otherwise.
+        folder = request.get("cwd", "")
+        if folder != _SESSION_FOLDER:
+            os.chdir(folder)
+            if _SESSION_FOLDER:
+                left_behind = _modules_left_behind(_SESSION_FOLDER, folder)
+            _SESSION_FOLDER = folder
+            started_in = _starting_directory()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             exec(compile(request["code"], "<cell>", "exec"), GLOBALS)
     except SystemExit as exc:
@@ -138,7 +176,7 @@ def run_cell(request, execution_count):
     stdout_text, stdout_clipped = _clip(out.getvalue())
     stderr_text, stderr_clipped = _clip(err.getvalue())
     return {
-        "stale_modules": stale_modules,
+        "stale_modules": stale_modules, "left_behind": left_behind,
         "id": request.get("id", ""), "status": status,
         "stdout": stdout_text, "stderr": stderr_text,
         "stdout_clipped": stdout_clipped, "stderr_clipped": stderr_clipped,
@@ -402,6 +440,8 @@ class SessionKernel:
         self.raw, self.stderr = _BoundedBuffer(), _BoundedBuffer()
         self.execution_count, self.last_used = 0, time.monotonic()
         self.cell_authority: Optional[CellAuthority] = None
+        # Why the kernel this one replaces was dropped; reported with the first cell's reply.
+        self.lost_state = ""
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -432,30 +472,47 @@ class SessionKernel:
             shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 
+_MAX_LOST_NOTES = 1000
+
+
 class KernelRegistry:
     """Key -> kernel map plus its lock (shared with the remote registry). Kernels are popped
     under the lock and torn down outside it — teardown may block on the child or the transport."""
 
     def __init__(self, teardown: Callable[[Any], None]):
         self.kernels: dict[tuple, Any] = {}
+        self.lost: dict[tuple, str] = {}  # key -> why its state was dropped, until the owner is told
         self.lock, self._teardown = threading.Lock(), teardown
 
     def shutdown(self, owner: Optional[str] = None, *, owner_matches: Optional[Callable[[str], bool]] = None) -> None:
         """Tear down every kernel, every kernel one owner (key[0]) holds, or every kernel whose owner
         satisfies ``owner_matches``."""
+        def matches(key: tuple) -> bool:
+            return ((owner is None and owner_matches is None) or key[0] == owner
+                    or (owner_matches is not None and owner_matches(key[0])))
         with self.lock:
-            doomed = [self.kernels.pop(key) for key in list(self.kernels)
-                      if (owner is None and owner_matches is None) or key[0] == owner
-                      or (owner_matches is not None and owner_matches(key[0]))]
+            doomed = [self.kernels.pop(key) for key in list(self.kernels) if matches(key)]
+            for key in [key for key in self.lost if matches(key)]:
+                del self.lost[key]
         for kernel in doomed:
             self._teardown(kernel)
 
-    def discard(self, key: tuple, kernel: Any) -> None:
+    def drop(self, key: tuple, lost: str) -> Any:
+        """Pop (caller holds ``lock``) the kernel under *key*, keeping why for its owner's next reply."""
+        self.lost[key] = lost
+        if len(self.lost) > _MAX_LOST_NOTES:  # owners that never come back
+            del self.lost[next(iter(self.lost))]
+        return self.kernels.pop(key)
+
+    def discard(self, key: tuple, kernel: Any, lost: str = "") -> None:
         """Drop *kernel*'s registry entry (only if it is still the one registered under *key* —
-        never a replacement) and tear the kernel down."""
+        never a replacement) and tear the kernel down. *lost*: see ``drop``."""
         with self.lock:
             if self.kernels.get(key) is kernel:
-                self.kernels.pop(key, None)
+                if lost:
+                    self.drop(key, lost)
+                else:
+                    self.kernels.pop(key)
         self._teardown(kernel)
 
 
@@ -750,7 +807,7 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
 def _pop_idle_expired(now: float, idle_timeout: float) -> list[SessionKernel]:
     """Pop (caller holds ``_REGISTRY.lock``) every kernel idle past *idle_timeout*. Kernels with
     attached cells are skipped: the last cell out tears them down."""
-    return [_KERNELS.pop(k) for k in list(_KERNELS)
+    return [_REGISTRY.drop(k, "the kernel sat idle past its time limit") for k in list(_KERNELS)
             if _KERNELS[k].attached == 0 and now - _KERNELS[k].last_used > idle_timeout]
 
 
@@ -766,19 +823,22 @@ def _acquire_kernel(key: tuple, reset: bool, *, pinned: bool = False) -> tuple[S
         kernel = _KERNELS.get(key)
         state_reset = kernel is not None and (reset or kernel.dead())
         if state_reset:
-            dropped = _KERNELS.pop(key)
+            dropped = _REGISTRY.drop(key, "the kernel's process died")
             if dropped.attached == 0:
                 expired.append(dropped)
             kernel = None
         if kernel is None:
             kernel = _KERNELS[key] = SessionKernel(key)
             kernel.pinned = pinned
+            lost = _REGISTRY.lost.pop(key, "")
+            kernel.lost_state = "" if reset else lost
         kernel.last_used = time.monotonic()
         kernel.attached += 1
         unpinned = [k for k in _KERNELS if not _KERNELS[k].pinned]
         by_age = sorted((k for k in unpinned if k != key and _KERNELS[k].attached == 0),
                         key=lambda k: _KERNELS[k].last_used)
-        expired.extend(_KERNELS.pop(k) for k in by_age[: max(0, len(unpinned) - cap)])
+        expired.extend(_REGISTRY.drop(k, "the kernel was closed to make room for newer ones")
+                       for k in by_age[: max(0, len(unpinned) - cap)])
     for doomed in expired:
         doomed.teardown()
     return kernel, state_reset
@@ -864,21 +924,39 @@ def _await_cell(kernel: SessionKernel, timeout: int, is_interrupted) -> tuple[st
         return "success", payload
 
 
-def stale_modules_warning(payload: dict[str, Any]) -> str:
-    """Tell the model which modules this kernel imported before they were edited on disk."""
-    reported = payload.get("stale_modules")
+def _shown_module_names(reported: Any) -> str:
     # The list comes from the cell process: keep only dotted identifiers.
     names = [name for name in (reported if isinstance(reported, list) else [])
              if isinstance(name, str) and len(name) <= 200 and all(part.isidentifier() for part in name.split("."))]
     if not names:
         return ""
-    from agent.redact import redact_sensitive_text
     # Redacted like the cell's stdout: a module name is cell-chosen text.
-    shown = redact_sensitive_text(", ".join(names[:8]), code_file=True) + (
+    return redact_sensitive_text(", ".join(names[:8]), code_file=True) + (
         f" and {len(names) - 8} more" if len(names) > 8 else "")
+
+
+def stale_modules_warning(payload: dict[str, Any]) -> str:
+    """Tell the model which modules this kernel imported before they were edited on disk."""
+    shown = _shown_module_names(payload.get("stale_modules"))
+    if not shown:
+        return ""
     return (f"Edited on disk after this kernel imported it: {shown}. If this cell used it without "
             "reloading, it ran the OLD code. Run importlib.reload(<module>) (and re-import any names "
             "taken from it), or call again with reset=true to start from fresh imports.")
+
+
+def _left_behind_warning(payload: dict[str, Any]) -> str:
+    """Tell the model which modules still come from the folder the session just left."""
+    reported = payload.get("left_behind")
+    if not isinstance(reported, dict):  # it comes from the cell process: its shape is not trusted
+        return ""
+    shown, folders = _shown_module_names(reported.get("names")), reported.get("folders")
+    if not shown or not isinstance(folders, list):
+        return ""
+    came_from = redact_sensitive_text(", ".join(map(str, folders)), code_file=True)
+    # Not importlib.reload: a package's submodules reload from the old folder until the package itself has.
+    return (f"The working directory changed, but this kernel still has modules imported from {came_from}: "
+            f"{shown}. To run the new folder's versions, call again with reset=true.")
 
 
 def _with_stderr(stdout_text: str, stderr_text: str) -> str:
@@ -957,7 +1035,7 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
         return _sanitize_output_text(text)
     if status in ("timeout", "interrupted"):
         # No safe way to interrupt one cell in place: kill the kernel, report the loss, respawn next call.
-        _REGISTRY.discard(key, kernel)
+        _REGISTRY.discard(key, kernel, "a cell timed out" if status == "timeout" else "a cell was interrupted")
     duration = round(time.monotonic() - exec_start, 2)
     kernel.execution_count = int(payload.get("execution_count", kernel.execution_count + 1))
     stderr_raw = kernel.stderr.drain()
@@ -1003,9 +1081,8 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
                 "Cell stdout exceeded the inline cap; head shown. "
                 "Re-run with a narrower output slice for the omitted middle."
             )
-    stale_warning = stale_modules_warning(payload)
-    if stale_warning:
-        result["warning"] = " ".join(filter(None, [result.get("warning"), stale_warning]))
+    for module_warning in filter(None, (stale_modules_warning(payload), _left_behind_warning(payload))):
+        result["warning"] = " ".join(filter(None, [result.get("warning"), module_warning]))
     if status == "timeout":
         message = (f"Cell timed out after {timeout}s; the session kernel was killed and its "
                    "state was lost. The next execute_code call starts a fresh kernel.")
@@ -1024,12 +1101,12 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
             result["hint"] = hint
     elif cell_status == "exit":
         # The cell called sys.exit(): honor it as end-of-kernel.
-        _REGISTRY.discard(key, kernel)
+        _REGISTRY.discard(key, kernel, "a cell called sys.exit()")
         result["kernel"]["ended"] = True
         if cell_stderr:
             result["output"] = _with_stderr(stdout_text, cell_stderr)
     elif status == "error":
-        _REGISTRY.discard(key, kernel)
+        _REGISTRY.discard(key, kernel, "the kernel's process died")
         result.update(exit_code=-1, error="The session kernel died while running the cell"
                       + (": " + stderr_raw.strip() if stderr_raw.strip() else "."))
     elif cell_stderr:
@@ -1055,9 +1132,9 @@ def execute_in_session_kernel(
     session_id: str | None = None, turn_id: str | None = None, conversation_id: str | None = None,
     missing_cwd: str = "",
 ) -> str:
-    """Run one cell in the (owner, mode, python, cwd, tools) session kernel. The owner is the
+    """Run one cell in the (owner, mode, python, tools) session kernel. The owner is the
     session key (``_resolve_owner``), not the per-turn task id, so state survives across turns."""
-    key = (_resolve_owner(task_id) or "", mode, child_python, child_cwd, tuple(sorted(sandbox_tools)))
+    key = (_resolve_owner(task_id) or "", mode, child_python, tuple(sorted(sandbox_tools)))
     exec_start = time.monotonic()
     from agent.delegation_context import is_delegated_child_context
     kernel, state_reset = _acquire_kernel(key, reset, pinned=is_delegated_child_context())
@@ -1099,7 +1176,10 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
             kernel.cell_log_start = len(kernel.tool_call_log)
             kernel.raw.drain(), kernel.stderr.drain()  # raw output leaked between cells belongs to no cell
             kernel.cell_authority = authority
-            kernel.proc.stdin.write((json.dumps({"id": uuid.uuid4().hex, "code": code}) + "\n").encode("utf-8"))
+            # Absolute: the runner would resolve a relative terminal.cwd from its own folder.
+            folder = os.path.abspath(child_cwd) if child_cwd else staging_dir
+            kernel.proc.stdin.write((json.dumps(
+                {"id": uuid.uuid4().hex, "code": code, "cwd": folder}) + "\n").encode("utf-8"))
             kernel.proc.stdin.flush()
             status, payload = _await_cell(kernel, timeout, is_interrupted)
             result = _cell_result(
@@ -1107,12 +1187,18 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
                 timeout=timeout, sandbox_tools=sandbox_tools, reused=reused,
                 state_reset=state_reset, exec_start=exec_start,
             )
+            if kernel.lost_state:
+                notice = (f"Python state from earlier execute_code calls is gone: {kernel.lost_state}. "
+                          "Load the data and imports you need again.")
+                result["warning"] = " ".join(filter(None, [notice, result.get("warning")]))
+                kernel.lost_state = ""
             result.update(_cwd_fallback_fields(missing_cwd, payload.get("cwd"), child_cwd, staging_dir))
             return json.dumps(result, ensure_ascii=False)
         except Exception as exc:  # pragma: no cover - defensive parity with per-call
             from tools.code_execution_tool import _error_result
             logger.error("session kernel failed: %s: %s", type(exc).__name__, exc, exc_info=True)
-            _REGISTRY.discard(key, kernel)
+            _REGISTRY.discard(key, kernel, kernel.lost_state
+                              or ("the kernel failed" if kernel.execution_count else ""))
             return _error_result(str(exc), tool_calls_made=kernel.tool_call_counter[0],
                                  duration=round(time.monotonic() - exec_start, 2))
         finally:

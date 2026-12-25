@@ -158,8 +158,9 @@ Switching mode changes where scripts run and which interpreter runs them, not wh
 ## Persistent session kernel
 
 Calls reuse a Python child for the same session, execution mode, interpreter,
-working directory, and tool set. Imports, variables, and loaded data can persist
-between cells. The child environment is fixed when the kernel starts.
+and tool set. Imports, variables, and loaded data can persist between cells. When
+the session's working directory changes, the same kernel moves there before the
+next cell. The child environment is fixed when the kernel starts.
 
 Pass `reset: true` to discard that kernel state. A timeout or interrupted kernel
 can also lose it. Do not assume that a later terminal environment change is
@@ -195,7 +196,11 @@ What ends a kernel:
 - **`reset=true`.** The agent can pass `reset: true` to discard the kernel's state and start clean. This is also the way to pick up environment changes: a kernel's environment is frozen when it spawns, so a newly allowlisted passthrough variable is invisible until the kernel is reset.
 - **Idle timeout and eviction.** Kernels die with the session, after `code_execution.kernel_idle_timeout` idle seconds (default 1800), or when more than `code_execution.max_session_kernels` (default 4) top-level sessions' kernels are alive and the oldest is evicted (running subagents' kernels do not count against the cap).
 
+When a local kernel was lost since the session's last call (eviction, idle timeout, a crash, a timeout, an interrupt or `sys.exit()`), the next result says so and why in `warning`.
+
 **Edited modules.** A kernel keeps every module it has imported, so after a project file is edited the next cell still runs the code that was loaded earlier. When that happens the result carries a warning naming the edited modules (`warning` on the local kernel, `kernel.warning` on remote backends), and the agent can either `importlib.reload()` them or pass `reset: true`. Kernel state is never discarded for this; standard-library and installed packages are not watched.
+
+**Changed folders.** Modules imported from the old working directory also stay loaded after the session moves to another one. The first cell after the move names them in `warning` (local kernel only). To run the new folder's versions, pass `reset: true`. Moving into a subfolder gives no warning.
 
 The security envelope is the same as a one-shot script: environment scrubbing, the tool whitelist, and the per-call tool budget all apply to every cell, and tool-call authority (approvals, session, allow-list) is rebound on each cell.
 
