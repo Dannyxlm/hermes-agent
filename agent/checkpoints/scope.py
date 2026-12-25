@@ -24,6 +24,14 @@ _DEFAULT_GIT_COUNT_TIMEOUT_SECONDS = 15.0
 _GIT_READ_CHUNK_BYTES = 65536
 
 
+# ``git add`` errors (LC_ALL=C) about one work-tree file; ``path`` is relative to the work tree.
+_UNSTAGEABLE_RE = re.compile(
+    r"""(?:unable to stat '|open\("|pathspec ':\(top,literal\))(?P<path>.+?)"""
+    r"""(?:(?:'|"\)): (?:No such file or directory|Not a directory|Permission denied|Operation not permitted)$"""
+    r"""|' did not match any files$)""",
+    re.MULTILINE,
+)
+
 # Valid git commit hash pattern: 4–64 hex chars (short or full SHA-1/SHA-256).
 _COMMIT_HASH_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 
@@ -57,6 +65,22 @@ def validate_file_path(file_path: str, working_dir: str) -> Optional[str]:
     except ValueError:
         return f"File path escapes the working directory via traversal: {file_path!r}"
     return None
+
+
+def is_unreadable(path: Path) -> bool:
+    """A file at ``path`` that Git could not open: no read permission on it, or none to reach it."""
+    try:
+        mode = os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return stat.S_ISREG(mode) and not os.access(path, os.R_OK)
+
+
+def unstageable_paths(git_stderr: str) -> set[str]:
+    """Paths ``git add`` blames for failing: unreadable or vanished files, never a store, disk or lock error."""
+    return {match.group("path") for match in _UNSTAGEABLE_RE.finditer(git_stderr)}
 
 
 def too_broad(abs_dir: str) -> bool:

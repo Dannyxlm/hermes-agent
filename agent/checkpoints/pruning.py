@@ -21,6 +21,8 @@ from agent.checkpoints.scope import (
     configured_str_list,
     count_dir_files,
     count_dir_files_with_witnesses,
+    is_unreadable,
+    unstageable_paths,
 )
 
 logger = logging.getLogger(__name__)
@@ -225,6 +227,8 @@ def _filter_seed_candidates(
         stripped = rel.rstrip("/")
         if stripped in unborn_set or any(stripped.startswith(u + "/") for u in unborn_set):
             continue
+        if is_unreadable(abs_workdir / rel):
+            continue
         if max_file_size_bytes > 0 and not rel.endswith("/"):
             try:
                 p = abs_workdir / rel
@@ -281,6 +285,7 @@ def stage_seed_chunk(
             working_dir,
             timeout=timeout,
             index_file=index_file,
+            allowed_returncodes={1, 128},  # the caller drops unstageable paths, or logs
         )
     finally:
         try:
@@ -314,6 +319,20 @@ def validate_seed_complete(
     if remaining:
         return False, remaining, f"seed incomplete: {len(remaining)} untracked path(s) remain"
     return True, [], ""
+
+
+def _stageable(paths: list[str], working_dir: str) -> list[str]:
+    root = Path(working_dir)
+    return [path for path in paths if os.path.lexists(root / path) and not is_unreadable(root / path)]
+
+
+def commit_tree(run_git: Callable, store: Path, cwd: str, args: list[str], message: str, **kwargs):
+    """``git commit-tree`` reading ``message`` from a file: a list of uncaptured paths in it can
+    outgrow the kernel's limit for one argument."""
+    with tempfile.TemporaryDirectory(prefix="commit-message-", dir=store) as scratch:
+        message_file = Path(scratch) / "message"
+        message_file.write_bytes(message.rstrip("\n").encode("utf-8", "surrogateescape") + b"\n")
+        return run_git(["commit-tree", *args, "--no-gpg-sign", "-F", str(message_file)], store, cwd, **kwargs)
 
 
 def seed_next_chunk(
@@ -363,11 +382,20 @@ def seed_next_chunk(
     if not candidates:
         return "complete", ""
     chunk = candidates[: max(1, chunk_size)]
-    res = stage_seed_chunk(
-        run_git_result, store, working_dir, index_file, chunk, timeout=timeout,
-    )
-    if not res.ok:
-        return "error", res.stderr or "seed chunk staging failed"
+    staged = _stageable(chunk, working_dir)
+    while staged:
+        res = stage_seed_chunk(run_git_result, store, working_dir, index_file, staged, timeout=timeout)
+        if res.ok:
+            break
+        # Files can vanish, or turn unreadable, after the listing: drop those and only those.
+        left = [path for path in _stageable(staged, working_dir) if path not in unstageable_paths(res.stderr)]
+        if res.timed_out or left == staged:
+            logger.error("Git command failed: git add in %s: %s", working_dir, res.stderr)
+            return "error", res.stderr or "seed chunk staging failed"
+        staged = left
+    if len(staged) < len(chunk):
+        logger.info("Checkpoint seed of %s: %d file(s) vanished while being staged",
+                    working_dir, len(chunk) - len(staged))
     state["staged_batches"] = staged_batches + 1
     state["updated_at"] = time.time()
     write_seed_marker(store, dir_hash, state)
@@ -612,10 +640,12 @@ class Pruner:
                 raise PruneError(f"invalid checkpoint metadata: {sha}")
             tree, author_date, committer_date, message = fields
             tree = (trees or {}).get(tree, tree)
-            args = ["commit-tree", tree, "--no-gpg-sign", "-m", message]
-            if parent is not None:
-                args += ["-p", parent]
-            parent = self._git(args, extra_env={"GIT_AUTHOR_DATE": author_date, "GIT_COMMITTER_DATE": committer_date})
+            args = [tree] if parent is None else [tree, "-p", parent]
+            ok, parent, error = commit_tree(
+                self.run_git, self.store, self.cwd, args, message,
+                extra_env={"GIT_AUTHOR_DATE": author_date, "GIT_COMMITTER_DATE": committer_date})
+            if not ok:
+                raise PruneError(f"checkpoint commit-tree failed: {error}")
             if not parent:
                 raise PruneError("commit-tree returned no checkpoint identity")
         if parent is None:

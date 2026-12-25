@@ -50,24 +50,21 @@ def stage_current(store: Path, working_dir: str, index_file: Path) -> tuple[bool
     from agent.checkpoints import manager as cm
 
     excluded = unborn_paths(store, working_dir, index_file)
-    args = cm._stage_all_args(store.parent, working_dir)
-    if excluded:
-        if "--" not in args:
-            args.append("--")
-        args.extend(exclusion_args(excluded))
-    ok, _, err = cm._run_git(args, store, working_dir, index_file=index_file, timeout=cm._GIT_TIMEOUT * 2)
+    ok, err, _gaps = cm._stage(store, working_dir, index_file, excluded, lambda _path: False)
     return ok, err
 
 
-def checkpoint_exclusions(store: Path, working_dir: str, commit_hash: str) -> list[str]:
+def checkpoint_exclusions(
+    store: Path, working_dir: str, commit_hash: str, marker: str = EXCLUDED_TRAILER,
+) -> list[str]:
     """Read the checkpoint-bound gap even after the nested .git marker disappears."""
     from agent.checkpoints import manager as cm
 
     ok, body, err = cm._run_git(["log", "-1", "--format=%B", commit_hash], store, working_dir)
     if not ok:
         raise OSError(f"Could not inspect checkpoint exclusions: {err}")
-    trailer = next((line[len(EXCLUDED_TRAILER):] for line in reversed(body.splitlines())
-                    if line.startswith(EXCLUDED_TRAILER)), None)
+    trailer = next((line[len(marker):] for line in reversed(body.splitlines())
+                    if line.startswith(marker)), None)
     if trailer is None:
         return []
     try:

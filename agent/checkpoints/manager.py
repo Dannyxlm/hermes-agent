@@ -60,7 +60,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path, PurePosixPath
-from agent.checkpoints import assets
+from agent.checkpoints import assets, staging
 from agent.checkpoints.pruning import (
     DEFAULT_BACKGROUND_SEED_THRESHOLD_BYTES,
     DEFAULT_BACKGROUND_SEED_THRESHOLD_FILES,
@@ -69,6 +69,7 @@ from agent.checkpoints.pruning import (
     PruneError,
     SEED_CHUNK_SIZE,
     clear_seed_marker,
+    commit_tree,
     configured_int,
     dir_size_bytes as _dir_size_bytes,
     format_checkpoint_list,
@@ -85,7 +86,6 @@ from agent.checkpoints.pruning import (
     seed_next_chunk,
     store_lock,
     validate_seed_complete,
-    write_literal_pathspec_file,
 )
 from agent.memory_provider import spawn_context_thread
 from hermes_constants import get_hermes_home
@@ -99,6 +99,7 @@ from agent.checkpoints.scope import (
     count_dir_files,
     count_dir_files_with_witnesses,
     is_immutable_or_readonly,
+    is_unreadable,
     normalize_path as _normalize_path,
     too_broad as _too_broad,
     validate_commit_hash as _validate_commit_hash,
@@ -258,6 +259,15 @@ def _exclude_store_args(base: Path, working_dir) -> list[str]:
     """Literal store exclusion pathspecs, or ``[]`` when not needed."""
     paths = _store_pathspecs(base, working_dir)
     return ["--", *unborn.exclusion_args(paths)] if paths else []
+
+
+def _stage(store: Path, working_dir: str, index_file: Path, excluded: list[str], exceeds_cap) -> tuple[bool, str, list[str]]:
+    """Stage all but ``excluded``, oversize and unreadable paths: ``(ok, error, unreadable paths)``."""
+    return staging.stage_all(
+        _run_git, store, str(_normalize_path(working_dir)), index_file,
+        add_args=_stage_all_args(store.parent, working_dir), exclude_args=_exclude_store_args(store.parent, working_dir),
+        excluded=excluded, store_paths=_store_pathspecs(store.parent, working_dir),
+        exceeds_cap=exceeds_cap, timeout=_GIT_TIMEOUT * 2)
 
 
 def _compare_args(base: Path, working_dir) -> list[str]:
@@ -420,6 +430,7 @@ def _git_env(
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_SYSTEM"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["LC_ALL"] = "C"  # ``staging`` reads which file an error is about
     return env
 
 
@@ -969,6 +980,7 @@ class CheckpointManager:
         self.skip_paths = configured_skip_paths(cfg, skip_paths)
         self._checkpointed_dirs: set[str] = set()
         self._warned_unborn: set[tuple[str, tuple[str, ...]]] = set()
+        self._warned_unreadable: set[tuple[str, tuple[str, ...]]] = set()
         self._last_status: dict[str, dict] = {}
         self._seed_threads: dict[str, threading.Thread] = {}
         self._seed_threads_lock = threading.Lock()
@@ -1072,10 +1084,11 @@ class CheckpointManager:
         """Classify files changed since ``commit_hash`` for a safe restore.
 
         Returns ``{"success", "restore": [rel...], "skipped": [rel...],
-        "error"?}`` where ``restore`` lists files whose current content
+        "unreadable", "error"?}`` where ``restore`` lists files whose current content
         still matches what Hermes last wrote (per the agent-write ledger)
         and ``skipped`` lists files the user hand-edited after Hermes'
-        last write or that Hermes never wrote at all.
+        last write or that Hermes never wrote at all. ``unreadable`` ones are
+        neither: nothing can tell whose content they hold, nor save it first.
         """
         hash_err = _validate_commit_hash(commit_hash)
         if hash_err:
@@ -1113,12 +1126,16 @@ class CheckpointManager:
             # not written any files here since the ledger was introduced).
             # Signal callers to fall back to a full restore rather than
             # skipping every file.
-            return {"success": True, "restore": [], "skipped": [],
+            return {"success": True, "restore": [], "skipped": [], "unreadable": [],
                     "ledger_empty": True}
         restore: list[str] = []
         skipped: list[str] = []
+        unreadable: list[str] = []
         for rel in filter(None, names_out.split("\x00")):
             abs_path = Path(abs_dir) / rel
+            if is_unreadable(abs_path):
+                unreadable.append(rel)
+                continue
             entry = ledger.get(str(abs_path))
             recorded = entry.get("sha256") if isinstance(entry, dict) else None
             if recorded is None:
@@ -1135,7 +1152,7 @@ class CheckpointManager:
                 restore.append(rel)
             else:
                 skipped.append(rel)
-        return {"success": True, "restore": restore, "skipped": skipped}
+        return {"success": True, "restore": restore, "skipped": skipped, "unreadable": unreadable}
 
     def ensure_checkpoint(self, working_dir: str, reason: str = "auto") -> bool:
         """Take a checkpoint if enabled and not already done this turn.
@@ -1364,7 +1381,8 @@ class CheckpointManager:
         are left untouched, and only Hermes-authored changes are reverted.
         The result gains ``skipped_user_edits`` listing the preserved paths,
         ``skipped_oversize`` listing paths kept because the size cap excluded
-        them from every checkpoint, and — only when a delete failed —
+        them from every checkpoint, ``skipped_unreadable`` (in every mode) listing paths kept
+        because this checkpoint or the pre-rollback one could not read them, and — only when a delete failed —
         ``failed_deletes`` listing paths that could not be removed. Images, audio, video and
         archives (``assets``) are never written or deleted unless ``file_path`` names one.
         """
@@ -1427,7 +1445,12 @@ class CheckpointManager:
         # Writing one of these entries back would remove the directory now at its path, and the
         # pre-rollback snapshot cannot hold the images or audio inside it.
         asset_dirs = assets.dirs_holding_assets(tree_out, abs_dir)
-        kept = sorted({*excluded, *asset_dirs})
+        # Nor can it save what is unreadable now; what this checkpoint could not read, it does not hold.
+        unreadable = staging.restore_gaps(
+            _run_git, store, abs_dir, tree_out,
+            unborn.checkpoint_exclusions(store, abs_dir, commit_hash, staging.UNREADABLE_TRAILER),
+            _exclude_store_args(store.parent, abs_dir))
+        kept = sorted({*excluded, *asset_dirs, *unreadable})
 
         skipped_user_edits: list[str] = []
         kept_oversize: list[str] = []
@@ -1442,22 +1465,24 @@ class CheckpointManager:
                 # the classic full restore rather than restoring nothing.
                 restore_paths = None
             else:
+                unreadable = sorted({*unreadable, *plan["unreadable"]})
                 restore_paths = [p for p in plan["restore"] if not unborn.contains_path(kept, p)]
                 skipped_user_edits = plan["skipped"]
                 if not restore_paths:
                     return {
                         "success": True,
                         "restored_to": commit_hash[:8],
-                        "reason": assets.disclose(
-                            unborn.disclose("nothing to restore among captured files", excluded), asset_dirs),
+                        "reason": assets.disclose(unborn.disclose(staging.disclose(
+                            "nothing to restore among captured files", unreadable), excluded), asset_dirs),
                         "directory": abs_dir,
                         "restored_files": [],
                         "skipped_user_edits": skipped_user_edits,
                         "skipped_oversize": [],
+                        "skipped_unreadable": unreadable,
                     }
 
         selected_paths = assets.filter_selection(
-            unborn.filter_selection(selected_paths, excluded), file_path, asset_dirs)
+            unborn.filter_selection(selected_paths, excluded + unreadable), file_path, asset_dirs)
         if restore_paths is None and selected_paths is None:
             assets.require_restorable(tree_out, kept)
 
@@ -1560,8 +1585,9 @@ class CheckpointManager:
         result = {
             "success": True,
             "restored_to": commit_hash[:8],
-            "reason": assets.disclose(unborn.disclose(reason, excluded), asset_dirs),
+            "reason": assets.disclose(unborn.disclose(staging.disclose(reason, unreadable), excluded), asset_dirs),
             "directory": abs_dir,
+            "skipped_unreadable": unreadable,
         }
         if file_path:
             result["file"] = file_path
@@ -1770,8 +1796,9 @@ class CheckpointManager:
     def _seed_and_stage_all(
         self, store: Path, working_dir: str, index_file: Path, dir_hash: str,
         reason: str, excluded: list[str], *, use_chunked_seed: bool,
-    ) -> tuple[bool, str]:
-        """Stage files (chunked with seed marker when unseeded/resuming) and validate tree."""
+    ) -> tuple[bool, str, list[str]]:
+        """Stage files (chunked with seed marker when unseeded/resuming) and validate tree:
+        ``(ok, error, unreadable paths left out)``."""
         if use_chunked_seed:
             while True:
                 step, step_err = seed_next_chunk(
@@ -1784,24 +1811,24 @@ class CheckpointManager:
                     chunk_size=SEED_CHUNK_SIZE,
                 )
                 if step == "error":
-                    return False, step_err
+                    return False, step_err, []
                 if step == "complete":
                     break
-        ok, err = self._stage_with_oversize_preflight(store, working_dir, index_file, excluded)
+        ok, err, unreadable = _stage(store, working_dir, index_file, excluded, self._exceeds_size_cap)
         if not ok:
-            return False, err
+            return False, err, []
         if self.max_file_size_mb > 0 and not self._drop_oversize_from_index(store, working_dir, index_file):
-            return False, "oversize index cleanup failed"
+            return False, "oversize index cleanup failed", []
         if use_chunked_seed:
             valid, _remaining, v_err = validate_seed_complete(
                 _run_git_result, store, working_dir, index_file,
                 exclude_store_args=_exclude_store_args(store.parent, working_dir),
-                excluded_unborn=excluded,
+                excluded_unborn=excluded + unreadable,
                 max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
             )
             if not valid:
-                return False, v_err
-        return True, ""
+                return False, v_err, []
+        return True, "", unreadable
 
     def _take(
         self,
@@ -1850,13 +1877,14 @@ class CheckpointManager:
         unborn.warn_once(self, working_dir, excluded)
 
         use_chunked = (not ref_commit) or seeding
-        ok, err = self._seed_and_stage_all(
+        ok, err, unreadable = self._seed_and_stage_all(
             store, working_dir, index_file, dir_hash, reason, excluded, use_chunked_seed=use_chunked,
         )
         if not ok:
             logger.debug("Checkpoint git-add failed: %s", err)
             self._record_status(working_dir, "error", error=err)
             return False
+        staging.warn_once(self._warned_unreadable, working_dir, unreadable)
 
         ref_commit = _ref_tip(store, working_dir, ref)
         has_ref = bool(ref_commit)
@@ -1898,13 +1926,11 @@ class CheckpointManager:
                         working_dir, ", ".join(nested_repos))
             reason = " ".join(line.strip() for line in reason.splitlines() if line.strip()) + _uncaptured_note(nested_repos)
 
-        reason = unborn.disclose(reason, excluded)
-        message = f"{reason}\n\n{TAKEN_AT_TRAILER}: {time.time():.6f}\n{unborn.EXCLUDED_TRAILER}{json.dumps(excluded)}"
-        commit_args = (
-            ["commit-tree", tree_sha, "-p", ref_commit, "-m", message, "--no-gpg-sign"]
-            if has_ref else ["commit-tree", tree_sha, "-m", message, "--no-gpg-sign"]
-        )
-        ok_commit, new_sha, err = _run_git(commit_args, store, working_dir, index_file=index_file)
+        reason = unborn.disclose(staging.disclose(reason, unreadable), excluded)
+        message = (f"{reason}\n\n{TAKEN_AT_TRAILER}: {time.time():.6f}\n{unborn.EXCLUDED_TRAILER}{json.dumps(excluded)}"
+                   f"\n{staging.UNREADABLE_TRAILER}{json.dumps(unreadable)}")
+        commit_args = [tree_sha, "-p", ref_commit] if has_ref else [tree_sha]
+        ok_commit, new_sha, err = commit_tree(_run_git, store, working_dir, commit_args, message, index_file=index_file)
         if not ok_commit or not new_sha:
             logger.debug("Checkpoint commit-tree failed: %s", err)
             self._record_status(working_dir, "error", error=err)
@@ -1939,64 +1965,6 @@ class CheckpointManager:
             return path.stat().st_size > cap
         except OSError:
             return False
-
-    def _stage_with_oversize_preflight(
-        self, store: Path, working_dir: str, index_file: Path, excluded: Optional[list[str]] = None,
-    ) -> tuple[bool, str]:
-        """Stage without opening oversize files or uncaptured unborn repositories."""
-        if excluded is None:
-            excluded = unborn.unborn_paths(store, working_dir, index_file)
-        add_args = _stage_all_args(store.parent, working_dir)
-        if excluded:
-            if "--" not in add_args:
-                add_args.append("--")
-            add_args.extend(unborn.exclusion_args(excluded))
-        oversize_pathspec: Optional[Path] = None
-        if self.max_file_size_mb > 0:
-            oversize = self._oversize_paths_for_staging(store, working_dir, index_file)
-            if oversize is None:
-                return False, "oversize preflight failed"
-            if oversize:
-                # git refuses command-line pathspecs beside --pathspec-from-file, so the
-                # store self-exclusion rides in the same file.
-                oversize_pathspec = self._write_oversize_pathspec(
-                    oversize + excluded + _store_pathspecs(store.parent, working_dir))
-                add_args = ["add", "-A"]
-                add_args.extend([
-                    f"--pathspec-from-file={oversize_pathspec}",
-                    "--pathspec-file-nul",
-                ])
-        try:
-            ok, _, err = _run_git(
-                add_args, store, working_dir,
-                timeout=_GIT_TIMEOUT * 2, index_file=index_file,
-            )
-            return ok, err
-        finally:
-            if oversize_pathspec is not None:
-                _unlink_quiet(oversize_pathspec)
-
-    def _oversize_paths_for_staging(
-        self, store: Path, working_dir: str, index_file: Path,
-    ) -> Optional[list[str]]:
-        """Return tracked or untracked paths that Git must not open for staging."""
-        ok, stdout, _ = _run_git(
-            ["ls-files", "--cached", "--others", "--exclude-standard", "-z",
-             *_exclude_store_args(store.parent, working_dir)],
-            store, working_dir, index_file=index_file,
-        )
-        if not ok:
-            return None
-        abs_workdir = _normalize_path(working_dir)
-        return [
-            rel for rel in stdout.split("\x00")
-            if rel and self._exceeds_size_cap(abs_workdir / rel)
-        ]
-
-    @staticmethod
-    def _write_oversize_pathspec(paths: list[str]) -> Path:
-        """Write NUL-delimited literal excludes suitable for ``git add``."""
-        return write_literal_pathspec_file(paths, exclude=True)
 
     def _drop_oversize_from_index(
         self, store: Path, working_dir: str, index_file: Path,
