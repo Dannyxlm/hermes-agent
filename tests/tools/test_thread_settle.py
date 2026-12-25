@@ -11,6 +11,7 @@ from gateway.owner_identity import host_owner_subject
 from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_contract import SessionRef
 from gateway.session_controls import AuthorityConnection
+from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority._admission_store import (
     claim_session_input,
     settle_session_input,
@@ -260,3 +261,86 @@ def test_thread_settle_when_done_on_idle_thread_settles_immediately(owner_env):
         assert rec is not None
         assert rec.settled is True
         assert rec.settle_after_run is None
+
+
+@pytest.mark.parametrize("when_done", [False, True])
+def test_settling_an_archived_thread_succeeds_without_asking_the_owner(owner_env, when_done):
+    """Archived is already out of the chat list, and the owner refuses to settle an archived chat, so the tool
+    says so instead of failing. One that still works stays busy, ``when_done`` or not: nothing could be armed, and
+    its turn may bring it back into the list."""
+    env = owner_env
+    _add_thread(env, "worker-gone")
+    with open_persistence(profile_scope(home=env.home)) as store:
+        assert store.sessions.set_archived("worker-gone", True)
+
+    res = _call(action="settle", thread_id="worker-gone", when_done=when_done)
+    assert res["success"] is True, res
+    assert (res["archived"], res["settled"], res["settle_after_run"]) == (True, False, False)
+    assert "archived" in res["note"]
+    assert env.calls == []
+
+    with open_persistence(profile_scope(home=env.home)) as store:
+        rec = store.sessions.get("worker-gone")
+        assert rec is not None
+        assert (rec.archived, rec.settled) == (True, False)
+
+    admit_session_input(
+        env.db,
+        epoch=env.authority.epoch,
+        principal_id=env.subject,
+        session_id="worker-gone",
+        request_id="thread-late",
+        payload={"text": "still going"},
+        intent="queue",
+    )
+    busy = _call(action="settle", thread_id="worker-gone", when_done=when_done)
+    assert busy["error"] == "thread_busy" and "archived" in busy["message"], busy
+    assert env.calls == []
+
+
+@pytest.mark.parametrize("others", [(), ("wake",), ("wake", "dannys")])
+def test_stopping_a_paused_thread_never_runs_what_the_lead_queued_and_says_what_else_will(owner_env, monkeypatch, others):
+    """Clearing the turn a restart cut off lets the queue move, so the lead's queued messages are withdrawn first:
+    otherwise the oldest one starts, days late. Turns the lead didn't send are not its to withdraw; they run next,
+    so the thread is not reported idle."""
+    env = owner_env
+    _add_thread(env, "worker-cut")
+    for name in ("thread-cut", "thread-stale-1", *others, "thread-stale-2"):
+        admit_session_input(
+            env.db,
+            epoch=env.authority.epoch,
+            principal_id=env.subject,
+            session_id="worker-cut",
+            request_id=name,
+            payload={"text": name},
+            intent="queue",
+        )
+    cut = claim_session_input(env.db, epoch=env.authority.epoch, session_id="worker-cut")
+    assert isinstance(cut, dict)
+    env.db._write_sql("UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (cut["admission_id"],))
+
+    ran = []
+
+    def drain(ref):  # what the owner does whenever the queue may move: claim its head, or stay paused behind it
+        try:
+            claimed = claim_session_input(env.db, epoch=env.authority.epoch, session_id=ref.session_id)
+        except AuthorityRefusal as exc:
+            assert exc.reason == "unknown_execution"
+            return
+        if isinstance(claimed, dict):
+            ran.append(claimed["request_id"])
+
+    monkeypatch.setattr(env.authority, "_schedule", drain)
+    stopped = _call(action="stop", thread_id="worker-cut")
+    assert stopped["success"] is True, stopped
+    assert ran == list(others[:1])
+    assert stopped["cleared_paused"] == [cut["admission_id"]]
+    assert len(stopped["cancelled_queued"]) == 2
+
+    settled = _call(action="settle", thread_id="worker-cut")
+    if others:
+        assert stopped["status"] == "queued" and stopped["note"].startswith(f"{len(others)} queued turn"), stopped
+        assert settled["error"] == "thread_busy", settled
+    else:
+        assert stopped["status"] == "idle" and "note" not in stopped, stopped
+        assert settled["success"] is True and settled["settled"] is True, settled

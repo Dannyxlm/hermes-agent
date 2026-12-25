@@ -296,7 +296,9 @@ async def _with_owner(home: Path, subject: str, fn):
                                    subject=None if subject == host_owner_subject() else subject) as client:
             return await fn(client)
     except GatewayRPCError as exc:
-        raise ThreadError("owner_refused", f"The gateway refused the request: {exc}") from exc
+        # Which check fired: the code alone names none.
+        check = exc.data.get("detail") or exc.data.get("field") or ", ".join(map(str, exc.data.get("fields") or ()))
+        raise ThreadError("owner_refused", f"The gateway refused the request: {exc}{f' ({check})' if check else ''}") from exc
     except GatewayClientError as exc:
         raise ThreadError("owner_unavailable", str(exc)) from exc
 
@@ -1032,19 +1034,24 @@ def _stop(caller: Caller, args: dict) -> dict:
         rows = _rows(thread)
         queued = [row for row in rows if row["status"] == "queued" and ts.tool_sent(row)]
         running = next((row for row in rows if row["status"] == "started"), None)
-        cleared = await _clear_paused(client, at, rows, force)
-        _handed_back(caller, ts.briefs_of(rows, cleared))
         cancelled = []
         for row in queued:
             receipt = await client.rpc("prompt.cancel", session_id=at.session_id, admission_id=row["admission_id"])
             if receipt.get("status") == "terminal":
                 cancelled.append(row["admission_id"])
         _handed_back(caller, cancelled)
+        # Last: the queue moves again once its paused head is cleared, and would run what was still queued there.
+        cleared = await _clear_paused(client, at, rows, force)
+        _handed_back(caller, ts.briefs_of(rows, cleared))
         out: dict = {"cancelled_queued": cancelled}
         if cleared:
             out["cleared_paused"] = cleared
         interrupted = None
-        if running is None or not snap.get("running"):
+        left = sum(row["status"] == "queued" and not ts.tool_sent(row) for row in rows) if cleared else 0
+        if left:
+            out.update(status="queued", note=f"{left} queued turn{'' if left == 1 else 's'} you didn't send stayed in "
+                       "the queue and will run now that it moves again.")
+        elif running is None or not snap.get("running"):
             out["status"] = "idle"
         elif not (ts.thread_owned(running) or force):
             out.update(status="running", note="The user's own turn is running there, so it was left alone (force=true stops it).")
@@ -1099,11 +1106,23 @@ def _settle(caller: Caller, args: dict) -> dict:
     _require_own(caller, thread, "settle")
     when_done = args.get("when_done") is True
     status = ts.thread_status(_rows(thread))
+    if status in ts.WORKING and thread.archived:  # the owner can't arm a settle on it, and its turn may unarchive it
+        raise ThreadError("thread_busy", "That thread is archived but still working: wait for it or stop it first.")
     if status in ts.WORKING and not when_done:
         raise ThreadError(
             "thread_busy",
             "That thread is still working: wait for it, stop it first, or pass when_done=true to settle once its turn finishes.",
         )
+    if thread.archived:  # further out of the list than settled, and the owner refuses to settle it
+        return {
+            "thread_id": thread.handle(caller),
+            "title": thread.title,
+            "status": status,
+            "archived": True,
+            "settled": False,
+            "settle_after_run": False,
+            "note": "Already archived, so it is out of the chat list and there is nothing to settle. You can still read it.",
+        }
     settled_note = (
         "Settled: out of the active chat list, still visible in Family and Search, "
         "and reopens automatically on any new message."
