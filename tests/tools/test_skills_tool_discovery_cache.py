@@ -141,23 +141,17 @@ def test_a_folder_that_could_not_be_listed_is_tried_again(tmp_path, monkeypatch)
 def test_callers_arriving_together_share_one_scan(tmp_path, monkeypatch):
     _write_skill(tmp_path, "cat-a", "skill-one")
     reads, real = [], st._read_skill_text
-    arrived = threading.Barrier(11)
+    second_scan = threading.Event()
 
     def slow(path, *a, **k):
         reads.append(path)
-        if len(reads) == 1:
-            arrived.wait(timeout=30)  # the first scan is still reading when the other nine ask
+        if len(reads) > 1:
+            second_scan.set()
+        second_scan.wait(timeout=1)  # the first scan stays open for any other to start
         return real(path, *a, **k)
-
-    def ask(first):
-        if not first:
-            arrived.wait(timeout=30)
-        return st.find_all_skills()
 
     monkeypatch.setattr(st, "_read_skill_text", slow)
     with ThreadPoolExecutor(10) as pool:
-        waiting = [pool.submit(ask, i == 0) for i in range(10)]
-        arrived.wait(timeout=30)
-        answers = [each.result(timeout=30) for each in waiting]
+        answers = list(pool.map(lambda _: st.find_all_skills(), range(10)))
     assert all([s["name"] for s in answer] == ["skill-one"] for answer in answers)
     assert len(reads) == 1
