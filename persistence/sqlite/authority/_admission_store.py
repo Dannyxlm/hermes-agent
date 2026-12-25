@@ -25,6 +25,7 @@ from session_rules.launches import is_brief
 from ..conversation._store.launch_waits import (
     adopt_waits_on_conn, cancelled_follow_ups_on_conn, clear_stop_fence_on_conn, end_root_on_conn,
     link_continuation_on_conn, root_of_on_conn)
+from ..conversation._store.compression import _compression_lineage_on
 from ._admission_owner import authorize_admission, close_discarded_turn
 from ._runtime import (
     _CANCEL_QUEUED,
@@ -154,6 +155,16 @@ def find_session_admission(holder, *, principal_id: str, session_id: str, reques
     with holder._read_ctx() as conn:
         return _row(conn.execute('SELECT * FROM session_admissions WHERE principal_id=? AND target_session_id=? '
                                  'AND request_id=?', (principal_id, session_id, request_id)).fetchone())
+
+
+def find_lineage_admission(holder, *, principal_id: str, session_id: str, request_id: str) -> dict | None:
+    """``find_session_admission`` over the compression lineage: each target is one probe of the same UNIQUE key."""
+    with holder._read_ctx() as conn:
+        lineage = _compression_lineage_on(holder, conn, session_id) or [session_id]
+        return _row(conn.execute(
+            'SELECT * FROM session_admissions WHERE principal_id=? AND request_id=? '
+            f"AND target_session_id IN ({','.join('?' * len(lineage))}) ORDER BY seq DESC LIMIT 1",
+            (principal_id, request_id, *lineage)).fetchone())
 
 
 def list_session_admissions(holder, *, session_id: str, pending_only: bool = True) -> list[dict]:

@@ -4003,6 +4003,24 @@
       }
     },
     {
+      "name": "prompt.submission_receipt",
+      "summary": "What became of an identified prompt.submit, also after a reconnect or a backend restart.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/PromptSubmissionReceiptParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/PromptSubmissionReceiptResult"
+        }
+      }
+    },
+    {
       "name": "prompt.submit",
       "summary": "Send a user turn to a live session; busy sessions queue / steer / redirect instead of refusing.",
       "params": [
@@ -36359,6 +36377,18 @@
               }
             ],
             "default": null
+          },
+          "submission_id_receipt": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Id Receipt"
           }
         },
         "required": [
@@ -38329,6 +38359,18 @@
             ],
             "default": null,
             "title": "Input Id"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Id"
           },
           "accepted": {
             "title": "Accepted",
@@ -48994,6 +49036,136 @@
         "title": "PromptResponseResult",
         "type": "object"
       },
+      "PromptSubmissionReceiptParams": {
+        "additionalProperties": false,
+        "description": "``session_id`` (runtime or stored) narrows the lookup to that chat. The receipt is durable, so neither the\nsession nor the backend that took the message needs to be running.",
+        "properties": {
+          "submission_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Submission Id",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          }
+        },
+        "required": [
+          "submission_id"
+        ],
+        "title": "PromptSubmissionReceiptParams",
+        "type": "object"
+      },
+      "PromptSubmissionReceiptResult": {
+        "additionalProperties": false,
+        "properties": {
+          "submission_id": {
+            "title": "Submission Id",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/PromptSubmissionStatus"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Id"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Admission Id"
+          },
+          "user_message_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "User Message Id"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Error Message"
+          }
+        },
+        "required": [
+          "submission_id",
+          "status"
+        ],
+        "title": "PromptSubmissionReceiptResult",
+        "type": "object"
+      },
+      "PromptSubmissionStatus": {
+        "enum": [
+          "accepted",
+          "pending",
+          "refused",
+          "interrupted",
+          "not_found"
+        ],
+        "title": "PromptSubmissionStatus",
+        "type": "string"
+      },
       "PromptSubmitParams": {
         "additionalProperties": false,
         "description": "``text`` is normally a string; the relay / hosted paths may hand a structured (parts list)\npayload, and the busy path renders it. Truncation (rewind / edit / regenerate) needs explicit\nconsent: ``confirm_truncate`` plus one durable target (``truncate_before_row_id`` preferred,\n``truncate_before_message_id``, or the legacy ``truncate_before_user_ordinal``).",
@@ -49229,6 +49401,20 @@
             ],
             "default": null,
             "title": "Attachment Operation Ids"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Id"
           }
         },
         "required": [
@@ -49367,6 +49553,18 @@
             ],
             "default": null,
             "title": "Input Id"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Id"
           }
         },
         "title": "PromptSubmitResult",
@@ -49377,7 +49575,9 @@
           "streaming",
           "queued",
           "steered",
-          "redirected"
+          "redirected",
+          "pending",
+          "interrupted"
         ],
         "title": "PromptSubmitStatus",
         "type": "string"

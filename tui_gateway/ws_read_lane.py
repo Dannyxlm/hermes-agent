@@ -58,6 +58,7 @@ READ_METHODS = {
     "mobile.capabilities": FAST, "mobile.bots": FAST, "mobile.snapshot": FAST, "session.info": FAST,
     "inbox.list": FAST,
     "groups.list": SLOW, "pet.info": FAST, "config.get": FAST,
+    "prompt.submission_receipt": FAST,
     "free_tier.status": FAST, "approval.pending": FAST, "session.worktrees": FAST,
     # projects.tree can reconcile discovery and must stay on the serial lane.
     "files.index": SLOW, "links.index": SLOW,
@@ -81,6 +82,12 @@ _POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2 * sum(LEGACY_LIMITS.
 
 def is_read(req: Any) -> bool:
     return isinstance(req, dict) and req.get("method") in READ_METHODS
+
+
+def answers_at_once(req: Any) -> bool:
+    """A submission's receipt overtakes the lane: it is asked because the submit, or a frame before it, is stuck
+    there. It reads durable state, so it depends on no frame of this socket."""
+    return isinstance(req, dict) and req.get("method") == "prompt.submission_receipt"
 
 
 def needs_restore(req, connection):

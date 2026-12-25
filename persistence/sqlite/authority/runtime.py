@@ -31,12 +31,13 @@ from persistence.authority.runtime import (
     RoomGenerations,
     SessionRuntimeState,
     StoredDeferredPick,
+    SubmissionKey,
 )
 from persistence.authority.vocabulary import OwnerRule
 from persistence.core.identity import SessionId
 
 from .._backend import SQLiteStore, register_repository
-from . import _local_receipts, _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement
+from . import _local_receipts, _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement, _submission_receipts
 from ._runtime import refused
 
 __all__ = ["SQLiteSessionRuntimeRepository"]
@@ -90,6 +91,20 @@ class SQLiteSessionRuntimeRepository:
         self, session_id: str, classify: Callable[[dict[str, Any]], Literal["live", "lost", "unsettled"]],
     ) -> list[dict[str, Any]]:
         return _local_receipts.reconcile(self._store.holder(), session_id, classify)
+
+    def claim_submission(self, key: SubmissionKey, fields: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        with refused():
+            return _submission_receipts.claim(self._store.holder(), key, fields)
+
+    def update_submission(self, key: SubmissionKey, changes: Mapping[str, Any], *, expected: tuple[str, ...],
+                          writer_boot_id: str | None = None) -> dict[str, Any] | None:
+        with refused():
+            return _submission_receipts.update(self._store.holder(), key, changes, expected=expected,
+                                               writer_boot_id=writer_boot_id)
+
+    def release_submission(self, key: SubmissionKey, *, writer_boot_id: str) -> bool:
+        with refused():
+            return _submission_receipts.release(self._store.holder(), key, writer_boot_id=writer_boot_id)
 
     def begin_epoch(self, *, instance_id: str) -> int:
         with refused():
@@ -275,6 +290,10 @@ class SQLiteSessionRuntimeRepository:
                                                   admission_epoch=admission_epoch, reason=reason)
 
     # Reads
+
+    def submission(self, key: SubmissionKey) -> dict[str, Any] | None:
+        with refused():
+            return _submission_receipts.get(self._store.holder(), key)
 
     def current_epoch(self) -> int | None:
         with refused():

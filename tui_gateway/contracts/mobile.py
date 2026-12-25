@@ -50,6 +50,8 @@ class MobileCapabilitiesResult(Result):
     max_roster_limit: int
     video_upload: VideoUploadLimits | None = None
     human_input: MobileHumanInputCapability | None = None
+    # ``prompt.submit`` takes ``submission_id`` and ``prompt.submission_receipt`` answers for it.
+    submission_id_receipt: bool | None = None
 
 
 class MobileBotsParams(Params):

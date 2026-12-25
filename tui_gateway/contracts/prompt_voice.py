@@ -59,6 +59,10 @@ class PromptSubmitParams(SessionParams):
     image_paths: list[str] | None = None
     # Identified uploads are private to these operations and never join the implicit queue.
     attachment_operation_ids: list[str] | None = None
+    # The sender's own id for this message (``mobile.capabilities`` ``submission_id_receipt``): the answer comes
+    # within 15 seconds, ``pending`` if need be, a resend under the same id never runs a second turn, and
+    # ``prompt.submission_receipt`` tells what became of it.
+    submission_id: str | None = Field(default=None, min_length=1, max_length=128)
     # In-process only: injected by the hosted-room / bot-relay handlers, never accepted from a
     # client (a client dict for ``_turn_author`` answers 4124). Excluded from the rendered wire.
     hosted_task: JsonValue | None = Field(default=None, exclude=True, alias="_hosted_task")
@@ -73,6 +77,10 @@ class PromptSubmitStatus(WireEnum):
     queued = "queued"
     steered = "steered"
     redirected = "redirected"
+    # Identified sends only. ``pending``: no outcome yet, ask ``prompt.submission_receipt``. ``interrupted``: an
+    # earlier copy was lost with the backend, and whether it ran is unproven; it is never rerun under this id.
+    pending = "pending"
+    interrupted = "interrupted"
 
 
 class PromptSubmitResult(Result):
@@ -93,10 +101,42 @@ class PromptSubmitResult(Result):
     admission_id: str | None = None
     forwarded: bool | None = None
     input_id: str | None = None  # durable legacy queue restart-cancellation receipt
+    submission_id: str | None = None  # echoes an identified send
 
 
 method("prompt.submit", params=PromptSubmitParams, result=PromptSubmitResult,
        doc="Send a user turn to a live session; busy sessions queue / steer / redirect instead of refusing.")
+
+
+class PromptSubmissionReceiptParams(Params):
+    """``session_id`` (runtime or stored) narrows the lookup to that chat. The receipt is durable, so neither the
+    session nor the backend that took the message needs to be running."""
+
+    submission_id: str = Field(min_length=1, max_length=128)
+    session_id: str | None = None
+    profile: str | None = None
+
+
+class PromptSubmissionStatus(WireEnum):
+    accepted = "accepted"  # a turn ran, runs or will run it
+    pending = "pending"  # still being decided: ask again
+    refused = "refused"  # nothing ran; the same id may be sent again
+    interrupted = "interrupted"  # lost with its backend, outcome unproven: never rerun automatically
+    not_found = "not_found"  # never arrived, was refused before anything was saved, or is not this sender's
+
+
+class PromptSubmissionReceiptResult(Result):
+    submission_id: str
+    status: PromptSubmissionStatus
+    session_id: str | None = None  # the stored session that holds the message
+    admission_id: str | None = None  # the owner's admission, for a message the gateway's queue took
+    user_message_id: int | None = None  # the stored user row, when it was written at submit
+    error_code: int | None = None
+    error_message: str | None = None
+
+
+method("prompt.submission_receipt", params=PromptSubmissionReceiptParams, result=PromptSubmissionReceiptResult,
+       doc="What became of an identified prompt.submit, also after a reconnect or a backend restart.")
 
 
 class PromptSuggestionShownParams(SessionParams):

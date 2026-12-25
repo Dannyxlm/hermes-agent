@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from hermes_cli.route_metrics import rpc_info_mark, rpc_info_stage
+from tui_gateway.submission_receipts import Submission, current as current_submission
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,7 @@ def forwardable(refusal: Any, session: dict, text: Any, params: dict) -> bool:
     if getattr(refusal, "ledger_status", None) not in FORWARDABLE_LEDGER_STATES:
         return False
     return (isinstance(text, str) and bool(text.strip()) and not session.get("attached_images")
+            and not params.get("attachment_operation_ids") and not params.get("image_paths")
             and not any(params.get(key) is not None for key in (
                 "truncate_before_user_ordinal", "truncate_before_row_id", "truncate_before_message_id")))
 
@@ -127,11 +129,30 @@ def _payload_for(event_type: str, payload: Any) -> dict | None:
 
 
 class _Relay:
-    def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit):
+    def __init__(self, sid: str, session: dict, key: str, home: Path, endpoint, text: str, emit,
+                 submission: Submission | None = None):
         self.sid, self.session, self.key, self.home, self.text, self.emit = sid, session, key, home, text, emit
         self.endpoint, self.listed = endpoint, None
         self.admitted: Future = Future()
-        self.request_id = "desktop-forward-" + uuid.uuid4().hex
+        # An identified send keeps its own id at the owner, so the owner's ledger dedupes a resend too.
+        self.submission = submission
+        self.request_id = "desktop-forward-" + uuid.uuid4().hex if submission is None else submission.submission_id
+        self.admitted.add_done_callback(self._settle_submission)
+
+    def _settle_submission(self, admitted: Future) -> None:
+        """The owner's answer came after the submit handler stopped waiting: the receipt carries it."""
+        submission = self.submission
+        if submission is None:
+            return
+        with submission.lock:
+            if not submission.detached:
+                return  # the handler reads the answer and settles the receipt itself
+        failure = admitted.exception()
+        if failure is None:
+            submission.accept(forwarded_result(admitted.result()))
+        elif not isinstance(failure, OwnerUnconfirmed):
+            submission.refuse({"code": 4090, "message": f"The gateway did not take the message: {failure}"})
+        submission.end()
 
     def run(self) -> None:
         try:
@@ -148,6 +169,8 @@ class _Relay:
             # (8 MiB) closed the socket before prompt.submit (#145215, kvnloo).
             attached = await client.rpc("session.resume", session_id=self.key, omit_messages=True)
             target = str(attached.get("session_id") or self.key)
+            if self.submission is not None:
+                await asyncio.to_thread(self.submission.forwarding, target)
             receipt = await self._submit(client, target)
             if receipt.get("voice_stopped") is True:
                 # TUI-26: the owner took a typed stop phrase as the end of its LOCAL voice chat and
@@ -156,7 +179,9 @@ class _Relay:
                 return
             admission_id = receipt.get("admission_id")
             if not isinstance(admission_id, str) or receipt.get("status") not in ("queued", "started", "terminal"):
-                raise OwnerUnavailable("the gateway did not admit it")
+                # An admission in another state exists all the same: never "nothing was sent".
+                failure = OwnerUnconfirmed if isinstance(admission_id, str) else OwnerUnavailable
+                raise failure("the gateway did not admit it")
             with self.session["history_lock"]:
                 self.session.setdefault("_forwarded_admissions", {})[admission_id] = {
                     "home": self.home, "endpoint": self.endpoint, "target": target,
@@ -400,21 +425,32 @@ def forward_rpc(home: Path, endpoint, method: str, params: dict) -> Any:
     return asyncio.run(call())
 
 
+def forwarded_result(receipt: dict) -> dict:
+    """The owner's admission receipt as this bridge's ``prompt.submit`` answers it."""
+    if receipt.get("voice_stopped") is True:
+        return {"voice_stopped": True}  # the owner ended its voice chat; nothing queued
+    return {"status": "queued", "admission_id": receipt.get("admission_id"), "forwarded": True}
+
+
 def forward_prompt(sid: str, session: dict, text: str, *, emit=None, home: Path | None = None) -> dict:
     """Admit ``text`` into the owner's FIFO for this session; the owner's receipt.
 
     Raises ``OwnerNotRunning`` when no gateway serves the home, ``OwnerUnavailable`` (or the
     client's refusal) when the owner did not take it, and ``OwnerUnconfirmed`` when the prompt may
-    be queued there: the receipt timed out, or the owner was lost or failed after the request was sent."""
+    be queued there: the receipt timed out, or the owner was lost or failed after the request was sent.
+    An identified submission waits only until its own answer is due; the relay then settles its receipt."""
     from tui_gateway import server
     key = str(session.get("session_key") or "")
     if not key:
         raise OwnerUnavailable("the chat has no stored session yet")
     home = Path(home or session.get("profile_home") or server._hermes_home).resolve()
-    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit)
+    submission = current_submission()
+    relay = _Relay(sid, session, key, home, discover_owner(home), text, emit or server._emit, submission)
     from agent.memory_provider import spawn_context_thread
     spawn_context_thread(relay.run, name=f"owner-forward-{key[:24]}").start()
     try:
-        return relay.admitted.result(timeout=ADMIT_TIMEOUT_S)
+        return relay.admitted.result(ADMIT_TIMEOUT_S if submission is None else submission.gate.remaining())
     except FutureTimeout as exc:
+        if submission is not None and not submission.detach(relay.admitted):
+            return relay.admitted.result()  # it came between the timeout and now
         raise OwnerUnconfirmed("the gateway did not confirm it in time") from exc

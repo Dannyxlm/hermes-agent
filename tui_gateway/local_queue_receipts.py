@@ -14,6 +14,10 @@ from contextlib import contextmanager
 from tui_gateway.store_handles import borrow_persistence
 
 
+#: Bookkeeping of the receipt that no client is sent.
+PRIVATE_FIELDS = ('runtime_id', 'writer_pid', 'writer_start_time', 'submission_ids')
+
+
 @contextmanager
 def _queue_runtime(db):
     with borrow_persistence(db) as persistence:
@@ -29,6 +33,7 @@ def accept(db, session, envelope):
     receipt = {**(existing or {}), 'input_id': existing['input_id'] if existing else uuid.uuid4().hex,
                'session_id': existing['session_id'] if existing else session['session_key'],
                'runtime_id': session.setdefault('_queue_owner', uuid.uuid4().hex),
+               'submission_ids': envelope.get('_submission_ids', []),
                'status': 'queued', 'outcome': None, 'user': envelope['text'], **_writer_identity()}
     with _queue_runtime(db) as runtime:
         runtime.accept_local_receipt(receipt)
@@ -66,5 +71,5 @@ def snapshot(db, session_id, live_sessions):
 
     with _queue_runtime(db) as runtime:
         receipts = runtime.reconcile_local_receipts(session_id, classify)
-    return [{k: v for k, v in receipt.items() if k not in ('runtime_id', 'writer_pid', 'writer_start_time')}
+    return [{k: v for k, v in receipt.items() if k not in PRIVATE_FIELDS}
             for receipt in receipts]

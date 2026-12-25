@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
+from typing import Any, ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
 
 from ..core.canonical import canonical_json
 from ..core.errors import AuthorityRefusal
@@ -21,6 +21,7 @@ from .vocabulary import OwnerRule, admission_fingerprint
 __all__ = [
     "COMPACTED_TARGET_DETAIL",
     "METADATA_FIELDS",
+    "SUBMISSION_FIELDS",
     "ApiGenerations",
     "Archive",
     "Branch",
@@ -58,6 +59,7 @@ __all__ = [
     "SessionRuntimeState",
     "Sidebar",
     "StoredDeferredPick",
+    "SubmissionKey",
     "Workspace",
     "chat_pick_key",
     "mutation_receipt_key",
@@ -634,6 +636,22 @@ class DeleteFootprint:
     children: tuple[SessionId, ...]
 
 
+class SubmissionKey(NamedTuple):
+    """Who sent an identified prompt, on which profile, under which id."""
+
+    principal: str
+    profile: str
+    submission_id: str
+
+
+#: The writable fields of a submission receipt, as stored. In a record ``staged_op_ids_json`` and ``result_json`` are the
+#: decoded ``staged_op_ids`` and ``result``, and the key's three fields and ``created_at``/``updated_at`` stand beside them.
+SUBMISSION_FIELDS = (
+    "session_id", "lineage_root_id", "content_digest", "staged_op_ids_json", "state", "route_owner_id",
+    "route_target_session_id", "writer_boot_id", "admission_id", "user_message_id", "result_json",
+)
+
+
 @runtime_checkable
 class SessionRuntimeRepository(Protocol):
     """The runtime authority of the handle's profile; every verb is one transaction."""
@@ -652,6 +670,18 @@ class SessionRuntimeRepository(Protocol):
         self, session_id: str, classify: Callable[[dict[str, Any]], Literal["live", "lost", "unsettled"]],
     ) -> list[dict[str, Any]]:
         """Read the compression family's receipts and resolve lost owners in one write."""
+        ...
+
+    def claim_submission(self, key: SubmissionKey, fields: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Store ``fields`` as the receipt of ``key`` and return it with ``True``; a receipt already stored is returned unchanged with ``False``, except a ``refused`` one of the same ``content_digest``, which the claim replaces (nothing ran for it). Receipts untouched for 30 days are pruned here."""
+        ...
+
+    def update_submission(self, key: SubmissionKey, changes: Mapping[str, Any], *, expected: tuple[str, ...], writer_boot_id: str | None = None) -> dict[str, Any] | None:
+        """Apply ``changes`` while the receipt's state is in ``expected`` (and, when given, its writer is ``writer_boot_id``); return the receipt as it now stands, ``None`` without one."""
+        ...
+
+    def release_submission(self, key: SubmissionKey, *, writer_boot_id: str) -> bool:
+        """Delete the claim ``writer_boot_id`` still holds (``accepting`` or ``forwarded``): the prompt was provably refused before anything was written, and the same id may be sent again."""
         ...
 
     def begin_epoch(self, *, instance_id: str) -> int:
@@ -714,6 +744,10 @@ class SessionRuntimeRepository(Protocol):
         ...
 
     # Reads
+
+    def submission(self, key: SubmissionKey) -> dict[str, Any] | None:
+        """The submission receipt of ``key``."""
+        ...
 
     def current_epoch(self) -> int | None:
         """The stored epoch, ``None`` before the first ``begin_epoch``."""

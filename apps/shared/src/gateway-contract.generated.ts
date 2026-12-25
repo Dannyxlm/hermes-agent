@@ -2830,6 +2830,7 @@ export interface PromptSubmitParams {
   origin?: PromptOrigin | null
   image_paths?: string[] | null
   attachment_operation_ids?: string[] | null
+  submission_id?: string | null
 }
 /** The phone that typed this prompt (KTD7): its push installation and connection UUIDs. Honoured only on an authenticated transport; a submission without it clears the chat's phone origin, so Desktop input never lights the phone's Live Activity. */
 export interface PromptOrigin {
@@ -2847,8 +2848,25 @@ export interface PromptSubmitResult {
   admission_id?: string | null
   forwarded?: boolean | null
   input_id?: string | null
+  submission_id?: string | null
 }
-export type PromptSubmitStatus = 'streaming' | 'queued' | 'steered' | 'redirected'
+export type PromptSubmitStatus = 'streaming' | 'queued' | 'steered' | 'redirected' | 'pending' | 'interrupted'
+/** ``session_id`` (runtime or stored) narrows the lookup to that chat. The receipt is durable, so neither the session nor the backend that took the message needs to be running. */
+export interface PromptSubmissionReceiptParams {
+  submission_id: string
+  session_id?: string | null
+  profile?: string | null
+}
+export interface PromptSubmissionReceiptResult {
+  submission_id: string
+  status: PromptSubmissionStatus
+  session_id?: string | null
+  admission_id?: string | null
+  user_message_id?: number | null
+  error_code?: number | null
+  error_message?: string | null
+}
+export type PromptSubmissionStatus = 'accepted' | 'pending' | 'refused' | 'interrupted' | 'not_found'
 /** Client impression receipt confirming that ``turn_id``'s next-prompt suggestion was actually rendered to the user. Prevents unshown late-attach drafts from poisoning the miss backoff. */
 export interface PromptSuggestionShownParams {
   session_id: string
@@ -4170,6 +4188,7 @@ export interface MobileCapabilitiesResult {
   max_roster_limit: number
   video_upload?: VideoUploadLimits | null
   human_input?: MobileHumanInputCapability | null
+  submission_id_receipt?: boolean | null
 }
 export interface FamilyCapability {
   protocol_version?: 1
@@ -4327,6 +4346,7 @@ export interface MobileSubmitResult {
   admission_id?: string | null
   forwarded?: boolean | null
   input_id?: string | null
+  submission_id?: string | null
   accepted: boolean
 }
 export interface MobileScopeParams {
@@ -9258,6 +9278,8 @@ export interface RpcMethods {
   'prompt.receipt': { params: ForwardedAdmissionParams; result: AdmissionControlStatus }
   /** Discard the exact forwarded unknown generation on its owner; never replay it. */
   'prompt.resolve_unknown': { params: ForwardedResolveParams; result: AdmissionStatus }
+  /** What became of an identified prompt.submit, also after a reconnect or a backend restart. */
+  'prompt.submission_receipt': { params: PromptSubmissionReceiptParams; result: PromptSubmissionReceiptResult }
   /** Send a user turn to a live session; busy sessions queue / steer / redirect instead of refusing. */
   'prompt.submit': { params: PromptSubmitParams; result: PromptSubmitResult }
   /** Record that the client visibly rendered the pending next-prompt suggestion for this session. */
@@ -9710,6 +9732,7 @@ export const RPC_METHODS = [
   'prompt.cancel',
   'prompt.receipt',
   'prompt.resolve_unknown',
+  'prompt.submission_receipt',
   'prompt.submit',
   'prompt.suggestion.shown',
   'reload.env',

@@ -29,7 +29,9 @@ from hermes_cli.route_metrics import (
 )
 
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
-from tui_gateway import ws_read_lane
+from tui_gateway import submission_gate, ws_read_lane
+from tui_gateway.submission_gate import ReplyGate
+from tui_gateway.submission_receipts import receipt_principal
 
 _log = logging.getLogger(__name__)
 
@@ -619,6 +621,8 @@ class _WSDispatchLanes:
         self.reads: ws_read_lane.ReadLane | None = None
         # Reader arrival time per queued frame (route_metrics' queue-wait measure), keyed by id(req).
         self.arrived_at_by_req: dict[int, float] = {}
+        # The single-answer gate of each identified prompt.submit not dispatched yet, keyed likewise.
+        self.gates: dict[int, ReplyGate] = {}
         # Set when a lane could not send a reply (or the watchdog tripped): ends the reader without
         # cancelling the handler the serial lane is running.
         self.send_failed: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -663,6 +667,10 @@ class _WSDispatchLanes:
         transport = self.transport
         assert transport is not None  # lanes start only after handle_ws binds the transport
         arrived_at = self.arrived_at_by_req.pop(id(req), None)
+        gate = self.gates.pop(id(req), None)
+        if gate is not None:
+            await self._dispatch_gated(req, gate, arrived_at)
+            return
         # dispatch() may schedule long handlers on the pool; it returns None then and the worker
         # writes the response itself via transport.write (a separate thread, so that is the safe
         # path). Inline handlers return the response dict, written here from the loop.
@@ -684,6 +692,48 @@ class _WSDispatchLanes:
                         await probe(result)
                 await self.reply(resp, "send_failed_after_response",
                                  "ws response send failed peer=%s id=%s method=%s", self.peer, req_id, req_method)
+
+    def _gate_submission(self, req: Any) -> None:
+        """Start the clock of an identified ``prompt.submit`` on the legacy dispatcher as its frame arrives: when no
+        outcome came in time, the sender is told ``pending``. The session authority has its own admission receipts."""
+        params = req.get("params") if isinstance(req, dict) and req.get("method") == "prompt.submit" else None
+        submission_id = params.get("submission_id") if isinstance(params, dict) else None
+        if self.authority_connection is not None or not isinstance(submission_id, str) or not submission_id:
+            return
+        transport = self.transport
+        assert transport is not None  # frames are read only after handle_ws binds the transport
+        if not server._takes_submission_ids(transport):  # ty: ignore[missing-attribute]
+            return
+        gate = ReplyGate(receipt_principal(transport), submission_id, wired=True,
+                         arrived_at=self.arrived_at_by_req.get(id(req)))
+        self.gates[id(req)] = gate
+
+        def answer_pending() -> None:
+            if gate.take_pending():
+                transport.write(submission_gate.pending_frame(req.get("id"), submission_id))
+
+        asyncio.get_running_loop().call_later(gate.remaining(), answer_pending)
+
+    async def _dispatch_gated(self, req: dict, gate: ReplyGate, arrived_at: float | None) -> None:
+        """``dispatch_one`` for a request the timer may already have answered."""
+        assert self.transport is not None
+        written_by_worker = False
+        try:
+            with rpc_dispatch_metrics("prompt.submit", _KNOWN_RPC_METHODS, arrived_at=arrived_at), submission_gate.bound(gate):
+                try:
+                    resp = await _dispatch_request(None, req, "prompt.submit", self.transport)
+                # health: allow BLE001 -- dispatch boundary: logs the traceback (_log.exception) and answers -32603
+                except Exception:
+                    self.dispatch_crashes += 1
+                    _log.exception("ws dispatch crash peer=%s id=%s method=prompt.submit", self.peer, req.get("id"))
+                    resp = self.error(-32603, "internal error", req.get("id"))
+                written_by_worker = resp is None
+                if resp is not None and gate.take_outcome():
+                    await self.reply(resp, "send_failed_after_response",
+                                     "ws response send failed peer=%s id=%s method=prompt.submit", self.peer, req.get("id"))
+        finally:
+            if not written_by_worker:
+                await asyncio.to_thread(gate.finish)
 
     # -- lanes -------------------------------------------------------------------------------------
 
@@ -840,6 +890,10 @@ class _WSDispatchLanes:
             # A read past the admitted cap parks the reader, as the serial lane did; released
             # when its task ends (a read cancelled before it ran releases it too).
             await self.bounded_park(self.reads.admit(), "read_admission.acquire")
+            if self.authority_connection is None and ws_read_lane.answers_at_once(req):
+                self.reads.start(req["method"], partial(self._dispatch_concurrent, req, read=True))
+                return
+        self._gate_submission(req)
         await self.bounded_park(self.pending.put(req), "pending.put")
 
     # -- waits -------------------------------------------------------------------------------------
@@ -921,6 +975,9 @@ class _WSDispatchLanes:
             # unless the connection is shutting down or a lane stalled.
             await self.reads.end(shutting_down=shutting_down)
         await _settle(self.held_lanes, cancel=shutting_down or _cancelling(), bounded=stalled)
+        for gate in self.gates.values():  # frames a cancelled lane never dispatched
+            gate.finish()
+        self.gates.clear()
 
     async def _end_dispatcher(self, stalled: bool) -> None:
         dispatcher = self.dispatcher

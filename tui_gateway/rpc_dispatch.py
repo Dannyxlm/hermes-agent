@@ -5,6 +5,8 @@ from __future__ import annotations
 import atexit
 from concurrent.futures import ThreadPoolExecutor
 
+from tui_gateway.submission_gate import current as _current_reply_gate, deliver as _deliver_reply
+
 from .method_ctx import bind_module
 from .methods_projects import _TREE_RPC_METHODS, _tree_pool
 
@@ -147,7 +149,8 @@ def dispatch(req: dict, transport: Optional[Transport] = None, *, on_caller_thre
         sid = normalized[2].get("session_id")
         session = _sessions.get(sid) if isinstance(sid, str) else None
         pending_rpc = session.get("_between_turns_rpc_tail") if session is not None else None
-        compaction_session = session is not None and (
+        # A receipt is durable: reading it takes no session lock, and it must answer while the session is stuck.
+        compaction_session = session is not None and normalized[1] != "prompt.submission_receipt" and (
             session.get("_between_turns_compaction") is not None
             or (pending_rpc is not None and not pending_rpc.done())
             or getattr(session.get("agent"), "compression_between_turns", False) is True)
@@ -167,6 +170,7 @@ def dispatch(req: dict, transport: Optional[Transport] = None, *, on_caller_thre
             return _err(req.get("id"), 5035, "backend is retiring; reconnect to continue")
         try:
             ctx = contextvars.copy_context()  # the pool worker must see the bound transport
+            gate = _current_reply_gate()
             owner = normalized[2].get("owner")
             if normalized[1] in _CONNECTOR_RPC_METHODS and isinstance(owner, dict) and owner.get("type") == "session":
                 ctx.run(_capture_connector_rpc_owner, normalized[2])
@@ -177,12 +181,12 @@ def dispatch(req: dict, transport: Optional[Transport] = None, *, on_caller_thre
                 except Exception as exc:
                     logger.exception("pool RPC handler failed for method=%r id=%r", normalized[1], req.get("id"))
                     resp = _err(req.get("id"), -32000, f"handler error: {exc}")
-                if resp is not None:
-                    t.write(resp)
+                _deliver_reply(gate, resp, t.write)
             if compaction_session and normalized[1] not in _LONG_HANDLERS:
                 future = _submit_compaction_session_rpc(
                     session, lambda: ctx.run(run),
-                    lambda exc: t.write(_err(req.get("id"), -32000, f"handler dispatch failed: {exc}")))
+                    lambda exc: _deliver_reply(
+                        gate, _err(req.get("id"), -32000, f"handler dispatch failed: {exc}"), t.write))
             else:
                 # `_pool` is server.py's, bound onto this module by bind_module.
                 pool = _tree_pool if normalized[1] in _TREE_RPC_METHODS else _pool  # ty: ignore[unresolved-reference]
