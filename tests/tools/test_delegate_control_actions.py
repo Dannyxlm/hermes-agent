@@ -751,8 +751,10 @@ def test_control_action_not_blocked_at_spawn_cap():
     ctl = ToolCallGuardrailController(cfg)
     # Exhaust the cap with a spawn
     assert ctl.before_call("delegate_task", {"goal": "a"}).action == "allow"
-    # A second spawn is blocked
-    assert ctl.before_call("delegate_task", {"goal": "b"}).action == "block"
+    # A second spawn is refused without ending the turn
+    refused = ctl.before_call("delegate_task", {"goal": "b"})
+    assert (refused.action, refused.code) == ("steer", "loop_subagent_cap")
+    assert ctl.halt_decision is None
     # Control actions still pass on a fresh controller after cap exhaustion
     ctl2 = ToolCallGuardrailController(cfg)
     assert ctl2.before_call("delegate_task", {"goal": "a"}).action == "allow"
@@ -765,5 +767,5 @@ def test_control_action_not_blocked_at_spawn_cap():
     assert (
         ctl2.before_call("delegate_task", {"action": "list"}).action == "allow"
     )
-    # And spawns remain blocked afterwards — the control call didn't reset it
-    assert ctl2.before_call("delegate_task", {"goal": "c"}).action == "block"
+    # And spawns remain refused afterwards — the control call didn't reset it
+    assert ctl2.before_call("delegate_task", {"goal": "c"}).action == "steer"

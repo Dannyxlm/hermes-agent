@@ -631,3 +631,92 @@ def test_identical_failures_never_count_toward_the_same_tool_failure_halt(exact_
 
     assert out["final_response"] == "MODEL-ANSWERED", out.get("guardrail")
     assert dispatched == len(calls) - (1 if exact_failure == 5 else 2)
+
+
+def _run_helpers(agent: AIAgent, goals: list[str], result: str):
+    """Script one delegate_task call per goal, then a text answer, through the real turn loop."""
+    agent.client.chat.completions.create.side_effect = [
+        _mock_response(content="", finish_reason="tool_calls",
+                       tool_calls=[_mock_tool_call("delegate_task", json.dumps({"goal": g}), f"c{i}")])
+        for i, g in enumerate(goals)
+    ] + [_mock_response(content="MODEL-ANSWERED", finish_reason="stop")]
+    with (
+        patch.object(agent, "_dispatch_delegate_task", return_value=result) as dispatch,
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        out = agent.run_conversation("go")
+    return out, dispatch.call_count, [m["content"] for m in out["messages"] if m.get("role") == "tool"]
+
+
+_HELPER_DONE = json.dumps({"results": [{"status": "completed", "summary": "done"}]})
+
+
+@pytest.mark.parametrize("platform", ["cli", "telegram"])
+def test_sixty_distinct_successful_helpers_finish_the_turn(platform):
+    agent = _make_agent("delegate_task", platform=platform, max_iterations=100)
+    out, dispatched, contents = _run_helpers(agent, [f"task {i}" for i in range(60)], _HELPER_DONE)
+
+    assert out["final_response"] == "MODEL-ANSWERED", out.get("guardrail")
+    assert dispatched == 60
+    assert "guardrail" not in out
+    assert not any("loop" in c.lower() or "limit" in c.lower() for c in contents)
+
+
+@pytest.mark.parametrize("platform", ["cli", "telegram"])
+@pytest.mark.parametrize("goals, result", [
+    ([f"task {i}" for i in range(30)], json.dumps({"error": "boom"})),  # distinct, all failing
+    (["same"] * 30, json.dumps({"error": "boom"})),                     # identical, failing
+    (["same"] * 30, _HELPER_DONE),                                      # identical, succeeding
+])
+def test_failing_or_repeated_helpers_halt_as_a_stuck_loop(platform, goals, result):
+    agent = _make_agent("delegate_task", platform=platform, max_iterations=100)
+    out, dispatched, _ = _run_helpers(agent, goals, result)
+
+    assert out["turn_exit_reason"] == "guardrail_halt"
+    assert "without making progress" in out["final_response"]
+    assert "limit of" not in out["final_response"]
+    assert dispatched <= 8
+
+
+@pytest.mark.parametrize("configured, cap", [(5, 5), (None, 200)])
+def test_helper_cap_refuses_the_next_launch_and_the_turn_finishes(configured, cap):
+    config = {"tool_loop_guardrails": {"loop_caps": {"max_subagents": configured}}} if configured else {}
+    agent = _make_agent("delegate_task", platform="telegram", config=config, max_iterations=cap + 20)
+    out, dispatched, contents = _run_helpers(agent, [f"task {i}" for i in range(cap + 2)], _HELPER_DONE)
+
+    assert out["final_response"] == "MODEL-ANSWERED", out.get("guardrail")
+    assert out["turn_exit_reason"] != "guardrail_halt"
+    assert dispatched == cap
+    refusal = json.loads(contents[cap])
+    assert refusal["guardrail"]["action"] == "steer" and refusal["guardrail"]["limit"] == cap
+    assert f"I reached the limit of {cap} helpers for one turn. The finished work is above." in refusal["error"]
+    assert "without making progress" not in contents[cap] and "loop" not in refusal["error"].split(";", 1)[1]
+
+
+def test_shipped_config_sets_the_same_helper_cap_as_the_code_default():
+    from agent.tool_guardrails import LoopCapConfig
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    assert LoopCapConfig.from_mapping(DEFAULT_CONFIG["tool_loop_guardrails"]["loop_caps"]) == LoopCapConfig()
+
+
+def test_web_search_cap_stop_reports_the_limit_not_a_stuck_loop():
+    config = {"tool_loop_guardrails": {"loop_caps": {"max_web_searches": 3}}}
+    agent = _make_agent("web_search", config=config)
+    out, dispatched, _ = _run_scripted_calls(
+        agent, "web_search", [{"query": f"q{i}"} for i in range(5)], json.dumps({"results": ["x"]}))
+
+    assert (out["turn_exit_reason"], dispatched) == ("guardrail_halt", 3)
+    assert "I reached the limit of 3 web searches for one turn." in out["final_response"]
+    assert "without making progress" not in out["final_response"]
+
+
+def test_helper_cap_decision_renders_the_configured_limit_for_the_user():
+    from agent.tool_guardrails import ToolGuardrailDecision
+
+    agent = _make_agent("delegate_task")
+    decision = ToolGuardrailDecision("steer", "loop_subagent_cap", tool_name="delegate_task", count=9, limit=7)
+    assert agent._toolguard_controlled_halt_response(decision).startswith(
+        "I reached the limit of 7 helpers for one turn. The finished work is above.")

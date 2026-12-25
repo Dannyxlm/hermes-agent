@@ -7,7 +7,8 @@ guidance, a synthetic tool result, or a controlled turn halt.
 A repeated IDENTICAL call never ends the turn on any surface: past the threshold the
 decision is a ``steer`` that tells the model, inside the tool result, how many times it
 made the call and that it must change approach or answer. The iteration budget is the
-backstop for a model that ignores it (#96247).
+backstop for a model that ignores it (#96247). The one exception is ``delegate_task``: each launch
+costs a whole agent run, so launches that keep failing or repeating halt the turn.
 """
 
 from __future__ import annotations
@@ -88,7 +89,7 @@ _THRESHOLD_SOURCES: dict[str, tuple[str, str]] = {
 
 # Per-turn caps on runaway-prone tools (counters reset in reset_for_turn).
 _DEFAULT_MAX_WEB_SEARCHES_PER_TURN = 50
-_DEFAULT_MAX_SUBAGENTS_PER_TURN = 50
+_DEFAULT_MAX_SUBAGENTS_PER_TURN = 200
 
 # Interactive surfaces plus bounded supervised task loops (subagent stopped by its parent;
 # api_server has a live client) doing real edit -> re-run work keep the warn-only default.
@@ -109,8 +110,9 @@ def _is_non_interactive_platform(platform: str | None) -> bool:
 
 @dataclass(frozen=True)
 class LoopCapConfig:
-    """Per-turn hard ceilings on web_search calls / subagent spawns; count total calls (not
-    repeats), fire regardless of ``hard_stop_enabled``; ``0`` disables a cap."""
+    """Per-turn ceilings on web_search calls / subagent spawns; count total calls (not repeats),
+    fire regardless of ``hard_stop_enabled``; ``0`` disables a cap. Past the search cap the turn
+    stops; past the subagent cap only further launches are refused, so the turn can finish."""
 
     max_web_searches: int = _DEFAULT_MAX_WEB_SEARCHES_PER_TURN
     max_subagents: int = _DEFAULT_MAX_SUBAGENTS_PER_TURN
@@ -201,6 +203,7 @@ class ToolGuardrailDecision:
     tool_name: str = ""
     count: int = 0
     signature: ToolCallSignature | None = None
+    limit: int = 0  # the configured per-turn cap behind a loop-cap decision
 
     @property
     def allows_execution(self) -> bool:
@@ -214,6 +217,8 @@ class ToolGuardrailDecision:
         data = asdict(self)
         if data["signature"] is None:
             del data["signature"]
+        if not data["limit"]:
+            del data["limit"]
         return data
 
 
@@ -303,8 +308,12 @@ _DECISION_MESSAGES: dict[str, str] = {
         "This looks like a runaway search loop. Work with the results you already have and give the user your answer."
     ),
     "loop_subagent_cap": (
-        "Blocked delegate_task: this turn has already spawned {count} subagents (limit {cap}). "
-        "This looks like a runaway delegation loop. Finish the work with the results you have and answer the user."
+        "Not run: I reached the limit of {cap} helpers for one turn. The finished work is above. "
+        "Do not launch more helpers this turn; use the results you have and answer the user."
+    ),
+    "helper_no_progress_halt": (
+        "Stopped {tool_name}: {count} helper launches in a row failed or repeated an earlier launch "
+        "without making progress."
     ),
 }
 
@@ -332,6 +341,11 @@ _IDENTICAL_SUCCESS_NOTICE = (
 _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
     "web_search": ("max_web_searches", "_turn_web_search_count", "loop_web_search_cap"),
     "delegate_task": ("max_subagents", "_turn_subagent_count", "loop_subagent_cap"),
+}
+# What a cap counts, in the words the user reads.
+_LOOP_CAP_STOP_TEXT = {
+    "loop_web_search_cap": "I reached the limit of {limit} web searches for one turn. The results so far are above.",
+    "loop_subagent_cap": "I reached the limit of {limit} helpers for one turn. The finished work is above.",
 }
 
 
@@ -375,6 +389,10 @@ class ToolCallGuardrailController:
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
         self._turn_subagent_count = 0
+        # Consecutive helper launches that failed or repeated an earlier launch. A successful
+        # launch of a new helper clears it, so distinct productive helpers never add up to a halt.
+        self._stuck_helper_count = 0
+        self._launched_helper_sigs: set[ToolCallSignature] = set()
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -387,7 +405,7 @@ class ToolCallGuardrailController:
         """Build a warn/steer/block/halt decision; block/halt is also recorded as the turn's halt decision."""
         if message is None:
             message = _DECISION_MESSAGES[code].format(tool_name=tool_name, count=count, **fmt)
-        decision = ToolGuardrailDecision(action, code, message, tool_name, count, signature)
+        decision = ToolGuardrailDecision(action, code, message, tool_name, count, signature, limit=fmt.get("cap", 0))
         if decision.should_halt:
             self._halt_decision = decision
         return decision
@@ -408,19 +426,46 @@ class ToolCallGuardrailController:
             and self._successful_streak_count >= self.config.no_progress_block_after
         ):
             self._successful_streak_count += 1
-            return self._steer("repeated_successful_call_steer", tool_name, self._successful_streak_count, signature)
+            return self._stuck_helper_halt(tool_name, args, signature) or self._steer(
+                "repeated_successful_call_steer", tool_name, self._successful_streak_count, signature)
 
         # A mutation since this call last failed makes the retry a new experiment.
         exact_count = 0 if self._progress_since_failure.get(signature) else self._exact_failure_counts.get(signature, 0)
         if exact_count >= self.config.exact_failure_block_after:
             self._exact_failure_counts[signature] = exact_count + 1
-            return self._steer("repeated_exact_failure_steer", tool_name, exact_count + 1, signature)
+            return self._stuck_helper_halt(tool_name, args, signature) or self._steer(
+                "repeated_exact_failure_steer", tool_name, exact_count + 1, signature)
         record = self._no_progress.get(signature) if self._is_idempotent(tool_name) else None
         if record is not None and record[1] >= self.config.no_progress_block_after:
             self._no_progress[signature] = (record[0], record[1] + 1)
             return self._steer("idempotent_no_progress_steer", tool_name, record[1] + 1, signature)
         # Loop caps apply regardless of hard_stop_enabled.
         return self._check_loop_cap(tool_name, args, signature) or allow
+
+    def _stuck_helper_halt(
+        self, tool_name: str, args: Mapping[str, Any], signature: ToolCallSignature,
+    ) -> ToolGuardrailDecision | None:
+        """Count one failed or repeated helper launch; halt once ``same_tool_failure_halt_after`` of
+        them ran in a row. Fires regardless of ``hard_stop_enabled``: the subagent cap no longer
+        ends the turn, so this is what stops a runaway delegation loop on attended surfaces."""
+        if tool_name != "delegate_task" or not _subagent_spawn_count(args):
+            return None
+        self._stuck_helper_count += 1
+        if self._stuck_helper_count < self.config.same_tool_failure_halt_after:
+            return None
+        return self._decide("halt", "helper_no_progress_halt", tool_name, self._stuck_helper_count, signature)
+
+    def _observe_successful_launch(
+        self, args: Mapping[str, Any], signature: ToolCallSignature,
+    ) -> ToolGuardrailDecision | None:
+        """A new helper is progress; the same launch again is a repeat."""
+        if not _subagent_spawn_count(args):
+            return None
+        if signature in self._launched_helper_sigs:
+            return self._stuck_helper_halt("delegate_task", args, signature)
+        self._launched_helper_sigs.add(signature)
+        self._stuck_helper_count = 0
+        return None
 
     def _steer(self, code: str, tool_name: str, count: int, signature: ToolCallSignature, **fmt: Any) -> ToolGuardrailDecision:
         return self._decide("steer", code, tool_name, count, signature, **fmt)
@@ -467,6 +512,8 @@ class ToolCallGuardrailController:
                 and same_count >= self.config.same_tool_failure_halt_after
             ):
                 return self._decide("halt", "same_tool_failure_halt", tool_name, same_count, signature)
+            if stuck := self._stuck_helper_halt(tool_name, args, signature):
+                return stuck
             if warnings and not throttled and exact_count >= self.config.exact_failure_warn_after:
                 return self._decide("warn", "repeated_exact_failure_warning", tool_name, exact_count, signature)
             if warnings and same_count >= self.config.same_tool_failure_warn_after:
@@ -485,6 +532,9 @@ class ToolCallGuardrailController:
             self._same_tool_failure_sigs.clear()
             # The state reads observe may have moved, so a read refused as unchanged runs again.
             self._no_progress.clear()
+            # Work landed since the last launch, so re-running a helper (a review after a fix) is new.
+            if tool_name != "delegate_task":
+                self._launched_helper_sigs.clear()
         replay_hash = _replay_result_hash(result) if self._tracks_successful_replay(tool_name, args) else None
         if replay_hash is None:
             self._successful_streak_sig = None
@@ -494,6 +544,8 @@ class ToolCallGuardrailController:
         else:
             self._successful_streak_sig, self._successful_streak_result = signature, replay_hash
             self._successful_streak_count = 1
+        if tool_name == "delegate_task" and (stuck := self._observe_successful_launch(args, signature)):
+            return stuck
         if not self._is_idempotent(tool_name):
             self._no_progress.pop(signature, None)
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
@@ -650,8 +702,9 @@ class ToolCallGuardrailController:
     def _check_loop_cap(
         self, tool_name: str, args: Mapping[str, Any], signature: ToolCallSignature,
     ) -> ToolGuardrailDecision | None:
-        """Block once a per-turn cap is reached (BEFORE the call, so the (cap+1)-th is refused), else advance
-        the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
+        """Refuse once a per-turn cap is reached (BEFORE the call, so the (cap+1)-th is refused), else advance
+        the counter and return None. The search cap blocks (ends the turn); the subagent cap steers, so the model
+        can still write up finished helpers. delegate_task control actions spawn nothing and keep working after it."""
         spec = _LOOP_CAPS.get(tool_name)
         if spec is None:
             return None
@@ -659,9 +712,17 @@ class ToolCallGuardrailController:
         cap, count = getattr(self.config.loop_caps, cap_field), getattr(self, count_attr)
         increment = 1 if tool_name == "web_search" else (_subagent_spawn_count(args) if cap else 0)
         if increment and cap and count >= cap:
-            return self._decide("block", code, tool_name, count, signature, cap=cap)
+            action = "steer" if tool_name == "delegate_task" else "block"
+            return self._decide(action, code, tool_name, count, signature, cap=cap)
         setattr(self, count_attr, count + increment)
         return None
+
+
+def loop_cap_stop_text(decision: ToolGuardrailDecision) -> str | None:
+    """User-facing sentence for a per-turn cap decision; None when the decision is a stuck loop.
+    A cap counts total calls, so it says nothing about whether they made progress."""
+    text = _LOOP_CAP_STOP_TEXT.get(decision.code)
+    return text.format(limit=decision.limit) if text else None
 
 
 def toolguard_synthetic_result(decision: ToolGuardrailDecision) -> str:
@@ -689,7 +750,10 @@ def append_tool_result_note(result: Any, note: str) -> Any:
 
 def toolguard_note(decision: ToolGuardrailDecision) -> str:
     """The bracketed guidance line a warn/steer/halt decision adds to a tool result."""
-    label = {"halt": "Tool loop hard stop", "steer": "Tool loop steer"}.get(decision.action, "Tool loop warning")
+    if decision.code in _LOOP_CAP_STOP_TEXT:
+        label = "Turn limit"
+    else:
+        label = {"halt": "Tool loop hard stop", "steer": "Tool loop steer"}.get(decision.action, "Tool loop warning")
     return f"[{label}: {decision.code}; count={decision.count}; {decision.message}]"
 
 
