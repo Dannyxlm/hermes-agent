@@ -112,16 +112,16 @@ def _helper(directory):
     return directory
 
 
-@pytest.mark.parametrize("through_subfolder", [False, True])
-def test_a_module_kept_from_the_old_folder_is_named_once_and_the_advice_works(config, tmp_path, through_subfolder):
+@pytest.mark.parametrize("stops", [[], ["one/sub"], ["."], ["one/sub", "."]])
+def test_a_module_kept_from_the_old_folder_is_named_once_and_the_advice_works(config, tmp_path, stops):
     one, two = _helper(tmp_path / "one"), _helper(tmp_path / "two")
     _cd(tmp_path)  # a chat often starts above both folders
     _cell("pass")
     _cd(one)
     use = "import sys, os; sys.path.insert(0, os.getcwd()); import helper; print(helper.WHERE)"
     assert _cell(use)["output"].strip() == "one"
-    if through_subfolder:
-        _cd(one / "sub")
+    for folder in stops:
+        _cd(tmp_path / folder)
         assert "warning" not in _cell("pass")
 
     _cd(two)
@@ -130,9 +130,6 @@ def test_a_module_kept_from_the_old_folder_is_named_once_and_the_advice_works(co
     assert str(one) in moved["warning"] and "helper" in moved["warning"]
     assert "hermes_tools" not in moved["warning"]
     assert "warning" not in _cell("pass")
-    # The advice, as written: the new folder is first on sys.path, then reload.
-    assert "sys.path" in moved["warning"] and "importlib.reload" in moved["warning"]
-    assert _cell("import importlib; importlib.reload(helper); print(helper.WHERE)")["output"].strip() == "two"
     assert "reset=true" in moved["warning"]
     assert _cell(use, reset=True)["output"].strip() == "two"
 

@@ -122,7 +122,8 @@ def _modules_left_behind(old, new):
     new = os.path.join(os.path.realpath(new), "")
     _FOLDERS_LEFT.add(os.path.join(os.path.realpath(old), ""))
     left = [folder for folder in _FOLDERS_LEFT if not new.startswith(folder)]
-    _FOLDERS_LEFT.difference_update(left)
+    # A folder under the new one is not behind us yet: its modules still count on the next move out.
+    _FOLDERS_LEFT.difference_update(folder for folder in left if not folder.startswith(new))
     names, folders = [], set()
     for name, (_, spec) in _MODULE_RECORDS.items():
         if name not in sys.modules or name == "hermes_tools":  # ours: it lives in the staging dir
@@ -953,10 +954,9 @@ def _left_behind_warning(payload: dict[str, Any]) -> str:
     if not shown or not isinstance(folders, list):
         return ""
     came_from = redact_sensitive_text(", ".join(map(str, folders)), code_file=True)
-    # sys.path first: a cell that added the old folder's absolute path would reload the old file.
+    # Not importlib.reload: a package's submodules reload from the old folder until the package itself has.
     return (f"The working directory changed, but this kernel still has modules imported from {came_from}: "
-            f"{shown}; to use the new folder's versions, put it first on sys.path and run "
-            "importlib.reload(<module>), or call again with reset=true.")
+            f"{shown}. To run the new folder's versions, call again with reset=true.")
 
 
 def _with_stderr(stdout_text: str, stderr_text: str) -> str:

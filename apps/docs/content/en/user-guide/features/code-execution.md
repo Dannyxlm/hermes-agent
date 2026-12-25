@@ -200,7 +200,7 @@ When a local kernel was lost since the session's last call (eviction, idle timeo
 
 **Edited modules.** A kernel keeps every module it has imported, so after a project file is edited the next cell still runs the code that was loaded earlier. When that happens the result carries a warning naming the edited modules (`warning` on the local kernel, `kernel.warning` on remote backends), and the agent can either `importlib.reload()` them or pass `reset: true`. Kernel state is never discarded for this; standard-library and installed packages are not watched.
 
-**Changed folders.** Modules imported from the old working directory also stay loaded after the session moves to another one. The first cell after the move names them in `warning` (local kernel only). To use the new folder's versions, put that folder first on `sys.path` and `importlib.reload()` them, or pass `reset: true`. Moving into a subfolder gives no warning.
+**Changed folders.** Modules imported from the old working directory also stay loaded after the session moves to another one. The first cell after the move names them in `warning` (local kernel only). To run the new folder's versions, pass `reset: true`. Moving into a subfolder gives no warning.
 
 The security envelope is the same as a one-shot script: environment scrubbing, the tool whitelist, and the per-call tool budget all apply to every cell, and tool-call authority (approvals, session, allow-list) is rebound on each cell.
 
