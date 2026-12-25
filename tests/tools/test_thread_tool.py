@@ -522,8 +522,8 @@ class Owner:
             return {"admission_id": seen["admission_id"], "status": "replayed"}
         aid, status = "adm-" + params["submission_id"][-8:], "queued" if self.running else "started"
         admit(db, params["session_id"], aid, status)
-        db._write_sql("UPDATE session_admissions SET request_id=?, payload_digest=? WHERE admission_id=?",
-                      (params["submission_id"], digest, aid))
+        db._write_sql("UPDATE session_admissions SET request_id=?, payload_digest=?, payload_json=? WHERE admission_id=?",
+                      (params["submission_id"], digest, json.dumps({"text": params["text"]}), aid))
         if params["submission_id"].startswith("thread_update:") and self.update_outcome == "unknown":
             db._write_sql("UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (aid,))
         elif params["submission_id"].startswith("thread_update:") and self.update_outcome:
@@ -680,6 +680,14 @@ def test_a_create_the_gateway_answers_too_late_is_finished_once_by_the_named_ret
     with ts_reader(home) as conn:
         assert conn.execute("SELECT COUNT(*) FROM work_launches").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM session_admissions").fetchone()[0] == 1
+
+
+def test_a_request_id_used_again_for_other_work_never_returns_the_earlier_thread(home, owner):
+    from hermes_cli.gateway_client import GatewayRPCError
+    first = call(action="create", title="Review", brief="Round one.", request_id="review-1")
+    assert first["success"] is True
+    with pytest.raises(GatewayRPCError, match="admission_conflict"):  # the real connection makes it a tool error
+        call(action="create", title="Review", brief="Round two.", request_id="review-1")
 
 
 def test_a_gateway_too_busy_to_identify_itself_is_not_called_stopped(home, monkeypatch):

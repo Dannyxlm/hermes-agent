@@ -718,7 +718,7 @@ def _create(caller: Caller, args: dict) -> dict:
             _check_unattended(caller)
         # A retry whose brief already went in only reports: this chat's own title or id may have changed since,
         # and the owner would refuse that as a different request.
-        done = _finished_create(home, launch_id, create_id + ":brief") if reused else None
+        done = _finished_create(caller, home, launch_id, create_id + ":brief", text) if reused else None
         with _retry_named(key):
             sid, titled, admission, model = done or _run(_with_owner(home, caller.subject, go))
     handle = _handle(caller, profile, sid)
@@ -743,13 +743,18 @@ def _create(caller: Caller, args: dict) -> dict:
     return out
 
 
-def _finished_create(home: Path, launch_id: str, submission_id: str):
-    """``(session id, title, brief admission, model)`` of an earlier create that got its brief in, else None."""
+def _finished_create(caller: Caller, home: Path, launch_id: str, submission_id: str, text: str):
+    """``(session id, title, brief admission, model)`` of this chat's earlier create that got this same brief in,
+    else None. Only the header line may differ: a reused key with other work goes on to the owner, which refuses it."""
     with ts.reader(home) as conn:
         row = conn and conn.execute(
-            "SELECT s.id, s.title, s.model, a.admission_id, a.status FROM work_launches w "
+            "SELECT s.id, s.title, s.model, a.admission_id, a.status, a.payload_json, w.launcher_profile, "
+            "w.launcher_session_id FROM work_launches w "
             "JOIN sessions s ON s.id=w.child_session_id JOIN session_admissions a ON a.target_session_id=s.id "
             "WHERE w.launch_id=? AND a.request_id=?", (launch_id, submission_id)).fetchone()
+    if row and (row["launcher_profile"] != caller.profile or row["launcher_session_id"] not in caller.lineage
+                or json.loads(row["payload_json"]).get("text", "").partition("\n\n")[2] != text.partition("\n\n")[2]):
+        return None
     return (row["id"], row["title"] or "", {"admission_id": row["admission_id"], "status": row["status"]},
             row["model"]) if row else None
 
