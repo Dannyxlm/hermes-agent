@@ -17,7 +17,7 @@ def _connection(owner, *, desktop_local=True, capabilities=('session:read', 'ses
 
 
 def _filed_run(owner, tmp_path, *, ended=True):
-    """A cron run session committed exactly as ``session_cron._create`` freezes it, then filed."""
+    """A cron run session committed exactly as ``session_cron._staged_creation`` freezes it, then filed."""
     from cron.inbox import INBOX_MARKER
     from gateway.session_local import commit_local_session
     from gateway.session_policy import build_policy

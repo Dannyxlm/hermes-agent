@@ -31,8 +31,6 @@ KEPT_ON_LOOP = {
     # Registered in the same step as the delivery waiter: an await here lets a settled drain hand the
     # reply to that waiter and the read then drop it (``admit_message``).
     ('gateway/session_ingress.py', 'admit_message'),
-    # A cron fire's exact-retry check before its off-loop creation commit (``_create``).
-    ('gateway/session_cron.py', '_create'),
     # The routing index's one-time load in a fresh process.
     ('gateway/session_persistence.py', '_load_routing_rows_into'),
 }

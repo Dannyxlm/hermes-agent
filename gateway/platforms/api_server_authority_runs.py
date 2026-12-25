@@ -1,4 +1,5 @@
 """API run controls resolve durable claims, never adapter agent/task ownership."""
+import asyncio
 from dataclasses import asdict
 
 from gateway.session_contract import SessionActor, SessionRef
@@ -103,7 +104,7 @@ async def send_clarify(adapter, *, chat_id, **kwargs):
     authority = _authority(adapter)
     if authority is None or chat_id not in authority.sessions:
         return SendResult(success=False, error='No canonical API session')
-    handle = authority._handle(SessionRef(authority.profile_id, chat_id))
+    handle = await asyncio.to_thread(authority._handle, SessionRef(authority.profile_id, chat_id))
     if handle.execution_state != 'running':
         return SendResult(success=False, error='No active API execution')
     # TurnRunner registers the shared prompt after this ACK; HTTP polling and WS

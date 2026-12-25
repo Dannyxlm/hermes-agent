@@ -241,7 +241,7 @@ async def follow_detached_pin(runner, evt):
     if session_id is None or session_id == authority.logical_owner(entry.session_id):
         return evt
     from gateway.session_persistence import authority_persistence
-    row = authority_persistence(authority).sessions.get(target)
+    row = await asyncio.to_thread(authority_persistence(authority).sessions.get, target)
     if row is None or row.ended_at:
         return evt
     live = _mounted(authority, session_id)

@@ -300,6 +300,36 @@ def _observed_turn_persist_message(run_message, override, live_text):
         return [{**first, "text": override + first["text"][len(live_text):]}, *run_message[1:]]
     return run_message
 
+def turn_owner(runner, source, session_id):
+    """``(authority, owner session id)`` of the live session a turn runs for, or None. Reads no storage."""
+    from gateway.session_authorities import active_authority
+    authority = active_authority(runner)
+    if authority is None:
+        return None
+    owner_id = (source.chat_id if getattr(source, 'platform', None) == Platform.LOCAL
+                else authority.logical_owner(session_id))
+    return (authority, owner_id) if owner_id in authority.sessions else None
+
+
+def read_turn_owner(owner):
+    """*owner* with the execution generation its stored row names. Reads storage: off the event loop."""
+    from gateway.session_persistence import authority_persistence
+    from persistence.core.errors import StoreUnavailable
+    authority, owner_id = owner
+    if (store := authority_persistence(authority)) is None:
+        raise StoreUnavailable(f"no storage handle for {authority.profile_id}")
+    # A live session without its row fails the turn with the error reading the absent row raises.
+    if (row := store.sessions.get(owner_id)) is None:
+        raise TypeError("'NoneType' object is not subscriptable")
+    return authority, owner_id, row.runtime_generation
+
+
+async def read_approval_owner_async(runner, source, session_id):
+    """``TurnRunner``'s ``approval_owner``, with its row read off the event loop."""
+    owner = turn_owner(runner, source, session_id)
+    return None if owner is None else await asyncio.to_thread(read_turn_owner, owner)
+
+
 class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     """Per-turn collaborator carrying ``GatewayRunner._run_agent_inner``'s tool-progress callbacks."""
 
@@ -308,25 +338,15 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
     # controls snapshot. Class-level so every publish/snapshot seam can read it unconditionally.
     _approval_owner = None
 
-    def __init__(self, runner: GatewayRunner, ctx: TurnContext) -> None:
+    def __init__(self, runner: GatewayRunner, ctx: TurnContext, *, approval_owner=None) -> None:
+        """``approval_owner``: ``read_approval_owner_async``'s result when the caller already read it off the event loop."""
         self._runner = runner
         self._ctx = ctx
-        from gateway.session_authorities import active_authority
-        authority = active_authority(runner)
-        if authority is not None:
-            source = getattr(ctx, 'source', None)
-            owner_id = (source.chat_id if getattr(source, 'platform', None) == Platform.LOCAL
-                        else authority.logical_owner(ctx.session_id))
-            if owner_id in authority.sessions:
-                from gateway.session_persistence import authority_persistence
-                from persistence.core.errors import StoreUnavailable
-                if (store := authority_persistence(authority)) is None:
-                    raise StoreUnavailable(f"no storage handle for {authority.profile_id}")
-                # A live session without its row fails the turn with the error reading the absent row raises.
-                if (row := store.sessions.get(owner_id)) is None:
-                    raise TypeError("'NoneType' object is not subscriptable")
-                generation = row.runtime_generation
-                self._approval_owner = (authority, owner_id, generation)
+        if approval_owner is None and (owner := turn_owner(
+                runner, getattr(ctx, 'source', None), getattr(ctx, 'session_id', None))) is not None:
+            approval_owner = read_turn_owner(owner)
+        if approval_owner is not None:
+            self._approval_owner = approval_owner
 
 
     def _publish_execution(self, event_type, payload):

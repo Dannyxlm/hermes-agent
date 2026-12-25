@@ -365,6 +365,7 @@ class StoreHolder:
         self._read_open_failed_at = 0.0
         self._activity_coalesce_cond = threading.Condition(threading.Lock())
         self._activity_coalesce_entries: dict[str, Any] = {}
+        self._activity_flush_timer: Optional[threading.Timer] = None
         self._activity_coalesce_closed = False
         self._writer_owner = None
         self._wal_active, self._write_count = False, 0

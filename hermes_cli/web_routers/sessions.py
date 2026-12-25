@@ -1191,7 +1191,7 @@ async def get_session_mutation_snapshot(session_id: str, request: Request, profi
             _with_db, profile, lambda store: store.sessions.get(session_id), read_only=True)
     else:
         from gateway.session_persistence import authority_persistence
-        record = authority_persistence(authority).sessions.get(session_id)
+        record = await authority_persistence(authority).aio.sessions.get(session_id)
     row = None if record is None else {
         'runtime_revision': record.runtime_revision, 'runtime_generation': record.runtime_generation,
         'project_id': record.project_id}

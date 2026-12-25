@@ -21,6 +21,7 @@ final result has a failed child (``wakes_parent``) is a resume too, bounded: at 
 ``UNATTENDED_WAKE_LIMIT`` failed-result wakes in a row while nobody watches. Only failed delegations
 spend that limit: successful results and process exits, whatever their exit code, are not counted.
 """
+import asyncio
 import json
 from functools import partial
 
@@ -60,34 +61,39 @@ def noted_completion(row):
     return _noted_descriptor(row) is not None
 
 
-def _closed_by_user(authority, session_id):
+def _stored_row(authority, session_id):
+    """The row holding *session_id*'s physical target. Reads storage: off the owner loop."""
+    from gateway.session_persistence import authority_persistence
+    from gateway.session_viewer_close import _physical_target
+    return authority_persistence(authority).sessions.get(_physical_target(authority, session_id))
+
+
+def _closed_by_user(authority, session_id, row):
     """The user ended this chat's work: exit or /new refused its dispatches (``refuse_for_session``,
     held in memory), its close is still pending in ``pending_closes`` (re-armed from the store after a
     restart, while its FIFO is busy), or its row ended for a reason recovery does not resume (which
     outlives a restart). An orphan reap (the last viewer vanished) and an agent close are not the user's.
     A wake in a closed chat would also run its re-dispatched child inside the wake turn, refused the
-    background."""
+    background. *row*: ``_stored_row``."""
     from agent.subagents.background import refused_for_session
-    from gateway.session_viewer_close import ORPHAN_REASONS, _physical_target
+    from gateway.session_viewer_close import ORPHAN_REASONS
     # A close still pending (its FIFO was busy) outlives a restart in ``pending_closes``; the refusal does not.
     pending = authority.pending_closes.get(session_id)
     if refused_for_session((authority.profile_id, session_id)) or (
             pending is not None and pending.reason not in ORPHAN_REASONS):
         return True
-    from gateway.session_persistence import authority_persistence
     from persistence.conversation.sessions import RECOVERABLE_END_REASONS
-    row = authority_persistence(authority).sessions.get(_physical_target(authority, session_id))
     return row is not None and bool(row.ended_at) and row.end_reason not in RECOVERABLE_END_REASONS
 
 
-def _wakes_unviewed_parent(authority, session_id, live, descriptor):
+def _wakes_unviewed_parent(authority, session_id, live, descriptor, row):
     """A result the parent carries on from (``resumes_parent``) or a failed async delegation
     (``wakes_parent``) with no viewer attached: the parent dispatched that work and is waiting on it,
     so it runs as the parent's turn instead of stalling until a human returns. Not in a chat the user
     closed (``_closed_by_user``); a failed delegation not past ``UNATTENDED_WAKE_LIMIT`` (a process
     exit is a resume whatever its exit code)."""
     failed = descriptor.get('wakes_parent')
-    if not (failed or descriptor.get('resumes_parent')) or _closed_by_user(authority, session_id):
+    if not (failed or descriptor.get('resumes_parent')) or _closed_by_user(authority, session_id, row):
         return False
     if not failed:
         return True
@@ -115,6 +121,9 @@ async def note_if_unviewed(authority, ref, row):
     It is the FIFO head, so the note lands after every input committed before it and before every
     input committed after; the viewer check and the decision share one loop step."""
     descriptor = _noted_descriptor(row)
+    stored = None
+    if descriptor is not None and (descriptor.get('wakes_parent') or descriptor.get('resumes_parent')):
+        stored = await asyncio.to_thread(_stored_row, authority, ref.session_id)  # before the one-step decision
     live = authority.sessions.get(ref.session_id)
     if live is not None and (live.subscribers or (descriptor is None and 'local_automation_v1' not in row['payload'])):
         live.unattended_wakes = 0  # someone is watching, or the user sent this: recoveries count afresh
@@ -122,7 +131,7 @@ async def note_if_unviewed(authority, ref, row):
         return None
     from gateway.session_runtime_workers import tracked_write
     if (live is None or (live.subscribers and _producer(descriptor['identity']) not in _ALWAYS_NOTED)
-            or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
+            or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor, stored)):
         # The claim left a closed row closed for a note; the turn reopens it as any first turn does.
         await reopen_for_turn(authority, ref)
         return None
