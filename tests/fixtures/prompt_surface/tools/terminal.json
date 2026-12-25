@@ -31,6 +31,15 @@
         ],
         "description": "With background=true. true: one notification on exit; use it for anything that ends (builds, tests, deploys), or the job runs silently. ['pattern', ...]: notify when a line matches, only for one-shot readiness on processes that never exit; rate-limited. Omit for servers/daemons."
       },
+      "on_timeout": {
+        "default": "background",
+        "description": "On a local foreground timeout, keep the process running for up to 2h (chats and helpers, 4 per session) or kill it. Other callers and backends kill.",
+        "enum": [
+          "background",
+          "kill"
+        ],
+        "type": "string"
+      },
       "persist_on_release": {
         "default": false,
         "description": "With background=true: survive session end, /new, compression and other cleanup (not host exit). Only for jobs the user explicitly wants to outlive the conversation.",

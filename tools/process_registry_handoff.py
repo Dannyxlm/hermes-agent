@@ -46,7 +46,7 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
     if _answers_a_brief(parent):
         session, refusal = _hand_to_thread(process_registry, session_id, parent_session_id, transfer)
     else:
-        session = process_registry.transfer_ownership(session_id, to_session_key=parent_session_id, **transfer)
+        session = _hand_to_parent(process_registry, session_id, parent_session_id, transfer)
     if session is None:
         return {"error": f"cannot hand off {session_id}: not a running process you own (already exited? read its result "
                          "with poll/log and report it instead)."}
@@ -58,6 +58,24 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
     return {"status": "handed_off", "session_id": session.id, "command": session.command,
             "note": "Your parent now owns this process and will receive its completion; you will not. Mention the handoff "
                     "in your final answer."}
+
+
+def _hand_to_parent(registry, session_id, parent_session_id, transfer):
+    """A timeout adoption starts silent. Give its exit a destination when its parent takes it."""
+    session = registry.get(session_id)
+    if session is None or not session.expires_at:
+        return registry.transfer_ownership(session_id, to_session_key=parent_session_id, **transfer)
+    if session.owner_task_id != transfer["from_owner"]:
+        return None
+    _stamp_gateway_routing(session, get_session_env)
+    route = get_session_env("HERMES_SESSION_KEY", "") or parent_session_id
+    moved = registry.transfer_ownership(session_id, to_session_key=route, parent_session_id=parent_session_id,
+                                        notify_on_complete=True, **transfer)
+    if moved is not None:
+        if moved.watcher_platform:
+            _register_completion_watcher(registry, moved, route)
+        registry._write_checkpoint()
+    return moved
 
 
 def _answers_a_brief(parent) -> bool:

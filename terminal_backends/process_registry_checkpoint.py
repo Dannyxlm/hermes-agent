@@ -228,6 +228,8 @@ class ProcessCheckpointMixin:
             self._track_started(session, self._log_reader_loop, f"proc-log-reader-{session.id}")
         else:
             with self._lock:
+                if session.expires_at:
+                    self._arm_expiry_locked()
                 self._running[session.id] = session
         logger.info("Recovered detached process: %s (pid=%d)", session.command[:60], session.pid)
         # Re-enqueue watcher so gateway can resume notifications

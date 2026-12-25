@@ -1721,7 +1721,8 @@ class LocalEnvironment(BaseEnvironment):
             if command_file is not None and proc.poll() is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(command_file)
-            if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
+            # An adopted shell skips the dump and can keep this pipe open for hours.
+            if proc.poll() is not None and (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
                 reader.join(timeout=2)
             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
                 proc._hermes_owned_pgid = None

@@ -294,7 +294,7 @@ def _wrap_command_script(
     command: str, *, quoted_cwd: str, quoted_snap: str, snap_tmp_template: str,
     passthrough_names: Iterable[str], snapshot_ready: bool, cwd_marker: str,
     pipe_marker: str = "", persist_env: bool = True, track_unsets: bool = False, seed_snaps: Iterable[str] = (),
-    cwd_fallback_marker: str = "", secret_fd: str = "", secret_names: Iterable[str] = (),
+    quoted_sentinel: str = "", cwd_fallback_marker: str = "", secret_fd: str = "", secret_names: Iterable[str] = (),
     secret_gen: str = "", secret_src: str = "", secret_restore: str = "") -> str:
     """Per-command bash script: source snapshot, cd, run, re-dump env, emit CWD marker.
     ``persist_env=False`` skips the re-dump, so every command starts from the login-time
@@ -341,6 +341,14 @@ def _wrap_command_script(
         if secret_fd else run,
         "__hermes_ec=$?",
         "umask 077"]
+    if quoted_sentinel:
+        # The shell and adopter compete for the same exclusive create. Only skip the
+        # dump/markers when the sentinel already exists (adopted); if the temp dir is
+        # missing or unwritable, keep printing pipe/cwd markers rather than silently
+        # dropping cwd tracking for every foreground command.
+        parts += [f"__HERMES_ADOPTED_SENTINEL={quoted_sentinel}",
+                  'if (set -C; : > "$__HERMES_ADOPTED_SENTINEL") 2>/dev/null || '
+                  '[ ! -e "$__HERMES_ADOPTED_SENTINEL" ]; then']
     if snapshot_ready and persist_env:
         dump = _export_dump_excluding_session_vars(
             _SNAP_TMP, passthrough_names, secret_fd=secret_fd, secret_names=secret_names,
@@ -352,7 +360,10 @@ def _wrap_command_script(
             f"2>/dev/null || rm -f {_SNAP_TMP} 2>/dev/null || true")
     if capture:
         parts.append(_pipe_marker_printf(pipe_marker))
-    parts += [_cwd_marker_printf(cwd_marker), "exit $__hermes_ec"]
+    parts.append(_cwd_marker_printf(cwd_marker))
+    if quoted_sentinel:
+        parts.append("fi")
+    parts.append("exit $__hermes_ec")
     return "\n".join(parts)
 
 

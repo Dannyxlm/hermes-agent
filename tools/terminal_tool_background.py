@@ -10,12 +10,16 @@ import logging
 import sys
 from typing import Any, List, Optional
 
-from agent.delegation_context import is_delegated_child_context
+from agent.delegation_context import is_delegated_child_context, is_delegated_child_process_context
 from gateway.session_context import async_delivery_supported, get_session_env
-from gateway.session_finite import current_continuation
+from gateway.session_finite import current_continuation, is_finite_turn
+from terminal_backends import process_registry as processes
+from terminal_backends.environment_foreground import ForegroundHandoff
 from terminal_backends.hosted_scope import hosted_scope
+from tools.file_tools_read_tracking import is_programmatic_read
 from tools.process_waits import ARMED, EXITED, NOT_NEEDED, arm_for_turn, finished_result, refusal_note, thread_owned_turn
 from tools.terminal_tool_result import _cwd_fallback_note
+from utils import env_var_enabled, is_truthy_value
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -232,7 +236,7 @@ def spawn_background_process(
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
     """
-    from terminal_backends.process_registry import process_registry
+    process_registry = processes.process_registry
     from tools.terminal_tool import (
         _redact_terminal_error_text, _resolve_command_cwd, _resolve_notification_flag_conflict,
     )
@@ -311,42 +315,90 @@ _YIELDED_SILENT_NOTE = (
 )
 
 
+def has_interactive_surface() -> bool:
+    # A NUL sentinel distinguishes "never bound in this task" (classic CLI) from "" (explicitly
+    # cleared or bound without a chat surface, e.g. standalone ACP), so ambient HERMES_INTERACTIVE=1
+    # cannot override an explicit empty-surface binding.
+    platform = get_session_env("HERMES_SESSION_PLATFORM", "\x00")
+    source = get_session_env("HERMES_SESSION_SOURCE", "\x00")
+    unbound = platform == "\x00" and source == "\x00"
+    has_surface = (
+        (platform if platform != "\x00" else "")
+        or (source if source != "\x00" else "")
+        or (unbound and env_var_enabled("HERMES_INTERACTIVE"))
+    )
+    return bool(has_surface)
+
+
+_TIMEOUT_LIFETIME_SECONDS = 7200
+_TIMEOUT_NOTE = (
+    "The foreground timeout elapsed. The original process moved to the background. Do not re-run it. "
+    "It may hold locks or ports for up to 2h. "
+)
+
+
+def _can_adopt_timeout() -> bool:
+    if (is_truthy_value(get_session_env("HERMES_CRON_SESSION", "")) or is_finite_turn()
+            or is_programmatic_read() or hosted_scope() is not None):
+        return False
+    if is_delegated_child_process_context():
+        return True
+    return has_interactive_surface() and session_accepts_notify()
+
+
 def yield_to_background_handler(
     *, command: str, env_type: str, cwd: Optional[str], effective_task_id: str,
-    task_id: Optional[str], session_key: str,
+    task_id: Optional[str], session_key: str, on_timeout: str = "background",
 ):
-    """Build the ``yield_handler`` a foreground ``env.execute`` calls when the tool thread is
-    asked to yield (a user message arrived mid-command). Local backend only: the live Popen
-    is adopted by the process registry as a notify-on-complete background session and the
-    partial output is returned to the model right away. Other backends return None (no
-    adoptable host process) and the foreground wait continues."""
+    """Local commands can transfer their live pipe on redirect or an eligible timeout."""
     if env_type != "local":
         return None
+    process_registry = processes.process_registry
 
-    def _handler(proc, output_so_far: str, held_back: str) -> dict:
-        from terminal_backends.process_registry import process_registry
-        in_thread = thread_owned_turn()
+    def _handler(proc, output_so_far, held_back, handoff, timed_out):
+        helper = timed_out and is_delegated_child_process_context()
+        in_thread = thread_owned_turn() and not helper
+        notify = not helper and not in_thread and async_delivery_supported()
+        note = _YIELDED_NOTE if notify else _YIELDED_SILENT_NOTE + _ASYNC_UNSUPPORTED_NOTE
+        timeout_notify_note = _TIMEOUT_NOTE + "Wait for the completion notice or inspect it with process_manage."
+        if timed_out:
+            if helper:
+                note = _TIMEOUT_NOTE + _SUBAGENT_NOTIFY_NOTE
+            elif notify:
+                note = timeout_notify_note
+            else:
+                note = _TIMEOUT_NOTE + "Use process_manage(action='poll'|'log'|'wait'|'kill', session_id=...) to inspect or wait for it."
+        receipt = dict(output=output_so_far, returncode=None, yielded_note=note,
+                       timeout_adoption=timed_out, notify_on_complete=notify)
+
+        def prepare(session):
+            if notify:
+                _stamp_gateway_routing(session, get_session_env)
+                if session.watcher_platform:
+                    session.watcher_interval = 5  # include delivery in the first checkpoint
+
         session = process_registry.adopt_local(
             proc, command=command, cwd=cwd, task_id=effective_task_id,
             owner_task_id=task_id or effective_task_id, session_key=session_key,
-            # A thread's process notifies only once its brief is recorded as waiting for it.
-            output_so_far=output_so_far + held_back, notify_on_complete=not in_thread)
-        note = _YIELDED_NOTE
+            output_so_far=output_so_far + held_back, notify_on_complete=notify,
+            persist_on_release=timed_out and not helper, handoff=handoff, receipt=receipt, prepare=prepare,
+            max_lifetime_seconds=_TIMEOUT_LIFETIME_SECONDS if timed_out else None)
+        result = dict(handoff.result)
         if in_thread:
             state = _arm_yielded(process_registry, session, session_key)
-            if state == EXITED:  # it ended meanwhile: an ordinary foreground result
+            if state == EXITED:
                 exit_code = finished_result(process_registry, session).get("exit_code")
                 return {"output": session.output_buffer, "returncode": exit_code}
-            if state != ARMED:
-                note = _YIELDED_SILENT_NOTE + refusal_note(state)
-        else:
-            _stamp_routing_if_gateway(process_registry, session, session_key)
-        logger.info("foreground command yielded to background as %s (pid %s)", session.id, session.pid)
-        return {
-            "output": output_so_far, "returncode": None, "yielded_session_id": session.id, "pid": session.pid,
-            "yielded_note": note,
-        }
-    return _handler
+            result["notify_on_complete"] = state == ARMED
+            if state == ARMED:
+                result["yielded_note"] = timeout_notify_note if timed_out else _YIELDED_NOTE
+            else:
+                result["yielded_note"] = (_TIMEOUT_NOTE if timed_out else _YIELDED_SILENT_NOTE) + refusal_note(state)
+        elif session.watcher_platform:
+            _register_completion_watcher(process_registry, session, session_key)
+        return result
+
+    return ForegroundHandoff(_handler, process_registry._lock, on_timeout == "background" and _can_adopt_timeout())
 
 
 def _arm_yielded(process_registry, session, session_key) -> str:
@@ -366,17 +418,8 @@ def yielded_reply(result: dict) -> str:
     fallback = _cwd_fallback_note(result.get("cwd_fallback"))
     return json.dumps({
         "output": result.get("output", ""), "exit_code": None, "error": None,
-        "status": "yielded_to_background", "session_id": result["yielded_session_id"],
-        "pid": result.get("pid"), "notify_on_complete": result["yielded_note"] == _YIELDED_NOTE,
+        "status": "moved_to_background_on_timeout" if result.get("timeout_adoption") else "yielded_to_background",
+        "session_id": result["yielded_session_id"],
+        "pid": result.get("pid"), "notify_on_complete": result["notify_on_complete"],
         "note": result["yielded_note"], **({"cwd_fallback": fallback} if fallback else {}),
     }, ensure_ascii=False)
-
-
-def _stamp_routing_if_gateway(process_registry, session, session_key) -> None:
-    """Route the adopted session's completion like a normal notify_on_complete spawn."""
-    if not async_delivery_supported():
-        session.notify_on_complete = False
-        return
-    _stamp_gateway_routing(session, get_session_env)
-    if session.watcher_platform:
-        _register_completion_watcher(process_registry, session, session_key)

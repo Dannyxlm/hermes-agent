@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import suppress
 
 from terminal_backends.hosted_scope import producer_fields
 from terminal_backends.process_registry_results import OWNER_UNAVAILABLE, retain_completed_result
@@ -43,8 +44,13 @@ class ProcessFinishMixin:
                     else:
                         self._keep_result_for_next_boot(session)
                     self._running.pop(session.id)
+                    if session.expires_at:
+                        self._expiry_changed.notify()
                 self._finished[session.id] = session
             self._release_job_group(session)
+            if session._adoption_sentinel:
+                with suppress(OSError):
+                    session._adoption_sentinel.unlink(missing_ok=True)
             # Release the retained Popen/PTY handles now: otherwise every
             # finished-but-unpruned session keeps its stdout pipe (or PTY master)
             # FD open until FINISHED_TTL_SECONDS elapses, and heavy background

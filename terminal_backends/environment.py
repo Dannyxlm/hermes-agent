@@ -26,7 +26,7 @@ from hermes_constants import get_hermes_home
 from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
 from tools.context import consume_yield, is_interrupted, is_thread_interrupted
 from terminal_backends.environment_foreground import (
-    _enter_foreground_spawn, _leave_foreground_spawn, _quiet_kill, _unregister_foreground_spawn,
+    ForegroundHandoff, _enter_foreground_spawn, _leave_foreground_spawn, _quiet_kill, _unregister_foreground_spawn,
 )
 from terminal_backends.environment_output import (
     ProcessHandle, RawTextWatch, _finalize_wait_result, _new_output_collector, _start_drain_thread,
@@ -50,12 +50,9 @@ _SUDO_WATCH = RawTextWatch(SUDO_DIAGNOSTIC_RE, SUDO_DIAGNOSTIC_CUES)
 # (HERMES_DEBUG_INTERRUPT=1). Off by default to avoid flooding gateway logs.
 _DEBUG_INTERRUPT = env_var_enabled("HERMES_DEBUG_INTERRUPT")
 
-# Extra seconds the ``run_bounded_sync`` backstop waits past the inner ``_wait_for_process``
-# deadline: the inner loop returns partial output + 124; the outer bound only fires when that
-# loop never returns. Keep small so a healthy timeout still comes from the inner path.
-# The inner poll loop is what returns partial output + returncode 124; this outer bound only exists for when
-# that loop itself never returns (family A of #94285: a blocked wait that silently disables asyncio timers).
-_EXECUTE_WAIT_BOUND_GRACE_S = 2.0
+# Leave time to transfer the live process and return its receipt before the executor's
+# 420s ceiling. Only a wedged worker needs this backstop (400s foreground + 10s grace).
+_EXECUTE_WAIT_BOUND_GRACE_S = 10.0
 
 if _DEBUG_INTERRUPT:
     # quiet_mode forces the `tools` logger to ERROR on CLI startup, which would
@@ -457,7 +454,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         chain = [self._task_snapshot_path(t) for t in _shell_state_chain.get()]
         return [*chain, self._snapshot_path] if chain else [self._snapshot_path]
 
-    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
+    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False, sentinel: Path | None = None) -> str:
         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers.
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
         own, *seed_paths = self._shell_state_paths()
@@ -470,6 +467,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             track_unsets=self.is_local,
             pipe_marker=self._pipe_marker,
             seed_snaps=seeds,
+            quoted_sentinel=self._quote_shell_path(str(sentinel)) if sentinel else "",
             cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
             **self._secret_dump_args(),
             **self._snapshot_script_kwargs(cwd, own))
@@ -508,7 +506,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         (``tools.context.request_yield`` — a user message arrived mid-command), the drain
         thread is stopped, the still-running process is handed to the handler and its dict
         is returned as the result; the process is NOT killed. ``held_back`` is a secret's partial
-        prefix the snapshot left out: it seeds the next reader, never a result.
+        prefix the snapshot left out: it seeds the next reader, never a result. A ForegroundHandoff
+        can also do this at the deadline, with the same pipe and snapshot protections.
         ``bounded_capture=True`` (foreground terminal-tool path only) retains at most
         ``tool_output.max_bytes`` in a head/tail window so a verbose subprocess cannot OOM the
         process; the default keeps full fidelity for internal consumers. Fires the activity
@@ -550,11 +549,17 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     _kill_and_join()
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                             "hermes_interrupted": True}
-                if yield_handler is not None and consume_yield(watch_interrupt_tid):
+                timed_out = time.monotonic() > deadline
+                requested = yield_handler is not None and consume_yield(watch_interrupt_tid)
+                auto_yield = timed_out and isinstance(yield_handler, ForegroundHandoff) and yield_handler.on_timeout
+                if auto_yield or (requested and not timed_out):
                     drain_stop.set()
                     drain_thread.join(timeout=1)
                     try:
-                        handed = yield_handler(proc, output.render(final=False), output.held_back())
+                        handed = None
+                        if not drain_thread.is_alive() and proc.poll() is None:
+                            handed = yield_handler(proc, output.render(final=False), output.held_back(),
+                                                   **({"timed_out": True} if auto_yield else {}))
                     except Exception:
                         logger.warning("yield-to-background handoff failed; continuing to wait", exc_info=True)
                         handed = None
@@ -562,8 +567,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                         output.close_spill()
                         return handed
                     drain_stop.clear()
-                    drain_thread = _start_drain_thread(proc, output, drain_stop)
-                if time.monotonic() > deadline:
+                    if not drain_thread.is_alive():
+                        drain_thread = _start_drain_thread(proc, output, drain_stop)
+                if timed_out:
                     trace.timed_out()
                     _kill_and_join()
                     rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
@@ -733,7 +739,11 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             exec_command = self._embed_stdin_heredoc(exec_command, effective_stdin)
             effective_stdin = None
 
-        wrapped = self._wrap_command(exec_command, effective_cwd, cwd_fallback=allow_cwd_fallback)
+        handoff = yield_handler if isinstance(yield_handler, ForegroundHandoff) else None
+        if handoff:
+            handoff.sentinel = Path(self.get_temp_dir()) / f".hermes-adopt-{uuid.uuid4().hex}"
+        wrapped = self._wrap_command(exec_command, effective_cwd, cwd_fallback=allow_cwd_fallback,
+                                     sentinel=handoff.sentinel if handoff else None)
 
         # Login shell if the snapshot failed (so the user's profile still
         # loads), unless login itself is broken — then non-login is the only path.
@@ -762,7 +772,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             try:
                 if kill_mode == "force":  # the hard-exit kill may have stopped waiting for us before we registered
                     _quiet_kill(self._force_kill_process, spawned)
-                elif kill_mode == "graceful":  # graceful cleanup already timed out; self-kill so child cannot escape
+                elif kill_mode == "graceful" or (handoff and handoff.cancelled):
+                    # Cleanup or the backstop may have run before _run_bash returned a handle.
                     _quiet_kill(self._kill_process, spawned)
                 # The fallback line leads the stream; pulled out before capture so truncation can't cut it.
                 output = _new_output_collector(
@@ -775,8 +786,15 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     **({"yield_handler": yield_handler} if yield_handler is not None else {}))
             finally:
                 _unregister_foreground_spawn(spawned)
+                if handoff and not handoff.claimed:
+                    try:
+                        handoff.sentinel.unlink(missing_ok=True)
+                    except OSError:
+                        logger.debug("Could not remove foreground sentinel", exc_info=True)
 
         def _on_timeout() -> None:
+            if handoff and not handoff.cancel_unclaimed():
+                return
             if proc_holder:
                 self._kill_spawned_tree(proc_holder[0])
 
@@ -801,7 +819,9 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             _on_timeout()
             raise
 
-        if bounded.timed_out:
+        if bounded.timed_out and handoff and handoff.claimed:
+            result = dict(handoff.result)
+        elif bounded.timed_out:
             suffix = f"\n[Command timed out after {effective_timeout}s]"
             if output_holder:
                 collector = output_holder[0]

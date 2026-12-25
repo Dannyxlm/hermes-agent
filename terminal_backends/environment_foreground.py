@@ -12,6 +12,8 @@ import logging
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
@@ -19,6 +21,46 @@ if TYPE_CHECKING:
     from terminal_backends.environment_output import ProcessHandle
 
 logger = logging.getLogger(__name__)
+
+
+class AdoptionRefused(Exception):
+    """The foreground owner must keep the process (or kill it at its deadline)."""
+
+
+@dataclass
+class ForegroundHandoff:
+    """One command's transfer. The registry lock serializes publication with backstop cancellation."""
+
+    handler: Callable
+    registry_lock: threading.Lock
+    on_timeout: bool
+    sentinel: Path | None = None
+    cancelled: bool = False
+    result: dict | None = None
+
+    @property
+    def claimed(self) -> bool:
+        # The published result IS the flag. No observer can see a claim without its session id.
+        return self.result is not None
+
+    def cancel_unclaimed(self) -> bool:
+        if self.claimed:
+            return False
+        with self.registry_lock:
+            self.cancelled = not self.claimed
+            return self.cancelled
+
+    def __call__(self, proc, output, held_back, *, timed_out=False):
+        try:
+            return self.handler(proc, output, held_back, self, timed_out)
+        except AdoptionRefused:
+            return None
+        except Exception:
+            if not self.claimed:
+                raise
+            logger.warning("Post-adoption bookkeeping failed", exc_info=True)
+            return self.result
+
 
 # Foreground commands in flight in THIS process, across every environment.
 _live_foreground: dict[int, tuple[BaseEnvironment, ProcessHandle]] = {}
