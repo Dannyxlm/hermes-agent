@@ -85,6 +85,32 @@ def test_owner_transport_error_keeps_its_delivery_uncertainty(home, monkeypatch,
     assert reason in str(error.value)
 
 
+@pytest.mark.parametrize('data, expected', [
+    ({'field': 'settled', 'detail': 'cannot settle an archived session'},
+     'The gateway refused the request: invalid_params (cannot settle an archived session)'),
+    ({'field': 'cwd'}, 'The gateway refused the request: invalid_params (cwd)'),
+    ({}, 'The gateway refused the request: invalid_params'),
+])
+def test_owner_refusal_says_which_check_fired(home, monkeypatch, data, expected):
+    import asyncio
+    from hermes_cli import gateway_client, gateway_runtime
+    from tools import thread_tool as tool
+
+    @contextlib.asynccontextmanager
+    async def connect(**kwargs):
+        yield object()
+
+    async def refused(client):
+        raise gateway_client.rpc_error({'code': 4001, 'message': 'invalid_params', 'data': data})
+
+    monkeypatch.setattr(gateway_runtime, 'discover_gateway_endpoint',
+                        lambda *a, **k: SimpleNamespace(state='ready', endpoint=object()))
+    monkeypatch.setattr(gateway_client, 'connect_gateway', connect)
+    with pytest.raises(tool.ThreadError) as error:
+        asyncio.run(tool._with_owner(home, DANNY, refused))
+    assert (error.value.code, str(error.value)) == ('owner_refused', expected)
+
+
 def _db(home):
     return SessionDB(home / "state.db")
 
