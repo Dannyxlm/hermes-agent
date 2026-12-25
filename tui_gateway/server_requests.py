@@ -266,7 +266,10 @@ def notify_attention_changed(sid: str) -> None:
         global _attention_generation
         _attention_generation += 1
         listeners = tuple(_attention_listeners)
-    inbox_summaries.attention_changed(sid)
+    try:
+        inbox_summaries.attention_changed(sid)
+    except Exception:
+        logger.warning("attention publication failed", exc_info=True)
     for listener in listeners:
         try:
             listener(sid)

@@ -151,8 +151,12 @@ def test_b4_http_lifespan_triggers_off_loop_prewarm_and_keeps_prompt_submit_seri
         caller_tids.append(threading.get_ident())
         called.set()
 
+    from tui_gateway import inbox_summaries
+
     monkeypatch.setattr(web_server_app, "_prewarm_compute_host_at_boot", _spy_prewarm)
     monkeypatch.setattr(web_server_app, "_list_cloud_machines_at_boot", lambda: None)
+    monkeypatch.setattr(inbox_summaries, "ensure_widget_attention_publisher", lambda: None)
+    monkeypatch.setattr(inbox_summaries, "stop_widget_attention_publisher", lambda: None)
 
     async def _run():
         app = FastAPI()
