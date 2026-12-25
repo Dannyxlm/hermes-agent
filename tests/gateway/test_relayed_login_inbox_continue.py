@@ -136,7 +136,7 @@ async def _relayed_connection(rig, identity):
 
 
 def _filed_run(rig, *, ended=True):
-    """A cron run session committed exactly as ``session_cron._create`` freezes it, then filed."""
+    """A cron run session committed exactly as ``session_cron._staged_creation`` freezes it, then filed."""
     from cron.inbox import INBOX_MARKER
     from gateway.session_contract import SessionRef
     from gateway.session_local import commit_local_session

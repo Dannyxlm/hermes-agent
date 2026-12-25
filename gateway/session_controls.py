@@ -639,7 +639,8 @@ class AuthorityConnection:
             return await self._create(params, title)
 
     async def _create(self, params, title):
-        from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
+        from gateway.session_local import (
+            commit_local_session, creation_id_unused, stage_local_session, staged_creation_follows)
         from gateway.session_local_recovery import restore_created_session
         from gateway.session_local_title import title_new_session
         from gateway.session_policy import BYPASS_FIELDS
@@ -663,7 +664,8 @@ class AuthorityConnection:
             ref = None  # moved aside below, once the replacement request has been validated
         if (not ref and title == 'Bot Chat'
                 and not any(params.get(name) is True for name in BYPASS_FIELDS)
-                and staged_creation_follows(self.authority, self.actor, params.get('request_id'))):
+                and await asyncio.to_thread(
+                    staged_creation_follows, self.authority, self.actor, params.get('request_id'))):
             # ``chat -c "Bot Chat" --create-if-missing`` and any other titled create. A safe-mode
             # or ignore-user-config launch never reads the profile, so it stays frozen. An exact
             # retry of a creation staged without the flag keeps that frozen request.
@@ -674,15 +676,16 @@ class AuthorityConnection:
             if 'skills' in params:
                 # Skill files are read off the owner loop, once per NEW session (a retried
                 # request_id resumes the frozen policy and never re-renders).
+                params.setdefault('request_id', uuid.uuid4().hex)
+            unused_id = await creation_id_unused(self.authority, self.actor, params)
+            if 'skills' in params and unused_id:
                 from persistence.authority.bindings import local_session_id
                 from gateway.session_policy import render_launch_skills
-                params.setdefault('request_id', uuid.uuid4().hex)
                 sid = local_session_id(self.authority.profile_id, self.actor.subject, params['request_id'])
-                if store.sessions.get(sid) is None:
-                    skills_prompt = await asyncio.to_thread(render_launch_skills, params, sid)
+                skills_prompt = await asyncio.to_thread(render_launch_skills, params, sid)
             # Host-bound client values apply only over the gateway's own ticketed attach (run_api).
             ref = stage_local_session(self.authority, self.actor, params, skills_prompt=skills_prompt,
-                                      client_local=self.native_owner,
+                                      unused_id=unused_id, client_local=self.native_owner,
                                       desktop_local=getattr(self.transport, 'desktop_local', False))
             if held is not None:
                 from gateway.session_bot import _displace_bot_chat

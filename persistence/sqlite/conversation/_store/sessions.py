@@ -653,8 +653,8 @@ def touch_session_activity(
     holder: StoreHolder, session_id: str, ts: Optional[float] = None, *, description: Optional[str] = None,
     provenance: Optional[ActivityProvenance | str] = None, step_kind=None, step_tool=None,
 ) -> None:
-    """Stamp observation labels only when the durable clock moves forward, coalescing repeated
-    identical heartbeats within ``_ACTIVITY_COALESCE_INTERVAL_S`` per session."""
+    """Stamp observation labels only when the durable clock moves forward. Changed labels commit at once;
+    a heartbeat repeating them waits up to ``_ACTIVITY_COALESCE_INTERVAL_S`` for the database's shared flush."""
     touch_session_activity_coalesced(
         holder, session_id, ts, description=description, provenance=provenance,
         step_kind=step_kind, step_tool=step_tool, interval_s=_ACTIVITY_COALESCE_INTERVAL_S,

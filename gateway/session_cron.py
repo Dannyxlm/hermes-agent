@@ -103,10 +103,22 @@ def _actor(authority, actor):
     return SessionActor(CRON_PRINCIPAL_ID, authority.profile_id, actor.capabilities, actor.transport_id)
 
 
-def _create(authority, actor, params):
-    from cron.jobs import get_job
+def _creation_identity(authority, actor, params):
+    """``(session id, request id)`` a validated fire creates or, on an exact retry, already created."""
     from persistence.authority.bindings import local_session_id
-    from gateway.session_local_recovery import restore_local_session
+    if set(params) != {'job_id', 'request_id', 'extra_prompt'}:
+        raise AuthorityRefusal('invalid_params')
+    jid, request_id, extra = params['job_id'], params['request_id'], params['extra_prompt']
+    if (not isinstance(jid, str) or not jid or not isinstance(request_id, str)
+            or not request_id or len(request_id) > 256 or (extra is not None and not isinstance(extra, str))):
+        raise AuthorityRefusal('invalid_params')
+    request_id = cron_request_id(jid, request_id)
+    return local_session_id(authority.profile_id, actor.subject, request_id), request_id
+
+
+def _staged_creation(authority, actor, params, sid, request_id):
+    """The creation receipt of a fire no session exists for yet."""
+    from cron.jobs import get_job
     from gateway.session_policy import build_policy, bind_launch_key
     from gateway.run import _load_gateway_config
     from cron.scheduler import _load_cron_job_config
@@ -114,17 +126,8 @@ def _create(authority, actor, params):
     from gateway.session import SessionSource, SessionEntry
     from gateway.session_lifecycle import _now
 
-    if set(params) != {'job_id', 'request_id', 'extra_prompt'}:
-        raise AuthorityRefusal('invalid_params')
-    jid, request_id, extra = params['job_id'], params['request_id'], params['extra_prompt']
-    if (not isinstance(jid, str) or not jid or not isinstance(request_id, str)
-            or not request_id or len(request_id) > 256 or (extra is not None and not isinstance(extra, str))):
-        raise AuthorityRefusal('invalid_params')
-    execution_id, request_id = request_id, cron_request_id(jid, request_id)
-    sid = local_session_id(authority.profile_id, actor.subject, request_id)
-    if authority_persistence(authority).sessions.get(sid) is not None:
-        return restore_local_session(authority, sid), request_id
-    if ':' in execution_id:
+    jid, extra = params['job_id'], params['extra_prompt']
+    if ':' in params['request_id']:
         # Fresh admissions only: ``cron:<job>:<execution>`` then splits at its one ``:`` after the
         # job. Ledger ids are hex, so only a hand-made id has one; an identity admitted before this
         # guard keeps its exact retry above, and run history files it by its stored policy.
@@ -148,7 +151,7 @@ def _create(authority, actor, params):
     entry = SessionEntry(route, sid, now, now, origin=source, platform=Platform.LOCAL)
     # The staged creation receipt: ``operation('submit')`` commits it off the owner loop.
     return {'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': request_id,
-            'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy)}, request_id
+            'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy)}
 
 
 # What a message typed into a scheduled job's session settles with (see ``execute``); its text is
@@ -183,8 +186,8 @@ async def operation(authority, name, params, actor=None):
         if row is None:
             return {'status': 'missing', 'result': None}
         state = await operation(authority, 'status', {'session_id': sid, 'admission_id': row.admission_id}, actor)
-        from gateway.session_local_recovery import restore_local_session
-        restore_local_session(authority, sid)
+        from gateway.session_local_recovery import restore_created_session
+        await restore_created_session(authority, sid)
         from gateway.config import Platform
         from gateway.session_local_recovery import local_adapter_map
         policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
@@ -197,21 +200,24 @@ async def operation(authority, name, params, actor=None):
         return state
     if name == 'submit':
         authority._require_admission_open()
-        from gateway.session_authorities import owner_scope
-        # The job id, jobs file and gateway config belong to the OWNING profile.
-        with owner_scope(authority):
-            ref, request_id = _create(authority, actor, params)
         from functools import partial
+        from gateway.session_authorities import owner_scope
+        from gateway.session_local_recovery import restore_created_session
         from gateway.session_runtime_workers import tracked_write
-        if isinstance(ref, dict):
+        store = authority_persistence(authority)
+        sid, request_id = _creation_identity(authority, actor, params)
+        if await asyncio.to_thread(store.sessions.get, sid) is None:
+            require_serving(authority)  # a drain or handover may have started during the read
+            authority._require_admission_open()
+            # The job id, jobs file and gateway config belong to the OWNING profile.
+            with owner_scope(authority):
+                staged = _staged_creation(authority, actor, params, sid, request_id)
             # The creation commit waits on the writer off the owner loop, like session.create (N50).
             from gateway.session_local import commit_local_session
-            from gateway.session_local_recovery import restore_local_session
             await tracked_write(authority, partial(
-                commit_local_session, authority_persistence(authority), epoch=authority.epoch, receipt=ref))
-            ref = restore_local_session(authority, ref['session_id'])
+                commit_local_session, store, epoch=authority.epoch, receipt=staged))
+        ref = await restore_created_session(authority, sid)
         from gateway.session_authority import admission_row
-        store = authority_persistence(authority)
         receipt = await tracked_write(authority, lambda: admission_row(store.admissions.admit(
             epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id, request_id=request_id,
             payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal())[0]),

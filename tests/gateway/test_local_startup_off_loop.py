@@ -11,13 +11,14 @@ from tests.fixtures.storage_holder import raw_holder
 
 def _empty_cron_receipts(authority, monkeypatch, count=12):
     import time
-    from gateway.session_cron import _actor, _create
+    from gateway.session_cron import _actor, _creation_identity, _staged_creation
     from gateway.session_local import commit_local_session
     monkeypatch.setattr('cron.jobs.get_job', lambda jid: {'id': jid, 'name': jid, 'prompt': 'synthetic', 'model': 'fixture-model'})
     ids = []
     for i in range(count):
-        receipt, _ = _create(authority, _actor(authority, None), {
-            'job_id': 'synthetic', 'request_id': str(i), 'extra_prompt': None})
+        actor, params = _actor(authority, None), {
+            'job_id': 'synthetic', 'request_id': str(i), 'extra_prompt': None}
+        receipt = _staged_creation(authority, actor, params, *_creation_identity(authority, actor, params))
         commit_local_session(authority.persistence, epoch=authority.epoch, receipt=receipt)
         ids.append(receipt['session_id'])
     raw_holder(authority.persistence)._execute_write(lambda conn: conn.executemany(

@@ -106,7 +106,7 @@ async def prepare_compress(authority, live, payload, prepared):
             await asyncio.to_thread(_end_engine, owner, snapshot['target'], messages)
         # Nothing removable (a short session keeps every message): main's read-only
         # "No changes from compression" report, estimated like main's (system prompt + tools).
-        record = None if resident is not None else store.sessions.get(snapshot['target'])  # resident: row unused
+        record = None if resident is not None else await asyncio.to_thread(store.sessions.get, snapshot['target'])  # resident: row unused
         row = None if record is None else {'system_prompt': record.system_prompt, 'tool_names': json.dumps(record.tool_pin)}
         tokens = _request_tokens(resident, messages, row)
         return {'status': 'noop', 'summary': summarize_manual_compression(

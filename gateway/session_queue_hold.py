@@ -20,6 +20,7 @@ the head in the step it exits in, so a Resume that lands mid-claim is never lost
 
 The hold is in memory: a gateway restart releases it, as it ends the turn the Stop was about.
 """
+import asyncio
 from dataclasses import asdict
 
 
@@ -78,4 +79,4 @@ async def resume_queue(connection, ref, params):
     """``prompt.resume_queue``: the person resumes the queue their Stop held."""
     connection.authority.authorize(connection.actor, ref, 'session:control')
     release(connection.authority, ref)
-    return asdict(connection.authority._handle(ref))
+    return asdict(await asyncio.to_thread(connection.authority._handle, ref))

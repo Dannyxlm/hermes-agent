@@ -343,8 +343,19 @@ def staged_creation_follows(authority, actor, request_id):
     return isinstance(request, dict) and request.get('follow_profile_config') is True
 
 
+async def creation_id_unused(authority, actor, params) -> bool:
+    """Whether no stored session answers to *params*' creation identity, read off the owner loop for
+    ``stage_local_session``'s ``unused_id``. False for an id only the staging itself can refuse."""
+    from persistence.authority.bindings import local_session_id
+    request_id = params.get('request_id')
+    if not isinstance(request_id, str) or not request_id or len(request_id) > 256:
+        return False
+    sid = local_session_id(authority.profile_id, actor.subject, request_id)
+    return await asyncio.to_thread(authority_persistence(authority).sessions.get, sid) is None
+
+
 def stage_local_session(authority, actor, params, *, trusted_policy=None, trusted_secrets=None, skills_prompt=None,
-                        client_local=False, desktop_local=False):
+                        client_local=False, desktop_local=False, unused_id=False):
     """Everything before the creation commit: the existing session's ref on an exact retry, else the
     receipt ``commit_local_session`` writes (the async RPC commits it off the owner loop).
     ``client_local``: the gateway's own proof that the client is on this host (its connection redeemed a
@@ -407,7 +418,9 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     sid = local_session_id(authority.profile_id, actor.subject, request_id)
     from gateway.session_policy import bind_launch_key, restore_policy, launch_key
     store = authority_persistence(authority)
-    if store.sessions.get(sid) is not None:
+    # An id minted here, or one the caller just found unused, has no row to resume: skip the read on the loop.
+    # An identical creation committing meanwhile is settled by the commit, as one after this read always was.
+    if 'request_id' in params and not unused_id and store.sessions.get(sid) is not None:
         saved = store.bindings.receipt(sid)
         original = restore_policy(saved.policy)
         from session_rules.local_create import same_create_retry

@@ -1,4 +1,13 @@
-"""Per-session activity heartbeat coalescer for ``sessions.py``."""
+"""Activity heartbeat coalescer for ``sessions.py``: one flusher per ``state.db``.
+
+A touch whose labels differ from the session's last written ones commits at once, so a viewer never sees
+a late label. A pure heartbeat (same labels, newer clock) only marks its session dirty; one timer per
+:class:`StoreHolder` (one holder per database file and process) writes every dirty session in one
+transaction, each under its own savepoint. The timer exists only while something is dirty.
+
+Clearing or ending a session bumps its generation and drains an in-flight flush first, and the flush
+checks the generation again inside its transaction, so a queued heartbeat never revives a finished session.
+"""
 
 from dataclasses import dataclass
 import logging
@@ -10,6 +19,7 @@ import weakref
 from typing import Any, Optional
 
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._state.errors import classify_persistence_error
 from session_rules.activity import ActivityProvenance
 
 logger = logging.getLogger("hermes_state")
@@ -20,13 +30,19 @@ _FALLBACK_ACTIVITY_LOCK = threading.Lock()
 @dataclass
 class _ActivityCoalesceEntry:
     generation: int = 0
-    last_flush_mono: float = -1e18
     last_shape: Optional[tuple] = None
     pending_ts: Optional[float] = None
     pending_payload: Optional[dict[str, Any]] = None
-    timer: Optional[threading.Timer] = None
     flushing: bool = False
     prune_after_flush: bool = False
+
+
+@dataclass(frozen=True)
+class _DirtyTouch:
+    session_id: str
+    state: _ActivityCoalesceEntry
+    generation: int
+    payload: dict[str, Any]
 
 
 def _activity_coalesce_state(holder) -> tuple[threading.Condition, dict[str, _ActivityCoalesceEntry]]:
@@ -42,27 +58,42 @@ def _activity_coalesce_state(holder) -> tuple[threading.Condition, dict[str, _Ac
             entries = {}
             holder._activity_coalesce_cond = cond
             holder._activity_coalesce_entries = entries
+            holder._activity_flush_timer = None
             holder._activity_coalesce_closed = False
         return cond, entries
 
 
 def _reset_coalesced_entry(state: _ActivityCoalesceEntry, *, prune: bool = False) -> Optional[float]:
-    if state.timer is not None:
-        state.timer.cancel()
-        state.timer = None
     pending_ts = state.pending_ts
     state.pending_ts = state.pending_payload = state.last_shape = None
     state.generation += 1
-    state.last_flush_mono = -1e18
     if prune:
         state.prune_after_flush = True
     return pending_ts
 
 
+def _arm_flusher(holder: StoreHolder, interval_s: float) -> None:
+    """Start the database's flush timer unless one is already waiting. Caller holds the condition."""
+    if holder._activity_flush_timer is not None or holder._activity_coalesce_closed:
+        return
+    timer = threading.Timer(interval_s, _flush_dirty_touches, args=(weakref.ref(holder), interval_s))
+    timer.name, timer.daemon = "activity-heartbeat-flush", True
+    holder._activity_flush_timer = timer
+    timer.start()
+
+
+def _disarm_flusher_if_clean(holder, entries: dict[str, _ActivityCoalesceEntry]) -> None:
+    """Cancel the flush timer once no session is dirty. Caller holds the condition."""
+    timer = holder._activity_flush_timer
+    if timer is not None and all(state.pending_payload is None for state in entries.values()):
+        timer.cancel()
+        holder._activity_flush_timer = None
+
+
 def _cancel_coalesced_activity_nonblocking(
     holder, session_id: Optional[str], *, prune: bool = False,
 ) -> Optional[float]:
-    """Cancel queued touch timer and invalidate generation without waiting (safe inside holder._lock)."""
+    """Drop the queued touch and invalidate its generation without waiting (safe inside holder._lock)."""
     if not session_id:
         return None
     cond, entries = _activity_coalesce_state(holder)
@@ -71,6 +102,7 @@ def _cancel_coalesced_activity_nonblocking(
         if state is None:
             return None
         pending_ts = _reset_coalesced_entry(state, prune=prune)
+        _disarm_flusher_if_clean(holder, entries)
         if prune and not state.flushing:
             entries.pop(session_id, None)
         return pending_ts
@@ -79,7 +111,7 @@ def _cancel_coalesced_activity_nonblocking(
 def _cancel_and_drain_coalesced_activity(
     holder, session_id: Optional[str], *, prune: bool = False,
 ) -> Optional[float]:
-    """Cancel queued timer and wait for an in-flight flush before clearing/ending a session."""
+    """Drop the queued touch and wait for an in-flight flush before clearing/ending a session."""
     if not session_id:
         return None
     cond, entries = _activity_coalesce_state(holder)
@@ -88,70 +120,101 @@ def _cancel_and_drain_coalesced_activity(
         if state is None:
             return None
         pending_ts = _reset_coalesced_entry(state, prune=prune)
+        _disarm_flusher_if_clean(holder, entries)
         deadline = time.monotonic() + 5.0
         while state.flushing and (remaining := deadline - time.monotonic()) > 0:
             cond.wait(timeout=remaining)
-        if prune and not state.flushing and entries.get(session_id) is state and state.pending_payload is None and state.timer is None:
+        if prune and not state.flushing and entries.get(session_id) is state and state.pending_payload is None:
             entries.pop(session_id, None)
         return pending_ts
 
 
 def _close_activity_coalescer(holder) -> None:
-    """Cancel and drain all pending coalesced activity timers when closing a StoreHolder."""
+    """Cancel the flush timer and drain an in-flight flush when closing a StoreHolder."""
     cond, entries = _activity_coalesce_state(holder)
     with cond:
         holder._activity_coalesce_closed = True
         for state in entries.values():
             _reset_coalesced_entry(state, prune=True)
+        _disarm_flusher_if_clean(holder, entries)
         deadline = time.monotonic() + 5.0
         while any(s.flushing for s in entries.values()) and (remaining := deadline - time.monotonic()) > 0:
             cond.wait(timeout=remaining)
         entries.clear()
 
 
-def _flush_coalesced_touch(holder_ref: "weakref.ref[StoreHolder]", session_id: str, expected_gen: int) -> None:
+def _take_dirty_touches(entries: dict[str, _ActivityCoalesceEntry]) -> list[_DirtyTouch]:
+    """Move every dirty session into one batch. Caller holds the condition."""
+    batch = []
+    for session_id, state in entries.items():
+        # A session still in an overlapping flush keeps its newer touch for the next one.
+        if state.pending_payload is None or state.flushing:
+            continue
+        batch.append(_DirtyTouch(session_id, state, state.generation, state.pending_payload))
+        state.pending_payload = state.pending_ts = None
+        state.flushing = True
+    return batch
+
+
+def _spoils_transaction(conn: sqlite3.Connection, exc: Exception) -> bool:
+    """Whether *exc* concerns the whole database, not one row: SQLite already rolled the transaction back,
+    or the holder must see it to retry (lock), repair (FTS index) or quarantine (corruption, disk)."""
+    return not conn.in_transaction or (
+        isinstance(exc, sqlite3.Error)
+        and classify_persistence_error(exc) in {"locked", "disk", "corrupt", "fts_index", "replaced", "deleted_wal"}
+    )
+
+
+def _write_dirty_touches(holder: StoreHolder, conn: sqlite3.Connection, batch: list[_DirtyTouch]) -> None:
+    """Write *batch* on the open transaction, one savepoint per session: a row that fails loses only itself."""
     from ...workers._lifecycle import worker_activity
 
+    cond, _entries = _activity_coalesce_state(holder)
+    for touch in batch:
+        with cond:
+            if touch.state.generation != touch.generation or holder._activity_coalesce_closed:
+                continue
+        conn.execute("SAVEPOINT activity_touch")
+        try:
+            # Compression and other processes end a row without passing this process's coalescer.
+            if conn.execute("SELECT 1 FROM sessions WHERE id=? AND ended_at IS NULL", (touch.session_id,)).fetchone():
+                worker_activity(holder, conn, touch.session_id, touch.payload)
+        except Exception as exc:  # health: allow BLE001 -- one session's failure must not lose the other heartbeats
+            if _spoils_transaction(conn, exc):
+                raise
+            conn.execute("ROLLBACK TO activity_touch")
+            logger.debug("Activity heartbeat skipped for %s", touch.session_id, exc_info=True)
+        conn.execute("RELEASE activity_touch")
+
+
+def _flush_dirty_touches(holder_ref: "weakref.ref[StoreHolder]", interval_s: float) -> None:
+    """The timer's body: write every dirty session in one transaction."""
     holder = holder_ref()
     if holder is None:
         return
     cond, entries = _activity_coalesce_state(holder)
     with cond:
-        if getattr(holder, "_activity_coalesce_closed", False):
+        # A cancelled timer that had already fired must not drop its successor's registration.
+        if holder._activity_flush_timer is not threading.current_thread():
             return
-        state = entries.get(session_id)
-        if (
-            state is None
-            or state.generation != expected_gen
-            or state.pending_payload is None
-            or state.flushing
-        ):
-            return
-        payload = dict(state.pending_payload)
-        shape = state.last_shape
-        state.pending_payload = None
-        state.pending_ts = None
-        state.timer = None
-        state.flushing = True
-
-    def _write(conn):
-        with cond:
-            if state.generation != expected_gen or getattr(holder, "_activity_coalesce_closed", False):
-                return None
-        return worker_activity(holder, conn, session_id, payload)
-
+        holder._activity_flush_timer = None
+        batch = _take_dirty_touches(entries)
     try:
-        holder._execute_write(_write, patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
-    except Exception:
-        logger.debug("Coalesced activity flush deferred/failed for %s", session_id, exc_info=True)
+        if batch:
+            holder._execute_write(
+                lambda conn: _write_dirty_touches(holder, conn, batch), patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
+    except Exception:  # health: allow BLE001 -- a heartbeat is observation-only; the next one writes again
+        logger.debug("Activity heartbeat flush of %d sessions failed", len(batch), exc_info=True)
     finally:
         with cond:
-            state.flushing = False
-            if state.generation == expected_gen and not getattr(holder, "_activity_coalesce_closed", False):
-                state.last_flush_mono = time.monotonic()
-                state.last_shape = shape
-            if state.prune_after_flush and entries.get(session_id) is state and state.pending_payload is None and state.timer is None:
-                entries.pop(session_id, None)
+            for touch in batch:
+                state = touch.state
+                state.flushing = False
+                if (state.prune_after_flush and state.pending_payload is None
+                        and entries.get(touch.session_id) is state):
+                    entries.pop(touch.session_id)
+            if any(state.pending_payload is not None for state in entries.values()):
+                _arm_flusher(holder, interval_s)
             cond.notify_all()
 
 
@@ -176,39 +239,23 @@ def _valid_coalesce_args(
     return when, (description, prov_key, kind, tool)
 
 
-def _queue_within_window(
-    holder: StoreHolder, session_id: str, state: _ActivityCoalesceEntry,
-    payload: dict[str, Any], when: float, now_mono: float, interval_s: float,
+def _queue_heartbeat(
+    holder: StoreHolder, state: _ActivityCoalesceEntry, payload: dict[str, Any], when: float, interval_s: float,
 ) -> None:
-    effective_ts = max(state.pending_ts, when) if state.pending_ts is not None else when
-    payload["ts"] = effective_ts
-    state.pending_ts = effective_ts
+    state.pending_ts = payload["ts"] = when if state.pending_ts is None else max(state.pending_ts, when)
     state.pending_payload = payload
-    if state.timer is None:
-        delay = max(0.0, interval_s - (now_mono - state.last_flush_mono))
-        timer = threading.Timer(
-            delay,
-            _flush_coalesced_touch,
-            args=(weakref.ref(holder), session_id, state.generation),
-        )
-        timer.daemon = True
-        state.timer = timer
-        timer.start()
+    _arm_flusher(holder, interval_s)
 
 
 def _prepare_immediate_write(
-    cond: threading.Condition, state: _ActivityCoalesceEntry,
-    payload: dict[str, Any], when: float, shape: tuple,
+    holder: StoreHolder, cond: threading.Condition, entries: dict[str, _ActivityCoalesceEntry],
+    state: _ActivityCoalesceEntry,
 ) -> int:
-    if state.timer is not None:
-        state.timer.cancel()
-        state.timer = None
-    if state.pending_ts is not None and state.pending_ts > when and state.last_shape == shape:
-        when = state.pending_ts
-        payload["ts"] = when
+    """Supersede the session's queued heartbeat and drain an in-flight one. Caller holds the condition."""
     state.pending_ts = None
     state.pending_payload = None
     state.generation += 1
+    _disarm_flusher_if_clean(holder, entries)
     deadline = time.monotonic() + 5.0
     while state.flushing and (remaining := deadline - time.monotonic()) > 0:
         cond.wait(timeout=remaining)
@@ -246,20 +293,14 @@ def touch_session_activity_coalesced(
         "ts": when, "description": description, "provenance": provenance,
         "step_kind": step_kind, "step_tool": step_tool,
     }
-    now_mono = time.monotonic()
 
     with cond:
         state = entries.setdefault(session_id, _ActivityCoalesceEntry())
         state.prune_after_flush = False
-        within_window = (
-            state.last_shape == shape
-            and (now_mono - state.last_flush_mono) < interval_s
-            and not getattr(holder, "_activity_coalesce_closed", False)
-        )
-        if within_window:
-            _queue_within_window(holder, session_id, state, payload, when, now_mono, interval_s)
+        if state.last_shape == shape and not holder._activity_coalesce_closed:
+            _queue_heartbeat(holder, state, payload, when, interval_s)
             return
-        write_gen = _prepare_immediate_write(cond, state, payload, when, shape)
+        write_gen = _prepare_immediate_write(holder, cond, entries, state)
 
     holder._execute_write(
         lambda conn: worker_activity(holder, conn, session_id, payload),
@@ -267,7 +308,6 @@ def touch_session_activity_coalesced(
     )
     with cond:
         if state.generation == write_gen and entries.get(session_id) is state:
-            state.last_flush_mono = time.monotonic()
             state.last_shape = shape
 
 
