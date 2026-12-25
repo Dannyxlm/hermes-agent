@@ -5,15 +5,19 @@ sweep offers every pending receipt. The gateway used to self-post those to the A
 refused them, and settled the receipt ``terminal`` while the chat's own poller was still waiting for its turn to
 end: the chat never heard that its process finished.
 """
+import os
+import time
+
 import pytest
 
 from gateway.config import Platform
 from gateway.session_authorities import owner_scope
 from hermes_cli.active_sessions import release_active_session
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry_results import RESULT_RETENTION_SECONDS
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway import test_process_completion_durability as durability
-from tools.process_registry_delivery import legacy_notification_handoff, legacy_notification_submitted
+from tools.process_registry_delivery import legacy_notification_handoff, legacy_notification_submitted, result_path
 
 gateway, recover, state = durability.gateway, durability.recover, durability.state
 
@@ -139,6 +143,45 @@ async def test_a_closed_chat_is_mounted_for_its_result(gateway, api_posts):
     await gateway.settled(gateway.primary, sid, 1)
     assert [turn.chat for turn in gateway.turns] == [sid]
     assert state(gateway.primary, event)['status'] == 'admitted'
+
+
+def finish_never_adopted(authority, *, age):
+    """A result, filed *age* seconds ago, of a backend's chat that this gateway holds no receipt for."""
+    event = finish(authority, seed_session(authority.persistence, 'never-adopted', 'tui'))
+    with owner_scope(authority):
+        filed = time.time() - age
+        os.utime(result_path(event['session_id']), (filed, filed))
+    return event
+
+
+@pytest.mark.asyncio
+async def test_a_result_nobody_can_deliver_is_given_up_after_the_retention_time(gateway, api_posts, monkeypatch):
+    import gateway.process_completion_delivery as delivery
+    authority, ended = gateway.primary, []
+    monkeypatch.setattr(delivery, 'end_wait', lambda _home, launch, reason: ended.append((launch, reason)))
+    event = finish_never_adopted(authority, age=RESULT_RETENTION_SECONDS + 60)
+    offered = recover(authority)
+    offered.queue[0]['awaited'] = True
+    await gateway.runner._drain_watch_notifications(offered)
+    assert (state(authority, event)['status'], state(authority, event)['reason']) == ('terminal', 'owner_gone')
+    assert ended == [('process:proc_pane', 'undeliverable')]
+    assert offered.empty() and recover(authority).empty()
+    assert (gateway.turns, api_posts) == ([], [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('age', 'leased'),
+                         [(RESULT_RETENTION_SECONDS - 3600, False), (RESULT_RETENTION_SECONDS + 60, True)],
+                         ids=['younger', 'older-but-open-in-a-backend'])
+async def test_a_result_somebody_may_still_deliver_stays_pending(gateway, api_posts, age, leased):
+    authority = gateway.primary
+    event = finish_never_adopted(authority, age=age)
+    if leased:
+        open_pane(authority, 'never-adopted')
+    offered = recover(authority)
+    await gateway.runner._drain_watch_notifications(offered)
+    assert state(authority, event)['status'] == 'pending'
+    assert (offered.qsize(), gateway.turns, api_posts) == (1, [], [])
 
 
 @pytest.mark.asyncio

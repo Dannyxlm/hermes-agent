@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from terminal_backends.process_registry_results import RESULT_RETENTION_SECONDS
 from tools.process_launches import end_wait
 from tools.process_registry_delivery import UNSETTLED, admission_process_events, notification_state, result_path, settle_notification
 
@@ -225,7 +226,8 @@ async def follow_local_chat(runner, event):
     the stored session decides which it is, never the shape of the key. ``ready`` is False while only that backend
     can deliver: it has the chat open and its own poller hands the result over once the running turn ends, or the
     chat was never adopted here. The event then stays pending, and the receipt's claim keeps the two from both
-    delivering it. Runs in the owning profile's scope, so another profile's id names no chat here."""
+    delivering it. None: never adopted here, and no backend has it open either. Runs in the owning profile's scope,
+    so another profile's id names no chat here."""
     from gateway.run_notifications import _raw_process_event_session_id
     from gateway.session_authorities import active_authority
     from gateway.session_local_recovery import restore_completion_route
@@ -237,10 +239,21 @@ async def follow_local_chat(runner, event):
         return event, True
     owner, route, leased = chat
     if not route:
-        return event, False
+        return event, False if leased else None
     if not leased:
         restore_completion_route(runner, route)
     return {**event, 'session_key': route}, not leased and owner in authority.sessions
+
+
+def _give_up_ownerless(event) -> bool:
+    """Nobody can deliver this result now. Past the retention time nobody is expected to: pending receipts are never
+    pruned, so it would be offered forever, and start a stale turn if its chat were adopted much later."""
+    if result_path(event['session_id']).stat().st_mtime >= time.time() - RESULT_RETENTION_SECONDS:
+        return False
+    if not settle_notification(event, 'terminal', reason='owner_gone', expected_status='pending'):
+        return False
+    give_up_waits(event)
+    return True
 
 
 async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
@@ -283,6 +296,8 @@ async def deliver_process_completion(runner, text, event, *, sibling_claims=()):
         settle_notification(event, 'terminal', reason='suppressed_or_consumed')
         if not consumed:
             await asyncio.to_thread(give_up_waits, event)
+        return None
+    if ready is None and await asyncio.to_thread(_give_up_ownerless, event):
         return None
     if not ready:
         return False
