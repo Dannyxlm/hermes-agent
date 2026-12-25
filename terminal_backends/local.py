@@ -44,6 +44,7 @@ from terminal_backends.local_pythonpath import (
 from terminal_backends.environment_session_env import (
     _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
 from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
+from terminal_backends.shell_launch import shell_launch
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.profile_env import is_global_env, is_process_home, load_env_file
 
@@ -1662,21 +1663,21 @@ class LocalEnvironment(BaseEnvironment):
             # Leave some headroom and count the complete script, including login init.
             if _IS_WINDOWS and len(cmd_string) > 8_000:
                 command_file, cmd_string = _stage_bash_command(cmd_string, self.get_temp_dir())
-            args = [bash, *(["-l"] if login else []), "-c", cmd_string]
-            # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
-            # its group to the owner-death supervisor and _wait_for_process releases it.
-            # Foreground parity with the background scope: an OOM/limit breach inside the
-            # command must not take the gateway cgroup (and the messaging control plane)
-            # down with it. See #70716.
-            scoped_args, scope_unit, run_env = _foreground_scope_argv(args, run_env)
-            proc = subprocess.Popen(
-                scoped_args, text=True, env=run_env, encoding="utf-8", errors="replace",
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
-                # detached-spawn: ok — owned via own_process_groups right below
-                start_new_session=True, cwd=self._spawn_cwd(),
-                pass_fds=tuple(fd for fd in (secret_fd, source_fd, restore_fd) if fd >= 0),
-                creationflags=windows_hide_flags() if _IS_WINDOWS else 0)
+            with shell_launch(bash, (*(["-l"] if login else []), "-c"), cmd_string) as launch:
+                # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below
+                # hands its group to the owner-death supervisor and _wait_for_process releases it.
+                # Foreground parity with the background scope: an OOM/limit breach inside the
+                # command must not take the gateway cgroup (and the messaging control plane)
+                # down with it. See #70716.
+                scoped_args, scope_unit, run_env = _foreground_scope_argv(launch.argv, run_env)
+                proc = subprocess.Popen(
+                    scoped_args, text=True, env=run_env, encoding="utf-8", errors="replace",
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                    # detached-spawn: ok — owned via own_process_groups right below
+                    start_new_session=True, cwd=self._spawn_cwd(),
+                    pass_fds=(*launch.pass_fds, *(fd for fd in (secret_fd, source_fd, restore_fd) if fd >= 0)),
+                    creationflags=windows_hide_flags() if _IS_WINDOWS else 0)
         except BaseException:  # a ValueError/KeyboardInterrupt from Popen strands the file too
             if command_file is not None:
                 with contextlib.suppress(OSError):

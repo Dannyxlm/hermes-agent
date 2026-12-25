@@ -569,7 +569,7 @@ def test_graceful_cleanup_fans_out_sigterm_with_shared_grace_and_no_threads(monk
 
         def all_registered():
             with fg._live_foreground_cond:
-                procs = [p for _, p in fg._live_foreground.values() if marker in " ".join(map(str, p.args))]
+                procs = [p for owner, p in fg._live_foreground.values() if owner is env]
                 return procs if len(procs) == 3 else []
 
         procs = wait_until(all_registered, timeout=20.0, what="3 commands registering")

@@ -20,6 +20,7 @@ from terminal_backends.process_registry import (
     FINISHED_TTL_SECONDS,
     MAX_PROCESSES,
 )
+from tests.tools._shell_launch_fixtures import launched_script, pty_spawn_recorder
 
 
 @pytest.fixture()
@@ -1022,8 +1023,8 @@ class TestSpawnRewriteCompoundBackground:
         """A && B & must be rewritten to A && { B & } before Popen."""
         captured_cmd = []
 
-        def fake_popen(args, **kwargs):
-            captured_cmd.append(args)
+        def fake_popen(args, pass_fds=(), **kwargs):
+            captured_cmd.append(launched_script(args, pass_fds))
             proc = MagicMock()
             proc.pid = 1111
             proc.stdout = MagicMock()
@@ -1041,7 +1042,7 @@ class TestSpawnRewriteCompoundBackground:
         assert len(captured_cmd) == 1
         shell_cmd = captured_cmd[0]
         # The command passed to Popen should be the REWRITTEN version
-        assert "&& { node server.js &>/tmp/srv.log & }" in shell_cmd[2]
+        assert "&& { node server.js &>/tmp/srv.log & }" in shell_cmd
 
     def test_pty_path_uses_rewritten_command(self, registry):
         """PTY spawn path must also use the rewritten command (issue #68915)."""
@@ -1049,7 +1050,7 @@ class TestSpawnRewriteCompoundBackground:
         mock_pty_proc.pid = 5555
 
         mock_pty_module = MagicMock()
-        mock_pty_module.PtyProcess.spawn = MagicMock(return_value=mock_pty_proc)
+        mock_pty_module.PtyProcess.spawn = pty_spawn_recorder(scripts := [], mock_pty_proc)
 
         fake_thread = MagicMock()
         fake_thread.daemon = False
@@ -1064,11 +1065,9 @@ class TestSpawnRewriteCompoundBackground:
                 use_pty=True,
             )
 
-        assert mock_pty_module.PtyProcess.spawn.called, \
-            "PTY spawn should have been attempted"
-        pty_args = mock_pty_module.PtyProcess.spawn.call_args[0][0]
-        assert "&& { node server.js & }" in pty_args[2], \
-            f"PTY path should use rewritten command, got: {pty_args[2]}"
+        assert len(scripts) == 1, "PTY spawn should have been attempted"
+        assert "&& { node server.js & }" in scripts[0], \
+            f"PTY path should use rewritten command, got: {scripts[0]}"
         assert session.command == "cd /app && node server.js &"
 
 
@@ -2002,6 +2001,7 @@ class TestSystemdCgroupIsolation:
 
         def fake_popen(argv, **kwargs):
             captured["argv"] = list(argv)
+            captured["script"] = launched_script(argv, kwargs.get("pass_fds", ()))
             captured["start_new_session"] = kwargs.get("start_new_session")
             proc = MagicMock()
             proc.pid = 4321
@@ -2069,7 +2069,7 @@ class TestSystemdCgroupIsolation:
         assert "--" in argv, "systemd-run argv must use -- to separate command"
         sep_idx = argv.index("--")
         assert "/bin/bash" in argv[sep_idx:]
-        assert "set +m; echo hello" in argv[sep_idx:]
+        assert captured["script"] == "set +m; echo hello"
         # systemd-run --scope gives the worker a new cgroup but NOT a new
         # session (#70716 regression: start_new_session was False, so the
         # worker kept the parent's session + controlling terminal → SIGTTIN/
@@ -2104,7 +2104,7 @@ class TestSystemdCgroupIsolation:
 
         argv = captured["argv"]
         # No systemd-run wrapping — direct shell invocation.
-        assert argv == ["/bin/bash", "-lic", "set +m; echo hello"], argv
+        assert (argv[:-1], captured["script"]) == (["/bin/bash", "-lic"], "set +m; echo hello"), argv
         assert captured["start_new_session"] is True
 
     def test_falls_back_when_not_under_supervisor(self, registry, monkeypatch):
@@ -2130,7 +2130,7 @@ class TestSystemdCgroupIsolation:
             registry.spawn_local("echo hello", cwd="/tmp")
 
         argv = captured["argv"]
-        assert argv == ["/bin/bash", "-lic", "set +m; echo hello"], argv
+        assert (argv[:-1], captured["script"]) == (["/bin/bash", "-lic"], "set +m; echo hello"), argv
         assert captured["start_new_session"] is True
 
     @pytest.mark.parametrize("use_pty", [False, True])
@@ -2154,16 +2154,15 @@ class TestSystemdCgroupIsolation:
         if use_pty:
             from ptyprocess import PtyProcess
 
-            fake_pty = MagicMock(pid=4321)
+            fake_spawn = pty_spawn_recorder(scripts := [], MagicMock(pid=4321))
             with (
-                patch.object(PtyProcess, "spawn", return_value=fake_pty) as pty_spawn,
+                patch.object(PtyProcess, "spawn", side_effect=fake_spawn) as pty_spawn,
                 patch("threading.Thread", return_value=MagicMock()),
                 patch.object(registry, "_write_checkpoint"),
             ):
                 session = registry.spawn_local("codex", cwd="/tmp", use_pty=True)
-            assert pty_spawn.call_args.args[0] == [
-                "/bin/bash", "-lic", "set +m; codex",
-            ]
+            assert pty_spawn.call_args.args[0][:-1] == ["/bin/bash", "-lic"]
+            assert scripts == ["set +m; codex"]
         else:
             fake_popen, captured = self._fake_popen_capture()
             with (
@@ -2172,9 +2171,8 @@ class TestSystemdCgroupIsolation:
                 patch.object(registry, "_write_checkpoint"),
             ):
                 session = registry.spawn_local("echo hello", cwd="/tmp")
-            assert captured["argv"] == [
-                "/bin/bash", "-lic", "set +m; echo hello",
-            ]
+            assert captured["argv"][:-1] == ["/bin/bash", "-lic"]
+            assert captured["script"] == "set +m; echo hello"
             assert captured["start_new_session"] is True
 
         assert session.systemd_unit == ""
@@ -2205,16 +2203,15 @@ class TestSystemdCgroupIsolation:
         if use_pty:
             from ptyprocess import PtyProcess
 
-            fake_pty = MagicMock(pid=4321)
+            fake_spawn = pty_spawn_recorder(scripts := [], MagicMock(pid=4321))
             with (
-                patch.object(PtyProcess, "spawn", return_value=fake_pty) as pty_spawn,
+                patch.object(PtyProcess, "spawn", side_effect=fake_spawn) as pty_spawn,
                 patch("threading.Thread", return_value=MagicMock()),
                 patch.object(registry, "_write_checkpoint"),
             ):
                 session = registry.spawn_local("codex", cwd="/tmp", use_pty=True)
-            assert pty_spawn.call_args.args[0] == [
-                "/bin/bash", "-lic", "set +m; codex",
-            ]
+            assert pty_spawn.call_args.args[0][:-1] == ["/bin/bash", "-lic"]
+            assert scripts == ["set +m; codex"]
         else:
             fake_popen, captured = self._fake_popen_capture()
             with (
@@ -2223,9 +2220,8 @@ class TestSystemdCgroupIsolation:
                 patch.object(registry, "_write_checkpoint"),
             ):
                 session = registry.spawn_local("echo hello", cwd="/tmp")
-            assert captured["argv"] == [
-                "/bin/bash", "-lic", "set +m; echo hello",
-            ]
+            assert captured["argv"][:-1] == ["/bin/bash", "-lic"]
+            assert captured["script"] == "set +m; echo hello"
             assert captured["start_new_session"] is True
 
         assert session.systemd_unit == ""
@@ -2270,9 +2266,7 @@ class TestSystemdCgroupIsolation:
         """Interactive executors receive the same sibling-cgroup isolation."""
         from ptyprocess import PtyProcess
 
-        fake_pty = MagicMock()
-        fake_pty.pid = 4321
-
+        fake_spawn = pty_spawn_recorder(scripts := [], MagicMock(pid=4321))
         monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: "/bin/bash")
         monkeypatch.setattr(
             "terminal_backends.process_registry._systemd_run_user_scope_available",
@@ -2284,7 +2278,7 @@ class TestSystemdCgroupIsolation:
         )
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemd-run")
 
-        with patch.object(PtyProcess, "spawn", return_value=fake_pty) as pty_spawn, \
+        with patch.object(PtyProcess, "spawn", side_effect=fake_spawn) as pty_spawn, \
             patch("threading.Thread", return_value=MagicMock()), \
             patch.object(registry, "_write_checkpoint"):
             session = registry.spawn_local("codex", cwd="/tmp", use_pty=True)
@@ -2294,7 +2288,8 @@ class TestSystemdCgroupIsolation:
         assert "--scope" in argv
         assert "--unit" in argv
         assert "--" in argv
-        assert argv[-3:] == ["/bin/bash", "-lic", "set +m; codex"]
+        assert argv[-3:-1] == ["/bin/bash", "-lic"]
+        assert scripts == ["set +m; codex"]
         assert session.systemd_unit == f"hermes-worker-{session.id}.scope"
 
     @pytest.mark.platforms("linux")

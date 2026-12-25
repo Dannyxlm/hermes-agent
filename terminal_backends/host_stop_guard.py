@@ -15,9 +15,6 @@ logger = logging.getLogger(__name__)
 
 # The word, not the substring: `skills` paths and `pkill` must not switch the guard on.
 _KILL_WORD = re.compile(r"(?<![A-Za-z0-9_])kill(?![A-Za-z0-9_])")
-# Linux refuses a single argument of 128 KiB (MAX_ARG_STRLEN); never push a command over it.
-# The margin covers what the background path prepends after the guard.
-_MAX_ARGUMENT_BYTES = 131072 - 1024
 
 
 def _protected_targets() -> set[int]:
@@ -90,7 +87,7 @@ def guard_shell_command(command: str, *, shell: str) -> str:
         logger.debug("Host-stop guard unavailable: %s", type(exc).__name__, exc_info=True)
         return command
     pattern = "|".join(str(target) for target in sorted(targets))
-    guarded = _KILL_FUNCTION.replace("__TARGETS__", pattern) + "\n" + command
-    if len(guarded.encode("utf-8", "surrogateescape")) >= _MAX_ARGUMENT_BYTES:
-        return command
-    return guarded
+    # No size limit: the shells guarded here (local bash) read the script from an fd (shell_launch).
+    # SSH and Docker pass it as one ``-c`` argument, which Linux caps at 128 KiB (MAX_ARG_STRLEN),
+    # but their processes are not this host's and they never call this.
+    return _KILL_FUNCTION.replace("__TARGETS__", pattern) + "\n" + command

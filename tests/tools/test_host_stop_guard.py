@@ -11,6 +11,8 @@ from contextlib import contextmanager
 
 import pytest
 
+from tests.tools._shell_launch_fixtures import launched_script
+
 
 # The stand-in owns both the guarded shell and the targets. Never signal a discovered parent.
 _HOST = r'''
@@ -268,20 +270,16 @@ def test_only_the_word_kill_switches_the_guard_on(monkeypatch, command):
     assert host_stop_guard.guard_shell_command(command, shell="/bin/bash") == command
 
 
-def test_a_command_near_the_argument_limit_is_left_alone(monkeypatch):
-    from terminal_backends import host_stop_guard
-
-    monkeypatch.setattr(host_stop_guard, "_protected_targets", lambda: {-1, _FAKE_HOST})
-    command = "kill -0 $$ #" + "x" * 130000
-    assert host_stop_guard.guard_shell_command(command, shell="/bin/bash") == command
-
-    # The background path adds its own prefix (`set +m; `, a worker-log wrapper) after the guard.
-    stem = "kill -0 $$ #"
-    prefix = len(host_stop_guard.guard_shell_command(stem, shell="/bin/bash")) - len(stem)
-    near = stem + "x" * (131072 - 500 - prefix - len(stem))
-    assert host_stop_guard.guard_shell_command(near, shell="/bin/bash") == near
-    clear = stem + "x" * (131072 - 2000 - prefix - len(stem))
-    assert host_stop_guard.guard_shell_command(clear, shell="/bin/bash") != clear
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("background", [False, True])
+def test_a_script_past_the_argument_limit_is_still_guarded(tmp_path, background):
+    """Local bash reads its script from an fd, so 128 KiB (MAX_ARG_STRLEN) no longer switches the guard off."""
+    with _host(tmp_path) as host:
+        result = _execute(host, f"target={host.pid} #{'x' * 200_000}\nkill \"$target\"", background=background)
+        assert "stopped" not in result, result
+        assert result["returncode"] != 0
+        assert "host-stop guard: refused" in result["output"]
+        assert host.poll() is None
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -295,8 +293,8 @@ def test_the_session_bootstrap_is_not_guarded(tmp_path, monkeypatch):
     class Captured(Exception):
         pass
 
-    def capture(args, **_):
-        seen.append(args[-1])
+    def capture(args, pass_fds=(), **_):
+        seen.append(launched_script(args, pass_fds))
         raise Captured
 
     monkeypatch.setattr(local.subprocess, "Popen", capture)
