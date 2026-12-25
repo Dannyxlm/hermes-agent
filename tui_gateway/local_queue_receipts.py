@@ -52,24 +52,26 @@ def disposition(db, envelope, outcome):
         envelope['_queue_receipt'] = runtime.settle_local_receipt(updated)
 
 
+def classify_receipt(receipt, live_sessions):
+    """Classify a local queue receipt's owner liveness against *live_sessions*."""
+    from tui_gateway.turn_marker import marker_writer_state
+
+    runtime = next((r for r in list(live_sessions.values())
+                    if r.get('_queue_owner') == receipt['runtime_id'] and not r.get('_finalized')), None)
+    if runtime is not None:
+        return "unsettled" if receipt['input_id'] in runtime.get('_unsettled_local_queue', {}) else "live"
+    if receipt.get('writer_pid') == os.getpid() or marker_writer_state(receipt) == 'dead':
+        return "lost"
+    return "live"
+
+
 def snapshot(db, session_id, live_sessions):
     """Recover undrained obligations, even after transcript cleanup deactivated their user rows.
 
     A same-process detached runtime is still an owner; a new window with the same stored
     session id cannot inherit an old promise. A foreign writer must be provably dead.
     """
-    from tui_gateway.turn_marker import marker_writer_state
-
-    def classify(receipt):
-        runtime = next((r for r in list(live_sessions.values())
-                        if r.get('_queue_owner') == receipt['runtime_id'] and not r.get('_finalized')), None)
-        if runtime is not None:
-            return "unsettled" if receipt['input_id'] in runtime.get('_unsettled_local_queue', {}) else "live"
-        if receipt.get('writer_pid') == os.getpid() or marker_writer_state(receipt) == 'dead':
-            return "lost"
-        return "live"
-
     with _queue_runtime(db) as runtime:
-        receipts = runtime.reconcile_local_receipts(session_id, classify)
+        receipts = runtime.reconcile_local_receipts(session_id, lambda r: classify_receipt(r, live_sessions))
     return [{k: v for k, v in receipt.items() if k not in PRIVATE_FIELDS}
             for receipt in receipts]

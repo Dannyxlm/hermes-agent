@@ -118,7 +118,7 @@ class PromptSubmissionReceiptParams(Params):
 
 
 class PromptSubmissionStatus(WireEnum):
-    accepted = "accepted"  # a turn ran, runs or will run it
+    accepted = "accepted"  # accepted for execution (a queued local input cancelled by restart becomes interrupted)
     pending = "pending"  # still being decided: ask again
     refused = "refused"  # nothing ran; the same id may be sent again
     interrupted = "interrupted"  # lost with its backend, outcome unproven: never rerun automatically
@@ -130,6 +130,7 @@ class PromptSubmissionReceiptResult(Result):
     status: PromptSubmissionStatus
     session_id: str | None = None  # the stored session that holds the message
     admission_id: str | None = None  # the owner's admission, for a message the gateway's queue took
+    input_id: str | None = None  # the local queue input id when queued on an in-process turn
     user_message_id: int | None = None  # the stored user row, when it was written at submit
     error_code: int | None = None
     error_message: str | None = None

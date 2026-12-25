@@ -213,9 +213,13 @@ and, after a lost connection, resends the same message under the same id or asks
   uploads answers error 4020 with `data.reason:"refused_conflict"`.
 - A refusal answered in time frees the id: fix the cause and send it again.
 - `status` in the receipt is `accepted`, `pending`, `refused`, `interrupted` or
-  `not_found`. `interrupted` means the outcome cannot be proven, for example after a
-  crash. The backend never reruns such a message; ask the person before sending it
-  again under a new id.
+  `not_found`. Receipts also return `input_id` when a submission was queued on an
+  in-process turn, and transition that receipt from `accepted` to `interrupted` if
+  the backend restarts before the queued input dispatches. `interrupted` means the
+  outcome cannot be proven (for example after a crash or lost owner); a lost-owner
+  `interrupted` receipt can still transition to `accepted` if the owner's admission
+  finishes late, so clients should re-poll before offering a manual resend under a
+  new id. The backend never reruns an `interrupted` message automatically.
 - Receipts belong to the signed-in sender and profile, outlive a restart and are kept
   for 30 days.
 

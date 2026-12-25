@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 
-from hermes_cli.dashboard_auth.ws_tickets import INTERNAL_PROVIDER as _INTERNAL_PROVIDER
 from persistence.core.errors import STORE_FAILURES as _STORE_FAILURES
 from tui_gateway.submission_gate import (
     bound as _bound_gate, current as _current_gate, is_open as _submission_queued,
@@ -17,7 +16,7 @@ from tui_gateway.submission_gate import (
 from tui_gateway.submission_receipts import (
     await_outcome as _await_submission, claim as _claim_submission, content_digest as _content_digest,
     owned_by as _submission_owned_by, public_receipt as _public_submission_receipt, receipt_principal as _receipt_principal,
-    resolve as _resolve_submission,
+    resolve as _resolve_submission, same_lineage as _submission_same_lineage,
 )
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -31,14 +30,11 @@ _MAX_SUBMISSION_ID = 128
 
 
 def _takes_submission_ids(transport) -> bool:
-    """Desktop and the TUI name their submissions for the gateway's own ``prompt.submit``. On this bridge they expect
-    the id to be refused as an unknown key, and resend without it; an answer in this bridge's words (``streaming``)
-    reads to them as a failed send. So they keep that refusal: the TUI is the peer on stdio or on the server's own
-    terminal credential."""
-    if transport is _stdio_transport or getattr(transport, "client", None) == "desktop":
-        return False
-    identity = getattr(transport, "auth_identity", None)
-    return not (isinstance(identity, dict) and identity.get("provider") == _INTERNAL_PROVIDER)
+    """Allow-list: only phone clients (``HermesMobile/<digits>`` -> ``client == "phone"``) and
+    in-process callers (``transport is None``) use the legacy bridge's identified-submit protocol.
+    Desktop (stable or pre-release channels), stdio TUI, and unlabeled WebSocket peers keep the
+    ``4000`` unknown-param refusal they rely on."""
+    return transport is None or getattr(transport, "client", None) == "phone"
 
 
 def _submission_id_problem(submission_id, transport) -> str | None:
@@ -145,6 +141,11 @@ def _claim_or_answer(rid, params: dict, gate) -> tuple:
                 return _sess_nowait(params, rid)[1], None
         if row["content_digest"] != digest:
             return _submission_conflict(rid, gate.submission_id), None
+        if session is not None:
+            target_key = _submit_row_target_key(session)
+            with store() as persistence:
+                if not _submission_same_lineage(persistence, row, target_key):
+                    return _submission_conflict(rid, gate.submission_id), None
         if (row := _await_submission(store, key, gate)) is not None:
             return _submission_answer(rid, row), None
         # The first copy was refused and its receipt released: this one takes its place.

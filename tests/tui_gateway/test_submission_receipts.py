@@ -412,6 +412,7 @@ def stuck(bridge, monkeypatch):
 class Phone(Socket):
     def __init__(self):
         super().__init__()
+        self.scope = {"headers": [(b"user-agent", b"HermesMobile/3324")]}
         self.answers = []
 
     async def send_text(self, line):
@@ -528,11 +529,44 @@ def test_a_receipt_is_withheld_once_the_chat_has_another_owner(bridge):
     assert bridge.rpc("prompt.submission_receipt", alice, submission_id=SID)["result"]["status"] == "not_found"
 
 
-@pytest.mark.parametrize("peer", [_peer("me", client="desktop"), _peer("server-internal", provider="server-internal")])
+@pytest.mark.parametrize("peer", [
+    _peer("me", client="desktop"),
+    _peer("me", client="other"),
+    _peer("me", client=None),
+    _peer("server-internal", provider="server-internal", client="tui"),
+])
 def test_desktop_and_the_terminal_keep_the_refusal_they_resend_on(bridge, peer):
     error = bridge.rpc("prompt.submit", peer, session_id=bridge.sid, text="hello", submission_id=SID)["error"]
     assert error["code"] == 4000 and "submission_id" in error["message"]
     assert bridge.turns == []
+
+
+def test_queued_submission_cancelled_by_backend_restart_becomes_interrupted(bridge):
+    bridge.session["running"] = True
+    first = bridge.submit()["result"]
+    assert first["status"] == "queued" and first.get("input_id")
+    before = bridge.receipt()
+    assert before["status"] == "accepted" and before["input_id"] == first["input_id"]
+
+    bridge.restart()
+    after = bridge.receipt()
+    assert after["status"] == "interrupted" and after["input_id"] == first["input_id"]
+    resend = bridge.submit()["result"]
+    assert resend == {"status": "interrupted", "submission_id": SID}
+
+
+def test_reusing_submission_id_on_different_chat_is_refused_conflict(bridge):
+    first = bridge.submit()["result"]
+    assert first["status"] == "streaming"
+    other_sid = "other-runtime-sid"
+    seed_session(bridge.db, "other-stored-key", "test")
+    server._sessions[other_sid] = {**bridge.session, "id": other_sid, "session_key": "other-stored-key"}
+    try:
+        conflict = bridge.rpc("prompt.submit", session_id=other_sid, text="hello", submission_id=SID)
+        assert conflict["error"]["code"] == 4020
+        assert conflict["error"]["data"]["reason"] == "refused_conflict"
+    finally:
+        server._sessions.pop(other_sid, None)
 
 
 @pytest.mark.parametrize("submission_id", ["", "x" * 129, "line\nbreak"])

@@ -259,18 +259,41 @@ def _owner_admission(persistence, row: dict[str, Any]):
     return None
 
 
+def _live_sessions() -> dict[str, Any]:
+    from tui_gateway import server
+    return getattr(server, "_sessions", {})
+
+
+def _local_receipt_classifier():
+    from tui_gateway.local_queue_receipts import classify_receipt
+    live = _live_sessions()
+    return lambda receipt: classify_receipt(receipt, live)
+
+
 def _evidence(persistence, row: dict[str, Any]) -> dict[str, Any] | None:
     """The accepted answer that durable records prove for ``row``."""
     if (admission := _owner_admission(persistence, row)) is not None:
         return {"status": "queued", "admission_id": admission.admission_id, "forwarded": True}
     if row["route_owner_id"]:
         return None
-    for receipt in persistence.runtime.reconcile_local_receipts(row["session_id"], lambda _: "live"):
+    for receipt in persistence.runtime.reconcile_local_receipts(row["session_id"], _local_receipt_classifier()):
         if row["submission_id"] in receipt.get("submission_ids", ()) and (
-                receipt["status"] in ("transferred", "unknown")
+                receipt["status"] == "transferred"
                 or (receipt["status"] == "terminal" and receipt.get("reason") != "backend_restart")):
             return {"status": "queued", "input_id": receipt["input_id"]}
     return None
+
+
+def _queued_input_cancelled_by_restart(persistence, row: dict[str, Any]) -> bool:
+    """True when an accepted locally-queued submission was cancelled by its writer dying before dispatch."""
+    result = row.get("result") or {}
+    input_id = result.get("input_id")
+    if not input_id or row.get("admission_id") or row["writer_boot_id"] == boot_id():
+        return False
+    for receipt in persistence.runtime.reconcile_local_receipts(row["session_id"], _local_receipt_classifier()):
+        if receipt.get("input_id") == input_id or row["submission_id"] in receipt.get("submission_ids", ()):
+            return receipt.get("status") == "terminal" and receipt.get("reason") == "backend_restart"
+    return False
 
 
 def resolve(persistence, key: SubmissionKey) -> dict[str, Any] | None:
@@ -283,6 +306,9 @@ def resolve(persistence, key: SubmissionKey) -> dict[str, Any] | None:
         row = runtime.update_submission(key, changes, expected=_UNSETTLED)
         _unsaved.pop(key, None)
         return row
+    if row["state"] == "accepted" and _queued_input_cancelled_by_restart(persistence, row):
+        return runtime.update_submission(key, {"state": "interrupted"}, expected=("accepted",),
+                                         writer_boot_id=row["writer_boot_id"])
     lost_owner = row["state"] == "interrupted" and row["route_owner_id"]
     if row["state"] not in _UNSETTLED and not lost_owner:
         return row
@@ -311,23 +337,33 @@ def await_outcome(store: Store, key: SubmissionKey, gate: ReplyGate) -> dict[str
             _changed.wait_for(lambda: _changes != seen, min(remaining, _FOREIGN_POLL_S))
 
 
+def same_lineage(persistence, row: dict[str, Any], session_id: str) -> bool:
+    """Whether *session_id* belongs to the same compression lineage as *row*."""
+    if session_id == row["session_id"]:
+        return True
+    lineage = _lineage(persistence, session_id)
+    return row["session_id"] in lineage or row["lineage_root_id"] == lineage[0]
+
+
 def owned_by(persistence, row: dict[str, Any], session_id: str | None, same_owner: Callable[[str], bool]) -> bool:
     """Whether the asking sender may read ``row``: its chat still belongs to them, and ``session_id``, when they name
     one, is a segment of that chat."""
     stored = persistence.sessions.get(row["session_id"])
     if stored is not None and stored.user_id and not same_owner(stored.user_id):
         return False
-    if session_id is None or session_id == row["session_id"]:
+    if session_id is None:
         return True
-    lineage = _lineage(persistence, session_id)
-    return row["session_id"] in lineage or row["lineage_root_id"] == lineage[0]
+    return same_lineage(persistence, row, session_id)
 
 
 def public_receipt(row: dict[str, Any]) -> dict[str, Any]:
     """``row`` as ``prompt.submission_receipt`` answers it."""
-    error = (row["result"] or {}).get("error") or {}
+    result = row["result"] or {}
+    error = result.get("error") or {}
     return {"submission_id": row["submission_id"],
             "status": "pending" if row["state"] in _UNSETTLED else row["state"],
             "session_id": row["route_target_session_id"] or row["session_id"],
-            "admission_id": row["admission_id"], "user_message_id": row["user_message_id"],
+            "admission_id": row["admission_id"],
+            "input_id": result.get("input_id"),
+            "user_message_id": row["user_message_id"],
             "error_code": error.get("code"), "error_message": error.get("message")}

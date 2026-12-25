@@ -49111,6 +49111,18 @@
             "default": null,
             "title": "Admission Id"
           },
+          "input_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Id"
+          },
           "user_message_id": {
             "anyOf": [
               {

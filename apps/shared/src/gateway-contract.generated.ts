@@ -2862,6 +2862,7 @@ export interface PromptSubmissionReceiptResult {
   status: PromptSubmissionStatus
   session_id?: string | null
   admission_id?: string | null
+  input_id?: string | null
   user_message_id?: number | null
   error_code?: number | null
   error_message?: string | null
