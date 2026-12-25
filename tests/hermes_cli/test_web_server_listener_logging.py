@@ -149,3 +149,8 @@ def test_a_listener_builds_with_one_console_stream(monkeypatch):
     assert len(access.handlers) == 1
     access.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:50000", "GET", "/access-line", "1.1", 200)
     assert "/access-line" in stdout.getvalue()
+
+
+def test_gateway_listener_outlives_nginx_idle_upstream_connections():
+    config, _server = _gateway_listener(None)
+    assert config.timeout_keep_alive == 75

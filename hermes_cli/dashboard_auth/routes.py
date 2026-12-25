@@ -679,16 +679,16 @@ async def api_auth_me(request: Request):
     Loopback mode (``auth_required`` False): there is no OAuth Session, but the
     legacy ``_SESSION_TOKEN`` middleware has already validated the bearer
     token for non-public ``/api/`` routes. Report the loopback identity
-    honestly instead of 401-ing (GH #66223). Belt-and-braces: re-verify the
-    token so the handler stays safe even if this route were ever allowlisted.
+    honestly instead of 401-ing (GH #66223). Belt-and-braces: require the mark
+    that middleware leaves for a token it accepted, so the handler stays safe
+    even if this route were ever allowlisted. The mark, unlike a second check
+    here, also works on the read plane, which never imports ``web_server``.
     """
     sess = getattr(request.state, "session", None)
     if sess is None:
         if getattr(request.app.state, "auth_required", False):
             raise _http(401, "Unauthorized")
-        from hermes_cli.web_server import _has_valid_session_token
-
-        if not _has_valid_session_token(request):
+        if getattr(request.state, "loopback_token_verified", False) is not True:
             raise _http(401, "Unauthorized")
         return {
             "user_id": "local",

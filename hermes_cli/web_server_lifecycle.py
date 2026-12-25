@@ -705,6 +705,9 @@ def build_listener_server(served_app, host: str, port: int, *, auth_required: bo
         ws_ping_timeout=ws_ping[1],
         ws_per_message_deflate=per_message_deflate,
         ws_max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES,
+        # Longer than nginx keeps an idle upstream connection (60s), so nginx always closes first.
+        # uvicorn's default 5s reset reused connections, and nginx does not retry a POST.
+        timeout_keep_alive=75,
         # Desktop sends a single SIGTERM and escalates to SIGKILL ~5s later;
         # uvicorn's default (None) waits on lingering ASGI tasks forever, so a
         # mid-turn request orphans the backend past that budget (#76244). 3s

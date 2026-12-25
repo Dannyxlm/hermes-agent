@@ -510,10 +510,11 @@ async def auth_middleware(request: Request, call_next):
         and path.startswith("/api/")
         and path not in _PUBLIC_API_PATHS
         and not path.startswith("/api/mcp/oauth/callback/")
-        and not _has_valid_session_token(request)
-        and not _has_valid_query_token(request, path)
     ):
-        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+        if _has_valid_session_token(request):
+            request.state.loopback_token_verified = True  # read by dashboard_auth.routes.api_auth_me
+        elif not _has_valid_query_token(request, path):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
     return await call_next(request)
 
 
