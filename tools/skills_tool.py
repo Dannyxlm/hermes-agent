@@ -373,8 +373,7 @@ def _validated_catalog(cache_key, fast_meta) -> Optional[list[dict[str, Any]]]:
 
 
 def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden, force_refresh):
-    from agent.skill_utils import (
-        TIER_PROJECT, is_disabled_entry, iter_project_skill_files, iter_skill_index_files, resolve_skill_catalog)
+    tier_project = _skill_utils.TIER_PROJECT
     now = time.monotonic()
     cached = _SKILLS_CACHE.get(cache_key)
     signature = _skills_scan_signature([d for _t, d in roots], disabled)
@@ -393,7 +392,7 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden
     )
     scanned = []
     for idx, (tier, scan_dir) in enumerate(roots):  # project dirs go through the quarantine chokepoint
-        root_sig = root_sigs[idx] if (root_sigs is not None and tier != TIER_PROJECT) else None
+        root_sig = root_sigs[idx] if (root_sigs is not None and tier != tier_project) else None
         root_key = ("_root", tier, str(scan_dir)) if root_sig is not None else None
         cached_root = _SKILLS_CACHE.get(root_key) if root_key is not None else None
         if not force_refresh and cached_root is not None and cached_root[0] == root_sig and (
@@ -402,7 +401,7 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden
         else:
             rows = []
             settled, found = True, 0  # the signature vouches for every row, so they hold until it changes
-            _iter = iter_project_skill_files if tier == TIER_PROJECT else lambda d: iter_skill_index_files(d, "SKILL.md")
+            _iter = _skill_utils.iter_project_skill_files if tier == tier_project else lambda d: _skill_utils.iter_skill_index_files(d, "SKILL.md")
             for skill_md in _iter(scan_dir):
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
@@ -441,8 +440,8 @@ def _scan_skill_catalog(cache_key, roots, disabled, fast_meta, *, include_hidden
                 "path": skill_md, "visible": bool(skill_matches_platform(frontmatter)
                                                   and skill_matches_environment(frontmatter)
                                                   and skill_matches_apps(frontmatter))})
-    skills = [s for s in resolve_skill_catalog(scanned)
-              if (s.pop("visible") or include_hidden) and not is_disabled_entry(s, disabled)]
+    skills = [s for s in _skill_utils.resolve_skill_catalog(scanned)
+              if (s.pop("visible") or include_hidden) and not _skill_utils.is_disabled_entry(s, disabled)]
     # Keyed by the signature computed BEFORE the scan: a write racing the scan changes the
     # signature, so the next call re-scans instead of serving a torn result.
     _SKILLS_CACHE[cache_key] = (signature, now, skills, fast_meta, now)

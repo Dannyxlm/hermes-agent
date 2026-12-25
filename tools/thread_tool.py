@@ -338,7 +338,7 @@ async def _resume_lightweight(client, session_id: str) -> dict:
 
 async def _create_lightweight(client, params: dict) -> dict:
     """Open a session without its banner inventory; an older owner refuses the field before it opens anything."""
-    from hermes_cli.gateway_client import GatewayRPCError
+    from hermes_cli.gateway_client import GatewayRPCError  # health: allow PLC0415 -- the client loads with the first owner call
     try:
         return await client.rpc("session.create", omit_inventory=True, **params)
     except GatewayRPCError as exc:

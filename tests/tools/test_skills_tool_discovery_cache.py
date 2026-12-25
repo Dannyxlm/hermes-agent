@@ -10,6 +10,7 @@ TTL bounding in-place SKILL.md edit staleness.
 """
 
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -140,14 +141,23 @@ def test_a_folder_that_could_not_be_listed_is_tried_again(tmp_path, monkeypatch)
 def test_callers_arriving_together_share_one_scan(tmp_path, monkeypatch):
     _write_skill(tmp_path, "cat-a", "skill-one")
     reads, real = [], st._read_skill_text
+    arrived = threading.Barrier(11)
 
     def slow(path, *a, **k):
         reads.append(path)
-        time.sleep(0.2)
+        if len(reads) == 1:
+            arrived.wait(timeout=30)  # the first scan is still reading when the other nine ask
         return real(path, *a, **k)
+
+    def ask(first):
+        if not first:
+            arrived.wait(timeout=30)
+        return st.find_all_skills()
 
     monkeypatch.setattr(st, "_read_skill_text", slow)
     with ThreadPoolExecutor(10) as pool:
-        answers = list(pool.map(lambda _: st.find_all_skills(), range(10)))
+        waiting = [pool.submit(ask, i == 0) for i in range(10)]
+        arrived.wait(timeout=30)
+        answers = [each.result(timeout=30) for each in waiting]
     assert all([s["name"] for s in answer] == ["skill-one"] for answer in answers)
     assert len(reads) == 1
