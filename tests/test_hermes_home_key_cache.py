@@ -140,5 +140,93 @@ class TestRegistryLookupsDoNotHitTheDisk:
         )
 
 
+class TestResolvedHome:
+    """``resolved_hermes_home``: the same remembering, with the path's own casing."""
+
+    @pytest.fixture
+    def resolves(self, monkeypatch):
+        """The paths ``Path.resolve`` was asked for."""
+        asked, real_resolve = [], Path.resolve
+
+        def counting_resolve(self, *a, **kw):
+            asked.append(str(self))
+            return real_resolve(self, *a, **kw)
+        monkeypatch.setattr(Path, "resolve", counting_resolve)
+        return asked
+
+    @pytest.fixture
+    def fleet(self, tmp_path, monkeypatch):
+        """``(root, profile home)`` with the named profile active."""
+        root = tmp_path / "Mixed" / ".hermes"
+        home = root / "profiles" / "work"
+        home.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        return root, home
+
+    def test_an_existing_home_is_resolved_once_and_keeps_its_casing(self, tmp_path, resolves):
+        home = tmp_path / "MixedCase"
+        home.mkdir()
+        first = hc.resolved_hermes_home(home)
+        assert first == hc.resolved_hermes_home(str(home)) and first.name == "MixedCase"
+        assert resolves == [str(home)]
+
+    def test_a_missing_home_or_a_relative_one_is_not_remembered(self, tmp_path, monkeypatch):
+        later, target = tmp_path / "later", tmp_path / "target"
+        target.mkdir()
+        assert hc.resolved_hermes_home(later) == later.resolve()
+        later.symlink_to(target, target_is_directory=True)
+        assert hc.resolved_hermes_home(later) == target.resolve()
+        for cwd in (tmp_path, target):
+            monkeypatch.chdir(cwd)
+            assert hc.resolved_hermes_home(".") == cwd.resolve()
+
+    def test_reset_forgets_a_home_that_moved(self, tmp_path):
+        one, two, link = tmp_path / "one", tmp_path / "two", tmp_path / "link"
+        one.mkdir()
+        two.mkdir()
+        link.symlink_to(one, target_is_directory=True)
+        assert hc.resolved_hermes_home(link) == one.resolve()
+        link.unlink()
+        link.symlink_to(two, target_is_directory=True)
+        hc.reset_hermes_home_key_cache()
+        assert hc.resolved_hermes_home(link) == two.resolve()
+
+    def test_log_records_profile_names_and_the_pause_check_stop_resolving(self, fleet, resolves):
+        import logging
+
+        import hermes_logging  # installs the record factory
+        from agent import estop
+        from hermes_cli.profiles import get_active_profile_name
+
+        root, home = fleet
+
+        def everything():
+            record = logging.getLogger("t").makeRecord("t", logging.INFO, "f", 1, "m", (), None)
+            return (record.hermes_home, get_active_profile_name(), hc.profile_name_for_home(home),
+                    hc.profile_name_for_home(root), estop._candidate_sentinel_paths())
+        first = everything()
+        asked = len(resolves)
+        assert [everything() for _ in range(5)] == [first] * 5
+        assert resolves[asked:] == []
+        assert first[0] == str(home.resolve()) and first[2:4] == ("work", "default")
+        assert first[4] == [home / "ESTOP", root / "ESTOP"]
+
+    def test_the_pause_check_lists_a_linked_root_once_and_takes_paths_it_cannot_resolve(self, tmp_path, monkeypatch):
+        from agent import estop
+
+        root, link = tmp_path / "root", tmp_path / "link"
+        root.mkdir()
+        link.symlink_to(root, target_is_directory=True)
+        monkeypatch.setattr(estop, "_hermes_home", lambda: root)
+        monkeypatch.setattr(estop, "_canonical_root", lambda: link)
+        assert estop._candidate_sentinel_paths() == [root / "ESTOP"]
+
+        class Unresolvable:
+            def __truediv__(self, name):
+                return f"double/{name}"
+        monkeypatch.setattr(estop, "_canonical_root", Unresolvable)
+        assert estop._candidate_sentinel_paths() == [root / "ESTOP", "double/ESTOP"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

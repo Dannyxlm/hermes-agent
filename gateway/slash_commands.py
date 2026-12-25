@@ -25,6 +25,7 @@ from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_re
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent
+from gateway.run_turn_prepare import _run_runtime_resolution_off_loop
 from gateway.session import AsyncSessionStore, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
@@ -1023,7 +1024,7 @@ class GatewaySlashCommandsMixin(
         if not history:
             return t("gateway.btw.no_history")
         try:
-            model, rt = self._resolve_session_agent_runtime(source=source)
+            model, rt = await _run_runtime_resolution_off_loop(self._resolve_session_agent_runtime, source=source)
         except Exception:
             model, rt = None, {}
         if not rt.get("api_key"):
@@ -1250,7 +1251,8 @@ class GatewaySlashCommandsMixin(
             # Preview the model the next turn runs: the turn's own resolver (session /model >
             # channel_overrides > config.yaml); an unresolvable route still previews the config model.
             try:
-                preview_model, _ = self._resolve_session_agent_runtime(source=event.source, user_config=user_config)
+                preview_model, _ = await _run_runtime_resolution_off_loop(
+                    self._resolve_session_agent_runtime, source=event.source, user_config=user_config)
             except Exception:  # health: allow BLE001 -- a broken route must not break /footer on
                 logger.debug("Footer preview: session runtime unresolvable", exc_info=True)
                 preview_model = _resolve_gateway_model(user_config)

@@ -4183,8 +4183,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # The handler's routed profile scope is gone by now; Docker MEDIA translation and the
         # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
         with self._media_delivery_scope(event.source):
-            media_files, response = self.extract_media(response)
-            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
+            media_files, response = await asyncio.to_thread(self.extract_media, response)  # path checks read the disk
+            media_files = await asyncio.to_thread(self.filter_media_delivery_paths, media_files, session_key=session_key)
             images, text_content = self.extract_images(response)
             # Strip any remaining internal directives from message body (fixes #1561). _strip_media_directives
             # shares MEDIA_TAG_CLEANUP_RE, so a MEDIA: tag with an unknown extension is intentionally left in
@@ -4194,8 +4194,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 logger.info("[%s] extract_images found %d image(s) in response (%d chars)", self.name, len(images), len(response))
             local_files = []
             if not is_ephemeral_response:
-                local_files, text_content = self.extract_local_files(text_content)
-                local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
+                local_files, text_content = await asyncio.to_thread(self.extract_local_files, text_content)
+                local_files = await asyncio.to_thread(self.filter_local_delivery_paths, local_files, session_key=session_key)
             from gateway.platforms.docker_media_paths import hand_back_unreadable_media
             await hand_back_unreadable_media([p for p, _ in media_files] + local_files)
         history = (await self._bounded_history_media_paths_for_session(session_key)

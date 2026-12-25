@@ -291,3 +291,91 @@ def test_real_logger_receives_info_records(monitor, monkeypatch, caplog):
         monitor.log_pauses(logging.getLogger("test.gc_pauses"), "gateway")
     assert [r.levelno for r in caplog.records] == [logging.INFO]
     assert LINE.fullmatch(caplog.records[0].getMessage())
+
+
+# -- refreezing when turns leave no quiet moment --------------------------------------------------------------------
+
+
+@pytest.fixture
+def hooks(monitor, clock, caplog):
+    """The three hooks, each answering what the test sets, and the names of those called."""
+    state = SimpleNamespace(quiet=False, busy=True, thaw=False, calls=[], monitor=monitor, clock=clock)
+
+    def hook(name):
+        return lambda: state.calls.append(name) or getattr(state, name)
+
+    monitor.after_full_collection(hook("quiet"), busy_hook=hook("busy"), thaw_hook=hook("thaw"))
+    log = logging.getLogger("test.busy_refreeze")
+    caplog.set_level(logging.INFO, logger=log.name)
+
+    def pause(seconds, generation=2):
+        monitor.callback("start", info(generation))
+        clock.now += seconds
+        monitor.callback("stop", info(generation))
+
+    def drain(after=0.0):
+        """What one watchdog poll called, ``after`` seconds from now."""
+        clock.now += after
+        state.calls.clear()
+        monitor.log_pauses(log, "gateway")
+        return list(state.calls)
+
+    state.pause, state.drain = pause, drain
+    state.lines = lambda: [m for m in caplog.messages if m.startswith("gc refreeze: ")]
+    return state
+
+
+def test_a_slow_collection_under_endless_turns_is_refrozen_after_the_wait(hooks):
+    hooks.pause(route_metrics.BUSY_REFREEZE_PAUSE_S + 0.01)
+    assert "busy" not in hooks.drain()
+    assert "busy" not in hooks.drain(after=route_metrics.BUSY_REFREEZE_WAIT_S - 0.1)
+    assert hooks.lines() == []
+    assert hooks.drain(after=0.2)[-2:] == ["quiet", "busy"]
+    [line] = hooks.lines()
+    assert re.fullmatch(r"gc refreeze: count=\d+/48 rss_kib=\w+ busy=true role=gateway pid=\d+", line)
+    assert hooks.drain(after=60.0) == ["thaw"], "done until the next slow collection"
+
+
+def test_a_turn_that_ends_within_the_wait_gets_the_quiet_refreeze(hooks):
+    hooks.pause(1.0)
+    hooks.drain(after=10.0)
+    hooks.quiet = True
+    assert "busy" not in hooks.drain(after=10.0)
+    [line] = hooks.lines()
+    assert "busy" not in line
+
+
+def test_short_collections_escalate_only_when_they_repeat(hooks):
+    hooks.pause(0.1)
+    hooks.pause(0.4, generation=1)
+    assert "busy" not in hooks.drain(after=100.0)
+    hooks.pause(0.1)
+    assert "busy" in hooks.drain()
+
+
+def test_a_declined_busy_refreeze_stays_due(hooks):
+    hooks.busy = False
+    hooks.pause(1.0)
+    assert "busy" in hooks.drain(after=20.0) and hooks.lines() == []
+    hooks.busy = True
+    assert "busy" not in hooks.drain(after=0.1) and hooks.lines() == []
+    assert "busy" in hooks.drain(after=1.0) and len(hooks.lines()) == 1
+
+
+def test_a_thaw_makes_the_refreeze_unnecessary_and_is_asked_about_once_a_second(hooks):
+    assert hooks.drain() == ["thaw"], "also when no collection was slow"
+    hooks.pause(1.0)
+    hooks.thaw = True
+    assert hooks.drain(after=1.0) == ["thaw"]
+    assert hooks.drain(after=0.1) == [] and hooks.lines() == []
+
+
+def test_a_plain_hook_never_escalates_and_the_undo_drops_every_hook(monitor, clock, hooks):
+    calls = []
+    undo = monitor.after_full_collection(lambda: calls.append("plain") or False)
+    hooks.pause(1.0)
+    hooks.pause(1.0)
+    assert hooks.drain(after=100.0) == [] and calls == ["plain"]
+    undo()
+    hooks.drain()
+    assert calls == ["plain"]

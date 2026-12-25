@@ -31,7 +31,8 @@ from hermes_cli.route_metrics import GC_PAUSES
 from tui_gateway.cards_capability import CLIENT_DRAWS_CARDS
 from tui_gateway.host_supervisor import MUTATOR_ROUTE_TABLE, _build_sha
 
-logger = logging.getLogger(__name__)
+# By name: ``python -m`` makes ``__name__`` "__main__", which perf_telemetry does not read signals from.
+logger = logging.getLogger("tui_gateway.compute_host")
 
 
 def now_ns() -> int:

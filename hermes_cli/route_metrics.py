@@ -176,6 +176,11 @@ EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S = 0.1
 EVENT_LOOP_LAG_WATCHDOG_WARN_S = 0.25
 EVENT_LOOP_LAG_STACK_COOLDOWN_S = 300.0
 GC_PAUSE_LOG_S = 0.05
+# Turns that overlap for an hour leave no quiet moment to refreeze in, while every full collection gets longer. After
+# one this slow (or a second recorded one), and this long without a quiet moment, the refreeze goes ahead under them.
+BUSY_REFREEZE_PAUSE_S = 0.20
+BUSY_REFREEZE_WAIT_S = 15.0
+THAW_CHECK_INTERVAL_S = 1.0  # the watchdog polls ten times a second; a due thaw needs no such hurry
 _MAX_GC_PAUSES = 256  # at 50 ms or more each, about 13 s of solid collection between two drains
 _STACK_SIGNATURE_FRAMES = 6
 _MAX_STACK_SIGNATURES = 64
@@ -498,7 +503,10 @@ class GCPauseMonitor:
         self._pauses = deque(maxlen=_MAX_GC_PAUSES)
         self._latest: tuple | None = None  # the newest entry of ``_pauses``, kept after it is logged
         self._after_full: Callable[[], bool] | None = None
-        self._after_full_due = False
+        self._busy_hook: Callable[[], bool] | None = None
+        self._thaw_hook: Callable[[], bool] | None = None
+        self._thaw_checked_at = -math.inf
+        self._forget_full_collections()
         self._installs = 0
         self._install_lock = threading.Lock()  # never taken by the callback
 
@@ -552,28 +560,70 @@ class GCPauseMonitor:
             return True
         return any(until - started >= GC_PAUSE_LOG_S for started in list(self._open.values()))
 
-    def after_full_collection(self, hook: Callable[[], bool]) -> Callable[[], None]:
+    def _forget_full_collections(self) -> None:
+        self._after_full_due = False
+        self._after_full_since = 0.0  # end of the first slow full collection still waiting for a refreeze
+        self._after_full_max_pause_s = 0.0
+        self._after_full_missed_count = 0
+        self._busy_checked_at = -math.inf
+
+    def after_full_collection(self, hook: Callable[[], bool], *, busy_hook: Callable[[], bool] | None = None,
+                              thaw_hook: Callable[[], bool] | None = None) -> Callable[[], None]:
         """Have ``hook`` called from ``log_pauses``, never inside the collector, once an automatic full collection
-        was slow enough to be recorded. While it returns False it is called again on every drain. One hook per
-        process; returns the undo."""
-        self._after_full, self._after_full_due = hook, False
+        was slow enough to be recorded. While it returns False it is called again on every drain.
+
+        ``busy_hook`` is tried after it once it kept declining for ``BUSY_REFREEZE_WAIT_S`` and the collections are
+        long enough to matter. ``thaw_hook`` is asked about once a second whether or not a collection was slow; True
+        means it refroze the heap itself. One set per process; returns the undo."""
+        self._after_full, self._busy_hook, self._thaw_hook = hook, busy_hook, thaw_hook
+        self._thaw_checked_at = -math.inf
+        self._forget_full_collections()
 
         def _remove() -> None:
             if self._after_full is hook:
-                self._after_full = None
+                self._after_full = self._busy_hook = self._thaw_hook = None
 
         return _remove
 
+    def _thawed(self) -> bool:
+        thaw_hook, now = self._thaw_hook, time.monotonic()
+        if thaw_hook is None or now - self._thaw_checked_at < THAW_CHECK_INTERVAL_S:
+            return False
+        self._thaw_checked_at = now
+        return thaw_hook()
+
+    def _refreeze_under_turns(self) -> bool:
+        busy_hook = self._busy_hook
+        if busy_hook is None or not (
+            self._after_full_max_pause_s >= BUSY_REFREEZE_PAUSE_S or self._after_full_missed_count >= 2
+        ):
+            return False
+        now = time.monotonic()
+        if now - self._after_full_since < BUSY_REFREEZE_WAIT_S or now - self._busy_checked_at < THAW_CHECK_INTERVAL_S:
+            return False
+        self._busy_checked_at = now
+        return busy_hook()
+
     def _run_after_full(self, logger: logging.Logger, role: str) -> None:
         # Collections run on allocation, so mostly inside a turn, where the hook declines: it stays due until a
-        # quiet moment, which on a busy gateway may be a short one, instead of being dropped.
+        # quiet moment, which on a busy gateway may be a short one, or until turns have left none for too long.
         hook = self._after_full
-        if hook is None or not self._after_full_due or not hook():
+        if hook is None:
             return
-        self._after_full_due = False
+        if self._thawed():
+            self._forget_full_collections()
+            return
+        if not self._after_full_due:
+            return
+        busy = False
+        if not hook():
+            busy = self._refreeze_under_turns()
+            if not busy:
+                return
+        self._forget_full_collections()
         count, rss_kib = refreeze_status()
-        logger.info("gc refreeze: count=%d/%d rss_kib=%s role=%s pid=%d",
-                    count, MAX_REFREEZES_BEFORE_THAW, rss_kib, role, os.getpid())
+        logger.info("gc refreeze: count=%d/%d rss_kib=%s %srole=%s pid=%d",
+                    count, MAX_REFREEZES_BEFORE_THAW, rss_kib, "busy=true " if busy else "", role, os.getpid())
 
     def log_pauses(self, logger: logging.Logger, role: str) -> None:
         """Log and forget the pauses recorded so far, then run a due ``after_full_collection`` hook. Numbers and
@@ -584,7 +634,10 @@ class GCPauseMonitor:
             except IndexError:  # another listener's watchdog took the last one
                 break
             if generation == 2 and not trimming:
-                self._after_full_due = True
+                if not self._after_full_due:
+                    self._after_full_due, self._after_full_since = True, stopped
+                self._after_full_max_pause_s = max(self._after_full_max_pause_s, stopped - started)
+                self._after_full_missed_count += 1
             logger.info(
                 "gc pause role=%s pid=%d trigger=%s generation=%d duration_ms=%.1f start_mono=%.3f "
                 "stop_mono=%.3f collected=%d uncollectable=%d",

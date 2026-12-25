@@ -251,6 +251,23 @@ def restore_local_session(authority, sid):
     return publish_local_session(authority, sid, prepared)
 
 
+async def restore_created_session(authority, sid):
+    """``restore_local_session`` of a creation that just committed: its receipt is validated in a worker and
+    published on the loop. A session another caller mounted meanwhile, or a compression to catch up on (a
+    write), takes the on-loop restore, which reads and publishes in one step."""
+    epoch, prepared = authority.epoch, None
+    if sid not in authority.sessions:
+        with contextlib.suppress(_CatchUpPending):
+            prepared = await asyncio.to_thread(prepare_local_session, authority, sid, catch_up=False)
+    if prepared is None or sid in authority.sessions:
+        return restore_local_session(authority, sid)
+    from gateway.session_authorities import require_serving
+    require_serving(authority)
+    if authority.epoch != epoch:
+        raise AuthorityRefusal('stale_generation')
+    return publish_local_session(authority, sid, prepared)
+
+
 def publish_local_session(authority, sid, prepared, *, route_proof=None):
     """Publish on the owner loop. Startup supplies a locked, read-only route proof."""
     from gateway.session_authority import LiveSession

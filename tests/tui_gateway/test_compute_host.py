@@ -1,8 +1,11 @@
 import contextlib
+import gc
 import io
 import json
+import logging
 import pytest
 import os
+import runpy
 import queue
 import signal
 import subprocess
@@ -142,3 +145,42 @@ def test_close_kills_a_sigterm_ignoring_command_inside_the_flush_reserve(monkeyp
         if t.is_alive():
             t.join(15.0)
         env.cleanup()
+
+
+def test_the_logger_keeps_its_name_under_python_dash_m(monkeypatch):
+    """perf_telemetry reads signals by logger name; ``python -m`` runs this module as ``__main__``."""
+    import argparse
+
+    class Started(Exception):
+        pass
+
+    def stop(*_args, **_kwargs):
+        raise Started
+
+    monkeypatch.setitem(sys.modules, "hermes_bootstrap", type(sys)("hermes_bootstrap"))  # its exports stay out of here
+    monkeypatch.setattr(argparse, "ArgumentParser", stop)  # main()'s first step
+    with pytest.raises(Started) as stopped:
+        runpy.run_path(compute_host.__file__, run_name="__main__")
+    module = next(entry.frame.f_globals for entry in stopped.traceback
+                  if entry.frame.f_globals.get("__name__") == "__main__" and "ComputeHost" in entry.frame.f_globals)
+    assert module["logger"].name == "tui_gateway.compute_host"
+
+
+def test_gc_lines_carry_the_logger_name_perf_telemetry_reads(monkeypatch, caplog):
+    from gateway import gc_tuning
+    from hermes_cli import mem_trim, route_metrics
+
+    monitor = route_metrics.GCPauseMonitor()
+    monkeypatch.setattr(gc_tuning, "GC_PAUSES", monitor)
+    monkeypatch.setattr(mem_trim, "_turn_running", lambda: False)
+    thresholds = gc.get_threshold()
+    with caplog.at_level(logging.INFO, logger="tui_gateway.compute_host"):
+        undo = gc_tuning.tune_child_gc(compute_host.logger)
+        try:
+            monitor._pauses.append((1.0, 1.4, 2, 7, 0, False))
+            monitor.log_pauses(compute_host.logger, "compute_host")
+        finally:
+            undo()
+    assert gc.get_threshold() == thresholds
+    for kind in ("gc tuning: ", "gc freeze: ", "gc pause role=compute_host ", "gc refreeze: "):
+        assert [r.name for r in caplog.records if r.getMessage().startswith(kind)] == ["tui_gateway.compute_host"], kind

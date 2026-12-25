@@ -78,6 +78,11 @@ _FD_HEADROOM_RESERVE = 64
 # The fd count is a directory listing; cache it briefly so a read burst isn't a
 # syscall per query (staleness lets through at most the ceiling's worth of opens).
 _FD_USAGE_CACHE_SECONDS = 0.25
+# With ample headroom (this many reserves free) the count cannot matter soon, and in a gateway with hundreds of
+# descriptors the listing is itself a stall: keep it this many times longer, up to the cap.
+_FD_AMPLE_RESERVES = 4
+_FD_AMPLE_CACHE_FACTOR = 20.0
+_FD_AMPLE_CACHE_MAX_SECONDS = 5.0
 
 _process_read_permits = threading.BoundedSemaphore(_READ_POOL_PROCESS_MAX)
 
@@ -118,6 +123,7 @@ _read_open_denied_fd_headroom = 0
 
 _fd_usage_lock = threading.Lock()
 _fd_usage_cache: tuple[float, Optional[int]] = (0.0, None)
+_fd_usage_refreshing = False  # one reader is recounting; guarded by _fd_usage_lock
 
 # Set once `import resource` has failed (Windows): see _fd_soft_limit.
 _resource_unavailable = False
@@ -169,23 +175,41 @@ def _fd_soft_limit() -> Optional[int]:
     return int(soft)
 
 
+def _fd_usage_ttl(soft: int, cached: Optional[int]) -> float:
+    """How long a count of *cached* descriptors answers: longer only on evidence of ample headroom."""
+    if cached is None or cached < 0 or soft - cached < _FD_HEADROOM_RESERVE * _FD_AMPLE_RESERVES:
+        return _FD_USAGE_CACHE_SECONDS
+    return min(_FD_AMPLE_CACHE_MAX_SECONDS, _FD_USAGE_CACHE_SECONDS * _FD_AMPLE_CACHE_FACTOR)
+
+
 def _fd_headroom_ok(*, need: int = 1, fresh: bool = False) -> bool:
     """Can the process open ``need`` more descriptors (one: a new read connection)
     and keep the reserve? Fails OPEN when unmeasurable (refusing every read would
     be a self-inflicted convoy); fails CLOSED only on evidence (measured shortfall
-    or a starved probe). ``fresh`` recounts instead of answering from the cache."""
+    or a starved probe). ``fresh`` recounts instead of answering from the cache. While one reader recounts
+    under ample headroom, the others keep the count it replaces for at most one more of its lifetimes."""
     soft = _fd_soft_limit()
     if soft is None:
         return True
-    global _fd_usage_cache
+    global _fd_usage_cache, _fd_usage_refreshing
     now = time.monotonic()
+    refreshes = False
     with _fd_usage_lock:
         stamp, cached = _fd_usage_cache
-        cache_valid = not fresh and cached is not None and (now - stamp) < _FD_USAGE_CACHE_SECONDS
+        age, ttl = now - stamp, _fd_usage_ttl(soft, cached)
+        cache_valid = not fresh and cached is not None and (
+            age < ttl or (_fd_usage_refreshing and ttl > _FD_USAGE_CACHE_SECONDS and age < 2 * ttl))
+        if not cache_valid and not fresh and not _fd_usage_refreshing:
+            refreshes = _fd_usage_refreshing = True
     if not cache_valid:
-        cached = _open_fd_count()
-        with _fd_usage_lock:
-            _fd_usage_cache = (now, cached)
+        try:
+            cached = _open_fd_count()
+            with _fd_usage_lock:
+                _fd_usage_cache = (now, cached)
+        finally:
+            if refreshes:
+                with _fd_usage_lock:
+                    _fd_usage_refreshing = False
     if cached is None:
         return True
     return cached >= 0 and soft - cached - need >= _FD_HEADROOM_RESERVE

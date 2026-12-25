@@ -1163,12 +1163,13 @@ class GatewayTurnProgressMixin:
 
                 async def publish():
                     from gateway.session_contract import SessionRef
-                    from gateway.session_local import publish_local_session_info
-                    publish_local_session_info(authority, SessionRef(getattr(authority, "profile_id", ""), canonical_id))
+                    from gateway.session_local import publish_local_session_info_async
+                    await publish_local_session_info_async(
+                        authority, SessionRef(getattr(authority, "profile_id", ""), canonical_id))
 
-                # Read and publish on the owner loop, like every other session.info publisher: read on
-                # the title thread, a snapshot from before a model pick could be stamped after it and
-                # land last, and viewers accept it (it names the current generation).
+                # Publish from the owner loop: the storage read runs in a worker, and the stream's durable
+                # fence reads again when a frame (a model pick) landed meanwhile, so a snapshot from before
+                # the pick never lands after it (viewers would accept it: it names the current generation).
                 agent._on_session_title = lambda title, title_source: self._schedule(
                     publish(), "Local session title republish failed to schedule")
                 return
