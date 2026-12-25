@@ -1945,7 +1945,7 @@ def _handle_terminal(args, **kw):
         command=args.get("command"),
         background=args.get("background", False),
         timeout=args.get("timeout"),
-        on_timeout=args.get("on_timeout", "background"),
+        on_timeout=args.get("on_timeout") or "background",
         task_id=kw.get("task_id"),
         session_id=kw.get("session_id"),
         workdir=args.get("workdir"),

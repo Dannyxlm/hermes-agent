@@ -360,9 +360,14 @@ def yield_to_background_handler(
         in_thread = thread_owned_turn() and not helper
         notify = not helper and not in_thread and async_delivery_supported()
         note = _YIELDED_NOTE if notify else _YIELDED_SILENT_NOTE + _ASYNC_UNSUPPORTED_NOTE
+        timeout_notify_note = _TIMEOUT_NOTE + "Wait for the completion notice or inspect it with process_manage."
         if timed_out:
-            note = _TIMEOUT_NOTE + (_SUBAGENT_NOTIFY_NOTE if helper else
-                                    "Wait for the completion notice or inspect it with process_manage.")
+            if helper:
+                note = _TIMEOUT_NOTE + _SUBAGENT_NOTIFY_NOTE
+            elif notify:
+                note = timeout_notify_note
+            else:
+                note = _TIMEOUT_NOTE + "Use process_manage(action='poll'|'log'|'wait'|'kill', session_id=...) to inspect or wait for it."
         receipt = dict(output=output_so_far, returncode=None, yielded_note=note,
                        timeout_adoption=timed_out, notify_on_complete=notify)
 
@@ -386,7 +391,7 @@ def yield_to_background_handler(
                 return {"output": session.output_buffer, "returncode": exit_code}
             result["notify_on_complete"] = state == ARMED
             if state == ARMED:
-                result["yielded_note"] = note if timed_out else _YIELDED_NOTE
+                result["yielded_note"] = timeout_notify_note if timed_out else _YIELDED_NOTE
             else:
                 result["yielded_note"] = (_TIMEOUT_NOTE if timed_out else _YIELDED_SILENT_NOTE) + refusal_note(state)
         elif session.watcher_platform:

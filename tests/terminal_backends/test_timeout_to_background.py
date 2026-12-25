@@ -205,6 +205,55 @@ def test_invalid_timeout_policy_rejected(chat):
     assert "on_timeout" in run("true", on_timeout="invalid")["error"]
 
 
+def test_missing_sentinel_dir_keeps_cwd_and_pipe_markers(tmp_path):
+    import shlex
+    from terminal_backends import environment_session_env as ese
+
+    target = tmp_path / "subdir"
+    target.mkdir()
+    missing_sentinel = str(tmp_path / "does-not-exist" / "adopted.sentinel")
+    existing_sentinel = tmp_path / "already-adopted.sentinel"
+    existing_sentinel.write_text("")
+    cwd_marker = "__CWD_MARK__"
+    pipe_marker = "__PIPE_MARK__"
+
+    def run_wrapped(sentinel_path: str):
+        script = ese._wrap_command_script(
+            f"cd {shlex.quote(str(target))} && echo hi",
+            quoted_cwd=shlex.quote(str(tmp_path)),
+            quoted_snap=shlex.quote(str(tmp_path / "snap")),
+            snap_tmp_template=shlex.quote(str(tmp_path / "snap.XXXXXX")),
+            passthrough_names=(),
+            snapshot_ready=False,
+            cwd_marker=cwd_marker,
+            pipe_marker=pipe_marker,
+            quoted_sentinel=shlex.quote(sentinel_path),
+        )
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+    missing_proc = run_wrapped(missing_sentinel)
+    assert missing_proc.returncode == 0
+    assert f"{cwd_marker}{target}{cwd_marker}" in missing_proc.stdout
+    assert pipe_marker in missing_proc.stdout
+
+    adopted_proc = run_wrapped(str(existing_sentinel))
+    assert adopted_proc.returncode == 0
+    assert cwd_marker not in adopted_proc.stdout
+    assert pipe_marker not in adopted_proc.stdout
+
+
+def test_explicit_null_on_timeout_defaults_to_background(chat, monkeypatch):
+    captured = {}
+
+    def fake_terminal_tool(**kwargs):
+        captured.update(kwargs)
+        return json.dumps({"output": "ok", "exit_code": 0})
+
+    monkeypatch.setattr(terminal, "terminal_tool", fake_terminal_tool)
+    terminal._handle_terminal({"command": "true", "on_timeout": None})
+    assert captured["on_timeout"] == "background"
+
+
 @pytest.mark.parametrize("backend", ["ssh", "docker", "modal"])
 def test_remote_has_no_adoption_path(backend):
     assert background.yield_to_background_handler(

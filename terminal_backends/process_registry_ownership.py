@@ -161,6 +161,7 @@ class ProcessOwnershipMixin:
         self._expiry_changed.notify()
 
     def _expire_jobs(self) -> None:
+        retry_backoff = 1.0
         while True:
             with self._expiry_changed:
                 live = [s for s in self._running.values() if s.expires_at and not s.exited]
@@ -169,6 +170,7 @@ class ProcessOwnershipMixin:
                     return
                 remaining = min(s.expires_at for s in live) - time.time()
                 if remaining > 0:
+                    retry_backoff = 1.0
                     self._expiry_changed.wait(min(remaining, 60))
                     continue
                 due = [s for s in live if s.expires_at <= time.time()]
@@ -180,7 +182,10 @@ class ProcessOwnershipMixin:
                     logger.warning("Could not expire process %s", session.id, exc_info=True)
             with self._expiry_changed:
                 if any(not s.exited for s in due):
-                    self._expiry_changed.wait(1)  # retry incomplete tree termination without spinning
+                    self._expiry_changed.wait(retry_backoff)
+                    retry_backoff = min(retry_backoff * 2.0, 60.0)
+                else:
+                    retry_backoff = 1.0
 
     def _take_handoff_group(self, session: Any, proc: subprocess.Popen) -> None:
         """A foreground command that yields to background hands its supervised group over with the

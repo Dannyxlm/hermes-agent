@@ -342,11 +342,13 @@ def _wrap_command_script(
         "__hermes_ec=$?",
         "umask 077"]
     if quoted_sentinel:
-        # The shell and adopter compete for the same exclusive create. A bare -e check would
-        # still let an adoption slip between the test and mv while a large snapshot is dumped.
+        # The shell and adopter compete for the same exclusive create. Only skip the
+        # dump/markers when the sentinel already exists (adopted); if the temp dir is
+        # missing or unwritable, keep printing pipe/cwd markers rather than silently
+        # dropping cwd tracking for every foreground command.
         parts += [f"__HERMES_ADOPTED_SENTINEL={quoted_sentinel}",
-                  'if [ ! -e "$__HERMES_ADOPTED_SENTINEL" ] && '
-                  '(set -C; : > "$__HERMES_ADOPTED_SENTINEL") 2>/dev/null; then']
+                  'if (set -C; : > "$__HERMES_ADOPTED_SENTINEL") 2>/dev/null || '
+                  '[ ! -e "$__HERMES_ADOPTED_SENTINEL" ]; then']
     if snapshot_ready and persist_env:
         dump = _export_dump_excluding_session_vars(
             _SNAP_TMP, passthrough_names, secret_fd=secret_fd, secret_names=secret_names,
