@@ -12,10 +12,11 @@ used together:
 
 A start builds that heap from nothing, so automatic collections during it walk everything again and again and free
 next to nothing: ``pause_boot_gc`` turns them off until the freeze. After it, whatever live sessions keep is frozen
-too (``refreeze_unfrozen_heap``) once an automatic full collection showed it had become slow to walk.
+too (``refreeze_unfrozen_heap``) once an automatic full collection showed it had become slow to walk: between turns,
+or under them when they overlap for so long that there is no between.
 
-``hermes_cli.mem_trim``'s own thawing collections (idle once enough was refrozen, memory pressure) still cover the
-frozen heap.
+``hermes_cli.mem_trim``'s own thawing collections (a gap between turns once enough was refrozen, memory pressure)
+still cover the frozen heap.
 """
 from __future__ import annotations
 
@@ -30,7 +31,8 @@ from typing import Any
 
 from gateway.config import _coerce_bool
 from hermes_cli.config_backend import ConfigBackendUnavailable
-from hermes_cli.mem_trim import collect_memory_snapshot, freeze_heap, refreeze_unfrozen_heap, thaw_heap
+from hermes_cli.mem_trim import (
+    collect_memory_snapshot, freeze_heap, maybe_thaw_when_quiet, refreeze_unfrozen_heap, thaw_heap)
 from hermes_cli.route_metrics import GC_PAUSES
 
 logger = logging.getLogger(__name__)
@@ -120,6 +122,10 @@ class GCSettings:
                    thresholds=_parse_thresholds(section.get("gc_thresholds")))
 
 
+def _refreeze_under_turns() -> bool:
+    return refreeze_unfrozen_heap(require_quiet=False, allow_soft_rss_overage=True)
+
+
 def start_gc_tuning(settings: GCSettings, warmup: asyncio.Task | None = None, *,
                     log: logging.Logger = logger) -> Callable[[], None]:
     """Set the thresholds now and freeze the heap once ``warmup`` ends (now without one); returns the undo.
@@ -144,7 +150,8 @@ def start_gc_tuning(settings: GCSettings, warmup: asyncio.Task | None = None, *,
         frozen = freeze_heap()
         log.info("gc freeze: frozen=%d duration_ms=%.1f rss_kib=%s",
                  frozen, (time.perf_counter() - started) * 1000, collect_memory_snapshot()["rss_kib"])
-        stop_refreezing = GC_PAUSES.after_full_collection(refreeze_unfrozen_heap)
+        stop_refreezing = GC_PAUSES.after_full_collection(
+            refreeze_unfrozen_heap, busy_hook=_refreeze_under_turns, thaw_hook=maybe_thaw_when_quiet)
 
     def _settle(_warmup: asyncio.Task | None = None) -> None:
         # Undone or cancelled: the warm-up ended because the gateway is stopping.

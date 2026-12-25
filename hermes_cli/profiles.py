@@ -1995,11 +1995,11 @@ def _retarget_active_profile(old: str, new: str, message: str) -> None:
 def get_active_profile_name() -> str:
     """Profile name inferred from HERMES_HOME: ``"default"`` when unset or ``~/.hermes``, the
     name under ``~/.hermes/profiles/<name>``, ``"custom"`` for any other path."""
-    from hermes_constants import get_hermes_home
-    resolved = get_hermes_home().resolve()
-    if resolved == _get_default_hermes_home().resolve():
+    from hermes_constants import resolved_hermes_home
+    resolved = resolved_hermes_home()
+    if resolved == resolved_hermes_home(_get_default_hermes_home()):
         return "default"
-    profiles_root = _get_profiles_root().resolve()
+    profiles_root = resolved_hermes_home(_get_profiles_root())
     try:
         parts = resolved.relative_to(profiles_root).parts
         if len(parts) == 1 and _PROFILE_ID_RE.match(parts[0]):

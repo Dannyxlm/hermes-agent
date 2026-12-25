@@ -640,7 +640,7 @@ class AuthorityConnection:
 
     async def _create(self, params, title):
         from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
-        from gateway.session_local_recovery import restore_local_session
+        from gateway.session_local_recovery import restore_created_session
         from gateway.session_local_title import title_new_session
         from gateway.session_policy import BYPASS_FIELDS
         from gateway.session_runtime_workers import tracked_write
@@ -692,7 +692,7 @@ class AuthorityConnection:
                 receipt = ref
                 await tracked_write(self.authority, partial(
                     commit_local_session, store, epoch=self.authority.epoch, receipt=receipt))
-                ref = restore_local_session(self.authority, receipt['session_id'])
+                ref = await restore_created_session(self.authority, receipt['session_id'])
             # `--accept-hooks`: record this launch's consent; ``resume`` below registers the hooks.
             if params.get('accept_hooks') is True:
                 from gateway.session_policy import accept_launch_hooks, restore_policy

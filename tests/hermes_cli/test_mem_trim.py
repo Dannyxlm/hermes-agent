@@ -320,3 +320,167 @@ def test_reentrant_trim_memory_inside_finalizer_does_not_deadlock(monkeypatch):
     mem_trim._last_alloc_trim_monotonic = 0.0
     mem_trim.trim_memory(force=True, reason="outer", collect=True)
     assert reentrant_results and all(r is False for r in reentrant_results)
+
+
+# -- a due thawing collection in a short gap between turns ----------------------------------------------------------
+
+BASE_KIB = 1_000_000
+
+
+@pytest.fixture
+def frozen(monkeypatch):
+    """A frozen heap on a settable clock, RSS and quiet period; ``passes`` lists the full collections as "is it a
+    thawing one", ``trims`` the allocator trims. ``trimmed_kib`` is what RSS becomes once the allocator is asked."""
+    from types import SimpleNamespace
+
+    from agent import review_idle_queue
+
+    queue = review_idle_queue.ReviewIdleQueue()
+    state = SimpleNamespace(now=10_000.0, rss=BASE_KIB, trimmed_kib=None, passes=[], trims=[], queue=queue)
+    queue._now = lambda: state.now
+    monkeypatch.setattr(review_idle_queue, "QUEUE", queue)
+    monkeypatch.setattr(mem_trim, "time", SimpleNamespace(monotonic=lambda: state.now, perf_counter=time.perf_counter))
+    monkeypatch.setattr(mem_trim, "collect_memory_snapshot", lambda: {"rss_kib": state.rss})
+    monkeypatch.setattr(mem_trim, "_config_settings", lambda: (True, 60.0, 1, 0.0))
+    monkeypatch.setattr(mem_trim, "_idle_collected_for", None)
+    monkeypatch.setattr(mem_trim, "_agent_closed_since_idle_collect", False)
+
+    def trim(_pad):
+        state.trims.append(state.now)
+        if state.trimmed_kib is not None:
+            state.rss = state.trimmed_kib
+        return 1
+
+    monkeypatch.setattr(mem_trim, "_malloc_trim", trim)
+    mem_trim.freeze_heap()
+    monkeypatch.setattr(mem_trim.gc, "collect", lambda: state.passes.append(gc.get_freeze_count() == 0) or 0)
+
+    def turn_ended(seconds_ago):
+        queue.note_turn_started()
+        queue.note_turn_finished()
+        state.now += seconds_ago
+
+    state.turn_ended = turn_ended
+    yield state
+    monkeypatch.undo()
+    mem_trim.thaw_heap()
+
+
+def _saturate(state, monkeypatch, bound):
+    if bound == "count":
+        monkeypatch.setattr(mem_trim, "_refreeze_count", mem_trim.MAX_REFREEZES_BEFORE_THAW)
+    else:
+        state.rss = BASE_KIB + mem_trim.FULL_THAW_RSS_DELTA_KIB
+
+
+@pytest.mark.parametrize("caller", ["watchdog", "timer"])
+@pytest.mark.parametrize("bound", ["count", "rss"])
+def test_a_due_thaw_runs_in_a_short_gap_between_turns(frozen, monkeypatch, bound, caller):
+    def ask():
+        if caller == "watchdog":
+            return mem_trim.maybe_thaw_when_quiet()
+        mem_trim.trim_memory_when_idle(reason="housekeeping")
+        return bool(frozen.passes)
+
+    _saturate(frozen, monkeypatch, bound)
+    frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS - 1)
+    assert not ask() and frozen.passes == []
+    frozen.now += 1
+    assert ask() and frozen.passes == [True]
+    assert gc.get_freeze_count() > 0 and not mem_trim._full_thaw_due()
+    assert mem_trim.refreeze_unfrozen_heap(), "refreezing goes on from here"
+    assert frozen.trims[-1] == frozen.now, "the pages it freed are returned even right after the trim before it"
+
+
+def test_no_thaw_without_need_quiet_or_permission(frozen, monkeypatch):
+    frozen.turn_ended(mem_trim.IDLE_COLLECT_AFTER_SECONDS)
+    assert not mem_trim.maybe_thaw_when_quiet(), "nothing is due"
+    _saturate(frozen, monkeypatch, "count")
+    frozen.queue.note_turn_started()
+    assert not mem_trim.maybe_thaw_when_quiet(), "a turn runs"
+    frozen.queue.note_turn_finished()
+    frozen.now += mem_trim.IDLE_COLLECT_AFTER_SECONDS
+    monkeypatch.setattr(mem_trim, "_config_settings", lambda: (False, 60.0, 1, 0.0))
+    assert not mem_trim.maybe_thaw_when_quiet(), "switched off"
+    assert frozen.passes == [] and frozen.trims == []
+
+
+def test_free_pages_are_returned_before_a_thaw_is_paid_for(frozen, monkeypatch):
+    _saturate(frozen, monkeypatch, "rss")
+    frozen.trimmed_kib = BASE_KIB + mem_trim.FULL_THAW_RSS_DELTA_KIB - 1
+    mem_trim._last_alloc_trim_monotonic = frozen.now  # another trim just ran: no reason to skip this one
+    frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS)
+    assert not mem_trim.maybe_thaw_when_quiet()
+    assert frozen.passes == [] and len(frozen.trims) == 1
+    # RSS nudging back across the boundary within the pre-thaw floor neither loops malloc_trim nor thaws prematurely.
+    frozen.rss = BASE_KIB + mem_trim.FULL_THAW_RSS_DELTA_KIB
+    frozen.now += 1.0
+    assert not mem_trim.maybe_thaw_when_quiet()
+    assert frozen.passes == [] and len(frozen.trims) == 1
+    frozen.rss = BASE_KIB + mem_trim.FULL_THAW_RSS_DELTA_KIB - 1
+    assert mem_trim.refreeze_unfrozen_heap()
+
+
+def test_a_large_steady_working_set_is_not_thawed_over_and_over(frozen, monkeypatch):
+    _saturate(frozen, monkeypatch, "count")
+    frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS)
+    assert mem_trim.maybe_thaw_when_quiet()
+    trims = len(frozen.trims)
+
+    _saturate(frozen, monkeypatch, "count")
+    frozen.turn_ended(mem_trim.IDLE_COLLECT_AFTER_SECONDS)
+    assert not mem_trim.maybe_thaw_when_quiet() and len(frozen.trims) == trims
+    mem_trim.trim_memory_when_idle(reason="housekeeping")
+    assert frozen.passes == [True, False], "the ordinary idle collection still runs, without the thaw"
+    frozen.now += mem_trim.FULL_THAW_MIN_INTERVAL_SECONDS
+    assert mem_trim.maybe_thaw_when_quiet(), "the same quiet period, once the interval is over"
+    assert frozen.passes == [True, False, True]
+
+
+def test_the_idle_collection_is_not_repeated_after_a_thaw_in_the_same_quiet_period(frozen, monkeypatch):
+    _saturate(frozen, monkeypatch, "count")
+    frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS)
+    assert mem_trim.maybe_thaw_when_quiet()
+    frozen.now += mem_trim.IDLE_COLLECT_AFTER_SECONDS
+    mem_trim.trim_memory_when_idle(reason="housekeeping")
+    assert frozen.passes == [True]
+
+
+def test_two_threads_never_thaw_at_once(frozen, monkeypatch):
+    _saturate(frozen, monkeypatch, "count")
+    frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS)
+    for lock in (mem_trim._thaw_lock, mem_trim._gc_lock):
+        with lock:  # someone else is at it: decline, do not wait
+            assert not mem_trim.maybe_thaw_when_quiet()
+    assert frozen.passes == []
+    assert mem_trim.maybe_thaw_when_quiet()
+
+
+def test_a_thaw_that_failed_is_not_retried_at_once(frozen, monkeypatch):
+    def fail():
+        raise RuntimeError("collector failed")
+
+    _saturate(frozen, monkeypatch, "count")
+    frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS)
+    monkeypatch.setattr(mem_trim.gc, "collect", fail)
+    with pytest.raises(RuntimeError):
+        mem_trim.maybe_thaw_when_quiet()
+    assert not mem_trim.maybe_thaw_when_quiet()
+    assert not mem_trim._thaw_lock.locked() and not mem_trim._gc_lock.locked()
+
+
+def test_a_busy_refreeze_passes_the_soft_bound_but_never_the_hard_ones(frozen, monkeypatch):
+    def busy():
+        return mem_trim.refreeze_unfrozen_heap(require_quiet=False, allow_soft_rss_overage=True)
+
+    frozen.queue.note_turn_started()
+    frozen.rss = BASE_KIB + mem_trim.FULL_THAW_RSS_DELTA_KIB
+    assert not mem_trim.refreeze_unfrozen_heap(require_quiet=False)
+    assert busy() and mem_trim._full_thaw_due(), "the next gap still thaws"
+    frozen.rss = BASE_KIB + mem_trim.FULL_THAW_RSS_HARD_DELTA_KIB - 1
+    assert busy()
+    frozen.rss += 1
+    assert not busy()
+    frozen.rss = BASE_KIB
+    monkeypatch.setattr(mem_trim, "_refreeze_count", mem_trim.MAX_REFREEZES_BEFORE_THAW)
+    assert not busy()

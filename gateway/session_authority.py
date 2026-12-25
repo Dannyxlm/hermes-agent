@@ -18,7 +18,7 @@ import uuid
 
 from gateway.session_authorities import check_resume, resume_stamp
 from gateway.session_contract import (
-    CANONICAL_GATEWAY_PROTOCOL, SUBSCRIPTION_REQUIRED, AdmissionReceipt, PendingAdmission, SessionActor, SessionHandle,
+    SUBSCRIPTION_REQUIRED, AdmissionReceipt, PendingAdmission, SessionActor, SessionHandle,
     SessionRef, Submission, SubscriptionSnapshot,
 )
 from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
@@ -27,7 +27,7 @@ from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
-from gateway.session_queued_controls import settle_ended_follow_ups
+from gateway.session_queued_controls import pending_publication, settle_ended_follow_ups
 from gateway.user_device_bridge import note_connection as note_device_connection
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from hermes_cli.route_metrics import rpc_submit_mark, rpc_submit_stage
@@ -396,17 +396,25 @@ class SessionAuthority:
         return rows if live is None else masked_pending(live, rows, shown)
 
     def _handle(self, ref):
+        return self._handle_and_pending(ref)[0]
+
+    def _handle_and_pending(self, ref):
+        """``_handle`` and the ``_pending_rows`` read its state came from."""
         row = authority_persistence(self).sessions.get(ref.session_id)
         if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
             raise AuthorityRefusal('not_found')
         pending = self._pending_rows(ref)
         state = 'unknown' if any(r['status'] == 'unknown' for r in pending) else (
             'running' if any(r['status'] == 'started' for r in pending) else 'idle')
-        return SessionHandle(ref, self.instance_id, self.epoch, row.runtime_revision, row.runtime_generation, state)
+        return (SessionHandle(ref, self.instance_id, self.epoch, row.runtime_revision, row.runtime_generation, state),
+                pending)
 
     async def resolve(self, actor, ref):
         self.authorize(actor, ref, 'session:read')
-        return self._handle(ref)
+        handle = await asyncio.to_thread(self._handle, ref)
+        if ref.session_id not in self.sessions:  # retired (mounted again) or deleted (refused) during the read
+            self.authorize(actor, ref, 'session:read')
+        return handle
 
     def unless_deleted(self, ref, read):
         """``read()``; a refusal because *ref* was deleted after ``authorize`` passed is ``not_found``.
@@ -508,8 +516,8 @@ class SessionAuthority:
         reads only, with no lock (``attach`` checks the durable fence before it uses them)."""
         from gateway.session_local_recovery import local_history, stored_transcript_target
         from gateway.session_queued_controls import pending_rows
-        handle = self._handle(ref)  # a delete committed since ``authorize`` is not_found
-        pending = tuple(self._pending_receipt(row) for row in pending_rows(self, ref))
+        handle, rows = self._handle_and_pending(ref)  # a delete committed since ``authorize`` is not_found
+        pending = tuple(self._pending_receipt(row) for row in pending_rows(self, ref, rows))
         target = self.unless_deleted(ref, lambda: stored_transcript_target(self, ref, live))
         if not history:
             return handle, pending, (), target
@@ -606,46 +614,25 @@ class SessionAuthority:
                                 display_kind=(payload.get('display_v1') or {}).get('kind'))
 
     def _publish_pending(self, ref):
-        from gateway.session_retirement import restore_retired
-        restore_retired(self, ref.session_id)  # input committed after its conversation retired
-        live = self.sessions[ref.session_id]
-        events = live.event_stream
-        from gateway.session_queue_hold import queue_held
+        steps = pending_publication(self, ref)
+        next(steps)
+        with contextlib.suppress(StopIteration):
+            while True:
+                steps.send(self._read_pending(ref))
+
+    async def _publish_pending_async(self, ref):
+        """``_publish_pending`` from the owner loop: each storage read runs in a worker, the rest on the loop."""
+        steps = pending_publication(self, ref)
+        next(steps)
+        with contextlib.suppress(StopIteration):
+            while True:
+                steps.send(await asyncio.to_thread(self._read_pending, ref))
+
+    def _read_pending(self, ref):
+        """Storage only, no lock held: ``(handle, public pending rows)`` from one pending read."""
         from gateway.session_queued_controls import pending_rows
-        # The rows are read with no lock (``persistence.core.io_guard``), then published under it. A
-        # ticket orders the publishes: one whose read started before another's never paints over it.
-        with events.lock:
-            live.pending_ticket += 1
-            ticket = live.pending_ticket
-        for _ in range(READ_THEN_LOCK_READS):
-            fence = events.durable_watermark()
-            handle = self._handle(ref)
-            pending = [asdict(self._pending_receipt(row)) for row in pending_rows(self, ref)]
-            with events.lock:
-                if live.pending_published > ticket:
-                    break  # a read that started later already published newer state
-                if events.durable_watermark() != fence:
-                    continue  # a durable frame landed during the read: never publish a stale snapshot
-                live.pending_published = ticket
-                # Turns bump runtime_revision without any session.updated event, so
-                # this is the only place a viewer learns the CAS revision a later
-                # prepared mutation must present.
-                events.publish(ref.session_id, {
-                    'stored_session_id': ref.session_id, 'pending': pending, 'authority_epoch': self.epoch,
-                    'queue_held': queue_held(live, pending),
-                    'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL,
-                    'running': handle.execution_state == 'running',
-                    'execution_generation': handle.execution_generation,
-                    'revision': handle.revision,
-                }, event_type='session.info')
-                break
-        else:
-            self._schedule_pending_retry(live, ref)
-        from gateway.session_bot_mailbox import wake_bot_receipts
-        wake_bot_receipts(self, ref.session_id)
-        if handle.execution_state != 'running' and not pending:
-            from gateway.thread_wake import hint
-            hint(self.profile_id, ref.session_id)  # advisory: the sweeper still checks durable admissions and leases
+        handle, rows = self._handle_and_pending(ref)
+        return handle, [asdict(self._pending_receipt(row)) for row in pending_rows(self, ref, rows)]
 
     def _schedule_pending_retry(self, live, ref, *, include_local_info=False):
         """All reads of ``_publish_pending`` or ``publish_local_session_info`` were overtaken by durable
@@ -940,13 +927,13 @@ class SessionAuthority:
         current = self.logical_owner(entry.session_id) if entry is not None else session_id
         return current if current in self.sessions else session_id
 
-    def _admitted(self, ref, event, row):
+    async def _admitted(self, ref, event, row):
         if event is not None:
             event._gateway_accepted = True
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
                 committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
             mark_producer_admission(self, event, row)
-        self._publish_pending(ref)
+        await self._publish_pending_async(ref)
         return self._receipt(row)
 
     def _schedule_admitted(self, ref, _receipt=None):
@@ -1601,9 +1588,12 @@ class SessionAuthority:
                     if claimed.request_id in live.held_requests:
                         await self._return_claim(store, claimed)
                         # The Stop's hold may have published this row as started: show it queued (held).
-                        self._publish_pending(ref)
+                        await self._publish_pending_async(ref)
                         return 'held'
-                return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
+                row = self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed, publish=False)
+                if row:
+                    await self._publish_pending_async(ref)
+                return row
             row = await tracked_write(self, lambda: store.admissions.claim(
                 epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(), head=head), then=stamp)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
@@ -1622,9 +1612,10 @@ class SessionAuthority:
             except STORE_FAILURES:
                 await asyncio.sleep(1.0)
 
-    def _stamp_claim(self, ref, live, row):
+    def _stamp_claim(self, ref, live, row, *, publish=True):
         """The claim's execution stamp, in the same tracked task as its commit: no observer (or
-        retirement's join) ever sees a committed claim that no execution stamp names."""
+        retirement's join) ever sees a committed claim that no execution stamp names. ``publish=False``:
+        the caller publishes the pending rows itself (off the loop)."""
         if row:  # None or False (the head changed under the write) claimed nothing
             with live.event_stream.lock:
                 live.event_stream.execution = {
@@ -1642,7 +1633,8 @@ class SessionAuthority:
                 start_payload = stamp_reply_frame(
                     segments, 'message.start', admission_display(row.get('payload') or {}))
                 live.event_stream.publish(ref.session_id, start_payload, event_type='message.start')
-            self._publish_pending(ref)  # reads storage: after the lock (persistence.core.io_guard)
+            if publish:
+                self._publish_pending(ref)  # reads storage: after the lock (persistence.core.io_guard)
         return row
 
     def _drain_stopping(self, ref, live):

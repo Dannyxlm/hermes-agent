@@ -5,6 +5,7 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+from gateway.run_turn_prepare import _run_runtime_resolution_off_loop
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,8 @@ async def prepare_compress(authority, live, payload, prepared):
     options = config.get('compression') or {}
     if options.get('checkpoint_required'):
         raise AuthorityRefusal('compression_checkpoint_required')
-    model, runtime = authority.runner._resolve_session_agent_runtime(source=live.source, session_key=live.route)
+    model, runtime = await _run_runtime_resolution_off_loop(
+        authority.runner._resolve_session_agent_runtime, source=live.source, session_key=live.route)
     if runtime.get('api_mode') == 'codex_app_server':
         raise AuthorityRefusal('runtime_coordination_required')
     store = authority_persistence(authority)

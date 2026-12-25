@@ -340,7 +340,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
             # Idle follows the completion; its bot receipt wakeups are loop tasks. A delete
             # that committed while the write yielded already retired this live entry.
             if authority.sessions.get(ref.session_id) is live:
-                authority._publish_pending(ref)
+                await authority._publish_pending_async(ref)
         except Exception:
             logger.exception(
                 'Settlement or publication of admission %s failed', admission_id)

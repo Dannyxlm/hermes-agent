@@ -362,6 +362,76 @@ def test_a_refreeze_that_met_a_running_turn_waits_for_it_to_end(monitor, caplog)
     assert len(_refreezes(caplog)) == 1
 
 
+def test_a_gateway_whose_turns_never_pause_keeps_its_full_collections_flat(monitor, monkeypatch, caplog):
+    """The night of overlapping turns: quiet never came, so each full collection walked more than the last."""
+    monkeypatch.setattr(gc_tuning, "GC_PAUSES", monitor)
+    gc.disable()  # only the collections below
+    _rss(monkeypatch, 1_000_000)
+    log = logging.getLogger("test.busy")
+    caplog.set_level(logging.INFO, logger=log.name)
+    undo = start_gc_tuning(GCSettings(), log=log)
+    sessions = []
+
+    def grow():
+        sessions.append([{"role": "user", "content": [str(i)]} for i in range(60_000)])
+
+    try:
+        QUEUE.note_turn_started()
+        for _ in range(4):
+            grow()
+        unfrozen, flat = _fastest(gc.collect), []
+        _rss(monkeypatch, 1_000_000 + mem_trim.FULL_THAW_RSS_DELTA_KIB)  # and past the soft bound
+        for _ in range(4):
+            grow()
+            monitor.collection(2, 0.4)
+            monitor.log_pauses(log, "gateway")
+            assert walked(sessions[-1]), "not at once: the turn may be a short one"
+            monitor.clock.now += route_metrics.BUSY_REFREEZE_WAIT_S
+            monitor.log_pauses(log, "gateway")
+            assert not walked(sessions[-1])
+            flat.append(_fastest(gc.collect))
+        assert max(flat) < unfrozen / 4, (flat, unfrozen)
+        assert [" busy=true " in line for line in _refreezes(caplog)] == [True] * 4
+
+        grow()
+        _rss(monkeypatch, 1_000_000 + mem_trim.FULL_THAW_RSS_HARD_DELTA_KIB)
+        monitor.collection(2, 0.4)
+        monitor.log_pauses(log, "gateway")
+        monitor.clock.now += 1000.0
+        monitor.log_pauses(log, "gateway")
+        assert walked(sessions[-1]), "the hard bound holds"
+    finally:
+        QUEUE.note_turn_finished()
+        undo()
+
+
+@pytest.mark.parametrize("bound", ["count", "growth"])
+def test_the_watchdog_thaws_a_saturated_gateway_in_a_short_gap(monitor, monkeypatch, bound):
+    monkeypatch.setattr(gc_tuning, "GC_PAUSES", monitor)
+    _rss(monkeypatch, 1_000_000)
+    log, quiet = logging.getLogger("test.gap"), [0.0]
+    monkeypatch.setattr(QUEUE, "quiet_period", lambda: (quiet[0], 5.0))
+    old_session = cycle()
+    undo = start_gc_tuning(GCSettings(), log=log)
+    closed = weakref.ref(old_session)
+    del old_session
+    try:
+        if bound == "count":
+            while mem_trim.refreeze_unfrozen_heap():
+                pass
+        else:
+            _rss(monkeypatch, 1_000_000 + mem_trim.FULL_THAW_RSS_DELTA_KIB)
+        for quiet[0] in (0.0, mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS - 1):
+            monitor.log_pauses(log, "gateway")
+            monitor.clock.now += 2.0
+        assert closed() is not None
+        quiet[0] = mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS
+        monitor.log_pauses(log, "gateway")
+        assert closed() is None and mem_trim.refreeze_unfrozen_heap()
+    finally:
+        undo()
+
+
 # -- agents that are done -----------------------------------------------------------------------------------------
 
 
