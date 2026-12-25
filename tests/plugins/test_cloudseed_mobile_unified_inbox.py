@@ -1567,15 +1567,17 @@ def test_done_clear_all_and_plain_dismiss_never_record_a_discard(api_client):
     assert not any("dismiss_reason" in it["approval"] for it in items)
 
 
-def test_a_posted_draft_wins_over_a_later_discard(store_and_clock):
+@pytest.mark.parametrize("dispatches, state", [(False, "approved"), (True, "sent")])
+def test_a_posted_draft_wins_over_a_later_discard(store_and_clock, dispatches, state):
     store, clock, _sent = store_and_clock
-    store.set_dispatch_callback(None)
+    if not dispatches:
+        store.set_dispatch_callback(None)
     _saige_draft(store, "saige-draft-1")
     store.approve_item("default", "saige-draft-1", hold_seconds=1)
     clock.advance(2)
     store.flush_due_holds("default")
     item = store.dismiss_item("default", "saige-draft-1", reason="discarded")["item"]
-    assert item["approval"]["state"] == "approved"
+    assert item["approval"]["state"] == state
     assert "dismiss_reason" not in item["approval"]
 
 
@@ -1591,6 +1593,8 @@ def test_dismiss_reason_rejects_unknown_values_and_other_kinds_without_clearing(
     ):
         assert client.post(f"{P}/unified-inbox/dismiss", json=body).status_code == 400
     assert {it["id"] for it in client.get(f"{P}/unified-inbox").json()["items"]} == {"saige-draft-1", "reply:1"}
+    with store.read_connection() as db:
+        assert db.execute("SELECT COUNT(*) FROM cron_overlays").fetchone()[0] == 0
 
 
 def test_push_executor_uses_single_worker_fifo_and_dannyos_ui_lifecycle():
