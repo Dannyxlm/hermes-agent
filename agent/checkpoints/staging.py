@@ -86,11 +86,11 @@ def stage_all(
                 spec_file.unlink(missing_ok=True)
         if ok:
             break
-        # Each retry needs a path not blamed in that way before, so this ends. A path that is gone
+        # Each retry needs a path not blamed in that way before and time left, so this ends. A path that is gone
         # needs no exclusion (it would keep a deleted file in the index), unless it came back.
         blamed = unstageable_paths(err) - set(gaps)
         absent = {path for path in blamed - gone if not os.path.lexists(root / path)}
-        if not blamed:
+        if not blamed or time.monotonic() > deadline:
             logger.error("Git command failed: git add in %s: %s", working_dir, err)
             return False, err, _outermost(gaps)
         gone |= absent

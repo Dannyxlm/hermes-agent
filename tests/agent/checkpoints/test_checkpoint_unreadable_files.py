@@ -5,6 +5,7 @@ import os
 import pytest
 
 from agent.checkpoints import manager as cm
+from agent.checkpoints import pruning
 
 pytestmark = [
     pytest.mark.platforms("posix"),
@@ -212,6 +213,51 @@ def test_rollback_keeps_what_only_the_pre_rollback_snapshot_found_unreadable(
     assert sibling.read_text() == "one\n"
     assert result["skipped_unreadable"] == ["sub/data.txt"] and "sub/data.txt" in result["reason"]
     assert "sub/data.txt" not in result.get("restored_files", [])
+
+
+@pytest.mark.parametrize("off_turn", [False, True])
+def test_a_whole_chunk_only_git_finds_unreadable_does_not_stall_the_seed(work, access_lies, monkeypatch, off_turn):
+    hidden = [f"a{i}.txt" for i in range(5)]
+    for name in hidden:
+        (work / name).write_text("private\n")
+        (work / name).chmod(0)
+    calls, real = [], cm.seed_next_chunk
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        if len(calls) > 20:
+            return "error", "the seed does not end"
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cm, "SEED_CHUNK_SIZE", 2)
+    monkeypatch.setattr(cm, "seed_next_chunk", counted)
+    mgr = cm.CheckpointManager(enabled=True, off_turn_seed=off_turn)
+    mgr.ensure_checkpoint(str(work), "first")
+    if off_turn:
+        assert mgr.wait_for_seed(str(work))
+
+    assert len(calls) <= 20
+    tip = _tip(mgr, work)
+    assert _files(work, tip["hash"]) == {"main.py"}
+    assert "a0.txt" in tip["reason"]
+
+
+def test_the_seed_tries_an_unreadable_path_once(work, mgr, access_lies, monkeypatch):
+    (work / "a.txt").write_text("private\n")
+    (work / "a.txt").chmod(0)
+    for i in range(6):
+        (work / f"b{i}.txt").write_text("ok\n")
+    offered, real = [], pruning.stage_seed_chunk
+
+    def spy(run, store, cwd, index, paths, **kwargs):
+        offered.extend(path for path in paths if path == "a.txt")
+        return real(run, store, cwd, index, paths, **kwargs)
+
+    monkeypatch.setattr(cm, "SEED_CHUNK_SIZE", 2)
+    monkeypatch.setattr(pruning, "stage_seed_chunk", spy)
+    assert _take(mgr, work, "first")
+    assert offered == ["a.txt"]
+    assert _files(work, _tip(mgr, work)["hash"]) == {"main.py", *(f"b{i}.txt" for i in range(6))}
 
 
 def test_safe_rollback_never_deletes_what_only_the_pre_rollback_snapshot_found_unreadable(work, mgr, access_lies):

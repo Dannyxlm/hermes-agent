@@ -1725,6 +1725,7 @@ class CheckpointManager:
 
     def _run_background_seed(self, abs_dir: str, reason: str) -> None:
         dir_hash = _project_hash(abs_dir)
+        dropped: set[str] = set()
         try:
             while True:
                 with store_lock(_resolve_checkpoint_base()):
@@ -1748,6 +1749,7 @@ class CheckpointManager:
                         excluded_unborn=excluded,
                         max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
                         timeout=_GIT_TIMEOUT * 2,
+                        dropped=dropped,
                         chunk_size=SEED_CHUNK_SIZE,
                     )
                     if step == "error":
@@ -1793,6 +1795,7 @@ class CheckpointManager:
         """Stage files (chunked with seed marker when unseeded/resuming) and validate tree:
         ``(ok, error, unreadable paths left out)``."""
         if use_chunked_seed:
+            dropped: set[str] = set()
             while True:
                 step, step_err = seed_next_chunk(
                     _run_git_result, store, working_dir, index_file, dir_hash,
@@ -1801,6 +1804,7 @@ class CheckpointManager:
                     excluded_unborn=excluded,
                     max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
                     timeout=_GIT_TIMEOUT * 2,
+                    dropped=dropped,
                     chunk_size=SEED_CHUNK_SIZE,
                 )
                 if step == "error":

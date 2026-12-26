@@ -218,6 +218,7 @@ def _filter_seed_candidates(
     *,
     excluded_unborn: list[str],
     max_file_size_bytes: int,
+    check_readable: bool = True,
 ) -> list[str]:
     unborn_set = set(excluded_unborn)
     candidates: list[str] = []
@@ -227,7 +228,7 @@ def _filter_seed_candidates(
         stripped = rel.rstrip("/")
         if stripped in unborn_set or any(stripped.startswith(u + "/") for u in unborn_set):
             continue
-        if is_unreadable(abs_workdir / rel):
+        if check_readable and is_unreadable(abs_workdir / rel):
             continue
         if max_file_size_bytes > 0 and not rel.endswith("/"):
             try:
@@ -249,6 +250,7 @@ def list_untracked_seed_candidates(
     exclude_store_args: list[str],
     excluded_unborn: list[str],
     max_file_size_bytes: int,
+    check_readable: bool = True,
 ) -> Optional[list[str]]:
     """Return untracked non-excluded paths remaining to be staged into ``index_file``."""
     res = run_git_result(
@@ -264,6 +266,7 @@ def list_untracked_seed_candidates(
         Path(working_dir).resolve(),
         excluded_unborn=excluded_unborn,
         max_file_size_bytes=max_file_size_bytes,
+        check_readable=check_readable,
     )
 
 
@@ -347,9 +350,14 @@ def seed_next_chunk(
     excluded_unborn: list[str],
     max_file_size_bytes: int,
     timeout: float,
+    dropped: set[str],
     chunk_size: int = SEED_CHUNK_SIZE,
 ) -> tuple[str, str]:
     """Stage at most one chunk of untracked files, persisting seed-in-progress state.
+
+    ``dropped`` collects the paths that could not be staged. The caller hands the same set to every
+    call of one seed, so each is tried once and the seed ends; the full staging afterwards records
+    them as gaps, or captures those that came back.
 
     Returns ``("more", "")`` when a chunk was staged and more may remain,
     ``("complete", "")`` when no untracked candidates remain, or ``("error", msg)``.
@@ -376,12 +384,22 @@ def seed_next_chunk(
         exclude_store_args=exclude_store_args,
         excluded_unborn=excluded_unborn,
         max_file_size_bytes=max_file_size_bytes,
+        check_readable=False,  # below, for this chunk only: every candidate on every chunk is quadratic
     )
     if candidates is None:
         return "error", "could not enumerate untracked files for seed"
-    if not candidates:
+    root = Path(working_dir)
+    chunk: list[str] = []
+    waiting = (path for path in candidates if path not in dropped)
+    for path in waiting:
+        if is_unreadable(root / path):
+            dropped.add(path)
+            continue
+        chunk.append(path)
+        if len(chunk) >= max(1, chunk_size):
+            break
+    if not chunk:
         return "complete", ""
-    chunk = candidates[: max(1, chunk_size)]
     staged = _stageable(chunk, working_dir)
     while staged:
         res = stage_seed_chunk(run_git_result, store, working_dir, index_file, staged, timeout=timeout)
@@ -394,12 +412,13 @@ def seed_next_chunk(
             return "error", res.stderr or "seed chunk staging failed"
         staged = left
     if len(staged) < len(chunk):
-        logger.info("Checkpoint seed of %s: %d file(s) vanished while being staged",
+        dropped.update(set(chunk).difference(staged))
+        logger.info("Checkpoint seed of %s: %d file(s) vanished or turned unreadable while being staged",
                     working_dir, len(chunk) - len(staged))
     state["staged_batches"] = staged_batches + 1
     state["updated_at"] = time.time()
     write_seed_marker(store, dir_hash, state)
-    return ("more" if len(candidates) > len(chunk) else "complete"), ""
+    return ("more" if next(waiting, None) is not None else "complete"), ""
 
 
 
