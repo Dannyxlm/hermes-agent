@@ -344,6 +344,7 @@ def frozen(monkeypatch):
     monkeypatch.setattr(mem_trim, "_config_settings", lambda: (True, 60.0, 1, 0.0))
     monkeypatch.setattr(mem_trim, "_idle_collected_for", None)
     monkeypatch.setattr(mem_trim, "_agent_closed_since_idle_collect", False)
+    monkeypatch.setattr(mem_trim, "read_resident_pages", lambda *_: 0)  # not this whole pytest process, every time
 
     def trim(_pad):
         state.trims.append(state.now)
@@ -484,3 +485,31 @@ def test_a_busy_refreeze_passes_the_soft_bound_but_never_the_hard_ones(frozen, m
     frozen.rss = BASE_KIB
     monkeypatch.setattr(mem_trim, "_refreeze_count", mem_trim.MAX_REFREEZES_BEFORE_THAW)
     assert not busy()
+
+
+def test_a_thaw_fetches_the_heap_before_it_stops_every_thread(frozen, monkeypatch):
+    order = []
+    monkeypatch.setattr(mem_trim, "read_resident_pages",
+                        lambda *_: order.append(("read", mem_trim._gc_lock.locked())) or 0)
+    monkeypatch.setattr(mem_trim.gc, "collect", lambda: order.append(("collect", mem_trim._gc_lock.locked())) or 0)
+    _saturate(frozen, monkeypatch, "count")
+    frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS)
+    assert mem_trim.maybe_thaw_when_quiet()
+    assert order == [("read", False), ("collect", True)]
+
+
+def test_a_turn_that_starts_during_the_fetch_puts_the_thaw_off(frozen, monkeypatch):
+    def read(should_stop):
+        assert not should_stop()
+        frozen.queue.note_turn_started()
+        assert should_stop()
+        return 0
+
+    monkeypatch.setattr(mem_trim, "read_resident_pages", read)
+    _saturate(frozen, monkeypatch, "count")
+    frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS)
+    assert not mem_trim.maybe_thaw_when_quiet() and frozen.passes == []
+    frozen.queue.note_turn_finished()
+    frozen.now += mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS
+    monkeypatch.setattr(mem_trim, "read_resident_pages", lambda *_: 0)
+    assert mem_trim.maybe_thaw_when_quiet(), "still due in the next gap"

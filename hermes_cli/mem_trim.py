@@ -18,6 +18,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from hermes_cli.resident_pages import read_resident_pages
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_COOLDOWN_SECONDS = 60.0
@@ -400,6 +402,11 @@ def _thaw_when_quiet(quiet_for: float, quiet_since: float | None, reason: str) -
             trim_memory(reason=f"{reason} before thaw", cooldown_seconds=0.0, collect=False)
             if not _full_thaw_due():
                 return None
+        # Nothing walked the frozen heap for hours, so much of it may be out of RAM. Fetch it while other threads
+        # can run: the collection would wait for the same pages with all of them stopped.
+        started = time.perf_counter()
+        read_mb = read_resident_pages(_turn_running) >> 20
+        read_ms = (time.perf_counter() - started) * 1000
         if _turn_running() or not _gc_lock.acquire(blocking=False):
             return None
         try:
@@ -412,8 +419,9 @@ def _thaw_when_quiet(quiet_for: float, quiet_since: float | None, reason: str) -
         with _idle_collect_lock:  # it covered everything this quiet period's ordinary idle collection would
             _idle_collected_for, _agent_closed_since_idle_collect = quiet_since, False
         logger.info(
-            "idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f thaw=%s refreezes=%d",
-            reason, quiet_for, freed, (time.perf_counter() - started) * 1000, True, refreezes)
+            "idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f thaw=%s refreezes=%d "
+            "read_mb=%d read_ms=%.1f",
+            reason, quiet_for, freed, (time.perf_counter() - started) * 1000, True, refreezes, read_mb, read_ms)
         # Not ``force``: its floor would skip this one when the trim above ran less than five seconds ago.
         released = trim_memory(reason=f"{reason} after idle collection", cooldown_seconds=0.0, collect=False)
         with _gc_lock:

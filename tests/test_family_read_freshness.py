@@ -147,3 +147,60 @@ def test_folder_failure_cannot_cache_a_missing_project(tmp_path, monkeypatch):
     monkeypatch.setattr(sqlite3, "connect", transient)
     assert family.read_profile("main", path).sessions["root"]["projectId"] is None
     assert family.read_profile("main", path).sessions["root"]["projectId"] == "project"
+
+
+def test_snapshots_of_an_older_store_are_not_kept(tmp_path, monkeypatch):
+    """Overview seeds move with the graph: each write brings keys that are asked for once and never again."""
+    monkeypatch.setattr(family, "mtime_is_racy", lambda _: False)
+    paths = {name: tmp_path / name / "state.db" for name in ("default", "other")}
+    for path in paths.values():
+        path.parent.mkdir()
+        with closing(fixture_db(path)) as db, db:
+            session(db, "root")
+    family.read_profile("other", paths["other"], seeds=[("other", "root")])
+    for number in range(5):
+        with closing(sqlite3.connect(paths["default"])) as db, db:
+            session(db, f"chat-{number}")
+        for walk in ("descendants", "ancestors"):
+            seen = family.read_profile("default", paths["default"], seeds=[("default", f"chat-{number}")], walk=walk)
+            assert list(seen.sessions) == [f"chat-{number}"]
+    kept = [(key[0], key[2]) for key in family._READ_PROFILE_CACHE]
+    assert sorted(kept) == [("default", (("default", "chat-4"),))] * 2 + [("other", (("other", "root"),))]
+
+
+def test_a_slow_reader_does_not_drop_a_newer_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "state.db"
+    with closing(fixture_db(path)) as db, db:
+        session(db, "root")
+        session(db, "other")
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")  # as the real store: a write does not wait for the reader
+    root, other = [("default", "root")], [("default", "other")]
+    actual, reads = family.read_metadata, []
+
+    def overtaken(*args, **kwargs):
+        reads.append(kwargs["seeds"])
+        found = actual(*args, **kwargs)
+        if kwargs["seeds"] == root:  # while it reads, the store moves on and someone else caches the new state
+            with closing(sqlite3.connect(path)) as db, db:
+                session(db, "newer")
+            family.read_profile("default", path, seeds=other)
+        return found
+
+    monkeypatch.setattr(family, "read_metadata", overtaken)
+    family.read_profile("default", path, seeds=root)
+    family.read_profile("default", path, seeds=other)
+    assert reads == [root, other], "the newer snapshot was still there"
+
+
+def test_graphs_at_older_versions_are_not_kept():
+    def read(home, since, version):
+        family.cached_family_graph(("family.overview", home, None, since), (("default", "path", version),),
+                                   cacheable=True, build=lambda: ({"default": family.Profile("default", {}, [])}, []))
+
+    read("other-home", 0, 1)
+    for version in range(5):
+        read("home", version, version)
+        read("home", version + 0.5, version)
+    assert [key[1:] for key in family._FAMILY_GRAPH_CACHE] == [
+        ("other-home", None, 0), ("home", None, 4), ("home", None, 4.5)]
