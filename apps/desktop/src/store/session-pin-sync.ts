@@ -1149,9 +1149,15 @@ function flushPendingPins(intents: PinIntents): void {
     const rev = intent?.rev
 
     // Skip redundant PATCH only when an authoritative server snapshot (never
-    // an optimistic local echo, and never a stale pre-unpin row fenced by an
-    // unconfirmed contradicting write) already confirms pinned === true.
-    if (row.pinned === true && !isOptimisticRow(row) && !hasUnconfirmedContradictingWrite(id, row, true)) {
+    // an optimistic local echo, never a cached sidebar snapshot whose optimistic
+    // Symbol was stripped by JSON serialization, and never a stale pre-unpin row
+    // fenced by an unconfirmed contradicting write) already confirms pinned === true.
+    if (
+      row.pinned === true &&
+      !isOptimisticRow(row) &&
+      !isSidebarSnapshotRow(row) &&
+      !hasUnconfirmedContradictingWrite(id, row, true)
+    ) {
       clearRefusalForRow(row, true)
       if (rev !== undefined) {
         settleIntent(id, rev, scope, generation)

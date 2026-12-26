@@ -13,7 +13,7 @@ __all__ = ["SharedMetricsStore", "drain_deferring_stores"]
 
 
 def __getattr__(name: str):
-    if name in __all__ or name in ("_compact_json", "_utc_now"):
+    if name in __all__ or name in ("_compact_json", "_utc_now", "_SCHEMA_BUSY_TIMEOUT_MS"):
         from . import store
 
         return getattr(store, name)

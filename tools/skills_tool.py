@@ -61,8 +61,6 @@ _SIGNATURE_MAX_DEPTH = 12
 def clear_skills_cache() -> None:
     """Drop the scanned catalog so the next listing re-scans (explicit reloads must not wait out the TTL)."""
     global _PARSE_MEMO_GEN
-    from tools.skills_tool_index import invalidate_skill_index
-    invalidate_skill_index()
     _SKILLS_CACHE.clear()
     with _PARSE_MEMO_LOCK:  # a parse already in flight must not republish after this purge
         _PARSE_MEMO_GEN += 1

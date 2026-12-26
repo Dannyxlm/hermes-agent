@@ -357,7 +357,7 @@ class TestSkillView:
                 renamed = json.loads(skill_view("second-name"))
                 old_name = json.loads(skill_view("first-name"))
 
-        assert cold >= 6, "the cold view checks every skill's frontmatter"
+        assert 1 <= cold <= 2, f"cold view should skip YAML parsing for non-matching fillers (got {cold})"
         assert warm <= 2, f"a warm view re-parsed {warm} frontmatters; unchanged skills must come from the memo"
         assert renamed["success"] is True and "Body two" in renamed["content"]
         assert old_name["success"] is False

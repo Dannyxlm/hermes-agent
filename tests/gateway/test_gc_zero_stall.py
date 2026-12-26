@@ -192,6 +192,25 @@ def test_the_compute_host_heartbeat_logs_slow_collections(monkeypatch, caplog):
     assert json.loads(stdout.getvalue().splitlines()[0])["type"] == "hb"
 
 
+def test_an_idle_compute_host_leaves_nothing_for_its_next_turn_to_walk(monkeypatch):
+    """No full collection has been slow yet, no turn has ended, and none of what it loaded since its start is frozen."""
+    from tui_gateway import compute_host
+
+    monkeypatch.setattr(compute_host, "GC_PAUSES", route_metrics.GC_PAUSES)
+    monkeypatch.setattr(QUEUE, "_quiet_since", None)
+    undo = tune_child_gc()
+    gained = [Node() for _ in range(5000)]
+    gc.collect(1)
+    monkeypatch.setattr(mem_trim, "_settled_monotonic", time.monotonic() - mem_trim.IDLE_COLLECT_AFTER_SECONDS)
+    assert walked(gained[0])
+    host = compute_host.ComputeHost(stdout=io.StringIO(), heartbeat_secs=0.01)
+    try:
+        wait_until(lambda: not walked(gained[0]), what="the idle process being settled")
+    finally:
+        host._closed.set()
+        undo()
+
+
 def test_a_daemon_without_its_config_runs_untuned(monkeypatch, caplog):
     def unavailable():
         raise ConfigBackendUnavailable("the config plane is down")

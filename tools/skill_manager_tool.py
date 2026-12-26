@@ -480,14 +480,12 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
     if scan_error:
         return _err(scan_error)
     from hermes_constants import mkdir_under_hermes_home
-    from tools.skills_tool_index import invalidate_skill_index
     try:
         with skill_file_lock(provenance.lock_path()):
             provenance.refuse(skill_dir, target, name=name if action == 'create' else None)
             mkdir_under_hermes_home(target.parent)
             claim = _provider_claim(skill_dir)
             atomic_write_text(target, content, preserve_mode=True, create_mode=0o644)
-        invalidate_skill_index()
     except provenance.CatalogError as exc:
         return _err(str(exc))
     scan_error = _security_scan_skill(skill_dir, baseline, scope)
@@ -503,7 +501,6 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
                 atomic_write_text(target, original, preserve_mode=True)
             else:  # a dangling symlink's write created its destination: remove that, keep the link
                 target.resolve().unlink(missing_ok=True)
-        invalidate_skill_index()
     except provenance.CatalogError as exc:
         # Preserve the new owner’s files and let the batch undo its earlier operations.
         return _err(str(exc))
@@ -959,12 +956,7 @@ def skill_manage(
                 "name. This batch has no copy of that skill to undo to. Name it by its folder and retry."))
         handler = _ACTION_HANDLERS.get(action, lambda a: _err(
             f"Unknown action '{action}'. Use: create, edit, patch, delete, write_file, remove_file"))
-        from tools.skills_tool_index import invalidate_skill_index
-        try:
-            result = handler({"name": name, **args})
-        finally:
-            # Also fence failed/rolled-back writes, not just successful telemetry.
-            invalidate_skill_index()
+        result = handler({"name": name, **args})
         if isinstance(result, str):
             return result  # tool_error JSON for argument-shape problems (patch)
         if result.get("success"):

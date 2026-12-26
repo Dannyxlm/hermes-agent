@@ -8,7 +8,9 @@ import contextlib
 import os
 from typing import Any
 
-from tui_gateway.submission_receipts import name_queued as _name_queued_submission
+from tui_gateway.submission_receipts import (
+    current as _current_submission, name_queued as _name_queued_submission, note_dispatch as _note_submission_dispatch,
+)
 
 from .method_ctx import bind_module
 
@@ -175,8 +177,9 @@ def _commit_resume_recovery(session: dict) -> None:
 
 
 def _ac_inflight_original(session: dict) -> str:
+    """The live turn's user text; empty for a retained failed turn, which no longer carries the prompt."""
     turn = session.get("inflight_turn")
-    return str(turn.get("user") or "").strip() if isinstance(turn, dict) else ""
+    return str(turn.get("user") or "").strip() if isinstance(turn, dict) and turn.get("status") != "error" else ""
 
 
 def _has_reply_target(display_metadata: object) -> bool:
@@ -195,7 +198,7 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     separate envelopes so attachment chronology, the sender and the reply target survive. ``transport`` is
     pinned so the drained turn streams to its sender. Returns the envelope dict the text landed in (the
     merged head on a merge) so the caller can attach durable state to it; None when the text was dropped as
-    a duplicate."""
+    a duplicate, which only a send without a ``submission_id`` can be: an identified resend never gets this far."""
     explicit_images = image_paths is not None
     image_paths = list(image_paths or [])
     # Scrub live-turn self-duplicates first so the text merge below can't glue "{original}\n\n{later}" and re-fire the
@@ -203,8 +206,10 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     # See #84417.
     _drop_queued_duplicates_of_inflight_user(session)
     text_only = not image_paths and isinstance(text, str)
-    # A text-only self-copy of the live prompt would restart it on drain; an authored copy is another sender's message.
+    # A text-only self-copy of the live prompt would restart it on drain; an authored copy is another sender's message,
+    # and one with its own submission id is the same sender's next message.
     if (text_only and not turn_author and not goal_resume and not _has_reply_target(display_metadata)
+            and _current_submission() is None
             and text.strip() == _ac_inflight_original(session) != ""):
         return None
     queued = {"text": text, "transport": transport,
@@ -236,8 +241,8 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
 
 def _sanitize_queued_entry_vs_inflight_user(entry: Any, original: str) -> dict | None:
     """Drop (``None``) a text-only self-duplicate of the live user text, or rewrite a merged slot
-    ``"{original}\\n\\n{later}"`` to ``later`` so the correction survives without re-firing the original. Image-bearing
-    and authored envelopes are left alone: chronology and the sender's own words are kept.
+    ``"{original}\\n\\n{later}"`` to ``later`` so the correction survives without re-firing the original. Image-bearing,
+    authored and identified envelopes are left alone: chronology and the sender's own words are kept.
 
     Returns ``None`` to drop the envelope, or a (possibly rewritten) dict to keep. A merged slot
     ``"{original}\\n\\n{later}"`` (from ``_enqueue_prompt``'s consecutive text merge) is rewritten to just
@@ -248,7 +253,8 @@ def _sanitize_queued_entry_vs_inflight_user(entry: Any, original: str) -> dict |
         return None
     text = entry.get("text")
     if (not original or entry.get("image_paths") or entry.get("turn_author") or entry.get("goal_resume")
-            or _has_reply_target(entry.get("_queued_display_metadata")) or not isinstance(text, str)):
+            or entry.get("_submission_ids") or _has_reply_target(entry.get("_queued_display_metadata"))
+            or not isinstance(text, str)):
         return entry
     # A lossless text-merge may have glued the live original onto a later follow-up: keep the remainder.
     rest = next((text[len(original + sep):] for sep in ("\n\n", "\n") if text.startswith(original + sep)), text).strip()
@@ -628,26 +634,31 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
             image_paths=image_paths if explicit_images or image_paths else None,
             turn_author=turn_author, auto_continue=auto_continue,
             display_metadata=display_metadata, automatic=bool(display_kind), goal_resume=goal_resume)
+        if envelope is None:
+            # A resend of the prompt the live turn is running: it gets that prompt's answer and disturbs nothing.
+            return _ok(rid, {"status": "streaming"})  # ty: ignore[unresolved-reference]
         # Durable AT ACCEPT (not when the turn runs): a cold resume sees the queued message and a
         # backend restart cannot lose it. Lives on the envelope, never the shared session slot.
-        if envelope is not None:
-            _name_queued_submission(envelope)
-            try:
-                _accept_local_queue_receipt(session, envelope)
-            except (OSError, RuntimeError, sqlite3.Error) as exc:
-                _ac_set_queue(session, before_queue)
-                if claimed_images:
-                    session["attached_images"] = claimed_images + list(session.get("attached_images") or [])
-                if claimed_media:
-                    session["attached_media"] = claimed_media + list(session.get("attached_media") or [])
-                return _err(rid, 5000, f"Queue acceptance could not be saved: {exc}")
-            if attachment_queue is not None:
-                attachment_queue["store"].queued(attachment_queue["ids"], attachment_queue["id"], sid)
-                envelope["_attachment_queue"] = attachment_queue
-            if not (turn_author or display_kind):
-                # One merged text slot can straddle a question. Keep its original submissions.
-                envelope.setdefault("_goal_replies", []).append((submitted_at, text))
-            _persist_queued_user_row(session, envelope, display_kind)
+        _name_queued_submission(envelope)
+        try:
+            _accept_local_queue_receipt(session, envelope)
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            _ac_set_queue(session, before_queue)
+            if claimed_images:
+                session["attached_images"] = claimed_images + list(session.get("attached_images") or [])
+            if claimed_media:
+                session["attached_media"] = claimed_media + list(session.get("attached_media") or [])
+            return _err(rid, 5000, f"Queue acceptance could not be saved: {exc}")
+        result = {"status": "queued", "input_id": envelope["_queue_receipt"]["input_id"]}
+        # The queue has it: a failure in the bookkeeping below must not free the id for a second run.
+        _note_submission_dispatch(result)
+        if attachment_queue is not None:
+            attachment_queue["store"].queued(attachment_queue["ids"], attachment_queue["id"], sid)
+            envelope["_attachment_queue"] = attachment_queue
+        if not (turn_author or display_kind):
+            # One merged text slot can straddle a question. Keep its original submissions.
+            envelope.setdefault("_goal_replies", []).append((submitted_at, text))
+        _persist_queued_user_row(session, envelope, display_kind)
         session["last_active"] = time.time()
     # Attachments need their own model invocation: queue without cancelling so the user gets both results in order.
     # ``steer`` must NEVER escalate to a hard interrupt: it would kill the live turn AND drop ``AIAgent._pending_steer``
@@ -658,8 +669,7 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
     # pending steer buffer — silently destroying the earlier messages of the burst. See #86134.
     if mode == "interrupt" and not image_paths:
         _interrupt_busy_session(sid, session, agent)
-    return _ok(rid, {"status": "queued", **({"input_id": envelope["_queue_receipt"]["input_id"]}
-                                             if envelope is not None else {})})
+    return _ok(rid, result)
 
 
 def _accept_local_queue_receipt(session, envelope):

@@ -41,6 +41,13 @@ import {
   endSessionMutation,
   tombstoneSessions
 } from '@/store/session-removal'
+import {
+  _resetSidebarSnapshotForTests,
+  hydrateSidebarSnapshot,
+  isSidebarSnapshotRow,
+  saveSidebarSnapshot,
+  sidebarSnapshotScopeKey
+} from '@/store/sidebar-snapshot'
 
 import { readPinIntents, updatePinIntent, withoutPinIntent } from './pinned-sessions'
 import {
@@ -1589,5 +1596,48 @@ describe('Portal session caches', () => {
     expect($portalNonExplicitShelfSessions.get()['["local","research"]'][0].pinned).toBe(false)
     // Clearing the cached copy is a repaint, never another PATCH.
     expect(patch.mock.calls.length).toBe(calls)
+  })
+
+  it('replays a pending pin intent instead of settling it from a cached sidebar snapshot row on relaunch', async () => {
+    // Simulate relaunch: user pinned the chat before closing, leaving a saved
+    // PinIntent plus a JSON-persisted sidebar snapshot whose optimistic Symbol
+    // was dropped during serialization.
+    const backing = new Map<string, string>()
+    const fakeStorage = {
+      clear: () => backing.clear(),
+      getItem: (k: string) => backing.get(k) ?? null,
+      key: (i: number) => [...backing.keys()][i] ?? null,
+      get length() {
+        return backing.size
+      },
+      removeItem: (k: string) => {
+        backing.delete(k)
+      },
+      setItem: (k: string, v: string) => {
+        backing.set(k, String(v))
+      }
+    }
+    const prevLocalStorage = (window as unknown as { localStorage?: unknown }).localStorage
+    ;(window as unknown as { localStorage?: unknown }).localStorage = fakeStorage
+    try {
+      _resetSidebarSnapshotForTests()
+      pinSession('relaunch-pin')
+      await flush()
+      expect(patch).not.toHaveBeenCalled()
+
+      const scopeKey = sidebarSnapshotScopeKey('local', 'default')
+      saveSidebarSnapshot(scopeKey, [row('relaunch-pin', { pinned: true, profile: 'default' })])
+      expect(hydrateSidebarSnapshot(scopeKey)).toBe(1)
+      expect($sessions.get()).toHaveLength(1)
+      expect(isSidebarSnapshotRow($sessions.get()[0])).toBe(true)
+
+      await flush()
+
+      // Cached sidebar snapshot must NOT count as server confirmation — PATCH must still fire.
+      expect(patch).toHaveBeenCalledWith('relaunch-pin', true, 'default')
+    } finally {
+      _resetSidebarSnapshotForTests()
+      ;(window as unknown as { localStorage?: unknown }).localStorage = prevLocalStorage
+    }
   })
 })

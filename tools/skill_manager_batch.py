@@ -458,8 +458,6 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
             logger.warning("Skill batch interrupted: %s", note)
             raise
         finally:
-            from tools.skills_tool_index import invalidate_skill_index
-            invalidate_skill_index()  # rollback may have replaced trees indexed by an earlier op
             _smt._skill_review_batch.reset(review_token)
             _smt._skill_gate_bypass.reset(token)
             for _, publish in pending:

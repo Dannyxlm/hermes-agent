@@ -629,7 +629,6 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
         _ledger_before = _ledger.capture_before(src, **capture_kwargs)
     except Exception:
         _ledger = _ledger_before = None  # type: ignore[assignment]
-    from tools.skills_tool_index import invalidate_skill_index
     try:
         with skill_file_lock(catalog_provenance.lock_path()):
             catalog_provenance.refuse(src, dest)
@@ -645,9 +644,6 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
                     return False, f"failed to {action}: {e}"
     except catalog_provenance.CatalogError as exc:
         return False, str(exc)
-    finally:
-        # Cross-filesystem moves can leave a partial destination even on failure.
-        invalidate_skill_index()
     archiving = action == "archive"
     if archiving:
         # `curator purge` ages archives by mtime; a move keeps the skill's last-edit mtime, so an

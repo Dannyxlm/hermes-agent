@@ -234,7 +234,7 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
                     session_queue_hold.is_held(live, r['request_id']) for r in batch):
                 await authority._return_claim(store, claimed)
                 # The Stop's hold may have published this row as started: show it queued (held).
-                authority._publish_pending(ref)
+                await authority._publish_pending_async(ref)
                 return 'held'
         row = admission_row(claimed) if claimed else claimed
         if row and resumes and not batch:
@@ -243,7 +243,10 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
             row.update(payload=prepared['payload'], batch_ids=followers, goal_reply=prepared['goal_reply'],
                        batch_rows=[admission_row(member) for member in claimed.batch],
                        submission_ids=prepared['submission_ids'])
-        return authority._stamp_claim(ref, live, row)
+        row = authority._stamp_claim(ref, live, row, publish=False)
+        if row:
+            await authority._publish_pending_async(ref)
+        return row
     followers = (prepared or {}).get('batch_ids', ())
     return await tracked_write(authority, lambda: store.admissions.claim(
         epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
