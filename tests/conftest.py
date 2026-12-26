@@ -27,6 +27,7 @@ import shutil
 import socket
 import socketserver
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -892,8 +893,23 @@ def _teardown_tui_server_sessions(mod) -> None:
     sessions = getattr(mod, "_sessions", None)
     if not isinstance(sessions, dict):
         return
-    for sid in list(sessions):
-        mod._close_session_by_id(sid, end_reason="test_cleanup")
+    for sid, session in list(sessions.items()):
+        with pytest.MonkeyPatch.context() as patch:
+            if _turn_can_never_settle(mod, session):
+                patch.setattr(mod, "_TURN_SETTLE_BEFORE_CLOSE_SECONDS", 0.0)
+            mod._close_session_by_id(sid, end_reason="test_cleanup")
+
+
+def _turn_can_never_settle(mod, session) -> bool:
+    """An isolated turn a test left on a stand-in compute host: only a child process reports its
+    end, so the close would wait out its whole grace (5 s) for nothing. A real child, and a turn
+    still running on a thread here, keep the grace."""
+    if not isinstance(session, dict) or not session.get("_compute_host_turn_id"):
+        return False
+    thread = session.get("_run_thread")
+    if (thread is not None and thread.is_alive()) or not mod._session_uses_compute_host(session):
+        return False
+    return not isinstance(getattr(mod._get_compute_host_supervisor(), "_proc", None), subprocess.Popen)
 
 
 @pytest.fixture(autouse=True)
