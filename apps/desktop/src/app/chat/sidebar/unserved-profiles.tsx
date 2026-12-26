@@ -1,3 +1,4 @@
+import { useStore } from '@nanostores/react'
 import { type ComponentProps, useEffect, useMemo, useState } from 'react'
 
 import { ProfileGlyph } from '@/components/ui/profile-glyph'
@@ -5,6 +6,7 @@ import { useI18n } from '@/i18n'
 import { hostHas } from '@/lib/host-capabilities'
 import { cn } from '@/lib/utils'
 import { normalizeProfileKey, profileListRead } from '@/store/profile'
+import { $profileListReadRevision } from '@/store/profile-list-revision'
 import type { ProfileInfo } from '@/types/hermes'
 
 const NONE: ReadonlySet<string> = new Set()
@@ -20,7 +22,11 @@ export function useUnservedProfiles(profiles: readonly ProfileInfo[]): ReadonlyS
   const bridge = hostHas('servedProfileRoster') ? window.hermesDesktop : undefined
   const inspect = bridge?.getUnservedProfiles
   const roster = bridge?.getAgentRoster
-  const list = useMemo(() => (inspect ? profileListRead(profiles) : null), [inspect, profiles])
+  const readRevision = useStore($profileListReadRevision)
+  const list = useMemo(
+    () => (inspect ? profileListRead(profiles, readRevision) : null),
+    [inspect, profiles, readRevision]
+  )
   const [marks, setMarks] = useState<{ owner?: string; names: ReadonlySet<string> }>({ names: NONE })
 
   useEffect(() => {
@@ -48,7 +54,15 @@ export function useUnservedProfiles(profiles: readonly ProfileInfo[]): ReadonlyS
     void read()
       .then(names => {
         if (live && names && (!list || list.active())) {
-          setMarks({ owner: list?.connectionId, names: new Set(names.map(normalizeProfileKey)) })
+          const next = new Set(names.map(normalizeProfileKey))
+
+          setMarks(prev =>
+            prev.owner === list?.connectionId &&
+            prev.names.size === next.size &&
+            [...next].every(name => prev.names.has(name))
+              ? prev
+              : { owner: list?.connectionId, names: next }
+          )
         }
       })
       .catch(() => undefined)

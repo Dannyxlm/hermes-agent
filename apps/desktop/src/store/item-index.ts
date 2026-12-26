@@ -17,7 +17,9 @@
  *   events (`recordChatMessages`), with no transcript read. The chat's marker is left as it was, so
  *   the next refresh still reads that one chat once and the transcript stays the authority.
  * - Windows: a write merges with what another window stored (newest entry per chat wins, a deletion
- *   beats older entries), and a `storage` event from another window is adopted.
+ *   beats older entries), and a `storage` event from another window is adopted. Storage still
+ *   holding exactly what this window last wrote or read is not decoded again: only another
+ *   window's write needs a merge.
  */
 import { atom } from 'nanostores'
 
@@ -27,7 +29,7 @@ import {
   type ArtifactRecord,
   artifactSessionTitle,
   collectArtifactsForSession,
-  loadArtifactsForSessions
+  readSessionArtifacts
 } from '@/app/artifacts/artifact-utils'
 import {
   capChatItems,
@@ -37,6 +39,8 @@ import {
   encodeSnapshot,
   type IndexedChat,
   type ItemIndexSnapshot,
+  MAX_CONSECUTIVE_INCREMENTAL_READS,
+  MAX_ITEMS_PER_CHAT,
   mergeChatItems,
   mergeSnapshots,
   sessionMarker
@@ -46,7 +50,12 @@ import { readJson, readKey, writeJson, writeKey } from '@/lib/storage'
 import type { SessionInfo, SessionMessage } from '@/types/hermes'
 
 import { $activeConnectionId } from './connections'
-import { $removedSessionIds, tombstoneRowIds } from './session-removal'
+import {
+  $removedSessionIds,
+  captureSessionTombstoneGenerations,
+  tombstoneLifecycleChanged,
+  tombstoneRowIds
+} from './session-removal'
 
 /** The recent chats the index follows (Figma 1163:17707: "Data: 30 latest chats"). */
 export const INDEXED_CHAT_WINDOW = 30
@@ -56,8 +65,11 @@ export const MAX_STORED_OWNERS = 3
 const KEY_PREFIX = 'hermes:item-index:v1:'
 const OWNERS_KEY = 'hermes:item-index:owners'
 
-/** Writes coalesce: a streaming turn records many items in a burst. */
-const PERSIST_DELAY_MS = 600
+/** Writes coalesce: a streaming turn records many items in a burst, so a write waits for a quiet
+ *  spell, but never longer than the max wait after the first unsaved change. A hidden or closing
+ *  window writes at once. */
+const PERSIST_QUIET_MS = 1_000
+const PERSIST_MAX_WAIT_MS = 5_000
 
 export const ownerKeyOf = (connectionId: null | string | undefined) => connectionId?.trim() || 'local'
 
@@ -96,8 +108,12 @@ export function peekOwnerIndex(owner: string): OwnerIndex {
     return held
   }
 
+  const stored = readKey(storageKey(owner))
+
+  lastStored.set(owner, stored)
+
   const read: OwnerIndex = {
-    snapshot: decodeSnapshot(readKey(storageKey(owner))),
+    snapshot: decodeSnapshot(stored),
     refreshing: false,
     error: null,
     failures: []
@@ -127,7 +143,12 @@ export function ownerIndex(owner: string): OwnerIndex {
 }
 
 function setSnapshot(owner: string, update: (snapshot: ItemIndexSnapshot) => ItemIndexSnapshot): void {
-  const snapshot = update(ownerIndex(owner).snapshot)
+  const current = ownerIndex(owner).snapshot
+  const snapshot = update(current)
+
+  if (snapshot === current) {
+    return
+  }
 
   setOwner(owner, { snapshot })
   schedulePersist(owner)
@@ -135,33 +156,64 @@ function setSnapshot(owner: string, update: (snapshot: ItemIndexSnapshot) => Ite
 
 // ── Persistence ────────────────────────────────────────────────────────────
 
-const pendingPersists = new Map<string, ReturnType<typeof setTimeout>>()
+interface PendingPersist {
+  timer: ReturnType<typeof setTimeout>
+  /** When the oldest unsaved change was made (ms). */
+  since: number
+}
+
+const pendingPersists = new Map<string, PendingPersist>()
+
+/** Per owner, the stored text this window last wrote or read: storage still holding it means no
+ *  other window wrote since, so there is nothing to decode and merge. */
+const lastStored = new Map<string, null | string>()
+
+function cancelPersist(owner: string): void {
+  const pending = pendingPersists.get(owner)
+
+  if (pending) {
+    clearTimeout(pending.timer)
+    pendingPersists.delete(owner)
+  }
+}
 
 function schedulePersist(owner: string): void {
-  if (pendingPersists.has(owner)) {
-    return
-  }
+  const now = Date.now()
+  const since = pendingPersists.get(owner)?.since ?? now
+  const delay = Math.max(0, Math.min(PERSIST_QUIET_MS, since + PERSIST_MAX_WAIT_MS - now))
 
-  pendingPersists.set(
-    owner,
-    setTimeout(() => {
-      pendingPersists.delete(owner)
-      persistOwner(owner)
-    }, PERSIST_DELAY_MS)
-  )
+  cancelPersist(owner)
+  pendingPersists.set(owner, { since, timer: setTimeout(() => persistOwner(owner), delay) })
+}
+
+/** Write every owner's unsaved changes now (the window is hidden or closing). */
+function flushPersists(): void {
+  for (const owner of [...pendingPersists.keys()]) {
+    persistOwner(owner)
+  }
 }
 
 /** Write the owner's snapshot now, merged with whatever another window stored meanwhile. */
 export function persistOwner(owner: string): void {
+  cancelPersist(owner)
+
   const held = $itemIndex.get()[owner]
 
   if (!held) {
     return
   }
 
-  const merged = mergeSnapshots(decodeSnapshot(readKey(storageKey(owner))), held.snapshot, Date.now())
+  const key = storageKey(owner)
+  const stored = readKey(key)
+  const theirs = stored === lastStored.get(owner) ? emptySnapshot() : decodeSnapshot(stored)
+  const merged = mergeSnapshots(theirs, held.snapshot, Date.now())
+  const encoded = encodeSnapshot(merged)
 
-  writeKey(storageKey(owner), encodeSnapshot(merged))
+  if (encoded !== stored) {
+    writeKey(key, encoded)
+  }
+
+  lastStored.set(owner, encoded)
   setOwner(owner, { snapshot: merged })
   touchOwner(owner)
 }
@@ -174,6 +226,7 @@ function touchOwner(owner: string): void {
 
   for (const evicted of next.slice(MAX_STORED_OWNERS)) {
     writeKey(storageKey(evicted), null)
+    lastStored.delete(evicted)
   }
 
   if (next.join('\u0000') !== known.join('\u0000') || next.length > MAX_STORED_OWNERS) {
@@ -184,23 +237,26 @@ function touchOwner(owner: string): void {
 /** An owner that can never be dialled again (its connection was removed): drop everything kept. */
 export function forgetItemIndexOwner(connectionId: string): void {
   const owner = ownerKeyOf(connectionId)
-  const timer = pendingPersists.get(owner)
-
   inFlight.delete(owner)
+
   for (const [id, scan] of scans) {
     if (scan.owner === owner || scan.row.connection_id === owner) {
       scans.delete(id)
     }
   }
 
-  if (timer) {
-    clearTimeout(timer)
-    pendingPersists.delete(owner)
-  }
-
+  cancelPersist(owner)
   writeKey(storageKey(owner), null)
+  lastStored.delete(owner)
   hydrated.delete(owner)
 
+  const prefix = `${owner}\u0000`
+
+  for (const key of chatWriteEpochs.keys()) {
+    if (key.startsWith(prefix)) {
+      chatWriteEpochs.set(key, (chatWriteEpochs.get(key) ?? 0) + 1)
+    }
+  }
   const { [owner]: _forgotten, ...rest } = $itemIndex.get()
 
   $itemIndex.set(rest)
@@ -226,6 +282,11 @@ export function removeIndexedChats(sessionIds: Iterable<string>): void {
 
     if (!doomed.length) {
       continue
+    }
+
+    for (const chat of doomed) {
+      const epochKey = `${owner}\u0000${chat.key}`
+      chatWriteEpochs.set(epochKey, (chatWriteEpochs.get(epochKey) ?? 0) + 1)
     }
 
     setSnapshot(owner, current => {
@@ -272,23 +333,39 @@ function installListeners(): void {
       setOwner(owner, { snapshot: mergeSnapshots(held.snapshot, decodeSnapshot(event.newValue), Date.now()) })
     }
   })
+
+  // Electron can tear the renderer down before a pagehide write lands (see the draft store).
+  window.addEventListener('beforeunload', flushPersists)
+  window.addEventListener('pagehide', flushPersists)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushPersists()
+    }
+  })
 }
 
 // ── Refresh ────────────────────────────────────────────────────────────────
 
-const inFlight = new Map<string, Promise<void>>()
+interface SingleFlightOutcome {
+  failures: ArtifactLoadFailure[]
+  status: 'discarded' | 'failed' | 'written'
+}
 
 interface ChatScan {
   owner: string
+  key: string
   row: SessionInfo
   request: number
+  reconcileFull: boolean
   /** No set means an explicit read or the Library needs the whole result. */
   readers?: Set<AbortSignal>
-  done: Promise<ArtifactLoadFailure[]>
+  done: Promise<SingleFlightOutcome>
 }
 
+const inFlight = new Map<string, Promise<void>>()
 const scans = new Map<string, ChatScan>()
 let requestId = 0
+const chatWriteEpochs = new Map<string, number>()
 
 function chatFromRow(owner: string, row: SessionInfo): Pick<IndexedChat, 'connectionId' | 'key' | 'profile'> {
   const connectionId = ownerKeyOf(row.connection_id ?? owner)
@@ -297,37 +374,54 @@ function chatFromRow(owner: string, row: SessionInfo): Pick<IndexedChat, 'connec
   return { connectionId, key: chatKey(connectionId, profile, row.id), profile }
 }
 
-/** Read one chat's transcript into its records, pinned to the connection its row names (an
- *  unstamped row keeps the ambient route, as every other session read does). */
-async function readChat(row: SessionInfo, current: () => boolean) {
+/** Read one chat's transcript (incrementally when continuity cursor exists), pinned to its row's connection. */
+async function readChat(
+  row: SessionInfo,
+  current: () => boolean,
+  previous?: Pick<IndexedChat, 'indexedCount' | 'lastRowId'>
+) {
   const profile = row.profile || 'default'
   const scope = row.connection_id ? { connectionId: row.connection_id, profile } : profile
 
-  return loadArtifactsForSessions([row], (session, page) => {
-    // An unpinned page must never continue on a new machine.
-    if (!current()) {
-      throw new Error('Item index read superseded')
-    }
+  return readSessionArtifacts(
+    row,
+    (session, page) => {
+      // An unpinned, superseded, or abandoned page must never continue on a new machine or after readers leave.
+      if (!current()) {
+        throw new Error('Item index read superseded')
+      }
 
-    return getSessionMessages(session.id, scope, { ...page, includeCompacted: true, order: 'oldest' })
-  })
+      return getSessionMessages(session.id, scope, { ...page, includeCompacted: true, order: 'oldest' })
+    },
+    { cursor: previous }
+  )
 }
 
 const lastActiveMs = (row: SessionInfo) => (row.last_active ?? 0) * 1000
 
-function indexedFromRow(owner: string, row: SessionInfo, items: ArtifactRecord[], marker: null | string): IndexedChat {
+function indexedFromRow(
+  owner: string,
+  row: SessionInfo,
+  items: ArtifactRecord[],
+  marker: null | string,
+  cursor?: { incrementalReads?: number; indexedCount?: number; lastRowId?: number; needsFullRead?: boolean }
+): IndexedChat {
   return {
     ...chatFromRow(owner, row),
     sessionId: row.id,
     title: artifactSessionTitle(row),
     lastActive: lastActiveMs(row),
     marker,
+    ...(cursor?.indexedCount !== undefined ? { indexedCount: cursor.indexedCount } : {}),
+    ...(cursor?.lastRowId !== undefined ? { lastRowId: cursor.lastRowId } : {}),
+    ...(cursor?.incrementalReads ? { incrementalReads: cursor.incrementalReads } : {}),
+    ...(cursor?.needsFullRead ? { needsFullRead: true } : {}),
     updatedAt: Date.now(),
     items: capChatItems(items)
   }
 }
 
-function joinScan(scan: ChatScan, reader?: AbortSignal) {
+function joinScan(scan: ChatScan, reader?: AbortSignal): Promise<SingleFlightOutcome> {
   const readers = scan.readers
 
   if (!reader) {
@@ -340,9 +434,29 @@ function joinScan(scan: ChatScan, reader?: AbortSignal) {
   return scan.done
 }
 
-/** Overview, Items and Library can all ask for the same long transcript. Share one complete
- *  scan and collapse changes during that read to the last requested row. */
-function indexChat(owner: string, row: SessionInfo, request = ++requestId, reader?: AbortSignal): Promise<ArtifactLoadFailure[]> {
+/** Shared per-conversation single-flight indexing coordinator used by both `ensureChatIndexed`
+ *  and `refreshItemIndex`. Shares one complete scan across Overview, Items and Library,
+ *  collapses bursts of row changes into one trailing read, applies incremental tail reads
+ *  when append-only continuity holds, and stops cleanly on abort, switch, or deletion. */
+function indexChatSingleFlight(
+  owner: string,
+  row: SessionInfo,
+  options: { reader?: AbortSignal; reconcileFull?: boolean; request?: number } = {}
+): Promise<SingleFlightOutcome> {
+  const { reader, reconcileFull = false, request = ++requestId } = options
+
+  if (reader?.aborted) {
+    return Promise.resolve({ failures: [], status: 'discarded' })
+  }
+
+  if (!row.connection_id && activeItemIndexOwner() !== owner) {
+    return Promise.resolve({ failures: [], status: 'discarded' })
+  }
+
+  if (tombstoneRowIds(row).some(id => $removedSessionIds.get().has(id))) {
+    return Promise.resolve({ failures: [], status: 'discarded' })
+  }
+
   const { key } = chatFromRow(owner, row)
   const id = `${owner}\u0000${key}`
   const running = scans.get(id)
@@ -354,62 +468,92 @@ function indexChat(owner: string, row: SessionInfo, request = ++requestId, reade
       running.request = request
     }
 
+    if (reconcileFull) {
+      running.reconcileFull = true
+    }
+
     return joinScan(running, reader)
   }
 
-  if (ownerIndex(owner).snapshot.chats[key]?.marker === sessionMarker(row)) {
-    return Promise.resolve([])
+  const heldBeforeRead = ownerIndex(owner).snapshot.chats[key]
+  const marker = sessionMarker(row)
+
+  if (!reconcileFull && heldBeforeRead?.marker === marker && !heldBeforeRead.needsFullRead) {
+    return Promise.resolve({ failures: [], status: 'written' })
   }
 
   const scan: ChatScan = {
     owner,
+    key,
     row,
     request,
-    readers: new Set(),
-    done: Promise.resolve().then(() => runScan(id, key, scan))
+    reconcileFull,
+    readers: reader ? new Set() : undefined,
+    done: null as unknown as Promise<SingleFlightOutcome>
   }
 
   scans.set(id, scan)
+  // Automatic readers (mounted panes) defer by a microtask so an immediate unmount leaves no scan.
+  // Explicit / Library reads start on the calling turn so concurrent waiters share the in-flight page.
+  if (reader) {
+    scan.readers!.add(reader)
+    reader.addEventListener('abort', () => scan.readers?.delete(reader), { once: true })
+    scan.done = Promise.resolve().then(() => runScan(id, key, scan))
+  } else {
+    scan.done = runScan(id, key, scan)
+  }
 
-  return joinScan(scan, reader)
+  return scan.done
 }
 
-async function runScan(id: string, key: string, scan: ChatScan): Promise<ArtifactLoadFailure[]> {
+async function runScan(id: string, key: string, scan: ChatScan): Promise<SingleFlightOutcome> {
   const { owner } = scan
   const current = () => scans.get(id) === scan
   const wanted = () => current() && (!scan.readers || scan.readers.size > 0)
 
   if (!current()) {
-    return []
+    return { failures: [], status: 'discarded' }
   }
-
-  const before = ownerIndex(owner).snapshot
-  const prior = before.chats[key]
 
   try {
     while (wanted()) {
-      const { row } = scan
+      const { row, reconcileFull } = scan
       const marker = sessionMarker(row)
+      const before = ownerIndex(owner).snapshot
+      const prior = before.chats[key]
 
       if (
         (!row.connection_id && activeItemIndexOwner() !== owner) ||
         tombstoneRowIds(row).some(target => $removedSessionIds.get().has(target)) ||
-        prior?.marker === marker
+        (!reconcileFull && prior?.marker === marker && !prior.needsFullRead)
       ) {
-        break
+        return { failures: [], status: 'discarded' }
       }
 
-      const requested = () => marker === sessionMarker(scan.row) && row.connection_id === scan.row.connection_id
-      let superseded = false
-      const result = await readChat(row, () => {
-        // Check at page boundaries. A shared consumer may still need the current request.
-        superseded = !wanted() || !requested()
+      const readStartedAt = Date.now()
+      const readEpoch = (chatWriteEpochs.get(id) ?? 0) + 1
+      chatWriteEpochs.set(id, readEpoch)
+      const removalSnapshot = captureSessionTombstoneGenerations()
+      const cursorBefore = incrementalCursorFor(prior, reconcileFull)
 
-        return !superseded
-      })
+      const requested = () =>
+        marker === sessionMarker(scan.row) &&
+        row.connection_id === scan.row.connection_id &&
+        (!scan.reconcileFull || reconcileFull)
+      let superseded = false
+      const result = await readChat(
+        row,
+        () => {
+          // Check at page boundaries. A shared consumer may still need the current request.
+          superseded = !wanted() || !requested() || (!row.connection_id && activeItemIndexOwner() !== owner)
+
+          return !superseded
+        },
+        cursorBefore
+      )
 
       if (!wanted()) {
-        break
+        return { failures: [], status: 'discarded' }
       }
 
       if (superseded || !requested()) {
@@ -417,7 +561,11 @@ async function runScan(id: string, key: string, scan: ChatScan): Promise<Artifac
       }
 
       if (result.failures.length) {
-        return result.failures
+        return { failures: result.failures, status: 'failed' }
+      }
+
+      if (shouldDiscardInFlightRead({ id, owner, readEpoch, removalSnapshot, row })) {
+        return { failures: [], status: 'discarded' }
       }
 
       const snapshot = ownerIndex(owner).snapshot
@@ -425,23 +573,13 @@ async function runScan(id: string, key: string, scan: ChatScan): Promise<Artifac
 
       // Honor a removal or a newer completed read from another window.
       if (snapshot.removed[key] !== before.removed[key] || (held?.marker ?? null) !== (prior?.marker ?? null)) {
-        break
+        return { failures: [], status: 'discarded' }
       }
 
-      const chat = indexedFromRow(owner, scan.row, result.artifacts, marker)
-
-      if (held && held !== prior) {
-        // Only items that arrived during this read augment the authoritative transcript.
-        const known = new Set(prior?.items.map(item => item.id))
-
-        chat.items = mergeChatItems(chat.items, held.items.filter(item => !known.has(item.id)))
-      }
-
-      setSnapshot(owner, state => ({ ...state, chats: { ...state.chats, [key]: chat } }))
-      break
+      return commitSingleFlightResult({ key, marker, owner, prior, readStartedAt, result, row: scan.row })
     }
 
-    return []
+    return { failures: [], status: 'discarded' }
   } finally {
     if (current()) {
       scans.delete(id)
@@ -449,6 +587,113 @@ async function runScan(id: string, key: string, scan: ChatScan): Promise<Artifac
   }
 }
 
+function incrementalCursorFor(
+  heldBefore: IndexedChat | undefined,
+  reconcileFull: boolean
+): { indexedCount: number; lastRowId: number } | undefined {
+  if (
+    reconcileFull ||
+    !heldBefore ||
+    heldBefore.marker === null ||
+    heldBefore.indexedCount === undefined ||
+    heldBefore.lastRowId === undefined ||
+    (heldBefore.incrementalReads ?? 0) >= MAX_CONSECUTIVE_INCREMENTAL_READS ||
+    heldBefore.needsFullRead ||
+    heldBefore.items.length >= MAX_ITEMS_PER_CHAT
+  ) {
+    return undefined
+  }
+
+  return { indexedCount: heldBefore.indexedCount, lastRowId: heldBefore.lastRowId }
+}
+
+function shouldDiscardInFlightRead(args: {
+  id: string
+  owner: string
+  readEpoch: number
+  removalSnapshot: ReturnType<typeof captureSessionTombstoneGenerations>
+  row: SessionInfo
+}): boolean {
+  const { id, owner, readEpoch, removalSnapshot, row } = args
+
+  return (
+    (!row.connection_id && activeItemIndexOwner() !== owner) ||
+    tombstoneRowIds(row).some(sessionId => $removedSessionIds.get().has(sessionId)) ||
+    tombstoneLifecycleChanged(removalSnapshot, tombstoneRowIds(row)) ||
+    chatWriteEpochs.get(id) !== readEpoch
+  )
+}
+
+function commitSingleFlightResult(args: {
+  key: string
+  marker: string
+  owner: string
+  prior: IndexedChat | undefined
+  readStartedAt: number
+  result: Awaited<ReturnType<typeof readChat>>
+  row: SessionInfo
+}): SingleFlightOutcome {
+  const { key, marker, owner, prior, readStartedAt, result, row } = args
+  let discarded = false
+
+  setSnapshot(owner, current => {
+    if ((current.removed[key] ?? -1) >= readStartedAt) {
+      discarded = true
+      return current
+    }
+
+    const held = current.chats[key]
+
+    // Never commit an incremental tail delta as a complete chat if the base entry vanished mid-read.
+    if (result.incremental && !held) {
+      discarded = true
+      return current
+    }
+
+    const title = artifactSessionTitle(row)
+    let items: ArtifactRecord[]
+    let liveAugmented = false
+
+    if (result.incremental && held) {
+      const baseItems =
+        held.title !== title ? held.items.map(item => ({ ...item, sessionTitle: title })) : held.items
+      items = mergeChatItems(baseItems, result.artifacts)
+    } else if (held && held !== prior) {
+      // Only items that arrived during this read augment the authoritative transcript.
+      const known = new Set(prior?.items.map(item => item.id))
+      const streamedDuringRead = held.items.filter(item => !known.has(item.id))
+      liveAugmented = streamedDuringRead.length > 0
+      items = liveAugmented ? mergeChatItems(result.artifacts, streamedDuringRead) : result.artifacts
+    } else {
+      items = result.artifacts
+    }
+
+    // If provisional live items invalidated the base cursor mid-flight (or arrived during a full
+    // read), record that a full read is still owed: the marker now matches the row, so only
+    // `needsFullRead` makes the next refresh reconcile from offset 0 instead of trusting an
+    // append-only tail read.
+    const baseCursorInvalidated =
+      liveAugmented ||
+      (result.incremental && held && (held.indexedCount === undefined || held.lastRowId === undefined))
+    const chat = indexedFromRow(
+      owner,
+      row,
+      items,
+      marker,
+      baseCursorInvalidated
+        ? { needsFullRead: true }
+        : {
+            incrementalReads: result.incremental && held ? (held.incrementalReads ?? 0) + 1 : 0,
+            indexedCount: result.indexedCount,
+            lastRowId: result.lastRowId
+          }
+    )
+
+    return { ...current, chats: { ...current.chats, [chat.key]: chat } }
+  })
+
+  return discarded ? { failures: [], status: 'discarded' } : { failures: [], status: 'written' }
+}
 /** Profiles the list could not read this time keep their chats rather than losing them. */
 function failedProfiles(errors: undefined | Array<{ profile: string }>): Set<string> {
   return new Set((errors ?? []).map(error => error.profile || 'default'))
@@ -522,12 +767,23 @@ async function runRefresh(owner: string, isCurrent: () => boolean, request: numb
 
       const key = chatFromRow(owner, row).key
       const snapshot = ownerIndex(owner).snapshot
+      const held = snapshot.chats[key]
+      const unchanged = (held?.marker ?? null) === (before.chats[key]?.marker ?? null)
 
-      const unchanged = (snapshot.chats[key]?.marker ?? null) === (before.chats[key]?.marker ?? null)
-
-      if (unchanged && snapshot.removed[key] === before.removed[key]) {
-        failures.push(...(await indexChat(owner, row, request)))
+      if (!unchanged || snapshot.removed[key] !== before.removed[key]) {
+        continue
       }
+
+      const reconcileFull =
+        held?.marker === sessionMarker(row) && ((held.incrementalReads ?? 0) > 0 || held.needsFullRead === true)
+
+      if (held?.marker === sessionMarker(row) && !reconcileFull) {
+        continue
+      }
+
+      const readOutcome = await indexChatSingleFlight(owner, row, { reconcileFull, request })
+
+      failures.push(...readOutcome.failures)
     }
 
     outcome = { error: null, failures }
@@ -564,10 +820,18 @@ export function refreshItemIndex(): Promise<void> {
 
 /** Index one chat now (the items panel opened on a chat outside the Library's window, or one the
  *  index has not read yet) into `owner`'s index. A no-op when its marker is current. */
-export async function ensureChatIndexed(row: SessionInfo, owner = activeItemIndexOwner(), reader?: AbortSignal): Promise<void> {
-  if (!reader?.aborted) {
-    await indexChat(owner, row, undefined, reader)
+export async function ensureChatIndexed(
+  row: SessionInfo,
+  owner = activeItemIndexOwner(),
+  reader?: AbortSignal
+): Promise<boolean> {
+  if (reader?.aborted) {
+    return false
   }
+
+  const outcome = await indexChatSingleFlight(owner, row, { reader })
+
+  return outcome.status !== 'failed'
 }
 
 // ── Live recording ─────────────────────────────────────────────────────────
@@ -606,13 +870,25 @@ export function recordChatMessages(chat: LiveChatRef, messages: SessionMessage[]
   if (!items.length) {
     return
   }
+  const liveKey = held?.key ?? chatKey(owner, profile, chat.sessionId)
 
   setSnapshot(owner, current => {
-    const key = held?.key ?? chatKey(owner, profile, chat.sessionId)
+    const key = liveKey
     const base = current.chats[key]
-
+    // Invalidate any cached row position so the transcript stays the authority: a streamed item that
+    // the transcript never confirms must not survive the next append-only tail read, and the entry
+    // keeps the row's marker, so `needsFullRead` alone forces that next read from offset 0.
     const next: IndexedChat = base
-      ? { ...base, items: mergeChatItems(base.items, items), lastActive: Date.now(), updatedAt: Date.now() }
+      ? {
+          ...base,
+          incrementalReads: undefined,
+          indexedCount: undefined,
+          lastRowId: undefined,
+          needsFullRead: true,
+          items: mergeChatItems(base.items, items),
+          lastActive: Date.now(),
+          updatedAt: Date.now()
+        }
       : {
           key,
           sessionId: chat.sessionId,
@@ -657,13 +933,15 @@ export function ownerItems(snapshot: ItemIndexSnapshot): ArtifactRecord[] {
 }
 
 export function _resetItemIndexForTests(): void {
-  for (const timer of pendingPersists.values()) {
-    clearTimeout(timer)
+  for (const owner of [...pendingPersists.keys()]) {
+    cancelPersist(owner)
   }
 
   pendingPersists.clear()
-  scans.clear()
+  lastStored.clear()
   inFlight.clear()
+  scans.clear()
+  chatWriteEpochs.clear()
   hydrated.clear()
   $itemIndex.set({})
 }

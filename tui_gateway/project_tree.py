@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from functools import cache
 from typing import Any, Callable, Optional
 
 # cwd -> ``{"repo_root", "worktree_root"}`` (COMMON main root / this cwd's checkout root);
@@ -297,13 +298,14 @@ def _build_repos(
     lanes: dict[str, tuple[dict, dict]] = {}  # lane identity -> (group, placement)
     unplaced: list[dict] = []
     place = _placement_memo(resolve)
+    lane_key = cache(_lane_key)
     for session in sessions:
         placement = place(session)
         if not placement:
             if include_unplaced:
                 unplaced.append(session)
             continue
-        lane_identity = _lane_key(placement["lane_key"])
+        lane_identity = lane_key(placement["lane_key"])
         if lane_identity not in lanes:
             group = dict(zip(_LANE_FIELDS, (placement[k] for k in _PLACEMENT_LANE_KEYS)))
             group["sessions"] = []
@@ -408,7 +410,7 @@ def _project_node(
     pid: str, label: str, path: Optional[str], repos: list[dict], session_count: int,
     last_active: float, preview_sessions: list[dict], sessions: Optional[list[dict]] = None,
     *, settled_count: int = 0, **flags: Any) -> dict:
-    """``flags`` overrides ``color``/``icon``/``isAuto``/``isNoProject``; key order = wire shape."""
+    """``flags`` overrides ``color``/``icon``/``isAuto``/``isNoProject`` (or adds ``folders``); key order = wire shape."""
     rows = sessions or []
     node = {
         "id": pid, "label": label, "path": path, "color": None, "icon": None,
@@ -436,6 +438,7 @@ def _auto_buckets(
     by_auto_root: dict[str, dict] = {}
     homeless: list[dict] = []
     place = _placement_memo(resolve)
+    root_key = cache(_path_key)
     for session in unowned:
         if excluded(_field(session, "cwd")):
             homeless.append(session)
@@ -452,7 +455,7 @@ def _auto_buckets(
             placement = place(session)
             if placement and not excluded(placement["repo_key"]) and exists(placement["repo_key"]):
                 root = placement["repo_key"]
-        key = _path_key(root) if root else ""
+        key = root_key(root) if root else ""
         if key:
             by_auto_root.setdefault(key, {"root": root, "sessions": []})["sessions"].append(session)
         else:
@@ -495,7 +498,7 @@ def _assign_sessions_to_projects(
             by_project.setdefault(explicit_id, []).append(session)
             continue
         # NULL, absent, or pointing at an archived/deleted project: fall back to folder inference.
-        owner = _project_for_session(session, folder_index, resolve)
+        owner = _project_for_session(session, folder_index, resolve) if active_by_id else None
         (by_project.setdefault(owner["id"], []) if owner else unowned).append(session)
     return by_project, unowned, detached
 
@@ -524,6 +527,10 @@ def build_tree(
     are run through the exact same project resolver so every explicit, auto, and Home node
     carries ``settledCount`` and nodes with 0 active + N > 0 settled still render (KTD2).
     """
+    # One lookup per distinct path across ownership, auto grouping and lane placement.
+    # Keep the snapshot local: a later build must see git changes.
+    if resolve is not None:
+        resolve = cache(resolve)
     active_projects = [p for p in projects if not p.get("archived")]
     active_by_id = {p["id"]: p for p in active_projects if p.get("id")}
     _junk = is_junk_root or (lambda _root: False)
@@ -584,7 +591,8 @@ def build_tree(
         result.append(_project_node(
             project["id"], project.get("name") or project["id"], project.get("primary_path"), repos,
             len(psessions), _last_active(psessions), _previews(psessions), psessions,
-            settled_count=s_count, color=project.get("color"), icon=project.get("icon")))
+            settled_count=s_count, color=project.get("color"), icon=project.get("icon"),
+            folders=[path for folder in project.get("folders") or [] if (path := _field(folder, "path"))]))
     # Auto projects never change an explicit project's node (Home's id is reserved).
     if only_project_id is not None and result and only_project_id != NO_PROJECT_ID:
         return {"projects": result, "scoped_session_ids": scoped_ids}

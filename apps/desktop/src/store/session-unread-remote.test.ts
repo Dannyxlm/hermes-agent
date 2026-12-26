@@ -16,6 +16,7 @@ vi.mock('@/hermes', () => ({
   setSessionUnreadRemote: (id: string, unread: boolean, profile?: Owner) => patch(id, unread, profile)
 }))
 
+import { nextDeltaFenceTick } from '@/store/delta-refresh-watermarks'
 import { $fleetRoster } from '@/store/fleet-roster'
 import {
   $cronSessions,
@@ -27,7 +28,14 @@ import {
   setSessionOwnerHint
 } from '@/store/session'
 
-import { $unreadWriteGuard, clearUnreadOnOpen, markSessionUnread, sessionUnread, watchUnreadWriteGuard } from './session-unread-remote'
+import {
+  $unreadWriteGuard,
+  clearUnreadOnOpen,
+  confirmUnreadWrites,
+  markSessionUnread,
+  sessionUnread,
+  watchUnreadWriteGuard
+} from './session-unread-remote'
 
 const row = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
   ({ id, message_count: 1, source: 'cli', started_at: 0, title: id, ...extra }) as SessionInfo
@@ -87,6 +95,32 @@ describe('markSessionUnread', () => {
 
     expect(patch).toHaveBeenCalledWith('a', true, 'work')
     expect($sessions.get().find(s => s.id === 'a')?.unread).toBe(true)
+  })
+
+  it('keeps the write guarded through unrelated slice updates until a new row confirms it', async () => {
+    $sessions.set([row('a')])
+    const stale = nextDeltaFenceTick()
+    await markSessionUnread('a', true)
+    $sessions.set($sessions.get().map(r => ({ ...r, pinned: true })))
+    $messagingSessions.set([])
+    $sessions.set([...$sessions.get(), row('b')])
+    $sessions.set([row('a', { unread: false })])
+    expect($unreadWriteGuard.get().get('a')?.value).toBe(true)
+    confirmUnreadWrites([row('a', { unread: true })], stale)
+    expect($unreadWriteGuard.get().has('a')).toBe(true)
+    confirmUnreadWrites([row('a', { unread: true })], nextDeltaFenceTick())
+    expect($unreadWriteGuard.get().has('a')).toBe(false)
+  })
+
+  it('restores the last saved state when two quick opposite changes both fail', async () => {
+    $sessions.set([row('a', { unread: false })])
+    patch.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'))
+    const first = markSessionUnread('a', true)
+    const second = markSessionUnread('a', false)
+
+    expect($sessions.get()[0].unread).toBe(false)
+    expect((await Promise.allSettled([first, second])).map(r => r.status)).toEqual(['rejected', 'rejected'])
+    expect($sessions.get()[0].unread).toBe(false)
   })
 
   it('no-ops for a runtime-only session with no persisted row', async () => {
@@ -237,7 +271,9 @@ describe('watchUnreadWriteGuard', () => {
 
     expect($unreadWriteGuard.get().has('a')).toBe(false)
   })
+})
 
+describe('confirmUnreadWrites', () => {
   it('keeps the guard while a page contradicts a write still in flight', () => {
     const guard = new Map<string, { at: number; value: boolean }>()
     guard.set('a', { at: Date.now(), value: true })
@@ -245,7 +281,7 @@ describe('watchUnreadWriteGuard', () => {
 
     // A list request issued before the PATCH still says read. Honouring it
     // would silently undo the mark the user just made.
-    $sessions.set([row('a', { unread: false })])
+    confirmUnreadWrites([row('a', { unread: false })], nextDeltaFenceTick())
 
     expect($unreadWriteGuard.get().has('a')).toBe(true)
   })

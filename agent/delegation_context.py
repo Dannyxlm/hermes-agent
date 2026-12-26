@@ -14,6 +14,9 @@ from typing import Iterator, Mapping, MutableMapping, overload
 
 _DELEGATED_CHILD_CONTEXT: ContextVar[bool] = ContextVar("hermes_delegated_child_context", default=False)
 _DELEGATED_CHILD_REQUESTER: ContextVar[dict[str, str] | None] = ContextVar("hermes_delegated_child_requester", default=None)
+# The delegation's own id, fixed at entry: compression rotates the child's session id mid-run, and
+# resources scoped to the delegation (execute_code kernels) must keep one owner across rotations.
+_DELEGATION_ID: ContextVar[str] = ContextVar("hermes_delegation_id", default="")
 # Any in-process execution that is NOT the dispatcher-owned worker (cron jobs). Kept separate
 # so delegate_task-specific behaviour (subprocess env scrubbing, its error strings) is unchanged.
 _NON_DISPATCHER_OWNED_CONTEXT: ContextVar[bool] = ContextVar("hermes_non_dispatcher_owned_context", default=False)
@@ -31,18 +34,22 @@ def delegated_child_context(
     session_id: str | None = None,
     *,
     requester: dict[str, str] | None = None,
+    delegation_id: str | None = None,
 ) -> Iterator[None]:
     """Mark child execution and isolate its task-local session identity. Even a context
     entered without an id must restore the parent's session ContextVar (child
-    construction calls ``set_current_session_id``)."""
+    construction calls ``set_current_session_id``). ``delegation_id`` (default *session_id*)
+    names the delegation for :func:`current_delegation_id` and outlives session id rotations."""
     token = _DELEGATED_CHILD_CONTEXT.set(True)
     req_token = _DELEGATED_CHILD_REQUESTER.set(dict(requester) if isinstance(requester, dict) else None)
+    id_token = _DELEGATION_ID.set(delegation_id or session_id or "")
     try:
         from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
 
         with scoped_current_session_id(session_id):
             yield
     finally:
+        _DELEGATION_ID.reset(id_token)
         _DELEGATED_CHILD_REQUESTER.reset(req_token)
         _DELEGATED_CHILD_CONTEXT.reset(token)
 
@@ -56,6 +63,11 @@ def get_delegated_child_requester() -> dict[str, str] | None:
 def is_delegated_child_context() -> bool:
     """Return True while code is running for a delegate_task child."""
     return bool(_DELEGATED_CHILD_CONTEXT.get())
+
+
+def current_delegation_id() -> str:
+    """The innermost delegation's id as entered (``""`` outside one), unchanged by compression."""
+    return _DELEGATION_ID.get()
 
 
 def enter_non_dispatcher_owned_context() -> Token[bool]:

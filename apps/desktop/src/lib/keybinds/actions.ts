@@ -239,6 +239,10 @@ export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [
   { id: 'session.archive', category: 'session', defaults: [] },
   // ⌘⇧E / Ctrl+Shift+E — settle the active chat (or arm Settle when done while running).
   { id: 'session.settle', category: 'session', defaults: ['mod+shift+e'] },
+  // ⌘Z / Ctrl+Z — undo the last archive, matching Mail and Finder. Never fires
+  // from an editable target, so the input keeps its own text undo. Ships bound
+  // (unlike `session.archive`) because undo is the safety net, not the action.
+  { id: 'session.undoArchive', category: 'session', defaults: ['mod+z'], editableTargetPolicy: 'never' },
   // ⌘⇧B — "b" for branch: spin up a new git worktree from the active repo.
   { id: 'workspace.newWorktree', category: 'session', defaults: ['mod+shift+b'] },
   // ⌘O — the editor-standard "open folder" chord (VS Code ⌘O, Zed's

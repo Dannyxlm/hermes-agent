@@ -57,7 +57,7 @@ def _client_config(cfg):
     # Allowlisted after redaction: ``record_key`` is a keybinding, not a credential, but the
     # structural masker treats every ``*_key`` leaf as one. The voice section's real secrets
     # (``api_key``) never enter the projection.
-    result['voice'] = {key: cfg.get('voice', {}).get(key) for key in ('record_key', 'submit_mode')
+    result['voice'] = {key: cfg.get('voice', {}).get(key) for key in ('record_key', 'submit_mode', 'auto_tts')
                        if key in cfg.get('voice', {})}
     return result
 
@@ -222,27 +222,20 @@ def _project(params, policy, cfg):
 
 
 async def model_options(connection, ref, params):
-    flags = {'explicit_only', 'include_unconfigured', 'refresh'}
+    flags = {'explicit_only', 'include_unconfigured', 'refresh', 'picker_usage'}
     if (set(params) - flags - {'profile', 'session_id'}
             or any(type(params[k]) is not bool for k in flags & params.keys())):
         raise AuthorityRefusal('invalid_params')
     policy = _authorize(connection, ref, params)
     agent = connection.authority.agent(ref) if ref.session_id else None
-    provider = getattr(agent, 'provider', None) or (policy.provider if policy else None)
-    model = getattr(agent, 'model', None) or (policy.model if policy else None)
-    base_url = getattr(agent, 'base_url', None) or (policy.base_url if policy else None)
 
     def discover():
         from gateway.run import _profile_runtime_scope
-        from hermes_cli.inventory import load_picker_context
+        from hermes_cli.inventory import build_model_options_payload, session_picker_context
         from tui_gateway.methods_complete import _cached_model_options
         with _profile_runtime_scope(Path(connection.authority.profile_id)):
-            ctx = load_picker_context()
-            selected = provider
-            if selected == 'custom':
-                from hermes_cli.runtime_provider import canonical_custom_identity
-                selected = canonical_custom_identity(base_url=base_url, config_provider=ctx.current_provider, model=model,
-                                                     requested=getattr(agent, 'requested_provider', None)) or selected
-            return _cached_model_options(connection.authority.profile_id,
-                ctx.with_overrides(current_provider=selected, current_model=model, current_base_url=base_url), params)
+            ctx = session_picker_context(agent, policy=policy, session_requested=bool(ref.session_id))
+            if params.get('picker_usage'):
+                return build_model_options_payload(ctx, **{k: params[k] for k in flags & params.keys()})
+            return _cached_model_options(connection.authority.profile_id, ctx, params)
     return await asyncio.to_thread(discover)

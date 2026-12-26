@@ -5,9 +5,9 @@ import os
 
 import pytest
 
-from tools import file_tools
+from tools.builtin.files import tool as file_tools
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 from tools.registry import registry
 
 pytestmark = pytest.mark.platforms("posix")
@@ -28,7 +28,7 @@ def test_unreadable_subtree_preserves_matches_or_fails_clearly(
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
     if not ops._has_command("rg"):
         pytest.skip("ripgrep is not installed")
-    if order == "modified" and ops._modified_rg_capability_error(ops._resolve_command("rg")):
+    if order == "modified" and ops.searcher._modified_rg_capability_error(ops.searcher.shell.resolve_command("rg")):
         pytest.skip("exact modified ordering requires ripgrep 14+")
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
     monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id: ops)
@@ -70,7 +70,7 @@ def test_unreadable_subtree_preserves_matches_or_fails_clearly(
     assert result["truncated"] is True
     assert result["limit_reason"] == "search_error"
     warning = result["warning"].lower()
-    assert "partial" in warning and "ripgrep" in warning and "unreadable" in warning
+    assert "unreadable" in warning and ("incomplete" in warning or "partial" in warning)
     if multi_root:
         assert "searched 2" in warning
 
@@ -78,20 +78,20 @@ def test_unreadable_subtree_preserves_matches_or_fails_clearly(
 def test_native_launch_failure_is_not_a_filename(local_env, tmp_path, monkeypatch):
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1")
-    result = ops._search_files_rg("*.txt", str(tmp_path), 50, 0,
-                                  rg_executable=str(tmp_path / "missing-rg"))
+    result = ops.searcher._search_files_rg("*.txt", str(tmp_path), 50, 0,
+                                           rg_executable=str(tmp_path / "missing-rg"))
     assert result.error
     assert not result.files
     assert result.total_count == 0
 
 
 def test_partial_warning_survives_exclusion_notice(local_env, tmp_path, monkeypatch):
-    from tools.file_operations_common import SearchResult
+    from tools.builtin.files.models import SearchResult
 
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
     partial = SearchResult(files=[str(tmp_path / "readable.txt")], warning="Partial search: unreadable paths.")
-    monkeypatch.setattr(ops, "_dispatch_search", lambda *args: partial)
-    monkeypatch.setattr(ops, "_macos_search_exclusions", lambda path: ["Documents"])
+    monkeypatch.setattr(ops.searcher, "_dispatch_search", lambda *args: partial)
+    monkeypatch.setattr(ops.searcher, "_macos_search_exclusions", lambda path: ["Documents"])
 
     result = ops.search("*.txt", path=str(tmp_path), target="files")
 
@@ -107,7 +107,7 @@ def test_native_interrupt_diagnostic_respects_output_stream(local_env, tmp_path,
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
     monkeypatch.setattr(interrupt, "is_interrupted", lambda: True)
 
-    result = ops._run_rg_native(["sh", "-c", "'sleep 30'"], 5, timeout=5, merge_stderr=merge_stderr)
+    result = ops.searcher._run_rg_native(["sh", "-c", "'sleep 30'"], 5, timeout=5, merge_stderr=merge_stderr)
 
     assert result.exit_code == 130
     assert result.stdout == ("\n[Command interrupted]" if merge_stderr else "")
@@ -123,11 +123,11 @@ _SHELL_NOTICES = [
 @pytest.mark.parametrize("stdout,exit_code", _SHELL_NOTICES)
 def test_shell_transport_failure_is_never_partial_file_results(local_env, tmp_path, monkeypatch, stdout, exit_code):
     """Shell transports append notices to stdout; only rg's own exit 2 is partial."""
-    from tools.file_operations_common import ExecuteResult
+    from tools.builtin.files.models import ExecuteResult
 
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
-    monkeypatch.setattr(ops, "_run_rg_bounded", lambda *a, **k: ExecuteResult(stdout=stdout, exit_code=exit_code))
-    result = ops._search_files_rg("*.py", "/repo", 50, 0, rg_executable="rg")
+    monkeypatch.setattr(ops.searcher, "_run_rg_bounded", lambda *a, **k: ExecuteResult(stdout=stdout, exit_code=exit_code))
+    result = ops.searcher._search_files_rg("*.py", "/repo", 50, 0, rg_executable="rg")
     assert result.error
     assert not result.files
     assert not any("[Command" in f for f in (result.files or []))
@@ -135,8 +135,8 @@ def test_shell_transport_failure_is_never_partial_file_results(local_env, tmp_pa
 
 @pytest.mark.parametrize("output_mode", ["files_only", "content", "count"])
 def test_interrupted_content_search_is_an_error_not_a_result(output_mode):
-    from tools.file_operations_common import ExecuteResult
-    from tools.file_operations_search import _parse_search_output
+    from tools.builtin.files.models import ExecuteResult
+    from tools.builtin.files.search import _parse_search_output
 
     result = _parse_search_output(
         ExecuteResult(stdout="/repo/a.py:1:hit\n[Command interrupted]", exit_code=130), output_mode, 50, 0, 0)

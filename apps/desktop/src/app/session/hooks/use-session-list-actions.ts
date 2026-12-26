@@ -63,6 +63,7 @@ import {
   finishSidebarSnapshotRefresh,
   isSidebarSnapshotLive,
   isSidebarSnapshotPainted,
+  isSidebarSnapshotRow,
   markSidebarSnapshotLive,
   sidebarSnapshotScopeForProfile
 } from '@/store/sidebar-snapshot'
@@ -785,7 +786,11 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
 
             committedRecents = next
 
-            return sameCronSignature(prev, next) ? prev : next
+            // Even a display-identical live row must replace a provisional snapshot row.
+            return sameCronSignature(previous, next) &&
+              previous.every((row, index) => isSidebarSnapshotRow(row) === isSidebarSnapshotRow(next[index]))
+              ? previous
+              : next
           })
           recordSessionWindows(recents.sessions, limit, recentsErrors ?? [], fetchConn)
           recordListSliceRefreshCommit('recents', {
@@ -982,8 +987,11 @@ export function useSessionListActions({ profileScope }: UseSessionListActionsArg
       watchSidebarFetchProfile(
         () => profileScopeRef.current,
         () => {
-          void refreshSessions()
-          void refreshMessagingSessions()
+          // refreshSessions() already publishes recents, cron, and messaging for the selected bot;
+          // only fall back to refreshMessagingSessions() if the combined refresh fails.
+          void refreshSessions().catch(() => {
+            void refreshMessagingSessions()
+          })
         }
       ),
     [refreshMessagingSessions, refreshSessions]

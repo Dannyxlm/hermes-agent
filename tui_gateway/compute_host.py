@@ -79,7 +79,8 @@ def _live_mcp_session() -> bool:
 def _host_open_work(server, sid: str, session: dict) -> bool:
     from approval.gate import get_pending_gateway_approval
     from tui_gateway import notification_park
-    from hermes_cli import goals, heartbeat, loops
+    from hermes_cli import heartbeat, loops
+    from hermes_cli.goals.manager import _get_session_db
     from agent.completion_notices.awaiting import awaits_notification
     from terminal_backends.process_registry import process_registry
 
@@ -88,7 +89,7 @@ def _host_open_work(server, sid: str, session: dict) -> bool:
     owners = server._session_process_owners(session)
     warmer = getattr(agent, "_prompt_cache_warmer", None)
     def scheduled():
-        db = goals._get_session_db()
+        db = _get_session_db()
         if db is None:
             return True
         for prefix, model in (("loop:", loops.LoopState), ("heartbeat:", heartbeat.HeartbeatState)):
@@ -316,6 +317,12 @@ class ComputeHost:
             elif isinstance(cancel := params.get("cancel"), dict):
                 withdrawn = server_requests.cancel(sid, str(cancel.get("reason") or "resolved"), method=str(cancel["method"]))
                 response = {"jsonrpc": "2.0", "id": request_id, "result": {"cancelled": withdrawn}}
+            elif isinstance(dismiss := params.get("dismiss_optional_cards"), dict):
+                from approval.schedule_card import dismiss_optional_cards
+                session_rec = server._sessions.get(sid) or {}
+                target_key = str(dismiss.get("session_key") or session_rec.get("session_key") or "")
+                withdrawn = dismiss_optional_cards(target_key) if target_key else 0
+                response = {"jsonrpc": "2.0", "id": request_id, "result": {"dismissed": withdrawn}}
             else:
                 response_frame = params.get("frame") if isinstance(params.get("frame"), dict) else params
                 resolved = server_requests.resolve_response(response_frame, self._transport)
@@ -332,6 +339,9 @@ class ComputeHost:
         try:
             from tui_gateway import server
             session = self._ensure_server_session(server, frame)
+            session["_legacy_mobile_client"] = bool(frame.get("legacy_mobile"))
+            if (notify_cb := session.get("_gateway_notify_cb")) is not None:
+                notify_cb.individual_schedule_cards = session["_legacy_mobile_client"]
             # #101416: the parent already holds this session's active-session lease (claimed in
             # prompt.submit before routing here). Install the inert borrow BEFORE the turn runs, or
             # _admit_prompt_turn re-claims from this child pid and is fenced out by the parent's own
@@ -373,10 +383,16 @@ class ComputeHost:
             # actual disposition, not transcript text, back to the parent-owned queue receipt.
             terminal = {}
             session["_compute_host_transport"] = self._transport
+            # JSON turns the queue's (submission time, text) tuples into lists. Only
+            # queue frames carry this projection; ordinary rich input stays ordinary input.
+            reply = frame.get("goal_reply", "" if frame.get("display_kind") else text)
+            if queued_gen is not None:
+                reply = tuple(reply) if isinstance(reply, list) and "goal_reply" in frame else ()
             accepted = server._run_prompt_submit(
                 request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
                 auto_continue=frame.get("auto_continue", True),
                 interactive_submit=bool(frame.get("interactive_submit", False)),
+                goal_reply=reply,
                 display_metadata=(frame.get("display_metadata")
                                   if isinstance(frame.get("display_metadata"), dict) else None),
                 **({"terminal_callback": terminal.update} if frame.get("queue_input_id") else {}))
@@ -442,8 +458,9 @@ class ComputeHost:
         session["_compute_host_boot_id"] = self._boot_id
         # Read at this turn's admission (``sync_cards_toolset``): the app may have attached since the last.
         session[CLIENT_DRAWS_CARDS] = frame.get(CLIENT_DRAWS_CARDS) is True
-        if isinstance(frame.get("attached_images"), list):
-            session["attached_images"] = list(frame.get("attached_images") or [])
+        for key in ("attached_images", "attached_media"):
+            if isinstance(frame.get(key), list):
+                session[key] = list(frame.get(key) or [])
         # A model switch queued on the host side while this session was busy rides
         # the turn frame; adopt it here so the child's turn thread applies it via
         # _apply_pending_model_switch — in the child the live agent exists.

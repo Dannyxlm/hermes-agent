@@ -15,16 +15,15 @@ import pytest
 
 
 @pytest.fixture()
-def kanban(monkeypatch):
-    home = tempfile.mkdtemp(prefix="kanban_suppression_caps_test_")
+def kanban(monkeypatch, tmp_path):
+    home = str(tmp_path / ".hermes")
     for prof in ("alpha", "beta", "default"):
         os.makedirs(os.path.join(home, "profiles", prof), exist_ok=True)
         with open(os.path.join(home, "profiles", prof, "config.yaml"), "w") as fh:
             fh.write("{}\n")
     monkeypatch.setenv("HERMES_HOME", home)
-    for mod in list(sys.modules.keys()):
-        if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
-            del sys.modules[mod]
+    monkeypatch.setenv("HERMES_KANBAN_HOME", home)
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
     from hermes_cli import kanban_db, kanban_db_connect, kanban_db_dispatch
     with kanban_db_connect.connect_closing():
         kanban_db.create_board(slug="default", name="Test")

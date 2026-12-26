@@ -533,6 +533,7 @@ def slice_project_page(
         "icon": full_node.get("icon"),
         "isAuto": bool(full_node.get("isAuto", False)),
         "isNoProject": bool(full_node.get("isNoProject", False)),
+        **({"folders": full_node["folders"]} if "folders" in full_node else {}),
         "sessionCount": int(full_node.get("sessionCount", 0)),
         "settledCount": int(full_node.get("settledCount", 0)),
         "lastActive": float(full_node.get("lastActive", 0.0)),

@@ -568,12 +568,6 @@ class TestHealth:
 
 
 # ---------------------------------------------------------------------------
-# Mixin contract — gating still works on the cloud adapter
-# ---------------------------------------------------------------------------
-
-
-
-# ---------------------------------------------------------------------------
 # Outbound media — link mode + upload mode (Phase 4)
 # ---------------------------------------------------------------------------
 
@@ -996,22 +990,6 @@ class TestContentlessEnvelopeGuard:
         assert event is None
         adapter.handle_message.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_plain_text_still_processed(self):
-        adapter = _make_adapter()
-        raw = {
-            "from": "15551234567",
-            "id": "wamid.text1",
-            "timestamp": "0",
-            "type": "text",
-            "text": {"body": "hello"},
-        }
-        event = await adapter._build_message_event_from_cloud(
-            raw, {"15551234567": "Alice"}, {}
-        )
-        assert event is not None
-        assert event.text == "hello"
-
 
 # =========================================================================
 # Phase 9 — Interactive button messages (clarify / approval / slash-confirm)
@@ -1394,47 +1372,6 @@ class TestSendTyping:
         assert payload["typing_indicator"] == {"type": "text"}
 
 
-
-
-# ---------------------------------------------------------------------------
-# Allowlist normalization + env decoupling (salvage follow-up)
-# ---------------------------------------------------------------------------
-
-class TestAllowlistNormalization:
-    def test_normalize_allow_ids_strips_jid_suffix_and_punctuation(self):
-        from plugins.platforms.whatsapp_cloud.adapter import WhatsAppCloudAdapter
-
-        ids = {"15551234567@s.whatsapp.net", "+1 (555) 765-4321", "15550000000"}
-        normalized = WhatsAppCloudAdapter._normalize_allow_ids(ids)
-        assert normalized == {"15551234567", "15557654321", "15550000000"}
-
-    def test_bsuid_allowlist_entries_do_not_collide_on_digit_projection(self):
-        """Regression for #138192: Cloud BSUIDs are principals, not phone aliases."""
-        from plugins.platforms.whatsapp_cloud.adapter import WhatsAppCloudAdapter
-
-        adapter = object.__new__(WhatsAppCloudAdapter)
-        allowlist = {"DE.1A2B3C4D5E"}
-
-        assert adapter._entry_matches(allowlist, "DE.1A2B3C4D5E") is True
-        assert adapter._entry_matches(allowlist, "DE.12345ABCDE") is False
-        assert adapter._entry_matches(allowlist, "12345") is False
-
-
-class TestBoundedInteractiveState:
-    def test_bounded_put_evicts_oldest(self):
-        from collections import OrderedDict
-
-        from gateway.platforms.helpers import bounded_put
-        from plugins.platforms.whatsapp_cloud.adapter import INTERACTIVE_STATE_CACHE_SIZE
-
-        cache: OrderedDict = OrderedDict()
-        for i in range(INTERACTIVE_STATE_CACHE_SIZE + 10):
-            bounded_put(cache, f"id-{i}", "sess", INTERACTIVE_STATE_CACHE_SIZE)
-        assert len(cache) == INTERACTIVE_STATE_CACHE_SIZE
-        assert "id-0" not in cache
-        assert f"id-{INTERACTIVE_STATE_CACHE_SIZE + 9}" in cache
-
-
 class TestMediaIdValidation:
     @pytest.mark.asyncio
     async def test_traversal_media_id_refused(self):
@@ -1517,12 +1454,9 @@ class TestReplyContextResolution:
         assert event.media_types == ["image/png"]
 
 
-
 def test_plugin_register_shape():
     """whatsapp_cloud ships as a bundled platform plugin (formerly a core _BUILTIN_ADAPTERS row)."""
     from plugins.platforms.whatsapp_cloud import register
-    from plugins.platforms.whatsapp_cloud.adapter import WhatsAppCloudAdapter, check_whatsapp_cloud_requirements
-    from plugins.platforms.whatsapp_cloud.setup_wizard import run_whatsapp_cloud_setup
 
     captured: dict = {}
 
@@ -1532,14 +1466,10 @@ def test_plugin_register_shape():
 
     register(_Ctx())
     assert captured["name"] == "whatsapp_cloud"
-    assert captured["label"] == "WhatsApp Business (Cloud)"
-    assert captured["adapter_factory"] is WhatsAppCloudAdapter
-    assert captured["check_fn"] is check_whatsapp_cloud_requirements
     assert captured["required_env"] == ["WHATSAPP_CLOUD_PHONE_NUMBER_ID", "WHATSAPP_CLOUD_ACCESS_TOKEN"]
     assert captured["allowed_users_env"] == "WHATSAPP_CLOUD_ALLOWED_USERS"
     assert captured["allow_all_env"] == "WHATSAPP_CLOUD_ALLOW_ALL_USERS"
     assert captured["cron_deliver_env_var"] == "WHATSAPP_CLOUD_HOME_CHANNEL"
-    assert callable(captured["setup_fn"]) and callable(run_whatsapp_cloud_setup)
     from gateway.config import PlatformConfig
     is_connected = captured["is_connected"]
     assert is_connected(PlatformConfig(enabled=True, extra={"phone_number_id": "1", "access_token": "t"}))

@@ -468,6 +468,11 @@ def _taken_kind(user_text: str, offered: str) -> Optional[str]:
     return None
 
 
+def _taken(user_text: str, offered: str) -> bool:
+    """True when ``user_text`` starts with ``offered`` on a word boundary (accepted, maybe extended)."""
+    return _taken_kind(user_text, offered) is not None
+
+
 def _append_telemetry_record(record: dict[str, Any]) -> None:
     from hermes_cli.config import cfg_get, load_config_readonly
 

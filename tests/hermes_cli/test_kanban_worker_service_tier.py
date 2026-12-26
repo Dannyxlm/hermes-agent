@@ -41,6 +41,7 @@ def _load_worker(monkeypatch, home, env):
     import cli
     from hermes_cli.cli_config_load import load_cli_config, _parse_service_tier_config
 
+    monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(cli, "_hermes_home", home)
     for key in ("HERMES_KANBAN_TASK", "_HERMES_KANBAN_SERVICE_TIER"):
         monkeypatch.delenv(key, raising=False)

@@ -23,7 +23,12 @@ import os
 import re
 import threading
 import time
+import zlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -39,12 +44,19 @@ DEFAULT_TIERS = frozenset({"official", "verified"})
 # Browse taxonomy for the catalog page / picker. Entries without one land on the Desktop shelf
 # (the common case for community submissions); "general" is for plugins that fit no shelf.
 CATALOG_CATEGORIES = ("desktop", "memory", "platform", "web", "tools", "voice", "automation", "models", "general")
-LIVE_CATALOG_URL = "https://hermes-agent.nousresearch.com/docs/api/plugin-catalog.json"
+# Tried in order. deploy-site.yml mirrors the docs feed to hermes-assets after every Pages deploy.
+LIVE_CATALOG_URLS = (
+    "https://hermes-assets.nousresearch.com/api/plugin-catalog.json",
+    "https://hermes-agent.nousresearch.com/docs/api/plugin-catalog.json",
+)
 LIVE_CATALOG_TTL_SECONDS = 6 * 60 * 60
 # Offline pins expire, but cached removals remain a permanent kill list.
 LIVE_CATALOG_MAX_STALE_SECONDS = 24 * 60 * 60
 LIVE_CATALOG_FAILURE_TTL_SECONDS = 60.0
 _REQUEST_TIMEOUT = 5.0
+# Wall-clock budget for one whole live-catalog download (~2 MB gzipped: about 35 KB/s). Past it the
+# fetch fails like any other, so a trickling response cannot hold a gateway tick or `plugins update`.
+_DOWNLOAD_DEADLINE_SECONDS = 60.0
 # The published doc passed 2 MiB on 2026-11-09 (2,109,306 bytes for 1,268 entries, about 1.7 KB each), and a
 # client that refuses it silently installs its own in-tree pins and misses newer removals. 16 MiB leaves
 # room for roughly 9,000 entries while still bounding a hostile or broken response.
@@ -52,7 +64,8 @@ _MAX_LIVE_BYTES = 16 * 1024 * 1024
 # The docs host 301s the document to GitHub Pages. A redirect anywhere else (or to plain http) is
 # refused: the document names the repo + sha every catalog install clones, so its integrity rests on
 # HTTPS to hosts Nous publishes to, and an open redirect must not extend that trust to a third host.
-_LIVE_CATALOG_HOSTS = frozenset({"hermes-agent.nousresearch.com", "nousresearch.github.io"})
+_LIVE_CATALOG_HOSTS = frozenset({
+    "hermes-assets.nousresearch.com", "hermes-agent.nousresearch.com", "nousresearch.github.io"})
 _MAX_LIVE_REDIRECTS = 5
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -152,6 +165,9 @@ class PluginCatalogEntry:
     known_issues: list[str] = field(default_factory=list)  # #124058: informational; drivers come from plugin-catalog/*.yaml
     # Maintainer-set: scanner findings reviewed at ``sha`` that stop counting toward the scan verdict there.
     reviewed_scan_findings: tuple[ReviewedScanFinding, ...] = ()
+    # Lookup-time, not catalog data: True when the live catalog could not be read and this entry is the
+    # copy shipped with the checkout (see ``plugins_cmd_catalog.stale_catalog_pin``).
+    shipped_fallback: bool = field(default=False, compare=False)
 
     @property
     def install_identifier(self) -> str:
@@ -298,6 +314,7 @@ _LIVE_CATALOG_CACHE_LOCK = threading.Lock()
 _LIVE_CATALOG_CACHE: dict[tuple, tuple[PluginCatalogEntry, ...]] = {}
 _CATEGORY_LIVE_CACHE: dict[tuple, tuple[PluginCatalogEntry, ...]] = {}
 _LIVE_CATALOG_CACHE_MAX = 8
+_CATEGORY_LIVE_CACHE_MAX = 32
 _REMOVED_CACHE_LOCK = threading.Lock()
 _REMOVED_YAML_CACHE: dict[Path, tuple[tuple, tuple[RemovedEntry, ...]]] = {}
 _LIVE_REMOVED_CACHE: dict[tuple, tuple[RemovedEntry, ...]] = {}
@@ -334,6 +351,7 @@ def _clone_entry(entry: PluginCatalogEntry) -> PluginCatalogEntry:
         ),
         known_issues=list(entry.known_issues),
         reviewed_scan_findings=entry.reviewed_scan_findings,
+        shipped_fallback=entry.shipped_fallback,
     )
 
 
@@ -685,11 +703,44 @@ def _stale_live_cache(cache: Path) -> Optional[dict[str, Any]]:
 
 
 def _download_live_catalog(httpx: Any) -> bytes:
-    """Body of :data:`LIVE_CATALOG_URL`, following redirects only onto :data:`_LIVE_CATALOG_HOSTS`
-    over HTTPS and refusing a decoded body past :data:`_MAX_LIVE_BYTES` (see :func:`_read_capped`)."""
-    url = LIVE_CATALOG_URL
+    return download_published_json(httpx, LIVE_CATALOG_URLS, _check_live_payload, _DOWNLOAD_DEADLINE_SECONDS)
+
+
+def download_published_json(httpx: Any, urls: tuple[str, ...], check: Callable[[bytes], None],
+                            budget_seconds: float) -> bytes:
+    """Body of the first of *urls* that answers with a document *check* accepts, following redirects only
+    onto :data:`_LIVE_CATALOG_HOSTS` over HTTPS and refusing a decoded body past :data:`_MAX_LIVE_BYTES`
+    (see :func:`_read_capped`). The whole download, every URL and redirect included, has
+    *budget_seconds*: httpx's timeout bounds each read, so a body trickling in under
+    it would otherwise hold the caller for minutes."""
+    deadline = time.monotonic() + budget_seconds
+    failure: Exception = ValueError("live catalog: no URL configured")
+    for url in urls:
+        try:
+            body = _download_from(httpx, url, deadline, budget_seconds)
+            # A mirror answering 200 with a broken document must not stop the next URL being tried.
+            check(body)
+            return body
+        except (httpx.HTTPError, OSError, ValueError, zlib.error) as exc:
+            logger.debug("Plugin catalog: %s failed: %s", url, exc)
+            failure = exc
+    raise failure
+
+
+def _check_live_payload(body: bytes) -> None:
+    """Raise ValueError unless *body* is a catalog document: a JSON object with an ``entries`` list."""
+    data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise ValueError("unexpected live catalog payload")
+
+
+def _download_from(httpx: Any, url: str, deadline: float, budget_seconds: float) -> bytes:
     for _hop in range(_MAX_LIVE_REDIRECTS + 1):
-        with httpx.stream("GET", url, headers={"Accept-Encoding": "gzip"}, timeout=_REQUEST_TIMEOUT,
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:  # no further URL or redirect once the time is used up
+            raise TimeoutError(f"live catalog download exceeded {budget_seconds:g}s")
+        timeout = min(_REQUEST_TIMEOUT, remaining)
+        with httpx.stream("GET", url, headers={"Accept-Encoding": "gzip"}, timeout=timeout,
                           follow_redirects=False) as resp:
             if resp.next_request is not None:
                 target = resp.next_request.url
@@ -698,25 +749,27 @@ def _download_live_catalog(httpx: Any) -> bytes:
                 url = str(target)
                 continue
             resp.raise_for_status()
-            return _read_capped(resp)
+            return _read_capped(resp, deadline, budget_seconds)
     raise ValueError("live catalog: too many redirects")
 
 
-def _read_capped(resp: Any) -> bytes:
-    """Read the body while holding at most :data:`_MAX_LIVE_BYTES` (+1) decoded bytes in memory.
+def _read_capped(resp: Any, deadline: float, budget_seconds: float = _DOWNLOAD_DEADLINE_SECONDS) -> bytes:
+    """Read the body while holding at most :data:`_MAX_LIVE_BYTES` (+1) decoded bytes in memory, and
+    give up once ``time.monotonic()`` passes *deadline*.
 
     httpx's own decoder (``iter_bytes``) inflates each wire chunk whole and chains stacked
     encodings, so a 64 KB gzip chunk could expand to 64 MiB before any size check. The raw bytes are
     inflated here with a ``max_length`` bound instead; only ``identity`` and one ``gzip`` layer (all
     we ask for) are accepted."""
-    import zlib
-
     encoding = resp.headers.get("content-encoding", "identity").strip().lower()
     if encoding not in ("identity", "gzip"):
         raise ValueError(f"live catalog: unsupported content-encoding {encoding!r}")
     inflate = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
     body = bytearray()
     raw_len = 0
+    late = f"live catalog download exceeded {budget_seconds:g}s"
+    if time.monotonic() > deadline:
+        raise TimeoutError(late)
     for chunk in resp.iter_raw():
         raw_len += len(chunk)
         if inflate is None:
@@ -726,6 +779,10 @@ def _read_capped(resp: Any) -> bytes:
             chunk = inflate.unconsumed_tail
         if len(body) > _MAX_LIVE_BYTES or raw_len > _MAX_LIVE_BYTES:
             raise ValueError("live catalog payload too large")
+        if time.monotonic() > deadline:
+            raise TimeoutError(late)
+    if time.monotonic() > deadline:  # the end of the body arrived late
+        raise TimeoutError(late)
     if inflate is not None and not inflate.eof:
         raise ValueError("live catalog: truncated gzip body")
     return bytes(body)
@@ -855,7 +912,7 @@ def entries_from_live_payload(data: Any) -> Optional[list[PluginCatalogEntry]]:
     if not isinstance(raw_entries, list) or not raw_entries:
         return None
     entries = [e for i, raw in enumerate(raw_entries)
-               if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URL}#{i}")) is not None]
+               if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}")) is not None]
     if not entries:
         return None
     in_tree = {e.name: e for e in load_catalog()}
@@ -894,9 +951,37 @@ def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[l
     return entries_from_live_payload(data)
 
 
+# One snapshot for the kill list, pin checks and re-pins in a manual operation.
+# Resolve lazily: a check without catalog installs needs no network request.
+_update_catalog: ContextVar[Callable[[], Optional[dict[str, Any]]] | None] = ContextVar(
+    "plugin_update_catalog", default=None)
+
+
+@contextmanager
+def refresh_catalog_once() -> Iterator[None]:
+    """Nested updates share the batch's first fetch, including its offline fallback."""
+    if _update_catalog.get() is not None:
+        yield
+        return
+    token = _update_catalog.set(cache(lambda: fetch_live_catalog(force=True)))
+    try:
+        yield
+    finally:
+        _update_catalog.reset(token)
+
+
+def _catalog_payload() -> Optional[dict[str, Any]]:
+    return (_update_catalog.get() or fetch_live_catalog)()
+
+
+def _shipped_fallback_tuple(entries: tuple[PluginCatalogEntry, ...]) -> tuple[PluginCatalogEntry, ...]:
+    return tuple(dataclasses.replace(e, shipped_fallback=True) for e in entries)
+
+
 def _load_catalog_live_tuple() -> tuple[PluginCatalogEntry, ...]:
     unpatched = (
-        load_catalog is _ORIG_LOAD_CATALOG
+        _update_catalog.get() is None
+        and load_catalog is _ORIG_LOAD_CATALOG
         and fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG
         and entries_from_live_payload is _ORIG_ENTRIES_FROM_LIVE_PAYLOAD
         and in_tree_catalog_time is _ORIG_IN_TREE_CATALOG_TIME
@@ -906,38 +991,40 @@ def _load_catalog_live_tuple() -> tuple[PluginCatalogEntry, ...]:
     if unpatched:
         from utils import file_cache_version
 
-        cache = _live_cache_path()
+        cache_path = _live_cache_path()
         cache_sig = None
         cache_mode = None
         now = time.time()
         try:
-            st = cache.stat()
+            st = cache_path.stat()
             if (now - st.st_mtime) < LIVE_CATALOG_TTL_SECONDS:
                 cache_mode = "fresh"
-                cache_sig = file_cache_version(cache, st=st)
+                cache_sig = file_cache_version(cache_path, st=st)
             elif now < _live_fetch_failed_until:
                 cache_mode = "stale_failed"
-                cache_sig = file_cache_version(cache, st=st)
+                cache_sig = file_cache_version(cache_path, st=st)
         except OSError:
             if now < _live_fetch_failed_until:
-                return _load_catalog_tuple()
+                return _shipped_fallback_tuple(_load_catalog_tuple())
         if cache_mode is not None:
             tree_root = get_catalog_dir()
             tree_sig = _scan_catalog_dir(tree_root, need_paths=False)[1] if tree_root.is_dir() else ()
-            live_key = (cache_mode, str(cache), cache_sig, str(tree_root), tree_sig, LIVE_CATALOG_URL, in_tree_catalog_time())
+            live_key = (cache_mode, str(cache_path), cache_sig, str(tree_root), tree_sig, LIVE_CATALOG_URLS, in_tree_catalog_time())
             with _LIVE_CATALOG_CACHE_LOCK:
                 cached_live = _LIVE_CATALOG_CACHE.get(live_key)
                 if cached_live is not None:
                     return cached_live
-            merged = entries_from_live_payload(fetch_live_catalog())
-            frozen = tuple(merged) if merged is not None else _load_catalog_tuple()
+            merged = entries_from_live_payload(_catalog_payload())
+            frozen = tuple(merged) if merged is not None else _shipped_fallback_tuple(_load_catalog_tuple())
             with _LIVE_CATALOG_CACHE_LOCK:
                 if len(_LIVE_CATALOG_CACHE) >= _LIVE_CATALOG_CACHE_MAX:
                     _LIVE_CATALOG_CACHE.clear()
                 _LIVE_CATALOG_CACHE[live_key] = frozen
             return frozen
-    merged = entries_from_live_payload(fetch_live_catalog())
-    return tuple(merged) if merged is not None else _load_catalog_tuple()
+    merged = entries_from_live_payload(_catalog_payload())
+    if merged is not None:
+        return tuple(merged)
+    return tuple(dataclasses.replace(e, shipped_fallback=True) for e in load_catalog())
 
 
 def _load_catalog_live_readonly() -> tuple[PluginCatalogEntry, ...] | list[PluginCatalogEntry]:
@@ -972,11 +1059,11 @@ def _entries_from_live_payload_for_category(
     ]
     entries = [
         e for i, raw in matched_raw
-        if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URL}#{i}")) is not None and e.category == category
+        if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}")) is not None and e.category == category
     ]
     if not entries:
         valid_any = any(
-            entry_from_mapping(raw, f"{LIVE_CATALOG_URL}#{i}") is not None
+            entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}") is not None
             for i, raw in enumerate(raw_entries)
         )
         return [] if valid_any else None
@@ -998,11 +1085,11 @@ def load_catalog_cached_for_category(
     if load_catalog_cached is not _ORIG_LOAD_CATALOG_CACHED:
         cached = load_catalog_cached(max_age)
         return None if cached is None else [e for e in cached if e.category == category]
-    cache = _live_cache_path()
+    cache_path = _live_cache_path()
     try:
-        if time.time() - cache.stat().st_mtime >= max_age:
+        if time.time() - cache_path.stat().st_mtime >= max_age:
             return None
-        data = json.loads(cache.read_text(encoding="utf-8-sig"))
+        data = json.loads(cache_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     return _entries_from_live_payload_for_category(data, category)
@@ -1012,7 +1099,8 @@ def _load_catalog_live_category_tuple(category: str) -> tuple[PluginCatalogEntry
     if load_catalog_live is not _ORIG_LOAD_CATALOG_LIVE:
         return tuple(e for e in load_catalog_live() if e.category == category)
     unpatched = (
-        load_catalog is _ORIG_LOAD_CATALOG
+        _update_catalog.get() is None
+        and load_catalog is _ORIG_LOAD_CATALOG
         and fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG
         and entries_from_live_payload is _ORIG_ENTRIES_FROM_LIVE_PAYLOAD
         and in_tree_catalog_time is _ORIG_IN_TREE_CATALOG_TIME
@@ -1022,41 +1110,41 @@ def _load_catalog_live_category_tuple(category: str) -> tuple[PluginCatalogEntry
     if unpatched:
         from utils import file_cache_version
 
-        cache = _live_cache_path()
+        cache_path = _live_cache_path()
         cache_sig = None
         cache_mode = None
         now = time.time()
         try:
-            st = cache.stat()
+            st = cache_path.stat()
             if (now - st.st_mtime) < LIVE_CATALOG_TTL_SECONDS:
                 cache_mode = "fresh"
-                cache_sig = file_cache_version(cache, st=st)
+                cache_sig = file_cache_version(cache_path, st=st)
             elif now < _live_fetch_failed_until:
                 cache_mode = "stale_failed"
-                cache_sig = file_cache_version(cache, st=st)
+                cache_sig = file_cache_version(cache_path, st=st)
         except OSError:
             if now < _live_fetch_failed_until:
-                return _load_catalog_category_tuple(category)
+                return _shipped_fallback_tuple(_load_catalog_category_tuple(category))
         if cache_mode is not None:
             tree_root = get_catalog_dir()
             tree_sig = _scan_catalog_dir(tree_root, need_paths=False)[1] if tree_root.is_dir() else ()
             live_key = (
-                category, cache_mode, str(cache), cache_sig, str(tree_root), tree_sig,
-                LIVE_CATALOG_URL, in_tree_catalog_time(),
+                category, cache_mode, str(cache_path), cache_sig, str(tree_root), tree_sig,
+                LIVE_CATALOG_URLS, in_tree_catalog_time(),
             )
             with _LIVE_CATALOG_CACHE_LOCK:
                 cached_live = _CATEGORY_LIVE_CACHE.get(live_key)
                 if cached_live is not None:
                     return cached_live
-            merged = _entries_from_live_payload_for_category(fetch_live_catalog(), category)
-            frozen = tuple(merged) if merged is not None else _load_catalog_category_tuple(category)
+            merged = _entries_from_live_payload_for_category(_catalog_payload(), category)
+            frozen = tuple(merged) if merged is not None else _shipped_fallback_tuple(_load_catalog_category_tuple(category))
             with _LIVE_CATALOG_CACHE_LOCK:
-                if len(_CATEGORY_LIVE_CACHE) >= _LIVE_CATALOG_CACHE_MAX:
+                if len(_CATEGORY_LIVE_CACHE) >= _CATEGORY_LIVE_CACHE_MAX:
                     _CATEGORY_LIVE_CACHE.clear()
                 _CATEGORY_LIVE_CACHE[live_key] = frozen
             return frozen
-    merged = _entries_from_live_payload_for_category(fetch_live_catalog(), category)
-    return tuple(merged) if merged is not None else _load_catalog_category_tuple(category)
+    merged = _entries_from_live_payload_for_category(_catalog_payload(), category)
+    return tuple(merged) if merged is not None else _shipped_fallback_tuple(_load_catalog_category_tuple(category))
 
 
 def load_catalog_live_for_category(category: str) -> list[PluginCatalogEntry]:
@@ -1079,15 +1167,15 @@ def _with_curated_fields(live: PluginCatalogEntry, tree: Optional[PluginCatalogE
 
 
 def live_removed_list() -> list[RemovedEntry]:
-    if fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG:
+    if _update_catalog.get() is None and fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG:
         from utils import file_cache_version
 
-        cache = _live_cache_path()
+        cache_path = _live_cache_path()
         now = time.time()
         try:
-            st = cache.stat()
+            st = cache_path.stat()
             if (now - st.st_mtime) < LIVE_CATALOG_TTL_SECONDS or now < _live_fetch_failed_until:
-                key = (str(cache), file_cache_version(cache, st=st))
+                key = (str(cache_path), file_cache_version(cache_path, st=st))
                 with _REMOVED_CACHE_LOCK:
                     cached = _LIVE_REMOVED_CACHE.get(key)
                     if cached is not None:
@@ -1095,18 +1183,18 @@ def live_removed_list() -> list[RemovedEntry]:
         except OSError:
             if now < _live_fetch_failed_until:
                 return []
-    data = fetch_live_catalog()
+    data = _catalog_payload()
     entries = tuple(_removed_from_list(data.get("removed")) if data else ())
-    if fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG:
+    if _update_catalog.get() is None and fetch_live_catalog is _ORIG_FETCH_LIVE_CATALOG:
         from utils import file_cache_version
 
-        cache = _live_cache_path()
+        cache_path = _live_cache_path()
         try:
-            sig = file_cache_version(cache)
+            sig = file_cache_version(cache_path)
         except OSError:
             sig = None
         if sig is not None:
-            key = (str(cache), sig)
+            key = (str(cache_path), sig)
             with _REMOVED_CACHE_LOCK:
                 if len(_LIVE_REMOVED_CACHE) >= _REMOVED_CACHE_MAX:
                     _LIVE_REMOVED_CACHE.clear()

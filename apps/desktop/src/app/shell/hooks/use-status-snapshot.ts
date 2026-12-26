@@ -1,19 +1,14 @@
 import { useEffect, useState } from 'react'
 
 import { getStatus } from '@/hermes'
-import { type I18nContextValue, useI18n } from '@/i18n'
 import { queryClient } from '@/lib/query-client'
 import { evaluateRuntimeReadiness, type RuntimeReadinessResult } from '@/lib/runtime-readiness'
 import { isSignedOutStatus } from '@/lib/signed-out-status'
-import { $freeTierStatus, refreshFreeTierStatus, setFreeTierRoute } from '@/store/free-tier'
+import { refreshFreeTierStatus, resetFreeTierStatus, setFreeTierRoute } from '@/store/free-tier'
 import { $setupReadyTick } from '@/store/live-sync'
-import { dismissNotification, notify } from '@/store/notifications'
 import { $desktopOnboarding, isLocalRuntimeUnavailable, settleLocalRuntimeNotice } from '@/store/onboarding'
 import { $currentModel } from '@/store/session'
-import {
-  hasMessagingGatewayPlatform,
-  setMessagingGatewayPlatformsEnabled
-} from '@/store/sidebar-messaging'
+import { hasMessagingGatewayPlatform, setMessagingGatewayPlatformsEnabled } from '@/store/sidebar-messaging'
 import type { StatusResponse } from '@/types/hermes'
 
 // Shared query key for `/api/status` snapshots (`staleTime: 30_000`).
@@ -22,8 +17,11 @@ export const STATUS_SNAPSHOT_STALE_MS = 30_000
 
 // Statusbar health is ambient chrome, not live data — nothing the user acts on
 // within seconds. 60s + an actively-viewed check keeps traffic low; focus and
-// visibility listeners refresh immediately on return.
+// visibility listeners refresh on return unless the last read is still fresh.
 const REFRESH_MS = 60_000
+// A return (focus + visibilitychange fire together; alt-tab bursts repeat them)
+// within this long of a successful read reuses it instead of re-reading.
+const RETURN_FRESH_MS = 20_000
 
 // Re-check delays while the local model server stays down. Each check of an enabled server asks the
 // backend to boot it and waits up to ~8 s; a server that cannot boot (no staged model, crashing
@@ -46,7 +44,6 @@ interface Subscriber {
   gatewayState: string | undefined
   onChange: (value: StatusSnapshotValue) => void
   requestGateway: GatewayRequester
-  warningMessage: string
 }
 
 class StatusScopeCoordinator {
@@ -54,11 +51,16 @@ class StatusScopeCoordinator {
   private statusSnapshot: StatusResponse | null = null
   private inferenceStatus: RuntimeReadinessResult | null = null
   private timer: number | undefined
-  private sharedProfileWarning = false
-  private sharedProfileNoticeId: string | undefined
   private readinessAnswered = false
   private localDownStreak = 0
   private localRecheckAt = 0
+  private statusReadAt = -Infinity
+  private statusReading = false
+  // Readiness keeps its own clock and one shared in-flight round: a fresh
+  // status (a status-only tick) says nothing about how old the verdict is.
+  private readinessReadAt = -Infinity
+  private readinessReading: Promise<void> | null = null
+  private readinessRerun = false
   private disposed = false
   private lastGatewayState: string | undefined
   private refreshPromise: Promise<void> | null = null
@@ -113,6 +115,8 @@ class StatusScopeCoordinator {
   }
 
   private publishInferenceStatus(next: RuntimeReadinessResult | null): void {
+    // A down local model server is not settled: it may be starting, so the tick keeps checking,
+    // on a growing gap.
     const localDown = next !== null && isLocalRuntimeUnavailable(next)
     this.readinessAnswered = next !== null && !localDown
 
@@ -132,6 +136,9 @@ class StatusScopeCoordinator {
   }
 
   private isViewed(): boolean {
+    // macOS commonly leaves an occluded BrowserWindow `visible`; focus is
+    // the missing signal that prevents status + readiness RPCs while the
+    // user is working in another app.
     return document.visibilityState === 'visible' && document.hasFocus()
   }
 
@@ -149,7 +156,36 @@ class StatusScopeCoordinator {
     }
   }
 
-  private async refreshReadiness(): Promise<void> {
+  // Inference readiness + the free-tier verdict. Returns share a pending round;
+  // a change signal (`setup.ready`, OAuth success) may postdate that round's
+  // reads, so it queues one more after it.
+  private refreshReadiness(change = false): Promise<void> {
+    if (this.effectiveGatewayState() !== 'open') {
+      return Promise.resolve()
+    }
+
+    this.readinessReadAt = Date.now()
+
+    if (this.readinessReading) {
+      this.readinessRerun ||= change
+
+      return this.readinessReading
+    }
+
+    this.readinessReading = this.readReadiness().finally(() => {
+      this.readinessReading = null
+
+      if (this.readinessRerun && !this.disposed && this.subscribers.size > 0) {
+        this.readinessRerun = false
+
+        return this.refreshReadiness()
+      }
+    })
+
+    return this.readinessReading
+  }
+
+  private async readReadiness(): Promise<void> {
     const subscriber = this.primarySubscriber()
 
     if (!subscriber || this.effectiveGatewayState() !== 'open') {
@@ -205,6 +241,8 @@ class StatusScopeCoordinator {
     }
 
     const run = async () => {
+      this.statusReading = true
+
       try {
         if (invalidate) {
           void queryClient.invalidateQueries({ queryKey: this.queryKey(), exact: true })
@@ -216,7 +254,8 @@ class StatusScopeCoordinator {
             queryKey: this.queryKey(),
             staleTime: STATUS_SNAPSHOT_STALE_MS
           }),
-          readiness ? this.refreshReadiness() : Promise.resolve()
+          // Only the OAuth-success path forces; it is a change signal.
+          readiness ? this.refreshReadiness(force) : Promise.resolve()
         ])
 
         if (this.disposed || this.subscribers.size === 0) {
@@ -225,24 +264,14 @@ class StatusScopeCoordinator {
 
         if (statusResult.status === 'fulfilled' && !isSignedOutStatus(statusResult.value)) {
           const next = statusResult.value
+          this.statusReadAt = Date.now()
           this.statusSnapshot =
             JSON.stringify(this.statusSnapshot) === JSON.stringify(next) ? this.statusSnapshot : next
           setMessagingGatewayPlatformsEnabled(hasMessagingGatewayPlatform(next.gateway_platforms))
-          const warning = Boolean(next.shared_profile_warning)
-          const warningMessage = this.primarySubscriber()?.warningMessage ?? ''
-
-          if (warning !== this.sharedProfileWarning) {
-            if (this.sharedProfileNoticeId) {
-              dismissNotification(this.sharedProfileNoticeId)
-            }
-
-            this.sharedProfileWarning = warning
-            this.sharedProfileNoticeId = warning && warningMessage ? notify({ kind: 'warning', message: warningMessage }) : undefined
-          }
-
           this.publishState()
         }
       } finally {
+        this.statusReading = false
         let queuedReadinessForce: boolean | null = null
 
         if (this.refreshPromise === promise) {
@@ -280,22 +309,43 @@ class StatusScopeCoordinator {
     setMessagingGatewayPlatformsEnabled(false)
     this.inferenceStatus = null
     this.readinessAnswered = false
+    this.statusReadAt = -Infinity
+    this.statusReading = false
+    this.readinessReadAt = -Infinity
+    this.readinessReading = null
+    this.readinessRerun = false
     this.resetLocalBackoff()
 
+    // The free-tier verdict belongs to one profile too. Drop it on a real switch
+    // only: a flap on the same scope keeps the last answer (refreshFreeTierStatus).
     if (freeTierScope !== undefined && freeTierScope !== this.scope) {
-      $freeTierStatus.set(null)
+      resetFreeTierStatus()
     }
 
     freeTierScope = this.scope
 
     const onReturn = () => {
-      if (this.isViewed() && !this.disposed && this.subscribers.size > 0) {
-        this.clearTimer()
-        void this.refresh({ readiness: true })
+      if (!this.isViewed() || this.disposed || this.subscribers.size === 0) {
+        return
       }
+
+      // Each half answers the return on its own clock; a read in flight (or one
+      // younger than RETURN_FRESH_MS) already answers it.
+      const now = Date.now()
+
+      if (this.readinessDue() || now - this.readinessReadAt >= RETURN_FRESH_MS) {
+        void this.refreshReadiness()
+      }
+
+      if (this.statusReading || now - this.statusReadAt < RETURN_FRESH_MS) {
+        return
+      }
+
+      this.clearTimer()
+      void this.refresh({ readiness: false })
     }
 
-    const unsubscribeSetupReady = $setupReadyTick.listen(() => void this.refreshReadiness())
+    const unsubscribeSetupReady = $setupReadyTick.listen(() => void this.refreshReadiness(true))
     const unsubscribeModel = $currentModel.listen(this.resetLocalBackoff)
 
     let lastFlowStatus = $desktopOnboarding.get().flow.status
@@ -331,14 +381,12 @@ class StatusScopeCoordinator {
     this.refreshIncludesReadiness = false
     this.pendingReadiness = false
     this.pendingForce = false
+    this.statusReading = false
+    this.readinessReading = null
+    this.readinessRerun = false
     this.unsubscribers.forEach(fn => fn())
     this.unsubscribers = []
     this.clearTimer()
-
-    if (this.sharedProfileNoticeId) {
-      dismissNotification(this.sharedProfileNoticeId)
-      this.sharedProfileNoticeId = undefined
-    }
   }
 
   addSubscriber(subscriber: Subscriber, gatewayStateChanged = false): () => void {
@@ -404,8 +452,6 @@ export function useStatusSnapshot(
   requestGateway: GatewayRequester,
   gatewayScope: string = ''
 ): { inferenceStatus: RuntimeReadinessResult | null; statusSnapshot: StatusResponse | null } {
-  const { t }: I18nContextValue = useI18n()
-  const warningMessage: string = t.notifications.sharedProfileWarning
   const [state, setState] = useState<StatusSnapshotValue>({
     inferenceStatus: null,
     statusSnapshot: null
@@ -430,14 +476,13 @@ export function useStatusSnapshot(
         gatewayState,
         onChange: next =>
           setState(prev =>
-            prev.inferenceStatus === next.inferenceStatus && prev.statusSnapshot === next.statusSnapshot ? prev : next
+            prev.statusSnapshot === next.statusSnapshot && prev.inferenceStatus === next.inferenceStatus ? prev : next
           ),
-        requestGateway,
-        warningMessage
+        requestGateway
       },
       gatewayStateChanged
     )
-  }, [gatewayScope, gatewayState, instanceKey, requestGateway, warningMessage])
+  }, [gatewayScope, gatewayState, instanceKey, requestGateway])
 
   return state
 }

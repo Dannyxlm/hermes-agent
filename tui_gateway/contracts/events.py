@@ -20,8 +20,9 @@ from typing import Literal
 from pydantic import Field
 
 from .base import JsonValue, Payload, WireEnum
-from .common import MessageReaction, PlanGauge, SessionLiveInfo, SubagentStatus, ToolLabel, ToolLabelKind, Usage
+from .common import MessageReaction, PlanGauge, PromptCacheMiss, SessionLiveInfo, SubagentStatus, ToolLabel, ToolLabelKind, Usage
 from .config_free_tier_control import FreeTierChallengePayload, SessionControlSnapshot
+from .provider_auth import ProviderAuthChangedPayload
 from .registry import event
 
 
@@ -62,6 +63,10 @@ class GatewayReadyPayload(Payload):
     # WebSocket transport bound to a session authority: session verbs speak the canonical wire
     # (``runtime.describe`` / ``session.create source=…``), so an explicit attach must negotiate it.
     session_authority: bool | None = None
+    # Accepts ordinary reply formats as well as HUD/live voice on canonical submissions.
+    reply_surface: bool | None = None
+    # Local owner accepts an explicit first-turn desktop observation request.
+    observe_computer: bool | None = None
     #: Content etag of ``skin`` (``change_watcher.skin_etag``): a client that already holds this
     #: skin body can tell it is unchanged without comparing the body. Reconnects are the case this
     #: exists for; a first connect has no cache either way.
@@ -168,10 +173,10 @@ class NoticePresentation(Payload):
 
 
 class MessageStartPayload(Payload):
-    """``message.start``. Empty from the TUI gateway's emitters and for an ordinary admission;
-    ``gateway/session_authority._stamp_claim`` adds an automation admission's async-result card
-    (``session_automation.admission_display``: a background-process completion) and its model
-    text, so a viewer that did not submit the turn paints the same header the submitter would."""
+    """``message.start``. Automation admissions carry their async-result card
+    (``session_automation.admission_display``); visible human admissions carry their public
+    prompt fields (``session_display.start_user_prompt_payload``) so peer viewers watching an
+    open session render messages sent from another client (e.g. Mobile → Desktop) live."""
 
     presentation: NoticePresentation | None = None
     display_kind: str | None = None
@@ -181,10 +186,21 @@ class MessageStartPayload(Payload):
     #: ``stream_segments.TurnSegments`` identity of the prompt turn; a client that sees the same id again is
     #: looking at a re-sent frame of the turn it already has, not a new turn.
     turn_id: str | None = None
+    #: Public human prompt text for peer viewers that did not submit this turn.
+    user_text: str | None = None
+    #: Local ``@image:`` / ``@file:`` attachment refs for peer viewers.
+    user_attachment_refs: list[str] | None = None
+    #: Originating client's submission id so the submitter skips duplicating its optimistic bubble.
+    user_submission_id: str | None = None
+    #: True when the human prompt exceeded the inline start-frame cap and should hydrate on settle.
+    user_prompt_deferred: bool | None = None
+    #: True when the deferred prompt is a compiled queue batch: its single stored row joins several
+    #: sends, so a client showing only some of them must hydrate at settle.
+    user_prompt_batch: bool | None = None
 
 
 event("message.start", MessageStartPayload,
-      doc="A turn began streaming; supports nested notice presentation and automation async-result cards.")
+      doc="A turn began streaming; carries nested notice/automation cards or public human prompt fields for peer viewers.")
 
 
 class StreamDeltaPayload(Payload):
@@ -343,6 +359,9 @@ class MessageCompletePayload(Payload):
     persisted_turn: PersistedTurn | None = None
     #: An interrupted turn its interrupter will continue (``session.interrupt`` ``resume``): not stopped for good.
     paused: bool | None = None
+    #: The session store did not take this turn's reply (``storage_errors.classify_persistence_error``
+    #: cause, e.g. ``disk``); ``warning`` says so. A viewer offers no resume for it.
+    unsaved: str | None = None
 
 
 event("message.complete", MessageCompletePayload, doc="The turn ended: final text, usage and outcome.")
@@ -397,6 +416,7 @@ class SessionUsagePayload(Payload):
     cost_status: str | None = None
     plan_gauge: PlanGauge | None = None
     prompt_cache_warm_until: float | None = None
+    prompt_cache_miss: PromptCacheMiss | None = None
 
 
 event("session.usage", SessionUsagePayload, doc="Mid-turn usage tick; message.complete carries the authoritative final usage.")
@@ -679,6 +699,18 @@ class SideAgentCompletePayload(Payload):
 event("background.complete", SideAgentCompletePayload, doc="A /background side agent finished.")
 event("btw.complete", SideAgentCompletePayload, doc="A /btw side question was answered.")
 event("preview.restart.complete", SideAgentCompletePayload, doc="The hidden preview-restart agent finished.")
+
+
+class PromptSuggestionPayload(Payload):
+    """``prompt.suggestion`` (``gateway/session_prompt_suggestion.publish_suggestion`` / sidecar): the likely
+    next message after the turn whose ``message.start`` carried ``turn_id``; published only while idle on it."""
+
+    text: str
+    turn_id: str | None = None
+
+
+event("prompt.suggestion", PromptSuggestionPayload,
+      doc="Ghost text for an empty composer after a finished turn; accepting it fills the draft, never sends.")
 
 
 class PreviewRestartProgressPayload(Payload):
@@ -996,20 +1028,11 @@ event("pairing.changed", ChangeSignalPayload, doc="Pairing state moved; refetch 
 event("skills.changed", ChangeSignalPayload,
       doc="A skill root moved (installed/removed elsewhere); refetch commands.catalog from the gateway.")
 event("bot_relay.outbox.pending", ChangeSignalPayload, doc="A bot-relay outbox envelope is queued; drain it.")
+event("model_catalog.changed", ChangeSignalPayload,
+      doc="A profile's cached model catalog manifest was replaced; an open model picker re-reads model.options.")
 
 
 # ── groups.changed (names the rooms that moved) ──────────────────────────────────────────────
-
-
-class PromptSuggestionPayload(Payload):
-    """``prompt.suggestion``: one predicted next user message anchored to ``turn_id``."""
-
-    text: str
-    turn_id: str | None = None
-
-
-event("prompt.suggestion", PromptSuggestionPayload,
-      doc="Predicted next message the user is likely to type after a finished turn; accepting only fills the draft.")
 
 
 class GroupsChangedPayload(OpenPayload):
@@ -1023,6 +1046,8 @@ class GroupsChangedPayload(OpenPayload):
 
 event("groups.changed", GroupsChangedPayload,
       doc="A Group Chat log, task or live status moved; an open room re-reads its log delta and groups.state.")
+event("provider.auth.changed", ProviderAuthChangedPayload,
+      doc="An OAuth provider's auth health changed (stale, refreshing, or restored to healthy).")
 
 
 __all__ = [
@@ -1033,7 +1058,7 @@ __all__ = [
     "NotificationClearPayload", "NotificationShowPayload", "OpenPayload", "PaneRevealPayload",
     "PetChangedPayload", "PetGenerateProgressPayload", "PetHatchProgressPayload", "PreviewClosePayload",
     "PreviewOpenPayload", "PreviewRestartProgressPayload", "ProfileSessionsChangePayload",
-    "ProjectsChangedPayload", "PromptSuggestionPayload", "ReactionPayload", "ResumePhaseStatus",
+    "ProjectsChangedPayload", "PromptSuggestionPayload", "ProviderAuthChangedPayload", "ReactionPayload", "ResumePhaseStatus",
     "ReviewSummaryPayload", "SessionControlSnapshot", "SessionControlUpdatePayload",
     "SessionReclaimedPayload", "SessionResumeProgressPayload", "SessionTitlePayload",
     "SessionUsagePayload", "SessionsChangedPayload",

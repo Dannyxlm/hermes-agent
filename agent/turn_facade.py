@@ -9,7 +9,7 @@ import logging
 import uuid
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from typing import Any, Dict, Generator, Iterator, List, Optional
+from typing import Any, Generator, Iterator, List, Optional
 
 from agent.lazy_forward import forward as _forward
 from terminal_backends.terminal_scope import bind_terminal_task
@@ -39,6 +39,9 @@ def bind_detached_fork_origin(origin: str) -> Iterator[None]:
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
+    _adopted_turn: list[dict] | None = None
+    _turn_origin: str | None = None  # Review forks set this before starting their turn.
+
     def adopt_live_compression_tip(
         self,
         *,
@@ -67,20 +70,22 @@ class TurnFacadeMixin:
             return None
         return recovered
 
-
     def run_conversation(
         self, user_message: Any, system_message: str | None=None,
         conversation_history: list[dict[str, Any]] | None=None, task_id: str | None=None,
         stream_callback: Optional[callable]=None, persist_user_message: Optional[Any]=None,
         persist_user_timestamp: Optional[float]=None, persist_user_display_kind: Optional[str]=None,
         persist_user_display_metadata: Optional[dict[str, Any]]=None,
-        persist_user_platform_id: Optional[str]=None, moa_config: Optional[dict[str, Any]]=None,
+        persist_user_platform_id: Optional[str]=None,
+        persist_user_message_uid: Optional[str]=None,
+        moa_config: Optional[dict[str, Any]]=None,
         session_turn_lease_holder: Optional[str]=None,
         borrowed_session_snapshot_authoritative: bool=False,
         turn_author: Optional[dict[str, Any]] = None,
         relay_metadata: Optional[dict[str, Any]] = None,
         title_user_message: Optional[str]=None,
         prelude: Optional[Generator]=None,
+        *, hold_silence_reply: bool = False,
     ) -> dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         # An agent built before a plugin began running its profile elsewhere (a cached gateway or
@@ -147,7 +152,7 @@ class TurnFacadeMixin:
             )
             if admission.early_result is not None:
                 carry_unadmitted_user_message(
-                    admission.early_result, user_message, persist_user_message,
+                    admission.early_result, None if admission.input_already_stored else user_message, persist_user_message,
                     timestamp=persist_user_timestamp, display_kind=persist_user_display_kind,
                     display_metadata=persist_user_display_metadata, platform_id=persist_user_platform_id,
                 )
@@ -186,6 +191,11 @@ class TurnFacadeMixin:
                 start_task_run(
                     **task_context,
                     parent_session_id=getattr(self, "_parent_session_id", None) or "",
+                    # A review fork shares the user's session and platform: name its work kind.
+                    entrypoint=(
+                        "background_review"
+                        if isinstance(self, TurnFacadeMixin) and self._turn_origin == "background_review" else ""
+                    ),
                 )
                 task_started = True
             # Ambient Nous Portal tagging: every LLM call in this turn (loop, compression,
@@ -216,10 +226,12 @@ class TurnFacadeMixin:
                         persist_user_timestamp=persist_user_timestamp,
                         persist_user_display_kind=persist_user_display_kind,
                         persist_user_display_metadata=persist_user_display_metadata,
-                        persist_user_platform_id=persist_user_platform_id, moa_config=moa_config,
+                        persist_user_platform_id=persist_user_platform_id,
+                        persist_user_message_uid=persist_user_message_uid,
                         turn_author=turn_author,
                         title_user_message=title_user_message,
                         prelude=prelude,
+                        hold_silence_reply=hold_silence_reply,
                     )
                 finally:
                     # Post-loop relay/task finalization must not receive a late refresh interrupt;

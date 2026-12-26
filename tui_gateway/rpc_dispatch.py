@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextvars
 from concurrent.futures import ThreadPoolExecutor
 
 from tui_gateway.submission_gate import current as _current_reply_gate, deliver as _deliver_reply
@@ -30,6 +31,30 @@ def _attach_server_ms(response: dict | None, started: float | None) -> dict | No
 # for controls in other chats, independently of slow shared-pool handlers.
 _compaction_rpc_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="tui-compaction-rpc")
 atexit.register(lambda: _compaction_rpc_pool.shutdown(wait=False, cancel_futures=True))
+
+
+_undo_origin: contextvars.ContextVar[tuple | None] = contextvars.ContextVar("undo_origin", default=None)
+
+
+def _capture_undo_origin(params):
+    # An inline submit can finish while undo waits for a pool worker. Never rewind that newer turn.
+    sid = params.get("session_id")
+    session = _sessions.get(sid) if isinstance(sid, str) else None  # ty: ignore[unresolved-reference]  # server binding
+    _undo_origin.set((session, session.get("history_version", 0) if session else None,
+                      bool(session and session.get("running"))))
+
+
+def _undo_target_error(rid, session, busy):
+    # Under history_lock: close can detach the record while undo waits for agent readiness.
+    if session.get("_closing") or session.get("_finalized"):
+        return _err(rid, 4001, "session not found")  # ty: ignore[unresolved-reference]  # server binding
+    if session.get("running"):
+        return busy
+    if (origin := _undo_origin.get()) is not None:
+        original, version, was_running = origin
+        if original is not session or was_running or version != session.get("history_version", 0):
+            return busy
+    return None
 
 
 def handle_request(req: dict) -> dict | None:
@@ -171,6 +196,8 @@ def dispatch(req: dict, transport: Optional[Transport] = None, *, on_caller_thre
         try:
             ctx = contextvars.copy_context()  # the pool worker must see the bound transport
             gate = _current_reply_gate()
+            if normalized[1] == "session.undo":
+                ctx.run(_capture_undo_origin, normalized[2])
             owner = normalized[2].get("owner")
             if normalized[1] in _CONNECTOR_RPC_METHODS and isinstance(owner, dict) and owner.get("type") == "session":
                 ctx.run(_capture_connector_rpc_owner, normalized[2])

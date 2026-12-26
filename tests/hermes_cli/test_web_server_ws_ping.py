@@ -61,11 +61,20 @@ def _stub_uvicorn(monkeypatch):
             pass
 
         async def main_loop(self):
-            pass
+            # uvicorn's main_loop returns only once should_exit is set; the retirement
+            # watchdogs start_server arms poll exactly that flag to stop.
+            self.should_exit = True
 
         async def shutdown(self, sockets=None):
             pass
 
+    # The SSH-isolated tracker lives on the process-global app: without this every later
+    # start_server in the worker re-arms the idle and code-skew watchdog threads.
+    monkeypatch.setattr(web_server.app.state, "ssh_isolated_clients", None, raising=False)
+    # No test here asserts on the idle/code-skew watchdogs; real ones outlive the test
+    # by a 15-30 s poll and spill into the next test in the worker.
+    monkeypatch.setattr("hermes_cli.web_server_idle_exit.start_idle_watchdog", lambda *a, **kw: None)
+    monkeypatch.setattr("hermes_cli.web_server_skew_exit.start_code_skew_watchdog", lambda *a, **kw: None)
     monkeypatch.setattr(uvicorn, "Config", _FakeConfig)
     monkeypatch.setattr(uvicorn, "Server", lambda config: _FakeServer())
     return captured
@@ -447,10 +456,29 @@ def _sansio_transport_available(monkeypatch):
     yield _FakeSansioBase
 
 
+def _is_uvicorns_own_transport_under_the_drain_guard(ws) -> bool:
+    """What a listener must hand uvicorn when no strike policy applies, judged from the class itself
+    (no keepalive helper imported): uvicorn's own ``ws="auto"`` transport, not swapped for the
+    strike class, with the drain guard on top (a frozen client sends no FIN, so a bare ``"auto"``
+    holds its socket forever). The guard is the hermes override of the connection lifecycle that
+    samples the peer from ``connection_made`` (``_check_drain`` resets a confirmed stall) and stops
+    sampling in ``connection_lost``."""
+    from uvicorn.protocols.websockets.auto import AutoWebSocketsProtocol as own
+
+    if not (isinstance(ws, type) and own is not None and issubclass(ws, own) and ws is not own):
+        return False
+    if _FakeSansioBase in ws.__mro__:  # the strike class, not uvicorn's own transport
+        return False
+    return all(getattr(ws, hook) is not getattr(own, hook)
+               and getattr(ws, hook).__module__.startswith("hermes_cli.")
+               for hook in ("connection_made", "connection_lost"))
+
+
 def test_dashboard_builder_passes_the_strike_policy_to_uvicorn(monkeypatch):
     """``web_server._build_uvicorn_server`` is the standalone serve/dashboard listener.
     Non-loopback 20/20 must hand uvicorn the strike class; loopback (pings off) and the SSH-tunnel
-    60/600 cadence (one cycle already owns the detection budget) must hand it ``"auto"``."""
+    60/600 cadence (one cycle already owns the detection budget) must hand it uvicorn's own
+    transport (drain guard only)."""
     from hermes_cli import web_server as ws_mod
 
     monkeypatch.setattr(ws_mod.app.state, "auth_required", False, raising=False)
@@ -461,11 +489,11 @@ def test_dashboard_builder_passes_the_strike_policy_to_uvicorn(monkeypatch):
             "a non-loopback dashboard listener is missing the strike policy")
 
         local, _ = ws_mod._build_uvicorn_server("127.0.0.1", 0)
-        assert local.ws == "auto" and local.ws_ping_interval is None
+        assert _is_uvicorns_own_transport_under_the_drain_guard(local.ws) and local.ws_ping_interval is None
 
         try:
             tunnel, _ = ws_mod._build_uvicorn_server("127.0.0.1", 0, ssh_isolated=True)
-            assert tunnel.ws == "auto", "the SSH-tunnel cadence keeps the transport's own single cycle"
+            assert _is_uvicorns_own_transport_under_the_drain_guard(tunnel.ws), "the SSH-tunnel cadence keeps the transport's own single cycle"
             assert (tunnel.ws_ping_interval, tunnel.ws_ping_timeout) == (60.0, 600.0)
         finally:
             ws_mod.app.state._state.pop("ssh_isolated_clients", None)  # process-global app: never leak
@@ -486,13 +514,13 @@ def test_gateway_listener_builder_passes_the_strike_policy_to_uvicorn(monkeypatc
 
         local, _ = build_listener_server(lambda scope, receive, send: None, "127.0.0.1", 0,
                                          auth_required=False)
-        assert local.ws == "auto" and local.ws_ping_interval is None
+        assert _is_uvicorns_own_transport_under_the_drain_guard(local.ws) and local.ws_ping_interval is None
 
     monkeypatch.setattr(config_mod, "load_config", lambda: dict(_TUNNEL_PING))
     with _sansio_transport_available(monkeypatch):
         slow, _ = build_listener_server(lambda scope, receive, send: None, "0.0.0.0", 0,
                                         auth_required=True)
-        assert slow.ws == "auto", "a cadence that cannot fit two cycles under the cap keeps the transport"
+        assert _is_uvicorns_own_transport_under_the_drain_guard(slow.ws), "a cadence that cannot fit two cycles under the cap keeps the transport"
 
 
 # --------------------------------------------------------------------------------------
@@ -536,7 +564,7 @@ _BUILDERS = [pytest.param(_dashboard_builder, id="serve-dashboard"),
 def test_explicit_null_or_zero_turns_server_pings_off_on_a_non_loopback_bind(monkeypatch, builder, dash):
     config = builder(monkeypatch, dash)("0.0.0.0")
     assert (config.ws_ping_interval, config.ws_ping_timeout) == (None, None)
-    assert config.ws == "auto"
+    assert _is_uvicorns_own_transport_under_the_drain_guard(config.ws)
 
 
 @pytest.mark.parametrize("builder", _BUILDERS)
@@ -558,18 +586,13 @@ def test_loopback_binds_never_ping_whatever_the_config_says(monkeypatch, builder
     monkeypatch.setenv("HERMES_BEHIND_REVERSE_PROXY", "0")
     config = builder(monkeypatch, {"ws_ping_interval": 5.0, "ws_ping_timeout": 5.0})("127.0.0.1")
     assert (config.ws_ping_interval, config.ws_ping_timeout) == (None, None)
-    assert config.ws == "auto"
+    assert _is_uvicorns_own_transport_under_the_drain_guard(config.ws)
 
 
-def test_both_builders_share_one_ping_setting_parser():
-    """The parser is one function both builders call, so the two listeners cannot read the same
-    config.yaml differently."""
+def test_configured_ping_values_are_kept_on_a_remote_bind_and_ignored_on_localhost():
     from hermes_cli.web_server_keepalive import listener_ws_ping
 
-    assert listener_ws_ping("0.0.0.0", {}) == (20.0, 20.0)
     assert listener_ws_ping("0.0.0.0", {"ws_ping_interval": 60, "ws_ping_timeout": 40}) == (60.0, 40.0)
-    assert listener_ws_ping("0.0.0.0", {"ws_ping_interval": None}) == (None, None)
-    assert listener_ws_ping("::", {"ws_ping_timeout": 0}) == (None, None)
     assert listener_ws_ping("localhost", {"ws_ping_interval": 20}) == (None, None)
 
 

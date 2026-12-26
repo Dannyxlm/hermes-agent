@@ -308,6 +308,11 @@ ids per attempt cycle; previously visited ids do not count as new alternatives. 
 is spent, normal counted, waited retries run up to the configured retry limit. Success clears
 the lap along with `has_retried_429`.
 
+**Codex quota checks.** If Codex rejects a sign-in while Hermes checks whether your allowance has
+reset, Hermes tries to refresh that login once, even if its token has not expired. If the new login
+is also rejected, sign in again rather than waiting for the old reset time. A successful refresh
+alone does not clear a usage limit: Hermes checks the allowance again first.
+
 **Quota benches are temporary for the live session too.** When a 429/402 rotates a session off a
 credential, that session checks at the start of each turn whether the benched credential is back in
 rotation and moves back to it as soon as its cooldown lifts — the same choice a new session would make.
@@ -442,7 +447,7 @@ For the full data flow diagram, see [`docs/credential-pool-flow.excalidraw`](htt
 
 The credential pool integrates at the provider resolution layer:
 
-1. **`agent/credential_pool.py`** — Pool manager: storage, selection, rotation, cooldowns; **`agent/credential_pool_admin.py`** owns locked target resolution, reset, add, removal, and priority mutations; **`agent/credential_pool_model_cooldowns.py`** owns model-aware availability and the per-model Anthropic 429 cooldowns
+1. **`agent/credential_pool/`** — Pool manager: storage, selection, rotation, cooldowns; **`agent/credential_pool_admin.py`** owns locked target resolution, reset, add, removal, and priority mutations; **`agent/credential_pool_model_cooldowns.py`** owns model-aware availability and the per-model Anthropic 429 cooldowns
 2. **`hermes_cli/auth_commands.py`** — CLI commands and interactive wizard
 3. **`hermes_cli/runtime_provider.py`** — Pool-aware credential resolution
 4. **`agent/turn_api_error.py`** — Error recovery: 429/402/401 → pool rotation → fallback; **`agent/agent_runtime_rate_limit.py`** owns the first-429 rotation decision

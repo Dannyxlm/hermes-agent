@@ -97,9 +97,11 @@ class ProcessTerminationMixin:
         from terminal_backends.shell_launch import is_fd_launcher_cmdline
 
         leaders = [parent]
-        with suppress(gone):
-            if is_fd_launcher_cmdline(parent.cmdline()):
-                leaders = parent.children() or [parent]
+        cmdline_fn = getattr(parent, "cmdline", None)
+        if callable(cmdline_fn):
+            with suppress(gone):
+                if is_fd_launcher_cmdline(cmdline_fn()):
+                    leaders = parent.children() or [parent]
         leader_pids = {proc.pid for proc in leaders}
 
         for proc in leaders:

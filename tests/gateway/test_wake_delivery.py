@@ -12,19 +12,7 @@ import asyncio
 
 import pytest
 
-from gateway.config import Platform
-from gateway.session import SessionSource
-from gateway.wake import deliver_wake, adapter_supports_push
-
-
-class PushAdapter:
-    """Default adapter shape — no supports_async_delivery attribute."""
-
-    def __init__(self):
-        self.handled = []
-
-    async def handle_message(self, event):
-        self.handled.append(event)
+from gateway.wake import deliver_wake
 
 
 class ApiServerLikeAdapter:
@@ -38,19 +26,6 @@ class ApiServerLikeAdapter:
 
     async def handle_message(self, event):  # pragma: no cover — must NOT be hit
         raise AssertionError("non-push adapter must not receive handle_message wakes")
-
-
-def _source():
-    return SessionSource(
-        platform=Platform.TELEGRAM,
-        chat_id="chat-1",
-        chat_type="group",
-    )
-
-
-def test_adapter_supports_push_default_true():
-    assert adapter_supports_push(PushAdapter()) is True
-    assert adapter_supports_push(ApiServerLikeAdapter()) is False
 
 
 async def _serve(handler):
@@ -190,8 +165,6 @@ def test_persist_delegation_delivery_raises_without_db():
         ))
 
 
-
-
 def test_deliver_wake_classifies_permanent_409_permission_denied_vs_transient():
     from aiohttp import web
     from gateway.wake import WakeNotAccepted
@@ -231,7 +204,7 @@ def test_deliver_wake_classifies_permanent_409_permission_denied_vs_transient():
 def test_watch_self_post_409_permission_denied_drops_without_requeue(tmp_path):
     import queue as queue_mod
     from aiohttp import web
-    from gateway.config import GatewayConfig
+    from gateway.config import GatewayConfig, Platform
     from gateway.run import GatewayRunner
     from gateway.wake import WakeNotAccepted
 
@@ -291,7 +264,7 @@ def test_completion_delivery_drops_permanent_permission_denied_without_retry(cap
         gw = GatewayRunner(GatewayConfig())
         settled = []
 
-        async def preflight(_evt):
+        async def preflight(_evt, _claim=None):
             return gw._CompletionClaim(proceed=True, delegation_id="del-409", claim_id="claim-1")
 
         async def inject_perm(_text, _evt, **_kw):
@@ -335,7 +308,7 @@ def test_completion_delivery_permanent_refusal_settles_receipt_and_survives_valu
         settled_claims = []
         receipt_calls = []
 
-        async def preflight(_evt):
+        async def preflight(_evt, _claim=None):
             return gw._CompletionClaim(proceed=True, delegation_id="del-409-r", claim_id="claim-r")
 
         async def inject_perm(_text, _evt, **_kw):

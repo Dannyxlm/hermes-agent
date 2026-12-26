@@ -208,11 +208,13 @@ for _forwarded_verb in ("prompt.cancel", "prompt.resolve_unknown", "prompt.recei
     _forwarded_method(_forwarded_verb)
 
 
-def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status: str) -> dict:
+def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status: str,
+                      voice: str | None = None) -> dict:
     """``agent.<verb>(text)``; on acceptance record it on the live turn (mid-turn resume rebuilds the bubble)
-    and purge queued self-copies so post-turn drain cannot re-fire the old prompt."""
+    and purge queued self-copies so post-turn drain cannot re-fire the old prompt. ``voice``: the client
+    heard it said aloud (``params.voice_aside``, agent/voice_turn_route.py)."""
     try:
-        accepted = getattr(session["agent"], verb)(text)
+        accepted = getattr(session["agent"], verb)(text, **({"voice": voice} if voice else {}))
     except Exception as exc:
         return _err(rid, 5000, f"{verb} failed: {exc}")
     if accepted:
@@ -227,13 +229,20 @@ def _apply_correction(rid, session: dict, verb: str, text: str, accepted_status:
     return _ok(rid, {"status": accepted_status if accepted else "rejected", "text": text})
 
 
+
 def _correction_method(name: str, verb: str, accepted_status: str, supported, unsupported: str):
     """steer/redirect RPC: ``params.text`` (4002, checked before the session) into a live session;
     ``supported(agent)`` gates 4010."""
     @method(name)
     def _(rid, params: dict) -> dict:
-        if not (text := (params.get("text") or "").strip()):
+        text = (params.get("text") or "").strip()
+        attachments = params.get("attachments")
+        if attachments is not None and verb != "steer":
+            return _err(rid, 4002, "attachments are only accepted by session.steer")  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
+        if not text and not attachments:
             return _err(rid, 4002, "text is required")
+        from agent.voice_turn_route import voice_aside_mode  # bodies run on server.py's globals
+        voice = voice_aside_mode(params.get("voice_aside"))
         session, err = _sess_nowait(params, rid)
         if err:
             return err
@@ -250,13 +259,32 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
         # interrupt→queue demotion in gateway/run_busy.py for the channel busy path).
         if _session_compression_in_flight(session):
             return _queue_correction(rid, params["session_id"], session, text)
+        # Turn-end job suggestion card settling (in-process or compute host): nothing reads a
+        # steer/redirect anymore; queue durably and dismiss the optional card so the follow-up runs now.
+        if (getattr(agent, "_job_card_settling", False) is True
+                or (agent is None and session.get("running") and _has_optional_compute_host_card(session))):
+            return _queue_correction(rid, params["session_id"], session, text)
         if not supported(agent):
             return _err(rid, 4010, unsupported)
         # An idle agent accepts steer() but only the next turn drains it, spliced after an old tool
         # row (#64578). 'rejected' makes the client queue it as a normal next prompt.
         if verb == "steer" and not session.get("running"):
             return _ok(rid, {"status": "rejected", "text": text})
-        return _apply_correction(rid, session, verb, text, accepted_status)
+        if attachments is not None:
+            # Same validation and immutable capture as the owner's session.steer (prompt.submit's shape).
+            from gateway.session_busy_controls import steer_media_text
+            from gateway.session_ingress_media import admit_attachments
+            from persistence.core.errors import AuthorityRefusal
+            try:
+                committed = admit_attachments(attachments)["attachments_v1"]
+            except AuthorityRefusal:
+                return _err(rid, 4002, "invalid attachments")  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
+            delivered = steer_media_text(text, [ref["path"] for ref in committed["media"]], committed["media_types"])
+            response = _apply_correction(rid, session, verb, delivered, accepted_status, voice)
+            if isinstance(response.get("result"), dict):
+                response["result"]["text"] = text  # the ack echoes what the client sent
+            return response
+        return _apply_correction(rid, session, verb, text, accepted_status, voice)
 
 
 def _queue_correction(rid, sid, session, text):

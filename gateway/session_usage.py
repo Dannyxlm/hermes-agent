@@ -32,8 +32,8 @@ def _context(agent, compressor) -> dict:
     if compressor is None:
         return {"last_prompt_tokens": 0, "context_tokens": 0, "context_length": None,
                 "config_context_length": None, "context_source": None, "compression_count": 0}
-    from agent.context_breakdown import context_display_source
-    last = max(0, getattr(compressor, "last_prompt_tokens", 0) or 0)
+    from agent.context_breakdown import context_display_source, display_prompt_tokens
+    last = display_prompt_tokens(compressor)
     tokens = last
     with contextlib.suppress(Exception):
         from agent.usage_anchor import anchored_context_tokens
@@ -171,7 +171,29 @@ def usage_stats(agent) -> dict:
         stats["plan_gauge"] = gauge
     if (warm_until := safe_warm_until(agent)) is not None:
         stats["prompt_cache_warm_until"] = warm_until
+    if (miss := safe_cache_miss(agent)) is not None:
+        stats["prompt_cache_miss"] = miss
     return stats
+
+
+def safe_cache_miss(agent) -> dict | None:
+    """Why the latest prompt-cache miss happened (``prompt_cache_miss``); None before a reply, never raises."""
+    with contextlib.suppress(Exception):
+        from agent.prompt_cache_lifecycle.miss import miss_payload
+        return miss_payload(agent)
+    return None
+
+
+def held_cache_miss(authority, ref, tip: str | None = None) -> dict | None:
+    """:func:`safe_cache_miss` for a session no agent holds: the ledger this owner holds for the transcript the
+    session's context lives in now (its compression tip; *tip* when the caller already resolved it for the same
+    read). Never the logical id's: after /new that still names the ended conversation's ledger, so the fresh chat
+    shows nothing until its first reply. Never raises."""
+    with contextlib.suppress(Exception):
+        from agent.prompt_cache_lifecycle.miss import held_payload
+        from gateway.session_tui_reads import _context_id
+        return held_payload(authority.profile_id, tip or _context_id(authority, ref))
+    return None
 
 
 def safe_warm_until(agent) -> float | None:
@@ -208,6 +230,8 @@ def status_bar_extras(agent) -> dict:
         extras["plan_gauge"] = gauge
     if (warm_until := safe_warm_until(agent)) is not None:
         extras["cache_warm_until"] = warm_until
+    if (miss := safe_cache_miss(agent)) is not None:
+        extras["cache_miss"] = miss
     return extras
 
 
@@ -300,6 +324,8 @@ def tui_usage(stats: dict) -> dict:
         usage["plan_gauge"] = stats["plan_gauge"]
     if isinstance(stats.get("prompt_cache_warm_until"), (int, float)):
         usage["cache_warm_until"] = stats["prompt_cache_warm_until"]
+    if isinstance(stats.get("prompt_cache_miss"), dict):
+        usage["cache_miss"] = stats["prompt_cache_miss"]
     return usage
 
 
@@ -454,6 +480,8 @@ def snapshot_usage(authority, ref, agent) -> dict | None:
     warm_until = safe_warm_until(agent) if agent is not None else stored_warm_until(authority, ref)
     if warm_until is not None:
         usage["cache_warm_until"] = warm_until
+    if agent is None and (miss := held_cache_miss(authority, ref)) is not None:
+        usage["cache_miss"] = miss
     return usage
 
 
@@ -471,6 +499,8 @@ async def account_usage(connection, ref, params):
     from gateway.session_authorities import owner_scope
     from gateway.session_llm_oneshot import _session_runtime
     from hermes_cli.auth import AuthError
+    from gateway.session_local_migration import local_segment_owner
+    ref = local_segment_owner(connection.authority, connection.actor, ref)
     await connection.authority.resolve(connection.actor, ref)
     authority = connection.authority
     runtime = _session_runtime(authority, ref)
@@ -496,15 +526,21 @@ async def stats(connection, ref, params):
     from persistence.core.errors import AuthorityRefusal
     if set(params) - {"session_id", "profile"}:
         raise AuthorityRefusal("invalid_params")
+    from gateway.session_local_migration import local_segment_owner
+    ref = local_segment_owner(connection.authority, connection.actor, ref)
     await connection.authority.resolve(connection.actor, ref)
     agent = connection.authority.agent(ref)
     live = connection.authority.sessions.get(ref.session_id)
 
-    def read():  # the stored cost, the prompt-cache clock and the compaction mark all read the store
+    def read():  # the stored cost, the prompt-cache clock, miss ledger and compaction mark all read the store
         found = usage_stats(agent) | compacted_context(connection.authority, ref, live, agent)
-        return found, stored_warm_until(connection.authority, ref) if agent is None else None
-    result, warm_until = await asyncio.to_thread(read)
+        if agent is None:
+            return found, stored_warm_until(connection.authority, ref), held_cache_miss(connection.authority, ref)
+        return found, None, None
+    result, warm_until, miss = await asyncio.to_thread(read)
     result["compression_count"] = carried_compression_count(live, agent)
     if warm_until is not None:
         result["prompt_cache_warm_until"] = warm_until
+    if miss is not None:
+        result["prompt_cache_miss"] = miss
     return result

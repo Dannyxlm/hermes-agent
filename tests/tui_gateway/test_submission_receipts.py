@@ -78,6 +78,9 @@ class Bridge:
 
 @pytest.fixture
 def bridge(monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "_ensure_skin_watcher", lambda: None)
+    monkeypatch.setattr(server, "_ensure_lease_watcher", lambda: None)
+    monkeypatch.setattr(ws_mod, "_start_backend_liveness", lambda: None)
     with open_persistence(profile_scope(home=tmp_path)) as db:
         rig = Bridge(monkeypatch, db)
         yield rig

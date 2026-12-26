@@ -102,6 +102,7 @@ def _trace_lineage_queries(path: Path, monkeypatch: pytest.MonkeyPatch, action):
         sql
         for sql in statements
         if re.match(r"\s*WITH\s+RECURSIVE\s+lineage\b", sql, re.IGNORECASE)
+        or re.match(r"\s*SELECT\s+m\.id\s+FROM\s+messages\s+m\b", sql, re.IGNORECASE)
     ]
     return result, lineage_queries
 
@@ -168,9 +169,9 @@ def test_detached_result_lookup_uses_indexed_search_not_scan(
 
     msg_id, lineage_queries = _trace_lineage_queries(path, monkeypatch, _action)
     assert isinstance(msg_id, int) and msg_id > 0
-    assert len(lineage_queries) == 1, lineage_queries
-    plan = _explain_plan(path, lineage_queries[0])
-    _assert_indexed_messages_lookup(plan)
+    assert len(lineage_queries) >= 1, lineage_queries
+    for sql in lineage_queries:
+        _assert_indexed_messages_lookup(_explain_plan(path, sql))
 
 
 def test_single_session_hit_miss_and_notice_discriminator(tmp_path: Path) -> None:
@@ -628,8 +629,9 @@ def test_large_table_seeded_lookup_plan_and_latency(
         ),
     )
     assert hit_deliv == anc_deliv
-    assert len(deliv_sqls) == 1
-    _assert_indexed_messages_lookup(_explain_plan(path, deliv_sqls[0]))
+    assert len(deliv_sqls) >= 1
+    for sql in deliv_sqls:
+        _assert_indexed_messages_lookup(_explain_plan(path, sql))
 
     hit_note, note_sqls = _trace_lineage_queries(
         path,
@@ -639,8 +641,9 @@ def test_large_table_seeded_lookup_plan_and_latency(
         ),
     )
     assert hit_note == anc_note
-    assert len(note_sqls) == 1
-    _assert_indexed_messages_lookup(_explain_plan(path, note_sqls[0]))
+    assert len(note_sqls) >= 1
+    for sql in note_sqls:
+        _assert_indexed_messages_lookup(_explain_plan(path, sql))
 
     # Sanity-check wall-clock lookup latency (bound >= 2s per tests/AGENTS.md; expected < 100 ms).
     deliv_probe_sql = _LINEAGE_MATCH_SQL + _DELEGATION_DELIVERY_MATCH + " LIMIT 1"

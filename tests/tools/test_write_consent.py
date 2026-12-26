@@ -14,9 +14,10 @@ import pytest
 
 from approval import context as approval_context, gate as approval
 from terminal_backends.local import LocalEnvironment
-from tools import approval_diff, file_operations_native, file_tools, write_consent
-from tools.file_operations import ShellFileOperations
-from tools.file_tools import patch_tool, read_file_tool, write_file_tool
+from tools import approval_diff, write_consent
+from tools.builtin.files import native as file_operations_native, tool as file_tools
+from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.tool import patch_tool, read_file_tool, write_file_tool
 
 SESSION = "write-consent-session"
 
@@ -583,7 +584,7 @@ def test_an_oversized_expansion_ends_the_plan_itself(project):
 
 
 def test_local_symlink_identical_content_target_replacement_is_drift(tmp_path):
-    from tools.file_operations_native import entry_snapshot
+    from tools.builtin.files.native import entry_snapshot
 
     target = tmp_path / "real.txt"
     target.write_text("same-bytes\n")
@@ -609,7 +610,7 @@ def test_local_symlink_identical_content_target_replacement_is_drift(tmp_path):
 
 @pytest.mark.parametrize("bad_ctime", ["?", "%z", "garbage", "2026-12-22", "-1", "2026-99-99 99:99:99 +9999", "2026-02-30 12:00:00 +0000", "2026-12-22 12:00:00 +1500"])
 def test_remote_symlink_rejects_malformed_ctime_metadata(bad_ctime):
-    from tools.file_operations import ShellFileOperations
+    from tools.builtin.files.operations import ShellFileOperations
 
     ops = ShellFileOperations(object())
     ops._fenced_read = lambda *_a, **_kw: (
@@ -629,7 +630,7 @@ def test_remote_symlink_rejects_malformed_ctime_metadata(bad_ctime):
     "1797915792",
 ])
 def test_remote_symlink_accepts_valid_gnu_and_bsd_ctime_metadata(good_ctime):
-    from tools.file_operations import ShellFileOperations
+    from tools.builtin.files.operations import ShellFileOperations
 
     ops = ShellFileOperations(object())
     ops._fenced_read = lambda *_a, **_kw: (

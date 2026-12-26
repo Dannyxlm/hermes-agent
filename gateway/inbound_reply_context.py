@@ -9,6 +9,7 @@ about the report, and is framed as reference material the new message has to sel
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Awaitable, Callable, Optional
 
 # The ``cron.wrap_response`` header (cron/scheduler_delivery.py); raw deliveries carry no marker,
@@ -67,6 +68,22 @@ def record_redelivered_cron(row: dict, send_result: Any) -> None:
     header = rich_sent_store.lookup_marker(_OBLIGATION_KEY, row["obligation_id"], _CRON_MARKER)
     if header:
         record_cron_delivery(row["platform"], row["chat_id"], "", send_result, header)
+
+
+def record_replayed_cron(row: dict, result: Any) -> None:
+    # A satellite can borrow the primary adapter; its replies read the job owner's index.
+    from gateway.run import _profile_runtime_scope
+    from gateway.run_shutdown import _log_suppressed
+    from hermes_cli.profiles import get_profile_dir
+    from hermes_constants import get_process_hermes_home
+
+    with _log_suppressed(logging.DEBUG, "cron replay marker update failed", exc_info=True):
+        # Only a legacy adapter key uses "default" to mean the launch bot.
+        legacy = row.get("profile") if row.get("profile") != "default" else None
+        profile = (row.get("routing_metadata") or {}).get("profile") or legacy
+        home = get_profile_dir(profile) if profile and profile != "custom" else get_process_hermes_home()
+        with _profile_runtime_scope(home, hydrate_secrets=False):
+            record_cron_delivery(row["platform"], row["chat_id"], row["content"].strip(), result)
 
 
 async def recording_cron_delivery(send: Awaitable, record: Callable[..., Any]) -> Any:

@@ -95,6 +95,19 @@ def serialize_frame(obj: dict, peer: str, log: logging.Logger) -> str:
         return json.dumps(fallback, ensure_ascii=False)
 
 
+def accepts_encoded(write):
+    """Opt in on the method, not the class: subclasses can replace the object sink."""
+    write.accepts_encoded = True
+    return write
+
+
+def write_stamped(transport: Transport, obj: dict, line: str | None) -> bool:
+    write = transport.write
+    if line is not None and getattr(write, "accepts_encoded", False) is True:
+        return write(obj, encoded=line)
+    return write(obj)
+
+
 class StdioTransport:
     """Writes JSON frames to a stream (usually ``sys.stdout``) resolved via a callable, so runtime
     monkey-patches of the stream keep working."""
@@ -105,10 +118,11 @@ class StdioTransport:
         self._stream_getter = stream_getter
         self._lock = lock
 
-    def write(self, obj: dict) -> bool:
+    @accepts_encoded
+    def write(self, obj: dict, *, encoded: str | None = None) -> bool:
         """Return ``True`` on success, ``False`` ONLY when the peer is gone (see :func:`_raise_unless_peer_gone`)."""
         # Serialization is OUTSIDE the lock so a large payload can't block other threads' frames.
-        line = serialize_frame(obj, "stdio", logger) + "\n"
+        line = (encoded or serialize_frame(obj, "stdio", logger)) + "\n"
         with self._lock:
             stream = self._stream_getter()
             try:
@@ -130,10 +144,19 @@ class StdioTransport:
         return None
 
 
+@dataclass
+class FanoutBatch:
+    """WS sends lines directly. Object consumers decode only the frames they read."""
+    lines: list[str]
+
+    def __iter__(self):
+        return map(json.loads, self.lines)
+
+
 @dataclass(eq=False)
 class _FanoutPeer:
     transport: Transport
-    pending: deque = field(default_factory=deque)
+    pending: deque[str] = field(default_factory=deque)
     pending_bytes: int = 0
     writing: bool = False
     attached: bool = True
@@ -233,7 +256,7 @@ class FanoutTransport:
                 # (an in-process turn streaming tokens) otherwise outruns one cross-thread round trip
                 # per frame and overflows a healthy socket's mailbox. In flight stays bounded: the
                 # next batch is taken only after this one is on the wire.
-                batch = list(peer.pending)
+                batch = FanoutBatch(list(peer.pending))
                 peer.pending.clear()
                 peer.pending_bytes = 0
             try:
@@ -252,21 +275,18 @@ class FanoutTransport:
                     unmodified = getattr(type(peer.transport), "_unmodified_write_many_fn", None)
                     current_fn = getattr(write_current, "__func__", None) if write_current is not None else None
                     if write_serialized is not None and current_fn is not None and current_fn is unmodified:
-                        lines = [item for item, _size in batch]
-                        send = write_serialized(lines, lambda generation=generation: self._is_current(peer, generation))
+                        send = write_serialized(batch.lines, lambda generation=generation: self._is_current(peer, generation))
+                    elif write_current is not None:
+                        send = write_current(batch, lambda generation=generation: self._is_current(peer, generation))
+                    elif self._is_current(peer, generation):
+                        send = write_many(list(batch))
                     else:
-                        frames = [json.loads(item) for item, _size in batch]
-                        if write_current is not None:
-                            send = write_current(frames, lambda generation=generation: self._is_current(peer, generation))
-                        elif self._is_current(peer, generation):
-                            send = write_many(frames)
-                        else:
-                            continue
+                        continue
                     future = safe_schedule_threadsafe(send, loop)
                     ok = future is not None and future.result()
                 else:
-                    ok = all(not self._is_current(peer, generation) or peer.transport.write(json.loads(item))
-                             for item, _size in batch)
+                    ok = all(not self._is_current(peer, generation) or peer.transport.write(frame)
+                             for frame in batch)
             except Exception:
                 logger.debug("fanout write failed; pruning peer", exc_info=True)
                 ok = False
@@ -288,7 +308,9 @@ class FanoutTransport:
         except Exception:
             logger.debug("fanout overflow close failed; membership already dropped", exc_info=True)
 
-    def write(self, obj: dict, *, overflow: Callable[[Transport], Optional[dict]] | None = None) -> bool:
+    @accepts_encoded
+    def write(self, obj: dict, *, overflow: Callable[[Transport], Optional[dict]] | None = None,
+              encoded: str | None = None) -> bool:
         """Fan *obj* out. A peer whose bounded backlog is full loses its subscription; *overflow*
         (called with its transport, under the membership lock) may return one final frame that
         replaces the dropped backlog, so a socket that is still healthy learns it must resume
@@ -297,7 +319,7 @@ class FanoutTransport:
         # Serialize once and store the immutable JSON wire text directly: WS peers write it without
         # round-tripping through json.loads() + a second json.dumps(), and caller mutations after
         # admission cannot affect any queued peer. Unserializable objects still become -32603.
-        encoded = serialize_frame(obj, "fanout", logger)
+        encoded = encoded or serialize_frame(obj, "fanout", logger)
         size = len(encoded) if encoded.isascii() else len(encoded.encode("utf-8", errors="surrogatepass"))
         overflowed: list[Transport] = []
         with self._lock:
@@ -312,7 +334,7 @@ class FanoutTransport:
                     if notice is None:
                         overflowed.append(peer.transport)
                     else:
-                        peer.pending.append((serialize_frame(notice, "fanout", logger), 0))
+                        peer.pending.append(serialize_frame(notice, "fanout", logger))
                         if peer not in self._peers:
                             self._peers.append(peer)
                         if not peer.writing:
@@ -320,7 +342,7 @@ class FanoutTransport:
                             threading.Thread(target=self._drain, args=(peer,),
                                              name="tui-fanout", daemon=True).start()
                     continue
-                peer.pending.append((encoded, size))
+                peer.pending.append(encoded)
                 peer.pending_bytes += size
                 if not peer.writing:
                     peer.writing = True

@@ -9,6 +9,21 @@ from __future__ import annotations
 from persistence.core.errors import AuthorityRefusal
 
 
+async def resolve_settled_title(authority, actor, name, *, missing_ok=False):
+    """A by-title open can discover its logical owner only during resolution. If that
+    owner's policy is being published, wait and resolve afresh: the name may have moved."""
+    from gateway.session_local_recovery import LocalPolicyPending
+    from gateway.session_policy_refresh import refresh_settled
+    try:
+        return resolve_titled_session(authority, actor, name, missing_ok=missing_ok)
+    except LocalPolicyPending as exc:
+        live = authority.sessions[exc.session_id]
+        await refresh_settled(authority, exc.session_id)
+        async with live.mutation_lock:
+            pass  # join a workspace move without holding its lock during resolution
+    return resolve_titled_session(authority, actor, name, missing_ok=missing_ok)
+
+
 def titled_tip(authority, name):
     """Storage half of ``resolve_titled_session``: ``(compression tip or None, handed-off ref or None)``.
     It authorizes and publishes nothing, so an async caller runs it in a worker."""

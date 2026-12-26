@@ -188,7 +188,7 @@ def _mobile_session_register(rid, params, principal, kind):
     if service is None:
         return _err(rid, 4405, "mobile notifications are not configured")
     # Enable Live Activities for Ava's own Home chat (native surface) alongside ordinary chats.
-    destination, tip, _title = _mobile_session_destination(params, allow_canonical=(kind == "activity"))
+    destination, tip, _title = _mobile_session_destination(params, allow_canonical=True) if kind == "activity" else _mobile_session_destination(params)
     token_key = {"alert": "device_token", "activity": "activity_token", "widget": "widget_token"}[kind]
     options = dict(installation_id=params.get("installation_id"), connection_id=params.get("connection_id"),
                    token=params.get(token_key, "" if kind == "widget" else None), environment=params.get("environment"), kind=kind)

@@ -24,6 +24,7 @@ const remote = ['default', 'other']
 const rich = (names: string[]) => ({
   profiles: names.map(name => ({ name, last_session: { preview: `preview-${name}` } }))
 })
+const mockQueryCtx = () => ({ client: { getQueryData: () => undefined, setQueryData: () => undefined }, queryKey: ['hermes-bots', 'roster'], signal: new AbortController().signal }) as never
 let installed: string[]
 let refuse = false
 const reads: string[] = []
@@ -130,7 +131,7 @@ it('keeps both mounted browser pickers current without another inventory read, i
   const rail = renderHook(() => useUnservedProfiles(useStore($profiles)))
   const poll = rosterQueryOptions('local').queryFn
   await act(async () => {
-    await poll()
+    await poll(mockQueryCtx())
   })
 
   expect([...menu.result.current]).toEqual(['golf'])
@@ -138,7 +139,7 @@ it('keeps both mounted browser pickers current without another inventory read, i
   expect(reads).toEqual(['local'])
   installed = installed.filter(name => name !== 'golf')
   await act(async () => {
-    await Promise.all([poll(), poll()])
+    await Promise.all([poll(mockQueryCtx()), poll(mockQueryCtx())])
   })
   expect(menu.result.current.size).toBe(0)
   expect(rail.result.current.size).toBe(0)
@@ -173,7 +174,7 @@ it('discards a delayed served list on reconnect without reviving stale menu or r
 
 it('uses one fresh serving inventory per poll while retaining rich rows, parked agents and the picker', async () => {
   const poll = rosterQueryOptions('local').queryFn
-  const first = await poll()
+  const first = await poll(mockQueryCtx())
   expect(first.profiles?.map(row => row.name)).toEqual(initial)
   expect(first.profiles?.find(row => row.name === 'golf')).toMatchObject({ unserved: true, sourceReachable: false })
   expect(first.profiles?.find(row => row.name === 'alpha')?.last_session?.preview).toBe('preview-alpha')
@@ -186,7 +187,7 @@ it('uses one fresh serving inventory per poll while retaining rich rows, parked 
   expect(reads).toEqual(['local'])
 
   installed.splice(1, 1, 'new-agent')
-  const second = await poll()
+  const second = await poll(mockQueryCtx())
   expect(second.profiles?.map(row => row.name)).toEqual(installed)
   expect(second.profiles?.find(row => row.name === 'new-agent')?.sourceReachable).toBe(true)
   expect(reads).toEqual(['local', 'local'])
@@ -239,7 +240,7 @@ function installRelays(onRelayRead?: () => Promise<void>) {
 it('reads each host once per browser poll and refreshes served membership on the active relay', async () => {
   const { requests, targets } = installRelays()
   const poll = rosterQueryOptions('vps').queryFn
-  const snapshot = await poll()
+  const snapshot = await poll(mockQueryCtx())
   expect(snapshot.profiles?.map(row => `${row.connectionId}:${row.name}`)).toEqual([
     ...remote.map(name => `vps:${name}`),
     ...initial.map(name => `local:${name}`),
@@ -253,14 +254,14 @@ it('reads each host once per browser poll and refreshes served membership on the
 
   targets.names.push('new')
   targets.served.push('other')
-  const next = await poll()
+  const next = await poll(mockQueryCtx())
   expect(next.profiles?.find(row => row.name === 'other')?.sourceReachable).toBe(true)
   expect(requests.slice(3).map(read => read.id)).toEqual(['vps', 'local', 'second'])
 })
 
 it('marks unavailable profiles on the selected relay without re-reading the hub or any sibling', async () => {
   const { requests } = installRelays()
-  await rosterQueryOptions('vps').queryFn()
+  await rosterQueryOptions('vps').queryFn(mockQueryCtx())
   requests.length = 0
   const menu = renderHook(() => useUnservedProfiles(useStore($profiles)))
   await act(async () => {})
@@ -327,7 +328,7 @@ it.each(['profile', 'connection', 'round trip'])('drops delayed rich rows after 
 
     return rich(installed) as never
   })
-  const poll = rosterQueryOptions('local').queryFn()
+  const poll = rosterQueryOptions('local').queryFn(mockQueryCtx())
   await started.promise
   if (change === 'profile') {
     $activeGatewayProfile.set('alpha')
@@ -344,17 +345,17 @@ it.each(['profile', 'connection', 'round trip'])('drops delayed rich rows after 
 
 it('recovers from refused inventory without reusing a previous successful read as current', async () => {
   const poll = rosterQueryOptions('local').queryFn
-  await poll()
+  await poll(mockQueryCtx())
   refuse = true
   vi.useFakeTimers()
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
-  const failed = poll()
+  const failed = poll(mockQueryCtx())
   await vi.advanceTimersByTimeAsync(2000)
   expect((await failed).sources).toBeUndefined()
   refuse = false
   reads.length = 0
   installed.push('replacement')
-  const recovered = await poll()
+  const recovered = await poll(mockQueryCtx())
   expect(recovered.profiles?.map(row => row.name)).toEqual(installed)
   expect(reads).toEqual(['local'])
 })

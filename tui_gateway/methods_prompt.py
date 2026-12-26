@@ -4,7 +4,7 @@ Bodies are rebound onto server.py's globals at install time (see
 method_ctx.bind_module), so they reference server.py globals bare.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import contextlib
 
 from hermes_cli.route_metrics import rpc_submit_mark as _submit_mark, rpc_submit_stage as _submit_stage
@@ -15,6 +15,14 @@ from tui_gateway.submission_receipts import dispatched as _submission_dispatched
 from .method_ctx import HandlerRegistry, bind_module
 from .methods_session import _invalidate_gateway_caches
 from .prompt_attachments import _attached_image_result, _pdf_attach_source, _pdf_page_range
+
+if TYPE_CHECKING:
+    # Installed by bind_module against the owning server namespace, not imported at runtime.
+    from collections.abc import Callable
+
+    _ok: Callable[[Any, dict], dict]
+    _err: Callable[..., dict]
+    _sess: Callable[[dict, Any], tuple[Any, Any]]
 
 _registry = HandlerRegistry()
 method = _registry.method
@@ -274,7 +282,7 @@ def _typed_stop_phrase_response(rid, text, sid=None):
     return _ok(rid, {"voice_stopped": True}) if _consume_typed_stop_phrase(text, sid) else None
 
 
-_HOSTED_TASK_FIELDS = {"room_id", "task_id", "thread_id", "turn_id", "execution_generation", "member_id"}
+_HOSTED_TASK_FIELDS = {"room_id", "task_id", "thread_id", "turn_id", "execution_generation", "member_id", "owner"}
 
 
 def _hosted_submit_error(rid, session, hosted_task, hosted_terminal_callback, hosted_images=None):
@@ -574,15 +582,17 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
                     if durable_rebind_history is None:
                         raise RuntimeError("could not load durable row identities for truncation")
                     old_active_row_ids.update(_row_ids_of(durable_rebind_history))
-                old_survivor_row_ids = [_message_row_id(message) for message in truncated]
+                from session_rules.recovery import without_projected_orphans
+                durable = without_projected_orphans(truncated)
+                old_survivor_row_ids = [_message_row_id(message) for message in durable]
                 # Only the live rows: a bare replace would DELETE the compaction archive (active=0
                 # rows) on every edit.  Archived, not deleted: a mis-aimed cut stays recoverable.
                 replaced = persistence.messages.replace_transcript(
-                    truncation_key, [_new_message(message) for message in truncated], ReplaceMode.ARCHIVE_DROPPED,
+                    truncation_key, [_new_message(message) for message in durable], ReplaceMode.ARCHIVE_DROPPED,
                     reject_active_turn_lease=True)
                 # The row state the write gave each message: a kept row only its id and uid, an inserted row
                 # its stored timestamp, ownership version and tool-call uids as well.
-                for message, row in zip(truncated, replaced.rows):
+                for message, row in zip(durable, replaced.rows):
                     message["_row_id"] = int(row.id)
                     if row.message_uid:
                         message["message_uid"] = row.message_uid
@@ -608,7 +618,7 @@ def _truncate_history_for_submit(rid, sid, session, params, requested_rebind_ids
                 fields["survivor_row_id_map"] = row_id_map = {
                     str(old_row_id): new_row_id
                     for old_row_id, new_row_id in zip(
-                        old_survivor_row_ids, (_message_row_id(message) for message in truncated))
+                        old_survivor_row_ids, (_message_row_id(message) for message in durable))
                     if isinstance(old_row_id, int) and isinstance(new_row_id, int)
                     and old_row_id in requested_rebind_ids}
                 for dropped_row_id in requested_rebind_ids.intersection(old_active_row_ids):
@@ -667,8 +677,8 @@ def _unsettle_on_sidecar_submit(db, session_id: str, *, principal_id: str = "", 
         logger.debug("sidecar auto-unsettle failed for %s", session_id, exc_info=True)  # ty: ignore[unresolved-reference]
 
 
-def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, *, principal_id: str = "",
-                                    request_id: str = ""):
+def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, display_metadata=None,
+                                    *, principal_id: str = "", request_id: str = ""):
     """Lazily persist the DB row now that the user sent a message (a branch becomes real
     here), then the message itself (#111868: a freeze during the first build must leave a
     resumable transcript); the error reply is the only user-visible signal (desktop maps it to a toast)."""
@@ -690,7 +700,7 @@ def _persist_session_row_for_submit(rid, session, text=None, display_kind=None, 
                     sk = str(session.get("session_key") or "")
                     _reopen_if_finalized(db, sk)
                     _unsettle_on_sidecar_submit(db, sk, principal_id=principal_id, request_id=request_id)
-            _persist_submit_user_row(session, text, display_kind)
+            _persist_submit_user_row(session, text, display_kind, display_metadata=display_metadata)
             return None
     except Exception as exc:
         failure = describe_storage_failure(exc)
@@ -752,7 +762,8 @@ def _run_after_agent_ready(
     _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
         terminal_callback=hosted_terminal_callback, turn_author=turn_author, image_paths=image_paths,
-        auto_continue=auto_continue, interactive_submit=interactive_submit)
+        auto_continue=auto_continue, interactive_submit=interactive_submit,
+        goal_reply=None if display_kind or turn_author or hosted_terminal_callback else text)
 
 
 _TRUNCATION_PARAMS = (
@@ -806,7 +817,7 @@ def _submit_to_ledger_owner(rid, sid, session, text, params, refusal) -> dict:
             why = "an image cannot join its queue, so it was removed from this message"
     else:
         try:
-            receipt = owner_forward.forward_prompt(sid, session, text)
+            receipt = owner_forward.forward_prompt(sid, session, text, goal_resume=params.get("goal_resume"))
         except owner_forward.OwnerNotRunning:
             return not_owned  # no gateway runs the ledger's work: it will not end on its own
         except owner_forward.OwnerUnconfirmed:
@@ -833,8 +844,9 @@ def _unstage_refused_images(session) -> int:
     behind an image the composer may no longer show. The refusal names the removal, so the user re-attaches
     it knowingly instead of losing it silently."""
     with session["history_lock"]:
-        dropped = len(session.get("attached_images") or ())
+        dropped = len(session.get("attached_images") or ()) + len(session.get("attached_media") or ())
         session["attached_images"] = []
+        session["attached_media"] = []
     return dropped
 
 
@@ -886,11 +898,17 @@ def _claim_submit_turn(
     internal_hosted_submit):
     """``_lock_in_submit_turn``, with an ownership refusal answered like the precheck's (outside history_lock:
     the ledger-owner forward and image unstaging take it)."""
+    original = text
+    if token := params.get("goal_resume"):
+        media = bool(session.get("attached_images") or session.get("attached_media"))
+        text = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
+        if text is None:
+            return _ok(rid, {"status": "cancelled"}), {}, None  # ty: ignore[unresolved-reference]  # server globals
     err, fields = _lock_in_submit_turn(
         rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind)
     if isinstance(err, str):  # the idle reaper released the lease after the precheck; nothing was written
-        return _slot_refusal(rid, sid, session, text, params, err, internal_hosted_submit), {}
-    return err, fields
+        return _slot_refusal(rid, sid, session, original, params, err, internal_hosted_submit), {}, None
+    return err, fields, text
 
 
 # Per-turn client surfaces that carry a model-bound note (session_notifications._hud_surface_note);
@@ -975,6 +993,7 @@ def _rebind_submit_transport(rid, sid, session, params):
 def _submit_busy_prompt(
     rid, sid, session, params, text, transport, display_kind, turn_author,
     internal_hosted_submit, has_truncation, image_paths, operations, receipts, attachment_admission,
+    display_metadata=None,
 ):
     # Claim the turn against a possibly-running session (busy/queued reply, else fall
     # through once ``running`` is observed False).  The provider interrupt happens after
@@ -1008,6 +1027,7 @@ def _submit_busy_prompt(
         busy_response = _handle_busy_submit(
             rid, sid, session, text, busy_transport, queued=bool(params.get("queued")), turn_author=turn_author,
             display_kind=display_kind, image_paths=image_paths, auto_continue=not bool(receipts),
+            display_metadata=display_metadata, goal_resume=params.get("goal_resume"),
             **({"attachment_queue": {"store": operations, "ids": [r["operation_id"] for r in receipts],
                                      "id": uuid.uuid4().hex, "sid": sid, "accepting": True}} if receipts else {}))
         if busy_response is not None:
@@ -1035,6 +1055,7 @@ def _submit_busy_prompt(
 def _dispatch_submit_isolated(
     rid, sid, session, params, text, display_kind, display_metadata, image_paths,
     turn_author, survivor_fields, auto_continue=True, interactive_submit=False,
+    internal_hosted_submit=False,
 ):
     if turn_author:
         logger.debug("isolated compute turns carry no author yet; the turn from %s runs unattributed",
@@ -1061,7 +1082,8 @@ def _dispatch_submit_isolated(
     _mobile_push_note_submission(session, params)
     isolated_response = _submit_prompt_to_compute_host(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
-        image_paths=image_paths, auto_continue=auto_continue, interactive_submit=interactive_submit)
+        image_paths=image_paths, auto_continue=auto_continue, interactive_submit=interactive_submit,
+        **({"goal_reply": ""} if turn_author or internal_hosted_submit else {}))
     if not isolated_response.get("error"):
         # The truncation already happened inline above (memory + DB).
         isolated_response["result"].update(survivor_fields)
@@ -1100,11 +1122,13 @@ def _submit_prompt(rid, params: dict, image_paths=None, operations=None, receipt
     # whitelisted to "hidden" — this RPC must not mint kinds.
     display_kind = "hidden" if params.get("display_kind") == "hidden" else None
     title_preview = params.get("title_preview")
-    display_metadata = (
-        {"title_preview": title_preview[:1000]}
-        if isinstance(title_preview, str) and title_preview.strip()
-        else None
-    )
+    from agent.reply_quote import REPLY_METADATA_KEY, normalize_reply_to
+    reply_to = normalize_reply_to(params.get("reply_to"))
+    display_metadata = {
+        **({"title_preview": title_preview[:1000]}
+           if isinstance(title_preview, str) and title_preview.strip() else {}),
+        **({REPLY_METADATA_KEY: reply_to} if reply_to else {}),
+    } or None
     if (params.get("_mobile_expected_record") is None
             and (stopped := _typed_stop_phrase_response(rid, text, sid)) is not None):
         return stopped
@@ -1145,12 +1169,13 @@ def _submit_prompt(rid, params: dict, image_paths=None, operations=None, receipt
             return _slot_refusal(rid, sid, session, text, params, limit_message, internal_hosted_submit)
     # Rewritten every submit: a session alternates app window / HUD / live voice; a stale value misinforms.
     session["client_surface"] = params.get("surface") if params.get("surface") in _CLIENT_SURFACES else ""
-    # Live-voice delegations carry the recent spoken transcript for the MODEL INPUT only (the persisted
-    # user row stays the words the user said); anything else clears it.
-    voice_context = params.get("voice_context")
-    session["voice_live_context"] = (
-        voice_context[:6000] if session["client_surface"] == "voice-live" and isinstance(voice_context, str) else "")
+    # A live-voice delegation's spoken transcript rides THIS turn's envelope (session_notifications).
+    from tui_gateway.session_notifications import bind_voice_live_turn  # bodies run on server.py's globals
+    display_metadata = bind_voice_live_turn(session, params.get("voice_context"), display_metadata)
     session["voice_turn"] = params.get("voice_turn") is True
+    # Words said aloud to a voice chat that become this turn (agent/voice_turn_route.py).
+    from agent.voice_turn_route import voice_aside_mode  # bodies run on server.py's globals
+    session["voice_aside"] = voice_aside_mode(params.get("voice_aside"))
     has_truncation = any(params.get(k) is not None for k in _TRUNCATION_PARAMS)
     if has_truncation and isinstance(text, str):
         # A rewind replays what the transcript shows: re-expand a skill invocation or
@@ -1166,7 +1191,8 @@ def _submit_prompt(rid, params: dict, image_paths=None, operations=None, receipt
     with _submit_stage("busy_check"):
         busy_response = _submit_busy_prompt(
             rid, sid, session, params, text, t, display_kind, turn_author,
-            internal_hosted_submit, has_truncation, image_paths, operations, receipts, attachment_admission)
+            internal_hosted_submit, has_truncation, image_paths, operations, receipts, attachment_admission,
+            display_metadata=display_metadata)
     if busy_response is not None:
         return busy_response
     raw_rebind_ids = params.get("rebind_survivor_row_ids")
@@ -1174,19 +1200,21 @@ def _submit_prompt(rid, params: dict, image_paths=None, operations=None, receipt
         {r for r in raw_rebind_ids if isinstance(r, int) and not isinstance(r, bool)}
         if isinstance(raw_rebind_ids, list) else None)
     with _submit_stage("admission"):
-        err, survivor_fields = _claim_submit_turn(
+        err, survivor_fields, text = _claim_submit_turn(
             rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
             internal_hosted_submit)
     if err is not None:
         return err
     return _dispatch_admitted_submit(
         rid, sid, session, params, text, display_kind, display_metadata, image_paths, operations, receipts,
-        attachment_admission, turn_isolation, turn_author, survivor_fields, hosted_terminal_callback)
+        attachment_admission, turn_isolation, turn_author, survivor_fields, hosted_terminal_callback,
+        internal_hosted_submit=internal_hosted_submit)
 
 
 def _dispatch_admitted_submit(
     rid, sid, session, params, text, display_kind, display_metadata, image_paths, operations, receipts,
     attachment_admission, turn_isolation, turn_author, survivor_fields, hosted_terminal_callback,
+    internal_hosted_submit=False,
 ):
     _human_interactive_submit = (
         hosted_terminal_callback is None
@@ -1204,7 +1232,8 @@ def _dispatch_admitted_submit(
             isolated_response = _dispatch_submit_isolated(
                 rid, sid, session, params, text, display_kind, display_metadata, image_paths,
                 turn_author, survivor_fields, auto_continue=not bool(receipts),
-                interactive_submit=_human_interactive_submit)
+                interactive_submit=_human_interactive_submit,
+                internal_hosted_submit=internal_hosted_submit)
         if isolated_response is not None:
             if isolated_response.get("error", {}).get("data", {}).get("dispatch_refused"):
                 if operations is not None:
@@ -1217,7 +1246,7 @@ def _dispatch_admitted_submit(
             return isolated_response
     with _submit_stage("persist"):
         if (err := _persist_session_row_for_submit(
-            rid, session, text, display_kind,
+            rid, session, text, display_kind, display_metadata,
             principal_id=str(params.get("principal_id") or ""),
             request_id=str(params.get("request_id") or ""),
         )) is not None:
@@ -1348,6 +1377,79 @@ def _(rid, params: dict) -> dict:
         remainder="", text=f"[User attached image: {img_path.name}]", bytes=len(img_bytes)))
 
 
+@method("media.attach")
+def _(rid, params: dict) -> dict:
+    """Queue a host audio file or video (drop syntax accepted, like ``image.attach``)."""
+    from pathlib import Path
+
+    import importlib
+    srv: Any = importlib.import_module("tui_gateway.server")  # handler bodies run on server's globals
+    session, err = srv._sess_building(params, rid)
+    if err:
+        return err
+    raw = str(params.get("path", "") or "").strip()
+    if not raw:
+        return srv._err(rid, 4015, "path required")
+    try:
+        from agent.media_input import media_kind
+        from cli import _detect_file_drop, _resolve_attachment_path, _split_path_input
+        if dropped := _detect_file_drop(raw):
+            media_path, remainder = Path(dropped["path"]), dropped["remainder"]
+        else:
+            path_token, remainder = _split_path_input(raw)
+            found = _resolve_attachment_path(path_token)
+            if found is None:
+                return srv._err(rid, 4016, f"media not found: {path_token}")
+            media_path = Path(found)
+        if (kind := media_kind(media_path)) is None:
+            return srv._err(rid, 4016, f"unsupported media: {media_path.name}")
+        return srv._ok(rid, _queue_attached_media(
+            session, media_path, kind, remainder=remainder,
+            text=remainder or f"[User attached {kind}: {media_path.name}]"))
+    except (OSError, ValueError) as e:
+        return srv._err(rid, 5027, str(e))
+
+
+@method("media.attach_bytes")
+def _(rid, params: dict) -> dict:
+    """Stage base64 audio/video bytes under ``<session home>/media`` and queue them; reply mirrors
+    ``media.attach``. The extension (``filename`` / ``ext``) decides the kind."""
+    from pathlib import Path
+
+    from agent.media_input import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, media_kind
+    import importlib
+    srv: Any = importlib.import_module("tui_gateway.server")  # handler bodies run on server's globals
+    session, err = srv._sess_building(params, rid)
+    if err:
+        return err
+    raw_b64 = str(params.get("content_base64") or params.get("data") or "").strip()
+    if not raw_b64:
+        return srv._err(rid, 4015, "content_base64 required")
+    if raw_b64[:5].lower() == "data:" and "," in raw_b64:  # any audio/* or video/* data URL
+        raw_b64 = raw_b64.split(",", 1)[1]
+    filename = srv._sanitize_attachment_name(str(params.get("filename", "") or "upload"))
+    ext = str(params.get("ext", "") or "").strip().lower() or Path(filename).suffix.lower()
+    ext = ext if not ext or ext.startswith(".") else "." + ext
+    if ext not in AUDIO_EXTENSIONS | VIDEO_EXTENSIONS:
+        return srv._err(rid, 4016, f"unsupported media: {ext or 'no extension'}")
+    data, err = srv._decode_attach_payload(
+        rid, raw_b64, mime_prefix="", max_bytes=srv._MEDIA_ATTACH_BYTES_MAX_BYTES,
+        label="media", empty_msg="media is empty")
+    if err is not None:
+        return err
+    try:
+        media_path = srv.stage_image_bytes(
+            srv._session_home_dir(session, "media"), data, ext, prefix=Path(filename).stem[:40] or "upload")
+    except OSError as e:
+        return srv._err(rid, 5027, f"write failed: {e}")
+    if (kind := media_kind(media_path)) is None:
+        media_path.unlink(missing_ok=True)
+        return srv._err(rid, 4016, f"unsupported media: {ext}")
+    return srv._ok(rid, _queue_attached_media(
+        session, media_path, kind, remainder="", text=f"[User attached {kind}: {media_path.name}]",
+        bytes=len(data)))
+
+
 @method("pdf.attach")
 def _(rid, params: dict) -> dict:
     try:
@@ -1422,7 +1524,8 @@ def _attach_pdf(rid, params: dict) -> dict:
         return _ok(rid, {
             "attached": True, "filename": display_name, "pages_attached": len(attached_pages),
             "pages": attached_pages, "count": len(session["attached_images"]),
-            "text": f"[User attached PDF: {display_name} ({len(attached_pages)} page(s))]"})
+            "text": f"[User attached PDF: {display_name} "
+                    f"({_pdf_pages_note(session, pdf_path, display_name, attached_pages)})]"})
 
 
 def _identified_pdf_result(session, display_name, first_page, rendered, paths):
@@ -1519,10 +1622,16 @@ def _(rid, params: dict) -> dict:
     raw = str(params.get("path", "") or "").strip()
     if not raw:
         return _err(rid, 4015, "path required")
+    # A deleted composer chip drops its file from whichever queue holds it: images or audio/video clips.
     before = len(images := session.setdefault("attached_images", []))
     session["attached_images"] = [path for path in images if path != raw]
+    clips = list(session.get("attached_media") or [])
+    clip_hit = raw in clips
+    if clip_hit:  # one chip, one clip: the same file attached twice keeps its other chip's copy
+        del clips[len(clips) - 1 - clips[::-1].index(raw)]
+    session["attached_media"] = clips
     return _ok(rid, {
-        "detached": len(session["attached_images"]) != before,
+        "detached": len(session["attached_images"]) != before or clip_hit,
         "count": len(session["attached_images"])})
 
 
@@ -1582,18 +1691,23 @@ def _(rid, params: dict) -> dict:
     session, text, parent, task_id, err = _side_agent_args(rid, params, "bg")
     if err:
         return err
+    files, err = _side_agent_files(rid, session, params)
+    if err:
+        return err
 
     parent_session_id = session["session_key"]
 
     def body():
         from run_agent import AIAgent
+        from tui_gateway.side_attachments import side_run_message
         kwargs = _background_agent_kwargs(session["agent"], task_id)
         with _side_agent_session_db(kwargs.get("session_db")) as session_db, _persistence_for(session_db) as persistence:
             launch = _reserve_tui_background(persistence, parent_session_id, task_id, text)
             agent = None
             try:
                 agent = AIAgent(**{**kwargs, "session_db": session_db, "persistence": persistence})
-                result = agent.run_conversation(user_message=text, task_id=task_id)
+                result = agent.run_conversation(
+                    user_message=side_run_message(agent, text, files), task_id=task_id)
                 _finish_tui_background(launch, result)
             except BaseException:
                 _finish_tui_background(launch, cause="error" if agent else "failed_start")
@@ -1616,6 +1730,9 @@ def _(rid, params: dict) -> dict:
     session, text, parent, task_id, err = _side_agent_args(rid, params, "btw")
     if err:
         return err
+    files, err = _side_agent_files(rid, session, params)
+    if err:
+        return err
     agent = session.get("agent")
     snapshot = list(getattr(agent, "_session_messages", None) or session.get("history") or [])
     main_runtime = {
@@ -1624,8 +1741,9 @@ def _(rid, params: dict) -> dict:
 
     def body():
         from agent.side_question import answer_side_question
+        extra = {"attachments": files} if files else {}
         return answer_side_question(
-            text, snapshot, parent_agent=agent, main_runtime=main_runtime) or ""
+            text, snapshot, parent_agent=agent, main_runtime=main_runtime, **extra) or ""
 
     return _spawn_side_agent(
         rid, session, task_id, parent, "btw.complete", body, extra={"question": text})
@@ -1725,7 +1843,7 @@ def _(rid, params: dict) -> dict:
     # on `_wait_agent` (up to 30 s) while a cold agent build is still in flight (#164776).
     if (session.get("agent") is None and session.get("agent_ready") is not None
             and not session.get("_compute_host_active")):
-        return _ok(rid, {"approvals": []})  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+        return _ok(rid, {"approvals": []})
     return _approval_reply(
         rid, "approvals", lambda a: [_approval_request_payload(pending)
                                     for pending in a.list_gateway_approvals(session["session_key"])])
@@ -1802,11 +1920,65 @@ def _(rid, params: dict) -> dict:
         session = _approval_respond_session_fallback(params)
         if session is None:
             return err
-    return _approval_reply(
-        rid, "resolved",
-        lambda a: a.resolve_gateway_approval(
+    def settle(gate) -> int:  # a malformed or out-of-range job selection settles nothing (5004)
+        return gate.resolve_gateway_approval(  # it checks the selection against the card it settles
             session["session_key"], params.get("choice", "deny"),
-            resolve_all=params.get("all", False), request_id=params.get("request_id")))
+            resolve_all=params.get("all", False), request_id=params.get("request_id"),
+            **_approval_contract.approval_answer(params))  # ty: ignore[unresolved-reference]  # rebound onto server.py globals
+    return _approval_reply(rid, "resolved", settle)
+
+
+@method("approval.save_rule")
+def _(rid, params: dict) -> dict:
+    """Turn an expired approval's proposed rule into this profile's saved rule for next time. The
+    expired action stays refused: this writes the rule and nothing else."""
+    session, err = _sess(params, rid)
+    if err:
+        return err
+    if not isinstance(request_id := params.get("request_id"), str) or not request_id:
+        return _err(rid, 4006, "request_id required")
+    from approval.expired_rules import save_rule
+    return _ok(rid, save_rule(session["session_key"], request_id))
+
+
+# ── attachments ─────────────────────────────────────────────────────────────
+
+def _queue_attached_media(session, media_path, kind: str, **extra) -> dict:
+    """Queue an audio file or video for the next turn; the ``AttachedMediaResult`` reply."""
+    session.setdefault("attached_media", []).append(str(media_path))
+    return {
+        "attached": True, "kind": kind, "path": str(media_path), "name": media_path.name,
+        "count": len(session["attached_media"]), **extra}
+
+
+def _pdf_pages_note(session, pdf_path, display_name, attached_pages) -> str:
+    """``3 page(s)``, or which pages of how many when some were left out, plus where the agent can
+    read the rest."""
+    import importlib
+    import re
+    import subprocess
+    from hermes_cli._subprocess_compat import windows_hide_flags
+    from terminal_backends.credential_files import to_agent_visible_cache_path
+    srv: Any = importlib.import_module("tui_gateway.server")  # attachment helpers are published there
+    count = f"{len(attached_pages)} page(s)"
+    try:
+        info = subprocess.run(
+            ["pdfinfo", str(pdf_path)], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
+            encoding="utf-8", errors="replace", creationflags=windows_hide_flags(), check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return count  # poppler without pdfinfo: the total is unknown
+    total = re.search(r"^Pages:\s+(\d+)", info, re.MULTILINE)
+    if total is None or int(total[1]) <= len(attached_pages):
+        return count
+    note = f"pages {attached_pages[0]['page']}-{attached_pages[-1]['page']} of {total[1]} attached as images"
+    root = srv._session_home_dir(session, "attachments")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        stored = srv.stage_image_bytes(root, pdf_path.read_bytes(), ".pdf", prefix="pdf")
+    except OSError:
+        return note
+    visible = to_agent_visible_cache_path(str(stored), host_spill=True)
+    return f"{note}; read_file the full PDF at {visible}" if visible else note
 
 
 # ── side agents (background / btw / preview.restart) ────────────────────────
@@ -1906,6 +2078,27 @@ def _side_agent_args(rid, params, prefix):
     if not text:
         return None, None, None, None, _err(rid, 4012, "text required")
     return session, text, parent, f"{prefix}_{uuid.uuid4().hex[:6]}", None
+
+
+def _side_agent_files(rid, session, params):
+    """``(paths, err)`` for a side verb's explicit ``attachments: [{path, mime}]``
+    (``tui_gateway/side_attachments.py``). A named file must be one this session admitted through
+    ``image.attach`` / ``media.attach``. The side agent claims exactly the queue entries it names —
+    so they do not ride the next main turn as well — and never touches the rest of the queue."""
+    from tui_gateway.side_attachments import check_session_files, parse_side_attachments
+    try:
+        items = parse_side_attachments(params.get("attachments"))
+        if not items:
+            return [], None
+        queued = [*(session.get("attached_images") or ()), *(session.get("attached_media") or ())]
+        files = check_session_files(items, queued)
+    except ValueError as exc:
+        return None, _err(rid, 4016, str(exc))  # ty: ignore[unresolved-reference]  # method_ctx binds server globals
+    named = {raw for raw, _mime in items}
+    for key in ("attached_images", "attached_media"):
+        if session.get(key):
+            session[key] = [path for path in session[key] if path not in named]
+    return files, None
 
 
 _PREVIEW_RESTART_RULES = (

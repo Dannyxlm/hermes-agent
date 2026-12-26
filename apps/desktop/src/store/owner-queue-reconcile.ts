@@ -59,7 +59,7 @@ async function reconcileOne(request: GatewayRequest, key: string, scope: Session
         key,
         request,
         'session.resume',
-        primaryResumeParams(key, false, undefined, live ? scope.profile : undefined)
+        primaryResumeParams(key, false, live ? scope.profile : undefined)
       )
     },
     { scope: owner }

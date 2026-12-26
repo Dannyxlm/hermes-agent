@@ -91,6 +91,7 @@ def test_allowlist_contains_no_session_events_entries():
 
 
 def test_allowlist_contains_no_production_session_store_entries():
+    """The routing-lock ratchet: every production SessionStore._lock site is fixed; only test helpers stay listed."""
     offenders = [entry for entry in io_guard.allowlist()
                  if entry.startswith("session_store ") and not entry.split(" ", 1)[1].startswith("tests/")]
     assert offenders == []

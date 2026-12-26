@@ -212,17 +212,6 @@ async def standalone_lifespan(app: "FastAPI"):
             _terminate_desktop_managed_gateway()
 
 
-def _list_cloud_machines_at_boot() -> None:
-    """List the install's Hermes Cloud machines once, so an existing Nous sign-in saves them with no
-    Machines page open. Signed out, it makes no portal call. Never raises: the gateway serves on."""
-    from hermes_cli.cloud_agents import machines
-
-    try:
-        machines.list_in_background()  # binds the default profile's scope itself (the login is global)
-    except Exception:
-        logger.warning("Hermes Cloud machines were not listed at boot", exc_info=True)
-
-
 def _prewarm_compute_host_at_boot() -> None:
     """Prewarm the gateway's server-bound compute_host child off-loop when turn_isolation is enabled."""
     try:
@@ -232,12 +221,13 @@ def _prewarm_compute_host_at_boot() -> None:
     except Exception:  # health: allow BLE001 -- best-effort startup prewarm must never block HTTP boot
         logger.warning("Compute host prewarm at boot failed", exc_info=True)
 
-
 @asynccontextmanager
 async def http_lifespan(app: FastAPI):
     """The gateway already owns schema, rooms, scheduler and model services."""
     from contextlib import AsyncExitStack
 
+    from hermes_cli.cloud_agents import machines
+    from hermes_cli.pool_claim import is_pool_unclaimed
     from hermes_cli.route_metrics import (
         EVENT_LOOP_LAG_WATCHDOG_INTERVAL_S,
         EVENT_LOOP_LAG_WATCHDOG_WARN_S,
@@ -272,9 +262,9 @@ async def http_lifespan(app: FastAPI):
             asyncio.create_task(run_reaper(PTY_REGISTRY), name="gateway-api-pty-reaper"),
             asyncio.create_task(_dashboard_selftest_loop(), name="gateway-api-selftest"),
         ]
-        # Off the loop: resolving the Nous login may refresh it over the network.
-        threading.Thread(target=contextvars.copy_context().run, args=(_list_cloud_machines_at_boot,),
-                         name="cloud-list-at-boot", daemon=True).start()
+        # A warm slot mounts this listener before sign-in. apply_claim must start owner services too.
+        if not is_pool_unclaimed():
+            machines.start_discovery("cloud-list-at-boot")
         # Off the loop: eagerly warm the persistent compute_host child when dashboard.turn_isolation is enabled
         # so the first prompt.submit does not pay a cold 2-5s subprocess boot on its serial lane.
         threading.Thread(target=contextvars.copy_context().run, args=(_prewarm_compute_host_at_boot,),
@@ -284,9 +274,7 @@ async def http_lifespan(app: FastAPI):
             from tui_gateway import inbox_summaries
             await asyncio.to_thread(inbox_summaries.ensure_widget_attention_publisher)
             surface.push_async_callback(asyncio.to_thread, inbox_summaries.stop_widget_attention_publisher)
-            if policy(app.state).host_terminal:
-                from hermes_cli.web_host_terminal_sessions import host_terminal_lifespan
-                await surface.enter_async_context(host_terminal_lifespan(app))
+            await surface.enter_async_context(_host_terminals(app))
             if policy(app.state).gateway_connections:
                 from hermes_cli import gateway_connections_ssh
                 from hermes_cli.gateway_connections_watch import watch_store
@@ -308,7 +296,24 @@ async def http_lifespan(app: FastAPI):
 
 
 @asynccontextmanager
+async def _host_terminals(app: FastAPI):
+    """The host-terminal service, on a surface whose policy opens host shells."""
+    from hermes_cli.web_server_surface import policy
+
+    if not policy(app.state).host_terminal:
+        yield
+        return
+    from hermes_cli.web_host_terminal_sessions import host_terminal_lifespan
+
+    async with host_terminal_lifespan(app):
+        yield
+
+
+@asynccontextmanager
 async def app_lifespan(app: FastAPI):
-    lifespan = http_lifespan if getattr(app.state, "gateway_runner", None) is not None else standalone_lifespan
-    async with lifespan(app):
+    if getattr(app.state, "gateway_runner", None) is not None:
+        async with http_lifespan(app):
+            yield
+        return
+    async with standalone_lifespan(app), _host_terminals(app):
         yield

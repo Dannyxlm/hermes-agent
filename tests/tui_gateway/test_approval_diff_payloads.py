@@ -28,7 +28,7 @@ from tools.approval_diff import (
     sanitize_approval_diff_fields,
     sanitize_requester,
 )
-from tools.file_tools import patch_tool, write_file_tool
+from tools.builtin.files.tool import patch_tool, write_file_tool
 from tui_gateway import server, server_requests as sr
 from tui_gateway.contracts.server_requests import ApprovalRequestParams
 from tui_gateway.human_input import safe_params
@@ -75,7 +75,7 @@ def test_write_file_protected_instruction_emits_diff_and_matches_rest_pending(tm
     approval.register_gateway_notify("owner", notify)
     try:
         # Mark read baseline so write_file proceeds past stale-overwrite check after approval.
-        from tools.file_tools import read_file_tool
+        from tools.builtin.files.tool import read_file_tool
         read_file_tool(str(target), task_id="t-diff")
         req_meta = {"kind": "subagent", "profile": "iris", "name": "Iris", "task": "Tidy the Orchard docs"}
         with delegated_child_context("child-1", requester=req_meta):
@@ -196,7 +196,7 @@ def test_toctou_disk_change_during_approval_wait_reprompts_with_fresh_diff(tmp_p
     target = tmp_path / "AGENTS.md"
     target.write_text("v1 line\n")
 
-    from tools.file_tools import read_file_tool
+    from tools.builtin.files.tool import read_file_tool
     read_file_tool(str(target), task_id="t-toctou")
 
     seen_diffs = []

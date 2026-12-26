@@ -115,6 +115,7 @@ describe('composer undo history', () => {
 
     expect(taken).toEqual([''])
 
+    // A discrete edit with unchanged text still reads it, and is still a no-op.
     history.record(lazy('hello'))
     history.record(lazy('hello'))
 

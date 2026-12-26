@@ -13,7 +13,7 @@ from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, delegated_child
 from gateway.session_context import clear_session_vars, set_session_vars
 from gateway.session_display import submission_turn_scope
 from gateway.session_finite import TurnContinuation, continuation_scope, finite_turn_scope
-from tools.file_tools_read_tracking import programmatic_file_read
+from tools.builtin.files.tracking import programmatic_file_read
 from tools.terminal_hints import annotate_failure
 from tools.terminal_tool_background import _SILENT_BACKGROUND_HINT
 from tools.terminal_tool_guards import _FOREGROUND_GUIDANCE, foreground_wait_guidance

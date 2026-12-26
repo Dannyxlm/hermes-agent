@@ -19,6 +19,7 @@ from agent.credential_pool_errors import (
     COOLDOWN_KIND_ENTITLEMENT, COOLDOWN_KIND_TRANSIENT, COOLDOWN_KIND_WINDOW, COOLDOWN_KINDS, bench_fields,
 )
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
+from agent.credential_sources import claude_code_row_off
 from agent.retry_utils import LIVE_RETRY_WAIT_CAP_S
 
 if TYPE_CHECKING:
@@ -77,14 +78,17 @@ def first_429_rotates(
 
 
 def _idle_sibling(pool: Any, failed: Any, model: Optional[str], base_url: Optional[str] = None) -> bool:
-    """Another entry, on a different key, that is neither benched nor cooling down for *model* (and, with
-    *base_url*, serves that endpoint)."""
-    from agent.credential_pool import STATUS_DEAD, STATUS_EXHAUSTED, credential_pool_entry_serves_endpoint
+    """Check the swap's endpoint constraint before rotation benches the failed key."""
+    from agent.credential_pool import AUTH_TYPE_OAUTH, STATUS_DEAD, STATUS_EXHAUSTED, credential_pool_entry_serves_endpoint
     failed_id, failed_key = getattr(failed, "id", None), getattr(failed, "runtime_api_key", None)
+    # Selection can resync logins and persist pruned rows. This retry decision only needs a snapshot.
     return any(
-        e.id != failed_id and e.runtime_api_key != failed_key
-        and e.last_status not in (STATUS_DEAD, STATUS_EXHAUSTED) and model_cooldown_until(e, model) is None
-        and (base_url is None or credential_pool_entry_serves_endpoint(e, base_url))
+        e.id != failed_id and e.last_status not in (STATUS_DEAD, STATUS_EXHAUSTED)
+        and model_cooldown_until(e, model) is None
+        and (key := e.runtime_api_key) and key != failed_key
+        and (e.auth_type != AUTH_TYPE_OAUTH or (e.access_token or "").strip())
+        and not claude_code_row_off(pool.provider, e)
+        and credential_pool_entry_serves_endpoint(e, base_url)
         for e in pool.entries())
 
 

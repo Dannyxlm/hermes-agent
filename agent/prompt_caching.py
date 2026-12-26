@@ -252,17 +252,6 @@ def _route_names(provider: str, base_url: str) -> list[str]:
     return names
 
 
-def declared_cache_spec(provider: str, base_url: str = "") -> str | None:
-    """The prompt-cache spec the route's provider profile declares (``prompt_cache_spec``), or None."""
-    from providers import get_provider_profile
-
-    for name in _route_names(provider, base_url):
-        spec = getattr(get_provider_profile(name), "prompt_cache_spec", None)
-        if spec in _CACHE_SPECS:
-            return spec
-    return None
-
-
 def _catalog_route(provider: str, base_url: str) -> bool:
     from providers import get_provider_profile
 
@@ -323,6 +312,22 @@ def route_ttl_ceiling(provider: str, base_url: str = "") -> str | None:
         ceiling = getattr(get_provider_profile(name), "prompt_cache_max_ttl", None)
         if ceiling in _CEILING_TIERS:
             return ceiling
+    return None
+
+
+def declared_cache_spec(provider: str, base_url: str = "") -> str | None:
+    """The prompt-cache spec the route's provider profile declares (``prompt_cache_spec``), or None.
+
+    A runtime that places its own cache markers (Claude Code behind an external-process provider)
+    sends Hermes' payload without any, so the payload cannot tell the clock which spec governs it.
+    Read per call: a plugin that must also load on older cores assigns the field after construction.
+    """
+    from providers import get_provider_profile
+
+    for name in _route_names(provider, base_url):
+        spec = getattr(get_provider_profile(name), "prompt_cache_spec", None)
+        if spec in _CACHE_SPECS:
+            return spec
     return None
 
 

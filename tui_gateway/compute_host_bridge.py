@@ -131,6 +131,8 @@ def _compute_host_turn_frame(
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
         attached_images = list(image_paths if image_paths is not None else session.get("attached_images", []))
+        # Staged audio/video ride the same frame (a queued prompt's image_paths already carries its clips).
+        attached_media = [] if image_paths is not None else list(session.get("attached_media") or [])
     return {
         "type": "turn.start", "sid": sid, "request_id": rid,
         "session_key": session.get("session_key") or sid, "text": text,
@@ -154,9 +156,11 @@ def _compute_host_turn_frame(
         "reasoning_config_override": session.get("create_reasoning_override"),
         "service_tier_override": session.get("create_service_tier_override"),
         "source": _session_source(session), "attached_images": attached_images,
+        "attached_media": attached_media,
         "auth_user_id": _session_auth_user_id(session),
         # The child never sees the client's socket: say whether the app attached here draws cards.
         CLIENT_DRAWS_CARDS: session_draws_cards(session),
+        "legacy_mobile": _session_is_legacy_mobile(session),
         "queued_prompt_generation": queued_prompt_generation,
         **({"auto_continue": False} if not auto_continue else {}),
         # #101416: vouch that this process already holds the registry lease for this session, so
@@ -315,6 +319,16 @@ def _relay_compute_host_rpc(message: dict) -> bool:
                 session.setdefault("_compute_host_open_requests", {})[message["id"]] = mirrored
                 session["_compute_host_open_request"] = mirrored
             server_requests.notify_attention_changed(str(params["session_id"]))
+            if message["method"] == "approval":
+                from approval.schedule_card import is_optional_card
+                if is_optional_card(params) and _has_queued_person_input(session):
+                    # Off the stdout reader thread: responding synchronously here would deadlock its own ack.
+                    threading.Thread(
+                        target=_dismiss_optional_job_cards,
+                        args=(str(params["session_id"]), session),
+                        daemon=True,
+                        name="tui-dismiss-optional-card",
+                    ).start()
     elif isinstance(params, dict) and params.get("type") == "request.cancel":
         session = _sessions.get(str(params.get("session_id") or ""))
         payload = params.get("payload")
@@ -411,6 +425,66 @@ def _scrub_preview_vault_reply(session: dict, method: str | None, frame: dict) -
     if scrubbed == result["value"]:
         return frame
     return {**frame, "result": {**result, "value": scrubbed}}
+
+
+def _session_is_legacy_mobile(session: dict | None) -> bool:
+    """True when *session* is served for a legacy mobile WebSocket client (e.g. Hermex iOS)."""
+    if not isinstance(session, dict):
+        return False
+    if session.get("_legacy_mobile_client") is True:
+        return True
+    transport = session.get("transport")
+    if transport is None:
+        return False
+    peers = transport.transports() if hasattr(transport, "transports") else [transport]
+    return any(getattr(peer, "legacy_mobile", False) is True for peer in peers)
+
+
+def _has_queued_person_input(session: dict | None) -> bool:
+    """True when a non-automatic, non-bot person prompt is already queued on *session*."""
+    if not isinstance(session, dict):
+        return False
+    with _history_lock(session):
+        queued = ([session["queued_prompt"]] if session.get("queued_prompt") else []) + list(
+            session.get("queued_prompts") or []
+        )
+    return any(isinstance(e, dict) and not e.get("automatic") and not e.get("turn_author") for e in queued)
+
+
+def _has_optional_compute_host_card(session: dict | None) -> bool:
+    """True when *session* currently mirrors an open optional job-suggestion card from its compute host."""
+    if not isinstance(session, dict):
+        return False
+    from approval.schedule_card import is_optional_card
+    with _history_lock(session):
+        mirrors = list((session.get("_compute_host_open_requests") or {}).values())
+        single = session.get("_compute_host_open_request")
+        if isinstance(single, dict):
+            mirrors.append(single)
+    return any(
+        isinstance(m, dict) and m.get("method") == "approval"
+        and isinstance(m.get("params"), dict) and is_optional_card(m["params"])
+        for m in mirrors
+    )
+
+
+def _dismiss_optional_job_cards(sid: str, session: dict) -> int:
+    """Withdraw waiting optional schedule-suggestion cards (never required approvals) in-process
+    and, for isolated turns, inside the owning compute-host child."""
+    from approval.schedule_card import dismiss_optional_cards
+    key = str(session.get("session_key") or "")
+    dismissed = dismiss_optional_cards(key) if key else 0
+    if not _session_uses_compute_host(session) or not _has_optional_compute_host_card(session):
+        return dismissed
+    try:
+        ack = _get_compute_host_supervisor().respond(
+            sid, {"dismiss_optional_cards": {"session_key": key}}, start_if_missing=False
+        )
+        remote = int(((ack.get("response") or {}).get("result") or {}).get("dismissed") or 0)
+        return dismissed + remote
+    except Exception:  # health: allow BLE001 -- bridge error is non-fatal; child timeout still ends the wait
+        logger.debug("compute-host optional card dismiss failed sid=%s", sid, exc_info=True)
+        return dismissed
 
 
 def _cancel_session_requests(sid: str, reason: str, *, method: str) -> None:
@@ -527,10 +601,11 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict, *
         _drain_queued_prompt(rid, sid, session)
 
 
-def _settle_compute_host_queue(session: dict, queued_prompt: dict | None, done: dict) -> None:
+def _settle_compute_host_queue(session: dict, queued_prompt: dict | list[dict] | None, done: dict) -> None:
     """The exact turn's callback owns settlement; a supervisor crash proves no outcome."""
-    if queued_prompt is None:
+    if not queued_prompt:
         return
+    envelopes = queued_prompt if isinstance(queued_prompt, list) else [queued_prompt]
     if done.get("dispatch_refused") is True:
         outcome = "cancelled"
     elif done.get("reason") == "crash":
@@ -539,22 +614,26 @@ def _settle_compute_host_queue(session: dict, queued_prompt: dict | None, done: 
         outcome = "failed"
     else:
         outcome = "interrupted" if done.get("interrupted") or done.get("terminal_status") == "cancelled" else "completed"
-    _dispose_local_queue(session, [queued_prompt], outcome)
+    _dispose_local_queue(session, envelopes, outcome)
 
 
 def _submit_prompt_to_compute_host(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
     display_metadata: dict | None = None, auto_continue: bool = True,
-    queued_prompt: dict | None = None, interactive_submit: bool = False) -> dict:
+    queued_prompt: dict | list[dict] | None = None, interactive_submit: bool = False,
+    goal_reply=None) -> dict:
     cfg = _load_dashboard_process_isolation_config()
     frame = _compute_host_turn_frame(rid, sid, session, text, image_paths=image_paths,
                                      queued_prompt_generation=queued_prompt_generation,
                                      display_kind=display_kind, display_metadata=display_metadata,
                                      auto_continue=auto_continue,
                                      interactive_submit=interactive_submit)
-    if receipt := (queued_prompt or {}).get("_queue_receipt"):
+    queued_envelopes = queued_prompt if isinstance(queued_prompt, list) else ([queued_prompt] if queued_prompt else [])
+    if receipt := next((e.get("_queue_receipt") for e in queued_envelopes if e.get("_queue_receipt")), None):
         frame["queue_input_id"] = receipt["input_id"]
+    if goal_reply is not None:
+        frame["goal_reply"] = goal_reply
     # Caller JSON-RPC ids may repeat across sockets and turns. Use an opaque
     # dispatch lifetime token, installed before a fast child can send activity.
     turn_id = frame["turn_id"] = frame["request_id"] = uuid.uuid4().hex
@@ -635,7 +714,10 @@ def _submit_prompt_to_compute_host(
     with session["history_lock"]:
         session["_compute_host_active"] = True
         if image_paths is None:
-            session["attached_images"] = []
+            # Only what this frame carried: a paste staged while it dispatched waits for the next turn.
+            for key in ("attached_images", "attached_media"):
+                sent = set(frame.get(key) or ())
+                session[key] = [p for p in session.get(key) or () if p not in sent]
     return _ok(rid, {"status": "streaming", "turn_isolation": True})
 
 

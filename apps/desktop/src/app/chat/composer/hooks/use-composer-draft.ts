@@ -10,10 +10,12 @@ import { useStoreSelector } from '@/lib/use-session-slice'
 import {
   adoptGoneSessionDraft,
   adoptNewSessionDraft,
+  advanceMainDraftGeneration,
   type ComposerAttachment,
   type ComposerDraftSyncMode,
   draftKey,
   freshDraftScope,
+  mainComposerScope,
   newSessionDraftAnnouncedFor,
   onComposerDraftSyncRequest,
   reloadPersistedDrafts,
@@ -37,6 +39,7 @@ import { adoptInterruptedSend, type InterruptedSendHandlers, restoreInterruptedS
 import { $composerPopout } from '@/store/composer-popout'
 import { migrateQueuedPrompts } from '@/store/composer-queue'
 import { notify } from '@/store/notifications'
+import { clearReplyTarget, replyTargetFor, setReplyTarget } from '@/store/reply-target'
 import { $connection } from '@/store/session'
 import { $portalShell } from '@/store/shell-variant'
 
@@ -163,9 +166,9 @@ export function useComposerDraft({
   const floating = useStoreSelector($composerPopout, state => state.poppedOut)
   // Which composer this is on the focus bus + which attachment set it owns.
   const scope = useComposerScope()
-  const { attachments: attachmentScope, target } = scope
+  const { attachments: attachmentScope, sessionKey, target } = scope
   const pendingEditor = useRef<PendingEditor | null>(null)
-  const mainConnection = useStoreSelector($connection, connection => target === 'main' ? connection?.connectionId : null)
+  const mainConnection = useStoreSelector($connection, connection => (target === 'main' ? connection?.connectionId : null))
   // A new host or runtime can reuse the same stored id. Resolve its owner
   // once per assignment, keeping unrelated roster changes out of live edits.
   const assignment = useMemo(() => ({ mainConnection, scope, sessionId }), [mainConnection, scope, sessionId])
@@ -208,6 +211,8 @@ export function useComposerDraft({
 
   const editorRef = useRef<HTMLDivElement | null>(null)
   const draftRef = useRef('')
+  const fileGeneration = useRef({ pendingPastes: 0 })
+  const hasPendingFiles = () => fileGeneration.current.pendingPastes > 0
   // The uncertain send this draft was restored from, while the text is still exactly that send.
   const draftRetryRef = useRef<ComposerDraftRetry | undefined>(undefined)
   const pendingDraftPersistRef = useRef<{ scope: string | null; text: string } | null>(null)
@@ -284,7 +289,7 @@ export function useComposerDraft({
 
         if (caretOffset !== null) {
           placeCaretAtOffset(editor, Math.min(caretOffset, composerPlainText(editor).length))
-        } else if (visibleRef.current && getActiveComposer() === target && !isElementInHiddenPane(editor)) {
+        } else if (visibleRef.current && getActiveComposer('caret') === target && !isElementInHiddenPane(editor)) {
           // Selection is document-global: a keep-alive composer in a hidden tab
           // may repaint when its background session updates, but moving its caret
           // here steals the selection from the visible composer without changing
@@ -498,7 +503,7 @@ export function useComposerDraft({
           // belongs elsewhere.
           return ids.length ? ids : [freshDraftScope()]
         },
-        isActive: () => getActiveComposer() === target
+        isActive: () => getActiveComposer('draft') === target
       },
       {
         read: () => {
@@ -665,7 +670,7 @@ export function useComposerDraft({
       // raises the keyboard the user put away. Touch keeps it only if focused.
       if (
         visibleRef.current &&
-        getActiveComposer() === target &&
+        getActiveComposer('caret') === target &&
         !isElementInHiddenPane(editorRef.current) &&
         (!isTouchInteraction() || editorRef.current.contains(document.activeElement))
       ) {
@@ -712,6 +717,16 @@ export function useComposerDraft({
     }
   }, [composerRuntime, queueEditRef, storeWriter])
 
+  // The redesign swaps the editor out for a call's strip; the one mounted after the call starts
+  // empty, so it gets the draft back (words dictated before Talk are still there).
+  const attachEditor = useCallback((node: HTMLDivElement | null) => {
+    editorRef.current = node
+
+    if (node && draftRef.current && !composerPlainText(node)) {
+      renderComposerContents(node, draftRef.current, { trailingCommitted: true })
+    }
+  }, [])
+
   const insertText = (text: string) => {
     const base = draftRef.current
     const sep = base && !base.endsWith('\n') ? '\n' : ''
@@ -728,7 +743,7 @@ export function useComposerDraft({
       return false
     }
 
-    const interactive = visibleRef.current && getActiveComposer() === target && !isElementInHiddenPane(editor)
+    const interactive = visibleRef.current && getActiveComposer('caret') === target && !isElementInHiddenPane(editor)
     const nextDraft = insertInlineRefsIntoEditor(editor, refs, { interactive })
 
     if (nextDraft === null) {
@@ -793,6 +808,10 @@ export function useComposerDraft({
     // new one mounts already scoped to the restored id. That first run has no
     // fresh previous scope, yet the announcement names its key; without this
     // the text typed while the app was booting vanished from the composer.
+    if (attachmentScope === mainComposerScope) {
+      advanceMainDraftGeneration()
+    }
+
     const firstScopeRun = !scopeSwapRanRef.current
     scopeSwapRanRef.current = true
     const fromFresh = submissionScope(draftScopeRef.current) === null
@@ -848,6 +867,8 @@ export function useComposerDraft({
 
     // Takes back a draft that is still exactly `retry`'s send under its identity: words AND
     // attachments, since a file attached after the offer makes it the user's new message.
+    const replyScope = sessionKey ?? activeQueueSessionKey
+    let offeredQuote: ReturnType<typeof replyTargetFor>
     const clearRestoredDraft = (retry: ComposerDraftRetry) => {
       const stored = readDraftRetry(storageKey) ?? draftRetryRef.current
 
@@ -859,6 +880,10 @@ export function useComposerDraft({
         return
       }
 
+      if (offeredQuote && replyTargetFor(replyScope) === offeredQuote) {
+        clearReplyTarget(replyScope)
+      }
+
       stashAt(storageKey, '', [])
       writeDraftRetry(storageKey, undefined)
       draftRetryRef.current = undefined
@@ -868,15 +893,22 @@ export function useComposerDraft({
     let mounted = true
     const interruptedSend: InterruptedSendHandlers = {
       current: () => mounted && draftScopeRef.current === storageKey,
-      offer: (retry, retained = []) => {
+      offer: (retry, retained = [], replyTo) => {
         // Re-read after the owner check: anything typed or attached meanwhile keeps the composer,
         // and the send stays journaled for a later load.
         if (
           draftScopeRef.current !== storageKey ||
           syncDraftFromEditor().trim() ||
+          replyTargetFor(replyScope) ||
+          hasPendingFiles() ||
           attachmentScope.$attachments.get().length > 0
         ) {
           return false
+        }
+
+        if (replyTo) {
+          offeredQuote = replyTo
+          setReplyTarget(replyScope, replyTo)
         }
 
         // A refused send can still own its chips here. After a reload the
@@ -884,7 +916,10 @@ export function useComposerDraft({
         stashAt(storageKey, retry.text, retained)
         rememberDraftRetry(storageKey, { ...retry, attachmentIds: retryAttachmentIds(retained) })
         loadIntoComposer(retry.text, retained)
-        if (!retained.length) { noteAttachmentsNotRestored(retry) }
+
+        if (!retained.length) {
+          noteAttachmentsNotRestored(retry)
+        }
 
         return true
       },
@@ -929,6 +964,10 @@ export function useComposerDraft({
 
     return () => {
       mounted = false
+
+      if (attachmentScope === mainComposerScope) {
+        advanceMainDraftGeneration()
+      }
       const latestText = syncDraftFromEditor()
       const editing = queueEditStateRef.current
 
@@ -1017,11 +1056,14 @@ export function useComposerDraft({
 
   return {
     activeQueueSessionKeyRef,
+    attachEditor,
     clearDraft,
     draftScopeRef,
     draftRef,
     editorRef,
+    fileGeneration,
     focusInput,
+    hasPendingFiles,
     hasText,
     insertInlineRefs,
     insertText,

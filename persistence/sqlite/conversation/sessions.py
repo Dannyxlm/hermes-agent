@@ -16,13 +16,13 @@ from persistence import AuthorityRefusal, JsonValue, RetiredSessionError, Sessio
 from persistence.authority.vocabulary import OwnerRule
 from persistence.core.conventions import UNTRUSTED_INSTANT, stored_instant
 from persistence.conversation.sessions import (
-    END_REASON_SESSION_RESET, ArchiveChange, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
+    END_REASON_SESSION_RESET, ArchiveChange, BotChatHead, CanonicalTitleLocked, CronRunEntry, CronRunIdentity, DeclaredScopeIdentity, DeleteManyOutcome,
     InboxSessionRow, ONBOARDING_RUN_KEY, LaunchWait, LiveListingFacts, LiveListingRow, NewSession, OnboardingAdvance, PendingAdmissionRef, PickerFacts,
     PickerRoot, PickerSegment, RecentBrowseQuery, RecentBrowseTimeout,
     RecentSessionEntry, ReleasedWaits, ReplaceSessionConfig, RosterSession, RosterSessions, RosterWorker, RuntimeLock,
     SessionCountQuery, SessionCwdUsage, SessionEdge, SessionExists, SessionFacetEntry, SessionLifecycleStatus,
     SessionLineageKind, SessionListEntry, SessionListRow, SessionOrder, SessionQuery, SessionRecencyEntry,
-    SessionRecord, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
+    SessionRecord, SessionTitleRef, SessionWindow, SkillScaffoldedSession, TitleConflict, TitleSource, is_corrupt_model_config,
 )
 from session_rules import onboarding_flow
 from session_rules.legacy_local import same_owner
@@ -38,7 +38,7 @@ from ._store.session_list import hydrate_listing_rows
 from ._store.compression import _compression_tip_on, get_compression_family, reopen_if_explicitly_closed
 from ._store.core import is_kanban_owned_session, retag_kanban_worker_sessions
 from ._store.gateway import list_gateway_sessions
-from ._store.local import LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_policy_target_expr
+from ._store.local import LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_lineage_owner, local_policy_target_expr
 from ._store.local_migration import LEGACY_PREFIX
 from ._store.model_config import (
     recent_model_config_key_ids, recent_model_config_key_inbox_rows, session_ids_with_model_config_key,
@@ -53,7 +53,7 @@ from ._store.search import search_sessions_by_id
 from ._store.sql_common import _sql_session_last_active
 from ._store.sessions import (
     INTERNAL_LISTING_SOURCES, _own_profile_name, _parse_model_config,
-    backfill_acp_session_cwd, backfill_null_session_profiles, backfill_repo_roots,
+    backfill_null_session_profiles, backfill_repo_roots,
     clear_session_activity_labels, count_empty_sessions, create_session, declared_scope_identity, delete_empty_sessions,
     delete_session, delete_session_if_empty, delete_sessions, discard_unadmitted_session, end_session, get_session,
     get_session_delete_targets, get_session_list_row, get_session_model_config_value, list_recent_sessions_bounded,
@@ -306,8 +306,8 @@ def _read_bot_sessions(holder, subject, operator, rule):
     # One read connection for the whole row. A store closed meanwhile (its profile unserved
     # mid-poll) refuses rather than reopening a writer into a home that is being deleted.
     with holder._read_ctx(reopen=False) as conn:
-        def summary(root):
-            tip = _compression_tip_on(holder, conn, root['id'])
+        def summary(root, tip=None):
+            tip = tip or _compression_tip_on(holder, conn, root['id'])
             target = conn.execute('SELECT * FROM sessions WHERE id=?', (tip,)).fetchone() or root
             message = conn.execute(
                 "SELECT content FROM messages WHERE session_id=? AND active=1 "
@@ -326,7 +326,12 @@ def _read_bot_sessions(holder, subject, operator, rule):
         canonical = conn.execute(f'SELECT * FROM sessions WHERE title=? AND {_LOCAL_CHAT}',
                                  ('Bot Chat', LEGACY_PREFIX)).fetchone()
         if canonical and (same_owner(canonical['user_id'], subject, rule) or operator) and not canonical['archived']:
-            fields['canonical_session'] = summary(canonical)
+            head = BotChatHead.resolve(canonical['id'], lambda sid: local_lineage_owner(conn, sid),
+                                       lambda ids: stored_reads.current_segments_on(holder, conn, ids))
+            root = conn.execute('SELECT * FROM sessions WHERE id=?', (head.owner,)).fetchone() or canonical
+            chat = summary(root, head.tip)
+            chat['title'] = head.display_title(root['title'], root['end_reason'], chat['title'])
+            fields['canonical_session'] = chat
         # The newest conversation a picker shows: a hidden row (a Bot Chat, group member plumbing)
         # never wins.
         latest = conn.execute(
@@ -700,11 +705,6 @@ class SQLiteSessionRepository:
         with refusals(holder):
             return int(backfill_null_session_profiles(holder, owner) or 0)
 
-    def backfill_acp_session_cwds(self) -> int:
-        holder = self._store.holder()
-        with refusals(holder):
-            return int(backfill_acp_session_cwd(holder) or 0)
-
     def retag_worker_sessions(self, workspaces_root: str) -> int:
         holder = self._store.holder()
         with refusals(holder):
@@ -928,6 +928,23 @@ class SQLiteSessionRepository:
         with refusals(holder), holder._read_ctx() as conn:
             row = conn.execute("SELECT id FROM sessions WHERE title = ? AND id != ?", (title, excluding)).fetchone()
         return SessionId(row[0]) if row else None
+
+    def title_by_id_or_key(self, *, session_id: Optional[SessionId] = None,
+                           session_key: Optional[str] = None) -> Optional[SessionTitleRef]:
+        holder = self._store.holder()
+        if not session_id and not session_key:
+            return None
+        with refusals(holder), holder._read_ctx() as conn:
+            row = None
+            if session_id:
+                row = conn.execute("SELECT id, title FROM sessions WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+            if row is None and session_key:
+                row = conn.execute(
+                    "SELECT id, title FROM sessions WHERE session_key = ? "
+                    "ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 1",
+                    (session_key,),
+                ).fetchone()
+        return SessionTitleRef(session_id=SessionId(row[0]), title=row[1]) if row else None
 
     def get_model_config_value(self, session_id: SessionId, key: str, default: Any = None) -> Any:
         holder = self._store.holder()
@@ -1159,7 +1176,8 @@ class SQLiteSessionRepository:
             return None
         return SessionListRow(
             session_id=SessionId(row["id"]), source=row["source"] or "", title=row["title"],
-            started_at=float(row["started_at"] or 0.0), ended_at=row["ended_at"],
+            started_at=float(row["started_at"] or 0.0), ended_at=row["ended_at"], end_reason=row["end_reason"],
+            parent_session_id=SessionId(row["parent_session_id"]) if row["parent_session_id"] else None,
             message_count=row["message_count"], model=row["model"], hidden=bool(row["hidden"]),
             archived=bool(row["archived"]), settled=bool(row.get("settled")),
         )
@@ -1204,6 +1222,7 @@ class SQLiteSessionRepository:
                 exclude_children=query.exclude_children, exclude_sources=_listed(query.exclude_sources),
                 include_subagents=query.include_subagents, local_created_sources=_optional_list(query.local_created_sources),
                 settled=query.settled,
+                include_hidden=query.include_hidden,
             ))
 
     def count_at_least(self, minimum: int = 1) -> bool:
@@ -1235,7 +1254,7 @@ class SQLiteSessionRepository:
                 rows = list_recent_sessions_bounded(holder,
                     limit=query.limit, exclude_sources=_listed(query.exclude_sources),
                     timeout_seconds=query.timeout_seconds, candidate_limit=query.candidate_limit,
-                    lineage_limit=query.lineage_limit,
+                    lineage_limit=query.lineage_limit, sender_scope=query.sender_scope,
                 )
             except TimeoutError as exc:
                 raise RecentBrowseTimeout(str(exc)) from exc

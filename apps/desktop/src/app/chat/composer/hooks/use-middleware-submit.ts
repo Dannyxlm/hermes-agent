@@ -6,7 +6,7 @@ import { getQueuedPrompts, queuedForDraft, queueDraftKey, queuedSubmissionId } f
 import { activeGatewayConnectionId } from '@/store/gateway'
 import { $activeGatewayProfile, $newChatProfile, currentNewChatIntent, resolveNewChatOwnerRoute } from '@/store/profile'
 
-import { runComposerMiddleware } from '../contrib'
+import { agentOnlyNote, runComposerMiddleware } from '../contrib'
 import { useComposerScope } from '../scope'
 import type { ChatBarProps } from '../types'
 
@@ -92,6 +92,13 @@ export function useMiddlewareSubmit(onSubmitProp: ChatBarProps['onSubmit']) {
         entry.id === queued.id && entry.queuedAt === queued.queuedAt && queuedSubmissionId(entry) === submissionId &&
         queuedForDraft(entry, owner))) {
         return false
+      }
+
+      // Agent-only context rides on the model's copy of the message; the chat keeps what was typed.
+      const agentNote = agentOnlyNote(draft)
+
+      if (agentNote) {
+        return onSubmitProp(draft.userText!, { ...options, attachments: draft.attachments, agentNote })
       }
 
       return onSubmitProp(draft.text, { ...options, attachments: draft.attachments })

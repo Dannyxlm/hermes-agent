@@ -13,6 +13,7 @@ from datetime import datetime
 from gateway.config import Platform
 from gateway.session_lifecycle import CHAT_ADOPTED_MARKER, is_delegate_child_row
 from gateway.session_persistence import OWNER_HAND_BACK_RESET
+from gateway.session_routing_state import SessionStoreHost
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
@@ -32,7 +33,7 @@ def _origin_json(source) -> Optional[str]:
         return None
 
 
-class SessionRecoveryMixin:
+class SessionRecoveryMixin(SessionStoreHost):
     """SessionStore durable-row recovery and the SQLite side of routing transitions."""
 
     if TYPE_CHECKING:
@@ -291,7 +292,8 @@ class SessionRecoveryMixin:
         # No scope/profile fences here, unlike _query_recoverable_row: with no chat tuple the finder
         # runs only the `s.session_key = ?` branch in the store _persistence_for_key picked for this key, so a
         # hit carries this very key — same profile namespace and (for scoped Slack) same scope_id slot.
-        row = self._peer_row(store, source=platform, session_key=session_key)
+        # A failed read raises: None is a confirmed miss, and the flush recovery then tries another key.
+        row = self._peer_row(store, source=platform, session_key=session_key, raise_on_lookup_error=True)
         if not isinstance(row, dict) or not row.get("id"):
             return None
         started_at = row.get("started_at")
@@ -448,7 +450,7 @@ class SessionRecoveryMixin:
                 if adopt and self._claim_legacy_slack_key(legacy_key):
                     migrated = legacy_entry
                     # Drops the legacy key's revision too: a fast save still running for it is superseded.
-                    self._drop_routes_locked([legacy_key])
+                    self._state.drop_routes_locked([legacy_key])
                     migrated.session_key = session_key
                     migrated.origin = source
                     migrated.platform = source.platform

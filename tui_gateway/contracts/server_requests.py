@@ -14,7 +14,7 @@ from pydantic import Field, field_validator, model_validator
 from tools.tour_presets import TourPreset
 
 from .base import JsonValue, Params, Payload, Result, WireEnum
-from .common import ApprovalRequester
+from .common import ApprovalBoundary, ApprovalJob, ApprovalRequester, RuleProposal
 from .registry import event, server_request
 
 
@@ -189,6 +189,8 @@ class ApprovalKind(WireEnum):
     payment = "payment"
     mcp_trust = "mcp_trust"
     mcp_elicitation = "mcp_elicitation"
+    schedule = "schedule"
+    schedule_edit = "schedule_edit"
 
     @classmethod
     def for_context(cls, surface: str | None, tool_name: str | None = None, *, payment: bool = False) -> ApprovalKind:
@@ -267,6 +269,24 @@ class PaymentApprovalContext(Params):
     checks: PaymentChecks
 
 
+class ApprovalEffectAction(WireEnum):
+    send = "send"
+    draft = "draft"
+    delete = "delete"
+
+
+class ApprovalEffect(Params):
+    """What a connector call will do, read from its own arguments (``tools/connectors/effects.py``):
+    who receives it, the signed-in account that acts (null until a call on that connector has
+    reported one), whether it can be undone (null when unknown), and what the card did not read."""
+
+    action: ApprovalEffectAction
+    recipients: list[str] = Field(default_factory=list)
+    account: str | None = None
+    reversible: bool | None = None
+    unreadable: list[str] = Field(default_factory=list)
+
+
 class ApprovalRequestParams(ServerRequestParams):
     """``tui_gateway/server.py::_approval_request_payload`` — the command is redacted server-side.
 
@@ -274,7 +294,12 @@ class ApprovalRequestParams(ServerRequestParams):
     ``access`` (``path``, and ``access`` read or read_write) and for a site with ``network``
     (``host``, and an optional display ``label``). ``risk`` is one short line shown under the
     folder or site. On those two kinds ``once`` allows until the sandbox is switched off and
-    ``always`` saves the rule; a ``deny`` answer may carry the user's ``reason``.
+    ``always`` saves the rule; a ``deny`` answer may carry the user's ``reason``. ``schedule`` is
+    the agent creating a scheduled job: ``description`` is the job as the user will see it,
+    ``once`` creates this job, ``session`` / ``always`` stop asking for later jobs. ``schedule_edit``
+    is the agent changing an existing job: ``description`` lists each change, only ``once`` / ``deny``.
+    A ``schedule`` card for several jobs lists them in ``jobs``; an allow answer may then carry
+    ``include`` (the 1-based indices to keep, absent = all).
 
     An ``access`` request without a ``path`` and a ``network`` request without a ``host`` are
     refused: the desktop answers with an error and shows no card. A card that outlives its turn
@@ -315,6 +340,19 @@ class ApprovalRequestParams(ServerRequestParams):
     deletions: int | None = None
     reason: str | None = None
     requester: ApprovalRequester | None = None
+    jobs: list[ApprovalJob] | None = None
+    # The terminal backend a command or script will run under (``local``, ``ssh``, ``docker``, a plugin
+    # backend's name...); ``device`` is the user's own computer, reached through the Desktop app, outside
+    # wherever the agent itself runs. Absent on folder/site cards and from older backends.
+    runs_on: str | None = None
+    # What Hermes knows about that boundary (approval/boundary.py): tool host vs the user's device,
+    # availability, mount scope and network policy, each labelled verified / configured / unknown.
+    boundary: ApprovalBoundary | None = None
+    # Command approvals: one line naming the policy that asked and what saved choices already cover.
+    why: str | None = None
+    # Command approvals: the rule an expired card may still save for next time (approval.save_rule).
+    rule_proposal: RuleProposal | None = None
+    effect: ApprovalEffect | None = None
     # The approval queue entry carries tool-specific context the card may render; the closed set
     # of keys is owned by approval/gate.py, so it stays open here.
     model_config = Params.model_config | {"extra": "allow"}
@@ -342,6 +380,7 @@ class ApprovalResult(Result):
     choice: ApprovalChoice
     all: bool | None = None
     reason: str | None = Field(default=None, max_length=2000)
+    include: list[int] | None = None  # the batched schedule jobs to keep (1-based); absent = all
     # Client-reported authentication is receipt metadata, never answer authority.
     auth: str | None = None
 
@@ -524,6 +563,29 @@ server_request("theme.apply", params=ThemeApplyRequestParams, result=ValueResult
                doc="Apply set_theme values in the window showing the session (JSON text answer).")
 server_request("theme.pick", params=ThemePickRequestParams, result=ThemePickResult,
                doc="Show an accent or layout picker card in the chat and wait for the pick.")
+
+
+class PluginRequestParams(ServerRequestParams):
+    """``ctx.request_client`` (``hermes_cli/plugin_rpc.py``): a plugin's Python half asking its own
+    desktop half. ``plugin`` is the sender's plugin id (the host routes on it, a plugin can only ask
+    its own half); ``payload`` is the plugin's own JSON."""
+
+    plugin: str
+    name: str
+    payload: JsonValue = None
+
+
+class PluginRequestResult(Result):
+    """``ok`` with the handler's ``value``, or ``ok: false`` with ``error`` (no handler registered,
+    or the handler threw)."""
+
+    ok: bool
+    value: JsonValue = None
+    error: str | None = None
+
+
+server_request("plugin.request", params=PluginRequestParams, result=PluginRequestResult,
+               doc="A plugin's Python half asks the desktop half of the same plugin (ctx.onRequest).")
 
 
 # ── the user's computer (device bridge) ───────────────────────────────────────────────────────

@@ -1,64 +1,105 @@
-import { act, render } from '@testing-library/react'
-import { expect, it, vi } from 'vitest'
+// @vitest-environment jsdom
+import { act, cleanup, render } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { useTitleRevealMask } from './portal-row-indicator'
+import { type TitleRevealMaskState, useTitleRevealMask } from './portal-row-indicator'
 
-function Title({ id, text }: { id: string; text: string }) {
-  const { onTransitionStart, titleRef, titleStyle } = useTitleRevealMask()
+class TestResizeObserver {
+  static all: TestResizeObserver[] = []
+
+  readonly targets = new Set<Element>()
+
+  constructor(private readonly callback: ResizeObserverCallback) {
+    TestResizeObserver.all.push(this)
+  }
+
+  observe(target: Element) {
+    this.targets.add(target)
+  }
+
+  unobserve(target: Element) {
+    this.targets.delete(target)
+  }
+
+  disconnect() {
+    this.targets.clear()
+  }
+
+  fire(target: Element, width: number) {
+    this.callback(
+      [{ contentRect: { width } as DOMRect, target } as ResizeObserverEntry],
+      this as unknown as ResizeObserver
+    )
+  }
+}
+
+let api: TitleRevealMaskState
+
+function Row({ tick }: { tick: number }) {
+  api = useTitleRevealMask()
 
   return (
-    <span key={id} onClick={() => onTransitionStart(10)} ref={titleRef} style={titleStyle}>
-      {text}
+    <span data-testid="title" data-tick={tick} ref={api.titleRef}>
+      A title the status label can cover
     </span>
   )
 }
 
-it('uses the most recent resize for the reveal without measuring unrelated commits and follows a replaced title', () => {
-  const observed = new Set<Element>()
-  let resize!: ResizeObserverCallback
+function mountRow() {
+  vi.stubGlobal('ResizeObserver', TestResizeObserver)
 
-  vi.stubGlobal('ResizeObserver', class {
-    constructor(deliver: ResizeObserverCallback) {
-      resize = deliver
+  const view = render(<Row tick={0} />)
+  const title = view.getByTestId('title')
+
+  return { ...view, title }
+}
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+describe('useTitleRevealMask width tracking', () => {
+  it('never reads clientWidth from a render, only from the shared resize observer', () => {
+    const { rerender, title } = mountRow()
+    let reads = 0
+
+    Object.defineProperty(title, 'clientWidth', {
+      configurable: true,
+      get: () => {
+        reads += 1
+
+        return 260
+      }
+    })
+
+    for (let tick = 1; tick <= 10; tick += 1) {
+      rerender(<Row tick={tick} />)
     }
 
-    observe(target: Element) {
-      observed.add(target)
-    }
-
-    unobserve(target: Element) {
-      observed.delete(target)
-    }
+    expect(reads).toBe(0)
   })
 
-  const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(205)
-  vi.spyOn(Element.prototype, 'scrollWidth', 'get').mockReturnValue(300)
-  const view = render(<Title id="a" text="Before" />)
+  it('reveals from the width the observer reported before the label shrank and unobserves on unmount', () => {
+    const { title, unmount } = mountRow()
 
-  try {
-    const first = view.getByText('Before')
-    expect(observed.has(first)).toBe(true)
-    const deliver = (target: Element, value: number) =>
-      resize([{ target, contentRect: { width: value } } as ResizeObserverEntry], {} as ResizeObserver)
+    Object.defineProperty(title, 'clientWidth', { configurable: true, get: () => 300 })
+    Object.defineProperty(title, 'scrollWidth', { configurable: true, get: () => 1000 })
 
-    deliver(first, 132.6)
-    width.mockClear()
-    view.rerender(<Title id="a" text="After" />)
-    expect(width).not.toHaveBeenCalled()
+    const observer = TestResizeObserver.all.find(entry => entry.targets.has(title))
+    expect(observer).toBeTruthy()
 
-    view.rerender(<Title id="b" text="Second" />)
-    const second = view.getByText('Second')
-    expect([...observed]).toEqual([second])
-    deliver(second, 143.6)
-    deliver(first, 190)
-    act(() => second.click())
-    expect(second.style.getPropertyValue('--rv-from')).toBe('176px')
-    expect(second.style.getPropertyValue('--rv-to')).toBe('205px')
-  } finally {
-    view.unmount()
-    vi.restoreAllMocks()
-    vi.unstubAllGlobals()
-  }
+    // The label still covers 40px of the title; this is the frame before it shrinks.
+    act(() => observer!.fire(title, 260))
 
-  expect(observed.size).toBe(0)
+    act(() => api.onTransitionStart(0))
+
+    const style = api.titleStyle as Record<string, string> | undefined
+    expect(api.revealing).toBe(true)
+    expect(style?.['--rv-from']).toBe(`${260 + 32}px`)
+    expect(style?.['--rv-to']).toBe('300px')
+
+    unmount()
+    expect(observer!.targets.has(title)).toBe(false)
+  })
 })

@@ -39,12 +39,13 @@ import hashlib
 import hmac
 import json
 import logging
+import secrets
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import Response
 
 from hermes_cli import browser_credential
@@ -62,10 +63,16 @@ REFRESH_TOKEN_LIFETIME = 30 * 24 * 60 * 60
 TOKEN_PATH = Path("webapp") / "session-token"
 _MISSING_STAT = object()
 
+
+class _Record(NamedTuple):
+    expires: int
+    login: str | None = None  # Pre-upgrade logins stay unlinked through renewal.
+
+
 _records_lock = threading.Lock()
-#: Per gateway home: token digest -> expiry in Unix seconds, stat-guarded so a separate read-plane
+#: Per gateway home: token digest -> record, stat-guarded so a separate read-plane
 #: process (:9121) immediately sees tokens minted by the primary gateway (:9120).
-_records: dict[Optional[Path], dict[str, int]] = {}
+_records: dict[Optional[Path], dict[str, _Record]] = {}
 _record_stats: dict[Optional[Path], object] = {}
 
 _browser_token_lock = threading.Lock()
@@ -189,8 +196,43 @@ def token_works_alone(request: Request, token: str) -> bool:
     if not applies(request):
         return True
     with _records_lock:
-        expires = _loaded(_home(request)).get(_digest(token))
-    return expires is not None and expires > time.time()
+        records = _loaded(_home(request))
+        record = records.get(_digest(token))
+        if not record or record.expires <= time.time():
+            return False
+        if record.login:
+            request.state.webapp_sign_in = record.login
+        return True
+
+
+def is_current(binding: str) -> bool:
+    if not binding.startswith("native:"):
+        return browser_credential.is_current(binding)
+    with _records_lock:
+        return any(r.login == binding for records in _records.values() for r in records.values())
+
+
+def revoke_native(request: Request, login: str, token: str, access_token: str) -> tuple[str | None, bool]:
+    home = _home(request)
+    with _records_lock:
+        records = _loaded(home)
+        # Access can outlast refresh; either may identify the same login.
+        for candidate in (token, access_token):
+            record = records.get(_digest(candidate))
+            if record and login and record.login == login:
+                for key in [k for k, r in records.items() if r.login == record.login]:
+                    del records[key]
+                if home is None:
+                    return record.login, True
+                record_file = home / RECORD_PATH
+                wrote = _write(record_file, records)
+                ok, sig = _stat_sig(record_file)
+                if ok:
+                    _record_stats[home] = sig
+                else:
+                    _record_stats.pop(home, None)
+                return record.login, wrote
+        return None, False
 
 
 def access_token_works_alone(request: Request, token: str) -> bool:
@@ -212,21 +254,32 @@ def _is_deployment_token(token: str) -> bool:
     return callable(matches) and bool(matches(token))
 
 
-def gave_native_app(request: Request, session) -> None:
+def gave_native_app(
+        request: Request, session, renewal: str = "", *, reads_body: bool = False) -> tuple[str | None, bool]:
     """Record that this listener just gave *session*'s tokens to a native app's sign-in, so they work
-    on their own on the gateway's Webapp behind the gate (:func:`token_works_alone`)."""
+    on their own on the gateway's Webapp behind the gate (:func:`token_works_alone`). Returns the login
+    and whether a client that reads its id from the body (*reads_body*) has ever held it."""
     if not applies(request):
-        return
+        return None, False
     now = int(time.time())
     given = ((session.access_token, int(session.expires_at or 0) or now + REFRESH_TOKEN_LIFETIME),
              (session.refresh_token, now + REFRESH_TOKEN_LIFETIME))
     home = _home(request)
     with _records_lock:
         records = _loaded(home)
-        for token, expires in given:
-            if token:
-                records[_digest(token)] = expires
-        for key in [key for key, expires in records.items() if expires <= now]:
+        previous = records.get(_digest(renewal)) if renewal else None
+        if renewal and not previous:  # Signed out during provider I/O.
+            raise HTTPException(401, "Native sign-in has ended")
+        login = previous.login if previous else "native:" + secrets.token_hex(16)
+        pairs = {_digest(token): _Record(expires, login) for token, expires in given if token}
+        if any(key in records and records[key].login != login for key in pairs):
+            raise HTTPException(409, "Provider returned a token already in use")
+        # Noted as one more record of the login, under its id, which no token's digest can equal: v1.1.0
+        # drops a record with a third field, but keeps this one through a rollback.
+        if login and (reads_body or login in records):
+            pairs[login] = _Record(max(r.expires for r in pairs.values()), login)
+        records.update(pairs)
+        for key in [key for key, record in records.items() if record.expires <= now]:
             del records[key]
         if home is not None:
             record_file = home / RECORD_PATH
@@ -236,6 +289,7 @@ def gave_native_app(request: Request, session) -> None:
                 _record_stats[home] = sig
             else:
                 _record_stats.pop(home, None)
+        return login, login in pairs
 
 
 def _digest(token: str) -> str:
@@ -261,7 +315,7 @@ def _gateway(request: Request) -> str:
     return "" if home is None else hashlib.sha256(str(home.absolute()).encode()).hexdigest()[:16]
 
 
-def _loaded(home: Optional[Path]) -> dict[str, int]:
+def _loaded(home: Optional[Path]) -> dict[str, _Record]:
     """*home*'s record, stat-guarded on ``(st_dev, st_ino, st_mtime_ns, st_size)`` (call with
     ``_records_lock`` held). Without a home it lives in memory only."""
     if home is None:
@@ -282,8 +336,14 @@ def _loaded(home: Optional[Path]) -> dict[str, int]:
         except (OSError, ValueError) as exc:  # native apps sign in again
             _log.warning("Could not read the Webapp's record of native sign-ins: %s", exc)
             ok = False
-    records = ({key: value for key, value in stored.items() if isinstance(value, int)}
-               if isinstance(stored, dict) else {})
+    records: dict[str, _Record] = {}
+    if isinstance(stored, dict):
+        for key, value in stored.items():
+            match value:
+                case int(expires):
+                    records[key] = _Record(expires)
+                case [int(expires), login] if login is None or isinstance(login, str) and login.startswith("native:"):
+                    records[key] = _Record(expires, login)
     _records[home] = records
     if ok:
         _record_stats[home] = sig
@@ -292,14 +352,16 @@ def _loaded(home: Optional[Path]) -> dict[str, int]:
     return records
 
 
-def _write(path: Path, records: dict[str, int]) -> None:
+def _write(path: Path, records: dict[str, _Record]) -> bool:
     from utils import atomic_write_text
 
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         atomic_write_text(path, json.dumps(records, separators=(",", ":")) + "\n", mode=0o600)
+        return True
     except OSError as exc:  # this process still accepts them; after a restart native apps sign in again
         _log.warning("Could not save the Webapp's record of native sign-ins: %s", exc)
+        return False
 
 
 def _reset_for_tests() -> None:

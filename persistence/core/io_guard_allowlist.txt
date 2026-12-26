@@ -4,6 +4,9 @@
 # - Every session_events (SessionEvents.lock) section has been fixed: this list has ZERO
 #   session_events entries. Do not add one; read storage outside the lock instead
 #   (SessionEvents.read_then_lock).
+# - Every production session_store (SessionStore._lock) section has been fixed too: no entry
+#   outside tests/ may name one. Load the index with _ensure_loaded() and persist a snapshot taken
+#   under the lock (_routing_save_locked) after releasing it instead.
 
 # Test helpers that take SessionStore._lock directly around store writes/loads
 session_store tests/gateway/test_active_turn_recovery.py:_entry_for

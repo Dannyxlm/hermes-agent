@@ -26,6 +26,7 @@ from typing import Any
 
 from hermes_constants import get_hermes_home
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli._subprocess_compat import pid_exists_stdlib
 from hermes_platform.resolver.git import inspect_git
 from terminal_backends.local import hermes_subprocess_env
 
@@ -128,13 +129,7 @@ def _call_logged(cb: Callable[[dict], Any], frame: dict, failure: str) -> Any:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except Exception as exc:
-        return isinstance(exc, PermissionError)
+    return pid > 0 and pid_exists_stdlib(pid)
 
 
 def _signal_pid(pid: int, sig: int, label: str) -> bool:
@@ -836,11 +831,13 @@ class HostSupervisor:
         gen = gen or self._active_gen
         with self._lock:
             q = gen.pending_controls.get(request_id)
-            late = None if q is not None else gen.late_control_handlers.pop(request_id, None)
-        if q is not None:
-            with contextlib.suppress(queue.Full):
-                q.put_nowait(frame)
-        elif late is not None:
+            if q is not None:
+                # _await_reply must not retire the queue between lookup and delivery.
+                with contextlib.suppress(queue.Full):
+                    q.put_nowait(frame)
+                return
+            late = gen.late_control_handlers.pop(request_id, None)
+        if late is not None:
             _call_logged(late[1], frame, f"compute host late control ack handler failed (request_id={request_id})")
             with self._lock:  # only now: the handler may be adopting state this child published
                 self._forget_control_locked(gen, request_id)

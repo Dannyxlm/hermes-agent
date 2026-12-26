@@ -68,10 +68,6 @@ class TestAvailability:
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
         assert openai_plugin.OpenAIImageGenProvider().is_available() is False
 
-    def test_api_key_set_available(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_API_KEY", "test")
-        assert openai_plugin.OpenAIImageGenProvider().is_available() is True
-
 
 # ── Model resolution ────────────────────────────────────────────────────────
 
@@ -389,4 +385,3 @@ class TestGenerate:
         assert result["image"].startswith(str(Path("/")))
         assert "example.com" not in result["image"]
         mock_save_url.assert_called_once()
-

@@ -8,6 +8,7 @@ import {
   buildRegistryProfileRoutes,
   isLocalEnumerationFailure,
   localRouteFallbackProfiles,
+  profileRouteConnections,
   undialedSshRouteSeeds
 } from './plugin-profile-routes'
 import { rosterSourceStatus } from './roster-source-status'
@@ -31,7 +32,7 @@ function projectRoster(registry: ConnectionRegistry, sources: Source[]) {
 
   // Route-only seeds let a plugin dial SSH on demand or recover a failed
   // local enumeration. Neither proves an agent belongs in the union.
-  const routes = (rawNames: unknown) => {
+  const routes = (rawNames: unknown, connectionId?: unknown) => {
     const candidates = Array.isArray(rawNames)
       ? rawNames
           .filter(name => typeof name === 'string')
@@ -39,16 +40,19 @@ function projectRoster(registry: ConnectionRegistry, sources: Source[]) {
           .filter(Boolean)
           .slice(0, 256)
       : []
-    const connections = registry.connections.map(({ id, kind, remoteProfile }) => ({ id, kind, remoteProfile }))
-    const local = sources.find(({ connection }) => connection.kind === 'local')
+    const allConnections = registry.connections.map(({ id, kind, remoteProfile }) => ({ id, kind, remoteProfile }))
+    const connections = profileRouteConnections(allConnections, connectionId)
+    const allowedIds = new Set(connections.map(connection => connection.id))
+    const scopedAgents = connectionId === undefined ? agents : agents.filter(agent => allowedIds.has(agent.connectionId))
+    const local = sources.find(({ connection }) => connection.kind === 'local' && allowedIds.has(connection.id))
     const fallback = local
-      ? localRouteFallbackProfiles(agents, local.connection.id, candidates, isLocalEnumerationFailure(local.error)).map(
+      ? localRouteFallbackProfiles(scopedAgents, local.connection.id, candidates, isLocalEnumerationFailure(local.error)).map(
           profile => ({ connectionId: local.connection.id, profile })
         )
       : []
 
     return buildRegistryProfileRoutes({
-      agents: [...agents, ...undialedSshRouteSeeds(agents, connections), ...fallback],
+      agents: [...scopedAgents, ...undialedSshRouteSeeds(scopedAgents, connections), ...fallback],
       primaryConnectionId,
       sources: connections
     })
@@ -120,7 +124,7 @@ export function registerRosterIpc(
     throw new Error('Connections changed while reading the agent roster')
   }
 
-  ipc.handle('hermes:plugin-profile-routes', async (_event, names) => (await read()).routes(names))
+  ipc.handle('hermes:plugin-profile-routes', async (_event, names, connectionId) => (await read()).routes(names, connectionId))
   ipc.handle('hermes:agents:inventory', async (_event, names, currentProfiles) => {
     const { revision, roster, routes } = await read(normalizePreloaded(currentProfiles))
 

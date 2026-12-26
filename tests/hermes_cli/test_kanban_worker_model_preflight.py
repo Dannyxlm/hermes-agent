@@ -16,7 +16,7 @@ def dispatch_profile(tmp_path, monkeypatch):
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "worker"
     profile.mkdir(parents=True)
-    (root / "config.yaml").write_text("model:\n  default: launch-model\n", encoding="utf-8")
+    (root / "config.yaml").write_text("model:\n  default: launch-model\nkanban:\n  require_model: false\n", encoding="utf-8")
     (profile / ".env").write_text("", encoding="utf-8")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(root))
@@ -24,7 +24,7 @@ def dispatch_profile(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     monkeypatch.setattr(dispatch, "_memory_pressure_level", lambda: "normal")
-    monkeypatch.setattr(dispatch, "_restart_safe_worker_argv", lambda task, command: command)
+    monkeypatch.setattr(dispatch, "_restart_safe_worker_argv", lambda task, command, resources=None: command)
     spawned = []
     monkeypatch.setattr("subprocess.Popen", lambda command, **kw: spawned.append(command) or SimpleNamespace(pid=424242))
     kb.create_board("work")
@@ -234,6 +234,7 @@ def test_owner_policy_takes_the_card_model_or_refuses_before_a_receipt(tmp_path,
     monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
     monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", lambda name: str(tmp_path))
     monkeypatch.setattr(models, "get_default_model_for_provider", lambda provider: {"anthropic": "claude-opus-4-6"}.get(provider, ""))
+    (tmp_path / "config.yaml").write_text("kanban:\n  require_model: false\n", encoding="utf-8")
     kb.create_board("owned")
     with closing(connect(board="owned")) as conn:
         task_id = kb.create_task(conn, title="needs a model", assignee="default", workspace_kind="dir", workspace_path=str(tmp_path))

@@ -3,7 +3,6 @@
 import sqlite3
 from contextlib import closing
 
-from persistence.sqlite import _schema
 from persistence.sqlite._schema import reconcile_state_schema
 from persistence_assembly import open_persistence, profile_scope
 from persistence.sqlite._session_changes import TRIGGERS as SESSION_PROJECTION_TRIGGERS
@@ -44,4 +43,3 @@ def test_every_raw_schema_catch_up_handles_an_old_indexed_column(tmp_path):
         reconcile_state_schema(conn, path.parent)
         assert not conn.in_transaction
     assert "last_read_at" in _session_columns(path)
-    assert hasattr(_schema, "apply_declared_schema")

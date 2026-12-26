@@ -63,7 +63,6 @@ describe('KEYBIND_ACTIONS', () => {
       expect(defaultBindings()[id]).toEqual([])
       expect(en.keybinds.actions[id]).toBeTruthy()
     }
-
     expect(keybindActionAllowedInEditableTarget('composer.reasoningUp', 'alt+.')).toBe(true)
     expect(keybindActionAllowedInEditableTarget('composer.reasoningDown', 'mod+alt+down')).toBe(true)
     // Bare / shift-only rebinds must never hijack typing.

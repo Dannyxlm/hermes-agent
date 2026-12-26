@@ -399,7 +399,7 @@ def test_automatic_turns_in_the_parent_are_not_the_user_writing(home):
     from agent.i18n import t
     from cron.session_delivery import wake_message
     from gateway.thread_wake import render
-    from hermes_cli.goals import CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE, CONTINUATION_PROMPT_TEMPLATE
+    from hermes_cli.goals.manager import CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE, CONTINUATION_PROMPT_TEMPLATE
     from hermes_cli.heartbeat import HEARTBEAT_PROMPT_TEMPLATE
     from hermes_cli.loops import WAKEUP_PROMPT_TEMPLATE, WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE
     from tools import thread_tool as tool

@@ -2,6 +2,7 @@ import { promisify } from 'node:util'
 
 import { batch } from 'nanostores'
 
+import { _resetSettledTurnsForTests } from '@/app/session/hooks/use-session-actions/settled-turns'
 import { clearPlaybackSourceCache } from '@/lib/playback-source-cache'
 import { queryClient } from '@/lib/query-client'
 import { _resetDraftUrlSyncForTests } from '@/store/draft-url-sync'
@@ -194,6 +195,7 @@ export function resetSharedDesktopTestCaches(): void {
   clearPlaybackSourceCache()
   queryClient.removeQueries({ queryKey: ['status-snapshot'] })
   _resetDraftUrlSyncForTests()
+  _resetSettledTurnsForTests()
 }
 
 export function flushNanostoresBatchQueue(): void {

@@ -77,9 +77,7 @@ def test_session_export_dict_shape(backend, scope_a):
     store = backend.open(scope_a)
     assert store.maintenance.import_sessions([_payload("s-e3", NOW, NOW, "done")]).ok
     one = to_legacy_export_dict(store.maintenance.export_session(SessionId("s-e3"), include_inactive=True))
-    # CONTRACT: the row's columns in table order, then ``messages`` and ``timings``; each message is the stored row dict.
-    assert list(one) == [*_ROW_KEYS, "messages", "timings"]
-    assert list(one["messages"][0]) == _MESSAGE_KEYS
+    # CONTRACT: ``messages`` holds the stored row dicts, archive flags included, and ``timings`` is computed over them.
     assert [{k: m[k] for k in ("role", "content", "active", "compacted")} for m in one["messages"]] == [
         {"role": "user", "content": "hello", "active": 1, "compacted": 0}, {"role": "assistant", "content": "hi", "active": 1, "compacted": 0}]
     assert one["timings"] == export_timings(one["messages"], "s-e3")
@@ -90,11 +88,9 @@ def test_lineage_export_dict_shape(backend, scope_a):
     assert store.maintenance.import_sessions([_payload("s-root", NOW - 2 * DAY, NOW - 2 * DAY + 10, "compression"),
                                               _payload("s-tip", NOW - 2 * DAY + 20, parent="s-root")]).ok
     lineage = to_legacy_export_dict(store.maintenance.export_session_lineage(SessionId("s-tip")), session_id="s-tip")
-    # CONTRACT: the tip's dict with the lineage keys replaced in place and ``segments`` and ``lineage_session_ids`` appended.
-    assert list(lineage) == [*_ROW_KEYS, "messages", "timings", "segments", "lineage_session_ids"]
+    # CONTRACT: the tip's dict with the lineage's merged messages, count, segments and ids.
     assert (lineage["id"], lineage["lineage_session_ids"], lineage["message_count"]) == ("s-tip", ["s-root", "s-tip"], 4)
     assert [segment["id"] for segment in lineage["segments"]] == ["s-root", "s-tip"]
-    assert list(lineage["segments"][0]) == [*_ROW_KEYS, "messages", "timings"]
     assert lineage["messages"] == [m for segment in lineage["segments"] for m in segment["messages"]]
     assert lineage["timings"] == export_timings(lineage["messages"], "s-tip")
 

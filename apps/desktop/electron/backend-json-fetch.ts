@@ -8,6 +8,7 @@ import {
   htmlResponseError,
   httpStatusError,
   jsonAgentFor,
+  withRequestDeadline,
   withRetry
 } from './api-transport'
 import { joinBackendApiUrl } from './backend-api-url'
@@ -114,7 +115,9 @@ export type NodeFetchJsonOptions = {
   headers?: Record<string, string>
   maxDecodedBytes?: number
   method?: string
+  onHeaders?: (headers: http.IncomingHttpHeaders) => void
   rawJsonOverBytes?: number
+  remoteBackend?: boolean
   skipEtagCache?: boolean
   timeoutMs?: number
   upload?: unknown
@@ -496,31 +499,31 @@ function performRawNodeHttpRequest(params: {
   headers: Record<string, string>
   maxDecodedBytes: number
   method: string
+  onHeaders?: (headers: http.IncomingHttpHeaders) => void
   parsed: URL
   requestState: { bodySent: boolean }
   timeoutMs: number
 }): Promise<RawNodeHttpResponse> {
-  const { agent, body, headers, maxDecodedBytes, method, parsed, requestState, timeoutMs } = params
+  const { agent, body, headers, maxDecodedBytes, method, onHeaders, parsed, requestState, timeoutMs } = params
 
   return new Promise<RawNodeHttpResponse>((resolve, reject) => {
     const client = parsed.protocol === 'https:' ? https : http
-    let settled = false
+    const req = client.request(parsed, { agent, headers, method })
 
-    const finishError = (err: Error) => {
-      if (settled) {
-        return
-      }
+    // `req.setTimeout` below only starts once the agent assigns a socket, so
+    // a request QUEUED behind the shared 50-socket pool would wait forever
+    // (#HADESK-916); the deadline bounds the whole request and settles the
+    // promise exactly once, clearing its timer.
+    const { reject: fail, resolve: settle } = withRequestDeadline<RawNodeHttpResponse>(req, timeoutMs, resolve, reject)
 
-      settled = true
-      reject(err)
-    }
+    req.on('response', res => {
+      onHeaders?.(res.headers)
 
-    const req = client.request(parsed, { agent, headers, method }, res => {
       const chunks: Buffer[] = []
       let rawBytes = 0
       const maxWireBytes = maxDecodedBytes + 64 * 1024
 
-      res.on('error', finishError)
+      res.on('error', fail)
       res.on('data', (chunk: Buffer) => {
         rawBytes += chunk.length
 
@@ -533,12 +536,7 @@ function performRawNodeHttpRequest(params: {
         chunks.push(chunk)
       })
       res.on('end', () => {
-        if (settled) {
-          return
-        }
-
-        settled = true
-        resolve({
+        settle({
           contentEncoding: res.headers['content-encoding'],
           contentType: String(res.headers['content-type'] || ''),
           etag: typeof res.headers.etag === 'string' ? res.headers.etag.trim() : '',
@@ -552,7 +550,7 @@ function performRawNodeHttpRequest(params: {
       })
     })
 
-    req.on('error', finishError)
+    req.on('error', fail)
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error(`Timed out connecting to Hermes backend after ${timeoutMs}ms`))
     })
@@ -814,6 +812,7 @@ export function createNodeJsonTransport(deps: NodeJsonTransportDeps) {
           }),
           maxDecodedBytes,
           method,
+          onHeaders: options.onHeaders,
           parsed,
           requestState,
           timeoutMs: deps.resolveTimeoutMs(options.timeoutMs, deps.defaultTimeoutMs)
@@ -909,6 +908,23 @@ export function createNodeJsonTransport(deps: NodeJsonTransportDeps) {
   return { etagCache, fetchJson, fetchPublicJson }
 }
 
+/** Recheck after alias translation and on every redial, using the exact descriptor about to receive the body. */
+async function checkPausedRoute(path: string, read: (path: string) => Promise<unknown>) {
+  const { pathname, searchParams } = new URL(path, 'http://hermes.local')
+  const expected = searchParams.get('expected_profile')
+  const install = searchParams.get('expected_install')
+  const profile = searchParams.get('profile')?.trim().toLowerCase()
+
+  if (!expected || !install || profile !== expected) {
+    throw new Error('The routine no longer routes to the selected agent.')
+  }
+
+  const target = await read(`${pathname}?profile=${encodeURIComponent(profile)}`) as { install_id?: string; profile?: string }
+
+  if (target?.install_id !== install || target.profile !== expected) {
+    throw new Error('The routine no longer routes to the selected machine or agent.')
+  }
+}
 /**
  * Shared REST transport for resolved backend descriptors. Attaches
  * `descriptor.headers` and (when present) `gatewayDescriptor` on every
@@ -923,6 +939,10 @@ export function createBackendJsonFetcher(deps: BackendJsonTransportDeps) {
   ): Promise<any> {
     const url = joinBackendApiUrl(descriptor.baseUrl, path)
     const connectionId = opts.connectionId ?? descriptor.connectionId ?? descriptor.id
+
+    if (opts.method === 'POST' && path.startsWith('/api/cron/jobs/paused/')) {
+      await checkPausedRoute(path, probe => fetchJsonForBackend(descriptor, probe, { timeoutMs: opts.timeoutMs }))
+    }
 
     // A native grant names one profile and the gateway refuses `all`: assemble the unified
     // session lists, project tree and PR scan from one read per profile, each carrying that
@@ -968,6 +988,7 @@ export function createBackendJsonFetcher(deps: BackendJsonTransportDeps) {
             bearer,
             connectionId,
             rawJsonOverBytes: opts.rawJsonOverBytes,
+            remoteBackend: descriptor.mode === 'remote',
             skipEtagCache: opts.skipEtagCache,
             upload: opts.upload
           }),
@@ -989,6 +1010,8 @@ export function createBackendJsonFetcher(deps: BackendJsonTransportDeps) {
       headers: descriptor.headers,
       method: opts.method,
       rawJsonOverBytes: opts.rawJsonOverBytes,
+      // An SSH backend is dialled through a loopback port forward; its descriptor marks it remote.
+      remoteBackend: descriptor.mode === 'remote',
       skipEtagCache: opts.skipEtagCache,
       timeoutMs: opts.timeoutMs,
       upload: opts.upload
