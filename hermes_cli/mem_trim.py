@@ -319,8 +319,6 @@ def trim_memory(
     enabled, configured_cooldown, log_every_n, info_log_min_delta_mb = _config_settings()
     if not enabled:
         return False
-    if collect and _heap_frozen:
-        read_resident_pages()  # the collection below thaws it: see ``_thaw_when_quiet``
 
     global _last_trim_monotonic, _last_alloc_trim_monotonic, _trim_call_count
     with _trim_lock:

@@ -344,6 +344,7 @@ def frozen(monkeypatch):
     monkeypatch.setattr(mem_trim, "_config_settings", lambda: (True, 60.0, 1, 0.0))
     monkeypatch.setattr(mem_trim, "_idle_collected_for", None)
     monkeypatch.setattr(mem_trim, "_agent_closed_since_idle_collect", False)
+    monkeypatch.setattr(mem_trim, "read_resident_pages", lambda *_: 0)  # not this whole pytest process, every time
 
     def trim(_pad):
         state.trims.append(state.now)
@@ -495,11 +496,6 @@ def test_a_thaw_fetches_the_heap_before_it_stops_every_thread(frozen, monkeypatc
     frozen.turn_ended(mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS)
     assert mem_trim.maybe_thaw_when_quiet()
     assert order == [("read", False), ("collect", True)]
-
-    order.clear()
-    frozen.now += mem_trim.FULL_THAW_MIN_INTERVAL_SECONDS
-    mem_trim.trim_memory(force=True, reason="memory pressure")
-    assert order == [("read", False), ("collect", True)], "the thaw that does not wait for a quiet moment too"
 
 
 def test_a_turn_that_starts_during_the_fetch_puts_the_thaw_off(frozen, monkeypatch):

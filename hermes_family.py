@@ -61,12 +61,13 @@ _FAMILY_GRAPH_CACHE: OrderedDict[tuple, tuple[tuple, dict[str, Profile], tuple]]
 _FAMILY_GRAPH_CACHE_MAX = 64
 
 
-def _pop_superseded(cache: OrderedDict, superseded: Callable[[tuple, tuple], bool]) -> list:
-    """Drop the entries no lookup can return again; the caller holds the lock and lets go of the result after it.
+def _drop_superseded(cache: OrderedDict, superseded: Callable[[tuple, tuple], bool]) -> None:
+    """Drop the entries read from another state of a store that has moved on; the caller holds the lock.
 
     Seeds and cutoffs move with the graph, so most keys are asked for once. Without this their snapshots, thousands
-    of rows each, stay until the size bound: hundreds of megabytes that every full garbage collection walks."""
-    return [cache.pop(key) for key in [key for key, entry in cache.items() if superseded(key, entry)]]
+    of rows each, stay until the size bound: well over a hundred megabytes that every full garbage collection walks."""
+    for key in [key for key, entry in cache.items() if superseded(key, entry)]:
+        del cache[key]
 
 
 def _wal_change_token(db_path: Path) -> tuple | None:
@@ -147,13 +148,13 @@ def cached_family_graph(
     if cacheable and not failed and not has_leases:
         snapshot = {name: _clone_profile(prof) for name, prof in profiles.items()}
         with _READ_PROFILE_CACHE_LOCK:
-            # The same home reads the same stores, so an entry made at other versions of them is out of date.
-            dropped = _pop_superseded(_FAMILY_GRAPH_CACHE, lambda key, entry: key[1] == stable_key[1] and entry[0] != versions)
+            # The same home reads the same stores. Versions have no order: a slow reader may drop a newer graph, which
+            # costs one more read of it.
+            _drop_superseded(_FAMILY_GRAPH_CACHE, lambda key, entry: key[1] == stable_key[1] and entry[0] != versions)
             _FAMILY_GRAPH_CACHE[stable_key] = (versions, snapshot, tuple(failed))
             _FAMILY_GRAPH_CACHE.move_to_end(stable_key)
             while len(_FAMILY_GRAPH_CACHE) > _FAMILY_GRAPH_CACHE_MAX:
                 _FAMILY_GRAPH_CACHE.popitem(last=False)
-        del dropped
     return profiles, failed
 
 
@@ -224,12 +225,13 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
     if cache_key is not None and state_sig is not None and folders is not None and not any(r.get("turn_leased") for r in sessions.values()):
         snapshot = _clone_profile(result)
         with _READ_PROFILE_CACHE_LOCK:
-            dropped = _pop_superseded(_READ_PROFILE_CACHE, lambda key, entry: key[:2] == cache_key[:2] and entry[0] != state_sig)
+            # A commit token is (file, probe generation, data version), and the last two only grow for one path.
+            _drop_superseded(_READ_PROFILE_CACHE, lambda key, entry: (
+                key[:2] == cache_key[:2] and entry[0][0][1:] < state_sig[0][1:]))
             _READ_PROFILE_CACHE[cache_key] = (state_sig, projects_sig, since, snapshot)
             _READ_PROFILE_CACHE.move_to_end(cache_key)
             while len(_READ_PROFILE_CACHE) > _READ_PROFILE_CACHE_MAX:
                 _READ_PROFILE_CACHE.popitem(last=False)
-        del dropped
     return result
 
 

@@ -14,14 +14,15 @@ import mmap
 import os
 import sys
 
-# One read holds the address-space lock for as long as its pages take to arrive: 64 of them are a few milliseconds.
-_CHUNK_BYTES = 64 * mmap.PAGESIZE
+# Between two reads this thread needs the GIL back, so small chunks make it slow beside a busy thread. A large one only
+# delays ``should_stop``: 1 MiB that has to be fetched takes tens of milliseconds.
+_CHUNK_BYTES = 256 * mmap.PAGESIZE
 _PAGEMAP_ENTRY_BYTES = 8
 _PRESENT_OR_SWAPPED = 0xC0  # bits 63 and 62 of a little-endian pagemap entry, in its last byte
 
 
 def _private_writable_spans() -> list[tuple[int, int]]:
-    """Address ranges of the heap, the allocators' arenas and the thread stacks."""
+    """Address ranges of the heap, the allocators' arenas, the thread stacks and libraries' own variables."""
     spans = []
     with open("/proc/self/maps", encoding="utf-8", errors="replace") as maps:
         for line in maps:
@@ -33,9 +34,10 @@ def _private_writable_spans() -> list[tuple[int, int]]:
 
 
 def read_resident_pages(should_stop: Callable[[], bool] = lambda: False) -> int:
-    """Read every page this process has in memory or swap, with the GIL free; returns the bytes read.
+    """Read this process's private memory, swapped pages included, with the GIL free; returns the bytes read.
 
-    Ends early once ``should_stop()``. Linux only: 0 elsewhere, and where ``/proc`` does not allow it."""
+    A chunk is read whole if any page of it is in use, and skipped if none is, so reserved memory stays reserved. Ends
+    early once ``should_stop()``. Linux only: 0 elsewhere, and where ``/proc`` does not allow it."""
     if sys.platform != "linux":
         return 0
     total, buffer = 0, memoryview(bytearray(_CHUNK_BYTES))
