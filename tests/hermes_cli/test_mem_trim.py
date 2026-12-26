@@ -336,7 +336,7 @@ def frozen(monkeypatch):
     from agent import review_idle_queue
 
     queue = review_idle_queue.ReviewIdleQueue()
-    state = SimpleNamespace(now=10_000.0, rss=BASE_KIB, trimmed_kib=None, passes=[], trims=[], queue=queue)
+    state = SimpleNamespace(now=10_000.0, rss=BASE_KIB, trimmed_kib=None, passes=[], trims=[], queue=queue, grew=False)
     queue._now = lambda: state.now
     monkeypatch.setattr(review_idle_queue, "QUEUE", queue)
     monkeypatch.setattr(mem_trim, "time", SimpleNamespace(monotonic=lambda: state.now, perf_counter=time.perf_counter))
@@ -345,6 +345,7 @@ def frozen(monkeypatch):
     monkeypatch.setattr(mem_trim, "_idle_collected_for", None)
     monkeypatch.setattr(mem_trim, "_agent_closed_since_idle_collect", False)
     monkeypatch.setattr(mem_trim, "read_resident_pages", lambda *_: 0)  # not this whole pytest process, every time
+    monkeypatch.setattr(mem_trim, "_unfrozen_heap_grew", lambda: state.grew)
 
     def trim(_pad):
         state.trims.append(state.now)
@@ -513,3 +514,33 @@ def test_a_turn_that_starts_during_the_fetch_puts_the_thaw_off(frozen, monkeypat
     frozen.now += mem_trim.THAW_IDLE_COLLECT_AFTER_SECONDS
     monkeypatch.setattr(mem_trim, "read_resident_pages", lambda *_: 0)
     assert mem_trim.maybe_thaw_when_quiet(), "still due in the next gap"
+
+
+@pytest.mark.parametrize("turns_so_far", [0, 1])
+def test_a_quiet_process_freezes_what_it_gained_without_waiting_for_a_slow_collection(frozen, turns_so_far):
+    if turns_so_far:
+        frozen.turn_ended(0)
+    frozen.grew = True
+    frozen.now += mem_trim.IDLE_COLLECT_AFTER_SECONDS - 1
+    assert not mem_trim.maybe_thaw_when_quiet() and frozen.passes == []
+    frozen.now += 1
+    refreezes = mem_trim.refreeze_status()[0]
+    assert mem_trim.maybe_thaw_when_quiet()
+    assert frozen.passes == [False], "the frozen part is left out"
+    assert mem_trim.refreeze_status()[0] == refreezes + 1
+    frozen.now += 1
+    assert not mem_trim.maybe_thaw_when_quiet(), "not every second"
+    frozen.now += mem_trim.IDLE_COLLECT_AFTER_SECONDS
+    frozen.grew = False
+    assert not mem_trim.maybe_thaw_when_quiet() and frozen.passes == [False], "nothing new to freeze"
+
+
+def test_a_process_is_not_settled_under_a_turn_or_against_the_config(frozen, monkeypatch):
+    frozen.grew = True
+    frozen.queue.note_turn_started()
+    frozen.now += mem_trim.IDLE_COLLECT_AFTER_SECONDS
+    assert not mem_trim.maybe_thaw_when_quiet()
+    frozen.queue.note_turn_finished()
+    frozen.now += mem_trim.IDLE_COLLECT_AFTER_SECONDS
+    monkeypatch.setattr(mem_trim, "_config_settings", lambda: (False, 60.0, 1, 0.0))
+    assert not mem_trim.maybe_thaw_when_quiet() and frozen.passes == []

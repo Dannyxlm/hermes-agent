@@ -60,6 +60,7 @@ FULL_THAW_MIN_INTERVAL_SECONDS = 600.0
 _PRE_THAW_TRIM_FLOOR_SECONDS = 30.0
 _last_full_thaw_monotonic = 0.0  # end of the last thawing collection; 0.0 when there was none since the freeze
 _last_pre_thaw_trim_monotonic = 0.0
+_settled_monotonic = 0.0  # when ``_settle_when_quiet`` last ran, or the heap was frozen
 _refreeze_count = 0  # since the last thawing collection
 _full_thaw_rss_kib: int | None = None  # RSS right after that collection; None before the first and off Linux
 _last_refreeze_rss_kib: int | None = None
@@ -103,12 +104,13 @@ def freeze_heap() -> int:
 
     Costs one full collection plus the count. Calling it again also freezes what was allocated since.
     """
-    global _heap_frozen, _last_full_thaw_monotonic, _last_pre_thaw_trim_monotonic
+    global _heap_frozen, _last_full_thaw_monotonic, _last_pre_thaw_trim_monotonic, _settled_monotonic
     with _gc_lock:
         _heap_frozen = True
         _collect_garbage_locked()
         _last_full_thaw_monotonic = 0.0  # the start's own collection does not hold back the first thaw
         _last_pre_thaw_trim_monotonic = 0.0
+        _settled_monotonic = time.monotonic()
         return gc.get_freeze_count()
 
 
@@ -432,12 +434,42 @@ def _thaw_when_quiet(quiet_for: float, quiet_since: float | None, reason: str) -
         _thaw_lock.release()
 
 
+def _collect_unfrozen(reason: str, quiet_for: float) -> None:
+    refreezes, started = _refreeze_count, time.perf_counter()
+    freed = _collect_garbage(thaw=False)
+    logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f thaw=%s refreezes=%d",
+                reason, quiet_for, freed, (time.perf_counter() - started) * 1000, False, refreezes)
+
+
+def _unfrozen_heap_grew() -> bool:
+    """Whether a middle collection ran since everything was last frozen or collected: some 20,000 new objects."""
+    return gc.get_count()[2] > 0
+
+
+def _settle_when_quiet(quiet_for: float, quiet_since: float | None) -> bool:
+    """Collect what is not frozen yet, then freeze the survivors, while a quiet process still has them in RAM.
+
+    Refreezing otherwise waits for a slow automatic collection. In a process that then idles for hours the first
+    one comes with the next turn, over memory that has gone cold by then: seconds, with every thread stopped.
+    A process that has not finished a turn yet (``quiet_since`` is None) counts as quiet while none runs."""
+    global _settled_monotonic
+    if (time.monotonic() - _settled_monotonic < IDLE_COLLECT_AFTER_SECONDS or not _heap_frozen
+            or not _unfrozen_heap_grew() or _turn_running()
+            or (quiet_since is not None and quiet_for < IDLE_COLLECT_AFTER_SECONDS) or not _config_settings()[0]):
+        return False
+    _settled_monotonic = time.monotonic()
+    _collect_unfrozen("gc settle", quiet_for)
+    return refreeze_unfrozen_heap()
+
+
 def maybe_thaw_when_quiet(*, reason: str = "gc refreeze saturation") -> bool:
-    """Run a due thawing collection if no turn has run for ``THAW_IDLE_COLLECT_AFTER_SECONDS``; True when it ran.
+    """Run a due thawing collection if no turn has run for ``THAW_IDLE_COLLECT_AFTER_SECONDS``, or else settle a
+    process that has been quiet for ``IDLE_COLLECT_AFTER_SECONDS``; True when either left the whole heap frozen.
 
     For a caller that looks often enough to catch a gap the timer lanes would miss."""
     from agent.review_idle_queue import QUEUE
-    return _thaw_when_quiet(*QUEUE.quiet_period(), reason) is not None
+    quiet_for, quiet_since = QUEUE.quiet_period()
+    return _thaw_when_quiet(quiet_for, quiet_since, reason) is not None or _settle_when_quiet(quiet_for, quiet_since)
 
 
 def trim_memory_when_idle(*, reason: str) -> bool:
@@ -461,8 +493,5 @@ def trim_memory_when_idle(*, reason: str) -> bool:
             _idle_collected_for, _agent_closed_since_idle_collect = quiet_since, False
     if not due or not _config_settings()[0]:
         return trim_memory(reason=reason, collect=False)
-    refreezes, started = _refreeze_count, time.perf_counter()
-    freed = _collect_garbage(thaw=False)
-    logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f thaw=%s refreezes=%d",
-                reason, quiet_for, freed, (time.perf_counter() - started) * 1000, False, refreezes)
+    _collect_unfrozen(reason, quiet_for)
     return trim_memory(force=True, reason=f"{reason} after idle collection", collect=False)
