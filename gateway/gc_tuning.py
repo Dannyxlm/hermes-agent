@@ -13,7 +13,8 @@ used together:
 A start builds that heap from nothing, so automatic collections during it walk everything again and again and free
 next to nothing: ``pause_boot_gc`` turns them off until the freeze. After it, whatever live sessions keep is frozen
 too (``refreeze_unfrozen_heap``) once an automatic full collection showed it had become slow to walk: between turns,
-or under them when they overlap for so long that there is no between.
+or under them when they overlap for so long that there is no between. A process that has been quiet for minutes does
+not wait for that slow collection.
 
 ``hermes_cli.mem_trim``'s own thawing collections (a gap between turns once enough was refrozen, memory pressure)
 still cover the frozen heap.
