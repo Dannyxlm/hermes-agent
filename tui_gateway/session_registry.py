@@ -140,6 +140,7 @@ def _register_session_notify(sid: str, key: str, agent) -> bool:
         if (not session or session.get("_lease_taken_over") or session.get("_finalized")
                 or session.get("agent") is not agent or session.get("session_key") != key):
             return False
+        notify.individual_schedule_cards = _session_is_legacy_mobile(session)
         session["_gateway_notify_cb"] = notify
         register_gateway_notify(key, notify)
         return True

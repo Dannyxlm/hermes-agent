@@ -259,6 +259,11 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
         # interrupt→queue demotion in gateway/run_busy.py for the channel busy path).
         if _session_compression_in_flight(session):
             return _queue_correction(rid, params["session_id"], session, text)
+        # Turn-end job suggestion card settling (in-process or compute host): nothing reads a
+        # steer/redirect anymore; queue durably and dismiss the optional card so the follow-up runs now.
+        if (getattr(agent, "_job_card_settling", False) is True
+                or (agent is None and session.get("running") and _has_optional_compute_host_card(session))):
+            return _queue_correction(rid, params["session_id"], session, text)
         if not supported(agent):
             return _err(rid, 4010, unsupported)
         # An idle agent accepts steer() but only the next turn drains it, spliced after an old tool

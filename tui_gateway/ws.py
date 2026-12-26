@@ -1146,6 +1146,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         lanes.reads = ws_read_lane.ReadLane(on_authority=authority_connection is not None)
         transport.has_session_authority = authority_connection is not None
         transport.host_scoped = bool(getattr(authority_connection, "host_scoped", False))
+        transport.legacy_mobile = bool((getattr(ws, "scope", None) or {}).get("hermes.session_authority_disabled"))
         # Canonical sockets can fall back for mobile.capabilities, but never for session.resume.
         transport.mobile_features = tuple(
             feature for feature in (getattr(ws, "scope", None) or {}).get("hermes.mounted_mobile_features", ())

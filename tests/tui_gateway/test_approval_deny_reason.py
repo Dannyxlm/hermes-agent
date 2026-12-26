@@ -24,7 +24,7 @@ def test_approval_deny_reason_reaches_the_agent(rpc_server, monkeypatch):
         "session_id": "ui-1", "request_id": "req-1", "choice": "deny", "reason": "not that folder"}})
 
     sent = {}
-    monkeypatch.setattr(server_requests, "send_async", lambda kind, sid, payload, cb: sent.setdefault("cb", cb) and None)
+    monkeypatch.setattr(server_requests, "send_async", lambda kind, sid, payload, cb, **_kw: sent.setdefault("cb", cb) and None)
     monkeypatch.setattr(approval, "register_gateway_settle", lambda *a: True)
     server._emit_approval_request("ui-1", {"request_id": "req-2", "command": "x", "description": ""})
     sent["cb"]({"choice": "deny", "reason": "not that site"})
@@ -47,7 +47,7 @@ def test_batched_schedule_include_reaches_the_agent(rpc_server, monkeypatch):
 
     sent = {}
     monkeypatch.setattr(server_requests, "send_async",
-                        lambda kind, sid, payload, cb: sent.update(cb=cb, payload=payload) and None)
+                        lambda kind, sid, payload, cb, **_kw: sent.update(cb=cb, payload=payload) and None)
     monkeypatch.setattr(approval, "register_gateway_settle", lambda *a: True)
     jobs = [{"index": 1, "name": "a", "summary": "daily"}, {"index": 2, "name": "b", "summary": "weekly"}]
     server._emit_approval_request("ui-1", {"request_id": "req-2", "command": "x", "description": "",

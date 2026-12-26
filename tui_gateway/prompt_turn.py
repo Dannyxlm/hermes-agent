@@ -1469,6 +1469,8 @@ def _run_prompt_submit(
     if admitted is None:
         return False
     images, agent = admitted
+    if (notify_cb := session.get("_gateway_notify_cb")) is not None:
+        notify_cb.individual_schedule_cards = _session_is_legacy_mobile(session)
     from gateway.warning_notifications import diagnostic_turn_muted
     from agent.notification_presentation import notification_config_snapshot
     with _session_profile_runtime_scope(session):

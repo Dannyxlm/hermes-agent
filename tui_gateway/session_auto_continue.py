@@ -591,7 +591,9 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
     # Compression in flight demotes steer/interrupt to queue: a correction delivered
     # mid-compression aborts the compression instead of waiting for it (#61042). The
     # follow-up drains when compression finishes — the Discord-gateway contract.
-    if mode in ("steer", "interrupt") and _session_compression_in_flight(session):
+    if mode in ("steer", "interrupt") and (
+            _session_compression_in_flight(session)
+            or getattr(agent, "_job_card_settling", False) is True):
         mode = "queue"
     with session["history_lock"]:
         if not session.get("running"):
@@ -667,6 +669,8 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
     # ``AIAgent._pending_steer``) and fall-through queue envelopes (payload not steerable, ``steer()``
     # rejected/raised). A hard interrupt here kills the live turn AND ``AIAgent.interrupt()`` drops the
     # pending steer buffer — silently destroying the earlier messages of the burst. See #86134.
+    if not (turn_author or display_kind):
+        _dismiss_optional_job_cards(sid, session)
     if mode == "interrupt" and not image_paths:
         _interrupt_busy_session(sid, session, agent)
     return _ok(rid, result)

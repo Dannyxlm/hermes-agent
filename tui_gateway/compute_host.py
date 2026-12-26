@@ -317,6 +317,12 @@ class ComputeHost:
             elif isinstance(cancel := params.get("cancel"), dict):
                 withdrawn = server_requests.cancel(sid, str(cancel.get("reason") or "resolved"), method=str(cancel["method"]))
                 response = {"jsonrpc": "2.0", "id": request_id, "result": {"cancelled": withdrawn}}
+            elif isinstance(dismiss := params.get("dismiss_optional_cards"), dict):
+                from approval.schedule_card import dismiss_optional_cards
+                session_rec = server._sessions.get(sid) or {}
+                target_key = str(dismiss.get("session_key") or session_rec.get("session_key") or "")
+                withdrawn = dismiss_optional_cards(target_key) if target_key else 0
+                response = {"jsonrpc": "2.0", "id": request_id, "result": {"dismissed": withdrawn}}
             else:
                 response_frame = params.get("frame") if isinstance(params.get("frame"), dict) else params
                 resolved = server_requests.resolve_response(response_frame, self._transport)
@@ -333,6 +339,9 @@ class ComputeHost:
         try:
             from tui_gateway import server
             session = self._ensure_server_session(server, frame)
+            session["_legacy_mobile_client"] = bool(frame.get("legacy_mobile"))
+            if (notify_cb := session.get("_gateway_notify_cb")) is not None:
+                notify_cb.individual_schedule_cards = session["_legacy_mobile_client"]
             # #101416: the parent already holds this session's active-session lease (claimed in
             # prompt.submit before routing here). Install the inert borrow BEFORE the turn runs, or
             # _admit_prompt_turn re-claims from this child pid and is fenced out by the parent's own

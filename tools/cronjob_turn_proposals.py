@@ -147,6 +147,50 @@ SCRIPTS_SEEN = "_scripts_seen"
 REQUEST = "_request"  # what the person had typed when the job was proposed
 
 
+def _uses_individual_schedule_cards() -> bool:
+    from approval import gate  # health: allow PLC0415 -- the gate loads on first use
+    route = gate.get_current_session_key(default="")
+    return bool(route and getattr(gate._gateway_notify_cbs.get(route), "individual_schedule_cards", False))
+
+
+def _ask_individual(proposals: list[_Proposal]) -> tuple[set[int], str]:
+    """Ask one single-job schedule card per proposal for clients that cannot select individual rows
+    from a batched card (e.g. legacy mobile clients without ``jobs``/``include`` UI)."""
+    from tools import cronjob_consent as consent  # health: allow PLC0415 -- consent imports this module
+    kept: set[int] = set()
+    last_refusal = ""
+    key = consent.gate.get_current_session_key()
+    for i, proposal in enumerate(proposals, 1):
+        job = proposal.job
+        request = job.get(REQUEST)
+        description = (f"Schedule {consent._summary(job)}\n{consent._why(request)}"
+                       f"{consent._answer_by(job.get('next_run_at'))}")
+        try:
+            result = consent.ask_card(
+                action="create", name=job["name"], description=description,
+                display_target=f"<cronjob_manage> (schedule \"{job['name']}\")",
+                jobs=None,
+            )
+        except consent.ScheduleDeclined as declined:
+            payload = json.loads(declined.args[0])
+            msg = str(payload.get("error") or "not approved")
+            last_refusal = msg
+            # Explicit user decline skips only this reminder; dismissal by new input, timeout,
+            # or cancellation stops immediately so no further cards pop up.
+            if "declined this on the schedule card" not in msg:
+                break
+            continue
+        if result is None:
+            if consent.gate.is_approved(key, consent.CREATE_KEY):
+                kept.update(range(i, len(proposals) + 1))
+                return kept, (_GRANTED if len(kept) == len(proposals) else "")
+            last_refusal = ("nobody could answer a card when the turn ended (the chat closed or went unattended); "
+                            "do not retry it")
+            break
+        kept.add(i)
+    return kept, ("" if kept else last_refusal)
+
+
 def _ask(proposals: list[_Proposal]) -> tuple[set[int], str]:
     """Show the turn's card: ``(kept 1-based indices, outcome note)``."""
     from tools import cronjob_consent as consent  # health: allow PLC0415 -- consent imports this module
@@ -154,6 +198,8 @@ def _ask(proposals: list[_Proposal]) -> tuple[set[int], str]:
     request = jobs[0].get(REQUEST)  # one turn's proposals share its message
     for job in jobs:  # the code each row shows, by content, for the save to check against
         job[SCRIPTS_SEEN] = consent.scripts_seen(job)
+    if len(proposals) > 1 and _uses_individual_schedule_cards():
+        return _ask_individual(proposals)
     if len(jobs) == 1:
         description = f"Schedule {consent._summary(jobs[0])}\n{consent._why(request)}"
     else:

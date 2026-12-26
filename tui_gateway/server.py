@@ -815,6 +815,10 @@ def _emit_approval_request(sid: str, data: dict | None) -> None:
     # surface resolved it): withdraw now, or the request stays in ``open_requests`` for every later resume.
     if request_id and not _approval.register_gateway_settle(session_key, request_id, settle):
         settle("resolved")
+    elif request_id:
+        from approval.schedule_card import dismiss_optional_cards, is_optional_card
+        if is_optional_card(payload) and _has_queued_person_input(_sessions.get(sid)):
+            dismiss_optional_cards(session_key, [request_id])
 
 
 def _status_update(sid: str, kind: str, text: str | None = None):
