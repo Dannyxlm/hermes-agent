@@ -4,6 +4,7 @@ import { freshDraftScope, requestComposerDraftSync, takeSessionDraft } from '@/s
 import { draftStorageKey } from '@/store/composer-draft-owner'
 import { hasOutgoingSend } from '@/store/composer-outbox'
 import { $queuedPromptsBySession } from '@/store/composer-queue'
+import { draftTabFolder, resolveFreshDraftCwd } from '@/store/fresh-draft-cwd'
 import {
   $activeGatewayProfile,
   $newChatProfile,
@@ -11,6 +12,7 @@ import {
   normalizeProfileKey,
   resolveNewChatOwnerRoute
 } from '@/store/profile'
+import { projectIdForCwd, resolveNewSessionCwd } from '@/store/projects'
 import {
   $activeSessionId,
   $selectedStoredSessionId,
@@ -71,6 +73,21 @@ function ownedByDefault(routes: AgentProfileRoute[], legacyProfile: string): boo
   return routes.length === 0 && normalizeProfileKey(legacyProfile) === normalizeProfileKey(profile)
 }
 
+// The project a folder belongs to; Home (no folder) and folders outside every
+// project are no project. A tab is judged by the folder the client last asked
+// it to use: a Home tab's live cwd is the gateway's fallback folder, not ''.
+const projectOf = (cwd: string): null | string => (cwd.trim() ? projectIdForCwd(cwd) : null)
+
+/**
+ * A blank draft only stands in for a generic new chat when it sits in the
+ * project that chat would start in (none for Home, else the configured default
+ * folder's). A blank draft from a project's "+" is that project's chat:
+ * fronting it for the tab-strip "+" would drop the user back into the project.
+ * Both a blank project draft and a blank Home draft may therefore be open.
+ */
+const inNewChatProject = (cwd: string, profile?: string): boolean =>
+  projectOf(cwd) === projectOf(resolveNewSessionCwd(profile))
+
 /**
  * A Sessions tab nobody has used: no listed row, a bound runtime whose state
  * reads zero messages and idle, nothing typed, nothing queued. A tab whose
@@ -96,13 +113,17 @@ export function isUntouchedDraftTile(tile: SessionTile): boolean {
       owner && typeof owner === 'object' ? [owner] : getSessionOwnerHints(tile.storedSessionId),
       typeof owner === 'string' ? owner : 'default'
     ) &&
+    inNewChatProject(
+      draftTabFolder(tile.runtimeId) ?? state.cwd ?? '',
+      tile.ownerRoute?.profile || tile.ownerProfile
+    ) &&
     !$sessions.get().some(session => sessionMatchesStoredId(session, tile.storedSessionId)) &&
     draftIsEmpty(`tile:${tile.storedSessionId}`, tile.storedSessionId, draftStorageKey(tile.storedSessionId, owner)) &&
     !hasQueued(tile.storedSessionId, tile.runtimeId)
   )
 }
 
-/** Main holds a blank new chat: no session yet, no page over it, nothing typed. */
+/** Main holds a blank new chat in the new-chat project: no session yet, no page over it, nothing typed. */
 function mainIsUntouchedDraft(): boolean {
   const owner = resolveNewChatOwnerRoute()
 
@@ -110,13 +131,15 @@ function mainIsUntouchedDraft(): boolean {
     !mainChatOccupied($activeSessionId.get(), $selectedStoredSessionId.get()) &&
     !$workspaceIsPage.get() &&
     ownedByDefault(owner ? [owner] : [], $newChatProfile.get() || $activeGatewayProfile.get()) &&
+    inNewChatProject(resolveFreshDraftCwd()) &&
     draftIsEmpty('main', freshDraftScope())
   )
 }
 
 /**
  * The tab-strip "+" / ⌘T opens a new session as a tab. When this window
- * already shows a blank one owned by the default new-session owner, front it
+ * already shows a blank one owned by the default new-session owner, in the
+ * project a new chat starts in, front it
  * instead of minting another identical "New session" tab, so repeated clicks land on the one pending draft (#145594).
  * Returns true when a draft was fronted and the caller must not create one.
  */

@@ -45,7 +45,7 @@ def test_projects_tree_hydrates_only_visible_previews_and_matches_full_parity(tm
     repo_b = tmp_path / "repo_b"
     repo_a.mkdir()
     repo_b.mkdir()
-    with projects_db.connect_closing(db_path=home / "projects.db") as conn:
+    with routes._hermes_home_scope(home), projects_db.connect_closing() as conn:
         projects_db.create_project(conn, name="ProjA", folders=[str(repo_a)])
         projects_db.create_project(conn, name="ProjB", folders=[str(repo_b)])
 
@@ -634,6 +634,7 @@ def test_roster_host_cache_coalesces_polls_and_invalidates_on_mutations(tmp_path
         identifies += 1
         return SimpleNamespace(
             pid=101, hermes_home=str(root), home=str(root),
+            profile_label="default",
             profiles=("default", "a"), served_known=True,
             serves=lambda n: n in ("default", "a"),
         )
@@ -840,6 +841,7 @@ def test_local_models_hardware_verdict_ttl_and_unified_nvidia_not_clamped(monkey
     now = [2000.0]
     monkeypatch.setattr(lm.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(hardware, "_configured_engine", lambda: None)
+    monkeypatch.setattr(hardware, "_model_engine_backend", lambda: "cuda")
     monkeypatch.setattr(hardware, "_accelerator_device", lambda *a, **k: None)
     monkeypatch.setattr(hardware, "_windows_memory_status", lambda: None)
     monkeypatch.setattr(hardware, "_RAM_CACHE_TTL_S", 0.0)

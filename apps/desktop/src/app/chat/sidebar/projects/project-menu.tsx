@@ -1,4 +1,3 @@
-import { LOCAL_CONNECTION_ID } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import type * as React from 'react'
 import { useState } from 'react'
@@ -21,7 +20,7 @@ import {
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { useI18n } from '@/i18n'
 import { settledCopy } from '@/i18n/settled'
-import { isDesktopFsRemoteMode } from '@/lib/desktop-fs'
+import { isDesktopFsRemoteMode, shouldOfferLocalReveal } from '@/lib/desktop-fs'
 import { cn } from '@/lib/utils'
 import { confirm } from '@/store/confirm'
 import { $panesFlipped, $pinnedSessionIds, dismissAutoProject, restoreAutoProject } from '@/store/layout'
@@ -151,21 +150,27 @@ function useProjectActions({
           label: p.menuAddFolder,
           onSelect: () => openProjectAddFolder(target)
         },
-        {
-          disabled: isActive,
-          icon: 'target',
-          key: 'set-active',
-          label: p.menuSetActive,
-          onSelect: () => void setActiveProject(project.id)
-        }
+        isActive
+          ? {
+              icon: 'circle-slash',
+              key: 'clear-active',
+              label: p.menuClearActive,
+              onSelect: () => void setActiveProject(null)
+            }
+          : {
+              icon: 'target',
+              key: 'set-active',
+              label: p.menuSetActive,
+              onSelect: () => void setActiveProject(project.id)
+            }
       ]
 
   // The OS file manager needs the local filesystem; a remote backend's
   // project is not on this computer (the file trees hide reveal the same way).
   // Another gateway's project names its own machine: one on This device opens
   // even from a remote window; one elsewhere stays listed but disabled, as no
-  // file manager here can show it.
-  const onThisComputer = project.connectionId ? project.connectionId === LOCAL_CONNECTION_ID : !isDesktopFsRemoteMode()
+  // file manager here can show it. In a browser tab `local` is the serving gateway.
+  const onThisComputer = shouldOfferLocalReveal(project.connectionId)
 
   const pathItems: ActionItemSpec[] = [
     ...(!project.connectionId && isDesktopFsRemoteMode()

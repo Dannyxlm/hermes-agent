@@ -11,6 +11,7 @@ interface PromptSuggestionHintProps {
 }
 
 interface HintPlacement {
+  /** Just past the ghost text on its line, or null to sit at the line's end (no measurer, RTL). */
   left: null | number
   lineHeight: number
   top: number
@@ -18,13 +19,15 @@ interface HintPlacement {
 
 let measureContext: null | OffscreenCanvasRenderingContext2D = null
 
+/** The ghost is the editor's own ::before, so the hint is placed by measuring that line once per
+ *  suggestion; CSS clamps it inside the field as the composer resizes. */
 function placeHint(editor: HTMLDivElement, text: string): HintPlacement {
   const style = getComputedStyle(editor)
-  const top = editor.offsetTop + (Number.parseFloat(style.paddingTop) || 0)
   const fontSize = Number.parseFloat(style.fontSize) || 14
   const lineHeight = Number.parseFloat(style.lineHeight) || fontSize * 1.5
+  const top = editor.offsetTop + (Number.parseFloat(style.paddingTop) || 0)
 
-  if (typeof OffscreenCanvas === 'undefined') {
+  if (style.direction === 'rtl' || typeof OffscreenCanvas === 'undefined') {
     return { left: null, lineHeight, top }
   }
 
@@ -82,6 +85,7 @@ export function PromptSuggestionHint({ editorRef, suggestion }: PromptSuggestion
       className="absolute flex cursor-pointer items-center bg-transparent p-0 ps-1.5 text-muted-foreground"
       data-slot="composer-prompt-suggestion-hint"
       onClick={accept}
+      // Keep the caret in the editor: the accept refocuses it at the end of the filled draft.
       onMouseDown={event => event.preventDefault()}
       style={{
         height: placement?.lineHeight,

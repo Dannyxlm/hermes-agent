@@ -46,6 +46,7 @@ vi.mock('@hermes/plugin-sdk', async () => {
     paneVisibility: vi.fn(() => ({ get: () => false, listen: () => () => undefined })),
     request: vi.fn(async () => ({})),
     state: {
+      connectionId: atom('local'),
       focusedStoredSessionId: { get: () => null, listen: () => () => undefined },
       gateway: { get: () => 'open', listen: () => () => undefined },
       profile: { get: () => 'default', listen: () => () => undefined }

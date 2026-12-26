@@ -26,6 +26,8 @@ export interface ChatOwner {
   profile: string | undefined
   /** The connection that owns it (undefined: the ambient source). */
   connectionId: string | undefined
+  /** Known by profile alone; `connectionId` is then only the primary shown for it. */
+  profileOnly: boolean
   /** Backend name when the desktop routes through a profile alias. */
   targetProfile?: string
   /** A bare session id alone cannot identify the displayed items. */
@@ -83,7 +85,8 @@ function chatOwnerStore(sessionId: null | string) {
     return computed([$newChatRoute, $activeGatewayProfile], (draft, profile): ChatOwner => ({
       row: undefined,
       connectionId: draft?.connectionId ?? undefined,
-      profile: draft?.profile ?? profile
+      profile: draft?.profile ?? profile,
+      profileOnly: false
     }))
   }
 
@@ -108,6 +111,7 @@ function chatOwnerStore(sessionId: null | string) {
         ...chatRow(rows, sessionId, route, primary.connectionId),
         profile: typeof route === 'string' ? route : exact?.profile,
         connectionId: exact?.connectionId ?? primary.connectionId ?? undefined,
+        profileOnly: typeof route === 'string',
         targetProfile: exact?.targetProfile
       }
     }

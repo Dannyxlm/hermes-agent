@@ -401,7 +401,8 @@ async function sweepBotProfileSessions(disposed: () => boolean) {
 
   const nowSeconds = Date.now() / 1000
   const activeConnectionId = String(host.state.connectionId?.get?.() || '').trim()
-  const activeProfile = String(host.state.profile?.get?.() || 'default').trim() || 'default'
+  const activeProfile =
+    String((host.state.gatewayProfile ?? host.state.profile)?.get?.() || 'default').trim() || 'default'
   const cached = $lastRoster.get()
   let roster: RosterRow[] | null = Array.isArray(cached) && cached.length ? cached : null
 
@@ -476,7 +477,7 @@ async function sweepBotProfileSessions(disposed: () => boolean) {
     !disposed() &&
     (route !== null ||
       ((host.state.connectionId?.get?.() || '') === activeConnectionId &&
-        (host.state.profile?.get?.() || 'default') === activeProfile))
+        ((host.state.gatewayProfile ?? host.state.profile)?.get?.() || 'default') === activeProfile))
 
   const read = async (queue: IterableIterator<Target>) => {
     for (const { bot, profile, route } of queue) {

@@ -115,6 +115,8 @@ def _read_lineage_page(
             lineage_root=SessionId(session_ids[0]),
         )
     if (projection_conn is not None or tool_preview_chars is not None) and selected:
+        from persistence.sqlite.conversation._store.uid_projection import with_timestamp
+        stamps = {r["id"]: r["timestamp"] for r in selected}
         selected_ids = [int(r["id"]) for r in selected]
 
         def read_payloads(conn):
@@ -125,6 +127,7 @@ def _read_lineage_page(
 
         selected = (read_payloads(projection_conn) if projection_conn is not None
                     else holder._read_retrying_ioerr(read_payloads))
+        selected = [with_timestamp(row, stamps[row["id"]]) for row in selected]
     return selected, has_more if with_pagination else False, next_cursor
 
 

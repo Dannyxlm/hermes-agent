@@ -35,7 +35,9 @@ export interface ComposerUndoHistory {
   /** Redo one step. `current` is the live state, banked for a subsequent undo. */
   redo: (current: ComposerSnapshot) => ComposerSnapshot | null
   /** Bank the state that existed *before* an edit. `coalesce` merges this into
-   *  the previous entry when it lands inside the typing window. */
+   *  the previous entry when it lands inside the typing window. A function is
+   *  called only when the state is banked: reading the caret flushes layout, so
+   *  a keystroke that merges must not pay for a snapshot it would discard. */
   record: (previous: ComposerSnapshot | (() => ComposerSnapshot), options?: { coalesce?: boolean }) => void
   /** Undo one step. `current` is the live state, banked for a subsequent redo. */
   undo: (current: ComposerSnapshot) => ComposerSnapshot | null

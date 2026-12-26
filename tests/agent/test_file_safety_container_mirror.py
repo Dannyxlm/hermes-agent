@@ -41,7 +41,6 @@ class TestClassifyContainerMirrorTarget:
         assert result["inner_path"] == inner
 
 
-
 class TestGetContainerMirrorWarning:
     def test_warning_names_inner_path_and_bypass(self):
         from agent.file_safety import get_container_mirror_warning
@@ -72,7 +71,7 @@ class TestFileToolIntegration:
     """file_tools must catch the mirror path before creating DockerEnvironment."""
 
     def test_guard_uses_current_docker_config_before_env_exists(self, monkeypatch):
-        import tools.file_tools_write_guards as file_tools
+        import tools.builtin.files.guards as file_tools
 
         monkeypatch.setattr(
             file_tools,

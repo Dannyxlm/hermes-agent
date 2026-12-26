@@ -1,5 +1,5 @@
 /** Set on a chat surface while a `chat.empty` contributor renders into its empty transcript. */
-const CHAT_EMPTY_OWNED_ATTR = 'data-chat-empty-owned'
+export const CHAT_EMPTY_OWNED_ATTR = 'data-chat-empty-owned'
 
 const CHAT_SURFACE = '[data-chat-surface]'
 

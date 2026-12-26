@@ -1,10 +1,10 @@
 {
   "schema_version": "cloudseed-hermes-publication.v1",
-  "release_id": "hermes-20261214-750c82d-r3",
+  "release_id": "hermes-20261226-4f19896-r1",
   "official_repository": "NousResearch/hermes-agent",
   "official_branch": "main",
-  "official_revision": "750c82d8c6ea29fe0d431cd71d4baef86692eb64",
-  "official_release_tag": "v1.0.2",
+  "official_revision": "4f19896848cf7d09d934ec99c12f1c2e6c7de6ec",
+  "official_release_tag": "v1.1.1",
   "integration_repository": "Dannyxlm/hermes-agent",
   "integration_branch": "main",
   "desktop_install_mode": "managed-publication",

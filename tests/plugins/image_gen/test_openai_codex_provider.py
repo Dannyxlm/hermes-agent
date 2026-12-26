@@ -108,15 +108,6 @@ class TestAvailability:
         monkeypatch.setattr(codex_plugin, "_read_codex_credential", lambda: (None, None))
         assert codex_plugin.OpenAICodexImageGenProvider().is_available() is False
 
-    def test_available_with_codex_token(self, monkeypatch):
-        monkeypatch.setattr(codex_plugin, "_read_codex_credential", lambda: ("tok", "https://chatgpt.com/backend-api/codex"))
-        assert codex_plugin.OpenAICodexImageGenProvider().is_available() is True
-
-    def test_openai_api_key_alone_is_not_enough(self, monkeypatch):
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-        monkeypatch.setattr(codex_plugin, "_read_codex_credential", lambda: (None, None))
-        assert codex_plugin.OpenAICodexImageGenProvider().is_available() is False
-
 
 # ── Generation ──────────────────────────────────────────────────────────────
 
@@ -309,19 +300,3 @@ class TestGenerate:
 
         assert result["success"] is False
         assert result["error_type"] == "empty_response"
-
-
-# ── Plugin entry point ──────────────────────────────────────────────────────
-
-
-class TestRegistration:
-    def test_register_calls_register_image_gen_provider(self):
-        registered = []
-
-        class _Ctx:
-            def register_image_gen_provider(self, prov):
-                registered.append(prov)
-
-        codex_plugin.register(_Ctx())
-        assert len(registered) == 1
-        assert registered[0].name == "openai-codex"

@@ -1,8 +1,19 @@
 /**
  * Next-prompt suggestions: the one client rule every composer (Desktop, TUI, classic CLI,
- * Hermex Ava iOS) applies to the gateway's `prompt.suggestion` event and late-attach snapshots.
+ * Hermex Ava iOS / mobile) applies to the gateway's `prompt.suggestion` event and late-attach snapshots.
  *
- * Improvements over raw upstream tracking:
+ * After a person's turn the gateway predicts the message they are likely to type next and publishes
+ * `{text, turn_id}`, where `turn_id` is that turn's `message.start` identity. It publishes only while
+ * the session is still idle on that turn, so on a live stream the suggestion always arrives after the
+ * turn's `message.complete` and before the next `message.start`. A composer still checks the anchor
+ * itself: a replayed or reordered stream (reconnect, another emitter) must never paint a suggestion
+ * for an older turn.
+ *
+ * Feed every `message.start`, `message.complete` and `prompt.suggestion` frame of a session to
+ * `trackPromptSuggestion` in wire order, then ask `offeredPromptSuggestion` what to paint. Accepting
+ * (Tab, Right arrow at an empty draft, a tap) only fills the draft; nothing is ever sent for the user.
+ *
+ * Fork enhancements preserved over raw upstream tracking:
  * - Preserves dismissal across reconnect / duplicate delivery for the same `turnId` via `dismissedTurnId`.
  * - Supports direct late-attach hydration (`hydratePromptSuggestionSnapshot`) from `session.resume` /
  *   `session.stream.snapshot` without requiring replayed `message.start` / `message.complete` frames.

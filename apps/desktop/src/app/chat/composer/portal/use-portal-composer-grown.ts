@@ -1,5 +1,10 @@
 import { type RefObject, useEffect, useRef, useState } from 'react'
 
+import { useContributions } from '@/contrib/react/use-contributions'
+
+import { COMPOSER_AREAS } from '../contrib'
+import { composerPlainText } from '../rich-editor'
+
 /** A grown row only collapses when the text is comfortably narrower than the 1-row track: without
  *  this margin a draft sitting exactly at the track's edge flips 1-row ⇄ 2-row every frame. */
 const COLLAPSE_HYSTERESIS_PX = 24
@@ -31,6 +36,19 @@ function trackWidth(editor: HTMLElement, style: CSSStyleDeclaration): number {
   const scrollbar = Math.max(0, editor.offsetWidth - editor.clientWidth - borderX)
 
   return editor.clientWidth + scrollbar
+}
+
+/** Whether the draft holds a hard line break. A Shift+Enter line (or a dictated transcript appended
+ *  to a draft) lives in the DOM as a <br>, which `textContent` drops: read the draft the way the
+ *  composer serializes it, or a short two-line draft measures as one line that fits, collapses,
+ *  overflows the single row, grows again, and flips every frame. One trailing break is not a second
+ *  line (the browser paints none until something follows it). */
+function hasLineBreak(editor: HTMLElement, text: string): boolean {
+  if (text.includes('\n')) {
+    return true
+  }
+
+  return editor.querySelector('br') !== null && composerPlainText(editor).replace(/\n$/, '').includes('\n')
 }
 
 /** The editor's single-line width for a string, measured with its own type styles. */
@@ -72,17 +90,33 @@ function unwrappedWidth(editor: HTMLElement, text: string): number {
  * empty or its unwrapped single-line width fits inside that latched width (minus hysteresis).
  * Attachments force the grown layout because their strip sits above the action row.
  */
-export function usePortalComposerGrown(editorRef: RefObject<HTMLDivElement | null>, attachmentCount: number): boolean {
+export function usePortalComposerGrown(
+  editorRef: RefObject<HTMLDivElement | null>,
+  attachmentCount: number,
+  forcedExpanded = false
+): boolean {
   const [grown, setGrown] = useState(false)
   // The measurement callback outlives a render; the ref is the current mode, written only here
   // (never mirrored from state in an effect).
   const grownRef = useRef(false)
   // Width of the editor while the row is still in its 1-row track.
   const singleRowWidthRef = useRef(0)
+  // Exact single-line prefix already proven wider than `latched - COLLAPSE_HYSTERESIS_PX` for the
+  // current latched width. Appending characters onto that prefix can never make it narrower, so
+  // forward typing skips `getComputedStyle` + `document.body` probe layout completely.
   const tooWidePrefixRef = useRef<null | string>(null)
 
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- local, non-atom bookkeeping (grown-row latch)
   useEffect(() => {
+    if (forcedExpanded) {
+      grownRef.current = false
+      singleRowWidthRef.current = 0
+      tooWidePrefixRef.current = null
+      setGrown(false)
+
+      return
+    }
+
     const editor = editorRef.current
 
     if (!editor) {
@@ -117,7 +151,8 @@ export function usePortalComposerGrown(editorRef: RefObject<HTMLDivElement | nul
         return
       }
 
-      if (text.includes('\n')) {
+      // Multi-line drafts always stay grown: no layout or probe needed.
+      if (hasLineBreak(editor, text)) {
         lastText = text
 
         return
@@ -152,6 +187,7 @@ export function usePortalComposerGrown(editorRef: RefObject<HTMLDivElement | nul
     }
 
     const measureSingleRow = (text: string, fromResize: boolean) => {
+      // Single-row mode: coalesce duplicate MutationObserver + input callbacks for the same edit.
       const currentClientWidth = editor.clientWidth
       const currentScrollHeight = editor.scrollHeight
 
@@ -171,7 +207,9 @@ export function usePortalComposerGrown(editorRef: RefObject<HTMLDivElement | nul
       const style = getComputedStyle(editor)
       const width = trackWidth(editor, style)
 
-      if (width > 0 && width !== singleRowWidthRef.current) {
+      // While dictating the body is a full-width column: that width is not the 1-row track's, and
+      // latching it would let a transcript that only fits the wide field collapse the grown row.
+      if (width > 0 && width !== singleRowWidthRef.current && !editor.closest('[data-dictating]')) {
         singleRowWidthRef.current = width
         tooWidePrefixRef.current = null
       }
@@ -222,7 +260,27 @@ export function usePortalComposerGrown(editorRef: RefObject<HTMLDivElement | nul
       mutations?.disconnect()
       editor.removeEventListener('input', onInputOrMutation)
     }
-  }, [attachmentCount, editorRef])
+  }, [attachmentCount, editorRef, forcedExpanded])
 
   return grown
+}
+
+/**
+ * Whether the card is in its two-row layout: the measured grown row (a wrapped draft, attachments),
+ * or a plugin's own composer control. A contribution in `composer.leading` / `composer.actions` is
+ * an icon the single row has no room for — the input's 6rem floor and the model name's truncation
+ * are what gave way (HADESK-626) — and a plugin may reorder itself deeper into the lane with its own
+ * `order` (hermes-desktop-camera), so no measurement can predict it. A slot mounts only what carries
+ * `render`; a data row in the same area is not UI.
+ */
+export function usePortalComposerExpanded(
+  editorRef: RefObject<HTMLDivElement | null>,
+  attachmentCount: number
+): boolean {
+  const leading = useContributions(COMPOSER_AREAS.leading)
+  const contributed = useContributions(COMPOSER_AREAS.actions)
+  const hasPluginControl = leading.some(c => c.render != null) || contributed.some(c => c.render != null)
+  const grown = usePortalComposerGrown(editorRef, attachmentCount, hasPluginControl)
+
+  return hasPluginControl || grown
 }

@@ -13,13 +13,10 @@ token: nobody is there to read an answer bought with the main model's tokens.
 
 from __future__ import annotations
 
-import contextvars
-import copy
 import logging
 import secrets
 import threading
 import time
-import weakref
 from dataclasses import dataclass
 from typing import Any, Optional
 

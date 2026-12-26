@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+from tools.registry import registry
+
 logger = logging.getLogger(__name__)
 
 
@@ -61,21 +63,71 @@ def memory_provider_tools_exposed(agent: Any) -> bool:
     return memory_provider_tools_enabled(enabled, disabled, memory_tool_present=present)
 
 
+def _entry_owned_by_memory_manager(entry: Any, memory_manager: Any) -> bool:
+    """True when a registry entry was registered by one of ``memory_manager``'s active providers."""
+    try:
+        collector = entry.handler._collector
+        owner = collector.provider
+    except AttributeError:
+        return False
+    if owner is None:
+        return False
+    try:
+        providers = memory_manager.providers or ()
+    except AttributeError:
+        return False
+    return any(p is owner for p in providers)
+
+
+def registry_reservation_sets(
+    enabled_toolsets: Optional[list[str]],
+    disabled_toolsets: Optional[list[str]],
+) -> tuple[set[str], set[str], bool]:
+    """Compute ``(selected_names, disabled_names, all_disabled)`` for registry collision checks.
+
+    A registry tool reserves its name on an agent when it is selected for this agent (including
+    deferred tools) or explicitly disabled in ``disabled_toolsets``, not when it exists only in
+    an unselected toolset.
+    """
+    from tools.toolsets import _apply_toolset_selection, _select_tool_names
+
+    selected = _select_tool_names(enabled_toolsets, disabled_toolsets, quiet_mode=True)
+    disabled_names: set[str] = set()
+    all_disabled = False
+    if disabled_toolsets:
+        all_disabled = bool({"all", "*"}.intersection(disabled_toolsets))
+        _apply_toolset_selection(disabled_names, disabled_toolsets, quiet_mode=True, disable=False)
+    return selected, disabled_names, all_disabled
+
+
+def memory_tool_name_reserved_by_registry(
+    name: str,
+    memory_manager: Any,
+    *,
+    selected_names: set[str],
+    disabled_names: set[str],
+    all_disabled: bool,
+) -> bool:
+    """Return True when a live registry entry reserves ``name`` against memory-provider claiming."""
+    entry = registry.get_entry(name)
+    if entry is None:
+        return False
+    if _entry_owned_by_memory_manager(entry, memory_manager):
+        return False
+    return all_disabled or name in selected_names or name in disabled_names
+
+
 def inject_memory_provider_tools(agent: Any) -> int:
-    """Append external memory-provider tool schemas to an agent tool surface."""
+    """Append external memory-provider tool schemas to an agent tool surface; return count added."""
+    previous_provider_names = set(
+        getattr(agent, "_memory_provider_tool_names", set()) or set()
+    )
+    claimed: set[str] = set()
+    agent._memory_provider_tool_names = claimed
     memory_manager = getattr(agent, "_memory_manager", None)
     tools = getattr(agent, "tools", None)
     if not memory_manager or tools is None:
         return 0
-
-    existing_tool_names = {
-        tool.get("function", {}).get("name")
-        for tool in tools
-        if isinstance(tool, dict)
-    }
-    previous_provider_names = set(
-        getattr(agent, "_memory_provider_tool_names", set()) or set()
-    )
     if not memory_provider_tools_exposed(agent):
         # A provider is configured but the memory toolset is gated off
         # (platform_toolsets / disabled_toolsets). Say so once — a silent
@@ -100,13 +152,14 @@ def inject_memory_provider_tools(agent: Any) -> int:
     if not callable(get_schemas):
         return 0
 
-    valid_tool_names = getattr(agent, "valid_tool_names", None)
-    if valid_tool_names is None:
-        valid_tool_names = set()
-        agent.valid_tool_names = valid_tool_names
-
+    if getattr(agent, "valid_tool_names", None) is None:
+        agent.valid_tool_names = set()
+    existing_tool_names = {_tool_name(tool) for tool in tools if isinstance(tool, dict)}
+    selected_names, disabled_names, all_disabled = registry_reservation_sets(
+        getattr(agent, "enabled_toolsets", None),
+        getattr(agent, "disabled_toolsets", None),
+    )
     added = 0
-    provider_tool_names = set()
     for raw_schema in get_schemas():
         schema = normalize_tool_schema(raw_schema)
         if schema is None:
@@ -119,15 +172,29 @@ def inject_memory_provider_tools(agent: Any) -> int:
         tool_name = schema["name"]
         if tool_name in existing_tool_names:
             if tool_name in previous_provider_names:
-                provider_tool_names.add(tool_name)
-            continue
-        tools.append({"type": "function", "function": schema})
-        valid_tool_names.add(tool_name)
-        existing_tool_names.add(tool_name)
-        provider_tool_names.add(tool_name)
-        added += 1
-
-    agent._memory_provider_tool_names = provider_tool_names
+                claimed.add(tool_name)
+            else:
+                logger.debug(
+                    "Memory provider tool %r collides with an existing or reserved registry tool; skipping",
+                    tool_name,
+                )
+        elif memory_tool_name_reserved_by_registry(
+            tool_name,
+            memory_manager,
+            selected_names=selected_names,
+            disabled_names=disabled_names,
+            all_disabled=all_disabled,
+        ):
+            logger.debug(
+                "Memory provider tool %r collides with an existing or reserved registry tool; skipping",
+                tool_name,
+            )
+        else:
+            tools.append({"type": "function", "function": schema})
+            agent.valid_tool_names.add(tool_name)
+            existing_tool_names.add(tool_name)
+            claimed.add(tool_name)
+            added += 1
     return added
 
 
@@ -137,7 +204,7 @@ def memory_provider_owns_tool(agent: Any, tool_name: str) -> bool:
     if not memory_manager:
         return False
     provider_tool_names = getattr(agent, "_memory_provider_tool_names", None)
-    if provider_tool_names is None:
+    if not isinstance(provider_tool_names, (set, frozenset)):
         # Backward compatibility for lightweight embedders/test doubles that
         # predate agent-level routing ownership. Real AIAgent instances always
         # initialize the set before provider schema injection.

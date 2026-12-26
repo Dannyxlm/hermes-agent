@@ -227,6 +227,8 @@ def test_ordered_publication_failure_recovery_and_shutdown(inbox, plane, mobile_
 
 @pytest.mark.parametrize("disappear", ["cancel", "finalized", "evicted"])
 def test_compute_mirror_and_heartbeat_wake_only_own_home(inbox, plane, mobile_home, monkeypatch, disappear):
+    from tui_gateway import change_watcher
+    monkeypatch.setattr(change_watcher, "wake_change_watcher", lambda: None)
     monkeypatch.setattr(server, "write_json", lambda _: True)
     changes.subscribe(object(), True)
     changes.pump(lambda *_: None, now=0)

@@ -373,10 +373,16 @@ class ComputeHost:
             # actual disposition, not transcript text, back to the parent-owned queue receipt.
             terminal = {}
             session["_compute_host_transport"] = self._transport
+            # JSON turns the queue's (submission time, text) tuples into lists. Only
+            # queue frames carry this projection; ordinary rich input stays ordinary input.
+            reply = frame.get("goal_reply", "" if frame.get("display_kind") else text)
+            if queued_gen is not None:
+                reply = tuple(reply) if isinstance(reply, list) and "goal_reply" in frame else ()
             accepted = server._run_prompt_submit(
                 request_id, sid, session, text, display_kind=frame.get("display_kind") or None,
                 auto_continue=frame.get("auto_continue", True),
                 interactive_submit=bool(frame.get("interactive_submit", False)),
+                goal_reply=reply,
                 display_metadata=(frame.get("display_metadata")
                                   if isinstance(frame.get("display_metadata"), dict) else None),
                 **({"terminal_callback": terminal.update} if frame.get("queue_input_id") else {}))
@@ -442,8 +448,9 @@ class ComputeHost:
         session["_compute_host_boot_id"] = self._boot_id
         # Read at this turn's admission (``sync_cards_toolset``): the app may have attached since the last.
         session[CLIENT_DRAWS_CARDS] = frame.get(CLIENT_DRAWS_CARDS) is True
-        if isinstance(frame.get("attached_images"), list):
-            session["attached_images"] = list(frame.get("attached_images") or [])
+        for key in ("attached_images", "attached_media"):
+            if isinstance(frame.get(key), list):
+                session[key] = list(frame.get(key) or [])
         # A model switch queued on the host side while this session was busy rides
         # the turn frame; adopt it here so the child's turn thread applies it via
         # _apply_pending_model_switch — in the child the live agent exists.

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Any
+from session_rules.voice_transcripts import VOICE_TRANSCRIPT_METADATA_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +20,31 @@ from session_rules.turns import (
     _INTERNAL_NOTE_RE,
     sanitize_context,
 )
+
+
+def provider_visible_messages(messages: Any) -> Any:
+    """Copies of transcript rows without display-only text that must stay on the host."""
+    from agent.message_metadata import without_withheld_prompts
+
+    rows = without_withheld_prompts(messages)
+    if not isinstance(rows, list):
+        return rows
+    return [
+        {
+            **row,
+            "display_metadata": {
+                key: value
+                for key, value in row["display_metadata"].items()
+                if key not in {"display_text", "plugin_card", VOICE_TRANSCRIPT_METADATA_KEY}
+            },
+        }
+        if (
+            isinstance(row, dict)
+            and isinstance(row.get("display_metadata"), dict)
+        )
+        else row
+        for row in rows
+    ]
 
 
 def fence_recalled_context(text: str) -> str:

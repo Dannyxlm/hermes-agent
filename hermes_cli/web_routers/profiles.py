@@ -20,6 +20,8 @@ import inspect
 import json
 import logging
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -27,7 +29,7 @@ import time
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
@@ -46,18 +48,19 @@ from hermes_cli.web_routers.profile_sessions_cache import (
     invalidate_projects_tree_cache, listing_db_version, listing_state_revision,
     merge_paged_project_nodes, profile_revision, profiles_list_cache_key,
     profiles_list_cache_lookup, profiles_list_cache_store, project_subtree_cache_get,
-    project_subtree_cache_put, read_store_revision_state, schedule_profiles_list_revalidate,
-    slice_profile_tree_for_portal, ListingSnapshot, profile_sessions_response_cache)
+    project_subtree_cache_put, projects_tree_revision, read_store_revision_state,
+    schedule_profiles_list_revalidate, slice_profile_tree_for_portal, ListingSnapshot,
+    profile_sessions_response_cache)
 from hermes_constants import get_hermes_home_override
 from hermes_cli.web_server_profiles import (
     _fallback_profile_dicts, _hub_action_name,
 )
-from hermes_cli.web_server_sessions import _open_session_db_at_path
+from hermes_cli.web_server_sessions import _open_session_db_at_path, _session_count, _session_rows
 from hermes_cli.web_routers.sessions import (
     _format_settled_cursor, _listing_counts, _listing_counts_with_settled, _listing_rows, _parse_settled_cursor,
 )
 from gateway.session_persistence import owner_rule
-from persistence import AuthorityRefusal, SessionId, StorageState
+from persistence import AuthorityRefusal, DeclarativeDrift, SessionId, StorageState
 from persistence.conversation.sessions import SessionQuery, SessionWindow
 from persistence_assembly import profile_scope, storage_health, store_location
 from starlette.concurrency import run_in_threadpool
@@ -126,7 +129,8 @@ def _profile_to_dict(info) -> dict[str, Any]:
 def _profile_setup_command(name: str) -> str:
     """Return the shell command used to configure a profile in the CLI."""
     _resolve_profile_dir(name)
-    return "hermes setup" if name == "default" else f"{name} setup"
+    # The name runs in a shell (open-terminal); validated ids pass through shlex.quote unchanged.
+    return "hermes setup" if name == "default" else f"{shlex.quote(name)} setup"
 
 
 # Returned by the offloaded file readers below to mean "the file is not there", which a plain
@@ -571,7 +575,13 @@ def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
             ) from exc
         _warn_profile_read_error(name, exc)
         if errors is not None:
-            errors.append({"profile": name, "error": str(exc)})
+            message = "Could not read the session store. Check the server logs for details."
+            # The store opener wraps schema drift in a 503. Keep the remedy, not the diagnostic.
+            if isinstance(exc.__cause__, DeclarativeDrift):
+                message = "Session store is behind this Hermes version. "
+                message += ("Restart the owning gateway." if exc.__cause__.owned
+                            else "Check the server logs for recovery instructions.")
+            errors.append({"profile": name, "error": message})
         return None
     finally:
         if store is not None:
@@ -1332,41 +1342,72 @@ def _merge_profile_tree(
             existing["previewSessions"] = previews[:preview_limit]
 
 
+_SUBTREE_POLICY_UNSET = object()
+
+
 def _subtree_cache_key(
     name: str,
     home: Path,
     limits: tuple[Any, ...],
     *,
     home_override: Optional[str] = None,
+    owner_snapshot: tuple[Any, Any] | None = None,
+    policy_key: Any = _SUBTREE_POLICY_UNSET,
 ) -> tuple[Any, ...] | None:
     if _SIDEBAR_CACHE_TTL_SECONDS <= 0:
         return None
-    from hermes_cli.projects_db import projects_db_path
-    from tui_gateway import server as gateway_server
+    rev = projects_tree_revision((home,))
+    if owner_snapshot is not None:
+        owner_ver, soft_entry = owner_snapshot
+        if (
+            not isinstance(owner_ver, tuple)
+            or len(owner_ver) < 7
+            or not isinstance(soft_entry, tuple)
+            or len(soft_entry) != 2
+        ):
+            return None
+        resolved_home = owner_ver[2]
+        db_id = owner_ver[3]
+        projects_ver = owner_ver[4]
+        resolved_policy_key = owner_ver[5]
+        storage_val = owner_ver[6]
+        tracked_ver = soft_entry[1]
+    else:
+        from hermes_cli.projects_db import projects_db_path
+        from tui_gateway import server as gateway_server
 
-    owner = profile_scope(home=home)
-    storage_state = storage_health(owner).storage_state()
-    if storage_state != StorageState.OK:
-        return None
-    state_db = store_location(owner)
-    db_id = db_file_identity(state_db)
-    tracked_ver = listing_db_version(state_db)
-    with _hermes_home_scope(home):
-        projects_ver = listing_db_version(projects_db_path())
-        policy_key = gateway_server._repo_discovery_policy_key(gateway_server._repo_discovery_policy())
+        owner = profile_scope(home=home)
+        storage_state = storage_health(owner).storage_state()
+        if storage_state != StorageState.OK:
+            return None
+        storage_val = storage_state.value
+        resolved_home = str(home.resolve())
+        state_db = store_location(owner)
+        db_id = db_file_identity(state_db)
+        tracked_ver = listing_db_version(state_db)
+        with _hermes_home_scope(home):
+            projects_ver = listing_db_version(projects_db_path())
+            resolved_policy_key = (
+                gateway_server._repo_discovery_policy_key(gateway_server._repo_discovery_policy())
+                if policy_key is _SUBTREE_POLICY_UNSET
+                else policy_key
+            )
     if (
         (db_id is not None and not isinstance(db_id, tuple))
         or (tracked_ver is not None and not isinstance(tracked_ver, tuple))
         or (projects_ver is not None and not isinstance(projects_ver, tuple))
     ):
         return None
-    return (name, home_override, storage_state.value, db_id, tracked_ver, projects_ver, policy_key, limits)
+    return (
+        name, resolved_home, home_override, storage_val, rev,
+        db_id, tracked_ver, projects_ver, resolved_policy_key, limits,
+    )
 
 
 @sessions_router.get("/api/profiles/projects/tree")
 def get_profiles_projects_tree(
     preview_limit: int = 3, session_limit: int = 2000, profile: Optional[str] = None,
-    per_project_limit: Optional[int] = Query(None, ge=1, le=200),
+    per_project_limit: Annotated[Optional[int], Query(ge=1, le=200)] = None,
     pinned_ids: Optional[str] = None,
     settled: str = "include",
     *, request: Request = None,
@@ -1416,6 +1457,13 @@ def _projects_tree_payload(
     targets = (list(snapshot.targets) if snapshot is not None else
                _scoped_profile_targets("GET /api/profiles/projects/tree", profile))
     exclusions = dict(snapshot.exclusions) if snapshot is not None else {}
+    snapshot_owners: dict[tuple[str, str], tuple[Any, Any]] = {}
+    if snapshot is not None and isinstance(snapshot.projects, tuple) and len(snapshot.projects) == 2:
+        _rev, owners = snapshot.projects
+        softs = snapshot.soft_validator
+        if isinstance(owners, tuple) and len(owners) == len(snapshot.targets) and len(softs) == len(snapshot.targets):
+            for (t_name, t_home), owner_ver, soft_entry in zip(snapshot.targets, owners, softs):
+                snapshot_owners[(t_name, str(Path(t_home)))] = (owner_ver, soft_entry)
 
     def _scan_one_project_tree(target):
         name, home = target
@@ -1425,7 +1473,11 @@ def _projects_tree_payload(
             ("paged", session_limit, settled) if paged_mode else ("preview", preview_limit, session_limit, settled)
         )
         outer_home_override = get_hermes_home_override()
-        subtree_key = _subtree_cache_key(name, home, subtree_limits, home_override=outer_home_override)
+        subtree_key = _subtree_cache_key(
+            name, home, subtree_limits,
+            home_override=outer_home_override,
+            owner_snapshot=snapshot_owners.get((name, str(home))),
+        )
         cached_subtree = (
             project_subtree_cache_get(subtree_key, enabled=_SIDEBAR_CACHE_TTL_SECONDS > 0)
             if subtree_key is not None else None
@@ -1479,7 +1531,9 @@ def _projects_tree_payload(
                     settled=settled, settled_sessions=settled_rows)
                 if paged_mode:
                     if subtree_key is not None and subtree_key == _subtree_cache_key(
-                        name, home, subtree_limits, home_override=outer_home_override
+                        name, home, subtree_limits,
+                        home_override=outer_home_override,
+                        policy_key=subtree_key[8],
                     ):
                         project_subtree_cache_put(subtree_key, {"tree": tree, "truncated": truncated})
                     return slice_profile_tree_for_portal(
@@ -1503,7 +1557,9 @@ def _projects_tree_payload(
                 ):
                     return None
                 if subtree_key is not None and subtree_key == _subtree_cache_key(
-                    name, home, subtree_limits, home_override=outer_home_override
+                    name, home, subtree_limits,
+                    home_override=outer_home_override,
+                    policy_key=subtree_key[8],
                 ):
                     project_subtree_cache_put(subtree_key, tree)
                 return tree
@@ -1538,6 +1594,7 @@ def _projects_tree_payload(
     projects = sorted(merged.values(), key=lambda p: p.get("lastActive") or 0, reverse=True)
     return {"projects": projects, "active_id": None, "scoped_session_ids": scoped_session_ids,
             "errors": errors}
+
 
 
 # `gh pr create` prints the PR url and nothing else, so a tool result whose whole output IS a
@@ -1588,6 +1645,14 @@ def _read_profiles_sync() -> dict[str, Any]:
     try:
         # Polled by the Desktop on every focus/roster tick: never walk skill trees in-request.
         profiles = [_profile_to_dict(p) for p in profiles_mod.list_profiles(lazy_skill_count=True)]
+        from hermes_cli.gateway_connections import local_machine_display_name
+        machine_name = local_machine_display_name()
+        if machine_name:
+            for row in profiles:
+                if (row.get("name") == "default" and not (row.get("display_name") or "").strip()
+                        and not (row.get("bot_title") or "").strip()):
+                    row["display_name"] = machine_name
+                    row["display_name_from_machine"] = True
     except Exception:  # health: allow BLE001 -- logs full traceback via _log.exception and falls back to dir scan
         _log.exception("GET /api/profiles failed; falling back to profile directory scan")
         profiles = _fallback_profile_dicts(profiles_mod)

@@ -10,6 +10,7 @@ type DesktopPreviewWatchBridge = Pick<
 
 type DesktopPluginsBridge = Pick<
   Window['hermesDesktop'],
+  | 'adoptDesktopHalf'
   | 'desktopPluginsRoot'
   | 'getPluginWsUrl'
   | 'readDir'
@@ -70,6 +71,15 @@ export function createBrowserDesktopPluginsBridge({
     })
 
   return {
+    adoptDesktopHalf: async ({ name, profile }) => {
+      const { published } = await api<{ published: string[] }>({
+        body: { name, profile },
+        method: 'POST',
+        path: '/api/desktop-plugins/adopt'
+      })
+
+      return { published, refused: [] }
+    },
     desktopPluginsRoot: async () => {
       // Coalesce concurrent callers within one pass, but re-fetch on every poll pass:
       // GET /api/desktop-plugins/root is where the server reconciles unified desktop halves.
@@ -107,7 +117,7 @@ export function createBrowserDesktopPluginsBridge({
         }
       : {}),
     readDir: path => (inside(path) ? get('list', path) : files.readDir(path)),
-    readFileText: path => (inside(path) ? readFile(path) : files.readFileText(path)),
+    readFileText: (path, options) => (inside(path) ? readFile(path) : files.readFileText(path, options)),
     readPluginSource: readFile,
     // The server copies agent+desktop packages' desktop halves into the folder, as Electron does, and
     // names the ones it refused, so an install whose half was refused is not reported as installed.

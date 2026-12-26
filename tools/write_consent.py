@@ -24,10 +24,10 @@ from typing import Any, Callable, Mapping
 
 from agent.file_safety import get_read_block_error, get_write_denied_error
 from tools.approval_diff import MAX_PATHS, FileChange, attach_evidence, display_path, render_changes
-from tools.file_operations import PreparedWrite, ReplacePlan
-from tools.file_operations_common import (
+from tools.builtin.files.operations import PreparedWrite, ReplacePlan
+from tools.builtin.files.models import (
     EntrySnapshot, PatchResult, ReadResult, WriteResult, _detect_line_ending, _has_bom, _strip_bom)
-from tools.patch_parser import (
+from tools.builtin.files.v4a import (
     OperationType, PatchOperation, _overlay_key, apply_v4a_operations, parse_v4a_patch)
 
 MAX_PREVIEW_FILE_BYTES = 512 * 1024

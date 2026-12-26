@@ -3,6 +3,8 @@ import { type ComposerAttachment, isTileDraftScope, revokeAttachmentPreviewUrls,
 import { draftAddress } from './composer-draft-owner'
 import { type ComposerDraftRetry, draftRetryTextMatches } from './composer-draft-retry'
 import { sendLanded } from './composer-outbox-landed'
+import type { ReplyTarget } from './reply-target'
+import { submissionJournal } from './submission-journal'
 
 // Enter clears the composer and hands the words to an async send chain (session resume or create,
 // attachment sync, the prepared journal) before `prompt.submit` is written. Closing or reloading the
@@ -36,10 +38,14 @@ interface OutboxEntry {
 // entry as owned by a live page for every other window of the origin.
 const ownedHere = new Map<string, () => void>()
 
-// A refused send can be parked behind newer edits. Keep its live file handles in
-// this page only. A durable journal stays authoritative across windows. Only a
-// send we could not journal can use its in-memory copy without a stored record.
-const deferred = new Map<string, { entry: OutboxEntry; attachments: ComposerAttachment[]; localOnly: boolean }>()
+// A refused send can be parked behind newer edits. Keep its live file handles and
+// quote excerpts in this page only (File objects and reply quotes never go to storage).
+// A durable journal stays authoritative across windows. Only a send we could not
+// journal can use its in-memory copy without a stored record.
+const deferred = new Map<
+  string,
+  { entry: OutboxEntry; attachments: ComposerAttachment[]; replyTo?: ReplyTarget; localOnly: boolean }
+>()
 
 const entryKey = (scope: string, id: string) => `${PREFIX}${JSON.stringify([scope, id])}`
 const scopePrefix = (scope: string) => `${PREFIX}[${JSON.stringify(scope)},`
@@ -47,10 +53,11 @@ const lockName = (key: string) => `${key}:owner`
 
 const locks = () => (typeof navigator === 'undefined' ? undefined : navigator.locks)
 
-function read(key: string): OutboxEntry | undefined {
+function read(key: string, raw?: string | null): OutboxEntry | undefined {
   const held = deferred.get(key)
   try {
-    const entry: OutboxEntry | null = held?.localOnly ? held.entry : JSON.parse(window.localStorage.getItem(key) || 'null')
+    const text = held?.localOnly ? null : (raw !== undefined ? raw : submissionJournal.read(key))
+    const entry: OutboxEntry | null = held?.localOnly ? held.entry : JSON.parse(text || 'null')
 
     if (held && (entry?.at !== held.entry.at || Date.now() - held.entry.at >= ENTRY_TTL_MS)) {
       // Expired, replaced or consumed by a different window.
@@ -84,13 +91,11 @@ function remove(key: string, discard = true) {
 
 function write(key: string, entry: OutboxEntry | undefined): 'ok' | 'quota' | 'blocked' {
   try {
-    if (entry) {
-      window.localStorage.setItem(key, JSON.stringify(entry))
-    } else {
-      window.localStorage.removeItem(key)
+    if (submissionJournal.write(key, entry ? JSON.stringify(entry) : null, true)) {
+      return 'ok'
     }
 
-    return 'ok'
+    return 'blocked'
   } catch (error) {
     // Best-effort like the draft text itself (quota/private mode never blocks a send).
     return error instanceof DOMException && error.name === 'QuotaExceededError' ? 'quota' : 'blocked'
@@ -134,7 +139,7 @@ export interface OutgoingSend {
   move: (scope: string | null) => void
   /** New edits occupy this composer. Offer the interrupted intent on a
    *  later empty load, after checking whether the owner already admitted it. */
-  defer: (attachments?: ComposerAttachment[]) => void
+  defer: (attachments?: ComposerAttachment[], replyTo?: ReplyTarget) => void
   /** The composer knows the outcome: drop the entry and release its owner lock. */
   retire: () => void
 }
@@ -161,15 +166,15 @@ export function journalOutgoingSend(scope: string | null, retry: ComposerDraftRe
     }
   }
 
-  const finish = (retire: boolean, attachments: ComposerAttachment[] = []) => {
+  const finish = (retire: boolean, attachments: ComposerAttachment[] = [], replyTo?: ReplyTarget) => {
     if (retire) {
       if (!localOnly) { write(saved, undefined) }
       releaseDeferred(key)
     } else if (ownedHere.has(key)) {
       saveAssignment()
-      if (attachments.length || localOnly) {
+      if (attachments.length || replyTo || localOnly) {
         const retainedKey = localOnly ? key : saved
-        deferred.set(retainedKey, { entry, attachments, localOnly })
+        deferred.set(retainedKey, { entry, attachments, replyTo, localOnly })
       }
     }
     release(key)
@@ -179,7 +184,7 @@ export function journalOutgoingSend(scope: string | null, retry: ComposerDraftRe
   }
 
   return {
-    defer: attachments => finish(false, attachments),
+    defer: (attachments, replyTo) => finish(false, attachments, replyTo),
     move: next => {
       const nextScope = scopeKey(next)
       const destination = entryKey(nextScope, retry.id)
@@ -233,16 +238,9 @@ function orphanKeys(scope?: string): string[] {
     return keys
   }
 
-  const candidates = new Set(deferred.keys())
-  try {
-    const storage = window.localStorage
-    const count = storage.length
-    for (let index = 0; index < count; index += 1) {
-      const key = storage.key(index)
-      if (key?.startsWith(prefix)) { candidates.add(key) }
-    }
-  } catch {
-    // A private window may deny even the localStorage getter.
+  const candidates = new Set<string>(deferred.keys())
+  for (const key of submissionJournal.keys()) {
+    if (key?.startsWith(prefix)) { candidates.add(key) }
   }
 
   for (const key of candidates) {
@@ -250,7 +248,14 @@ function orphanKeys(scope?: string): string[] {
       continue
     }
 
-    const entry = read(key)
+    const held = deferred.get(key)
+    // A denied read is not evidence that an interrupted draft expired.
+    const raw = held?.localOnly ? null : submissionJournal.read(key)
+    if (!held?.localOnly && raw === null) {
+      if (held) { releaseDeferred(key) }
+      continue
+    }
+    const entry = read(key, raw)
 
     if (!entry && scope !== undefined) {
       dead.push(key)
@@ -359,7 +364,7 @@ export interface InterruptedSendHandlers {
   /** Invalidated on unmount and on a switch of either session or owner. */
   current: () => boolean
   /** Put the send in the (empty) composer; false leaves the entry for a later load. */
-  offer: (retry: ComposerDraftRetry, attachments?: ComposerAttachment[]) => boolean
+  offer: (retry: ComposerDraftRetry, attachments?: ComposerAttachment[], replyTo?: ReplyTarget) => boolean
   /** The owner already holds an adopted send: drop a draft that still is exactly those words. */
   landed: (retry: ComposerDraftRetry) => void
   /** The owner listed it after it was offered: take the offered draft back if untouched. */
@@ -464,8 +469,13 @@ export async function restoreInterruptedSend(
       return
     }
 
-    const attachments = deferred.get(key)?.attachments
-    if (attachments?.length ? handlers.offer(entry.retry, attachments) : handlers.offer(entry.retry)) {
+    const parked = deferred.get(key)
+    const attachments = parked?.attachments
+    const offered =
+      attachments?.length || parked?.replyTo
+        ? handlers.offer(entry.retry, attachments ?? [], parked?.replyTo)
+        : handlers.offer(entry.retry)
+    if (offered) {
       remove(key, false)
       withdrawOnceListed(entry, handlers)
     }

@@ -566,7 +566,7 @@ def test_model_options_non_blocking_custom_probe_and_refresh_bypass(monkeypatch)
 
     monkeypatch.setattr(inv, "build_models_payload", _fake_build_models)
     monkeypatch.setattr(inv, "_apply_limits", lambda rows: None)
-    monkeypatch.setattr(inv, "_apply_usage", lambda rows: None)
+    monkeypatch.setattr(inv, "_apply_usage", lambda rows, **_: None)
     monkeypatch.setattr(inv, "_prewarm_pricing_async", lambda *a, **kw: None)
 
     app = FastAPI()

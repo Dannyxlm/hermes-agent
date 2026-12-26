@@ -402,7 +402,7 @@ def server_file_problem(path: str) -> Optional[str]:
     granted file re-runs this check, so a file the validator accepts is one the app can load."""
     from agent.file_safety import get_read_block_error
     from tools.cards.file_grants import secret_bearing
-    from tools.file_tools import _is_blocked_device
+    from tools.builtin.files.tool import _is_blocked_device
     target = Path(path)
     if get_read_block_error(path) or _is_blocked_device(path):  # read_file's two guards, in its order
         return "is not readable through Hermes (credential, device or process path)"

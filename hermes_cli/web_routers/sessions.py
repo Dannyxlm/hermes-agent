@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -31,7 +32,7 @@ from hermes_cli.session_listing import subagent_listing_scope
 from hermes_cli.sqlite_safe_read import sqlite_data_version_token
 from hermes_cli.web_deps import late
 from hermes_cli.web_server_gateway import _strip_session_list_rows
-from hermes_cli.web_server_sessions import _listing_filters, _session_latest_descendant
+from hermes_cli.web_server_sessions import _listing_filters, _session_count, _session_latest_descendant, _session_rows
 from hermes_cli.web_models import (
     BulkDeleteSessions, SessionImport, SessionOwnerBackfill, SessionPrune, SessionRename)
 from hermes_cli.web_routers._common import (
@@ -45,6 +46,7 @@ from persistence.core.health import StorageState
 from persistence.core.identity import MessageId
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import mobile_reads, profile_scope, storage_health, store_location
+from session_retention import prune_with_cleanup
 from storage_errors import is_malformed_db_error
 
 list_router = APIRouter()
@@ -138,14 +140,11 @@ def _prune_sessions(body: SessionPrune):
                 "newest_started_at": max(r.started_at for r in rows) if rows else None,
                 "sessions": [{k: getattr(r, "session_id" if k == "id" else k) for k in _PRUNE_ROW_KEYS}
                              for r in rows]}
-        from session_retention import after_sessions_removed
-
         sessions_dir = profile_home / "sessions"
-        outcome = store.maintenance.prune_sessions(
+        outcome = prune_with_cleanup(
+            store, store.scope.profile_dir, sessions_dir if sessions_dir.exists() else None,
             effective_older_than, source, criteria=criteria, exclude_active_write_guards=True,
             media_root=_media_root())
-        after_sessions_removed(store, store.scope.profile_dir, outcome.deleted_ids, reason="prune",
-                               sessions_dir=sessions_dir if sessions_dir.exists() else None)
         return {"ok": True, "removed": outcome.count, "skipped_open": skipped_open}
 
 
@@ -187,11 +186,13 @@ def _conditional_list_response(request: Optional[Request], payload: dict) -> Res
 
 def _conditional_body_response(request: Optional[Request], body: bytes) -> Response:
     """:func:`_conditional_list_response` for an already-encoded JSON body (a reused wire response)."""
-    etag = f'"{hashlib.sha256(body).hexdigest()}"'
+    minimum = request.scope.get("hermes.gzip_minimum") if request is not None else None
+    variant = "-gzip" if minimum is not None and len(body) >= minimum else ""
+    etag = f'"{hashlib.sha256(body).hexdigest()}{variant}"'
     headers = {"ETag": etag, "Cache-Control": "no-cache"}
 
     if _if_none_match_hits(request, etag):
-        return Response(status_code=304, headers=headers)
+        return Response(status_code=304, headers={**headers, "Vary": "Accept-Encoding"})
 
     return Response(content=body, media_type="application/json", headers=headers)
 
@@ -268,6 +269,76 @@ def _invalidate_session_caches(profile: Optional[str] = None) -> None:
         wake_change_watcher()
     except Exception:
         pass
+
+
+# One background backfill at a time, never on a request: a damaged segment's first read is served by
+# the unindexed path and only queues its heal; the segments queued or running now, by home.
+_DISPLAY_INDEX_HEALER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="display-index-heal")
+_DISPLAY_INDEX_HEALS: dict[tuple[str, str], asyncio.Future] = {}
+
+
+def _owner_stopping(authority) -> bool:
+    return bool(getattr(authority, "retiring", False) or getattr(authority, "_stopping", False))
+
+
+def _heal_display_index(authority, profile: Optional[str], home: Path, segment: str) -> None:
+    """Backfill *segment*'s missing display slots (``ensure_display_index``, the write the gateway's
+    ``session.transcript`` makes) so its pages stop scanning the whole session: on the live owner's own
+    store when this process's gateway serves the home, else under this heal's own maintenance
+    reservation, held for the whole write (a home anyone else holds raises ``OwnershipConflict``)."""
+    from gateway.runtime_ownership import exclusive_maintenance
+    if authority is not None:
+        if not _owner_stopping(authority):  # queued before the owner stopped, reached after: skipped
+            from gateway.session_persistence import authority_persistence
+            authority_persistence(authority).messages.ensure_display_index(segment)
+        return
+    with exclusive_maintenance([home]):
+        with _profile_store(profile, read_only=False) as store:
+            store.messages.ensure_display_index(segment)
+
+
+async def _run_display_index_heal(authority, profile: Optional[str], home: Path, segment: str) -> None:
+    from gateway.runtime_ownership import OwnershipConflict
+    # ``submit`` queues the work before it starts a worker thread, so one whose thread failed to start
+    # stays queued and a later submission's worker would run it untracked: it runs only once its own
+    # submission returned. The request's profile scope travels with it (``_profile_store(None)``).
+    submitted, decided, run = [], threading.Event(), contextvars.copy_context().run
+
+    def heal() -> None:
+        decided.wait()
+        if submitted:
+            run(_heal_display_index, authority, profile, home, segment)
+    try:
+        try:
+            pending = asyncio.get_running_loop().run_in_executor(_DISPLAY_INDEX_HEALER, heal)
+            submitted.append(True)
+        finally:
+            decided.set()
+        await pending
+    except OwnershipConflict:
+        pass  # held elsewhere: pages read the unindexed path until that holder backfills it
+    except (PersistenceError, OSError, sqlite3.Error, RuntimeError):  # contention, an unreadable lock, no thread
+        _log.debug("display index backfill of %s skipped", segment, exc_info=True)
+
+
+def _queue_display_index_heal(request: Optional[Request], profile: Optional[str], home: Path, segment: str) -> None:
+    """Queue *segment*'s backfill unless it is already queued (on the event loop, so this check and an
+    owner's stop never interleave). When this process's gateway serves *home* the heal is that owner's
+    tracked work (``track_mutation``): its retirement and shutdown wait for it before the store closes or
+    the reservation is released, and a stopping owner queues none. Any failure leaves the unindexed path."""
+    if request is not None and getattr(request.app.state, "read_plane_only", False):
+        return
+    from gateway.session_authorities import authority_for_home
+    from gateway.session_runtime_workers import track_mutation
+    key = (str(home), segment)
+    runner = None if request is None else getattr(request.app.state, "gateway_runner", None)
+    authority = None if runner is None else authority_for_home(runner, home)
+    if key in _DISPLAY_INDEX_HEALS or (authority is not None and _owner_stopping(authority)):
+        return
+    heal = _run_display_index_heal(authority, profile, home, segment)
+    task = asyncio.ensure_future(heal) if authority is None else track_mutation(authority, heal)
+    _DISPLAY_INDEX_HEALS[key] = task
+    task.add_done_callback(lambda _done: _DISPLAY_INDEX_HEALS.pop(key, None))
 
 
 # Transcript reads (a page, a prompt window, the timeline, one message) scale with the chat, not the
@@ -854,8 +925,26 @@ async def search_sessions(
                                          None, row.source, row.model, row.started_at, entry.last_active))
             return {"results": list(seen.values())}
 
-        # FTS over a large state.db is the slowest read here; keep it off the loop (#60747).
-        return await asyncio.to_thread(_with_db, profile, _search, read_only=True)
+        # FTS over a large state.db is the slowest read here; keep it (and the uninitialized-store
+        # stat fallback) off the event loop (#60747). A profile whose gateway has never run yet has
+        # no state.db at all — treat that as zero matches rather than failing search with a 503.
+        def _run_search():
+            try:
+                return _with_db(profile, _search, read_only=True)
+            except HTTPException as exc:
+                if exc.status_code == 503:
+                    try:
+                        db_path = _session_db_path_for_profile(profile)
+                        empty = db_path is not None and db_path.stat().st_size == 0
+                    except FileNotFoundError:
+                        empty = True
+                    except (OSError, HTTPException):
+                        empty = False
+                    if empty:
+                        return {"results": []}
+                raise
+
+        return await asyncio.to_thread(_run_search)
 
 
 @manage_router.post("/api/sessions/bulk-delete")
@@ -1151,7 +1240,10 @@ async def get_sessions_batch(
 
 
 @manage_router.get("/api/sessions/{session_id}")
-async def get_session_detail(session_id: str, profile: Optional[str] = None, compact: bool = False):
+async def get_session_detail(
+    session_id: str, profile: Optional[str] = None, compact: bool = False,
+    request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
+):
     def _detail(store):
         sid = _resolve_session_id(store, session_id)
         entry = (
@@ -1177,9 +1269,14 @@ async def get_session_detail(session_id: str, profile: Optional[str] = None, com
     def _detail_with_repo_root():
         session = _with_db(profile, _detail, read_only=True)
         _resolve_repo_roots_outside_db([session])
+        if str(session.get("source") or "").strip().lower() == "subagent":
+            from hermes_cli.session_listing import show_subagent_sessions
+
+            session["show_subagents"] = bool(show_subagent_sessions(_history_profile_home(profile)))
         return session
 
-    return await asyncio.to_thread(_detail_with_repo_root)
+    detail = await asyncio.to_thread(_detail_with_repo_root)
+    return detail if request is None else _conditional_list_response(request, detail)
 
 
 @manage_router.get("/api/sessions/{session_id}/mutation-snapshot")
@@ -1305,9 +1402,11 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
                 return {**message, "content": _coerce_message_text(message["content"], image_urls=False)}
             return message
 
+    from session_rules.voice_transcripts import without_voice_transcript
+
     projected_messages = []
     for message in messages:
-        message = _with_tool_call_labels(message)
+        message = _with_tool_call_labels(without_voice_transcript(message))  # model-only speech stays off display
         if coerce is not None:
             message = coerce(message)
         # Same read-side typing as session.resume (tui_gateway/session_history.py).
@@ -1422,7 +1521,7 @@ async def get_session_messages(
     omit_reasoning: bool = Query(False),
     before_cursor: Optional[str] = None,
     after_row_id: Optional[int] = None, have_cursor: Optional[str] = None,
-    return_cursor: bool = False, *, request: Request = None):
+    return_cursor: bool = False, request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
     from hermes_cli.web_routers.session_delta import validate_rest_delta_params
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
@@ -1450,23 +1549,29 @@ async def get_session_messages(
     # Requeueing after each stage retained whole pages behind newer DB reads.
     http = request is not None
 
+    heal_out: list = []
+
     def render():
         payload = _session_messages_payload(
             session_id, profile, limit, offset, order, view, parsed_cursor,
             mobile_or_display=mobile_or_display, effective_inline_images=effective_inline_images,
             display_only=display_only, tool_preview_chars=tool_preview_chars,
             tool_arg_preview_chars=tool_arg_preview_chars, omit_reasoning=bool(omit_reasoning),
-            delta_requested=delta_requested, after_row_id=after_row_id, have_cursor=have_cursor)
+            delta_requested=delta_requested, after_row_id=after_row_id, have_cursor=have_cursor,
+            heal_out=heal_out)
         return _conditional_list_response(request, payload) if http else payload
 
-    return await _on_transcript_pool(render)
+    response = await _on_transcript_pool(render)
+    if heal_out:
+        _queue_display_index_heal(request, profile, *heal_out[0])
+    return response
 
 
 def _session_messages_payload(
     session_id, profile, limit, offset, order, view, parsed_cursor, *,
     mobile_or_display, effective_inline_images, display_only, tool_preview_chars,
     tool_arg_preview_chars=None, omit_reasoning=False,
-    delta_requested, after_row_id, have_cursor,
+    delta_requested, after_row_id, have_cursor, heal_out: Optional[list] = None,
 ):
     """Read and project one page on the same worker, releasing the store before rendering."""
     from hermes_cli.web_routers.session_delta import (
@@ -1505,6 +1610,8 @@ def _session_messages_payload(
             return None
         # Keep the logical owner in responses while reading its current transcript.
         sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
+        # This read scans an unindexed segment; once it is backfilled the next pages the index.
+        heal = read_sid if view is TranscriptView.DISPLAY and not store.messages.display_index_complete(read_sid) else None
         # Always page (an omitted limit used to load whole transcripts). Explicit
         # pagination anchors at the start; the default view is the latest page.
         default_page = limit is None and parsed_cursor is None
@@ -1520,7 +1627,8 @@ def _session_messages_payload(
             view=view, limit=_limit, offset=offset, latest=latest_page,
             before_cursor=parsed_cursor, include_lineage=True,
             tool_preview_chars=tool_preview_chars))
-        return sid, _limit, latest_page, [row.as_wire_row() for row in page.rows], page.has_more, page.next_cursor
+        rows = [row.as_wire_row() for row in page.rows]
+        return sid, _limit, latest_page, rows, page.has_more, page.next_cursor, heal and (store.scope.profile_dir, heal)
 
     try:
         result = _with_db(profile, _read, read_only=True)
@@ -1528,7 +1636,9 @@ def _session_messages_payload(
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    sid, _limit, latest_page, messages, has_more, next_cursor = result
+    sid, _limit, latest_page, messages, has_more, next_cursor, heal = result
+    if heal and heal_out is not None:
+        heal_out.append(heal)
     projected_messages = _project_for_display(
         messages, home=_history_profile_home(profile),
         inline_images=effective_inline_images)
@@ -1560,7 +1670,7 @@ def _session_messages_payload(
     if latest_page:
         pagination["has_more"] = has_more
         pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
-    return {
+    payload = {
         "session_id": sid,
         # The same stamp list rows carry, so the Desktop keys a page under the
         # owner it already routes the session by.
@@ -1569,6 +1679,7 @@ def _session_messages_payload(
         "pagination": pagination,
         **({"delta_status": "reset"} if after_row_id is not None else {}),
     }
+    return payload
 
 
 def _timeline_session_id(store, session_id: str, owner: str) -> tuple[str, str]:

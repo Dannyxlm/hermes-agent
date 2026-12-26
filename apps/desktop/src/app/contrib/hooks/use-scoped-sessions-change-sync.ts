@@ -25,7 +25,7 @@ import {
 } from '@/store/session-delta-patch'
 import type { SessionOwnerRoute } from '@/store/session-request-router'
 import { $sessionTiles, type SessionTile } from '@/store/session-states'
-import { loadArchivedSessions } from '@/store/sidebar-archive'
+import { refreshArchivedSessionsSoon } from '@/store/sidebar-archive'
 import { $flatSettledExpanded, loadSettledSessions } from '@/store/sidebar-settled'
 
 import { documentIsActivelyViewed } from './window-actively-viewed'
@@ -111,10 +111,18 @@ async function executeScopedSessionsChangeBatch(
 ): Promise<void> {
   const work: unknown[] = []
   const runFullListRefresh = () => {
-    work.push(ctx.refreshSessions(), ctx.refreshMessagingSessions())
+    // refreshSessions() already fetches and publishes the messaging slice via
+    // listSidebarSessions; only fall back to refreshMessagingSessions() if it fails.
+    work.push(
+      Promise.resolve(ctx.refreshSessions()).catch(() => {
+        return ctx.refreshMessagingSessions()
+      })
+    )
+
     if ($sidebarShowArchived.get()) {
-      work.push(loadArchivedSessions())
+      refreshArchivedSessionsSoon()
     }
+
     if ($sidebarShowSettled.get() || $flatSettledExpanded.get()) {
       work.push(loadSettledSessions({ reset: true }))
     }
@@ -161,10 +169,10 @@ async function executeScopedSessionsChangeBatch(
       }
       const followUps: unknown[] = []
       if (!listMatch.fullRefresh && result.fallbackToFullRefresh) {
-        followUps.push(ctx.refreshSessions(), ctx.refreshMessagingSessions())
+        followUps.push(Promise.resolve(ctx.refreshSessions()).catch(() => ctx.refreshMessagingSessions()))
       }
       if (!listMatch.fullRefresh && (result.fallbackToFullRefresh || result.touchedArchived) && $sidebarShowArchived.get()) {
-        followUps.push(loadArchivedSessions())
+        refreshArchivedSessionsSoon()
       }
       if (
         !listMatch.fullRefresh &&

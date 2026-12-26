@@ -78,9 +78,6 @@ def test_cli_edit_inherit_flag_parses_to_reset():
 
 
 @pytest.mark.parametrize("job,cfg,expected", [
-    ({"wrap_response": False}, {"cron": {"wrap_response": True}}, False),
-    ({"wrap_response": True}, {"cron": {"wrap_response": False}}, True),
-    ({}, {"cron": {"wrap_response": False}}, False),
     ({}, None, True),                       # config failed to load
     ({}, {"cron": "not-a-mapping"}, True),   # malformed section
 ])

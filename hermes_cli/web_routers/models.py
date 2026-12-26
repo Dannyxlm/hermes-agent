@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from hermes_cli.web_models import ModelAssignment, MoaConfigPayload, MoaModelSlot
 from hermes_cli.config_backend import CONFIG_MUTATION_LOCK
 from hermes_cli.config_worker_save import merge_partial_save
-from hermes_cli.web_routers._common import config_write_scope, http_failure
+from hermes_cli.web_routers._common import config_write_allowed_or_409, config_write_scope, http_failure
 
 _log = logging.getLogger("hermes_cli.web_server")
 router = APIRouter()
@@ -195,20 +195,22 @@ def _model_options_data_generation(profile: Optional[str]) -> tuple[Any, ...]:
 
 
 def _build_model_options_fast_or_refresh(
-    *, explicit_only: bool, include_unconfigured: bool, refresh: bool,
+    *, explicit_only: bool, include_unconfigured: bool, refresh: bool, picker_usage: bool = False
 ) -> dict:
     """When ``refresh=False``, avoid blocking on custom endpoint HTTP probes (fast non-blocking read).
     Respects ``monkeypatch.setattr(hermes_cli.inventory, 'build_model_options_payload', ...)`` seams."""
     from hermes_cli import inventory as inv
 
     build_fn = inv.build_model_options_payload
-    if refresh or getattr(build_fn, "__module__", "") != "hermes_cli.inventory":
-        return build_fn(
-            inv.load_picker_context(),
-            explicit_only=bool(explicit_only),
-            include_unconfigured=bool(include_unconfigured),
-            refresh=bool(refresh),
-        )
+    if picker_usage or refresh or getattr(build_fn, "__module__", "") != "hermes_cli.inventory":
+        kwargs: dict = {
+            "explicit_only": bool(explicit_only),
+            "include_unconfigured": bool(include_unconfigured),
+            "refresh": bool(refresh),
+        }
+        if picker_usage:
+            kwargs["picker_usage"] = True
+        return build_fn(inv.load_picker_context(), **kwargs)
     ctx = inv.load_picker_context()
     payload = inv.build_models_payload(
         ctx,
@@ -243,6 +245,7 @@ async def get_model_options(
     refresh: bool = False,
     include_unconfigured: bool = False,
     explicit_only: bool = False,
+    picker_usage: bool = False,
     request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
 ):
     """Authenticated providers + curated model lists — REST twin of the ``model.options``
@@ -277,17 +280,23 @@ async def get_model_options(
                 profile=(profile or "").strip(),
                 include_unconfigured=bool(include_unconfigured),
                 explicit_only=bool(explicit_only),
+                picker_usage=picker_usage is True,
             ),
             data_generation=data_gen,
         )
 
         async def _build_payload_scoped() -> dict:
             def _sync() -> dict:
+                # Full sync picker build off the event loop under the requested profile.
+                # _config_profile_scope (contextvar only, no skill-module lock): the build can
+                # block 15s on a models.dev cache miss, and _profile_scope's RLock held across
+                # that starves concurrent /api/config and freezes the server.
                 with _config_profile_scope(profile):
                     return _build_model_options_fast_or_refresh(
                         explicit_only=bool(explicit_only),
                         include_unconfigured=bool(include_unconfigured),
                         refresh=bool(refresh),
+                        picker_usage=picker_usage is True,
                     )
 
             return await run_in_threadpool(_sync)
@@ -297,7 +306,7 @@ async def get_model_options(
             _build_payload_scoped,
             fresh_ttl_s=15.0,
             stale_ttl_s=60.0,
-            bypass_cache=bool(refresh),
+            bypass_cache=bool(refresh) or (picker_usage is True),
             is_complete=lambda v: isinstance(v, dict) and "providers" in v,
         )
 
@@ -445,6 +454,7 @@ def set_moa_models(body: MoaConfigPayload, profile: Optional[str] = None):
         # Serialize the full RMW with dashboard autosaves and with non-HTTP
         # save_config callers, which only hold the config module's reentrant lock.
         with config_write_scope(body.profile or profile), config_mod._CONFIG_LOCK:
+            config_write_allowed_or_409("save MoA config")
             legacy_flat_update = not body.presets
             if not legacy_flat_update:
                 raw = {
@@ -552,6 +562,10 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
             # catalog fetches / endpoint probes are network I/O, so they run BEFORE the lock;
             # only load→apply→save holds it.
             with _profile_scope(body.profile or profile):
+                # A managed install would silently skip save_config() below — including the
+                # auxiliary `__reset__` path — and still answer ok. Refuse inside the target
+                # profile's scope before preparing or writing anything.
+                config_write_allowed_or_409("save model assignment")
                 prepared = (_prepare_main_assignment(load_config(), provider, model, base_url, api_key)
                             if scope == "main" else None)
                 with CONFIG_MUTATION_LOCK:

@@ -532,7 +532,7 @@ def _read_process_cmdline(pid: int) -> Optional[str]:
     return None
 
 
-@lru_cache(maxsize=1024)
+@lru_cache(maxsize=4096)  # a spawn-intent scan looks up every token; an LRU smaller than one scan never hits
 def _gateway_command_subcommand(command: str | None) -> str | None:
     """Hermes gateway lifecycle subcommand from a command line, or None. No loose substring matches
     (``"gateway" in cmdline`` also matched ``gateway status`` / ``python -m tui_gateway``): needs a
@@ -911,11 +911,11 @@ def _cleanup_invalid_pid_path(
             path.unlink(missing_ok=True)
 
 
-def _try_acquire_file_lock(handle) -> bool:
-    try:
+def _try_acquire_file_lock(handle, initialize: bool = True) -> bool:
+    try:  # initialize: a Windows lock owner's empty file gets its one byte; a probe writes nothing
         if _IS_WINDOWS:
             handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
+            if initialize and handle.tell() == 0:
                 handle.write("\n")
                 handle.flush()
             handle.seek(_WINDOWS_LOCK_OFFSET)
@@ -991,7 +991,9 @@ def owns_gateway_runtime_lock() -> bool:
 
 def _probe_lock_file(handle) -> bool:
     """True when another process holds the lock (a won probe is released); closes ``handle``."""
-    return probe_lock_file(handle, try_acquire=_try_acquire_file_lock, release=_release_file_lock)
+    return probe_lock_file(
+        handle, try_acquire=lambda h: _try_acquire_file_lock(h, initialize=False), release=_release_file_lock,
+    )
 
 
 def is_gateway_runtime_lock_active(lock_path: Optional[Path] = None) -> bool:

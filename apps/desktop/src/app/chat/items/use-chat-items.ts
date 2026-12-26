@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type { ArtifactRecord as IndexedItem } from '@/app/artifacts/artifact-utils'
 import { chatKey, type IndexedChat } from '@/app/artifacts/item-index-snapshot'
@@ -9,6 +9,7 @@ import type { CronJob } from '@/hermes'
 import { $artifactRegistry, type ArtifactRecord } from '@/store/artifacts'
 import { $activeConnectionId } from '@/store/connections'
 import { $itemIndex, ensureChatIndexed, ownerKeyOf, peekOwnerIndex } from '@/store/item-index'
+import { $workingSessionIds } from '@/store/session-states'
 
 import type { ChatOwner } from '../use-chat-owner'
 
@@ -35,28 +36,73 @@ const NONE: ChatOwnItems = { artifacts: [], files: [], links: [], chat: undefine
  *  routines, which a draft has too. */
 export function useChatItems(sessionId: null | string, owner: ChatOwner): ChatItems {
   const active = useStore($activeConnectionId)
+  const workingSessionIds = useStore($workingSessionIds)
   const indexOwner = ownerKeyOf(owner.connectionId ?? active)
   const index = useStore($itemIndex)[indexOwner] ?? peekOwnerIndex(indexOwner)
   const registry = useStore($artifactRegistry)
   const routines = useAgentRoutines(owner)
   const visible = usePaneVisible()
   const { row } = owner
+  const rowRef = useRef(row)
+  rowRef.current = row
+  const [failedRow, setFailedRow] = useState<typeof row>(undefined)
+  const retryVersionRef = useRef(0)
+  const lastRetriedRowRef = useRef<typeof row>(undefined)
+  const isWorking = Boolean(sessionId && workingSessionIds.includes(sessionId))
+  const rowId = row?.id ?? null
+  const rowProfile = row?.profile ?? ''
+  const rowConnectionId = row?.connection_id ?? ''
+  const rowMessageCount = row?.message_count ?? 0
+  const rowLastActive = row?.last_active ?? 0
+  const targetChatKey = rowId
+    ? chatKey(ownerKeyOf(rowConnectionId || indexOwner), rowProfile || 'default', rowId)
+    : null
 
+  if (failedRow && failedRow !== row && lastRetriedRowRef.current !== row) {
+    lastRetriedRowRef.current = row
+    retryVersionRef.current += 1
+  }
+
+  const retryVersion = retryVersionRef.current
   useEffect(() => {
-    if (!row || !visible) {
+    const currentRow = rowRef.current
+
+    if (!currentRow || !rowId || !targetChatKey || !visible) {
+      return
+    }
+
+    // Live items enter via recordChatMessages while a turn streams: defer REST
+    // re-indexing until the turn becomes idle only when a transcript-backed entry
+    // (marker !== null) already exists for this exact connection + profile + session.
+    const cached = peekOwnerIndex(indexOwner).snapshot.chats[targetChatKey]
+    const hasCached = Boolean(cached && cached.marker !== null)
+
+    if (isWorking && hasCached) {
       return
     }
 
     // Activity-only ticks can otherwise page the whole transcript in a hidden window.
+    let cancelled = false
     let reader: AbortController | undefined
 
     const sync = () => {
+      if (cancelled) {
+        return
+      }
+
       if (document.visibilityState === 'hidden') {
         reader?.abort()
         reader = undefined
       } else if (!reader) {
-        reader = new AbortController()
-        void ensureChatIndexed(row, indexOwner, reader.signal)
+        const controller = new AbortController()
+        reader = controller
+        void ensureChatIndexed(currentRow, indexOwner, controller.signal).then(ok => {
+          if (cancelled || controller.signal.aborted) {
+            return
+          }
+
+          setFailedRow(ok ? undefined : currentRow)
+        })
       }
     }
 
@@ -64,11 +110,11 @@ export function useChatItems(sessionId: null | string, owner: ChatOwner): ChatIt
     sync()
 
     return () => {
+      cancelled = true
       document.removeEventListener('visibilitychange', sync)
       reader?.abort()
     }
-  }, [indexOwner, row, visible])
-
+  }, [indexOwner, isWorking, retryVersion, rowConnectionId, rowId, rowLastActive, rowMessageCount, rowProfile, targetChatKey, visible])
   const own = useMemo(() => {
     if (!sessionId) {
       return NONE

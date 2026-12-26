@@ -59,6 +59,7 @@ class ServerRequest:
         "created_at",
         "deadline_monotonic",
         "declined",
+        "error",
         "event",
         "expires_at",
         "id",
@@ -89,6 +90,7 @@ class ServerRequest:
         self.replayable = can_replay_request(method, params)
         self.event = threading.Event()
         self.result: dict | None = None
+        self.error: dict | None = None
         self.answered = False
         from hermes_constants import get_hermes_home
         from pathlib import Path
@@ -401,7 +403,8 @@ def _register(req: ServerRequest) -> None:
 
 
 def send(method: str, sid: str, params: dict, *, timeout: float | None,
-         qids: list[str] | None = None, transport: Any = None) -> dict | None:
+         qids: list[str] | None = None, transport: Any = None,
+         error_type: Callable[[int, str], Exception] | None = None) -> dict | None:
     """Send one request and block for the response ``result`` (a dict).
 
     Returns ``None`` when the renderer never answered (timeout, cancel, or an error response — e.g.
@@ -410,7 +413,8 @@ def send(method: str, sid: str, params: dict, *, timeout: float | None,
     ``{"answers": <locked so far>, "outcome"}`` (``submitted`` / ``cancelled`` / ``timed_out``).
     ``transport`` pins a session-less request to the client socket that asked for it (an RPC handler
     calling back into its own caller's window): the frame goes only there, only its response settles
-    it, and any error from it (a decline included) is a refusal.
+    it, and any error from it (a decline included) is a refusal. Pass ``error_type`` to raise
+    that refusal with its code and message instead of returning ``None``.
     """
     if transport is None and _unanswerable(method, sid):
         return None
@@ -441,6 +445,9 @@ def send(method: str, sid: str, params: dict, *, timeout: float | None,
         answered, result, locked = req.answered, req.result, dict(req.locked)
     if answered:
         return result
+    if error_type is not None and req.error is not None:
+        code = req.error.get("code")
+        raise error_type(code if isinstance(code, int) else 0, str(req.error.get("message") or "refused"))
     if timed_out:
         _attention_changed(req)
         _emit_cancel(req, "timeout")
@@ -606,6 +613,7 @@ def resolve_response(frame: dict, transport: Any = None, *, expected_sid: str | 
         if req.expired():
             status, result = "expired", None
         elif "error" in frame:
+            req.error = frame["error"] if isinstance(frame["error"], dict) else {}
             status, result = "cancelled", None
         else:
             result = _answer_result(req, frame.get("result"))

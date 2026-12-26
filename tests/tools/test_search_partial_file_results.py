@@ -7,7 +7,7 @@ import pytest
 
 from tools import file_tools
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 from tools.registry import registry
 
 pytestmark = pytest.mark.platforms("posix")
@@ -86,7 +86,7 @@ def test_native_launch_failure_is_not_a_filename(local_env, tmp_path, monkeypatc
 
 
 def test_partial_warning_survives_exclusion_notice(local_env, tmp_path, monkeypatch):
-    from tools.file_operations_common import SearchResult
+    from tools.builtin.files.models import SearchResult
 
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
     partial = SearchResult(files=[str(tmp_path / "readable.txt")], warning="Partial search: unreadable paths.")
@@ -123,7 +123,7 @@ _SHELL_NOTICES = [
 @pytest.mark.parametrize("stdout,exit_code", _SHELL_NOTICES)
 def test_shell_transport_failure_is_never_partial_file_results(local_env, tmp_path, monkeypatch, stdout, exit_code):
     """Shell transports append notices to stdout; only rg's own exit 2 is partial."""
-    from tools.file_operations_common import ExecuteResult
+    from tools.builtin.files.models import ExecuteResult
 
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
     monkeypatch.setattr(ops, "_run_rg_bounded", lambda *a, **k: ExecuteResult(stdout=stdout, exit_code=exit_code))
@@ -135,8 +135,8 @@ def test_shell_transport_failure_is_never_partial_file_results(local_env, tmp_pa
 
 @pytest.mark.parametrize("output_mode", ["files_only", "content", "count"])
 def test_interrupted_content_search_is_an_error_not_a_result(output_mode):
-    from tools.file_operations_common import ExecuteResult
-    from tools.file_operations_search import _parse_search_output
+    from tools.builtin.files.models import ExecuteResult
+    from tools.builtin.files.search import _parse_search_output
 
     result = _parse_search_output(
         ExecuteResult(stdout="/repo/a.py:1:hit\n[Command interrupted]", exit_code=130), output_mode, 50, 0, 0)

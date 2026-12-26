@@ -1,4 +1,4 @@
-import { setActiveSessionId, setBusy, setMessages } from '@/store/session'
+import { $messages, setActiveSessionId, setBusy, setMessages } from '@/store/session'
 import { SessionOwnerResolutionError } from '@/store/session-owner-resolution'
 import { type SessionProfileRoute } from '@/store/session-request-router'
 import { $sessionTiles, closeSessionTile } from '@/store/session-states'
@@ -56,7 +56,8 @@ export function beginResumeDisplay({
       storedSessionId,
       runtimeIdByStoredSessionIdRef.current,
       sessionStateByRuntimeIdRef.current,
-      capturedOwner
+      capturedOwner,
+      resumedSameSelectedSession && $messages.get().length > 0
     )
 
   // The selection moved above, but a warm runtime is only (re)bound after

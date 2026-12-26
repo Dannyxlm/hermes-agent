@@ -20,6 +20,7 @@ import { readDraftRetry } from '@/store/composer-draft-retry'
 import { hasOutgoingSend } from '@/store/composer-outbox'
 import { getQueuedPrompts } from '@/store/composer-queue'
 import { prioritizeFirstPrompt } from '@/store/first-prompt'
+import { noteDraftTabFolder } from '@/store/fresh-draft-cwd'
 import { retainGatewayForAgent } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
 import {
@@ -301,6 +302,7 @@ export function useNewSessionTile(
           }
 
           markSessionCreatedThisRun(stored)
+          noteDraftTabFolder(created.session_id, cwd)
 
           // Seed the per-runtime cache so the tile renders immediately without a
           // redundant resume. Only add the row to the SIDEBAR when `listed` — an

@@ -1,6 +1,6 @@
 'use client'
 
-import { TextMessagePartProvider, useMessagePartText } from '@assistant-ui/react'
+import { type TextMessagePartProps, TextMessagePartProvider, useMessagePartText } from '@assistant-ui/react'
 import {
   type StreamdownTextComponents,
   StreamdownTextPrimitive,
@@ -38,6 +38,7 @@ import { useMediaImage } from '@/hooks/use-media-image'
 import { detectArtifact } from '@/lib/artifact-detect'
 import { renderMediaTags } from '@/lib/chat-messages/parts'
 import { ExternalLink, normalizeExternalUrl, PrettyLink } from '@/lib/external-link'
+import { handleExternalAnchorAuxClick, handleExternalAnchorClick } from '@/lib/external-open'
 import { parseGithubPrUrl } from '@/lib/github-pr-links'
 import {
   createMemoizedMathPlugin,
@@ -89,9 +90,11 @@ import { paragraphPlainText, TranscriptDirectiveLeaf, useResolvedParagraph } fro
 //
 // `singleDollarTextMath: true` enables `$x^2$` for inline math (de-facto
 // LLM convention). The default false-setting only accepts `$$...$$`.
-// MarkdownCodeBlock owns fenced code through assistant-ui's SyntaxHighlighter
-// override. Its viewport gate loads Shiki only for a visible, settled fence.
-// A second code plugin would load all grammars on the first paragraph.
+// No Streamdown code plugin: the `SyntaxHighlighter` override below replaces
+// Streamdown's code renderer, so fenced code is highlighted by our own lazy
+// highlighter (shiki-highlighter.tsx) and a plugin would be dead weight.
+// Two distinct plugin identities let Streamdown re-render math blocks once
+// lazy KaTeX finishes loading (U11A).
 const MARKDOWN_PLUGINS_PENDING = { math: createMemoizedMathPlugin({ singleDollarTextMath: true }) }
 const MARKDOWN_PLUGINS_LOADED = { math: createMemoizedMathPlugin({ singleDollarTextMath: true }) }
 
@@ -322,13 +325,29 @@ function MarkdownLink({ children, className, href, ...props }: ComponentProps<'a
       )
     }
 
+    const externalNonHttp = Boolean(href && !href.startsWith('#'))
+
     return (
       <a
         className={cn('ref wrap-anywhere', className)}
         href={href}
-        rel="noopener noreferrer"
-        target="_blank"
+        rel={externalNonHttp ? 'noopener noreferrer' : undefined}
+        target={externalNonHttp ? '_blank' : undefined}
         {...props}
+        onAuxClick={event => {
+          props.onAuxClick?.(event)
+
+          if (externalNonHttp) {
+            handleExternalAnchorAuxClick(event, href)
+          }
+        }}
+        onClick={event => {
+          props.onClick?.(event)
+
+          if (externalNonHttp) {
+            handleExternalAnchorClick(event, href)
+          }
+        }}
       >
         {children}
       </a>
@@ -525,7 +544,7 @@ const MARKDOWN_CONTAINER_CLASS_NAME = cn(
   'prose-headings:text-foreground prose-strong:text-foreground',
   // Typography styles `pre` as a dark slab: light text (`--tw-prose-pre-code`,
   // gray-200) on a dark bg. We strip its bg for our own light code card but its
-  // near-white foreground survives — invisible under Shiki's opaque token
+  // near-white foreground survives — invisible under the highlighter's opaque token
   // spans, but it's what un-highlighted text inherits (streaming delay,
   // Suspense fallback, budget-exceeded blocks): unreadable in light mode.
   'prose-pre:text-foreground',
@@ -652,7 +671,7 @@ interface MarkdownCodeBlockProps extends SyntaxHighlighterProps {
 
 // ```mermaid / ```svg fences route to their lazy renderers; substantial
 // html/svg/code fences promote to an artifact card that opens in the right
-// rail; every other language falls back to the Shiki-highlighted code block,
+// rail; every other language falls back to the syntax-highlighted code block,
 // which stays plain while streaming and highlights once the stream ends.
 function MarkdownCodeBlock({ artifacts, previewOnly, ...props }: MarkdownCodeBlockProps) {
   const streaming = useContext(MarkdownStreamingContext)
@@ -832,11 +851,10 @@ function MarkdownTextSurface({
     // block structure), so pathological content can still throw
     // `RangeError: Maximum call stack size exceeded` from inside Streamdown's
     // render. `clampHtmlNestingDepth` removes the reachable cause we found;
-    // this catches whatever we haven't. Without it the throw unwinds past
-    // MessageRenderBoundary — which deliberately re-throws anything that isn't
-    // the transient assistant-ui lookup race — and blanks the entire workspace
-    // behind "workspace failed to render", on every reload, because the
-    // offending message is replayed from the session each time.
+    // this catches whatever we haven't. Without it the throw reaches
+    // MessageRenderBoundary, which replaces the whole turn with an error card
+    // on every reload, because the offending message is replayed from the
+    // session each time.
     //
     // Degrading to HugeTextFallback keeps the text readable and the rest of
     // the transcript alive. The error stays latched for this surface: content
@@ -922,10 +940,12 @@ export function MarkdownTextContent({ isRunning, text, ...surfaceProps }: Markdo
   )
 }
 
-const MarkdownTextImpl = () => {
+const MarkdownTextImpl = ({
+  containerProps
+}: Partial<TextMessagePartProps> & Pick<MarkdownTextSurfaceProps, 'containerProps'> = {}) => {
   const textDirection = useForcedTextDirection()
 
-  return <MarkdownTextSurface textDirection={textDirection} />
+  return <MarkdownTextSurface containerProps={containerProps} textDirection={textDirection} />
 }
 
 export const MarkdownText = memo(MarkdownTextImpl)

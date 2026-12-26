@@ -8,16 +8,17 @@ import { resetBrowseState } from '@/store/composer-input-history'
 import {
   $parkedQueueSessions,
   $queuedPromptsBySession,
+  compileQueuedDrainBatch,
   isQueueParked,
   MAX_AUTO_DRAIN_ATTEMPTS,
   noteQueuedPromptDrainFailure,
+  pinQueuedDrainBatch,
   queuedForDraft,
   type QueuedPromptEntry,
   queueDraftKey,
-  queuedSubmissionId,
   queueRetryKey,
   removeQueuedPrompt,
-  resolveQueuedPromptTransport,
+  removeSentQueuedPrompt,
   shouldAutoDrain,
   withQueueDrainClaim
 } from '@/store/composer-queue'
@@ -197,9 +198,10 @@ export function useBackgroundQueueDrain({
           return true
         }
 
-        const resolved = resolveQueuedPromptTransport(liveEntry)
+        // One pop: the head and every local entry waiting behind it go as one message.
+        const sent = compileQueuedDrainBatch(queue, liveEntry.id)
 
-        if (!resolved.ok) {
+        if (!sent) {
           notify({
             kind: 'warning',
             title: t.composer.terminalSelectionMissingTitle,
@@ -210,13 +212,17 @@ export function useBackgroundQueueDrain({
           return true
         }
 
+        pinQueuedDrainBatch(sessionKey, sent)
+
         const accepted = await Promise.resolve(
-          submitTextRef.current(resolved.transportText, {
-            attachments: liveEntry.attachments,
-            ...(resolved.displayText ? { displayText: resolved.displayText } : {}),
-            ...(liveEntry.displayKind ? { displayKind: liveEntry.displayKind } : {}),
+          submitTextRef.current(sent.transportText, {
+            attachments: sent.attachments,
+            ...(sent.displayText ? { displayText: sent.displayText } : {}),
+            ...(sent.displayKind ? { displayKind: sent.displayKind } : {}),
+            ...(sent.goalResume ? { goalResume: sent.goalResume } : {}),
+            ...(liveEntry.replyTo ? { replyTo: liveEntry.replyTo } : {}),
             fromQueue: true,
-            submission_id: queuedSubmissionId(liveEntry),
+            submission_id: sent.submissionId,
             sessionId: runtimeSessionId,
             storedSessionId: sessionKey
           })
@@ -226,9 +232,13 @@ export function useBackgroundQueueDrain({
           return false
         }
 
-        drainFailuresRef.current.delete(queueRetryKey(liveEntry))
+        for (const drained of sent.entries) {
+          drainFailuresRef.current.delete(queueRetryKey(drained))
+        }
+
         // Submit owns blob: previews after a successful drain handoff.
-        removeQueuedPrompt(sessionKey, liveEntry.id, { retainPreviewUrls: true, expected: liveEntry })
+        removeSentQueuedPrompt(sessionKey, sent.entries)
+
         resetBrowseState(runtimeSessionId)
 
         return true

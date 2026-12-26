@@ -2,9 +2,7 @@ import { act, cleanup, render } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, expect, it } from 'vitest'
 
-import { bindChatEmptyOwner } from './empty-host'
-
-const CHAT_EMPTY_OWNED_ATTR = 'data-chat-empty-owned'
+import { bindChatEmptyOwner, CHAT_EMPTY_OWNED_ATTR } from './empty-host'
 
 afterEach(cleanup)
 

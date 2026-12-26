@@ -15,17 +15,14 @@
   color: var(--portal-text-brand);
 }
 
-/* Keep the 1.2s spin and 2.2s orbit periods. At 20 steps per second the
-   tip moves about one CSS pixel per step at this size, without asking the
-   compositor for a new frame on every display refresh during a long wait. */
 .portal-indicator-spin {
   transform-origin: 50% 50%;
-  animation: portal-indicator-spin var(--portal-motion-spin) steps(24) infinite;
+  animation: portal-indicator-spin var(--portal-motion-spin) var(--portal-ease-indicator-spin) infinite;
 }
 
 .portal-indicator-orbit {
   transform-origin: 50% 50%;
-  animation: portal-indicator-spin var(--portal-motion-orbit) steps(44) infinite;
+  animation: portal-indicator-spin var(--portal-motion-orbit) var(--portal-ease-indicator-orbit) infinite;
 }
 
 .portal-indicator-done {

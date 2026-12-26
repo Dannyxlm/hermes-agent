@@ -5,6 +5,7 @@ import { useSessionActions } from '@/app/session/hooks/use-session-actions'
 import type { ClientSessionState } from '@/app/types'
 import * as model from '@/components/pane-shell/tree/model'
 import { paneChrome } from '@/components/pane-shell/tree/renderer/track-model'
+import { closeFocusedTreeTab } from '@/components/pane-shell/tree/close-focused-tab'
 import * as tree from '@/components/pane-shell/tree/store'
 import { setWorkspaceScope } from '@/components/pane-shell/workspace-scope'
 import { registry } from '@/contrib/registry'
@@ -39,7 +40,7 @@ import { makeSessionInfo } from '@/test/session-info'
 
 import { $workspaceIsPage } from '../routes'
 
-import { openNewSessionTab } from './new-session-tab'
+import { $pendingNewSessionTabs, newSessionTabKey, openNewSessionTab, openNewSessionTabFor } from './new-session-tab'
 import { interruptedSessionTabs, type PendingTabRecovery, rememberPendingTab } from './pending-session-recovery'
 import {
   $pendingSessionTiles,
@@ -79,16 +80,25 @@ beforeAll(() => {
 const OLD = { connectionId: 'old-host', profile: 'old-profile' }
 const NEW = { connectionId: 'new-host', profile: 'new-profile' }
 
-/** The real hook, with the window's runtime cache backed by the real store. */
+/** The tab-strip "+" (`openNewSessionTab`) over the real hook. */
 function mountPlus(requestGateway = vi.fn(async () => ({}) as never)) {
+  const openNewSessionTile = mountPlusActions(requestGateway)
+
+  return Object.assign(() => openNewSessionTab(openNewSessionTile), {
+    openTile: openNewSessionTile
+  })
+}
+
+/** An agent card's "+" while main holds a chat (`onNewSessionSplit('center', target)`). */
+function mountAgentPlus(target: { profile: string; route: typeof OLD }, requestGateway = vi.fn(async () => ({}) as never)) {
+  const openNewSessionTile = mountPlusActions(requestGateway)
+
+  return () => openNewSessionTabFor(openNewSessionTile, target)
+}
+
+/** The real hook, with the window's runtime cache backed by the real store. */
+function mountPlusActions(requestGateway = vi.fn(async () => ({}) as never)) {
   const ref = <T,>(current: T) => ({ current })
-
-  const updateSessionState = (id: string, updater: (state: ClientSessionState) => ClientSessionState) => {
-    const next = updater(states.$sessionStates.get()[id] ?? createClientSessionState())
-    states.$sessionStates.set({ ...states.$sessionStates.get(), [id]: next })
-
-    return next
-  }
 
   const { result } = renderHook(() =>
     useSessionActions({
@@ -108,13 +118,16 @@ function mountPlus(requestGateway = vi.fn(async () => ({}) as never)) {
       selectedStoredSessionIdRef: ref<string | null>(null),
       sessionStateByRuntimeIdRef: ref(new Map()),
       syncSessionStateToView: vi.fn(),
-      updateSessionState
+      updateSessionState: (id: string, updater: (state: ClientSessionState) => ClientSessionState) => {
+        const next = updater(states.$sessionStates.get()[id] ?? createClientSessionState())
+        states.$sessionStates.set({ ...states.$sessionStates.get(), [id]: next })
+
+        return next
+      }
     })
   )
 
-  return Object.assign(() => openNewSessionTab(result.current.openNewSessionTile), {
-    openTile: result.current.openNewSessionTile
-  })
+  return result.current.openNewSessionTile
 }
 
 /** Each session.create answers only when the test releases it. */
@@ -672,7 +685,7 @@ describe('the registered New session "+" action (#145594)', () => {
     holdCreates()
     const plus = mountPlus()
     plus()
-    expect(tree.closeFocusedSessionTab()).toBe(true)
+    expect(closeFocusedTreeTab()).toBe(true)
     await flush()
     expect(creates()).toHaveLength(0)
     expect($pendingSessionTiles.get()).toEqual([])
@@ -684,7 +697,7 @@ describe('the registered New session "+" action (#145594)', () => {
     const plus = mountPlus()
     plus()
     await flush()
-    expect(tree.closeFocusedSessionTab()).toBe(true)
+    expect(closeFocusedTreeTab()).toBe(true)
     await act(() => setDefaultProfile(NEW))
     plus()
     await flush()
@@ -822,5 +835,59 @@ describe('the registered New session "+" action (#145594)', () => {
     plus()
     await flush()
     expect(creates()).toHaveLength(2)
+  })
+})
+
+describe('an agent card "+" that stacks a tab', () => {
+  it('opens one tab for clicks made while session.create is pending, and shows it working', async () => {
+    const releases = holdCreates()
+    const target = { profile: NEW.profile, route: NEW }
+    const plus = mountAgentPlus(target)
+
+    plus()
+    await flush()
+    plus()
+    await flush()
+
+    expect(creates()).toHaveLength(1)
+    expect($pendingNewSessionTabs.get().has(newSessionTabKey(target))).toBe(true)
+
+    await act(async () => releases.forEach(release => release()))
+    await flush()
+
+    expect(states.$sessionTiles.get().map(tile => tile.storedSessionId)).toEqual(['draft-1'])
+    expect($pendingNewSessionTabs.get().size).toBe(0)
+  })
+
+  it('does not hold back a different agent, and a failed create does not latch the "+" shut', async () => {
+    vi.mocked(requestGatewayForAgent).mockRejectedValueOnce(new Error('gateway down'))
+    const plus = mountAgentPlus({ profile: NEW.profile, route: NEW })
+
+    plus()
+    await flush()
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_c, profile) => ({
+      session_id: `rt-${profile}`,
+      stored_session_id: `draft-${profile}`,
+      info: {}
+    }))
+    plus()
+    mountAgentPlus({ profile: OLD.profile, route: OLD })()
+    await flush()
+
+    expect(creates().map(call => call[1])).toEqual([NEW.profile, NEW.profile, OLD.profile])
+  })
+
+  it('never latches a project "+": each click carries its own armed project claim', async () => {
+    holdCreates()
+    const openNewSessionTile = mountPlusActions()
+    const project = { claimPendingProject: true, profile: NEW.profile, route: NEW }
+
+    openNewSessionTabFor(openNewSessionTile, project)
+    await flush()
+    openNewSessionTabFor(openNewSessionTile, project)
+    await flush()
+
+    expect(creates()).toHaveLength(2)
+    expect($pendingNewSessionTabs.get().size).toBe(0)
   })
 })

@@ -60,6 +60,7 @@ export function usePromptSuggestion({
 }: UsePromptSuggestionOptions): PromptSuggestion {
   const autopredict = useStore($composerAutopredict)
   const track = useStore(useMemo(() => sessionPromptSuggestionTrack(sessionId), [sessionId]))
+  // Any character hides it, whitespace included: the ghost is for an empty composer only.
   const hasText = useAuiState(s => s.composer.text.length > 0)
   const text = autopredict
     ? offeredPromptSuggestion(track, { blocked, busy, hasDraft: hasText || attachmentCount > 0 })

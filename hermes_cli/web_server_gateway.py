@@ -15,11 +15,14 @@ import urllib.request
 from functools import cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from gateway.action_handoff import track_restart
 from hermes_cli._subprocess_compat import (
     windows_detach_flags,
     windows_detach_flags_without_breakaway,
 )
 from hermes_cli.config import get_hermes_home
+from hermes_cli.urllib_security import open_credentialed_url
 
 
 def _noop_reap_in_background(_proc: subprocess.Popen) -> None:
@@ -73,7 +76,8 @@ def _probe_gateway_health() -> tuple[bool, dict | None]:
             req = urllib.request.Request(path, method="GET")
             if api_key and path.endswith("/health/detailed"):
                 req.add_header("Authorization", f"Bearer {api_key}")
-            with urllib.request.urlopen(req, timeout=_GATEWAY_HEALTH_TIMEOUT) as resp:
+            # A redirect to another origin must not carry the bearer along.
+            with open_credentialed_url(req, timeout=_GATEWAY_HEALTH_TIMEOUT) as resp:
                 if resp.status == 200:
                     return True, _read_dashboard_json_response(resp)
         except Exception:
@@ -612,7 +616,8 @@ def _spawn_hermes_action(
     # The handle stays here until /api/actions/<name>/status polls it, so CPython never reaps it: a
     # finished action nobody asked about would sit as a zombie under the dashboard. poll() still
     # reports the exit code the reaper collected.
-    reap_in_background(proc)
+    if name != "gateway-restart" or not track_restart(proc, _ACTION_LOG_DIR, action_env.get("HERMES_HOME")):
+        reap_in_background(proc)
     _ACTION_LOG_STARTS[name] = (proc.pid, section_start)
     if action_id:
         _ACTION_IDS[name] = action_id
@@ -673,6 +678,11 @@ def invalidate_roster_host_cache() -> None:
     with _ROSTER_HOST_LOCK:
         _ROSTER_HOST_EPOCH += 1
         _ROSTER_HOST_CACHE.clear()
+    try:
+        from hermes_cli.web_routers.profile_sessions_cache import invalidate_profiles_list_cache
+        invalidate_profiles_list_cache()
+    except Exception:
+        pass
 
 
 def _probe_roster_host_uncached():

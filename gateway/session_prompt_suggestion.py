@@ -89,7 +89,7 @@ def _active_watermark_row_id(store: Any, session_id: str) -> Optional[int]:
 def retire_or_offer_at_idle(authority, ref, live) -> None:
     """The canonical drain's idle exit: retire when due, else offer the last turn's suggestion off-loop."""
     from gateway.session_retirement import retire_at_idle
-    if not retire_at_idle(authority, ref, live) and getattr(live, "closed_stamp", None) is None:
+    if not retire_at_idle(authority, ref, live):
         offer_after_idle(authority, ref, live)
 
 

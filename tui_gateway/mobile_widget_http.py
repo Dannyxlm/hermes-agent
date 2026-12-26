@@ -19,10 +19,17 @@ _RO_STORES_LOCK = threading.Lock()
 _MAX_RO_STORES = 8
 
 
+def _request_app(request):
+    try:
+        return getattr(request, "app", None)
+    except KeyError:
+        return None
+
+
 def _is_read_plane(request, read_plane):
     if read_plane is not None:
         return bool(read_plane)
-    app = getattr(request, "app", None)
+    app = _request_app(request)
     state = getattr(app, "state", None)
     if getattr(state, "read_plane_only", False):
         return True
@@ -33,7 +40,7 @@ def _is_read_plane(request, read_plane):
 def _resolve_read_plane_home(request, hermes_home):
     if hermes_home is not None:
         return Path(hermes_home).resolve()
-    app = getattr(request, "app", None)
+    app = _request_app(request)
     state = getattr(app, "state", None)
     configured = getattr(state, "webapp_home", None)
     if configured is not None:

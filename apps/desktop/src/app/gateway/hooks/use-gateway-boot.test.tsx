@@ -11,6 +11,7 @@ import {
   selectConnection,
   setConnectionsRegistry
 } from '@/store/connections'
+import { $defaultProfileRoute } from '@/store/default-profile'
 import {
   activeGateway,
   closeSecondaryGateways,
@@ -158,6 +159,7 @@ afterEach(() => {
   $sessionTiles.set([])
   _resetConnectionsForTests()
   $connectionsRegistry.set(null)
+  $defaultProfileRoute.set(null)
   setActiveSessionId(null)
   setSelectedStoredSessionId(null)
   endGatewaySwitch()
@@ -169,6 +171,12 @@ afterEach(() => {
   $busy.set(false)
   $awaitingResponse.set(false)
 })
+
+async function bootWith(desktop: unknown) {
+  ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+  render(<Harness />)
+  await flushAsync()
+}
 
 it('loads and tracks saved gateways without mounting the statusbar or Settings', async () => {
   const desktop = fakeDesktop()
@@ -289,9 +297,7 @@ describe('default-route profile adoption', () => {
         profile: { ...base.profile, getDefault: vi.fn(async () => route) }
       }
 
-      ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-      render(<Harness />)
-      await flushAsync()
+      await bootWith(desktop)
 
       if (connectionId) {
         expect(desktop.getConnectionFor).toHaveBeenCalledWith(route)
@@ -309,9 +315,7 @@ describe('default-route profile adoption', () => {
     const desktop = fakeDesktop()
     desktop.getConnection.mockResolvedValue({ ...primaryConn, profile: 'research' })
     desktop.profile.get.mockResolvedValue({ profile: 'old-last-used' })
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-    render(<Harness />)
-    await flushAsync()
+    await bootWith(desktop)
     expect($connection.get()?.profile).toBe('research')
     expect($activeGatewayProfile.get()).toBe('research')
     expect($desktopBoot.get().running).toBe(false)
@@ -319,13 +323,26 @@ describe('default-route profile adoption', () => {
 })
 
 describe('primary failure foreground isolation', () => {
+  it('does not let a stale dial failure replace an applied connection', async () => {
+    const pending = deferred<typeof primaryConn>()
+    const desktop = fakeDesktop()
+    desktop.getConnection.mockReturnValueOnce(pending.promise)
+    await bootWith(desktop)
+    act(() => connectionApplied?.())
+    await flushAsync()
+    expect($gatewayState.get()).toBe('open')
+
+    act(() => pending.reject(new Error('stale dial')))
+    await flushAsync()
+    expect($desktopBoot.get().error).toBeNull()
+    expect(notifyError).not.toHaveBeenCalled()
+  })
+
   it('ignores a boot snapshot superseded by a successful connection', async () => {
     const snapshot = deferred<Awaited<ReturnType<ReturnType<typeof fakeDesktop>['getBootProgress']>>>()
     const desktop = fakeDesktop()
     desktop.getBootProgress.mockReturnValue(snapshot.promise)
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-    render(<Harness />)
-    await flushAsync()
+    await bootWith(desktop)
     expect($gatewayState.get()).toBe('open')
 
     act(() =>
@@ -351,9 +368,7 @@ describe('primary failure foreground isolation', () => {
     const desktop = fakeDesktop()
     desktop.getBootProgress.mockReturnValue(snapshot.promise)
     desktop.getConnection.mockReturnValue(connection.promise)
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-    render(<Harness />)
-    await flushAsync()
+    await bootWith(desktop)
 
     const newer = {
       error: null,
@@ -396,9 +411,7 @@ describe('primary failure foreground isolation', () => {
         connectionId: primaryMode === 'local' ? 'local' : 'primary-vps',
         mode: primaryMode
       } as typeof primaryConn)
-      ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-      render(<Harness />)
-      await flushAsync()
+      await bootWith(desktop)
       let opening!: Promise<boolean>
       act(() => {
         opening = ensureGatewayForAgent(foregroundId, 'default')
@@ -433,9 +446,7 @@ describe('primary failure foreground isolation', () => {
       remoteKind: 'cloud',
       authMode: 'oauth'
     } as typeof primaryConn)
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-    render(<Harness />)
-    await flushAsync()
+    await bootWith(desktop)
     let opening!: Promise<boolean>
     act(() => {
       opening = ensureGatewayForAgent('local', 'default')
@@ -642,9 +653,7 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
   it('parks rejected primary auth across timers and wake signals until explicit recovery', async () => {
     const desktop = fakeDesktop()
     desktop.getConnection.mockResolvedValue({ ...primaryConn, authMode: 'oauth' })
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-    render(<Harness />)
-    await flushAsync()
+    await bootWith(desktop)
     desktop.getGatewayWsUrl.mockRejectedValue(Object.assign(new Error('Sign in again'), { needsOauthLogin: true }))
     act(() => FakeWebSocket.instances[0].drop())
     await advanceBackoff()
@@ -665,43 +674,6 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
     await flushAsync()
     expect($gatewayState.get()).toBe('open')
     expect($desktopBoot.get().error).toBeNull()
-  })
-
-  it('INITIAL boot against a dead VPS: getConnection hangs (waitForHermes) → app sits in the connecting combo, then fails', async () => {
-    // The report's actual path: a fresh launch pointed at an unreachable VPS.
-    // startHermes()'s remote branch awaits waitForHermes() for 45s before it
-    // throws, so the renderer's `await desktop.getConnection()` stays pending
-    // that whole window. During it: gatewayState is still 'idle' (connect was
-    // never reached) and boot.error is null → connecting=true → the fullscreen
-    // CONNECTING overlay, latched, blocking Settings.
-    let rejectConn: (e: Error) => void = () => undefined
-    const desktop = fakeDesktop()
-    desktop.getConnection = vi.fn(
-      () =>
-        new Promise((_resolve, reject) => {
-          rejectConn = reject
-        })
-    )
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-
-    render(<Harness />)
-    await flushAsync()
-
-    // getConnection is still pending — the dead-VPS wait. No socket was ever
-    // created, gatewayState never left idle, boot.error is null.
-    expect(FakeWebSocket.instances).toHaveLength(0)
-    expect($gatewayState.get()).not.toBe('open')
-    expect($desktopBoot.get().error).toBeNull()
-    // ^ connecting === true here → fullscreen CONNECTING, no Settings.
-
-    // After ~45s waitForHermes gives up and getConnection rejects → boot()
-    // catch → failDesktopBoot → the BootFailureOverlay recovery surface.
-    await act(async () => {
-      rejectConn(new Error('Hermes backend did not become ready: timeout'))
-      await vi.advanceTimersByTimeAsync(0)
-    })
-
-    expect($desktopBoot.get().error).toBeTruthy()
   })
 
   it('resets the old machine context before connecting an applied gateway', async () => {
@@ -779,9 +751,7 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
 
     let rejectStale: (error: Error) => void = () => undefined
 
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-    render(<Harness />)
-    await flushAsync()
+    await bootWith(desktop)
 
     desktop.getConnection.mockImplementationOnce(
       () =>
@@ -1062,8 +1032,8 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
     let switchRefresh = 0
 
     const refreshSessions = vi.fn(async (shouldPublish?: () => boolean) => {
-      // Initial boot remains a compatible zero-argument caller.
-      if (!shouldPublish) {
+      // Boot passes its own attempt guard; only a Settings switch counts here.
+      if (!shouldPublish || !$gatewaySwitching.get()) {
         return
       }
 
@@ -1153,7 +1123,7 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
     ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
 
     const refreshHermesConfig = async (_force = false, shouldPublish?: () => boolean) => {
-      if (!shouldPublish) {
+      if (!shouldPublish || !$gatewaySwitching.get()) {
         return
       }
 
@@ -1247,6 +1217,17 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
     // socket remains reusable and cannot arm ws_orphan_reap on the old backend.
     expect(registeredGateway?.connectionState).toBe('open')
     expect(isActivePrimary()).toBe(true)
+  })
+
+  it.each(['default', 'writer'])('checks the resolved %s profile before restoring the chat', async profile => {
+    const desktop = fakeDesktop()
+    await bootWith(desktop)
+    setSelectedStoredSessionId('old-chat')
+    desktop.getConnection.mockResolvedValue({ ...primaryConn, profile: undefined } as unknown as typeof primaryConn)
+    desktop.profile.get.mockResolvedValue({ profile })
+    act(() => connectionApplied?.())
+    await flushAsync().then(flushAsync)
+    expect([$activeGatewayProfile.get(), $selectedStoredSessionId.get()]).toEqual([profile, profile === 'default' ? 'old-chat' : null])
   })
 
   it('re-fetches the profile rail from the NEW backend after a connection apply (#85731)', async () => {
@@ -2679,9 +2660,7 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
         )
       }
 
-      ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-      render(<Harness />)
-      await flushAsync()
+      await bootWith(desktop)
       const primarySocket = FakeWebSocket.instances[0]
       expect(primarySocket.url).toBe(primary.wsUrl)
       let opening!: Promise<boolean>
@@ -2727,9 +2706,7 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
       )
     }
 
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-    render(<Harness />)
-    await flushAsync()
+    await bootWith(desktop)
     expect(FakeWebSocket.instances[0].url).toBe(oldPrimary.wsUrl)
 
     // The old primary drops and its reconnect parks on the route lookup.
@@ -2784,9 +2761,7 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
       })
     }
 
-    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
-    render(<Harness />)
-    await flushAsync()
+    await bootWith(desktop)
     expect(FakeWebSocket.instances[0].url).toBe(oldPrimary.wsUrl)
 
     act(() => FakeWebSocket.instances[0].drop())

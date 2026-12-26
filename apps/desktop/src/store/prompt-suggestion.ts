@@ -9,6 +9,8 @@ import {
 } from '@hermes/shared/prompt-suggestion'
 import { atom, computed } from 'nanostores'
 
+// Keyed by runtime session id (what gateway events and the composer's `sessionId` both speak), so
+// a suggestion never crosses into another chat or tile. Bounded so long runs do not leak closed ids.
 export const $promptSuggestionTracks = atom<Record<string, PromptSuggestionTrack>>({})
 const MAX_TRACKED_SESSIONS = 64
 const reportedImpressions = new Set<string>()
@@ -35,7 +37,10 @@ export function unmarkPromptSuggestionImpressionReported(sessionId: string, turn
   reportedImpressions.delete(`${sessionId}:${turnId}`)
 }
 
-function updateTrack(sessionId: null | string | undefined, fn: (current: PromptSuggestionTrack) => PromptSuggestionTrack): void {
+function updateTrack(
+  sessionId: null | string | undefined,
+  fn: (current: PromptSuggestionTrack) => PromptSuggestionTrack
+): void {
   if (!sessionId) {
     return
   }

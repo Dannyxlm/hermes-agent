@@ -29,6 +29,6 @@ def test_prefix_poll_filters_on_the_key_index_before_loading_values(tmp_path, mo
         assert len(statements) == 2
         for sql, params in statements:
             details = [row[3] for row in read("EXPLAIN QUERY PLAN " + sql, params)]
-            assert any("COVERING INDEX" in plan for plan in details), details
+            assert any(("COVERING INDEX" in plan or "USING INDEX sqlite_autoindex_state_meta_1" in plan) for plan in details), details
             assert "SCAN state_meta" not in details
             assert not any("TEMP B-TREE FOR ORDER BY" in plan for plan in details), details

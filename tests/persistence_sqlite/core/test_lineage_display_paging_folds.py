@@ -1,7 +1,7 @@
 """Lineage SQL paging and removed-copy fallback share the display fold's semantics."""
 import pytest
 
-from agent.context_compressor import MODEL_ONLY_DISPLAY_METADATA_KEY
+from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY
 from tests.persistence_sqlite.core._fork_store import SessionDB
 
 

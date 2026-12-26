@@ -795,10 +795,10 @@ def _sessions_sig():
 def _seed_sessions_fingerprints(sigs: dict) -> None:
     """Populate initial row fingerprints once at watcher seed so the first post-boot write
     attributes exact changed ``session_id``s without scanning on idle or heartbeat ticks."""
-    from tui_gateway.change_notice_log import read_session_fingerprints
+    from tui_gateway.change_notice_log import seed_session_baseline
 
     for entry in sigs.values():
-        entry.fingerprints = {} if entry.sig is None else read_session_fingerprints(entry.db_path)
+        seed_session_baseline(entry)
 
 
 def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
@@ -814,7 +814,7 @@ def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
         curr = after.get(profile)
         if prev == curr:
             if prev is not None and curr is not None:
-                curr.fingerprints = prev.fingerprints
+                curr.inherit_baseline(prev)
             continue
         if prev is None and curr is not None and curr.sig is None:
             curr.fingerprints = {}
@@ -835,25 +835,40 @@ def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
 
 
 # The watcher is the sole poller. Retain one observation per currently watched
-# profile, never a DB handle. A probe generation change means data_version reset.
+# directory, never a DB handle. A probe generation change means data_version reset.
 _project_observations: dict[Path, tuple] = {}
 
 
 def _projects_sig():
-    """A reader-created empty WAL and a passive checkpoint need no tree refresh.
+    """Per-profile signature of every projects store the watcher cares about.
+
+    Profiles on one host share ``<host_root>/projects.db`` (the CLI and other windows write it
+    directly), so a change there names every profile of that host. Each sibling profile's legacy
+    pre-shared ``projects.db`` is still watched when present, so an old writer keeps refreshing
+    the one profile it belongs to until its data is migrated.
+
+    A reader-created empty WAL and a passive checkpoint need no tree refresh.
     A writer reusing a WAL frame within the same timestamp tick does."""
     from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+    from hermes_constants import profile_layout_root
 
-    sigs: dict[str, tuple] = {}
-    observed = {}
     homes = _watched_profile_homes()
-    dirty = _dirty_stores("projects", {root / "projects.db" for root in homes.values()})
-    for profile, root in homes.items():
+    watch_dirs: set[Path] = set()
+    for home in homes.values():
+        root = profile_layout_root(home)
+        watch_dirs.add(root)
+        if home != root:
+            watch_dirs.add(home)
+
+    dirty = _dirty_stores("projects", {root / "projects.db" for root in watch_dirs})
+    observed: dict[Path, tuple] = {}
+    dir_sigs: dict[Path, tuple] = {}
+    for root in watch_dirs:
         db = root / "projects.db"
         previous = _project_observations.get(root)
         if db not in dirty and previous and previous[0] is not None:
             observed[root] = previous
-            sigs[profile] = (root, previous[0][0], previous[2])
+            dir_sigs[root] = (root, previous[0][0], previous[2])
             continue
         version = None
         # During creation the file may not even have its SQLite header yet.
@@ -877,9 +892,18 @@ def _projects_sig():
                 revision += 1
             files = current
         observed[root] = (version, files, revision)
-        sigs[profile] = (root, version[0] if version is not None else _db_identity(db), revision)
+        dir_sigs[root] = (root, version[0] if version is not None else _db_identity(db), revision)
     _project_observations.clear()
     _project_observations.update(observed)
+
+    sigs: dict[str, tuple] = {}
+    for profile, home in homes.items():
+        root = profile_layout_root(home)
+        shared_sig = dir_sigs.get(root, ())
+        legacy_sig = dir_sigs.get(home, ()) if home != root else ()
+        combined = (shared_sig, legacy_sig)
+        if any(combined):
+            sigs[profile] = combined
     return sigs
 
 
@@ -896,6 +920,16 @@ def _projects_changed_payload(before: dict, after: dict) -> dict | None:
         "full_refresh": True,
         "broadcast_id": f"{replay_epoch()}:{next(_projects_broadcast_count)}",
     }
+
+
+def _model_catalog_sig() -> tuple:
+    """mtimes of each watched profile's cached model catalog manifest and of the OpenRouter list
+    filtered from it. The manifest moves only when a fetch replaces it (a 304 renews a sidecar and
+    leaves the file alone); the OpenRouter list is rebuilt in the background after that, so an open
+    picker re-reads twice."""
+    return tuple(sorted((profile, *(_watcher_mtime_ns(root / "cache" / name)
+                                    for name in ("model_catalog.json", "openrouter_curated_catalog.json")))
+                        for profile, root in _watched_profile_homes().items()))
 
 
 def _pairing_sig():
@@ -950,11 +984,11 @@ def _bot_relay_outbox_sig():
     signal, exactly like the pairing store. See #92760, #93091.
     """
     global _bot_relay_outbox_seen
-    home = _watcher_home()
-    # Kept as text: the outbox is the sender's own folder, and profile_layout_root would move a `..` home off it.
-    root = home.parent.parent if home.parent.name == "profiles" else home
+    # Local on purpose: bots.relay pulls ~55 modules (~24 ms) that importing change_watcher does not
+    # load today; after the first poll this is a sys.modules lookup.
+    from bots.relay import OUTBOX_DIR, relay_root
     with contextlib.suppress(OSError):
-        for entry in (root / "bot_relay" / "outbox").iterdir():
+        for entry in (relay_root(_watcher_home()) / OUTBOX_DIR).iterdir():
             if entry.name.endswith(".json"):
                 _bot_relay_outbox_seen = max(_bot_relay_outbox_seen, _watcher_mtime_ns(entry) or 0)
     return _bot_relay_outbox_seen or None
@@ -1287,6 +1321,8 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
     "projects.changed": (2.0, _projects_sig, dict, _projects_changed_payload),
     "pairing.changed": (2.0, _pairing_sig, dict),
     "skills.changed": (5.0, _skills_sig, dict, _skills_changed_payload),
+    # A stale /model open revalidates the manifest off-thread; an open picker re-reads model.options on this.
+    "model_catalog.changed": (2.0, _model_catalog_sig, dict),
     # 1s so a queued DM envelope reaches the Desktop's push-triggered drain fast.
     "bot_relay.outbox.pending": (1.0, _bot_relay_outbox_sig, dict),
     # An open room view re-reads its log delta + status on this; its slow poll is only the backstop.
@@ -1680,6 +1716,9 @@ def _ensure_skin_watcher() -> None:
         if _skin_watcher_started:
             return
         _skin_watcher_started = True
+    # Startup can warm the catalog before the first tick, which otherwise seeds silently.
+    with contextlib.suppress(OSError, RuntimeError):
+        _change_sigs["model_catalog.changed"] = _model_catalog_sig()
     _note_skin_broadcast()  # seed the baseline so only a real change repaints
 
     def _loop() -> None:

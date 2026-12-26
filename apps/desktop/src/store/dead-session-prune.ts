@@ -27,9 +27,10 @@ import { draftAddress, draftStorageKey } from '@/store/composer-draft-owner'
 import { dropInterruptedSends, interruptedSendScopes } from '@/store/composer-outbox'
 import { $queuedPromptsBySession, clearQueuedPrompts } from '@/store/composer-queue'
 import { $connectionsRegistry, hasRegistryTopology } from '@/store/connection-registry-state'
-import { $pinnedSessionIds, unpinSession } from '@/store/layout'
-import { $activeGatewayProfile, $profiles, normalizeProfileKey } from '@/store/profile'
+import { $pinnedSessionIds, dropPinnedSession } from '@/store/layout'
+import { $profiles, normalizeProfileKey } from '@/store/profile'
 import { $sessions, ownerLookupSessionRows, sessionMatchesStoredId } from '@/store/session'
+import { isSessionNotFoundError } from '@/store/session-gone-latch'
 import { isSessionOwnerRoute } from '@/store/session-request-router'
 import { knownOwnerForSession } from '@/store/session-states'
 
@@ -71,10 +72,6 @@ let sweepTimer: ReturnType<typeof setTimeout> | undefined
 
 type Verdict = 'alive' | 'dead' | 'uncovered' | 'unknown'
 
-function isNotFoundError(error: unknown): boolean {
-  return /session not found/i.test(error instanceof Error ? error.message : String(error))
-}
-
 function isMultiSourceUncovered(id: string): boolean {
   const owner = knownOwnerForSession(id)
   const exactConnection = isSessionOwnerRoute(owner) && Boolean(owner.connectionId.trim())
@@ -100,9 +97,9 @@ function probeAddress(key: string) {
 }
 
 /**
- * A stored id is dead only if a by-id lookup 404s on the active profile AND on
- * every named profile. The active-scope probe covers single-profile installs;
- * named-profile probes rule out sessions living on another profile.
+ * A stored id is dead only if a by-id lookup 404s unscoped AND on every named
+ * profile. The unscoped probe reads the gateway's launch profile, which need not
+ * be the active one, so the active profile is asked by name like the rest.
  *
  * Completeness assumption: `$profiles` is the same profile list the UI uses to
  * route and resolve sessions (resolveStoredSession, the picker). A session on
@@ -112,8 +109,6 @@ function probeAddress(key: string) {
  * dead: another profile we can't rule out might own the id.
  */
 async function sessionVerdict(id: string, sweepEpoch: number): Promise<Verdict> {
-  const activeKey = normalizeProfileKey($activeGatewayProfile.get())
-
   // No known profiles → another profile we can't rule out might own the id.
   // Skip the probe entirely; there is nothing to gain from a lone unscoped hit.
   if ($profiles.get().length === 0) {
@@ -131,7 +126,7 @@ async function sessionVerdict(id: string, sweepEpoch: number): Promise<Verdict> 
 
       return 'alive'
     } catch (error) {
-      return isNotFoundError(error) ? 'dead' : 'unknown'
+      return isSessionNotFoundError(error) ? 'dead' : 'unknown'
     }
   }
 
@@ -146,7 +141,7 @@ async function sessionVerdict(id: string, sweepEpoch: number): Promise<Verdict> 
 
     return 'alive'
   } catch (error) {
-    if (!isNotFoundError(error)) {
+    if (!isSessionNotFoundError(error)) {
       return 'unknown'
     }
   }
@@ -155,23 +150,20 @@ async function sessionVerdict(id: string, sweepEpoch: number): Promise<Verdict> 
 
   // Without the profile list we can't rule out another profile — defer rather
   // than risk pruning a session that lives elsewhere.
-  const otherProfiles = knownProfiles.filter(key => key !== activeKey)
-
   if (knownProfiles.length === 0) {
     return 'unknown'
   }
 
-  for (const profile of otherProfiles) {
+  for (const profile of knownProfiles) {
     if (epoch !== sweepEpoch) {
       return 'unknown'
     }
-
     try {
       await getSession(id, profile)
 
       return 'alive'
     } catch (error) {
-      if (!isNotFoundError(error)) {
+      if (!isSessionNotFoundError(error)) {
         return 'unknown'
       }
     }
@@ -181,7 +173,8 @@ async function sessionVerdict(id: string, sweepEpoch: number): Promise<Verdict> 
     return 'uncovered'
   }
 
-  return 'dead'
+  // A connection change can empty the list while a lookup is pending; those 404s prove nothing.
+  return $profiles.get().length === 0 ? 'unknown' : 'dead'
 }
 
 /** Stored ids no loaded sidebar row covers — the only ids that can be dead. */
@@ -270,7 +263,7 @@ function dropDeadId(id: string): void {
   // re-PATCH the dead id (a fresh 404 on every boot — the noise we're removing).
   if ($pinnedSessionIds.get().includes(id)) {
     forgetPinSyncState(id)
-    unpinSession(id)
+    dropPinnedSession(id)
   }
 
   // No-ops for surfaces that don't hold the id — the guards also skip the

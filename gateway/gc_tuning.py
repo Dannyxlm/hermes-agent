@@ -29,7 +29,7 @@ import threading
 import time
 from typing import Any
 
-from gateway.config import _coerce_bool
+from utils.booleans import parse_bool as _coerce_bool
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.mem_trim import (
     collect_memory_snapshot, freeze_heap, maybe_thaw_when_quiet, refreeze_unfrozen_heap, thaw_heap)
@@ -207,8 +207,9 @@ def tune_gateway_gc(runner, *, idle_exit: bool = False) -> None:
         resume_boot_gc()
         return
     from gateway.run import _load_gateway_config
+    from hermes_constants import get_hermes_home
     runner._undo_gc_tuning = start_gc_tuning(
-        GCSettings.from_config(_load_gateway_config().get("gateway")),
+        GCSettings.from_config(_load_gateway_config(get_hermes_home() / "config.yaml").get("gateway")),
         getattr(runner, "_gateway_dashboard_warmup", None))
 
 

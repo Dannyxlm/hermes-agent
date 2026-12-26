@@ -25,6 +25,9 @@ export const toolsetsQueryKey = (
   connectionId: null | string | undefined = activeCapabilityConnectionId()
 ) => [...TOOLSETS_QUERY_KEY, capabilityCacheScopeKey(profile, connectionId)]
 
+/** The rows a Desktop list may show: an older backend still sends the toolsets `desktop-toolsets.ts` hides. */
+const desktopVisibleToolsets = (toolsets: ToolsetInfo[]) => toolsets.filter(ts => isDesktopToolsetVisible(ts.name))
+
 export function useToolsetsQuery(profile: ProfileScope, enabled = true) {
   const activeConnectionId = useStore($activeConnectionId)
   const connectionId = activeConnectionId ?? activeCapabilityConnectionId()
@@ -33,6 +36,7 @@ export function useToolsetsQuery(profile: ProfileScope, enabled = true) {
     enabled,
     queryKey: toolsetsQueryKey(profile, connectionId),
     queryFn: () => getToolsets(profile),
+    select: desktopVisibleToolsets,
     staleTime: 60_000
   })
 }

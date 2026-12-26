@@ -6,7 +6,7 @@ import pytest
 
 from tools import file_tools
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 from tools.registry import registry
 
 pytestmark = pytest.mark.platforms("posix")

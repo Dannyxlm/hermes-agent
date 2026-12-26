@@ -1,6 +1,7 @@
 import type { GatewayRequest } from '@/app/session/hooks/use-prompt-actions/utils'
 import { getQueuedPrompts, ownerHoldsQueueOf, queueCardForDraft, type QueuedPromptEntry, queueDraftKey, queueParkVersion, unparkQueuedPrompts } from '@/store/composer-queue'
 import { observedUnknownMatches, reconcileBlockingUnknown, retireObservedUnknown } from '@/store/pending-submissions'
+import { type ReplyTarget, replyToWire } from '@/store/reply-target'
 import { captureSessionControlScope, sessionControlKey, sessionControlOwnerKey, type SessionControlScope } from '@/store/session-control-scope'
 import { requestForOwnedSession } from '@/store/session-states'
 
@@ -170,12 +171,15 @@ export async function replaceQueuedPrompt(
   admissionId: string,
   text: string,
   submissionId: string,
-  request: GatewayRequest
+  request: GatewayRequest,
+  replyTo?: ReplyTarget
 ): Promise<unknown> {
   return requestForOwnedSession(queueSessionKey, request, 'prompt.replace_queued', {
     session_id: sessionId ?? queueSessionKey,
     admission_id: admissionId,
     submission_id: submissionId,
-    text
+    text,
+    // The owner keeps a quote the edit omits; send this one only when the composer holds it.
+    ...(replyTo ? { reply_to: replyToWire(replyTo) } : {})
   })
 }

@@ -84,6 +84,10 @@ class VaultError(Exception):
     """Vault failure that is safe to surface (never contains secret values)."""
 
 
+class VaultRevisionConflict(VaultError):
+    """The item changed after the caller opened it."""
+
+
 _OTP_ALGOS = {"SHA1": "sha1", "SHA256": "sha256", "SHA512": "sha512"}
 
 
@@ -232,6 +236,7 @@ class VaultItemMeta:
     # Last four card digits for a payment item, parsed from the manager's masked list metadata. Shown on the
     # payment approval card; never the full number. Deliberately not part of ``to_dict`` (model-facing list).
     last4: Optional[str] = None
+    revision: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -241,6 +246,8 @@ class VaultItemMeta:
             "origin": self.origin,
             "created_at": self.created_at,
         }
+        if self.revision is not None:
+            out["revision"] = self.revision
         if self.identifier is not None:
             out["identifier"] = self.identifier
             out["identifier_type"] = self.identifier_type
@@ -629,6 +636,7 @@ class VaultStore:
         label: Optional[str] = None,
         origin: Optional[str] = None,
         secret: Optional[dict[str, Any]] = None,
+        expected_revision: int | None = None,
     ) -> VaultItemMeta:
         """Edit a local item in place. ``None`` (or a secret key left out) keeps the stored value.
 
@@ -648,6 +656,10 @@ class VaultStore:
             if index is None:
                 raise VaultError(f"no vault item with id {item_id!r}")
             rec = items[index]
+            # Both new and pre-revision items start at zero until their first edit.
+            revision = rec.get("revision", 0)
+            if expected_revision is not None and revision != expected_revision:
+                raise VaultRevisionConflict("This item changed. Reopen it before saving.")
             kind = str(rec.get("kind", ""))
             merged: dict[str, Any] = dict(rec.get("secret") or {})
             if kind == "login":
@@ -667,7 +679,7 @@ class VaultStore:
                 merged,
                 rec.get("origin") if origin is None else origin,
             )
-            updated = {**rec, **fields, "updated_at": datetime.now(UTC).isoformat()}
+            updated = {**rec, **fields, "revision": revision + 1, "updated_at": datetime.now(UTC).isoformat()}
             items[index] = updated
             self._write_all(items)
         return self._meta(updated)
@@ -777,6 +789,7 @@ class VaultStore:
             label=str(rec.get("label", "")),
             origin=rec.get("origin"),
             created_at=str(rec.get("created_at", "")),
+            revision=rec.get("revision", 0),
             identifier_type=rec.get("identifier_type") if identifier else None,
             identifier=identifier or None,
             has_otp=bool((rec.get("secret") or {}).get("otp_secret")),

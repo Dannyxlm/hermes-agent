@@ -931,7 +931,7 @@ def project_subtree_cache_put(key: tuple, tree: dict[str, Any]) -> None:
         payload = json.dumps(tree, separators=(",", ":"), allow_nan=False).encode()
     except (TypeError, ValueError, OverflowError):
         return
-    if len(payload) > _PROJECT_SUBTREE_MAX_BYTES:
+    if len(payload) > min(_PROJECT_SUBTREE_MAX_BYTES, _MAX_BODY_BYTES):
         return
     expires_at = time.monotonic() + _PROJECT_SUBTREE_STALE_SECONDS
     with _PROJECT_SUBTREE_CACHE_LOCK:
