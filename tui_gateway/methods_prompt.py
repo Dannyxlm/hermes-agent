@@ -1065,14 +1065,14 @@ def _dispatch_submit_isolated(
     if not isolated_response.get("error"):
         # The truncation already happened inline above (memory + DB).
         isolated_response["result"].update(survivor_fields)
+        _note_submission_dispatch(isolated_response["result"])
         return isolated_response
     if not auto_continue or isolated_response["error"].get("data", {}).get("delivery_uncertain"):
         # A pipe write/flush failure does not prove the child refused the turn.
         # Operation receipts own reconciliation; inline fallback could run it twice.
         return isolated_response
-    logger.warning(
-        "compute-host dispatch failed for session %s; falling back inline: %s", sid,
-        isolated_response["error"].get("message", "unknown error"))
+    logger.warning("compute-host dispatch failed for session %s; falling back inline: %s", sid,
+                   isolated_response["error"].get("message", "unknown error"))
     return None
 
 

@@ -262,7 +262,8 @@ def _correction_method(name: str, verb: str, accepted_status: str, supported, un
 def _queue_correction(rid, sid, session, text):
     reply = _handle_busy_submit(rid, sid, session, text, current_transport() or _stdio_transport,
                                queued=True, image_paths=[])
-    if reply is None:
+    # "streaming": the live turn's own words, so nothing was queued and the client keeps them.
+    if reply is None or reply.get("result", {}).get("status") == "streaming":
         return _ok(rid, {"status": "rejected", "text": text})
     if "result" in reply:
         reply["result"]["text"] = text

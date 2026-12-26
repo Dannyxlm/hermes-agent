@@ -27,6 +27,8 @@ from tests.tui_gateway.test_ws_read_lane import Socket, _close
 from tests.waiting import async_wait_until, wait_until
 from tui_gateway import owner_forward, server, submission_gate, submission_receipts
 from tui_gateway import ws as ws_mod
+from tui_gateway.attachment_operations import AttachmentOperations
+from tui_gateway.turn_marker import record_turn_start
 
 pytest_plugins = ["tests.tui_gateway.test_attachment_operations", "tests.tui_gateway.test_attachment_operation_admission"]
 
@@ -239,6 +241,28 @@ def test_an_image_send_is_deduplicated_after_its_upload_was_consumed(session, ad
     assert again["error"]["code"] == 4020 and len(admission) == 1
 
 
+@pytest.mark.parametrize("taker, fault", [("queue", "queued"), ("queue", "accepted"), ("compute host", "accepted")])
+def test_a_send_that_was_taken_stays_accepted_when_its_upload_cannot_be_closed(
+        session, admission, monkeypatch, taker, fault):
+    upload()
+    frames = []
+    session["running"] = taker == "queue"
+    monkeypatch.setattr(server, "_session_uses_compute_host", lambda *_: taker == "compute host")
+    monkeypatch.setattr(server, "_get_compute_host_supervisor", lambda *_: SimpleNamespace(
+        submit_turn=lambda frame, **_: frames.append(frame)))
+
+    def disk_full(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(AttachmentOperations, fault, disk_full)
+    send = {"text": "inspect", "attachment_operation_ids": ["image-operation"], "submission_id": SID}
+    first = call("prompt.submit", **send)
+    assert first["result"]["status"] == ("queued" if taker == "queue" else "streaming")
+    assert call("prompt.submission_receipt", submission_id=SID)["result"]["status"] == "accepted"
+    assert call("prompt.submit", **send)["result"] == first["result"]
+    assert len(frames) + bool(session.get("queued_prompt")) == 1 and not session.get("queued_prompts")
+
+
 def test_pending_never_marks_an_image_as_sent(session, admission, monkeypatch):
     upload()
 
@@ -364,6 +388,87 @@ def test_each_send_in_a_merged_queue_keeps_its_own_identity(bridge, monkeypatch)
         "accepted", "accepted", "interrupted"]
     [shown] = server._session_control_info(bridge.session)["queue_receipts"]
     assert "submission_ids" not in shown
+
+
+# ── the same words again ──────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def repeating(bridge, monkeypatch):
+    """A running "continue", sent as SID; ``interrupts`` lists the times a busy submit asked it to stop."""
+    interrupts = []
+    monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "interrupt")
+    monkeypatch.setattr(server, "_interrupt_busy_session", lambda *_: interrupts.append(1))
+    assert bridge.submit("continue")["result"]["status"] == "streaming"
+    return interrupts
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_the_running_prompts_text_under_another_id_is_another_message(bridge, repeating, monkeypatch, queued):
+    second = bridge.submit("continue", "phone-sub-2", queued=queued)["result"]
+    assert second["status"] == "queued" and second["input_id"]
+    assert bridge.receipt("phone-sub-2")["input_id"] == second["input_id"]
+    assert len(repeating) == (0 if queued else 1)
+    assert bridge.submit("continue", "phone-sub-2", queued=queued)["result"] == second
+    assert bridge.session["queued_prompt"]["text"] == "continue"
+    assert bridge.user_rows() == ["continue", "continue"]
+
+    ran = []
+    monkeypatch.setattr(server, "_run_prompt_submit", lambda _rid, _sid, _session, text, **_: ran.append(text))
+    bridge.session["running"] = False
+    assert server._drain_queued_prompt("r", bridge.sid, bridge.session)
+    assert ran == ["continue"] and bridge.session["queued_prompt"] is None
+    assert bridge.user_rows() == ["continue", "continue"]
+
+
+def test_a_later_message_keeps_the_queued_repeat(bridge, repeating):
+    bridge.submit("continue", "phone-sub-2")
+    bridge.submit("then stop", "phone-sub-3")
+    server._drop_queued_duplicates_of_inflight_user(bridge.session)  # what an accepted correction does
+    assert bridge.session["queued_prompt"]["text"] == "continue\n\nthen stop"
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_a_resend_without_an_id_neither_stops_the_turn_nor_claims_to_be_queued(bridge, repeating, queued):
+    again = bridge.rpc("prompt.submit", session_id=bridge.sid, text="continue", queued=queued)["result"]
+    assert again == {"status": "streaming"}
+    assert repeating == [] and bridge.session.get("queued_prompt") is None
+    assert bridge.user_rows() == ["continue"]
+
+
+def test_a_repeated_correction_that_was_not_queued_is_handed_back(bridge, repeating):
+    reply = bridge.rpc("session.redirect", session_id=bridge.sid, text="continue")["result"]
+    assert reply == {"status": "rejected", "text": "continue"}
+    assert bridge.session.get("queued_prompt") is None
+
+
+def test_a_steer_left_over_from_a_failed_turn_runs_though_it_repeats_its_prompt(bridge, repeating, monkeypatch):
+    ran = []
+    monkeypatch.setattr(server, "_run_prompt_submit", lambda _rid, _sid, _session, text, **_: ran.append(text))
+    server._fail_inflight_turn(bridge.session, "provider error")
+    bridge.session["running"] = False
+    server._run_post_turn_followups("r", bridge.sid, bridge.session, {"pending_steer": "continue"}, None)
+    assert ran == ["continue"]
+
+
+def test_a_restart_continues_the_running_prompt_once_and_never_the_queued_repeat(bridge, repeating, monkeypatch):
+    bridge.submit("continue", "phone-sub-2")
+    record_turn_start(server._session_home(bridge.session), bridge.key, "continue")
+    monkeypatch.setattr(server, "marker_writer_state", lambda _: "dead")
+    monkeypatch.setattr(server, "_wait_agent", lambda *_, **__: None)
+    monkeypatch.setattr(server, "_load_cfg", dict)
+    ran = []
+    monkeypatch.setattr(server, "_run_prompt_submit", lambda _rid, _sid, _session, text, **_: ran.append(text))
+    server._release_active_session_slot(bridge.session)  # a dead process holds no lease
+    bridge.restart()
+
+    resumed = bridge.rpc("session.resume", session_id=bridge.key)["result"]
+    bridge.sid = resumed["session_id"]
+    wait_until(lambda: ran)
+    assert bridge.submit("continue")["result"]["status"] == "streaming"
+    assert bridge.submit("continue", "phone-sub-2")["result"]["status"] == "interrupted"
+    assert ran == [server._auto_continue_note("continue")]
+    assert bridge.session.get("queued_prompt") is None
 
 
 def test_a_turn_that_could_not_start_is_not_reported_as_accepted(bridge, monkeypatch):
