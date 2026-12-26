@@ -7,6 +7,8 @@ import { configDefaults, defineConfig } from 'vitest/config'
 
 import { workerSlotLimit } from '../../scripts/vitest-worker-slots.mjs'
 
+import { uncachedStylesheets, vitestModuleCacheDir } from './scripts/vitest-module-cache.mjs'
+
 const DESKTOP_ROOT = path.dirname(fileURLToPath(import.meta.url))
 // Match Vitest's `@vitest-environment jsdom` / `@jest-environment jsdom` comment directive
 // anywhere in the file so a long leading header never hides a directive Vitest would honor.
@@ -105,8 +107,17 @@ const electronNative: TestProjectConfiguration = {
   }
 }
 
+const moduleCache = vitestModuleCacheDir(DESKTOP_ROOT)
+const experimental = { fsModuleCache: moduleCache !== undefined, fsModuleCachePath: moduleCache }
+
+for (const project of [reactUi, uiNode, electronNative]) {
+  project.test = { ...project.test, experimental }
+}
+
 export default defineConfig(async () => ({
+  plugins: [uncachedStylesheets],
   test: {
+    experimental,
     maxWorkers: await workerSlotLimit(),
     globalSetup: ['./vitest.run-tmp.ts'],
     projects: [reactUi, uiNode, electronNative]
