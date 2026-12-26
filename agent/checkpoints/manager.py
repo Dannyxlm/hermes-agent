@@ -1723,6 +1723,17 @@ class CheckpointManager:
         thread.start()
         return False
 
+    def _seed_chunk(
+        self, store: Path, working_dir: str, index_file: Path, dir_hash: str,
+        reason: str, excluded: list[str], dropped: set[str],
+    ) -> tuple[str, str]:
+        return seed_next_chunk(
+            _run_git_result, store, working_dir, index_file, dir_hash,
+            reason=reason, exclude_store_args=_exclude_store_args(store.parent, working_dir),
+            excluded_unborn=excluded, max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
+            timeout=_GIT_TIMEOUT * 2, dropped=dropped, chunk_size=SEED_CHUNK_SIZE,
+        )
+
     def _run_background_seed(self, abs_dir: str, reason: str) -> None:
         dir_hash = _project_hash(abs_dir)
         dropped: set[str] = set()
@@ -1742,16 +1753,7 @@ class CheckpointManager:
                         self._record_status(abs_dir, "error", error="could not unstage excluded paths")
                         return
                     excluded = unborn.unborn_paths(store, abs_dir, index_file)
-                    step, step_err = seed_next_chunk(
-                        _run_git_result, store, abs_dir, index_file, dir_hash,
-                        reason=reason,
-                        exclude_store_args=_exclude_store_args(store.parent, abs_dir),
-                        excluded_unborn=excluded,
-                        max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
-                        timeout=_GIT_TIMEOUT * 2,
-                        dropped=dropped,
-                        chunk_size=SEED_CHUNK_SIZE,
-                    )
+                    step, step_err = self._seed_chunk(store, abs_dir, index_file, dir_hash, reason, excluded, dropped)
                     if step == "error":
                         logger.debug("Background checkpoint seed chunk failed: %s", step_err)
                         self._record_status(abs_dir, "error", error=step_err)
@@ -1797,16 +1799,7 @@ class CheckpointManager:
         if use_chunked_seed:
             dropped: set[str] = set()
             while True:
-                step, step_err = seed_next_chunk(
-                    _run_git_result, store, working_dir, index_file, dir_hash,
-                    reason=reason,
-                    exclude_store_args=_exclude_store_args(store.parent, working_dir),
-                    excluded_unborn=excluded,
-                    max_file_size_bytes=self.max_file_size_mb * 1024 * 1024,
-                    timeout=_GIT_TIMEOUT * 2,
-                    dropped=dropped,
-                    chunk_size=SEED_CHUNK_SIZE,
-                )
+                step, step_err = self._seed_chunk(store, working_dir, index_file, dir_hash, reason, excluded, dropped)
                 if step == "error":
                     return False, step_err, []
                 if step == "complete":
