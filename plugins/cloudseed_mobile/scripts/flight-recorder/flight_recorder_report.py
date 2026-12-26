@@ -328,6 +328,8 @@ def _regression_sections(summary):
     out = ['', '## Build-over-build', '',
            f"- Latency comparisons with enough matched samples: {len(compared)}. "
            f"Signatures over a threshold today: {len(summary['findings'])}."]
+    if summary['excluded_hours']:
+        out.append(f"- Host starved of CPU for {summary['excluded_hours']:g} h: what waited on it then is not judged.")
     out += [f"- {'SEVERE ' if row['severe'] else ''}`{row['work_id']}` {row['summary']}" for row in summary['findings']]
     ledger = summary['ledger']
     if ledger is None:
@@ -457,6 +459,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument('--json-out', type=Path, help='also write the full analysis as JSON (0600)')
     parser.add_argument('--ledger-path', type=Path,
                         help='file, confirm and close regressions in this ledger (default: none, nothing is filed)')
+    parser.add_argument('--exclude-windows', type=Path,
+                        help='JSON {"windows": [[start, end], ...]} in epoch seconds when the host was starved of CPU: '
+                             'latencies, server signals and failed requests from then are not judged')
     parser.add_argument('--history-days', type=int, default=engine.HISTORY_DAYS,
                         help='days of earlier builds to compare with (default: %(default)s)')
     return parser
@@ -474,7 +479,11 @@ def main(argv=None) -> int:
     start = engine.day_start(day)
     logs = args.logs or _default_logs(start - args.history_days * engine.DAY_S)
     receipts = sorted({path.parent / RELEASE_RECEIPTS for path in logs})
-    analysis = engine.analyze(root, day, _sources(logs, args.journals), receipts, args.history_days)
+    try:
+        excluded = engine.read_windows(args.exclude_windows) if args.exclude_windows else None
+    except (OSError, ValueError) as error:
+        parser.error(f'--exclude-windows: {error}')
+    analysis = engine.analyze(root, day, _sources(logs, args.journals), receipts, args.history_days, excluded)
     failure = None
     if args.ledger_path is None:
         analysis.judge({})

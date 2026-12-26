@@ -366,7 +366,8 @@ def test_collections_are_never_filed_as_blocking_code(world):
     assert analysis.signals.blocks[2].gc_overlap and not analysis.signals.blocks[4].gc_overlap
     blocking = {key.signature: len(rows) for key, rows in analysis.observations.samples.items()
                 if key.surface == 'server_blocking'}
-    assert blocking == {'gateway:store.py:load': 3}  # one signature, whatever the line numbers
+    # One signature, whatever the line numbers, and the role's total.
+    assert blocking == {'gateway:store.py:load': 3, 'gateway:any_stack': 3}
 
 
 # ----------------------------------------------------------------- statistics
@@ -805,3 +806,100 @@ def test_malformed_or_status_only_foreign_items_and_compute_host_gc_are_handled(
     analysis = engine.analyze(world.root, day(11), [engine.LogSource(world.logs / 'agent.log', 'gateway')])
     engine.update_ledger(world.ledger, analysis, engine.day_start(day(12)))
     assert isinstance(analysis.as_json()['ledger']['states'], dict)
+
+
+# ------------------------------------------------- a starved host, a flood of stacks
+
+def test_a_starved_host_neither_files_nor_heals_what_waited_on_it(world):
+    slow = around(400, 10)
+    for on, build, values in ((day(10), '2026111001', around(100, 10)), (day(12), '2026111201', slow)):
+        world.latencies(on, build, values)
+    start = world.at(day(12), 8.0)
+    starved = engine.Windows([(start, start + 3600)])
+    assert [f.key.surface for f in _judged(world, day(12))] == ['client_http']
+    assert _judged(world, day(12), starved) == []
+
+    # Filed on an ordinary day, it is not closed by healthy-looking samples from a starved one.
+    world.run(day(12))
+    world.run(day(13), now=1_800_000_100)
+    world.latencies(day(14), '2026111401', around(100, 10))
+    analysis = world.analyze(day(14))
+    analysis.observations.excluded = engine.Windows([(world.at(day(14), 8.0), world.at(day(14), 9.0))])
+    ledger = engine.update_ledger(world.ledger, analysis, 1_800_000_200)
+    assert [row['state'] for row in world.items().values()] == ['suspect'] and len(ledger.pending) == 1
+
+
+def _judged(world, on, excluded=None):
+    analysis = world.analyze(on)
+    analysis.observations.excluded = excluded or engine.Windows()
+    analysis.judge({})
+    return analysis.findings
+
+
+def test_crashes_and_app_errors_count_even_while_the_host_is_starved(world):
+    on = day(12)
+    world.batch('2026111001', [{'kind': 'lifecycle', 'state': 'foreground', 't': int(world.at(day(10), 9, i) * 1000)}
+                               for i in range(30)], day(10))
+    failed = [{'kind': 'rpc', 'method': 'inbox.list', 'outcome': 'timeout', 't': int(world.at(on, 12, i) * 1000)}
+              for i in range(4)]
+    world.batch('2026111201', [error(world.at(on, 12, i), 'decode_failed') for i in range(4)] + failed, on)
+    metrickit(world, on, '2026111201', crash('2026111201'))
+    whole_day = engine.Windows([(engine.day_start(on), engine.day_start(on) + 86400)])
+    assert sorted(f.key.signature.split(' ')[0] for f in _judged(world, on) if f.key.surface == 'client_error') == [
+        'error', 'rpc']
+    assert sorted((f.key.surface, f.key.signature.split(':')[0][:11]) for f in _judged(world, on, whole_day)) == [
+        ('client_error', 'error · app'), ('metrickit_crash', 'crash')]
+
+
+def _blocked_day(world, on, stacks, times=3, hours=3):
+    for window in range(hours * 12):
+        world.demand(world.at(on, 9, window * 300), 50)
+    for index in range(stacks):
+        for repeat in range(times):
+            world.blocked(world.at(on, 9, 60 + index * 7 + repeat * 600),
+                          f'{SYSTEM_STACK}module_{index}.py:10(work)', ' gc_overlap=false')
+
+
+def test_a_loop_blocked_everywhere_is_one_item_and_a_few_stacks_stay_named(world):
+    world.release(world.at(day(9), 0), 'aaaaaaa1')
+    _blocked_day(world, day(10), 1, times=1)
+    world.release(world.at(day(11), 0), 'bbbbbbb2')
+    _blocked_day(world, day(11), engine.MAX_STACKS)
+    assert sorted(row['signature'] for row in world.run(day(11)).values()) == [
+        f'gateway:module_{index}.py:work' for index in range(engine.MAX_STACKS)]
+
+    world.release(world.at(day(12), 0), 'ccccccc3')
+    _blocked_day(world, day(12), engine.MAX_STACKS + 3)
+    items = {row['signature']: row for row in world.run(day(12), now=1_800_000_100).values()}
+    assert len(items) == engine.MAX_STACKS + 1
+    total = items['gateway:any_stack']
+    assert total['state'] == 'suspect' and total['regressed_stats']['rate:medium']['count'] == 24
+
+    # Once filed, the total keeps being tracked on a day with too few stacks to flood.
+    world.release(world.at(day(13), 0), 'ddddddd4')
+    _blocked_day(world, day(13), 2, times=12)
+    items = {row['signature']: row for row in world.run(day(13), now=1_800_000_200).values()}
+    assert items['gateway:any_stack']['state'] == 'open'
+
+
+def test_windows_merge_and_bad_window_files_are_refused(world, tmp_path, capsys):
+    windows = engine.Windows([(10, 20), (20, 30), (50, 40), (100, 110)])
+    assert windows.spans == [(10, 30), (100, 110)]
+    assert [t in windows for t in (9, 10, 29.9, 30, 105, 110)] == [False, True, True, False, True, False]
+    path = tmp_path / 'windows.json'
+    for content in ('[]', '{"windows": [[1]]}', '{"windows": [[1, NaN]]}', 'nope'):
+        path.write_text(content)
+        with pytest.raises(SystemExit):
+            report.main(['--root', str(world.root), '--day', day(10), '--log', str(world.logs / 'agent.log'),
+                         '--ledger-path', str(world.ledger), '--exclude-windows', str(path)])
+        assert '--exclude-windows' in capsys.readouterr().err
+    assert not world.ledger.exists()
+
+
+def test_the_report_says_how_long_the_host_was_starved(world, tmp_path, capsys):
+    world.latencies(day(10), '2026111001', around(100, 10))
+    path = tmp_path / 'windows.json'
+    path.write_text(json.dumps({'windows': [[world.at(day(10), 23), world.at(day(10), 26)]]}))
+    assert report.main(['--root', str(world.root), '--day', day(10), '--log', str(world.logs / 'agent.log'),
+                        '--exclude-windows', str(path)]) == 0
+    assert 'Host starved of CPU for 1 h' in capsys.readouterr().out
