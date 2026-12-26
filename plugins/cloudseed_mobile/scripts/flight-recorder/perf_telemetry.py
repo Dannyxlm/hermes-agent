@@ -1459,7 +1459,8 @@ def fold_stack_floods(findings: list[Finding], tracked: Iterable[str]) -> list[F
     """One finding for a loop that blocks everywhere, instead of one per stack it was caught on.
 
     Up to ``MAX_STACKS`` stacks name the code to fix. More than that on one build is one problem, filed
-    under ``ANY_STACK``. That item, once ``tracked``, keeps being updated on quieter days too."""
+    under ``ANY_STACK``. So is a loop that blocked too often on stacks too scattered to file any one of
+    them. The total, once ``tracked``, keeps being updated on quieter days too."""
     def role(finding):
         return finding.build, finding.key.signature.split(':')[0]
 
@@ -1473,7 +1474,8 @@ def fold_stack_floods(findings: list[Finding], tracked: Iterable[str]) -> list[F
     flooded = {where for where, count in stacks.items() if count > MAX_STACKS and where in totals}
     tracked = set(tracked)
     return [finding for finding in findings if finding.key.surface != 'server_blocking' or (
-        role(finding) in flooded or finding.work_id in tracked if is_total(finding) else role(finding) not in flooded)]
+        role(finding) in flooded or not stacks[role(finding)] or finding.work_id in tracked
+        if is_total(finding) else role(finding) not in flooded)]
 
 
 class LedgerError(RuntimeError):

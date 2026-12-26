@@ -882,6 +882,15 @@ def test_a_loop_blocked_everywhere_is_one_item_and_a_few_stacks_stay_named(world
     assert items['gateway:any_stack']['state'] == 'open'
 
 
+def test_a_loop_blocked_on_stacks_too_scattered_to_name_is_still_filed(world):
+    world.release(world.at(day(9), 0), 'aaaaaaa1')
+    _blocked_day(world, day(10), 1, times=1)
+    world.release(world.at(day(11), 0), 'bbbbbbb2')
+    _blocked_day(world, day(11), 20, times=2)
+    [item] = world.run(day(11)).values()
+    assert item['signature'] == 'gateway:any_stack' and item['regressed_stats']['rate:medium']['count'] == 40
+
+
 def test_windows_merge_and_bad_window_files_are_refused(world, tmp_path, capsys):
     windows = engine.Windows([(10, 20), (20, 30), (50, 40), (100, 110)])
     assert windows.spans == [(10, 30), (100, 110)]
