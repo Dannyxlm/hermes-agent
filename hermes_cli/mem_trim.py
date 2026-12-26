@@ -61,6 +61,7 @@ _PRE_THAW_TRIM_FLOOR_SECONDS = 30.0
 _last_full_thaw_monotonic = 0.0  # end of the last thawing collection; 0.0 when there was none since the freeze
 _last_pre_thaw_trim_monotonic = 0.0
 _settled_monotonic = 0.0  # when ``_settle_when_quiet`` last ran, or the heap was frozen
+_settle_unfinished = False  # the last ``_settle`` collected but could not freeze
 _refreeze_count = 0  # since the last thawing collection
 _full_thaw_rss_kib: int | None = None  # RSS right after that collection; None before the first and off Linux
 _last_refreeze_rss_kib: int | None = None
@@ -434,32 +435,40 @@ def _thaw_when_quiet(quiet_for: float, quiet_since: float | None, reason: str) -
         _thaw_lock.release()
 
 
-def _collect_unfrozen(reason: str, quiet_for: float) -> None:
-    refreezes, started = _refreeze_count, time.perf_counter()
-    freed = _collect_garbage(thaw=False)
-    logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f thaw=%s refreezes=%d",
-                reason, quiet_for, freed, (time.perf_counter() - started) * 1000, False, refreezes)
-
-
 def _unfrozen_heap_grew() -> bool:
-    """Whether a middle collection ran since everything was last frozen or collected: some 20,000 new objects."""
-    return gc.get_count()[2] > 0
+    """Whether enough was allocated since the last freeze or full collection to have caused a middle collection, or an
+    earlier ``_settle`` could not freeze. A short automatic full collection in between resets the first sign."""
+    return _settle_unfinished or gc.get_count()[2] > 0
+
+
+def _settle(reason: str, quiet_for: float) -> bool:
+    """Collect what is not frozen, then freeze the survivors if there may be many; True when it froze them."""
+    global _settle_unfinished
+    grew, started = _unfrozen_heap_grew(), time.perf_counter()
+    freed = _collect_garbage(thaw=False)
+    duration_ms = (time.perf_counter() - started) * 1000
+    froze = grew and refreeze_unfrozen_heap()
+    _settle_unfinished = grew and not froze  # a turn began or another thread collects: the next quiet moment then
+    logger.info("idle full collection: reason=%s quiet_s=%d unreachable=%d duration_ms=%.1f thaw=%s refreezes=%d froze=%s",
+                reason, quiet_for, freed, duration_ms, False, _refreeze_count, froze)
+    return froze
 
 
 def _settle_when_quiet(quiet_for: float, quiet_since: float | None) -> bool:
-    """Collect what is not frozen yet, then freeze the survivors, while a quiet process still has them in RAM.
+    """``_settle`` a quiet process while what it gained is still in RAM; True when it froze that.
 
     Refreezing otherwise waits for a slow automatic collection. In a process that then idles for hours the first
     one comes with the next turn, over memory that has gone cold by then: seconds, with every thread stopped.
-    A process that has not finished a turn yet (``quiet_since`` is None) counts as quiet while none runs."""
+    A process that has not finished a turn (``quiet_since`` is None) never thaws, so it does this only once, for
+    what its start left behind."""
     global _settled_monotonic
     if (time.monotonic() - _settled_monotonic < IDLE_COLLECT_AFTER_SECONDS or not _heap_frozen
             or not _unfrozen_heap_grew() or _turn_running()
-            or (quiet_since is not None and quiet_for < IDLE_COLLECT_AFTER_SECONDS) or not _config_settings()[0]):
+            or (_refreeze_count > 0 if quiet_since is None else quiet_for < IDLE_COLLECT_AFTER_SECONDS)
+            or _full_thaw_due() or not _config_settings()[0]):
         return False
     _settled_monotonic = time.monotonic()
-    _collect_unfrozen("gc settle", quiet_for)
-    return refreeze_unfrozen_heap()
+    return _settle("gc settle", quiet_for)
 
 
 def maybe_thaw_when_quiet(*, reason: str = "gc refreeze saturation") -> bool:
@@ -476,8 +485,8 @@ def trim_memory_when_idle(*, reason: str) -> bool:
     """Timer-lane trim: allocator release only, plus ONE full collection per quiet period once no turn has run
     in this process for ``IDLE_COLLECT_AFTER_SECONDS`` (again only after a later agent close).
 
-    That collection leaves a frozen heap frozen: walking a gateway's costs a second or more with every thread
-    stopped. Once ``_full_thaw_due``, a thawing one runs instead, after ``THAW_IDLE_COLLECT_AFTER_SECONDS`` and at
+    That collection leaves a frozen heap frozen, and adds its survivors to it: walking a gateway's costs a second or
+    more with every thread stopped. Once ``_full_thaw_due``, a thawing one runs instead, after ``THAW_IDLE_COLLECT_AFTER_SECONDS`` and at
     most every ``FULL_THAW_MIN_INTERVAL_SECONDS``."""
     global _idle_collected_for, _agent_closed_since_idle_collect
     from agent.review_idle_queue import QUEUE
@@ -493,5 +502,5 @@ def trim_memory_when_idle(*, reason: str) -> bool:
             _idle_collected_for, _agent_closed_since_idle_collect = quiet_since, False
     if not due or not _config_settings()[0]:
         return trim_memory(reason=reason, collect=False)
-    _collect_unfrozen(reason, quiet_for)
+    _settle(reason, quiet_for)
     return trim_memory(force=True, reason=f"{reason} after idle collection", collect=False)
