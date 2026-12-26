@@ -9,7 +9,8 @@ Four steps, standard library only:
    a MetricKit stack is keyed on what survives a rebuild.
 3. **Compare** each build with pooled samples of earlier builds, only within one recorder mode and
    one server load bucket. Load comes from request demand alone: a bucket derived from GC pauses or
-   loop lag would hide exactly the regressions it is meant to control for.
+   loop lag would hide exactly the regressions it is meant to control for. The caller can name
+   windows when the whole host was starved of CPU; what waited on the host then is not judged.
 4. **File** one ledger item per signature (``suspect`` -> ``open`` -> ``recovered``). Only a strictly
    newer build that proves every triggering criterion closes one; missing data never does.
 
@@ -914,14 +915,63 @@ class Key(NamedTuple):
     mode: str  # 'full' | 'lightweight' | 'any' (kept alike in both) | 'server'
 
 
+class Windows:
+    """Half-open ``[start, end)`` spans of epoch seconds, merged where they touch."""
+
+    def __init__(self, spans: Iterable[tuple[float, float]] = ()):
+        self.spans: list[tuple[float, float]] = []
+        for start, end in sorted((start, end) for start, end in spans if end > start):
+            if self.spans and start <= self.spans[-1][1]:
+                self.spans[-1] = (self.spans[-1][0], max(end, self.spans[-1][1]))
+            else:
+                self.spans.append((start, end))
+        self._starts = [start for start, _end in self.spans]
+
+    def __bool__(self) -> bool:
+        return bool(self.spans)
+
+    def __contains__(self, t: float) -> bool:
+        index = bisect_right(self._starts, t) - 1
+        return index >= 0 and t < self.spans[index][1]
+
+    def hours(self, low: float, high: float) -> float:
+        return sum(max(0.0, min(end, high) - max(start, low)) for start, end in self.spans) / 3600
+
+
+def read_windows(path: Path) -> Windows:
+    """``{"windows": [[start, end], ...]}`` in epoch seconds. Anything else raises ``ValueError``."""
+    data = json.loads(path.read_text(encoding='utf-8-sig'))
+    rows = data.get('windows') if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(
+            isinstance(row, list) and len(row) == 2
+            and all(isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) for t in row)
+            for row in rows):
+        raise ValueError(f'{path} is not a list of [start, end] windows')
+    return Windows((start, end) for start, end in rows)
+
+
+def waits_on_host(key: Key) -> bool:
+    """Whether a CPU-starved host could have caused this. Crashes, hitches and the app's own errors
+    happen on the phone and count at any hour."""
+    if key.surface == 'client_error':
+        return not key.signature.startswith('error · app ·')
+    return key.mode == 'server' or key.surface in ('client_span', 'client_http', 'client_rpc')
+
+
 @dataclass
 class Observations:
     samples: dict[Key, list[Sample]] = field(default_factory=lambda: defaultdict(list))
     exposure: dict[str, list[Sample]] = field(default_factory=lambda: defaultdict(list))
+    excluded: Windows = field(default_factory=lambda: Windows())
 
     def series(self, key: Key) -> Series:
         stream = f"{key.surface}:{key.signature.split(':')[0]}" if key.mode == 'server' else 'sessions'
-        return Series(self.samples.get(key, []), self.exposure.get(stream, []))
+        samples, exposure = self.samples.get(key, []), self.exposure.get(stream, [])
+        if self.excluded and waits_on_host(key):
+            # Both sides go: exposure kept without its samples would read as quiet, healthy hours.
+            samples = [s for s in samples if s.t not in self.excluded]
+            exposure = [s for s in exposure if s.t not in self.excluded]
+        return Series(samples, exposure)
 
 
 class ClientObserver:
@@ -999,6 +1049,11 @@ def observe_metrickit(obs: Observations, metrics: list[dict], diagnostics: list[
         add(f'metrickit_{item.type}', item.signature, item.t, item.build, 1)
 
 
+ANY_STACK = 'any_stack'
+# A stalled loop is caught on a different line each time: 2026-12-25 was one bad day and 190 stacks.
+MAX_STACKS = 5
+
+
 def observe_server(obs: Observations, signals: ServerSignals, load: ServerLoad, builds: ServerBuilds) -> None:
     def sample(t, value):
         return Sample(t, day_of(t), builds.at(t), load.bucket(t), value)
@@ -1017,7 +1072,8 @@ def observe_server(obs: Observations, signals: ServerSignals, load: ServerLoad, 
             obs.samples[Key('server_loop_lag', f'{lag.role}:lag_over_1s', 'server')].append(sample(lag.t, 1))
     for block in signals.blocks:
         if block.cause == 'code':
-            obs.samples[Key('server_blocking', f'{block.role}:{block.signature}', 'server')].append(sample(block.t, 1))
+            for signature in (block.signature, ANY_STACK):
+                obs.samples[Key('server_blocking', f'{block.role}:{signature}', 'server')].append(sample(block.t, 1))
     # Hours before a stream's first line are hours nobody was measuring, not hours without a problem.
     for (stream, role), since in first_line.items():
         obs.exposure[f'{stream}:{role}'] = [
@@ -1399,6 +1455,29 @@ def work_id(key: Key) -> str:
 
 # --------------------------------------------------------------------- ledger
 
+def fold_stack_floods(findings: list[Finding], tracked: Iterable[str]) -> list[Finding]:
+    """One finding for a loop that blocks everywhere, instead of one per stack it was caught on.
+
+    Up to ``MAX_STACKS`` stacks name the code to fix. More than that on one build is one problem, filed
+    under ``ANY_STACK``. So is a loop that blocked too often on stacks too scattered to file any one of
+    them. The total, once ``tracked``, keeps being updated on quieter days too."""
+    def role(finding):
+        return finding.build, finding.key.signature.split(':')[0]
+
+    def is_total(finding):
+        return finding.key.signature.endswith(f':{ANY_STACK}')
+
+    blocking = [finding for finding in findings if finding.key.surface == 'server_blocking']
+    totals = {role(finding) for finding in blocking if is_total(finding)}
+    stacks = Counter(role(finding) for finding in blocking if not is_total(finding))
+    # Without a total to stand in for them (no baseline yet), the stacks are all there is to file.
+    flooded = {where for where, count in stacks.items() if count > MAX_STACKS and where in totals}
+    tracked = set(tracked)
+    return [finding for finding in findings if finding.key.surface != 'server_blocking' or (
+        role(finding) in flooded or not stacks[role(finding)] or finding.work_id in tracked
+        if is_total(finding) else role(finding) not in flooded)]
+
+
 class LedgerError(RuntimeError):
     """The ledger exists but cannot be trusted; it is left exactly as it was."""
 
@@ -1685,6 +1764,7 @@ class Analysis:
                 if breached:
                     last = max(s.t for s in series.samples if s.day == self.day and s.build == build)
                     self.findings.append(Finding(key, self.day, build, last, breached))
+        self.findings = fold_stack_floods(self.findings, items)
 
     def _sighted_today(self, key: Key) -> dict | None:
         first = next((finding for finding in self.findings if finding.key == key), None)
@@ -1712,6 +1792,7 @@ class Analysis:
                           'diagnostics': [item._asdict() | {'t': iso(item.t)} for item in self.diagnostics
                                           if day_of(item.t) == self.day],
                           'empty_payloads_skipped': self.empty_metrickit},
+            'excluded_hours': round(self.observations.excluded.hours(self.start, end), 2),
             'server': {'files': {name: dict(streams) for name, streams in self.signals.files.items()},
                        'load': self.load.summary(self.start, end),
                        'routes': route_table(self.signals.routes, self.start, end),
@@ -1778,10 +1859,10 @@ def block_table(blocks: Iterable[LoopBlock]) -> list[dict]:
 
 
 def analyze(root: Path, day: str, sources: Iterable[LogSource], receipts: Iterable[Path] = (),
-            history_days: int = HISTORY_DAYS) -> Analysis:
+            history_days: int = HISTORY_DAYS, excluded: Windows | None = None) -> Analysis:
     first_day, start = shift_day(day, -history_days), day_start(day)
     signals = load_server_signals(sources, start - history_days * DAY_S, start + DAY_S)
-    load, observations = ServerLoad(signals.routes), Observations()
+    load, observations = ServerLoad(signals.routes), Observations(excluded=excluded or Windows())
     batches, _unreadable = read_batches(root, first_day, day)
     assign_modes(batches)
     low, high = (start - history_days * DAY_S) * 1000, (start + DAY_S) * 1000
