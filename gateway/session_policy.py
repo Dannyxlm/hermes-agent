@@ -955,7 +955,7 @@ def _hooks_in_sync(config):
     """sync_from_config returns None even when it skipped removals. Verify the
     actual registrations before caching, including a transient failure of the
     sync's own allowlist read that a second successful read alone would miss."""
-    from agent import shell_hooks as hooks
+    from agent.shell_hooks import registry as hooks
     if not config:
         return False
     specs, complete = hooks._hook_specs(config)

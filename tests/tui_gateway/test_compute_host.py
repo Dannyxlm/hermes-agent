@@ -125,7 +125,7 @@ def test_close_kills_a_sigterm_ignoring_command_inside_the_flush_reserve(monkeyp
 
         def registered():
             with fg._live_foreground_cond:
-                return [p for _, p in fg._live_foreground.values() if marker in " ".join(map(str, p.args))]
+                return [p for owner, p in fg._live_foreground.values() if owner is env]
 
         pgid = os.getpgid(wait_until(registered, timeout=20.0, what="the command registering")[0].pid)
         host = compute_host.ComputeHost(stdout=io.StringIO(), heartbeat_secs=0)

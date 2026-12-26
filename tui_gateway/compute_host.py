@@ -79,7 +79,8 @@ def _live_mcp_session() -> bool:
 def _host_open_work(server, sid: str, session: dict) -> bool:
     from approval.gate import get_pending_gateway_approval
     from tui_gateway import notification_park
-    from hermes_cli import goals, heartbeat, loops
+    from hermes_cli import heartbeat, loops
+    from hermes_cli.goals.manager import _get_session_db
     from agent.completion_notices.awaiting import awaits_notification
     from terminal_backends.process_registry import process_registry
 
@@ -88,7 +89,7 @@ def _host_open_work(server, sid: str, session: dict) -> bool:
     owners = server._session_process_owners(session)
     warmer = getattr(agent, "_prompt_cache_warmer", None)
     def scheduled():
-        db = goals._get_session_db()
+        db = _get_session_db()
         if db is None:
             return True
         for prefix, model in (("loop:", loops.LoopState), ("heartbeat:", heartbeat.HeartbeatState)):

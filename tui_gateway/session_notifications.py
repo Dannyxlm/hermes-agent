@@ -1087,10 +1087,11 @@ def _notification_poller_scoped_loop(stop_event: threading.Event, sid: str, sess
 
 def _notif_profile_jobs():
     """Rule out idle profiles once per tick. An inconclusive read keeps the full pass."""
-    from hermes_cli import goals, heartbeat, loops, kanban_db, kanban_db_notify
+    from hermes_cli import heartbeat, loops, kanban_db, kanban_db_notify
+    from hermes_cli.goals.manager import _get_session_db
     jobs = []
     try:
-        db = goals._get_session_db()
+        db = _get_session_db()
         if db is None or loops.store_has_active_loop(db):
             jobs.append(_maybe_fire_tui_loop_tick)
         if db is None or heartbeat.store_has_active_heartbeat(db):

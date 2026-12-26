@@ -135,7 +135,6 @@ def _clip(text):
     return (text, False) if len(text) <= _CAPTURE_LIMIT else (text[:_CAPTURE_LIMIT], True)
 
 
-_SESSION_FOLDER = ""
 _FOLDERS_LEFT = set()  # earlier session folders whose modules were not named yet
 _MODULE_RECORDS = {}
 _STDLIB_PREFIX = os.path.dirname(os.__file__) + os.sep
@@ -508,8 +507,6 @@ class SessionKernel:
         self.raw, self.stderr = _BoundedBuffer(), _BoundedBuffer()
         self.execution_count, self.last_used = 0, time.monotonic()
         self.cell_authority: Optional[CellAuthority] = None
-        # Why the kernel this one replaces was dropped; reported with the first cell's reply.
-        self.lost_state = ""
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None

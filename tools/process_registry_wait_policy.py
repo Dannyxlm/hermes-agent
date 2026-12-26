@@ -22,15 +22,6 @@ from __future__ import annotations
 import logging
 import threading
 
-from agent.delegation_context import is_delegated_child_context, is_delegated_child_process_context
-from gateway.session_context import async_delivery_supported, get_session_env
-from gateway.session_finite import current_continuation, is_finite_turn
-from tools.builtin.files.tracking import is_programmatic_read
-from tools.process_waits import ARMED, EXITED, NOT_NEEDED, arm_for_turn, claim_notify, notifications_start_turns, refusal_note
-from tools.terminal_tool_background import (
-    _register_completion_watcher, _stamp_gateway_routing, has_interactive_surface, session_accepts_notify)
-from utils import is_truthy_value
-
 logger = logging.getLogger(__name__)
 
 _PROMOTE_AFTER = 2
@@ -114,6 +105,8 @@ def _notifications_on() -> bool:
 
 def helper_wait_guidance_enabled() -> bool:
     """Helpers can hand a job to their parent, but cannot promise themselves another turn."""
+    from agent.delegation_context import is_delegated_child_process_context
+    from tools.builtin.files.tracking import is_programmatic_read
     return is_delegated_child_process_context() and not is_programmatic_read() and _enabled()
 
 
@@ -124,6 +117,11 @@ def foreground_wait_can_be_handed_off() -> bool:
     A subagent's processes die with it, cron and one-shot runs have no later turn, and an ``execute_code``
     script may not pass background or notify. A caller with no bound surface (library use, batch runs, ACP) has
     no known reader for its completions."""
+    from agent.delegation_context import is_delegated_child_process_context
+    from gateway.session_context import get_session_env
+    from tools.builtin.files.tracking import is_programmatic_read
+    from tools.terminal_tool_background import has_interactive_surface, session_accepts_notify
+    from utils import is_truthy_value
     if (is_delegated_child_process_context() or is_programmatic_read()
             or is_truthy_value(get_session_env("HERMES_CRON_SESSION", ""))):
         return False
@@ -154,7 +152,7 @@ def _can_deliver_completion() -> bool:
     routes one into a later turn."""
     from agent.delegation_context import is_delegated_child_context  # health: allow PLC0415 -- lazy: process_manage stays import-light
     from gateway.session_context import async_delivery_supported  # health: allow PLC0415 -- same lazy gateway import as finite_turn_delivers_completions
-    from gateway.session_finite import is_finite_turn  # health: allow PLC0415 -- lazy like the imports above
+    from gateway.session_finite import current_continuation, is_finite_turn  # health: allow PLC0415 -- lazy like the imports above
     if finite_turn_delivers_completions():
         return True
     if is_finite_turn() and current_continuation().mode == "none":
@@ -268,6 +266,9 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict, task_id: 
             hold_for_finite_turn(session)
         elif not _finite_turn_reserves(process_registry, session, task_id):
             return _with_poll_to_wait_note(action, session.id, result)
+    from gateway.session_context import get_session_env
+    from tools.process_waits import ARMED, EXITED, NOT_NEEDED, arm_for_turn, claim_notify, refusal_note
+    from tools.terminal_tool_background import _stamp_gateway_routing
     was_notifying = session.notify_on_complete
     if not session.watcher_platform:  # before the flag is set: an exit right after it publishes with this route
         _stamp_gateway_routing(session, get_session_env)

@@ -20,7 +20,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-import time
 from typing import Any, Callable, Collection, Iterator, Optional, Union
 
 from agent.deadline import poll_until

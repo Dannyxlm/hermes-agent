@@ -569,7 +569,7 @@ def admit_durable_turn_lease(
             # into an earlier unanswered user row. Identical earlier sends stay.
             replay_options: dict[str, Any] = {}
             if adoption is None:
-                from agent.message_metadata import message_uid_or_none
+                from session_rules.turns import message_uid_or_none
                 pending = getattr(agent, "_pending_cli_user_message", None)
                 if (isinstance(pending, dict) and pending.get("_db_persisted")
                         and pending.get("content") == current_user_message

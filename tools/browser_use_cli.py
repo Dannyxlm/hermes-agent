@@ -580,11 +580,13 @@ _real_profile_scope_lock = threading.RLock()
 
 def _real_profile_scope() -> tuple[Optional[dict], Optional[str]]:
     from hermes_cli.browser_connect import (
-        _resolve_source_profile, detect_default_chromium, real_profile_copy_dir, real_profile_data_dir)
+        _resolve_source_profile, real_profile_copy_dir, real_profile_data_dir, resolve_real_profile_browser)
     from browser.session_real_profile import _unsupported_reason
     import hashlib
 
-    browser = detect_default_chromium()
+    browser, browser_err = resolve_real_profile_browser()
+    if browser_err:
+        return None, browser_err
     unsupported = _unsupported_reason(browser)
     if unsupported:
         return None, unsupported
@@ -594,7 +596,7 @@ def _real_profile_scope() -> tuple[Optional[dict], Optional[str]]:
     source_profile, error = _resolve_source_profile(source_dir)
     if error or not source_profile:
         return None, f"browser.use_real_profile is on, but {error or 'no source profile was resolved'}."
-    copy_dir = real_profile_copy_dir(browser)
+    copy_dir = real_profile_copy_dir(browser, source_profile)
     material = "\0".join((os.path.realpath(copy_dir), browser, os.path.realpath(source_dir), source_profile))
     return {"key": hashlib.sha256(material.encode("utf-8")).hexdigest()[:16],
             "copy_root": os.path.realpath(str(get_hermes_home() / "browser-profile")),

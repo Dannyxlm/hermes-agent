@@ -81,7 +81,7 @@ def _stamp_event(obj: dict, *, replay_key: str | None = None) -> str | None:
     if not isinstance(params, dict):
         return
     sid = replay_key or params.get("session_id") or ""
-    if not sid or params.get("type") in _NON_REPLAYED_EVENT_TYPES:
+    if not sid or (replay_key is None and params.get("type") in _NON_REPLAYED_EVENT_TYPES):
         # Session-less global events (skin.changed etc.) and ephemeral hydration progress notices
         # are re-fetchable via their own RPCs and do not advance the session's replay sequence.
         return

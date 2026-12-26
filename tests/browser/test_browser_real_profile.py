@@ -626,6 +626,7 @@ class TestBrowserExecLocalArg:
         import tools.browser_use_cli as bu
         env = self._env()
         with patch.object(bu, "_real_profile_consented", return_value=True), \
+             patch.object(bu, "_check_real_profile_scope", return_value=None), \
              patch("browser.session_cdp.get_cdp_override_raw", return_value=""), \
              patch("browser.session_cloud.get_cloud_provider", return_value=Mock()), \
              patch("browser.session_real_profile.real_profile_cdp",
@@ -648,6 +649,7 @@ class TestBrowserExecLocalArg:
         import tools.browser_use_cli as bu
         env = self._env()
         with patch.object(bu, "_real_profile_consented", return_value=True), \
+             patch.object(bu, "_check_real_profile_scope", return_value=None), \
              patch.object(bu, "_read_browser_cfg", return_value={}), \
              patch("browser.session_cdp.get_cdp_override_raw", return_value=""), \
              patch("browser.session_cloud.get_cloud_provider", return_value=None), \
@@ -670,6 +672,7 @@ class TestBrowserExecLocalArg:
         import tools.browser_use_cli as bu
         env = self._env()
         with patch.object(bu, "_real_profile_consented", return_value=True), \
+             patch.object(bu, "_check_real_profile_scope", return_value=None), \
              patch("browser.session_cdp.get_cdp_override_raw", return_value=""), \
              patch("browser.session_real_profile.real_profile_cdp",
                    return_value=(None, "chrome exited")):
@@ -684,6 +687,7 @@ class TestBrowserExecLocalArg:
         env = self._env()
         rp = Mock(return_value=(None, "chrome holds the Cookies"))
         with patch.object(bu, "_real_profile_consented", return_value=True), \
+             patch.object(bu, "_check_real_profile_scope", return_value=None), \
              patch("browser.session_cdp.get_cdp_override_raw", return_value=""), \
              patch("browser.session_cloud.get_cloud_provider", return_value=Mock()), \
              patch("browser.session_real_profile.real_profile_cdp", rp), \

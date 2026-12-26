@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tools import file_tools
+from tools.builtin.files import tool as file_tools
 from terminal_backends.local import LocalEnvironment
 from tools.builtin.files.operations import ShellFileOperations
 from tools.registry import registry
@@ -26,10 +26,12 @@ def search(request, local_env, tmp_path, monkeypatch):
         pytest.skip(f"{engine} is not installed")
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", "1" if backend == "rg-native" else "0")
     if engine == "grep":
-        resolve = ops._resolve_command
-        monkeypatch.setattr(ops, "_resolve_command", lambda cmd: None if cmd == "rg" else resolve(cmd))
+        resolve = ops.searcher.shell.resolve_command
+        has_cmd = ops.searcher.shell.has_command
+        monkeypatch.setattr(ops.searcher.shell, "resolve_command", lambda cmd, cwd=None: None if cmd == "rg" else resolve(cmd, cwd=cwd))
+        monkeypatch.setattr(ops.searcher.shell, "has_command", lambda cmd, cwd=None: False if cmd == "rg" else has_cmd(cmd, cwd=cwd))
         # Exercise both grep routes even when pytest's own temp root is hidden.
-        monkeypatch.setattr(ops, "_root_under_hidden_dir", lambda path: backend == "grep-pruned")
+        monkeypatch.setattr(ops.searcher, "_root_under_hidden_dir", lambda path: backend == "grep-pruned")
     monkeypatch.setattr(file_tools, "_get_file_ops", lambda task_id: ops)
 
     def dispatch(pattern, **kwargs):
@@ -71,6 +73,6 @@ def test_zero_match_probes_accept_leading_hyphens(local_env, tmp_path, monkeypat
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
     (tmp_path / filename).write_text(text + "\n", encoding="utf-8")
 
-    warning = ops._zero_match_probe(pattern, str(tmp_path), None)
+    warning = ops.searcher._zero_match_probe(pattern, str(tmp_path), None)
 
     assert hint in (warning or "")

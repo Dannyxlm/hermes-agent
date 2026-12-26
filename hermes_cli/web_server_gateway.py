@@ -681,8 +681,8 @@ def invalidate_roster_host_cache() -> None:
     try:
         from hermes_cli.web_routers.profile_sessions_cache import invalidate_profiles_list_cache
         invalidate_profiles_list_cache()
-    except Exception:
-        pass
+    except Exception:  # health: allow BLE001 -- best-effort SWR cache invalidation
+        _log.debug("profiles list cache invalidation failed", exc_info=True)
 
 
 def _probe_roster_host_uncached():

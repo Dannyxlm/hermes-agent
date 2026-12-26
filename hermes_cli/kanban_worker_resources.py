@@ -22,8 +22,24 @@ def worker_scope_argv(task, command, resources=None):
     return dispatch.argv
 
 
+def _call_spawn_fn(spawn_fn, task, workspace: str, board):
+    """Invoke custom ``spawn_fn`` passing ``board`` when accepted (back-compat with 2-arg stubs)."""
+    import inspect
+    accepts_board = False
+    try:
+        params = inspect.signature(spawn_fn).parameters
+        accepts_board = "board" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_board = False
+    if accepts_board:
+        return spawn_fn(task, workspace, board=board)
+    return spawn_fn(task, workspace)
+
+
 def spawn_with_resources(conn, spawn_fn, task, workspace, board):
-    from hermes_cli.kanban_db_dispatch import _call_spawn_fn, _default_spawn
+    from hermes_cli.kanban_db_dispatch import _default_spawn
 
     resources = prepare_worker_resources(conn, task, board)
     if spawn_fn is None:

@@ -398,7 +398,7 @@ class HostedRoomAuthorityRPC:
         if type(generation) is not int or generation < 1 or not isinstance(params.get('expected_task_id'), str):
             raise AuthorityRefusal('invalid_params')
         withdrawn = 0
-        for row, task, hosted_generation in self._rows():
+        for row, task, hosted_generation in await self._rows():
             if (row['status'] == 'queued' and task.task_id == params['expected_task_id']
                     and hosted_generation == generation):
                 if await self.authority.cancel_or_claimed(self.principal, self.ref, row['admission_id']) is None:

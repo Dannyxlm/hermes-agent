@@ -905,10 +905,11 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     return True
 
 
-def _restore_refused_queued_attachments(queued: dict, sid: str) -> None:
-    if selection := queued.get("_attachment_queue"):
-        for operation_id in selection["ids"]:
-            selection["store"].reconcile_queue(operation_id, set(), sid, refused_id=selection["id"])
+def _restore_refused_queued_attachments(queued: dict | list[dict], sid: str) -> None:
+    for envelope in (queued if isinstance(queued, list) else [queued]):
+        if isinstance(envelope, dict) and (selection := envelope.get("_attachment_queue")):
+            for operation_id in selection["ids"]:
+                selection["store"].reconcile_queue(operation_id, set(), sid, refused_id=selection["id"])
 
 
 def _inflight_snapshot(session: dict) -> dict | None:
