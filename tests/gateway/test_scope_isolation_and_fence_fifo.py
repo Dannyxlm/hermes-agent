@@ -385,6 +385,7 @@ def test_hook_revoke_retries_after_transient_failure(tmp_path, monkeypatch, fail
     import json
     from types import SimpleNamespace
     from agent import shell_hooks
+    from agent.shell_hooks import registry
     from gateway import run
     from gateway.session_policy import refresh_profile_hooks
     from hermes_cli.plugins import get_plugin_manager
@@ -399,7 +400,7 @@ def test_hook_revoke_retries_after_transient_failure(tmp_path, monkeypatch, fail
     monkeypatch.setattr(run, '_load_gateway_config', lambda: json.loads(config.read_text()))
     shell_hooks.reset_for_tests()
     try:
-        shell_hooks._record_approval('pre_tool_call', 'fixture')
+        shell_hooks.record_approval('pre_tool_call', 'fixture')
         refresh_profile_hooks(policy)
         assert _wired()
         shell_hooks.revoke('fixture')
@@ -408,7 +409,7 @@ def test_hook_revoke_retries_after_transient_failure(tmp_path, monkeypatch, fail
                 patch.setattr(run, '_load_gateway_config', dict)
             else:
                 # Only the sync's read fails. A separate probe can succeed.
-                read = shell_hooks._read_allowlist
+                read = registry._read_allowlist
                 failures = [True]
 
                 def transient():
@@ -417,7 +418,7 @@ def test_hook_revoke_retries_after_transient_failure(tmp_path, monkeypatch, fail
                         return {'approvals': []}, False
                     return read()
 
-                patch.setattr(shell_hooks, '_read_allowlist', transient)
+                patch.setattr(registry, '_read_allowlist', transient)
             refresh_profile_hooks(policy)
             assert _wired()  # an unreadable input must not disarm a guard
         refresh_profile_hooks(policy)  # same file stamps, now readable
