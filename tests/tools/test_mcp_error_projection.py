@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import pytest
 
+from hermes_constants import get_hermes_home
 from hermes_cli.plugins import PluginContext, PluginManifest
 from tools.mcp.handlers import _render_call_tool_result
 from tools.mcp.models import _store
@@ -47,7 +48,7 @@ def call_mcp(monkeypatch):
          patch.dict(_store.tool_read_only_hints, {}, clear=True):
         def call(wire):
             session.call_tool = AsyncMock(return_value=wire)
-            ctx = PluginContext(PluginManifest(name="backend", key="backend"), MagicMock())
+            ctx = PluginContext(PluginManifest(name="backend", key="backend"), MagicMock(owner_home=get_hermes_home()))
             return ctx.call_mcp("srv", "write")
         yield call
 
