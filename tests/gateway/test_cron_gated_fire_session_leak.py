@@ -485,7 +485,7 @@ def test_unchanged_monitor_ticks_admit_nothing_and_a_change_runs_the_agent_once(
 
 def test_script_output_refused_by_a_drain_reaches_the_agent_on_the_next_fire(owner, monkeypatch):
     """The gateway starts draining while the pre-run script runs: the trigger is spent, so the next
-    fire hands that output to the agent instead of running the script again."""
+    scheduled fire hands that output to the agent along with what the script reports by then."""
     from cron import scheduler
     job = _jobs(owner.home)['wake']
     counter = owner.home / 'scripts' / 'wake.count'
@@ -497,7 +497,7 @@ def test_script_output_refused_by_a_drain_reaches_the_agent_on_the_next_fire(own
         def drain_during_script(*args, **kwargs):
             _script(owner.home, 'wake.py', "print('trigger-' + p.read_text())")
             result = real(*args, **kwargs)
-            runner._draining = True
+            runner._draining = counter.read_text() == '1'
             return result
         monkeypatch.setattr(scheduler, '_run_job_script_with_claim_heartbeat', drain_during_script)
         try:
@@ -505,7 +505,8 @@ def test_script_output_refused_by_a_drain_reaches_the_agent_on_the_next_fire(own
             assert owner.server.requests == [] and counter.read_text() == '1'
             runner._draining = False
             await _tick_counts(owner, authority, db, job, 'steady')
-            assert 'trigger-1' in json.dumps(owner.server.requests) and counter.read_text() == '1'
+            asked = json.dumps(owner.server.requests)
+            assert 'trigger-1' in asked and 'trigger-2' in asked and counter.read_text() == '2'
             assert len(_admissions(db)) == 1
         finally:
             _stop(authority, db)

@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any
 
@@ -93,7 +94,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     params. ``booked``: the result a finished ledger identity already booked; such an identity is
     only observed (its existing admission) and never submitted again."""
     from gateway.session_cron import owner_for_home, operation
-    from cron.scheduler_pregate import discard_unadmitted, park_unadmitted
+    from cron.scheduler_pregate import discard_unadmitted, park_unadmitted, script_failed
     from hermes_cli.gateway_client import connect_gateway
     from hermes_constants import get_hermes_home
     from storage_user_copy import error_type_name
@@ -138,7 +139,9 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             return await poll(call, {'session_id': state['session_id'], 'admission_id': state['admission_id']})
         attempted = True
         await save()
-        if 'prepared' in record:  # the journal owns the output now; a parked copy could be submitted twice
+        # The journal owns the output now; a parked copy could be submitted twice. A failed script
+        # carries none, so what is parked waits for the next fire.
+        if 'prepared' in record and not script_failed(record['prepared']):
             await asyncio.to_thread(discard_unadmitted, job['id'])
         try:
             receipt = await call('submit', params)
@@ -151,7 +154,14 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 if state['status'] == 'missing':
                     _flag_pre_admission_owner_restarting(job, exc, extra_prompt)
                     if job.get('_pre_admission_owner_restarting'):
-                        await asyncio.to_thread(park_unadmitted, job['id'], record)
+                        try:
+                            await asyncio.to_thread(park_unadmitted, job['id'], record)
+                        except Exception:
+                            # Nothing kept: a silent re-run would hide the loss, so this refusal alerts.
+                            logging.getLogger(__name__).warning(
+                                "Job '%s': could not keep the refused script output", job['id'], exc_info=True)
+                            job.pop('_owner_restarting', None)
+                            job.pop('_pre_admission_owner_restarting', None)
                     error = f'{error_type_name(exc)}: {exc}'
                     result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
                     record['refusal'] = result
@@ -270,7 +280,6 @@ def reconcile_pending(*, allow_connect=True):
     from cron.scheduler_bookkeeping import fail_empty_response, finish_completed_run
     from cron.scheduler_pregate import park_unadmitted
     from utils import atomic_json_write
-    import logging
 
     root = get_hermes_home() / 'cron' / 'admissions'
     for journal in sorted(root.glob('*.json')):

@@ -16,9 +16,11 @@ suppression (``wakeAgent=false`` or empty output): nothing will be admitted, so 
 the staged observation itself under its original claim and baseline. A finished ledger identity is only
 observed, never submitted or gated again.
 
-A pre-run script may consume its trigger, so output the owner never admitted is not thrown away: it is
-parked beside the job's output (``park_unadmitted``) and the job's next fire forwards it instead of
-running the script again. The file is dropped once a journal holds the output, before it is submitted.
+A pre-run script may consume its trigger, so successful output the owner never admitted is not thrown
+away: it is parked beside the job's output (``park_unadmitted``). A prompt automatic re-run of the refused
+fire forwards it as is. Any later fire runs the script again, because the output may describe a state that
+has since changed, and hands the agent both, each stamped with its collection time. The file is dropped
+once a journal holds the output, before it is submitted.
 """
 from __future__ import annotations
 
@@ -35,8 +37,10 @@ from cron.scheduler_authority import journal_path
 from hermes_constants import get_hermes_home
 
 _UNADMITTED_FILENAME = ".unadmitted_prerun.json"
-# The scheduler's own upper bound for catching up a late fire; older output describes another occurrence.
-UNADMITTED_MAX_AGE_SECONDS = 7200
+# Covers the owner-restarting re-run ladder; past it even a re-run collects fresh output too.
+UNADMITTED_FORWARD_SECONDS = 600
+_CARRIED_NOTE = ("Output of earlier runs that never reached you comes first and may be out of date; "
+                 "the last section is the most recent.")
 
 
 def run_pre_agent_gates(job: dict, job_id: str, job_name: str, extra_prompt: Optional[str], cancel_event,
@@ -124,13 +128,20 @@ def _unadmitted_path(job_id: str) -> Path:
     return _job_output_dir(job_id) / _UNADMITTED_FILENAME
 
 
+def script_failed(prepared: Optional[dict]) -> bool:
+    script = (prepared or {}).get("prerun_script")
+    return script is not None and not script[0]
+
+
 def park_unadmitted(job_id: str, record: dict) -> None:
     """Keep the script output on a journal *record* the owner definitely did not admit for the job's
-    next fire. A monitor-only record needs nothing: its change is uncommitted and is observed again."""
+    next fire. A monitor-only record needs nothing: its change is uncommitted and is observed again.
+    Neither does a failed script: the next fire runs it again."""
     from cron.jobs import _ensure_cron_dir, get_job  # health: allow PLC0415 -- store helpers stay patchable in cron.jobs
     from utils import atomic_json_write  # health: allow PLC0415 -- as in run_canonical_job
     prepared = record.get("prepared")
-    if not prepared or prepared.get("prerun_script") is None or get_job(job_id) is None:
+    if (not prepared or prepared.get("prerun_script") is None or script_failed(prepared)
+            or get_job(job_id) is None):
         return
     path = _unadmitted_path(job_id)
     _ensure_cron_dir(path.parent)
@@ -152,44 +163,66 @@ def _read_unadmitted(job_id: str) -> Optional[dict]:
     return parked if isinstance(parked, dict) else {}
 
 
-def _unadmitted_usable(job: dict, parked: dict, now: datetime) -> bool:
-    if _valid_prepared(parked) is None or parked.get("gate_inputs") != _gate_inputs(job):
-        return False
+def _unadmitted_age(job: dict, parked: dict, now: datetime) -> Optional[float]:
+    """Seconds since *parked* was collected, None when it is damaged or the job was edited since."""
+    valid = _valid_prepared(parked)
+    if valid is None or valid["prerun_script"] is None or parked.get("gate_inputs") != _gate_inputs(job):
+        return None
     try:
-        age = (now - datetime.fromisoformat(parked["prepared_at"])).total_seconds()
+        return (now - datetime.fromisoformat(parked["prepared_at"])).total_seconds()
     except (KeyError, TypeError, ValueError):
-        return False
-    return age <= UNADMITTED_MAX_AGE_SECONDS
+        return None
+
+
+def _with_unadmitted(parked: dict, output: str, now: str) -> str:
+    """*parked* script output followed by this run's *output*, each under its collection time."""
+    def section(at, text):
+        return f"[Script output collected at {at}]\n{text}"
+    earlier = parked["prerun_script"][1]
+    if not parked.get("carried"):  # else it already is such a list of sections
+        earlier = f"{_CARRIED_NOTE}\n\n{section(parked['prepared_at'], earlier)}"
+    return f"{earlier}\n\n{section(now, output or 'Nothing new to report.')}"
 
 
 def _firer_gates(job: dict, extra_prompt: Optional[str], cancel_event) -> tuple[Optional[tuple], Optional[dict]]:
     from cron import scheduler as s  # health: allow PLC0415 -- scheduler imports this module
+    from cron.unreachable_retry import is_retry_run  # health: allow PLC0415 -- as in cron.scheduler
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
     claim = job.get("fire_claim")  # the firer's own claim, not the job the owner reloads at admission
     claim_by = claim.get("by") if isinstance(claim, dict) else None
     parked = _read_unadmitted(job_id)
-    if parked is not None:
-        if _unadmitted_usable(job, parked, s._hermes_now()):
-            s.logger.info("Job '%s': forwarding the pre-run script output an earlier fire could not submit", job_id)
-            return None, dict(parked, claim_by=claim_by)
-        s.logger.warning("Job '%s': earlier pre-run script output was never submitted and is too old or no "
+    age = None if parked is None else _unadmitted_age(job, parked, s._hermes_now())
+    if parked is not None and age is not None and age <= UNADMITTED_FORWARD_SECONDS and is_retry_run(job):
+        s.logger.info("Job '%s': forwarding the pre-run script output the refused fire collected", job_id)
+        return None, dict(parked, claim_by=claim_by)
+    if parked is not None and age is None:
+        s.logger.warning("Job '%s': earlier pre-run script output was never submitted and is unreadable or no "
                          "longer matches the job; running the script again", job_id)
     staged: list = []
     early, monitor_context, prerun_script = run_pre_agent_gates(
         job, job_id, job_name, extra_prompt, cancel_event, staged=staged)
     if early is not None:
-        if parked is not None and early[0]:
+        if parked is None or not early[0]:
+            return early, None
+        if age is None:
             # The script has nothing new, but what it reported before never reached an agent: a quiet
             # success here would hide that loss.
             discard_unadmitted(job_id)
             error = ("Pre-run script output from an earlier fire never reached the agent (the gateway was "
                      "restarting) and can no longer be used; the script now reports nothing to do")
             return (False, f"# Cron Job: {job_name} (FAILED)\n\n{error}\n", "", error), None
-        return early, None
+        # Nothing new, but the earlier output still needs the agent. A monitor change this suppression
+        # covers is already committed.
+        staged, prerun_script = [], (True, "")
+    prepared_at = s._hermes_now().isoformat(timespec="seconds")
+    carried = False
+    if parked is not None and age is not None and prerun_script is not None and prerun_script[0]:
+        carried = True
+        prerun_script = (True, _with_unadmitted(parked, prerun_script[1], prepared_at))
     return None, {"monitor_context": monitor_context, "monitor_state": staged[0] if staged else None,
-                  "claim_by": claim_by,
-                  "gate_inputs": _gate_inputs(job), "prepared_at": s._hermes_now().isoformat(),
+                  "claim_by": claim_by, "gate_inputs": _gate_inputs(job),
+                  "prepared_at": prepared_at, "carried": carried,
                   "prerun_script": None if prerun_script is None else list(prerun_script)}
 
 
