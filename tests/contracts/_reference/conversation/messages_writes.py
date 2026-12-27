@@ -283,6 +283,7 @@ class MessageWritesMixin(MessageBase):
                 for row in live[len(kept):]:
                     row.visibility = RowVisibility.REWOUND
             inserted = insert_rows(self._ns(scope), transcript, messages[len(kept):])
+            self._bump_transcript_revision(scope, session_id)
         # A kept row is stamped with only its stored id and uid: its stamp has no snapshot.
         return ReplaceResult(rows=(*(replace(row_stamp(row), db_row_snapshot=None) for row in kept), *(row_stamp(row) for row in inserted)))
 

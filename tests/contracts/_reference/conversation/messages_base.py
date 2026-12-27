@@ -99,7 +99,7 @@ class MessageBase:
         verify_turn_lease(self._backend, scope, session_id, turn_lease_holder, ttl)
 
     def _bump_transcript_revision(self, scope: ProfileScope, session_id: SessionId) -> None:
-        """An in-place rewrite of a row's payload columns moves the owning session's ``transcript_revision``, as the store's update trigger does."""
+        """A rewrite of a row's payload columns, or of which rows are live, moves the owning session's ``transcript_revision``, as the store does."""
         row = self._sessions(scope).get(str(session_id))
         if row is not None:
             row["transcript_revision"] = int(row.get("transcript_revision", 0)) + 1
