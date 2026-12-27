@@ -74,7 +74,8 @@ def _lift_pause(job_id, pause):
 
 
 def _flag_pre_admission_owner_restarting(job, exc, extra_prompt):
-    """Classify a pre-admission draining/restarting gateway refusal before any script ran."""
+    """Classify a pre-admission draining/restarting gateway refusal: no script ran, or its output is
+    parked for the re-run (``scheduler_pregate.park_unadmitted``)."""
     from cron.unreachable_retry import flag_transient_retry_failure, is_owner_restarting_failure
 
     if is_owner_restarting_failure(exc):
@@ -92,6 +93,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     params. ``booked``: the result a finished ledger identity already booked; such an identity is
     only observed (its existing admission) and never submitted again."""
     from gateway.session_cron import owner_for_home, operation
+    from cron.scheduler_pregate import discard_unadmitted, park_unadmitted
     from hermes_cli.gateway_client import connect_gateway
     from hermes_constants import get_hermes_home
     from storage_user_copy import error_type_name
@@ -136,6 +138,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             return await poll(call, {'session_id': state['session_id'], 'admission_id': state['admission_id']})
         attempted = True
         await save()
+        if 'prepared' in record:  # the journal owns the output now; a parked copy could be submitted twice
+            await asyncio.to_thread(discard_unadmitted, job['id'])
         try:
             receipt = await call('submit', params)
         except Exception as exc:
@@ -146,6 +150,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 state = await call('recover', params)
                 if state['status'] == 'missing':
                     _flag_pre_admission_owner_restarting(job, exc, extra_prompt)
+                    if job.get('_pre_admission_owner_restarting'):
+                        await asyncio.to_thread(park_unadmitted, job['id'], record)
                     error = f'{error_type_name(exc)}: {exc}'
                     result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
                     record['refusal'] = result
@@ -262,6 +268,7 @@ def reconcile_pending(*, allow_connect=True):
     from cron.scheduler import (_RunDelivery, _FireOwnership, _apply_agent_failure_marker,
                                 _fire_secret_scope, _save_compose_deliver)
     from cron.scheduler_bookkeeping import fail_empty_response, finish_completed_run
+    from cron.scheduler_pregate import park_unadmitted
     from utils import atomic_json_write
     import logging
 
@@ -307,6 +314,11 @@ def reconcile_pending(*, allow_connect=True):
             if state['status'] == 'missing':
                 # The owner holds no admission for this fire: a definite non-admission, booked as
                 # the same failed run the in-submit refusal books. Only ``unknown`` pauses.
+                # Parked once (a retried recovery must not park it again), and never after a receipt.
+                if 'prepared' in record and record.get('receipt') is None:
+                    park_unadmitted(params['job_id'], record)
+                    del record['prepared']
+                    atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
                 current = get_job(params['job_id'])
                 error = 'Cron admission missing: the owner never admitted this fire'
                 state = {'status': 'terminal', 'job': current,

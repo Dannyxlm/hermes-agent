@@ -483,6 +483,36 @@ def test_unchanged_monitor_ticks_admit_nothing_and_a_change_runs_the_agent_once(
     asyncio.run(probe())
 
 
+def test_script_output_refused_by_a_drain_reaches_the_agent_on_the_next_fire(owner, monkeypatch):
+    """The gateway starts draining while the pre-run script runs: the trigger is spent, so the next
+    fire hands that output to the agent instead of running the script again."""
+    from cron import scheduler
+    job = _jobs(owner.home)['wake']
+    counter = owner.home / 'scripts' / 'wake.count'
+
+    async def probe():
+        runner, authority, db = await _serve(owner.home)
+        real = scheduler._run_job_script_with_claim_heartbeat
+
+        def drain_during_script(*args, **kwargs):
+            _script(owner.home, 'wake.py', "print('trigger-' + p.read_text())")
+            result = real(*args, **kwargs)
+            runner._draining = True
+            return result
+        monkeypatch.setattr(scheduler, '_run_job_script_with_claim_heartbeat', drain_during_script)
+        try:
+            await _tick_counts(owner, authority, db, job, 'steady')
+            assert owner.server.requests == [] and counter.read_text() == '1'
+            runner._draining = False
+            await _tick_counts(owner, authority, db, job, 'steady')
+            assert 'trigger-1' in json.dumps(owner.server.requests) and counter.read_text() == '1'
+            assert len(_admissions(db)) == 1
+        finally:
+            _stop(authority, db)
+
+    asyncio.run(probe())
+
+
 def test_an_admitted_identity_is_never_gated_again(owner, monkeypatch):
     """Gates run once per fire, only for an owner that says it reads their output on this connection."""
     from contextlib import asynccontextmanager
