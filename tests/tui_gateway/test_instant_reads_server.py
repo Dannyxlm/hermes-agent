@@ -1005,19 +1005,17 @@ def test_s1c_profile_skills_cache_refreshes_in_background_after_ttl(server, monk
     monkeypatch.setattr(banner, "get_available_skills", scan_skills)
     sess = {"profile_home": str(home_prof)}
 
-    # Cold miss kicks off initial warm
+    # Cold miss kicks off initial warm. Watch the cache itself: a second read that crosses the end of
+    # the scan may start another one, which is not what this test is about.
+    resolved = str(home_prof.resolve())
     assert server._cached_profile_skills(sess) is None
     deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        got = server._cached_profile_skills(sess)
-        if got == {"v1": ["old-skill"]}:
-            break
+    while resolved not in server._profile_skills_cache and time.monotonic() < deadline:
         time.sleep(0.02)
-    assert got == {"v1": ["old-skill"]}
+    assert server._cached_profile_skills(sess) == {"v1": ["old-skill"]}
     assert calls[0] == 1
 
     # Age the entry past the 300s TTL: call MUST return stale snapshot immediately (no stall) AND trigger background refresh
-    resolved = str(home_prof.resolve())
     with server._profile_skills_lock:
         old_ts, old_skills = server._profile_skills_cache[resolved]
         server._profile_skills_cache[resolved] = (old_ts - server._PROFILE_SKILLS_TTL_SECONDS - 1.0, old_skills)
