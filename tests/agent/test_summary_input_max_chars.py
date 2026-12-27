@@ -47,6 +47,6 @@ def test_history_past_a_raised_cap_is_still_sampled_within_it():
     assert text.startswith("record-0000 ") and records[-1] in text
 
 
-@pytest.mark.parametrize("value", [None, 0, -5, "lots", 1000])
+@pytest.mark.parametrize("value", [None, 0, -5, "lots", float("inf"), 1000])
 def test_unset_invalid_or_smaller_value_keeps_the_built_in_cap(value):
     assert _compressor({"summary_input_max_chars": value}).summary_input_max_chars == BUILT_IN

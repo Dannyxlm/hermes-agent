@@ -1263,7 +1263,7 @@ def _positive_int(raw: Any) -> Optional[int]:
     """``int(raw)`` when positive, else None."""
     try:
         parsed = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: YAML .inf
         return None
     return parsed if parsed > 0 else None
 

@@ -2464,7 +2464,7 @@ class ContextCompressor(
         """Normalize max_tokens to a positive int, or None for "no reservation"."""
         try:
             ivalue = int(value) if value is not None else 0
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return ivalue if ivalue > 0 else None
 
