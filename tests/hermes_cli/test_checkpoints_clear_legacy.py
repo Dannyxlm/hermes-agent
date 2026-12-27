@@ -23,7 +23,6 @@ def _base_with_archives(tmp_path: Path, monkeypatch, names) -> Path:
 
 
 def test_undeletable_archive_exits_two_and_is_reported(tmp_path, monkeypatch, capsys):
-    import agent.checkpoints.manager as ckpt_mgr
     from hermes_cli import checkpoints as checkpoints_cli
 
     base = _base_with_archives(tmp_path, monkeypatch, ["legacy-20200101-000000", "legacy-20200102-000000"])
@@ -35,7 +34,7 @@ def test_undeletable_archive_exits_two_and_is_reported(tmp_path, monkeypatch, ca
             raise OSError(13, "Access is denied", str(path))
         return real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(ckpt_mgr.shutil, "rmtree", _rmtree_read_only)
+    monkeypatch.setattr(shutil, "rmtree", _rmtree_read_only)
 
     rc = checkpoints_cli.cmd_clear_legacy(argparse.Namespace(force=True))
 

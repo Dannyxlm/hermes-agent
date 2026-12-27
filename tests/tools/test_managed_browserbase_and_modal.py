@@ -1,3 +1,4 @@
+import contextlib
 import os
 import sys
 import threading
@@ -107,17 +108,15 @@ def _install_fake_tools_package():
         call_llm=lambda *args, **kwargs: "",
     )
     # Keep unrelated imports real; only replace the collaborators this fixture
-    # isolates. tools.browser_tool imports redact_cdp_url;
-    # hermes_cli.auth (imported transitively by nous_account /
+    # isolates. hermes_cli.auth (imported transitively by nous_account /
     # tool_backend_helpers) imports sanitize_borrowed_credential_payload.
-    sys.modules["agent.redact"] = types.SimpleNamespace(
-        redact_cdp_url=lambda value: str(value),
-    )
     sys.modules["agent.credential_persistence"] = types.SimpleNamespace(
         sanitize_borrowed_credential_payload=lambda entry, provider_id=None: entry,
     )
     sys.modules["agent.secret_scope"] = types.SimpleNamespace(
+        UnscopedSecretError=type("UnscopedSecretError", (RuntimeError,), {}),
         get_secret=lambda key, default=None: os.environ.get(key, default),
+        override_scope_read=contextlib.nullcontext,
         is_multiplex_active=lambda: False,
         serves_routed_profile=lambda: False,
         current_secret_scope=lambda: None,
@@ -215,7 +214,11 @@ def _install_fake_tools_package():
         BaseEnvironment=_DummyEnvironment,
         EnvironmentConnectionError=_DummyConnectionError,
     )
-    sys.modules["terminal_backends.local"] = types.SimpleNamespace(LocalEnvironment=_DummyEnvironment)
+    sys.modules["terminal_backends.local"] = types.SimpleNamespace(
+        LocalEnvironment=_DummyEnvironment,
+        # imported by terminal_backends.process_registry, never called here
+        **dict.fromkeys(("_append_dropped_path_entries", "_find_shell", "_resolve_safe_cwd",
+                         "_sanitize_subprocess_env", "_terminal_env", "routed_terminal_base")))
     sys.modules["terminal_backends.ssh"] = types.SimpleNamespace(SSHEnvironment=_DummyEnvironment)
     sys.modules["terminal_backends.docker"] = types.SimpleNamespace(DockerEnvironment=_DummyEnvironment)
     sys.modules["terminal_backends.modal"] = types.SimpleNamespace(ModalEnvironment=_DummyEnvironment)

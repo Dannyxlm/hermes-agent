@@ -50,7 +50,7 @@ async def test_preset_creation_fills_only_missing_flags(monkeypatch, preset_conf
             return {"stored_session_id": "stored"}
 
     @asynccontextmanager
-    async def connected():
+    async def connected(**_kwargs):
         yield Peer()
 
     async def rendered(self, query, *, oneshot):
@@ -82,7 +82,7 @@ async def test_preset_refusals_never_create_a_session(monkeypatch, capsys, prese
             return {"session_create": {"sources": ["cli"], "parameters": ["cwd", "model", "provider", "reasoning"]}}
 
     @asynccontextmanager
-    async def connected():
+    async def connected(**_kwargs):
         yield Peer()
 
     monkeypatch.setattr(gateway_chat, "connect_gateway", connected)

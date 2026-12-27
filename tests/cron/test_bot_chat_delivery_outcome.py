@@ -24,7 +24,7 @@ def bot_run(owner_home, monkeypatch):
     admitted = []
     monkeypatch.setattr(mailbox, "find_canonical_live_owner", lambda home: {"session_id": "bot"})
 
-    def deliver(target_home, owner, message, *, delivery_id, notification_category="result"):
+    def deliver(target_home, owner, message, *, delivery_id, notification_category="result", presentation=None):
         admitted.append(delivery_id)
         record = dict(delivery_id=delivery_id, status="queued", session_id="bot", message=message,
                       admission_id="admission-" + delivery_id, notification_category=notification_category)

@@ -221,7 +221,7 @@ class _UnboundSupervisor(_FakePage):
     def __init__(self):
         super().__init__("", [])
 
-    def focus_page(self, origin, accept=None) -> dict:
+    def focus_page(self, origin, accept=None, **_) -> dict:
         return {"ok": False, "error": "no open page"}
 
     def evaluate_runtime(self, expression: str, *, session_id=None, **kwargs) -> dict:
