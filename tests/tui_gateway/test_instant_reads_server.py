@@ -243,6 +243,7 @@ def test_s1c_session_info_does_not_block_on_cold_skills_and_isolates_profiles(
 ):
     """Cold _session_info() must return immediately without waiting on get_available_skills(),
     preserve metadata mirror skills, and warm asynchronously strictly per owning profile."""
+    import tools.mcp.manager as mcp_manager
     from hermes_cli import banner
     from hermes_constants import get_hermes_home
 
@@ -271,7 +272,7 @@ def test_s1c_session_info_does_not_block_on_cold_skills_and_isolates_profiles(
     monkeypatch.setattr(banner, "get_available_skills", slow_skills)
     monkeypatch.setattr(server.git_probe, "branch", lambda _cwd: "")
     monkeypatch.setattr(server, "_session_project_info", lambda _s, _c: None)
-    monkeypatch.setattr("tools.mcp.manager.get_mcp_status", list)
+    monkeypatch.setattr(mcp_manager, "get_mcp_status", list)
 
     agent_default = SimpleNamespace(model="m1", provider="p1", tools=[], session_id="s-def")
     sess_default = {
@@ -282,6 +283,10 @@ def test_s1c_session_info_does_not_block_on_cold_skills_and_isolates_profiles(
         "_metadata_mirror": {"skills": {"cached": ["mirror-skill"]}},
     }
 
+    # The first call in a process imports modules, which takes seconds on a slow machine. The limit is for the scan.
+    server._session_info(SimpleNamespace(model="m0", provider="p0", tools=[], session_id="s-imports"), {
+        "session_key": "s-imports", "profile_home": str(tmp_path / "profiles" / "imports"),
+        "history_lock": threading.Lock()})
     t0 = time.perf_counter()
     info_cold = server._session_info(agent_default, sess_default)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
