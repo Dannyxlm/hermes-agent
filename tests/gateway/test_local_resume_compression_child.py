@@ -216,6 +216,45 @@ async def test_resume_by_the_owner_id_still_catches_up_an_unadopted_tip(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mounted', [True, False])
+@pytest.mark.parametrize('user_id, profile, capabilities, reason', [
+    ('intruder', 'fixture', ['session:read'], 'permission_denied'),
+    ('owner', 'other', ['session:read'], 'profile_mismatch'),
+    ('owner', 'fixture', ['session:create'], 'permission_denied'),
+])
+async def test_a_refused_resume_leaves_the_receipt_unchanged(
+        tmp_path, monkeypatch, mounted, user_id, profile, capabilities, reason):
+    """Committing a due catch-up writes the owner's receipt, so a caller who may not read the chat is
+    refused before it, never after."""
+    from gateway.session_controls import AuthorityConnection
+    state = await _unadopted_tip(tmp_path, monkeypatch)
+    authority, sid = state.warm, state.owner
+    if not mounted:
+        # The abbreviated id: ``dispatch`` finds no receipt under it, so the catch-up is due in the resume.
+        del authority.sessions[state.owner]
+        sid = state.owner[:len('local-') + 16]
+    before = authority.persistence.bindings.receipt(state.owner)
+    connection = AuthorityConnection(authority, object(), {
+        'provider': 'local', 'user_id': user_id, 'profile_id': profile, 'instance_id': authority.instance_id,
+        'capabilities': capabilities})
+    reply = await connection.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': sid}})
+    assert reply['error']['message'] == reason, reply
+    for catch_up in list(getattr(authority, '_local_adoptions', {}).values()):
+        await catch_up
+    assert authority.persistence.bindings.receipt(state.owner) == before
+
+
+@pytest.mark.asyncio
+async def test_a_retiring_authority_commits_no_catch_up(tmp_path, monkeypatch):
+    state = await _unadopted_tip(tmp_path, monkeypatch)
+    before = state.warm.persistence.bindings.receipt(state.owner)
+    state.warm.retiring = True
+    reply = await _resume(state.warm, 'owner', state.owner)
+    assert reply['error']['message'] == 'storage_unavailable', reply
+    assert state.warm.persistence.bindings.receipt(state.owner) == before
+
+
+@pytest.mark.asyncio
 async def test_a_segment_of_another_owner_stays_refused(tmp_path, monkeypatch):
     compressed = await _compressed(tmp_path, monkeypatch)
     authority = await _cold(compressed)

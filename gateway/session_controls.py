@@ -1042,14 +1042,31 @@ class AuthorityConnection:
         raise AuthorityRefusal('stale_generation')
 
     async def _after_catch_up(self, owner, read):
-        """``await read()``, read again once the compression catch-up it found due on *owner* is committed."""
+        """``await read()``, read again once the compression catch-up it found due on *owner* is committed.
+        The commit writes *owner*'s receipt, so a caller who may not read the session is refused first."""
         from gateway.session_local_adoption import adopt_before_restore
         from gateway.session_local_recovery import _CatchUpPending
         try:
             return await read()
         except _CatchUpPending:
+            await self._authorize_catch_up(owner)
+            if getattr(self.authority, 'retiring', False):
+                raise
             await adopt_before_restore(self.authority, owner.session_id)
             return await read()
+
+    async def _authorize_catch_up(self, owner):
+        """``authorize`` for ``session:read``. It would restore an unmounted session, which itself starts the
+        catch-up, so that one is judged by the principal its stored receipt names."""
+        from gateway.owner_identity import same_owner
+        authority, actor = self.authority, self.actor
+        if (owner.session_id in authority.sessions or 'session:read' not in actor.capabilities
+                or not actor.profile_id == owner.profile_id == authority.profile_id):
+            authority.authorize(actor, owner, 'session:read')
+            return
+        receipt = await self._resume_read(owner, authority_persistence(authority).bindings.receipt, owner.session_id)
+        if not same_owner(receipt.principal_id, actor.subject) and 'session:operator' not in actor.capabilities:
+            raise AuthorityRefusal('permission_denied')
 
     async def _resume_tip(self, tip):
         from gateway.session_local_recovery import prepare_local_session, publish_local_session
