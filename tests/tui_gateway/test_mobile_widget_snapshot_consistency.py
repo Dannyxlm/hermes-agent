@@ -58,6 +58,7 @@ def test_unrelated_chat_append_preserves_cursor_and_revision(inbox_reader):
     assert mobile_widget_inbox.inbox_snapshot(store, token)["revision"] == page["revision"]
 
 
+@pytest.mark.requires_wal
 def test_unrelated_commit_between_list_and_replies_is_not_a_conflict(inbox_reader, monkeypatch):
     path, read, _, _ = inbox_reader
     original = SQLiteSessionRepository.listing_rows
@@ -75,6 +76,7 @@ def test_unrelated_commit_between_list_and_replies_is_not_a_conflict(inbox_reade
     assert all(item["reply"] is not None for item in chats)
 
 
+@pytest.mark.requires_wal
 def test_page_keeps_one_sqlite_cut_when_visible_reply_changes(inbox_reader, monkeypatch):
     path, read, _, _ = inbox_reader
     before = read().json()
@@ -139,3 +141,29 @@ def test_epoch_change_during_read_fails_closed(inbox_reader, monkeypatch):
     monkeypatch.setattr(mobile_widget_inbox, "page_attention", new_epoch)
     response = read()
     assert response.status_code == 409, json.loads(response.content)
+
+
+@pytest.mark.requires_wal
+def test_write_after_pin_cannot_label_old_rows_with_new_version(inbox_reader, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from persistence.sqlite.conversation.mobile import SQLiteMobileReads
+
+    path, read, _, _ = inbox_reader
+    original = SQLiteMobileReads.widget_signature
+
+    with closing(sqlite3.connect(path, check_same_thread=False, timeout=1)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+        def commit_after_pin(reader):
+            writer.execute("UPDATE sessions SET title='After pin' WHERE id='chat-104'")
+            writer.commit()
+            return original(reader)
+
+        monkeypatch.setattr(SQLiteMobileReads, "widget_signature", commit_after_pin)
+        first = read().json()
+        monkeypatch.setattr(SQLiteMobileReads, "widget_signature", original)
+        second = read().json()
+    assert next(i for i in first["items"] if i["session_id"] == "chat-104")["title"] != "After pin"
+    assert next(i for i in second["items"] if i["session_id"] == "chat-104")["title"] == "After pin"
+    assert second["revision"] != first["revision"]

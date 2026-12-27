@@ -8,6 +8,15 @@ from pathlib import Path
 from typing import Any, Callable, ContextManager, Mapping, Protocol, Sequence
 
 
+# Match SessionSourcePolicy.inboxEligible, including legacy spellings. The notification
+# policy is narrower (it omits gui) and cannot be used to decide what to list.
+_WIDGET_SOURCES = frozenset({"cli", "codex", "desktop", "gateway", "gui", "local", "tui", "webui", "mobile"})
+
+
+def widget_source_eligible(source: object) -> bool:
+    return isinstance(source, str) and source.strip().lower() in _WIDGET_SOURCES
+
+
 class MobileActivity(Protocol):
     """Bounded activity reads over a caller's already-open, read-only connection."""
 
@@ -131,6 +140,6 @@ class MobileReads(Protocol):
         """Read within widget_snapshot. None if the producer contract is unavailable."""
         ...
 
-    def widget_snapshot(self) -> ContextManager[None]:
-        """Pin one version for the widget's signature and its subsequent listing reads."""
+    def widget_snapshot(self, *, track_signature: bool = False) -> ContextManager[None]:
+        """Pin one listing cut. Enable signature reuse only when this view will read it."""
         ...
