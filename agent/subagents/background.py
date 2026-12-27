@@ -249,7 +249,7 @@ def merge_completion_children(event, result, task, partial):
 def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delivery: str = "pending") -> Optional[str]:
     """*delivery* ``delivered``: a unit whose every child waits on a promised automatic resume is recorded but never
     offered (restart recovery must not resurrect it)."""
-    event, result = redact_completion_event(event), redact_child_result(result)
+    live, event, result = (event, result), redact_completion_event(event), redact_child_result(result)
     if remote := worker_ledger():
         return remote.complete(event, result, delivery)
     with _DB_LOCK, _ledger() as store:
@@ -262,7 +262,9 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
                 ).fetchone()
                 eff_delivery = delivery
                 if row is not None:
-                    merge_completion_children(event, result, json.loads(row[0] or "{}"), json.loads(row[1] or "{}"))
+                    # The caller queues its own copy for the live parent: it needs the committed children too.
+                    for report in (live, (event, result)):
+                        merge_completion_children(*report, json.loads(row[0] or "{}"), json.loads(row[1] or "{}"))
                     if row[2] == "dropped":
                         eff_delivery = "dropped"
                         from persistence.sqlite.authority.coordination import cancelled_delegation_payload
