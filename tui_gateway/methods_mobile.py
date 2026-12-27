@@ -127,14 +127,14 @@ def _(rid, params):
                      "read_through", "cards", "location_pulse", "session_settle",
                      "widget_inbox_page_size", "activity_token_http", "home_live_activity",
                      "time_sensitive_attention", "request_collapse_ids", "passive_alert_dismissal",
-                     "approval_lifetime_aligned", *mounted_features],
+                     "approval_lifetime_aligned", "schedule_job_selection", *mounted_features],
         "feature_versions": {"rich_stream_snapshot": 1, "inbox_summaries": 2, "widget_inbox": 1,
                              "widget_inbox_page_size": 1, "activity_token_http": 1,
                              "display_history": 1, "chunked_recovery": 1, "video_upload": 1,
                              "session_change_cursor": 1, "inbox_silent_push": 1,
                              "activity_content": 2, "push_alert_policy": 1, "push_to_start": 1,
                              "artifact_versions": 1, "attachment_operations": 1, "scoped_approval_response": 1,
-                             "cards": 1, "location_pulse": 1, "session_settle": 1, **dict.fromkeys(mounted_features, 1)},
+                             "cards": 1, "location_pulse": 1, "session_settle": 1, "schedule_job_selection": 1, **dict.fromkeys(mounted_features, 1)},
         "max_history_limit": 100, "max_roster_limit": 100, "video_upload": _video_upload_limits()})
 
 

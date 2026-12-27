@@ -79,7 +79,8 @@ _NO_SCHEDULE_CARD_PLATFORMS = frozenset({"cron", "batch"})
 
 
 def schedule_card_skip_reason(*, platform: str | None = None, session_key: str | None = None,
-                              live: bool = False, pattern_key: str = SCHEDULE_PATTERN_KEY) -> str | None:
+                              live: bool = False, pattern_key: str = SCHEDULE_PATTERN_KEY,
+                              honor_standing_grant: bool = True) -> str | None:
     """Why a model-created job would be saved without a "Schedule this job?" card, or None when one is
     shown. The one answer both the gate (``tools/cronjob_tools.py``) and the proactive prompt line
     (``agent/system_prompt.py``) read, so the model is never pushed to create jobs where none asks.
@@ -94,7 +95,7 @@ def schedule_card_skip_reason(*, platform: str | None = None, session_key: str |
     if platform in _NO_SCHEDULE_CARD_PLATFORMS or platform in approval_context._UNATTENDED_APPROVAL_PLATFORMS \
             or approval_context._no_user_can_answer() or _launch_source() in _NO_SCHEDULE_CARD_SOURCES:
         return "nobody can answer an approval here"
-    if session_key is not None and is_approved(session_key, pattern_key):
+    if honor_standing_grant and session_key is not None and is_approved(session_key, pattern_key):
         return "the user already allowed new jobs"
     if live and not _card_answerable():
         return "nobody can answer an approval here"
