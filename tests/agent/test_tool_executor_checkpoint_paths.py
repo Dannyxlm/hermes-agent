@@ -89,6 +89,33 @@ def test_container_backend_task_leaves_host_store_untouched(tmp_path, manager, c
     assert len(manager.list_checkpoints(str(host_file.parent))) == 1
 
 
+@pytest.mark.parametrize("command, snapshots", [
+    ("ls missing 2>/dev/null | head -5", False),
+    ("make check >/dev/null 2>&1", False),
+    ("make check &>/dev/null; echo $?", False),
+    ("make check >>/dev/null", False),
+    ("exec 3>&-", False),
+    ("make check >a.txt 2>&1", True),
+    ("2>/dev/null sort b.txt > a.txt", True),
+    ("make check 2>&1 >a.txt", True),
+    ("make check >&2x", True),
+    ("make check > /dev/null.txt", True),
+    ("rm a.txt 2>/dev/null", True),
+])
+def test_only_a_redirect_that_can_write_a_file_takes_a_checkpoint(tmp_path, monkeypatch, manager, command, snapshots):
+    """``2>&1`` and ``>/dev/null`` overwrite nothing, so they do not cost the command a snapshot."""
+    (tmp_path / "a.txt").write_text("before\n", encoding="utf-8")
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    agent = SimpleNamespace(
+        _checkpoint_mgr=manager, quiet_mode=True, tool_progress_callback=None, tool_start_callback=None,
+        _touch_activity=lambda *_, **_kwargs: None,
+    )
+
+    _begin_tool_execution(agent, _ToolCallRef("terminal", {"command": command}, "local-task", "call-1", []), None)
+
+    assert bool(manager.list_checkpoints(str(tmp_path))) is snapshots
+
+
 @pytest.mark.asyncio
 async def test_container_session_refuses_host_rollback_on_every_surface(tmp_path, monkeypatch, manager, capsys):
     """A host checkpoint left by an earlier local session is never restored or diffed from a

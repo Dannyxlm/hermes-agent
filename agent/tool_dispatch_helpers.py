@@ -77,6 +77,9 @@ _DESTRUCTIVE_PATTERNS = re.compile(
 )
 # Output redirects that overwrite files (> but not >>)
 _REDIRECT_OVERWRITE = re.compile(r'[^>]>[^>]|^>[^>]')
+# Redirects that write no file: a duplicated or closed descriptor (``2>&1``, ``>&-``) and ``/dev/null``.
+# The lookahead keeps names that only start that way (``>&2x``, ``>/dev/null.txt``).
+_REDIRECT_WITHOUT_FILE = re.compile(r'\d*>&(?:\d+|-)(?![\w./-])|(?:\d*|&)>>?\|?&?\s*/dev/null(?![\w./-])')
 
 def _context_pruned_argument_paths(tool_name: str, args: Any) -> list[str]:
     """Paths whose values contain model-visible context-compression artifacts.
@@ -240,7 +243,8 @@ def _blocked_tool_result(agent, ref: Any, *, block_body: dict[str, Any] | None, 
 
 def _is_destructive_command(cmd: str) -> bool:
     """Heuristic: does this terminal command look like it modifies/deletes files?"""
-    return bool(cmd) and bool(_DESTRUCTIVE_PATTERNS.search(cmd) or _REDIRECT_OVERWRITE.search(cmd))
+    return bool(cmd) and bool(
+        _DESTRUCTIVE_PATTERNS.search(cmd) or _REDIRECT_OVERWRITE.search(_REDIRECT_WITHOUT_FILE.sub(" ", cmd)))
 
 
 def _extend_tool_timeout(tool_name: str, default: float | None) -> float | None:

@@ -29,7 +29,7 @@ checkpoints:
 检查点在以下操作之前自动创建：
 
 - **文件工具** — `write_file` 和 `patch`
-- **破坏性终端命令** — `rm`、`rmdir`、`cp`、`install`、`mv`、`sed -i`、`truncate`、`dd`、`shred`、输出重定向（`>`），以及 `git reset`/`clean`/`checkout`
+- **破坏性终端命令** — `rm`、`rmdir`、`cp`、`install`、`mv`、`sed -i`、`truncate`、`dd`、`shred`、写入文件的输出重定向（`>`；不含 `2>&1` 和 `>/dev/null`），以及 `git reset`/`clean`/`checkout`
 
 Agent 每个目录每轮**最多创建一个检查点**，因此长时间运行的会话不会产生大量快照。
 
