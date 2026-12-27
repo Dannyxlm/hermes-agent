@@ -385,6 +385,21 @@ def test_descendant_pruning_randomized_parity_including_child_count(tmp_path):
                     )
                     if not deleted:
                         tip = csid
+                        if rng.random() < 0.25:
+                            # Relaunch the same child_session_id with a second launch (including owner_restart vs finished).
+                            next_id += 1
+                            re_cause = rng.choice(causes)
+                            re_fin = (cutoff - rng.randint(100, 10000) if rng.random() < 0.7 else NOW - rng.randint(1, 1000)) if re_cause in ("success", "error", "user_stop", "parent_stop") else (cutoff - rng.randint(100, 10000) if re_cause == "owner_restart" else None)
+                            re_lid = f"l{next_id}"
+                            conns[cprof].execute(
+                                "INSERT INTO work_launches (launch_id,kind,launcher_profile,launcher_session_id,"
+                                "parent_launch_id,child_profile,child_session_id,backend_ref,batch_id,batch_name,title,"
+                                "created_at,finished_at,terminal_cause,next_run_at) "
+                                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (re_lid, kind, lprof, lsid, use_plid, cprof, csid, None, None, None, re_lid,
+                                 NOW - 3500, re_fin, re_cause, None),
+                            )
+                            nodes.append((cprof, csid, re_lid))
                         if rng.random() < 0.3:
                             conns[cprof].execute("UPDATE sessions SET end_reason='compression' WHERE id=?", (csid,))
                             tip = f"{csid}_c1"
@@ -551,5 +566,29 @@ async def test_retiring_sibling_returns_unavailable_not_runtime_retired(reader, 
         response = await connection.dispatch({"id": 1, "method": method, "params": params})
         assert "result" in response, response
         assert "iris" in response["result"]["unavailable_profiles"]
+    finally:
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_non_operator_child_count_excludes_other_users_old_children(reader):
+    """P2: non-operator callers must not count other principals' old finished children in child_count."""
+    db, _authority, connection = reader
+    old = time.time() - 86400
+    subject = connection.actor.subject
+    db.connection.execute("UPDATE sessions SET source='local', user_id=? WHERE id='root'", (subject,))
+    db.create_session("mine-old", "local", user_id=subject)
+    db.create_session("other-old", "local", user_id="someone-else")
+    launch(db.connection, "mine-old", kind="lane", cause="success", finished=old)
+    launch(db.connection, "other-old", kind="lane", cause="success", finished=old)
+    db.connection.commit()
+    connection.actor = SimpleNamespace(
+        **{**connection.actor.__dict__, "capabilities": frozenset({"session:read"})}
+    )
+    try:
+        response = await connection.dispatch({"id": 1, "method": "session.family",
+                                              "params": {"profile": "default", "session_id": "root"}})
+        assert "result" in response, response
+        assert response["result"]["root"]["child_count"] == 1
     finally:
         await connection.close()

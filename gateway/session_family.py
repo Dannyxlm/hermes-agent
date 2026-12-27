@@ -263,7 +263,15 @@ def _read_profiles(connections, *, root=None, since=None):
             return probe_path(db_path, seeds)
         with holders[profile]._read_ctx() as conn:
             return launch_probe(conn, seeds)
-    return read_graph(paths, read_profile, root=root, since=since, probe=probe,
+
+    def reader(profile, path, *, seeds=None, since=None, walk="descendants", keep_sids=()):
+        # Non-operator callers filter pruned sessions by principal ownership; disable descendant
+        # pruning so pruned_children cannot include hidden children owned by another user.
+        if "session:operator" not in connections[profile].actor.capabilities:
+            keep_sids = None
+        return read_profile(profile, path, seeds=seeds, since=since, walk=walk, keep_sids=keep_sids)
+
+    return read_graph(paths, reader, root=root, since=since, probe=probe,
                       filter_snapshot=lambda snapshot: _filter_principal(snapshot, connections[snapshot.name]))
 
 

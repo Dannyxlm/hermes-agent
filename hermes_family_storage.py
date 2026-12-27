@@ -127,10 +127,8 @@ def _session_compression_roots(conn, columns, all_sids):
     return existing_sids, resolve_paths(comp_edges)
 
 
-def _collect_pruned_children(name, topo, by_lid, existing_sids, keep_lids, kept_sids_roots, root_of):
-    """Replicate ``Family._index`` winner selection for pruned nodes so kept parents retain exact ``child_count``."""
-    if len(keep_lids) >= len(by_lid):
-        return {}
+def _index_winners(name, topo, existing_sids, root_of):
+    """Replicate ``Family._index`` launch ordering to find the winning launch per node key."""
     indexed = {}
     valid_lids = set()
     for r in sorted(
@@ -143,6 +141,13 @@ def _collect_pruned_children(name, topo, by_lid, existing_sids, keep_lids, kept_
         valid_lids.add(r["launch_id"])
         child_key = ("s", root_of(cid)) if cid else ("l", r["launch_id"])
         indexed[child_key] = r
+    return indexed, valid_lids
+
+
+def _collect_pruned_children(name, indexed, valid_lids, by_lid, keep_lids, kept_sids_roots, root_of):
+    """Count pruned direct children per kept parent so ``child_count`` matches the unpruned graph."""
+    if len(keep_lids) >= len(by_lid):
+        return {}
     kept_keys = {("s", r_root) for r_root in kept_sids_roots} | {
         ("s", root_of(r["child_session_id"])) if r["child_session_id"] else ("l", lid)
         for lid in keep_lids
@@ -186,8 +191,8 @@ def _launch_is_kept_seed(r, name, since, extra_keep_roots, root_of):
 def _prune_descendant_graph(conn, name, columns, all_lids, all_sids, *, seeds, since, keep_sids=()):
     """Prune dead leaf launches (concrete terminal receipts older than *since*) while keeping
     every live/recent/restart/thread/cross-profile launch, all of their ancestors back to *seeds*
-    (across compression chains), every seed + compression-chain session, and exact pruned child
-    identities per kept parent so ``child_count`` matches the unpruned graph."""
+    (across compression chains and relaunches), every seed + compression-chain session, and exact
+    pruned child identities per kept parent so ``child_count`` matches the unpruned graph."""
     topo = conn.execute(
         "SELECT launch_id, parent_launch_id, launcher_profile, launcher_session_id, "
         "child_profile, child_session_id, created_at, finished_at, terminal_cause "
@@ -198,18 +203,23 @@ def _prune_descendant_graph(conn, name, columns, all_lids, all_sids, *, seeds, s
     def root_of(sid):
         return comp_root.get(sid, sid)
     by_lid = {r["launch_id"]: r for r in topo}
+    indexed, valid_lids = _index_winners(name, topo, existing_sids, root_of)
     by_child_root = {}
     for r in topo:
         if r["child_session_id"] and r["child_profile"] == name:
             by_child_root.setdefault(root_of(r["child_session_id"]), []).append(r["launch_id"])
     extra_keep_roots = {root_of(s) for s in (keep_sids or ()) if s}
-    stack = [r["launch_id"] for r in topo if _launch_is_kept_seed(r, name, since, extra_keep_roots, root_of)]
+    # Decide liveness per winning node (not superseded relaunches) plus cross-profile edges.
+    seed_rows = list(indexed.values()) + [r for r in topo if r["child_profile"] != name]
+    stack = [r["launch_id"] for r in seed_rows if _launch_is_kept_seed(r, name, since, extra_keep_roots, root_of)]
     keep_lids = set()
     while stack:
         lid = stack.pop()
         if lid in keep_lids or (r := by_lid.get(lid)) is None:
             continue
         keep_lids.add(lid)
+        if r["child_profile"] == name and r["child_session_id"]:
+            stack.extend(s for s in by_child_root.get(root_of(r["child_session_id"]), ()) if s not in keep_lids)
         plid = r["parent_launch_id"]
         if plid and plid in by_lid and plid not in keep_lids:
             stack.append(plid)
@@ -229,7 +239,7 @@ def _prune_descendant_graph(conn, name, columns, all_lids, all_sids, *, seeds, s
     }
     kept_sids = [sid for sid in all_sids if root_of(sid) in kept_roots or root_of(sid) not in pruned_child_roots]
     pruned_children = _collect_pruned_children(
-        name, topo, by_lid, existing_sids, keep_lids, {root_of(s) for s in kept_sids}, root_of,
+        name, indexed, valid_lids, by_lid, keep_lids, {root_of(s) for s in kept_sids}, root_of,
     )
     return [lid for lid in all_lids if lid in keep_lids], kept_sids, pruned_children
 
