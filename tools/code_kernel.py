@@ -618,8 +618,9 @@ _LOST_STATE_NOTES = {
 
 
 def lost_state_note(why: str) -> str:
-    """The model-facing note for a kernel the registry dropped on its own (``KernelRegistry.lost``)."""
-    return _LOST_STATE_NOTES.get(why, _LOST_STATE_NOTES["died"])
+    """The model-facing note for a kernel the registry dropped: a keyed reason, or the cell event that ended it."""
+    return _LOST_STATE_NOTES.get(why) or (f"The previous session kernel ended because {why}; state from earlier "
+                                          "calls was lost and a fresh kernel was started.")
 
 
 def _lifecycle_limits() -> tuple[int, int]:
