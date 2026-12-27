@@ -1,12 +1,21 @@
 """Native Family reads reuse profile grants without adopting or hydrating sessions."""
 import asyncio
-from functools import partial
+from collections import defaultdict
+from functools import cache, partial
+import logging
 from pathlib import Path
+import time
 
+from gateway.session_authorities import require_serving, served_profile_name
 from gateway.session_contract import SessionRef
+from gateway.session_history_mount import LISTED_BINDINGS
+from gateway.session_live_listing import _mounts
 from gateway.session_persistence import authority_persistence
+from gateway.session_retirement import LISTING_READ
 from hermes_family import Family, read_profile
 from hermes_family_runtime import resident_signals
+from hermes_family_storage import compression_owners, compression_tips, launch_probe, probe_path, read_graph
+from hermes_cli.route_metrics import SLOW_PHONE_RPC_MS
 from persistence.core.errors import AuthorityRefusal
 
 
@@ -15,7 +24,7 @@ def handlers(connection):
 
 
 def _connections(connection):
-    from gateway.session_authorities import local_bots, served_profile_name, require_serving
+    from gateway.session_authorities import local_bots
     require_serving(connection.authority)
     if "session:read" not in connection.actor.capabilities or connection.actor.profile_id != connection.authority.profile_id:
         raise AuthorityRefusal("permission_denied")
@@ -75,34 +84,82 @@ def _stop_context(connection, target, live, registry):
         with registry._active_subagents_lock:
             owners.update(r["subagent_id"] for r in registry._active_subagents.values()
                           if registry._is_descendant_of(r.get("agent"), agent))
-    return agent, (str(Path(authority.profile_id).resolve()), {live.route, target}, owners)
+    return agent, owners
 
 
-def _resident_sessions(connections):
-    """Authorize resident handles atomically on the loop, without a cold restore path."""
+def _signal_ids(profiles):
+    """Include compressed aliases, unbound launches and parents outside an overview cut."""
+    ids = {name: set(snapshot.sessions) | set(snapshot.aliases) for name, snapshot in profiles.items()}
+    for name, snapshot in profiles.items():
+        for row in snapshot.launches:
+            if not row["child_session_id"]:
+                ids[name].add(row.get("backend_ref") or row["launch_id"])
+            if row["launcher_profile"] in ids:
+                ids[row["launcher_profile"]].add(row["launcher_session_id"])
+    return ids
+
+
+async def _resident_sessions(connections, profiles, root):
+    """Check bindings in bulk off-loop, then authorize current handles without yielding."""
+    ids = _signal_ids(profiles)
+    # A helper or process can be controlled by a resident outside the selected lineage.
+    controls = any(row["kind"] in {"process", "helper"} for p in profiles.values() for row in p.launches)
     residents = {}
-    for profile, connection in connections.items():
+    for profile in profiles:
+        connection = connections[profile]
         authority = connection.authority
-        allowed = []
-        for sid, live in tuple(authority.sessions.items()):
-            try:
-                authority.authorize(connection.actor, SessionRef(authority.profile_id, sid), "session:read")
-            except AuthorityRefusal:
-                continue
-            allowed.append((sid, live))
-        residents[profile] = allowed
+        all_owners = (controls and "session:control" in connection.actor.capabilities
+                      and getattr(getattr(authority, "runner", None), "_resident_agent_for", None) is not None)
+        # Preserve authority order when several handles map to the same tip.
+        candidates = [sid for sid in authority.sessions if all_owners or sid in ids[profile]]
+        bindings = {}
+        while mounts := _mounts(authority, candidates, bindings):
+            require_serving(authority)
+            bindings.update(await asyncio.to_thread(authority_persistence(authority).bindings.history_bindings, mounts))
+        token = LISTED_BINDINGS.set(bindings)
+        listing = LISTING_READ.set(True)
+        try:
+            residents[profile] = _authorized(connection, candidates, root if root and root[0] == profile else None)
+        finally:
+            LISTING_READ.reset(listing)
+            LISTED_BINDINGS.reset(token)
     return residents
+
+
+def _authorized(connection, candidates, root):
+    allowed = []
+    authority = connection.authority
+    for sid in candidates:
+        live = authority.sessions.get(sid)
+        if live is None:
+            # A mounted root vanished during the binding read. It must not
+            # silently become an unchecked cold read, or trigger a restore.
+            if root and sid == root[1]:
+                raise AuthorityRefusal("not_found")
+            continue
+        try:
+            authority.authorize(connection.actor, SessionRef(authority.profile_id, sid), "session:read")
+        except AuthorityRefusal:
+            if root and sid == root[1]:
+                raise
+            continue
+        allowed.append((sid, live))
+    return allowed
 
 
 def _live_signals(connections, profiles, residents):
     import sys
-    stop_parents, process_owners, session_signals = [], [], {}
+    stop_parents, process_owners, session_signals = [], defaultdict(set), {}
+
+    @cache
+    def resolved(home):
+        return str(Path(home).resolve())
+
     registry = sys.modules.get("agent.subagents.registry")
     for profile, connection in connections.items():
         if profile not in profiles:
             continue
         authority, snapshot = connection.authority, profiles[profile]
-        from hermes_family_storage import compression_owners, compression_tips
         tips = compression_tips(snapshot.sessions)
         owners = compression_owners(snapshot.sessions)
         for sid, live in residents[profile]:
@@ -119,14 +176,18 @@ def _live_signals(connections, profiles, residents):
             session_signals[(profile, tip)] = dict(session_signals[(profile, target)])
             context = _stop_context(connection, target, live, registry)
             if context:
-                parent, process_owner = context
+                parent, owner_ids = context
                 stop_parents.append(parent)
-                process_owners.append(process_owner)
+                home = resolved(authority.profile_id)
+                for key in (live.route, target):
+                    process_owners[home, key].update(owner_ids)
     def can_stop_helper(agent):
         return registry is not None and any(registry._is_descendant_of(agent, parent) for parent in stop_parents)
     def can_stop_process(process):
-        return any(str(Path(process.owner_profile_home).resolve()) == home and process.session_key in keys
-                   and (process.owner_task_id or process.task_id) in owners for home, keys, owners in process_owners)
+        if not process_owners:
+            return False
+        owners = process_owners.get((resolved(process.owner_profile_home), process.session_key), ())
+        return bool(owners) and (process.owner_task_id or process.task_id) in owners
     signals = resident_signals({p: c.authority.profile_id for p, c in connections.items() if p in profiles},
                               can_stop_helper=can_stop_helper, can_stop_process=can_stop_process)
     for key, signal in session_signals.items():
@@ -155,12 +216,14 @@ def _filter_principal(snapshot, connection):
 
 
 def _read_profiles(connections, *, root=None, since=None):
-    from hermes_family_storage import launch_probe, read_graph
     stores = {profile: authority_persistence(c.authority) for profile, c in connections.items()}
     holders = {profile: store._bound_store().holder() for profile, store in stores.items()}
     paths = {profile: holder.db_path for profile, holder in holders.items()}
 
     def probe(profile, seeds):
+        db_path = paths[profile]
+        if db_path and Path(db_path).exists():
+            return probe_path(db_path, seeds)
         with holders[profile]._read_ctx() as conn:
             return launch_probe(conn, seeds)
     return read_graph(paths, read_profile, root=root, since=since, probe=probe,
@@ -174,30 +237,60 @@ async def read(connection, ref, params, *, overview=False):
         params = (FamilyOverviewParams if overview else FamilySessionParams).model_validate(params, strict=True).model_dump()
     except ValidationError as exc:
         raise AuthorityRefusal("invalid_params") from exc
-    import time
-    from gateway.session_authorities import served_profile_name
-    profile = served_profile_name(connection.authority.profile_id)
+    started = time.perf_counter()
     since = params.get("since")
-    since = time.time() - 43200 if since is None else since
-    connections, unavailable = await asyncio.to_thread(_connections, connection)
-    profiles, failed = await asyncio.to_thread(_read_profiles, connections,
-        root=None if overview else (profile, params["session_id"]), since=since)
-    unavailable += failed
-    if not overview:
+    if since is None:
+        # Bucket default 12h storage cutoffs to 60s floors for both overview and session.family
+        # so repeated polls hit _READ_PROFILE_CACHE while Family still filters at exact now - 43200.
+        since = (int(time.time() - 43200) // 60) * 60
+
+    def load():
+        entered = time.perf_counter()
+        connections, unavailable = _connections(connection)
+        profile = served_profile_name(connection.authority.profile_id)
+        root = None if overview else (profile, params["session_id"])
+        connected = time.perf_counter()
+        # read_profile owns revision, folder, cutoff and lease checks. A second
+        # whole-graph cache can mask expiry, failures and project-only edits.
+        profiles, failed = _read_profiles(connections, root=root, since=since)
+        return connections, unavailable, profiles, failed, root, (entered, connected, time.perf_counter())
+
+    connections, unavailable, profiles, failed, root, times = await asyncio.to_thread(load)
+    entered, connected, loaded = times
+    resumed = time.perf_counter()
+    required = None
+    if root:
+        profile, sid = root
         if profile in failed:
             raise AuthorityRefusal("storage_unavailable")
-        if profile not in profiles or params["session_id"] not in profiles[profile].sessions:
+        if profile not in profiles or sid not in profiles[profile].sessions:
             raise AuthorityRefusal("not_found")
-        # Stored IDs are the wire identity. Live local receipt IDs are not substituted.
-        sid = params["session_id"]
         logical = next((key for key, target in profiles[profile].aliases.items() if target == sid), sid)
-        if logical in connection.authority.sessions:
-            connection.authority.authorize(connection.actor, SessionRef(connection.authority.profile_id, logical), "session:read")
-    residents = _resident_sessions(connections)
-    signals = await asyncio.to_thread(_live_signals, connections, profiles, residents)
+        required = profile, logical
+    residents = await _resident_sessions(connections, profiles, required)
+    authorized = time.perf_counter()
+
     def project():
-        family = Family(profiles, live=signals, unavailable_profiles=unavailable)
-        if overview:
-            return family.overview(since=params.get("since"), coming_up_within=params.get("coming_up_within"))
-        return family.session_family(profile, sid, since=params.get("since"), limit=params.get("limit"))
-    return await asyncio.to_thread(project)
+        projecting = time.perf_counter()
+        signals = _live_signals(connections, profiles, residents)
+        sampled = time.perf_counter()
+        family = Family(profiles, live=signals, unavailable_profiles=unavailable + failed)
+        if root is None:
+            result = family.overview(since=params.get("since"), coming_up_within=params.get("coming_up_within"))
+        else:
+            result = family.session_family(*root, since=params.get("since"), limit=params.get("limit"))
+        return result, projecting, sampled, time.perf_counter()
+
+    result, projecting, sampled, finished = await asyncio.to_thread(project)
+    for peer in connections.values():
+        require_serving(peer.authority)
+    ended = time.perf_counter()
+    if (ended - started) * 1000 >= SLOW_PHONE_RPC_MS:
+        logging.getLogger(__name__).warning(
+            "slow family read method=%s schedule_ms=%.1f grants_ms=%.1f graph_ms=%.1f residents_ms=%.1f "
+            "signals_ms=%.1f projection_ms=%.1f",
+            "family.overview" if overview else "session.family",
+            1000 * (entered - started + resumed - loaded + projecting - authorized + ended - finished),
+            1000 * (connected - entered), 1000 * (loaded - connected), 1000 * (authorized - resumed),
+            1000 * (sampled - projecting), 1000 * (finished - sampled))
+    return result

@@ -96,6 +96,78 @@ def selection(name, columns, has_launches, seeds, since, walk):
 
 
 _REPORT_HINT_SURVIVING_CAP = 200
+_CONCRETE_TERMINAL = frozenset({"success", "error", "failed_start", "user_stop", "parent_stop"})
+
+
+def _prune_descendant_graph(conn, name, all_lids, all_sids, *, seeds, since, keep_sids=()):
+    """Prune dead leaf launches (concrete terminal receipts older than *since*) while keeping
+    every live/recent/restart/thread/cross-profile launch, all of their ancestors back to *seeds*,
+    and every seed + compression-chain session."""
+    topo = conn.execute(
+        "SELECT launch_id, parent_launch_id, launcher_profile, launcher_session_id, "
+        "child_profile, child_session_id, finished_at, terminal_cause "
+        "FROM work_launches WHERE launch_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(all_lids),),
+    ).fetchall()
+    by_lid = {r["launch_id"]: r for r in topo}
+    by_child_sid = {}
+    all_child_sids = set()
+    for r in topo:
+        cid = r["child_session_id"]
+        if cid:
+            by_child_sid.setdefault(cid, []).append(r["launch_id"])
+            if r["child_profile"] == name:
+                all_child_sids.add(cid)
+    extra_keep = set(keep_sids or ())
+    keep_lids = set()
+    stack = []
+    for r in topo:
+        fin = r["finished_at"]
+        cause = r["terminal_cause"]
+        lid = r["launch_id"]
+        cid = r["child_session_id"]
+        if (
+            fin is None
+            or not isinstance(fin, (int, float))
+            or fin >= since
+            or cause not in _CONCRETE_TERMINAL
+            or str(lid or "").startswith("thread:")
+            or r["child_profile"] != name
+            or (cid and cid in extra_keep)
+        ):
+            stack.append(lid)
+    while stack:
+        lid = stack.pop()
+        if lid in keep_lids:
+            continue
+        keep_lids.add(lid)
+        r = by_lid.get(lid)
+        if r is None:
+            continue
+        plid = r["parent_launch_id"]
+        if plid and plid in by_lid and plid not in keep_lids:
+            stack.append(plid)
+        lsid = r["launcher_session_id"]
+        if r["launcher_profile"] == name and lsid in by_child_sid:
+            for parent_lid in by_child_sid[lsid]:
+                if parent_lid not in keep_lids:
+                    stack.append(parent_lid)
+    # Keep seeds, their compression chains (any reached sid that wasn't only a pruned launch's child),
+    # explicitly requested keep_sids, and endpoints of kept launches.
+    seed_sids = {sid for prof, sid in (seeds or ()) if prof == name and sid}
+    pruned_child_sids = {
+        r["child_session_id"]
+        for lid, r in by_lid.items()
+        if lid not in keep_lids and r["child_profile"] == name and r["child_session_id"]
+    }
+    kept_sids_set = seed_sids | extra_keep | {s for s in all_sids if s not in pruned_child_sids}
+    for lid in keep_lids:
+        r = by_lid[lid]
+        if r["child_profile"] == name and r["child_session_id"]:
+            kept_sids_set.add(r["child_session_id"])
+        if r["launcher_profile"] == name and r["launcher_session_id"]:
+            kept_sids_set.add(r["launcher_session_id"])
+    return [lid for lid in all_lids if lid in keep_lids], [sid for sid in all_sids if sid in kept_sids_set]
 
 
 def _report_hint_eligible(row: dict, cutoff: float) -> bool:
@@ -160,19 +232,43 @@ def read_waits(conn):
 
 
 def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None, walk="descendants",
-                  admission_columns=frozenset(), launch_columns=frozenset()):
+                  admission_columns=frozenset(), launch_columns=frozenset(),
+                  return_leases=False, keep_sids=()):
     has_launches = "work_launches" in tables and walk != "lineage"
     walk = "ancestors" if seeds is None and since is not None else walk
-    cte, params, where = selection(name, columns, has_launches, seeds, since, walk)
-    launch_where = "launch_id IN (SELECT lid FROM reached WHERE profile=?)" if cte else "1"
+    cte, params, _where = selection(name, columns, has_launches, seeds, since, walk)
     selected_params = (*params, name) if cte else ()
-    launches = [
-        {**dict(r), "report_hint": None}
-        for r in conn.execute(cte + "SELECT w.* FROM work_launches w WHERE " + launch_where, selected_params)
-    ] if has_launches else []
+    if cte:
+        # Execute the recursive reachability CTE ONCE instead of twice (launches + sessions).
+        reached_rows = conn.execute(
+            cte + "SELECT DISTINCT sid, lid FROM reached WHERE profile=?",
+            selected_params,
+        ).fetchall()
+        all_sids = list(dict.fromkeys(r[0] for r in reached_rows if r[0] is not None))
+        all_lids = list(dict.fromkeys(r[1] for r in reached_rows if r[1] is not None))
+        if has_launches and seeds is not None and since is not None and walk == "descendants" and all_lids:
+            all_lids, all_sids = _prune_descendant_graph(
+                conn, name, all_lids, all_sids, seeds=seeds, since=since, keep_sids=keep_sids,
+            )
+        launches = [
+            {**dict(r), "report_hint": None}
+            for r in conn.execute(
+                "SELECT w.* FROM work_launches w WHERE w.launch_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(all_lids),),
+            )
+        ] if has_launches and all_lids else []
+        session_where = "s.id IN (SELECT value FROM json_each(?))"
+        session_params = (json.dumps(all_sids),)
+        has_sessions_to_fetch = bool(all_sids)
+    else:
+        launches = [
+            {**dict(r), "report_hint": None}
+            for r in conn.execute("SELECT w.* FROM work_launches w")
+        ] if has_launches else []
+        session_where, session_params = "1", ()
+        has_sessions_to_fetch = True
     if has_launches and "messages" in tables and launches:
         _populate_report_hints(conn, launches, since=since)
-    session_where, session_params = ("s." + where, selected_params) if cte else ("1", ())
     # A thread is owner-hosted and never exits: its newest admission says what it is doing or last did.
     last = (",(SELECT CASE WHEN status='terminal' THEN outcome ELSE status END FROM session_admissions "
             "WHERE target_session_id=s.id ORDER BY seq DESC LIMIT 1) AS turn_last"
@@ -181,7 +277,8 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
             ",(SELECT MAX(status='terminal') FROM session_admissions WHERE target_session_id=s.id) AS turn_terminal" + last
             if "session_admissions" in tables else ",NULL AS turn_unresolved,NULL AS turn_terminal,NULL AS turn_last")
     sessions = {r["id"]: dict(r) for r in conn.execute(
-        cte + f"SELECT {fields}{turn} FROM sessions s WHERE {session_where}", session_params)}
+        f"SELECT {fields}{turn} FROM sessions s WHERE {session_where}", session_params
+    )} if has_sessions_to_fetch else {}
     aliases, owners = {}, {}
     if "state_meta" in tables and sessions:
         prefix = "gateway.local_policy.v1:"
@@ -203,32 +300,58 @@ def read_metadata(conn, name, tables, columns, fields, *, seeds=None, since=None
         for row in rows:
             aliases[row[0]] = row[1]
             owners[row[0]] = owners[row[1]] = row[2]
+    lease_entries = ()
     if "session_turn_leases" in tables and sessions:
-        read_turn_leases(conn, sessions, columns)
+        lease_entries = read_turn_leases(conn, sessions, columns)
     waits = read_waits(conn) if {"awaited", "root_admission_id"} <= launch_columns and admission_columns else {}
+    if return_leases:
+        return sessions, launches, aliases, owners, waits, lease_entries
     return sessions, launches, aliases, owners, waits
 
 
 def read_turn_leases(conn, sessions, columns):
-    """One bounded lease read, using the writer's compression-root (not display) walk."""
+    """One bounded lease read, inverted from active leases down compression lineages."""
     from process_identity import holder_process_is_dead
+    now = time.time()
+    active_rows = conn.execute(
+        "SELECT conversation_id, holder, expires_at FROM session_turn_leases WHERE expires_at > ?",
+        (now,),
+    ).fetchall()
+    live_by_root = {}
+    for row in active_rows:
+        holder = row["holder"]
+        if not holder_process_is_dead(holder):
+            live_by_root.setdefault(row["conversation_id"], []).append((holder, float(row["expires_at"])))
+    if not live_by_root:
+        for row in sessions.values():
+            row["turn_leased"] = False
+        return ()
     edge = compression_edge(columns, lease=True)
-    leased = set()
-    rows = conn.execute(f"""WITH RECURSIVE lineage(sid,id) AS (
-        SELECT value,value FROM json_each(?)
+    # Start only from the active lease roots (typically 1-5 rows) instead of all sessions,
+    # verifying each is a compression root and walking down compression continuations.
+    descendants = conn.execute(f"""WITH RECURSIVE lineage(root_id, id) AS (
+        SELECT s.id, s.id FROM sessions s
+        WHERE s.id IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS (
+            SELECT 1 FROM sessions child JOIN sessions parent ON parent.id=child.parent_session_id
+            WHERE child.id=s.id AND {edge})
         UNION
-        SELECT r.sid,parent.id FROM lineage r JOIN sessions child ON child.id=r.id
-        JOIN sessions parent ON parent.id=child.parent_session_id WHERE {edge}
-    ) SELECT r.sid,l.holder FROM lineage r
-      JOIN session_turn_leases l ON l.conversation_id=r.id
-      WHERE l.expires_at>? AND NOT EXISTS (
-        SELECT 1 FROM sessions child JOIN sessions parent ON parent.id=child.parent_session_id
-        WHERE child.id=r.id AND {edge})""", (json.dumps(list(sessions)), time.time()))
-    for row in rows:
-        if not holder_process_is_dead(row["holder"]):
-            leased.add(row["sid"])
+        SELECT r.root_id, child.id FROM lineage r
+        JOIN sessions parent ON parent.id=r.id
+        JOIN sessions child ON child.parent_session_id=parent.id
+        WHERE {edge}
+    ) SELECT root_id, id FROM lineage""", (json.dumps(list(live_by_root)),)).fetchall()
+    leased = set()
+    entries = []
+    for row in descendants:
+        sid = row["id"]
+        if sid in sessions:
+            leased.add(sid)
+            for holder, exp in live_by_root.get(row["root_id"], ()):
+                entries.append((sid, holder, exp))
     for sid, row in sessions.items():
         row["turn_leased"] = sid in leased
+    return tuple(entries)
 
 
 def launch_probe(conn, seeds):
@@ -297,16 +420,79 @@ def overview_ancestors(paths, profiles, reader, since, filter_snapshot):
             seen.update((profile, sid) for sid in extra.sessions)
 
 
+def _cross_profile_edges(path, own_profile):
+    """Read only cross-profile launch edges from *path* (tiny subset of ``work_launches``)."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    with closing(connect_tracked(path.as_uri() + "?mode=ro", tracking_path=path, uri=True, timeout=2)) as conn:
+        conn.execute("PRAGMA query_only=1")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='work_launches' AND type='table'").fetchone() is None:
+            return ()
+        return tuple(
+            (r[0], r[1], r[2], r[3], r[4])
+            for r in conn.execute(
+                "SELECT launcher_profile, launcher_session_id, finished_at, terminal_cause, launch_id "
+                "FROM work_launches WHERE launcher_profile != ?",
+                (own_profile,),
+            ).fetchall()
+        )
+
+
+@lru_cache(maxsize=64)
+def _cross_profile_edges_at_revision(path, own_profile, revision):
+    return _cross_profile_edges(path, own_profile)
+
+
+def _sibling_keep_sids(paths, target_profile, since):
+    """Return ``target_profile`` session IDs referenced by any live/recent cross-profile launch in sibling stores."""
+    if since is None or len(paths) <= 1:
+        return ()
+    from hermes_cli.sqlite_safe_read import sqlite_data_version_token
+    keep = set()
+    for profile, path in paths.items():
+        if profile == target_profile:
+            continue
+        try:
+            resolved = Path(path).resolve()
+            revision = sqlite_data_version_token(resolved)
+            edges = (
+                _cross_profile_edges_at_revision(resolved, profile, revision)
+                if revision is not None
+                else _cross_profile_edges(resolved, profile)
+            )
+        except (OSError, sqlite3.Error):
+            continue
+        for lprof, lsid, fin, cause, lid in edges:
+            if lprof != target_profile or not lsid:
+                continue
+            if (
+                fin is None
+                or not isinstance(fin, (int, float))
+                or fin >= since
+                or cause not in _CONCRETE_TERMINAL
+                or str(lid or "").startswith("thread:")
+            ):
+                keep.add(lsid)
+    return tuple(sorted(keep))
+
+
 def read_graph(paths, reader, *, root=None, since=None, filter_snapshot=lambda snapshot: None, probe=None):
     from hermes_family import Profile
+    import inspect
     probe = probe or (lambda profile, seeds: probe_path(paths[profile], seeds))
+    accepts_keep_sids = False
+    try:
+        accepts_keep_sids = "keep_sids" in inspect.signature(reader).parameters
+    except (TypeError, ValueError):
+        accepts_keep_sids = False
+    root_keep_sids = _sibling_keep_sids(paths, root[0], since) if root and accepts_keep_sids else ()
     profiles, unavailable = {}, []
     for profile, path in paths.items():
         try:
             if root and profile != root[0] and not probe(profile, [root]):
                 profiles[profile] = Profile(profile, {}, [])
                 continue
-            snapshot = reader(profile, path, seeds=[root] if root else None, since=since)
+            extra_kw = {"keep_sids": root_keep_sids} if (root and profile == root[0] and root_keep_sids) else {}
+            snapshot = reader(profile, path, seeds=[root] if root else None, since=since, **extra_kw)
         except (OSError, sqlite3.Error):
             unavailable.append(profile)
             continue
