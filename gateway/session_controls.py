@@ -474,10 +474,9 @@ class AuthorityConnection:
         from gateway.session_usage import account_usage, stats
         handlers['session.stats'] = partial(stats, self)
         handlers['session.account_usage'] = partial(account_usage, self)
-        from gateway.session_family import read as session_family
-        from gateway.session_active_list import active_list, family_overview
-        handlers['session.family'] = partial(session_family, self)
-        handlers['family.overview'] = partial(family_overview, self)
+        from gateway.session_family import handlers as family_handlers
+        from gateway.session_active_list import active_list
+        handlers.update(family_handlers(self))
         handlers['session.active_list'] = partial(active_list, self)
         from gateway.session_viewer_automation import automation
         handlers['session.automation'] = partial(automation, self)

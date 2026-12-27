@@ -23,6 +23,7 @@ from hermes_family_storage import (
     read_folder_projects,
     read_metadata,
 )
+_DEFAULT_READ_METADATA = read_metadata
 from session_rules.launches import waiting_count, waiting_phrase
 from utils import mtime_is_racy
 
@@ -49,16 +50,43 @@ class Profile:
     aliases: dict[str, str] = field(default_factory=dict)
     owners: dict[str, str] = field(default_factory=dict)
     waits: dict[str, dict] = field(default_factory=dict)
+    pruned_children: dict[tuple, set[tuple]] = field(default_factory=dict)
 
 
-# Stably keyed by (name, resolved_path, seeds_key, walk) -> (state_sig, projects_sig, since, Profile)
+# Stably keyed by (name, resolved_path, seeds_key, walk, keep_sids_key) -> (state_sig, projects_sig, since, Profile, lease_entries)
 # so a write to one profile's state.db replaces ONLY that profile's slot and never evicts other profiles.
-_READ_PROFILE_CACHE: OrderedDict[tuple, tuple[tuple, tuple, float | None, Profile]] = OrderedDict()
+_READ_PROFILE_CACHE: OrderedDict[tuple, tuple[tuple, tuple, float | None, Profile, tuple]] = OrderedDict()
 _READ_PROFILE_CACHE_LOCK = threading.Lock()
 _READ_PROFILE_CACHE_MAX = 256
-# Stably keyed by (kind, own_home_str, root, since) -> (versions_tuple, profiles_snapshot, failed_tuple)
-_FAMILY_GRAPH_CACHE: OrderedDict[tuple, tuple[tuple, dict[str, Profile], tuple]] = OrderedDict()
+# Stably keyed by (kind, scope_key, root, since) -> (versions_tuple, profiles_snapshot, failed_tuple, leases_by_profile)
+_FAMILY_GRAPH_CACHE: OrderedDict[tuple, tuple[tuple, dict[str, Profile], tuple, dict[str, tuple]]] = OrderedDict()
 _FAMILY_GRAPH_CACHE_MAX = 64
+
+
+def _apply_live_leases(profile: Profile, lease_entries: tuple) -> Profile:
+    """Re-evaluate cached turn leases against current wall-clock time and holder liveness (0 SQL)."""
+    if not lease_entries:
+        return profile
+    from process_identity import holder_process_is_dead
+    now = time.time()
+    still_leased = {
+        sid for sid, holder, exp in lease_entries
+        if exp > now and not holder_process_is_dead(holder)
+    }
+    for sid, row in profile.sessions.items():
+        if "turn_leased" in row:
+            row["turn_leased"] = sid in still_leased
+    return profile
+
+
+def _attached_leases(profile: Profile) -> tuple | None:
+    return getattr(profile, "_cached_lease_entries", None)
+
+
+def _attach_leases(profile: Profile, lease_entries: tuple) -> Profile:
+    # Private attribute (not a dataclass field, so dataclasses.asdict() is unaffected).
+    object.__setattr__(profile, "_cached_lease_entries", lease_entries)
+    return profile
 
 
 def _drop_superseded(cache: OrderedDict, superseded: Callable[[tuple, tuple], bool]) -> None:
@@ -110,14 +138,18 @@ def _clone_profile(profile: Profile) -> Profile:
         dict(profile.aliases),
         dict(profile.owners),
         {k: dict(v) for k, v in profile.waits.items()},
+        {k: set(v) for k, v in profile.pruned_children.items()},
     )
 
 
 def invalidate_profile_cache() -> None:
     from hermes_cli.sqlite_safe_read import close_data_version_probes
+    from hermes_family_storage import _cross_profile_edges_at_revision, _probe_at_revision
     with _READ_PROFILE_CACHE_LOCK:
         _READ_PROFILE_CACHE.clear()
         _FAMILY_GRAPH_CACHE.clear()
+    _probe_at_revision.cache_clear()
+    _cross_profile_edges_at_revision.cache_clear()
     close_data_version_probes()
 
 
@@ -132,26 +164,39 @@ def cached_family_graph(
 
     Validates *versions* inside the entry instead of embedding volatile DB signatures into the key,
     returns isolated cloned ``Profile`` objects (never double ``copy.deepcopy``), and never uses ``id()``.
+    Active turn leases are cached with their ``(sid, holder, expires_at)`` metadata and re-checked
+    against wall-clock expiry and process liveness on every hit (a new/renewed lease bumps
+    ``data_version`` and misses automatically).
     """
     if cacheable:
         with _READ_PROFILE_CACHE_LOCK:
             hit = _FAMILY_GRAPH_CACHE.get(stable_key)
             if hit is not None and hit[0] == versions:
                 _FAMILY_GRAPH_CACHE.move_to_end(stable_key)
-                return {name: _clone_profile(prof) for name, prof in hit[1].items()}, list(hit[2])
+                leases_map = hit[3]
+                return (
+                    {name: _apply_live_leases(_clone_profile(prof), leases_map.get(name, ())) for name, prof in hit[1].items()},
+                    list(hit[2]),
+                )
     profiles, failed = build()
-    has_leases = any(
-        session.get("turn_leased")
-        for prof in profiles.values()
-        for session in prof.sessions.values()
-    )
-    if cacheable and not failed and not has_leases:
+    leases_by_profile: dict[str, tuple] = {}
+    untracked_lease = False
+    for name, prof in profiles.items():
+        attached = _attached_leases(prof)
+        if attached is not None:
+            if attached:
+                leases_by_profile[name] = attached
+        elif any(session.get("turn_leased") for session in prof.sessions.values()):
+            # Manually constructed Profile with turn_leased=True but no expiry/holder metadata: never cache.
+            untracked_lease = True
+            break
+    if cacheable and not failed and not untracked_lease:
         snapshot = {name: _clone_profile(prof) for name, prof in profiles.items()}
         with _READ_PROFILE_CACHE_LOCK:
             # The same home reads the same stores. Versions have no order: a slow reader may drop a newer graph, which
             # costs one more read of it.
             _drop_superseded(_FAMILY_GRAPH_CACHE, lambda key, entry: key[1] == stable_key[1] and entry[0] != versions)
-            _FAMILY_GRAPH_CACHE[stable_key] = (versions, snapshot, tuple(failed))
+            _FAMILY_GRAPH_CACHE[stable_key] = (versions, snapshot, tuple(failed), leases_by_profile)
             _FAMILY_GRAPH_CACHE.move_to_end(stable_key)
             while len(_FAMILY_GRAPH_CACHE) > _FAMILY_GRAPH_CACHE_MAX:
                 _FAMILY_GRAPH_CACHE.popitem(last=False)
@@ -172,19 +217,32 @@ def _covers_cut(previous, since, snapshot):
     return True
 
 
-def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, walk="descendants") -> Profile:
+def read_profile(
+    name: str,
+    path: Path,
+    *,
+    trace=None,
+    seeds=None,
+    since=None,
+    walk="descendants",
+    keep_sids=(),
+) -> Profile:
     """One read-only metadata cut, optionally restricted to an indexed launch graph."""
     resolved = Path(path).resolve()
     projects_path = resolved.parent / "projects.db"
     cache_key = None
     state_sig = None
     projects_sig = None
+    keep_sids_key = None if keep_sids is None else (tuple(keep_sids) if keep_sids else ())
     if trace is None:
         state_sig = _db_files_signature(resolved)
         projects_sig = _db_files_signature(projects_path, allow_wal_probe=False)
         if state_sig is not None and state_sig[0] is not None and projects_sig is not None:
             seeds_key = None if seeds is None else tuple(tuple(s) for s in seeds)
-            cache_key = (name, str(resolved), seeds_key, walk)
+            if keep_sids_key == ():
+                cache_key = (name, str(resolved), seeds_key, walk)
+            else:
+                cache_key = (name, str(resolved), seeds_key, walk, keep_sids_key)
             with _READ_PROFILE_CACHE_LOCK:
                 cached = _READ_PROFILE_CACHE.get(cache_key)
                 if (
@@ -194,7 +252,8 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
                     and _covers_cut(cached[2], since, cached[3])
                 ):
                     _READ_PROFILE_CACHE.move_to_end(cache_key)
-                    return _clone_profile(cached[3])
+                    cloned = _apply_live_leases(_clone_profile(cached[3]), cached[4])
+                    return _attach_leases(cloned, cached[4])
     from hermes_cli.sqlite_safe_read import connect_tracked
     uri = resolved.as_uri() + "?mode=ro"
     with closing(connect_tracked(uri, tracking_path=resolved, uri=True, timeout=2)) as conn:
@@ -213,22 +272,37 @@ def read_profile(name: str, path: Path, *, trace=None, seeds=None, since=None, w
         # PRAGMA: the read stays query-bound. A partial ledger simply has no thread status, or no waits.
         ledger, launch_ledger = (frozenset(re.findall(r"\w+", schema.get(table) or ""))
                                  for table in ("session_admissions", "work_launches"))
-        sessions, launches, aliases, owners, waits = read_metadata(
-            conn, name, tables, columns, fields, seeds=seeds, since=since, walk=walk,
-            admission_columns=ledger, launch_columns=launch_ledger)
+        meta_kwargs = dict(
+            seeds=seeds, since=since, walk=walk,
+            admission_columns=ledger, launch_columns=launch_ledger,
+        )
+        if keep_sids_key != ():
+            meta_kwargs["keep_sids"] = keep_sids_key
+        # Support tests that monkeypatch read_metadata with a 5-tuple return value.
+        if read_metadata is _DEFAULT_READ_METADATA:
+            sessions, launches, aliases, owners, waits, lease_entries, pruned_children = read_metadata(
+                conn, name, tables, columns, fields, return_leases=True, return_pruned=True, **meta_kwargs)
+            leases_tracked = True
+        else:
+            sessions, launches, aliases, owners, waits = read_metadata(
+                conn, name, tables, columns, fields, **meta_kwargs)
+            lease_entries = ()
+            pruned_children = {}
+            leases_tracked = not any(r.get("turn_leased") for r in sessions.values())
         conn.rollback()
     folders = [] if projects_sig == (None, None) else read_folder_projects(projects_path)
     for session in sessions.values():
         session["projectId"] = folder_project_id(session.get("cwd"), folders or ())
-    result = Profile(name, sessions, launches, aliases, owners, waits)
-    # A lease can expire or lose its holder without another database write.
-    if cache_key is not None and state_sig is not None and folders is not None and not any(r.get("turn_leased") for r in sessions.values()):
+    result = Profile(name, sessions, launches, aliases, owners, waits, pruned_children)
+    if leases_tracked:
+        _attach_leases(result, lease_entries)
+    if cache_key is not None and state_sig is not None and projects_sig is not None and folders is not None and leases_tracked:
         snapshot = _clone_profile(result)
         with _READ_PROFILE_CACHE_LOCK:
             # A commit token is (file, probe generation, data version), and the last two only grow for one path.
             _drop_superseded(_READ_PROFILE_CACHE, lambda key, entry: (
                 key[:2] == cache_key[:2] and entry[0][0][1:] < state_sig[0][1:]))
-            _READ_PROFILE_CACHE[cache_key] = (state_sig, projects_sig, since, snapshot)
+            _READ_PROFILE_CACHE[cache_key] = (state_sig, projects_sig, since, snapshot, lease_entries)
             _READ_PROFILE_CACHE.move_to_end(cache_key)
             while len(_READ_PROFILE_CACHE) > _READ_PROFILE_CACHE_MAX:
                 _READ_PROFILE_CACHE.popitem(last=False)
@@ -292,6 +366,7 @@ class Family:
         self.by_session = {}
         self.by_launch = {}
         self.children = defaultdict(list)
+        self.pruned_children = defaultdict(set)
         self.waits = defaultdict(list)
         self.awaited_by = {}
         self.root_chats = {}
@@ -344,6 +419,30 @@ class Family:
             row["parent"] = parent
             if parent and parent != key:
                 self.children[parent].append(key)
+        self._index_pruned_children()
+
+    def _index_pruned_children(self):
+        for profile, snapshot in self.profiles.items():
+            for parent_ref, child_keys in (snapshot.pruned_children or {}).items():
+                parent = self._resolve_pruned_parent(profile, parent_ref)
+                if not parent:
+                    continue
+                for ck in child_keys:
+                    if ck[0] == "s" and (profile, ck[1]) in self.by_session:
+                        continue
+                    if ck[0] == "l" and (profile, ck[1]) in self.by_launch:
+                        continue
+                    self.pruned_children[parent].add((profile, ck))
+
+    def _resolve_pruned_parent(self, profile, parent_ref):
+        kind = parent_ref[0]
+        if kind == "l":
+            return self.by_launch.get((profile, parent_ref[1]))
+        if kind == "s":
+            return self.by_session.get((profile, parent_ref[1]))
+        if kind == "x":
+            return self.by_session.get((parent_ref[1], parent_ref[2]))
+        return None
 
     def _index_waits(self):
         """Open waits by the waiting thread's node, and that node by the node of each process it is owed. The brief keeps
@@ -440,7 +539,7 @@ class Family:
                 "command": live.get("command") if kind == "process" else None,
                 "report_hint": ((row.get("report_hint") or live.get("report_hint"))
                                 if (kind == "lane" or is_thread(row)) and status in FINISHED else None),
-                "child_count": len(self.children[key]), "backend_ref": backend_ref,
+                "child_count": len(self.children[key]) + len(self.pruned_children.get(key, ())), "backend_ref": backend_ref,
                 "root_profile": root_profile, "root_session_id": root_session_id, "actions": actions}
 
     def _walk(self, root):
@@ -473,30 +572,40 @@ class Family:
                 "title": node["title"] or node["full_title"], "started_at": node["started_at"],
                 "detail": waiting_count(len(waits)) if waits else None})
 
+    def _session_family_core(self, root, *, since, limit, include_batches=True):
+        nodes, truncated = self._walk(root)
+        nodes = sorted((n for n in nodes if retained(n, since)), key=lambda n: (n["started_at"] or 0, n["node_id"]))
+        if limit is not None and len(nodes) > limit:
+            removable = sorted(
+                (n for n in nodes if n["ended_at"] is not None and n["status"] not in LIVE | {"paused_by_restart"}),
+                key=lambda n: (n["ended_at"] or 0, n["started_at"] or 0, n["node_id"]),
+            )
+            drop = {n["node_id"] for n in removable[:len(nodes) - limit]}
+            truncated = True
+            nodes = [n for n in nodes if n["node_id"] not in drop]
+        batches = {}
+        if include_batches:
+            for node in nodes:
+                if batch := node["batch_id"]:
+                    row = self.rows[node["node_id"]]
+                    key = (node["profile"], batch, node["parent_node_id"])
+                    entry = batches.setdefault(key, {"batch_id": batch, "batch_name": row.get("batch_name"),
+                        "parent_node_id": node["parent_node_id"], "created_at": node["started_at"], "size": 0})
+                    entry["size"] += 1
+                    entry["created_at"] = min(entry["created_at"], node["started_at"])
+        root_node = self._node(root, root=True)
+        self._add_live_children([root_node, *nodes])
+        return root_node, nodes, list(batches.values()), truncated
+
     def session_family(self, profile, session_id, *, since=None, limit=200):
         root = self.by_session[(profile, session_id)]
         since = self.now - 43200 if since is None else since
         limit = 200 if limit is None else limit
-        nodes, truncated = self._walk(root)
-        nodes = sorted((n for n in nodes if retained(n, since)), key=lambda n: (n["started_at"] or 0, n["node_id"]))
-        removable = sorted((n for n in nodes if n["ended_at"] is not None and n["status"] not in LIVE | {"paused_by_restart"}),
-                           key=lambda n: (n["ended_at"] or 0, n["started_at"] or 0, n["node_id"]))
-        drop = {n["node_id"] for n in removable[:max(0, len(nodes) - limit)]}
-        truncated |= len(nodes) > limit
-        nodes = [n for n in nodes if n["node_id"] not in drop]
-        batches = {}
-        for node in nodes:
-            if batch := node["batch_id"]:
-                row = self.rows[node["node_id"]]
-                key = (node["profile"], batch, node["parent_node_id"])
-                entry = batches.setdefault(key, {"batch_id": batch, "batch_name": row.get("batch_name"),
-                    "parent_node_id": node["parent_node_id"], "created_at": node["started_at"], "size": 0})
-                entry["size"] += 1
-                entry["created_at"] = min(entry["created_at"], node["started_at"])
-        root_node = self._node(root, root=True)
-        self._add_live_children([root_node, *nodes])
+        root_node, nodes, batches, truncated = self._session_family_core(
+            root, since=since, limit=limit, include_batches=True,
+        )
         return {"protocol_version": 1, "root": root_node, "nodes": nodes,
-                "batches": list(batches.values()), "complete": not self.unavailable_profiles,
+                "batches": batches, "complete": not self.unavailable_profiles,
                 "unavailable_profiles": self.unavailable_profiles, "truncated": truncated, "generated_at": self.now}
 
     def _helper_parent_idle(self, row):
@@ -526,8 +635,7 @@ class Family:
             if (row.get("parent") or row["kind"] != "chat" or not self.children[key]
                     or self.by_session[(row["profile"], row["session_id"])] != key):
                 continue
-            result = self.session_family(row["profile"], row["session_id"], since=since, limit=len(self.rows))
-            nodes, root = result["nodes"], result["root"]
+            root, nodes, _, _ = self._session_family_core(key, since=since, limit=None, include_batches=False)
             all_nodes.update((n["node_id"], n) for n in nodes)
             live = [n for n in nodes if n["status"] in LIVE]
             failed = sum(n["status"] == "failed" for n in nodes)
