@@ -483,3 +483,19 @@ class TestImmutableAndReadonlySkip:
             assert target.read_text(encoding="utf-8") == "v2-unsaved-edit\n"
         finally:
             ws.chmod(0o755)
+
+
+def test_a_packed_checkpoint_ref_still_counts_as_seeded(tmp_path):
+    """``git gc`` moves refs into ``packed-refs``; the project must not be seeded off the turn again."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "main.py").write_text("x = 1\n")
+    assert cm.CheckpointManager(enabled=True, off_turn_seed=False).ensure_checkpoint(str(project), "first")
+    store, dir_hash = cm._store_path(), cm._project_hash(str(project))
+    subprocess.run(["git", f"--git-dir={store}", "pack-refs", "--all"], check=True, capture_output=True)
+    assert not (store / cm._ref_name(dir_hash)).exists()
+
+    (project / "main.py").write_text("x = 2\n")
+    resumed = cm.CheckpointManager(enabled=True, off_turn_seed=True)
+    assert resumed.ensure_checkpoint(str(project), "second") is True
+    assert len(resumed.list_checkpoints(str(project))) == 2
