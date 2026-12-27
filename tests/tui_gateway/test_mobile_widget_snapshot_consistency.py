@@ -58,6 +58,7 @@ def test_unrelated_chat_append_preserves_cursor_and_revision(inbox_reader):
     assert mobile_widget_inbox.inbox_snapshot(store, token)["revision"] == page["revision"]
 
 
+@pytest.mark.requires_wal
 def test_unrelated_commit_between_list_and_replies_is_not_a_conflict(inbox_reader, monkeypatch):
     path, read, _, _ = inbox_reader
     original = SQLiteSessionRepository.listing_rows
@@ -75,6 +76,7 @@ def test_unrelated_commit_between_list_and_replies_is_not_a_conflict(inbox_reade
     assert all(item["reply"] is not None for item in chats)
 
 
+@pytest.mark.requires_wal
 def test_page_keeps_one_sqlite_cut_when_visible_reply_changes(inbox_reader, monkeypatch):
     path, read, _, _ = inbox_reader
     before = read().json()

@@ -201,3 +201,71 @@ def test_widget_reset_receipt_changes_membership_without_a_parent_edge(inbox):
     second = inbox.get(headers={"If-None-Match": first.headers["etag"]})
     assert second.status_code == 200
     assert next(i for i in second.json()["items"] if i["session_id"] == "head")["reply"]["at"] == 1
+
+
+def test_widget_reset_receipt_includes_delegate_or_archived_segment_without_parent_edge(inbox):
+    """P2-1: receipt lineage segments marked delegate/archived must still invalidate the signature."""
+    import json
+
+    with SessionDB(db_path=inbox.path) as db:
+        db.create_session("seg-a", "local")
+        db.end_session("seg-a", end_reason="session_reset")
+        db.create_session("seg-b", "local", model_config={"_delegate_from": "other"})
+        db.append_message("seg-b", "assistant", "delegate segment reply", timestamp=5)
+        db.end_session("seg-b", end_reason="session_reset")
+        db.connection.execute("UPDATE sessions SET archived=1 WHERE id='seg-b'")
+        db.create_session("head", "local")
+        db.connection.execute(
+            "INSERT INTO state_meta(key, value) VALUES (?, ?)",
+            ("gateway.local_policy.v1:seg-a", json.dumps({"session_id": "seg-a", "lineage": ["seg-a", "seg-b", "head"]})),
+        )
+        db.connection.commit()
+    first = inbox.get()
+    assert first.status_code == 200
+    assert next(i for i in first.json()["items"] if i["session_id"] == "head")["reply"]["at"] == 5
+    with SessionDB(db_path=inbox.path) as db:
+        db.append_message("seg-b", "assistant", "newer reply on delegate segment", timestamp=9)
+        db.connection.commit()
+    second = inbox.get(headers={"If-None-Match": first.headers["etag"]})
+    assert second.status_code == 200
+    assert next(i for i in second.json()["items"] if i["session_id"] == "head")["reply"]["at"] == 9
+
+
+def test_widget_inbox_returns_empty_when_only_ineligible_sources_exist(inbox):
+    """Guard the empty-sources short-circuit so no ineligible sessions leak into widget snapshots."""
+    with SessionDB(db_path=inbox.path) as db:
+        db.connection.execute("DELETE FROM sessions")
+        db.connection.commit()
+    inbox.chat("cron-only", "cron", at=1)
+    inbox.chat("tool-only", "tool", at=2)
+    resp = inbox.get()
+    assert resp.status_code == 200
+    assert resp.json()["items"] == []
+
+
+@pytest.mark.parametrize("mutation", ["unarchive", "unsettle", "source_change"])
+def test_widget_signature_invalidates_on_unarchive_unsettle_and_source_change(inbox, mutation):
+    inbox.chat("chat-1", "local", at=1)
+    with SessionDB(db_path=inbox.path) as db:
+        if mutation == "unarchive":
+            db.connection.execute("UPDATE sessions SET archived=1 WHERE id='chat-1'")
+        elif mutation == "unsettle":
+            db.connection.execute("UPDATE sessions SET settled=1 WHERE id='chat-1'")
+        elif mutation == "source_change":
+            db.connection.execute("UPDATE sessions SET source='cron' WHERE id='chat-1'")
+        db.connection.commit()
+    before = inbox.get()
+    assert before.status_code == 200
+    assert "chat-1" not in {i["session_id"] for i in before.json()["items"]}
+
+    with SessionDB(db_path=inbox.path) as db:
+        if mutation == "unarchive":
+            db.connection.execute("UPDATE sessions SET archived=0 WHERE id='chat-1'")
+        elif mutation == "unsettle":
+            db.connection.execute("UPDATE sessions SET settled=0 WHERE id='chat-1'")
+        elif mutation == "source_change":
+            db.connection.execute("UPDATE sessions SET source='local' WHERE id='chat-1'")
+        db.connection.commit()
+    after = inbox.get(headers={"If-None-Match": before.headers["etag"]})
+    assert after.status_code == 200
+    assert "chat-1" in {i["session_id"] for i in after.json()["items"]}

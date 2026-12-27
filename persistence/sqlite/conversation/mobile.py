@@ -281,21 +281,22 @@ class SQLiteMobileReads:
             # seeds: a continuation can have a different source from its listed root.
             sources = [r[0] for r in holder._read_all("SELECT DISTINCT source FROM sessions")
                        if widget_source_eligible(r[0])]
-            # Reset receipts can join segments without a parent edge. Retain any
-            # independently listable receipt segments as well as the graph walk.
+            # Reset receipts can join segments without a parent edge, including segments
+            # marked archived/settled/delegate. Union receipt ids directly into members so
+            # signature membership matches listing lineage unconditionally.
             with holder._read_ctx() as conn:
                 superseded, heads = local_lineage_index(conn)
             receipt_ids = {sid for _, lineage in heads.values() for sid in lineage}
-            source_filter = "s.source IN (SELECT value FROM json_each(?))"
+            clauses.extend(("s.hidden = 0", "s.source IN (SELECT value FROM json_each(?))"))
             params.append(json.dumps(sources))
+            receipt_arm = ""
             if receipt_ids:
-                source_filter = f"({source_filter} OR s.id IN (SELECT value FROM json_each(?)))"
+                receipt_arm = "\n                    UNION\n                    SELECT value FROM json_each(?)"
                 params.append(json.dumps(sorted(receipt_ids)))
-            clauses.extend(("s.hidden = 0", source_filter))
             # Metadata-only member scan (no per-session message subqueries).
             session_rows = holder._read_all(f"""
                 WITH RECURSIVE members(id) AS (
-                    SELECT s.id FROM sessions s WHERE {' AND '.join(clauses)}
+                    SELECT s.id FROM sessions s WHERE {' AND '.join(clauses)}{receipt_arm}
                     UNION
                     SELECT s.id FROM sessions s JOIN members m ON s.parent_session_id = m.id
                     WHERE {_sql_json_extract('s.model_config', '$._delegate_from')} IS NULL
