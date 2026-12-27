@@ -208,8 +208,9 @@ def private_user_runtime_dir() -> Optional[str]:
 
 def claim_private_dir(path: str) -> bool:
     """Create ``path`` 0700, or accept an existing one only when it is a real directory (not a
-    symlink) owned by this uid and closed to group/other: the temp root is world-writable, and the
-    harness resolves symlinks and only chmods a dir it created itself."""
+    symlink) owned by this uid, closed to group/other and writable here: the temp root is
+    world-writable, and the harness resolves symlinks and only chmods a dir it created itself. A
+    sandbox's read-only mount answers EEXIST, not EROFS, for a dir made outside it."""
     try:
         os.mkdir(path, 0o700)
         return True
@@ -222,4 +223,4 @@ def claim_private_dir(path: str) -> bool:
     except OSError:
         return False
     return (stat.S_ISDIR(st.st_mode) and st.st_uid == getattr(os, "getuid", lambda: -1)()
-            and not st.st_mode & 0o077)
+            and not st.st_mode & 0o077 and os.access(path, os.W_OK | os.X_OK))
