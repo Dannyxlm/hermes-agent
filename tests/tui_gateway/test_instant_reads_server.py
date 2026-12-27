@@ -16,8 +16,9 @@ from starlette.testclient import TestClient
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope
 from tests.persistence_sqlite.core._fork_store import SessionDB
+from tests.tui_gateway import test_protocol
 from tests.tui_gateway.test_mobile_push import Sender
-from tests.tui_gateway.test_protocol import _restore_stdout, server as server  # noqa: F401
+from tests.tui_gateway.test_protocol import _restore_stdout
 from tui_gateway import mobile_history_cache
 from tui_gateway.mobile_push import PushService, Scope
 from tui_gateway.mobile_push_payloads import (
@@ -26,6 +27,8 @@ from tui_gateway.mobile_push_payloads import (
     MAX_INLINE_REPLY_BYTES,
     alert_payload,
 )
+
+server = pytest.fixture()(test_protocol.server.__wrapped__)
 
 
 # ── S1a: Bounded paged display read in _live_session_payload ─────────────────
@@ -268,7 +271,7 @@ def test_s1c_session_info_does_not_block_on_cold_skills_and_isolates_profiles(
     monkeypatch.setattr(banner, "get_available_skills", slow_skills)
     monkeypatch.setattr(server.git_probe, "branch", lambda _cwd: "")
     monkeypatch.setattr(server, "_session_project_info", lambda _s, _c: None)
-    monkeypatch.setattr("tools.mcp.manager.get_mcp_status", lambda: [])
+    monkeypatch.setattr("tools.mcp.manager.get_mcp_status", list)
 
     agent_default = SimpleNamespace(model="m1", provider="p1", tools=[], session_id="s-def")
     sess_default = {
