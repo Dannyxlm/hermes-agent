@@ -628,6 +628,28 @@ def test_launcher_alias_provenance(child_env, monkeypatch, link_at, profile):
         assert active_home / "hermes-agent" not in aliases
 
 
+@pytest.mark.usefixtures("child_env")
+@pytest.mark.parametrize("prefix,kept", [
+    ("hermes/cache/pycache/release-1", False),  # under the Hermes root
+    (".cache/hermes-pycache", False),           # the packaged launchers' folder
+    ("my-own-pycache", True),
+])
+def test_launcher_bytecode_folder_stays_out_of_agent_commands(tmp_path, monkeypatch, prefix, kept):
+    from terminal_backends.process_registry import ProcessRegistry
+    folder = str(tmp_path / prefix)
+    monkeypatch.setenv("PYTHONPYCACHEPREFIX", folder)
+    monkeypatch.setattr(sys, "pycache_prefix", folder)
+    seen = folder if kept else None
+    assert observe_terminal(local.LocalEnvironment(cwd=str(tmp_path)), ["PYTHONPYCACHEPREFIX"]) == {
+        "PYTHONPYCACHEPREFIX": seen}
+    assert ProcessRegistry._spawn_env({}).get("PYTHONPYCACHEPREFIX") == seen
+    # Hermes's own helper processes still start from the compiled folder.
+    assert local.build_subprocess_env()["PYTHONPYCACHEPREFIX"] == folder
+    # A prefix this process does not run with was set for the command on purpose.
+    chosen = str(tmp_path / "hermes/cache/for-one-command")
+    assert local._make_run_env({"PYTHONPYCACHEPREFIX": chosen})["PYTHONPYCACHEPREFIX"] == chosen
+
+
 @pytest.mark.parametrize("has_facts", [True, False])
 def test_runtime_provenance_is_independent_of_aliases_and_virtual_env(child_env, monkeypatch, has_facts):
     from pm.environments import runtime_facts_path
