@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from approval.detection.shell_heredoc import heredoc_body_spans, strip_inert_heredoc_bodies
-from tools.process_registry_wait_policy import foreground_wait_can_be_handed_off, helper_wait_guidance_enabled
+from tools.process_registry_wait_policy import (
+    foreground_wait_can_be_handed_off, helper_wait_guidance_enabled, running_jobs_advice)
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -599,7 +600,7 @@ def _segment_timeout_cap(tokens: list) -> float | None:
 
 def _parse_bounded_int(raw: str) -> int | None:
     stripped = raw.strip()
-    digits = stripped[1:] if stripped.startswith("-") else stripped
+    digits = stripped.removeprefix("-")
     if not digits or len(digits) > _MAX_EXACT_INT_DIGITS:
         return None
     try:
@@ -756,26 +757,39 @@ def _foreground_wait_seconds(command: str) -> float:
     return stack[0].seconds
 
 
-def foreground_wait_guidance(command: str, timeout: float) -> str | None:
+# A fixed sleep sent to the background still outlives the job it waits for. A command with a loop has its own end.
+_LOOP_RE = re.compile(r"\bdo\b")
+_END_WITH_THE_JOB = (" For a job elsewhere (another machine, a log, a file), replace the fixed sleep with a loop that "
+                     "ends when it does: until grep -q DONE run.log; do sleep 5; done.")
+
+
+def foreground_wait_guidance(command: str, timeout: float, task_id: str | None = None) -> str | None:
     """Refusal text for a foreground command that would sleep a minute or more of this turn away
-    (*timeout* caps the wait), else None. Helpers wait for a tracked job or hand it off."""
+    (*timeout* caps the wait), else None. Helpers wait for a tracked job or hand it off. *task_id* is the
+    calling task, whose running jobs the text names."""
     if "sleep" not in command:
         return None
     held = min(_foreground_wait_seconds(command), timeout)
     if held < _FOREGROUND_WAIT_LIMIT_S:
         return None
+    tip = "" if _LOOP_RE.search(command) else _END_WITH_THE_JOB
     if helper_wait_guidance_enabled():
         return (f"Not run: this foreground command can sleep for {held:.0f}s. Do not sleep-poll. "
+                f"{running_jobs_advice(task_id)}"
                 "Start the job with background=true and use process_manage wait or handoff to your "
-                "parent before you finish. A subagent cannot receive a later completion notice.")
+                "parent before you finish. A subagent cannot receive a later completion notice."
+                f"{tip}")
     if not foreground_wait_can_be_handed_off():
         return None
     quoted = json.dumps(command, ensure_ascii=False) if len(command) <= 300 else '"<the same command>"'
+    jobs = running_jobs_advice(task_id)
     return (
-        f"Not run: this foreground command can sleep for {held:.0f}s and hold the turn open. Send it as "
+        f"Not run: this foreground command can sleep for {held:.0f}s and hold the turn open. {jobs}"
+        f"{'Otherwise send' if jobs else 'Send'} it as "
         f"terminal(command={quoted}, background=true, notify=true), then do other work or end your turn: "
         "its exit starts your next turn with the exit code and output tail. To wait for a job you are "
         "about to start, start the job itself that way and skip the sleep. Do not split the wait into shorter sleeps."
+        f"{tip}"
     )
 
 

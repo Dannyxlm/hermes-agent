@@ -1454,7 +1454,7 @@ def _plan_execution(
                 raise _Rejected(_error_json(guidance, status="error"))
             if timeout and timeout > _effective_foreground_cap():
                 promoted = timeout  # returns at once, so it holds no turn open
-            elif guidance := foreground_wait_guidance(command, timeout or config["timeout"]):
+            elif guidance := foreground_wait_guidance(command, timeout or config["timeout"], task_id):
                 raise _Rejected(_error_json(guidance, status="error"))
     else:
         auto_bg = None
