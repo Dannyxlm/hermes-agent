@@ -488,7 +488,7 @@ def test_s3_and_s4_prompt_turn_invalidates_owning_profile_cache_and_defers_compl
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda s: True)
     monkeypatch.setattr(server, "_admit_prompt_turn", lambda *a, **k: ([], agent))
     monkeypatch.setattr(server, "_record_turn_marker", lambda *a, **k: "mk")
-    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", 80, None))
+    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", "hi", 80, None))
     monkeypatch.setattr(server, "_invoke_agent", lambda *a, **k: None)
     monkeypatch.setattr(server, "_absorb_turn_result", lambda *a, **k: "")
     monkeypatch.setattr(
@@ -609,7 +609,7 @@ def test_s4_deferred_completion_apns_still_delivers_once_when_post_hook_raises(s
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda s: True)
     monkeypatch.setattr(server, "_admit_prompt_turn", lambda *a, **k: ([], agent))
     monkeypatch.setattr(server, "_record_turn_marker", lambda *a, **k: "mk")
-    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", 80, None))
+    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", "hi", 80, None))
     monkeypatch.setattr(server, "_invoke_agent", lambda *a, **k: None)
     monkeypatch.setattr(server, "_absorb_turn_result", lambda *a, **k: "")
     monkeypatch.setattr(
@@ -694,7 +694,7 @@ def test_s4_deferred_completion_apns_flushes_in_innermost_finally_when_cleanup_r
     monkeypatch.setattr(server, "_ensure_session_db_row", lambda s: True)
     monkeypatch.setattr(server, "_admit_prompt_turn", lambda *a, **k: ([], agent))
     monkeypatch.setattr(server, "_record_turn_marker", lambda *a, **k: "mk")
-    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", 80, None))
+    monkeypatch.setattr(server, "_prepare_turn_input", lambda *a, **k: ("hi", "hi", "hi", 80, None))
     monkeypatch.setattr(server, "_invoke_agent", lambda *a, **k: None)
     monkeypatch.setattr(server, "_absorb_turn_result", lambda *a, **k: "")
     monkeypatch.setattr(
