@@ -9,12 +9,19 @@ import time
 from gateway.session_authorities import require_serving, served_profile_name
 from gateway.session_contract import SessionRef
 from gateway.session_history_mount import LISTED_BINDINGS
-from gateway.session_live_listing import _mounts
+from gateway.session_live_listing import LISTING_BATCH, _mounts
 from gateway.session_persistence import authority_persistence
 from gateway.session_retirement import LISTING_READ
 from hermes_family import Family, read_profile
 from hermes_family_runtime import resident_signals
-from hermes_family_storage import compression_owners, compression_tips, launch_probe, probe_path, read_graph
+from hermes_family_storage import (
+    _CONCRETE_TERMINAL,
+    compression_owners,
+    compression_tips,
+    launch_probe,
+    probe_path,
+    read_graph,
+)
 from hermes_cli.route_metrics import SLOW_PHONE_RPC_MS
 from persistence.core.errors import AuthorityRefusal
 
@@ -99,31 +106,61 @@ def _signal_ids(profiles):
     return ids
 
 
-async def _resident_sessions(connections, profiles, root):
-    """Check bindings in bulk off-loop, then authorize current handles without yielding."""
+async def _resident_sessions(connections, profiles, root, own):
+    """Check bindings in bulk off-loop in bounded batches, then authorize current handles without yielding."""
     ids = _signal_ids(profiles)
-    # A helper or process can be controlled by a resident outside the selected lineage.
-    controls = any(row["kind"] in {"process", "helper"} for p in profiles.values() for row in p.launches)
+    # Only unfinished helper or process launches can be stopped by a resident outside the selected lineage.
+    controls = any(
+        row["kind"] in {"process", "helper"} and row.get("terminal_cause") not in _CONCRETE_TERMINAL
+        for p in profiles.values()
+        for row in p.launches
+    )
     residents = {}
-    for profile in profiles:
+    dropped = []
+    for profile in list(profiles):
         connection = connections[profile]
         authority = connection.authority
         all_owners = (controls and "session:control" in connection.actor.capabilities
                       and getattr(getattr(authority, "runner", None), "_resident_agent_for", None) is not None)
         # Preserve authority order when several handles map to the same tip.
         candidates = [sid for sid in authority.sessions if all_owners or sid in ids[profile]]
-        bindings = {}
-        while mounts := _mounts(authority, candidates, bindings):
-            require_serving(authority)
-            bindings.update(await asyncio.to_thread(authority_persistence(authority).bindings.history_bindings, mounts))
-        token = LISTED_BINDINGS.set(bindings)
-        listing = LISTING_READ.set(True)
+        allowed = []
+        profile_root = root if root and root[0] == profile else None
         try:
-            residents[profile] = _authorized(connection, candidates, root if root and root[0] == profile else None)
-        finally:
-            LISTING_READ.reset(listing)
-            LISTED_BINDINGS.reset(token)
-    return residents
+            for start in range(0, len(candidates), LISTING_BATCH):
+                if start > 0:
+                    await asyncio.sleep(0)
+                chunk = candidates[start:start + LISTING_BATCH]
+                bindings = {}
+                skipped_mounts = set()
+                while mounts := [sid for sid in _mounts(authority, chunk, bindings) if sid not in skipped_mounts]:
+                    require_serving(authority)
+                    try:
+                        bindings.update(await asyncio.to_thread(authority_persistence(authority).bindings.history_bindings, mounts))
+                    except AuthorityRefusal:
+                        if profile != own:
+                            raise
+                        if profile_root and profile_root[1] in mounts:
+                            raise
+                        skipped_mounts.update(mounts)
+                if skipped_mounts:
+                    chunk = [sid for sid in chunk if sid not in skipped_mounts]
+                token = LISTED_BINDINGS.set(bindings)
+                listing = LISTING_READ.set(True)
+                try:
+                    allowed.extend(_authorized(connection, chunk, profile_root))
+                finally:
+                    LISTING_READ.reset(listing)
+                    LISTED_BINDINGS.reset(token)
+        except AuthorityRefusal:
+            if profile == own:
+                raise
+            profiles.pop(profile, None)
+            connections.pop(profile, None)
+            dropped.append(profile)
+            continue
+        residents[profile] = allowed
+    return residents, dropped
 
 
 def _authorized(connection, candidates, root):
@@ -258,6 +295,7 @@ async def read(connection, ref, params, *, overview=False):
     connections, unavailable, profiles, failed, root, times = await asyncio.to_thread(load)
     entered, connected, loaded = times
     resumed = time.perf_counter()
+    own = served_profile_name(connection.authority.profile_id)
     required = None
     if root:
         profile, sid = root
@@ -267,7 +305,9 @@ async def read(connection, ref, params, *, overview=False):
             raise AuthorityRefusal("not_found")
         logical = next((key for key, target in profiles[profile].aliases.items() if target == sid), sid)
         required = profile, logical
-    residents = await _resident_sessions(connections, profiles, required)
+    residents, dropped = await _resident_sessions(connections, profiles, required, own)
+    if dropped:
+        unavailable = list(unavailable) + dropped
     authorized = time.perf_counter()
 
     def project():
@@ -282,8 +322,23 @@ async def read(connection, ref, params, *, overview=False):
         return result, projecting, sampled, time.perf_counter()
 
     result, projecting, sampled, finished = await asyncio.to_thread(project)
-    for peer in connections.values():
-        require_serving(peer.authority)
+    require_serving(connection.authority)
+    retired_siblings = []
+    for profile, peer in list(connections.items()):
+        if profile == own:
+            continue
+        try:
+            require_serving(peer.authority)
+        except AuthorityRefusal:
+            retired_siblings.append(profile)
+    if retired_siblings:
+        for profile in retired_siblings:
+            profiles.pop(profile, None)
+            connections.pop(profile, None)
+            residents.pop(profile, None)
+        unavailable = list(unavailable) + retired_siblings
+        result, projecting, sampled, finished = await asyncio.to_thread(project)
+        require_serving(connection.authority)
     ended = time.perf_counter()
     if (ended - started) * 1000 >= SLOW_PHONE_RPC_MS:
         logging.getLogger(__name__).warning(

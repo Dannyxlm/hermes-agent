@@ -50,6 +50,7 @@ class Profile:
     aliases: dict[str, str] = field(default_factory=dict)
     owners: dict[str, str] = field(default_factory=dict)
     waits: dict[str, dict] = field(default_factory=dict)
+    pruned_children: dict[tuple, set[tuple]] = field(default_factory=dict)
 
 
 # Stably keyed by (name, resolved_path, seeds_key, walk, keep_sids_key) -> (state_sig, projects_sig, since, Profile, lease_entries)
@@ -137,6 +138,7 @@ def _clone_profile(profile: Profile) -> Profile:
         dict(profile.aliases),
         dict(profile.owners),
         {k: dict(v) for k, v in profile.waits.items()},
+        {k: set(v) for k, v in profile.pruned_children.items()},
     )
 
 
@@ -231,13 +233,16 @@ def read_profile(
     cache_key = None
     state_sig = None
     projects_sig = None
-    keep_sids_key = tuple(keep_sids) if keep_sids else ()
+    keep_sids_key = None if keep_sids is None else (tuple(keep_sids) if keep_sids else ())
     if trace is None:
         state_sig = _db_files_signature(resolved)
         projects_sig = _db_files_signature(projects_path, allow_wal_probe=False)
         if state_sig is not None and state_sig[0] is not None and projects_sig is not None:
             seeds_key = None if seeds is None else tuple(tuple(s) for s in seeds)
-            cache_key = (name, str(resolved), seeds_key, walk) if not keep_sids_key else (name, str(resolved), seeds_key, walk, keep_sids_key)
+            if keep_sids_key == ():
+                cache_key = (name, str(resolved), seeds_key, walk)
+            else:
+                cache_key = (name, str(resolved), seeds_key, walk, keep_sids_key)
             with _READ_PROFILE_CACHE_LOCK:
                 cached = _READ_PROFILE_CACHE.get(cache_key)
                 if (
@@ -271,23 +276,24 @@ def read_profile(
             seeds=seeds, since=since, walk=walk,
             admission_columns=ledger, launch_columns=launch_ledger,
         )
-        if keep_sids_key:
+        if keep_sids_key != ():
             meta_kwargs["keep_sids"] = keep_sids_key
         # Support tests that monkeypatch read_metadata with a 5-tuple return value.
         if read_metadata is _DEFAULT_READ_METADATA:
-            sessions, launches, aliases, owners, waits, lease_entries = read_metadata(
-                conn, name, tables, columns, fields, return_leases=True, **meta_kwargs)
+            sessions, launches, aliases, owners, waits, lease_entries, pruned_children = read_metadata(
+                conn, name, tables, columns, fields, return_leases=True, return_pruned=True, **meta_kwargs)
             leases_tracked = True
         else:
             sessions, launches, aliases, owners, waits = read_metadata(
                 conn, name, tables, columns, fields, **meta_kwargs)
             lease_entries = ()
+            pruned_children = {}
             leases_tracked = not any(r.get("turn_leased") for r in sessions.values())
         conn.rollback()
     folders = [] if projects_sig == (None, None) else read_folder_projects(projects_path)
     for session in sessions.values():
         session["projectId"] = folder_project_id(session.get("cwd"), folders or ())
-    result = Profile(name, sessions, launches, aliases, owners, waits)
+    result = Profile(name, sessions, launches, aliases, owners, waits, pruned_children)
     if leases_tracked:
         _attach_leases(result, lease_entries)
     if cache_key is not None and state_sig is not None and projects_sig is not None and folders is not None and leases_tracked:
@@ -360,6 +366,7 @@ class Family:
         self.by_session = {}
         self.by_launch = {}
         self.children = defaultdict(list)
+        self.pruned_children = defaultdict(set)
         self.waits = defaultdict(list)
         self.awaited_by = {}
         self.root_chats = {}
@@ -412,6 +419,30 @@ class Family:
             row["parent"] = parent
             if parent and parent != key:
                 self.children[parent].append(key)
+        self._index_pruned_children()
+
+    def _index_pruned_children(self):
+        for profile, snapshot in self.profiles.items():
+            for parent_ref, child_keys in (snapshot.pruned_children or {}).items():
+                parent = self._resolve_pruned_parent(profile, parent_ref)
+                if not parent:
+                    continue
+                for ck in child_keys:
+                    if ck[0] == "s" and (profile, ck[1]) in self.by_session:
+                        continue
+                    if ck[0] == "l" and (profile, ck[1]) in self.by_launch:
+                        continue
+                    self.pruned_children[parent].add((profile, ck))
+
+    def _resolve_pruned_parent(self, profile, parent_ref):
+        kind = parent_ref[0]
+        if kind == "l":
+            return self.by_launch.get((profile, parent_ref[1]))
+        if kind == "s":
+            return self.by_session.get((profile, parent_ref[1]))
+        if kind == "x":
+            return self.by_session.get((parent_ref[1], parent_ref[2]))
+        return None
 
     def _index_waits(self):
         """Open waits by the waiting thread's node, and that node by the node of each process it is owed. The brief keeps
@@ -508,7 +539,7 @@ class Family:
                 "command": live.get("command") if kind == "process" else None,
                 "report_hint": ((row.get("report_hint") or live.get("report_hint"))
                                 if (kind == "lane" or is_thread(row)) and status in FINISHED else None),
-                "child_count": len(self.children[key]), "backend_ref": backend_ref,
+                "child_count": len(self.children[key]) + len(self.pruned_children.get(key, ())), "backend_ref": backend_ref,
                 "root_profile": root_profile, "root_session_id": root_session_id, "actions": actions}
 
     def _walk(self, root):
