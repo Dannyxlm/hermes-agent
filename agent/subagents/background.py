@@ -262,17 +262,15 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
                 ).fetchone()
                 eff_delivery = delivery
                 if row is not None:
-                    # The caller queues its own copy for the live parent: it needs the committed children too.
-                    for report in (live, (event, result)):
+                    for report in (live, (event, result)):  # the caller queues *live* for the parent
                         merge_completion_children(*report, json.loads(row[0] or "{}"), json.loads(row[1] or "{}"))
                     if row[2] == "dropped":
                         eff_delivery = "dropped"
                         from persistence.sqlite.authority.coordination import cancelled_delegation_payload
                         ev, res = cancelled_delegation_payload(event, result, None)
-                        event.clear()
-                        event.update(ev)
-                        result.clear()
-                        result.update(res)
+                        for old, new in ((event, ev), (result, res)):
+                            old.clear()
+                            old.update(new)
                 cursor = conn.execute(
                     """UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                            event_json=?, result_json=?, delivery_state=?
