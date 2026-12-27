@@ -61,7 +61,7 @@ def handlers(connection):
     return {'session.transcript': partial(transcript, connection)}
 
 
-def _readable_target(connection, ref, params):
+async def _readable_target(connection, ref, params):
     """The current physical segment of the conversation *ref* names, once the caller may read it.
 
     The check is ``session.resume``'s (``SessionAuthority.authorize`` for ``session:read``: profile,
@@ -74,7 +74,7 @@ def _readable_target(connection, ref, params):
     and is never adopted."""
     authority = connection.authority
     from gateway.session_local_migration import local_segment_owner
-    read_ref = local_segment_owner(authority, connection.actor, ref)
+    read_ref = await local_segment_owner(authority, connection.actor, ref)
     try:
         authorize(connection, read_ref, params, 'session:read')
     except AuthorityRefusal as exc:
@@ -498,7 +498,7 @@ async def transcript(connection, ref, params):
     if subagent_id is not None:
         from gateway.session_transcript_subagent import subagent_transcript
         return await subagent_transcript(connection, ref, params, binding, held, limit, inline_images)
-    target = _readable_target(connection, ref, params)
+    target = await _readable_target(connection, ref, params)
     authority = connection.authority
 
     def read():

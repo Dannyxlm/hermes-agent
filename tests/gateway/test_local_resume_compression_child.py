@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 from persistence.conversation.lineage import CompressionChild
 from persistence.conversation.messages import NewMessage
+from persistence.core.errors import AuthorityRefusal
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
 
@@ -179,6 +180,50 @@ async def test_read_paths_by_the_segment_of_a_room_or_cron_chat_read_the_owner(t
         assert 'result' in reply, (method, reply)
         if method in ('session.transcript', 'session.history', 'session.export'):
             assert 'after-the-reset' in json.dumps(reply['result']), (method, reply)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['retired', 'deleted'])
+async def test_a_segment_read_judges_the_owner_as_it_is_after_the_off_loop_read(tmp_path, monkeypatch, change):
+    """The segment's rows are read in a worker, so the owner can go while they are: a retired one is
+    mounted again, on the loop thread that owns the live registry, and a deleted one is ``not_found``."""
+    import asyncio
+    import threading
+    from gateway import session_local_recovery
+    from gateway.session_contract import SessionActor, SessionRef
+    from gateway.session_local_migration import local_segment_owner
+    reset = await _reset(tmp_path, monkeypatch, 'local')
+    authority = await _cold(reset)
+    assert reset.owner in authority.sessions
+    actor = SessionActor('owner', 'fixture', frozenset({'session:read'}), 'socket')
+    loop, bindings, mounted = asyncio.get_running_loop(), type(authority.persistence.bindings), []
+    marks, publish = bindings.binding_marks, session_local_recovery.publish_local_session
+
+    def changed_after_the_read(self, *args, **kwargs):
+        found = marks(self, *args, **kwargs)
+        monkeypatch.setattr(bindings, 'binding_marks', marks)
+        if change == 'deleted':
+            authority.persistence.sessions.delete(reset.owner, media_root=str(tmp_path))
+        else:
+            async def retire():
+                del authority.sessions[reset.owner]
+            asyncio.run_coroutine_threadsafe(retire(), loop).result(10)
+        return found
+
+    def published(*args, **kwargs):
+        mounted.append(threading.get_ident())
+        return publish(*args, **kwargs)
+    monkeypatch.setattr(bindings, 'binding_marks', changed_after_the_read)
+    monkeypatch.setattr(session_local_recovery, 'publish_local_session', published)
+    read = local_segment_owner(authority, actor, SessionRef('fixture', reset.segment))
+    if change == 'deleted':
+        with pytest.raises(AuthorityRefusal, match='not_found'):
+            await read
+        assert mounted == []
+        return
+    assert (await read).session_id == reset.owner
+    assert reset.owner in authority.sessions
+    assert set(mounted) == {threading.get_ident()}
 
 
 @pytest.mark.asyncio

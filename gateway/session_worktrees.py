@@ -24,7 +24,7 @@ async def session_worktrees(connection, ref, params):
     if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
         raise AuthorityRefusal('invalid_params')
     # session.transcript's check: a stored conversation not loaded yet is readable too.
-    target = _readable_target(connection, ref, params)
+    target = await _readable_target(connection, ref, params)
     return await asyncio.to_thread(_read, connection.authority, target)
 
 
