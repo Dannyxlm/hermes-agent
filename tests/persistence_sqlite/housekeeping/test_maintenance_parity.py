@@ -92,16 +92,18 @@ def test_session_projection_digest_and_watcher_detect_visible_edits(seeded):
         watcher = _session_db_content_sig(store.store_path)
         assert digest is not None and digest[0] == SESSION_PROJECTION_FIELDS
         assert watcher is not None
-        common = tuple(field for field in SESSION_PROJECTION_FIELDS if field != "project_id")
-        assert watcher[0] in (common, SESSION_PROJECTION_FIELDS)
+        # The watcher has no project_id, and also follows same-length transcript rewrites.
+        assert set(SESSION_PROJECTION_FIELDS) ^ set(watcher[0]) == {"project_id", "transcript_revision"}
         with store.holder()._read_ctx() as conn:
             fields = ", ".join(SESSION_PROJECTION_FIELDS)
             rows = list(conn.execute(f"SELECT {fields} FROM sessions ORDER BY id"))
+            watched = list(conn.execute(f"SELECT {', '.join(watcher[0])} FROM sessions"))
         checksum = hashlib.blake2b(digest_size=16)
         fingerprints = 0
         for row in rows:
             checksum.update(repr(tuple(row)).encode("utf-8", "backslashreplace") + bytes(1))
-            fingerprints ^= hash(tuple(row)[:len(watcher[0])])
+        for row in watched:
+            fingerprints ^= hash(tuple(row))
         assert digest[1] == checksum.digest()
         assert watcher[1:] == (fingerprints, len(rows))
         return digest, watcher

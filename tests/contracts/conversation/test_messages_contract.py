@@ -71,6 +71,22 @@ def seed_turns(repo, session_id: SessionId = SESSION, turns: int = 3) -> list[Me
     return ids
 
 
+@pytest.mark.parametrize("rewrite", [
+    lambda repo, rows: repo.replace_transcript(SESSION, rows, ReplaceMode.DESTRUCTIVE),
+    lambda repo, rows: repo.replace_transcript(SESSION, rows, ReplaceMode.ARCHIVE_DROPPED),
+    lambda repo, rows: repo.compact(SESSION, rows),
+], ids=["replace", "archive-dropped", "compact"])
+def test_a_same_length_rewrite_moves_the_transcript_revision(backend, scope_a, rewrite):
+    # CONTRACT: the message count cannot show this change, so the revision must.
+    store = backend.open(scope_a)
+    seed_turns(store.messages, turns=1)
+    before = store.sessions.get(SESSION)
+    rewrite(store.messages, [msg("user turn 0"), msg("another answer", i=1, role="assistant")])
+    after = store.sessions.get(SESSION)
+    assert after.message_count == before.message_count
+    assert after.transcript_revision > before.transcript_revision
+
+
 def contents(repo, session_id=SESSION, view=TranscriptView.ACTIVE) -> list[str]:
     return [str(r.content) for r in repo.read_transcript(session_id, TranscriptRead(view=view))]
 
